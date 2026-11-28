@@ -28,8 +28,9 @@ pub struct RdpRecordingSegment {
 ///   serialization is byte-identical to a plain `String`, avoiding any IPC
 ///   protocol change.
 ///
-/// This type is used exclusively inside `Message::SshSessionOpen` for the
-/// credential fields (`password`, `private_key`, `passphrase`).
+/// `Message::SshSessionOpen` no longer carries a clear credential (it
+/// carries vault ciphertexts); this type is used where a clear secret
+/// still crosses a pipe, such as `Message::MailerSmtpProvision`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SensitiveString(String);
@@ -3071,8 +3072,9 @@ pub enum Message {
         /// Vault ciphertext of the private-key passphrase (optional).
         passphrase_ciphertext: Option<String>,
         /// Expected SSH host key in OpenSSH format (e.g. "ssh-ed25519 AAAA...").
-        /// If set, the proxy MUST verify the server key matches before continuing.
-        /// If None, host key verification is skipped (insecure, logged as warning).
+        /// The proxy MUST verify the server key matches before continuing.
+        /// `None` or a blank value is refused: the proxy never connects to a
+        /// target without a pinned key.
         expected_host_key: Option<String>,
         /// SECURITY: Bincode-serialized `shared::session_token::SessionToken`
         /// minted by vauban-access. The proxy MUST verify this token

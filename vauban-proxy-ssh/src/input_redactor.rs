@@ -32,6 +32,12 @@ pub struct InputRedactor {
     suppressing: bool,
 }
 
+impl Default for InputRedactor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InputRedactor {
     pub fn new() -> Self {
         Self {

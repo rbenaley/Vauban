@@ -133,9 +133,147 @@ pub struct SessionConfig {
     /// The supervisor establishes the TCP connection and passes the FD via SCM_RIGHTS.
     pub preconnected_fd: Option<OwnedFd>,
     /// Expected SSH host key in OpenSSH format (e.g. "ssh-ed25519 AAAA...").
-    /// If set, the server key MUST match during handshake or the connection is refused.
-    /// If None, host key verification is skipped (logged as warning).
+    /// The server key MUST match during handshake or the connection is refused.
+    /// `None` or a blank value is refused as well: a target without a pinned
+    /// key is never connected to.
     pub expected_host_key: Option<String>,
+}
+
+/// What `connect_authenticated` does when no brokered descriptor is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectFallback {
+    /// Open the TCP connection locally. Development hosts only: under the
+    /// sandbox the proxy cannot connect. The terminal path uses this.
+    Allowed,
+    /// Fail. A path that must only ever use a socket brokered by the
+    /// supervisor passes this, so it has no way to connect by itself.
+    // Constructed by the SFTP second hop; the terminal never refuses.
+    #[allow(dead_code)]
+    Refused,
+}
+
+/// Parameters of an authenticated connection to a target.
+pub struct AuthenticatedConnect<'a> {
+    /// Session identifier, for logs and for the host-key verdict.
+    pub session_id: &'a str,
+    /// Target hostname or IP.
+    pub host: &'a str,
+    /// Target SSH port.
+    pub port: u16,
+    /// SSH username on the target.
+    pub username: &'a str,
+    /// Credential presented to the target.
+    pub credential: &'a SshCredential,
+    /// Pinned host key in OpenSSH format. A missing pin is refused.
+    pub expected_host_key: Option<String>,
+    /// Connected socket brokered by the supervisor.
+    pub preconnected_fd: Option<OwnedFd>,
+    /// Behaviour when `preconnected_fd` is `None`.
+    pub direct_fallback: DirectFallback,
+}
+
+/// Connect to a target, verify its pinned host key and authenticate.
+///
+/// Opens no channel: the caller decides what the connection carries (a
+/// PTY and a shell for the terminal, a subsystem for a file transfer).
+pub async fn connect_authenticated(
+    params: AuthenticatedConnect<'_>,
+) -> SessionResult<Handle<SshHandler>> {
+    info!(
+        session_id = %params.session_id,
+        host = %params.host,
+        port = params.port,
+        username = %params.username,
+        "Connecting to SSH server"
+    );
+
+    let ssh_config = make_ssh_config();
+
+    // Create handler for SSH events (with host key verification)
+    let handler = SshHandler::new(params.session_id.to_string(), params.expected_host_key);
+    let verdict = handler.verdict.clone();
+
+    // Connect to the SSH server - use pre-established FD if provided (sandboxed mode)
+    // or open a new connection (non-sandboxed mode, e.g., development on macOS)
+    let mut session = if let Some(fd) = params.preconnected_fd {
+        // Sandboxed mode: use pre-established connection from supervisor
+        debug!(session_id = %params.session_id, "Using pre-established connection from supervisor");
+
+        // Convert OwnedFd to tokio TcpStream
+        // SAFETY: The FD comes from the supervisor via SCM_RIGHTS and is a valid TCP socket
+        let std_stream = unsafe { std::net::TcpStream::from_raw_fd(fd.into_raw_fd()) };
+        std_stream.set_nonblocking(true).map_err(|e| {
+            SessionError::ConnectionFailed(format!("Failed to set non-blocking: {}", e))
+        })?;
+        let stream = TcpStream::from_std(std_stream).map_err(|e| {
+            SessionError::ConnectionFailed(format!("Failed to create tokio stream: {}", e))
+        })?;
+
+        client::connect_stream(ssh_config, stream, handler)
+            .await
+            .map_err(|e| verdict.connect_error(e))?
+    } else if params.direct_fallback == DirectFallback::Allowed {
+        // Non-sandboxed mode: open connection directly (development/macOS)
+        let addr = format!("{}:{}", params.host, params.port);
+        client::connect(ssh_config, addr, handler)
+            .await
+            .map_err(|e| verdict.connect_error(e))?
+    } else {
+        return Err(SessionError::ConnectionFailed(
+            "no brokered connection was provided".to_string(),
+        ));
+    };
+
+    debug!(session_id = %params.session_id, "TCP connection established");
+
+    // Authenticate
+    use russh::client::AuthResult;
+
+    let auth_result = match params.credential {
+        SshCredential::Password(password) => {
+            debug!(session_id = %params.session_id, "Authenticating with password");
+            session
+                .authenticate_password(params.username, password.expose_secret())
+                .await
+                .map_err(|e| SessionError::AuthenticationFailed(e.to_string()))?
+        }
+        SshCredential::PrivateKey {
+            key_pem,
+            passphrase,
+        } => {
+            debug!(session_id = %params.session_id, "Authenticating with private key");
+            let key = decode_secret_key(
+                key_pem.expose_secret(),
+                passphrase.as_ref().map(|p| p.expose_secret()),
+            )
+            .map_err(|e| SessionError::InvalidKey(e.to_string()))?;
+            // russh 0.57+ requires PrivateKeyWithHashAlg for public key auth
+            let key_with_alg = russh::keys::PrivateKeyWithHashAlg::new(
+                Arc::new(key),
+                None, // Use default hash algorithm
+            );
+            session
+                .authenticate_publickey(params.username, key_with_alg)
+                .await
+                .map_err(|e| SessionError::AuthenticationFailed(e.to_string()))?
+        }
+    };
+
+    match auth_result {
+        AuthResult::Success => {}
+        AuthResult::Failure {
+            remaining_methods,
+            partial_success: _,
+        } => {
+            return Err(SessionError::AuthenticationFailed(format!(
+                "Authentication rejected. Remaining methods: {:?}",
+                remaining_methods
+            )));
+        }
+    }
+
+    debug!(session_id = %params.session_id, "Authentication successful");
+    Ok(session)
 }
 
 /// Active SSH session with bidirectional channel.
@@ -158,96 +296,19 @@ pub struct SshSession {
 impl SshSession {
     /// Connect to an SSH server and open a PTY session.
     pub async fn connect(config: SessionConfig) -> SessionResult<Self> {
-        info!(
-            session_id = %config.session_id,
-            host = %config.host,
-            port = config.port,
-            username = %config.username,
-            "Connecting to SSH server"
-        );
-
-        let ssh_config = make_ssh_config();
-
-        // Create handler for SSH events (with host key verification)
-        let handler = SshHandler::new(config.session_id.clone(), config.expected_host_key.clone());
-        let verdict = handler.verdict.clone();
-
-        // Connect to the SSH server - use pre-established FD if provided (sandboxed mode)
-        // or open a new connection (non-sandboxed mode, e.g., development on macOS)
-        let mut session = if let Some(fd) = config.preconnected_fd {
-            // Sandboxed mode: use pre-established connection from supervisor
-            debug!(session_id = %config.session_id, "Using pre-established connection from supervisor");
-
-            // Convert OwnedFd to tokio TcpStream
-            // SAFETY: The FD comes from the supervisor via SCM_RIGHTS and is a valid TCP socket
-            let std_stream = unsafe { std::net::TcpStream::from_raw_fd(fd.into_raw_fd()) };
-            std_stream.set_nonblocking(true).map_err(|e| {
-                SessionError::ConnectionFailed(format!("Failed to set non-blocking: {}", e))
-            })?;
-            let stream = TcpStream::from_std(std_stream).map_err(|e| {
-                SessionError::ConnectionFailed(format!("Failed to create tokio stream: {}", e))
-            })?;
-
-            client::connect_stream(ssh_config, stream, handler)
-                .await
-                .map_err(|e| verdict.connect_error(e))?
-        } else {
-            // Non-sandboxed mode: open connection directly (development/macOS)
-            let addr = format!("{}:{}", config.host, config.port);
-            client::connect(ssh_config, addr, handler)
-                .await
-                .map_err(|e| verdict.connect_error(e))?
-        };
-
-        debug!(session_id = %config.session_id, "TCP connection established");
-
-        // Authenticate
-        use russh::client::AuthResult;
-
-        let auth_result = match &config.credential {
-            SshCredential::Password(password) => {
-                debug!(session_id = %config.session_id, "Authenticating with password");
-                session
-                    .authenticate_password(&config.username, password.expose_secret())
-                    .await
-                    .map_err(|e| SessionError::AuthenticationFailed(e.to_string()))?
-            }
-            SshCredential::PrivateKey {
-                key_pem,
-                passphrase,
-            } => {
-                debug!(session_id = %config.session_id, "Authenticating with private key");
-                let key = decode_secret_key(
-                    key_pem.expose_secret(),
-                    passphrase.as_ref().map(|p| p.expose_secret()),
-                )
-                .map_err(|e| SessionError::InvalidKey(e.to_string()))?;
-                // russh 0.57+ requires PrivateKeyWithHashAlg for public key auth
-                let key_with_alg = russh::keys::PrivateKeyWithHashAlg::new(
-                    Arc::new(key),
-                    None, // Use default hash algorithm
-                );
-                session
-                    .authenticate_publickey(&config.username, key_with_alg)
-                    .await
-                    .map_err(|e| SessionError::AuthenticationFailed(e.to_string()))?
-            }
-        };
-
-        match auth_result {
-            AuthResult::Success => {}
-            AuthResult::Failure {
-                remaining_methods,
-                partial_success: _,
-            } => {
-                return Err(SessionError::AuthenticationFailed(format!(
-                    "Authentication rejected. Remaining methods: {:?}",
-                    remaining_methods
-                )));
-            }
-        }
-
-        debug!(session_id = %config.session_id, "Authentication successful");
+        // The terminal keeps the direct-connect fallback for development
+        // hosts that run without the supervisor broker.
+        let session = connect_authenticated(AuthenticatedConnect {
+            session_id: &config.session_id,
+            host: &config.host,
+            port: config.port,
+            username: &config.username,
+            credential: &config.credential,
+            expected_host_key: config.expected_host_key.clone(),
+            preconnected_fd: config.preconnected_fd,
+            direct_fallback: DirectFallback::Allowed,
+        })
+        .await?;
 
         // Open a session channel
         let channel = session
@@ -794,7 +855,7 @@ impl HostKeyVerdict {
 }
 
 /// Handler for SSH client events.
-struct SshHandler {
+pub struct SshHandler {
     session_id: String,
     /// Expected host key for verification (OpenSSH format).
     expected_host_key: Option<String>,
@@ -1589,5 +1650,230 @@ mod host_key_behavioural_tests {
              this is what the verify endpoint maps to the amber \"Could \
              not verify\" fragment (issue #34)"
         );
+    }
+}
+
+// =====================================================================
+// `connect_authenticated`: the connection and the channel are separate
+// =====================================================================
+//
+// The terminal opens a PTY and a shell on the connection; a file
+// transfer opens a subsystem instead. These tests pin that the shared
+// first half opens no channel at all, and that a caller which refuses
+// the direct-connect fallback cannot reach a target without a brokered
+// descriptor.
+#[cfg(test)]
+mod connect_authenticated_tests {
+    use super::*;
+    use russh::keys::ssh_key::Algorithm;
+    use russh::keys::{PrivateKey, PublicKeyBase64};
+    use russh::server::{Auth, Config as ServerConfig, Handler as ServerHandler, Msg, Session};
+    use russh::{Channel, ChannelId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    /// Counts what the client asks for after it authenticated.
+    #[derive(Default)]
+    struct Seen {
+        channel_opens: AtomicUsize,
+        pty_requests: AtomicUsize,
+        shell_requests: AtomicUsize,
+    }
+
+    struct AcceptingHandler {
+        seen: Arc<Seen>,
+    }
+
+    impl ServerHandler for AcceptingHandler {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _user: &str, _pw: &str) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.seen.channel_opens.fetch_add(1, Ordering::SeqCst);
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn pty_request(
+            &mut self,
+            channel: ChannelId,
+            _term: &str,
+            _col_width: u32,
+            _row_height: u32,
+            _pix_width: u32,
+            _pix_height: u32,
+            _modes: &[(russh::Pty, u32)],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.seen.pty_requests.fetch_add(1, Ordering::SeqCst);
+            let _ = session.channel_success(channel);
+            Ok(())
+        }
+
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.seen.shell_requests.fetch_add(1, Ordering::SeqCst);
+            let _ = session.channel_success(channel);
+            Ok(())
+        }
+    }
+
+    fn fresh_key() -> PrivateKey {
+        PrivateKey::random(
+            &mut russh::keys::ssh_key::rand_core::UnwrapErr(getrandom::SysRng),
+            Algorithm::Ed25519,
+        )
+        .expect("Ed25519 key generation must succeed")
+    }
+
+    async fn spawn_accepting_server(host_key: PrivateKey) -> (std::net::SocketAddr, Arc<Seen>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let config = Arc::new(ServerConfig {
+            keys: vec![host_key],
+            inactivity_timeout: Some(std::time::Duration::from_secs(5)),
+            ..Default::default()
+        });
+        let seen = Arc::new(Seen::default());
+        let seen_task = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cfg = Arc::clone(&config);
+                let handler = AcceptingHandler {
+                    seen: Arc::clone(&seen_task),
+                };
+                tokio::spawn(async move {
+                    let _ = russh::server::run_stream(cfg, stream, handler).await;
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    fn pinned(key: &PrivateKey) -> String {
+        format!("ssh-ed25519 {}", key.public_key().public_key_base64())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_authenticated_opens_no_channel() {
+        let key = fresh_key();
+        let pin = pinned(&key);
+        let (addr, seen) = spawn_accepting_server(key).await;
+        let credential = SshCredential::Password(SecretString::from("pw".to_string()));
+        let host = addr.ip().to_string();
+
+        let handle = connect_authenticated(AuthenticatedConnect {
+            session_id: "auth-only",
+            host: &host,
+            port: addr.port(),
+            username: "tester",
+            credential: &credential,
+            expected_host_key: Some(pin),
+            preconnected_fd: None,
+            direct_fallback: DirectFallback::Allowed,
+        })
+        .await
+        .expect("authentication must succeed against the accepting server");
+
+        // Leave the server time to receive anything the client had queued.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(seen.channel_opens.load(Ordering::SeqCst), 0, "no channel");
+        assert_eq!(seen.pty_requests.load(Ordering::SeqCst), 0, "no pty-req");
+        assert_eq!(seen.shell_requests.load(Ordering::SeqCst), 0, "no shell");
+        drop(handle);
+    }
+
+    /// The terminal path is unchanged: one channel, one PTY, one shell.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_connect_still_opens_pty_and_shell() {
+        let key = fresh_key();
+        let pin = pinned(&key);
+        let (addr, seen) = spawn_accepting_server(key).await;
+
+        let session = SshSession::connect(SessionConfig {
+            session_id: "terminal".to_string(),
+            user_id: "u".to_string(),
+            asset_id: "a".to_string(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            username: "tester".to_string(),
+            terminal_cols: 80,
+            terminal_rows: 24,
+            credential: SshCredential::Password(SecretString::from("pw".to_string())),
+            preconnected_fd: None,
+            expected_host_key: Some(pin),
+        })
+        .await
+        .expect("terminal connect must succeed");
+
+        // The PTY and shell requests are sent without waiting for a
+        // reply, so the server may still be reading them.
+        for _ in 0..100 {
+            if seen.shell_requests.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(seen.channel_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.pty_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.shell_requests.load(Ordering::SeqCst), 1);
+        drop(session);
+    }
+
+    /// A caller that refuses the fallback has no way to connect by
+    /// itself: without a brokered descriptor it gets an error, and no
+    /// socket is opened (the port below has no listener to notice one).
+    #[tokio::test]
+    async fn attack_connect_without_brokered_descriptor_is_rejected() {
+        let credential = SshCredential::Password(SecretString::from("pw".to_string()));
+        let result = connect_authenticated(AuthenticatedConnect {
+            session_id: "no-fd",
+            host: "192.0.2.1",
+            port: 22,
+            username: "tester",
+            credential: &credential,
+            expected_host_key: Some("ssh-ed25519 AAAA".to_string()),
+            preconnected_fd: None,
+            direct_fallback: DirectFallback::Refused,
+        })
+        .await;
+        match result {
+            Err(SessionError::ConnectionFailed(msg)) => {
+                assert_eq!(msg, "no brokered connection was provided");
+            }
+            Err(other) => panic!("expected ConnectionFailed, got {other:?}"),
+            Ok(_) => panic!("a refused fallback must not connect"),
+        }
+    }
+
+    /// Source pin: the fallback is a closed choice, and the only local
+    /// `client::connect` sits behind `DirectFallback::Allowed`.
+    #[test]
+    fn direct_connect_is_reachable_only_through_the_allowed_fallback() {
+        let src = include_str!("session.rs");
+        let body = src
+            .split("pub async fn connect_authenticated(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("connect_authenticated body");
+        let guard = body
+            .find("params.direct_fallback == DirectFallback::Allowed")
+            .expect("fallback guard");
+        let direct = body
+            .find("client::connect(ssh_config, addr, handler)")
+            .expect("direct connect");
+        assert!(guard < direct, "the direct connect must follow its guard");
+        assert_eq!(body.matches("client::connect(").count(), 1);
     }
 }
