@@ -249,6 +249,20 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             AccessResponse::SessionTokenDenied
         }
 
+        // SFTP mandates: not implemented yet. Every verb fails closed.
+        // The proxy verbs answer the bare refusal the proxy expects; the
+        // web verbs answer a denial with a closed code.
+        AccessRequest::IssueSftpMandate { .. } => AccessResponse::SftpMandateDenied {
+            reason: shared::messages::SftpMandateDenial::Internal,
+        },
+        AccessRequest::ResolveSftpMandate { .. } => AccessResponse::SftpMandateRefused,
+        AccessRequest::RevokeSftpMandate { .. } => {
+            AccessResponse::SftpMandateRevoked { revoked: false }
+        }
+        AccessRequest::ListSftpMandateAddresses => AccessResponse::SftpMandateAddresses {
+            entries: Vec::new(),
+        },
+
         AccessRequest::CheckApprovalEligibility {
             actor_user_uuid,
             session_uuid,

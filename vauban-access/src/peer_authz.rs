@@ -91,6 +91,16 @@ fn is_mcp_pep_verb(req: &AccessRequest) -> bool {
     )
 }
 
+/// SFTP verbs of the listener: only the SSH proxy resolves the secret a
+/// client presented and reads the address list. vauban-web issues and
+/// revokes mandates; it never resolves one.
+fn is_sftp_proxy_verb(req: &AccessRequest) -> bool {
+    matches!(
+        req,
+        AccessRequest::ResolveSftpMandate { .. } | AccessRequest::ListSftpMandateAddresses
+    )
+}
+
 /// The authorization decision for a `(peer, message)` couple.
 #[must_use]
 pub fn is_authorized(peer: AccessPeer, msg: &Message) -> bool {
@@ -98,10 +108,17 @@ pub fn is_authorized(peer: AccessPeer, msg: &Message) -> bool {
         (AccessPeer::Supervisor, Message::Control(_)) => true,
 
         (AccessPeer::Web, Message::RbacCheck { .. }) => true,
-        (AccessPeer::Web, Message::AccessRequest { request, .. }) => !is_mcp_pep_verb(request),
+        (AccessPeer::Web, Message::AccessRequest { request, .. }) => {
+            !is_mcp_pep_verb(request) && !is_sftp_proxy_verb(request)
+        }
+
+        (AccessPeer::ProxySsh, Message::AccessRequest { request, .. }) => {
+            matches!(request, AccessRequest::CheckAccessByUuid { .. })
+                || is_sftp_proxy_verb(request)
+        }
 
         (
-            AccessPeer::ProxySsh | AccessPeer::ProxyRdp | AccessPeer::ProxyIacs,
+            AccessPeer::ProxyRdp | AccessPeer::ProxyIacs,
             Message::AccessRequest {
                 request: AccessRequest::CheckAccessByUuid { .. },
                 ..
@@ -151,6 +168,13 @@ pub fn denied_response(msg: &Message) -> Option<Message> {
             let response = match request {
                 AccessRequest::IssueSessionToken { .. }
                 | AccessRequest::IssueDiagnosticToken { .. } => AccessResponse::SessionTokenDenied,
+                // The proxy maps anything but a resolution to "refused";
+                // answer the typed refusal so it does not wait for a
+                // timeout.
+                AccessRequest::ResolveSftpMandate { .. } => AccessResponse::SftpMandateRefused,
+                AccessRequest::IssueSftpMandate { .. } => AccessResponse::SftpMandateDenied {
+                    reason: shared::messages::SftpMandateDenial::Internal,
+                },
                 _ => AccessResponse::Error(REASON.to_string()),
             };
             Some(Message::AccessResponse {
@@ -376,5 +400,139 @@ mod tests {
         assert_eq!(verb_name(&rbac()), "RbacCheck");
         assert_eq!(verb_name(&diag()), "IssueDiagnosticToken");
         assert_eq!(verb_name(&by_uuid()), "CheckAccessByUuid");
+    }
+
+    // ------------------------------------------------------------------
+    // SFTP mandates
+    // ------------------------------------------------------------------
+
+    fn sftp_issue() -> Message {
+        req(AccessRequest::IssueSftpMandate {
+            user_uuid: "u".into(),
+            asset_uuid: "a".into(),
+            secret_hash: [0; 32],
+            secret_prefix: "vbs_0000".into(),
+            client_ip: "192.0.2.10".into(),
+            issued_from: shared::messages::SftpIssuedFrom::Terminal,
+            parent_session_id: None,
+        })
+    }
+    fn sftp_resolve() -> Message {
+        req(AccessRequest::ResolveSftpMandate {
+            secret_hash: [0; 32],
+            peer_ip: "192.0.2.10".into(),
+        })
+    }
+    fn sftp_revoke() -> Message {
+        req(AccessRequest::RevokeSftpMandate {
+            mandate_uuid: "m".into(),
+            revoked_by_uuid: "u".into(),
+            reason: "user".into(),
+        })
+    }
+    fn sftp_list() -> Message {
+        req(AccessRequest::ListSftpMandateAddresses)
+    }
+
+    const ALL_PEERS: [AccessPeer; 7] = [
+        AccessPeer::Supervisor,
+        AccessPeer::Web,
+        AccessPeer::ProxySsh,
+        AccessPeer::ProxyRdp,
+        AccessPeer::ProxyIacs,
+        AccessPeer::ProxyMcp,
+        AccessPeer::Auth,
+    ];
+
+    /// Exactly one peer per verb: web issues and revokes, the SSH proxy
+    /// resolves and lists. Every other couple is refused.
+    #[test]
+    fn sftp_verbs_have_exactly_one_authorized_peer_each() {
+        for peer in ALL_PEERS {
+            assert_eq!(
+                is_authorized(peer, &sftp_issue()),
+                peer == AccessPeer::Web,
+                "IssueSftpMandate from {}",
+                peer.as_str()
+            );
+            assert_eq!(
+                is_authorized(peer, &sftp_revoke()),
+                peer == AccessPeer::Web,
+                "RevokeSftpMandate from {}",
+                peer.as_str()
+            );
+            assert_eq!(
+                is_authorized(peer, &sftp_resolve()),
+                peer == AccessPeer::ProxySsh,
+                "ResolveSftpMandate from {}",
+                peer.as_str()
+            );
+            assert_eq!(
+                is_authorized(peer, &sftp_list()),
+                peer == AccessPeer::ProxySsh,
+                "ListSftpMandateAddresses from {}",
+                peer.as_str()
+            );
+        }
+    }
+
+    /// vauban-web holds the database pool, but it must not be able to
+    /// turn a secret hash into a target, credentials and a session token.
+    #[test]
+    fn attack_resolve_from_web_channel_is_rejected() {
+        assert!(!is_authorized(AccessPeer::Web, &sftp_resolve()));
+        assert!(!is_authorized(AccessPeer::Web, &sftp_list()));
+        // The refusal is typed: no reason travels back.
+        match denied_response(&sftp_resolve()) {
+            Some(Message::AccessResponse { response, .. }) => {
+                assert!(matches!(response, AccessResponse::SftpMandateRefused));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A proxy must not be able to mint a mandate for itself, nor revoke
+    /// the mandate of a user.
+    #[test]
+    fn attack_issue_from_proxy_channel_is_rejected() {
+        for peer in [
+            AccessPeer::ProxySsh,
+            AccessPeer::ProxyRdp,
+            AccessPeer::ProxyIacs,
+            AccessPeer::ProxyMcp,
+            AccessPeer::Auth,
+        ] {
+            assert!(!is_authorized(peer, &sftp_issue()), "{}", peer.as_str());
+            assert!(!is_authorized(peer, &sftp_revoke()), "{}", peer.as_str());
+        }
+        match denied_response(&sftp_issue()) {
+            Some(Message::AccessResponse { response, .. }) => {
+                assert!(matches!(
+                    response,
+                    AccessResponse::SftpMandateDenied {
+                        reason: shared::messages::SftpMandateDenial::Internal
+                    }
+                ));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The other proxies keep their single verb: the SFTP verbs did not
+    /// widen what the RDP, IACS and MCP proxies may ask.
+    #[test]
+    fn attack_other_proxies_cannot_resolve_an_sftp_mandate() {
+        for peer in [
+            AccessPeer::ProxyRdp,
+            AccessPeer::ProxyIacs,
+            AccessPeer::ProxyMcp,
+        ] {
+            assert!(!is_authorized(peer, &sftp_resolve()), "{}", peer.as_str());
+            assert!(!is_authorized(peer, &sftp_list()), "{}", peer.as_str());
+            assert!(is_authorized(peer, &by_uuid()), "{}", peer.as_str());
+        }
+        // The SSH proxy still has no access to the web verbs.
+        assert!(!is_authorized(AccessPeer::ProxySsh, &issue()));
+        assert!(!is_authorized(AccessPeer::ProxySsh, &diag()));
     }
 }

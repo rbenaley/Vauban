@@ -94,6 +94,19 @@ pub mod tasks;
 #[cfg(feature = "iacs-host-key")]
 pub mod iacs_host_key;
 
+// Ed25519 host key persistence shared by the sshd listeners (IACS
+// tunnel, SFTP). `iacs_host_key` re-exports it under its historical
+// path. Same feature: the supervisor and both proxies need russh for it.
+#[cfg(feature = "iacs-host-key")]
+pub mod sshd_host_key;
+
+// SFTP mandate: secret shape, hash, canonical address, bounds. Pure
+// functions, no I/O. Pulled in by vauban-web (issues), vauban-access
+// (stores and resolves) and vauban-proxy-ssh (hashes what a client
+// presents).
+#[cfg(feature = "sftp-mandate")]
+pub mod sftp_mandate;
+
 // Ed25519 SSH key-pair generation for the asset key-based auth flow
 // (generate_ed25519_keypair). Pulled in by vauban-web only (the sole
 // generator of asset key-pairs). Behind the `ssh-keygen` feature so

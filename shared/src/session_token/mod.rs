@@ -183,7 +183,9 @@ pub const SESSION_TOKEN_KEY_ENV: &str = "VAUBAN_SESSION_TOKEN_KEY";
 /// Re-export rather than redefining to guarantee a single source of
 /// truth.
 #[cfg(feature = "access-guard")]
-pub use crate::access_guard::{PROTOCOL_IACS_TUNNEL, PROTOCOL_MCP, PROTOCOL_RDP, PROTOCOL_SSH};
+pub use crate::access_guard::{
+    PROTOCOL_IACS_TUNNEL, PROTOCOL_MCP, PROTOCOL_RDP, PROTOCOL_SFTP, PROTOCOL_SSH,
+};
 
 #[cfg(not(feature = "access-guard"))]
 pub const PROTOCOL_SSH: &str = "ssh";
@@ -193,6 +195,8 @@ pub const PROTOCOL_RDP: &str = "rdp";
 pub const PROTOCOL_IACS_TUNNEL: &str = "iacs_tunnel";
 #[cfg(not(feature = "access-guard"))]
 pub const PROTOCOL_MCP: &str = "mcp";
+#[cfg(not(feature = "access-guard"))]
+pub const PROTOCOL_SFTP: &str = "sftp";
 
 // ============================================================================
 // TokenKey

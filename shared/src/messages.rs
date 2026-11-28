@@ -585,6 +585,217 @@ impl SshOpenFailure {
     }
 }
 
+/// Where an SFTP mandate was issued from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SftpIssuedFrom {
+    /// From an open SSH terminal page.
+    Terminal,
+    /// From the row of the asset in the asset list.
+    AssetList,
+}
+
+impl SftpIssuedFrom {
+    pub const ALL: [SftpIssuedFrom; 2] = [SftpIssuedFrom::Terminal, SftpIssuedFrom::AssetList];
+
+    /// The value stored in `sftp_mandates.issued_from`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SftpIssuedFrom::Terminal => "terminal",
+            SftpIssuedFrom::AssetList => "asset_list",
+        }
+    }
+
+    /// Exact match only.
+    pub fn parse(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == code)
+    }
+}
+
+/// Why vauban-access did not issue an SFTP mandate, as a closed set.
+///
+/// Returned to vauban-web, which shows a constant sentence per code. The
+/// proxy never sees this: a refused *resolution* has no reason at all
+/// ([`AccessResponse::SftpMandateRefused`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SftpMandateDenial {
+    /// No active access rule grants `sftp` to this user for this asset.
+    NotAllowed,
+    /// The rule requires an approval and none is valid for `sftp`.
+    ApprovalRequired,
+    /// The asset is not an SSH asset.
+    AssetNotSsh,
+    /// The asset has no pinned SSH host key.
+    NoPinnedHostKey,
+    /// The request was malformed (identifier, address, hash).
+    BadRequest,
+    /// Database or internal failure. Fail closed.
+    Internal,
+}
+
+impl SftpMandateDenial {
+    pub const ALL: [SftpMandateDenial; 6] = [
+        SftpMandateDenial::NotAllowed,
+        SftpMandateDenial::ApprovalRequired,
+        SftpMandateDenial::AssetNotSsh,
+        SftpMandateDenial::NoPinnedHostKey,
+        SftpMandateDenial::BadRequest,
+        SftpMandateDenial::Internal,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SftpMandateDenial::NotAllowed => "not_allowed",
+            SftpMandateDenial::ApprovalRequired => "approval_required",
+            SftpMandateDenial::AssetNotSsh => "asset_not_ssh",
+            SftpMandateDenial::NoPinnedHostKey => "no_pinned_host_key",
+            SftpMandateDenial::BadRequest => "bad_request",
+            SftpMandateDenial::Internal => "internal",
+        }
+    }
+
+    /// Exact match only.
+    pub fn parse(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == code)
+    }
+}
+
+/// Why an SFTP connection ended, as a closed set.
+///
+/// Written by the proxy in [`Message::SftpSessionClosed`] and on the
+/// synthetic closing lines of the journal. Persisted by vauban-web as
+/// the termination reason. The text of an error never chooses the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SftpCloseCause {
+    /// The client closed the connection.
+    ClientClosed,
+    /// The target closed the connection.
+    TargetClosed,
+    /// The connection deadline (rule, approval, session duration) passed.
+    Deadline,
+    /// The periodic access re-check was refused.
+    AccessRevoked,
+    /// The mandate was revoked.
+    MandateRevoked,
+    /// An operator, or a revocation seen by vauban-web, closed the session.
+    Terminated,
+    /// The journal could not be written: the transfer is stopped.
+    JournalLost,
+    /// A bound of the listener or of the decoder was reached.
+    BoundExceeded,
+    /// The second hop could not be opened or failed.
+    TargetFailed,
+    /// The proxy is shutting down.
+    ProxyShutdown,
+    /// Anything else. Fail closed.
+    Internal,
+}
+
+impl SftpCloseCause {
+    pub const ALL: [SftpCloseCause; 11] = [
+        SftpCloseCause::ClientClosed,
+        SftpCloseCause::TargetClosed,
+        SftpCloseCause::Deadline,
+        SftpCloseCause::AccessRevoked,
+        SftpCloseCause::MandateRevoked,
+        SftpCloseCause::Terminated,
+        SftpCloseCause::JournalLost,
+        SftpCloseCause::BoundExceeded,
+        SftpCloseCause::TargetFailed,
+        SftpCloseCause::ProxyShutdown,
+        SftpCloseCause::Internal,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SftpCloseCause::ClientClosed => "client_closed",
+            SftpCloseCause::TargetClosed => "target_closed",
+            SftpCloseCause::Deadline => "deadline",
+            SftpCloseCause::AccessRevoked => "access_revoked",
+            SftpCloseCause::MandateRevoked => "mandate_revoked",
+            SftpCloseCause::Terminated => "terminated",
+            SftpCloseCause::JournalLost => "journal_lost",
+            SftpCloseCause::BoundExceeded => "bound_exceeded",
+            SftpCloseCause::TargetFailed => "target_failed",
+            SftpCloseCause::ProxyShutdown => "proxy_shutdown",
+            SftpCloseCause::Internal => "internal",
+        }
+    }
+
+    /// Exact match only.
+    pub fn parse(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == code)
+    }
+
+    /// A value that came over a pipe: anything that is not a code is
+    /// [`SftpCloseCause::Internal`].
+    pub fn from_wire(code: Option<&str>) -> Self {
+        code.and_then(Self::parse)
+            .unwrap_or(SftpCloseCause::Internal)
+    }
+}
+
+/// What vauban-access returns to the proxy for an accepted SFTP secret.
+///
+/// Carries no clear credential: the asset secrets are vault ciphertexts,
+/// decrypted by the proxy through vauban-vault as for a terminal.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SftpMandateResolution {
+    /// Public identifier of the mandate.
+    pub mandate_uuid: String,
+    /// Session identifier of this connection (the `proxy_sessions` row
+    /// inserted by vauban-access).
+    pub session_id: String,
+    /// Owner of the mandate.
+    pub user_uuid: String,
+    /// Target asset.
+    pub asset_uuid: String,
+    /// Target host, read from the asset row.
+    pub asset_host: String,
+    /// Target port, read from the asset row.
+    pub asset_port: u16,
+    /// SSH username on the target.
+    pub username: String,
+    /// `"password"` or `"ssh_key"`.
+    pub auth_type: String,
+    pub password_ciphertext: Option<String>,
+    pub private_key_ciphertext: Option<String>,
+    pub passphrase_ciphertext: Option<String>,
+    /// Pinned host key of the asset, OpenSSH format.
+    pub expected_host_key: Option<String>,
+    /// One-shot `SessionToken` for the supervisor broker.
+    pub session_token: Vec<u8>,
+    /// Unix seconds after which the connection must be closed, if any.
+    pub connection_deadline: Option<i64>,
+}
+
+impl std::fmt::Debug for SftpMandateResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SftpMandateResolution")
+            .field("mandate_uuid", &self.mandate_uuid)
+            .field("session_id", &self.session_id)
+            .field("user_uuid", &self.user_uuid)
+            .field("asset_uuid", &self.asset_uuid)
+            .field("asset_host", &self.asset_host)
+            .field("asset_port", &self.asset_port)
+            .field("username", &self.username)
+            .field("auth_type", &self.auth_type)
+            .field("ciphertexts", &"[REDACTED]")
+            .field("session_token", &"[REDACTED]")
+            .field("connection_deadline", &self.connection_deadline)
+            .finish()
+    }
+}
+
+/// One address the SFTP listener answers to. No secret, no hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpMandateAddress {
+    pub mandate_uuid: String,
+    /// Canonical textual form of the address.
+    pub ip: String,
+    /// Unix seconds: end of the opening window.
+    pub window_ends_at: i64,
+}
+
 /// Why the NLA leg of an RDP session failed, as a closed set.
 ///
 /// The proxy classifies a failure into one of these and sends it in
@@ -2076,6 +2287,43 @@ pub enum AccessRequest {
     PruneMcpRuleTools {
         asset_group_ids: Option<Vec<i32>>,
     },
+
+    // ---- appended for the SFTP listener (mandates) ----
+    /// Issue an SFTP mandate. Caller = web only.
+    ///
+    /// vauban-access re-reads the user and the asset, evaluates the access
+    /// rule for the protocol `sftp` by itself, and requires a valid `sftp`
+    /// approval when the rule asks for one. It receives the SHA3-256 of
+    /// the secret, never the secret. Appended at END.
+    IssueSftpMandate {
+        user_uuid: String,
+        asset_uuid: String,
+        secret_hash: [u8; 32],
+        /// First characters of the secret, for the mandate list.
+        secret_prefix: String,
+        /// Address of the HTTPS peer at the step-up.
+        client_ip: String,
+        issued_from: SftpIssuedFrom,
+        parent_session_id: Option<String>,
+    },
+    /// Resolve the secret a client just presented. Caller = proxy_ssh only.
+    ///
+    /// On success vauban-access inserts the `proxy_sessions` row and mints
+    /// a one-shot `SessionToken`. Appended at END.
+    ResolveSftpMandate {
+        secret_hash: [u8; 32],
+        /// TCP peer of the SFTP connection, canonical form.
+        peer_ip: String,
+    },
+    /// Revoke a mandate. Caller = web only. Appended at END.
+    RevokeSftpMandate {
+        mandate_uuid: String,
+        revoked_by_uuid: String,
+        reason: String,
+    },
+    /// Addresses of the mandates whose opening window is running.
+    /// Caller = proxy_ssh only, at boot. Appended at END.
+    ListSftpMandateAddresses,
 }
 
 /// Access control response from vauban-access.
@@ -2273,6 +2521,32 @@ pub enum AccessResponse {
     /// Reply to `PruneMcpRuleTools`.
     McpRuleToolsPruned {
         rules_changed: u32,
+    },
+
+    // ---- appended for the SFTP listener (mandates) ----
+    /// Reply to `IssueSftpMandate`: the mandate exists.
+    SftpMandateIssued {
+        mandate_uuid: String,
+        /// Unix seconds: end of the opening window.
+        window_ends_at: i64,
+    },
+    /// Reply to `IssueSftpMandate`: refused, with a closed code.
+    SftpMandateDenied {
+        reason: SftpMandateDenial,
+    },
+    /// Reply to `ResolveSftpMandate`: accepted.
+    SftpMandateResolved(Box<SftpMandateResolution>),
+    /// Reply to `ResolveSftpMandate`: refused. No field on purpose: the
+    /// proxy cannot tell an unknown secret from an expired mandate.
+    SftpMandateRefused,
+    /// Reply to `RevokeSftpMandate`. `revoked` is false when the mandate
+    /// was unknown or already revoked.
+    SftpMandateRevoked {
+        revoked: bool,
+    },
+    /// Reply to `ListSftpMandateAddresses`. Carries no hash.
+    SftpMandateAddresses {
+        entries: Vec<SftpMandateAddress>,
     },
 }
 
@@ -2547,11 +2821,19 @@ pub enum AuditEventType {
     /// The NLA leg of an RDP session failed. Details carry the asset, the
     /// `RdpAuthFailure` reason and the `RdpAuthMode`.
     RdpAuthFailed,
+    // ---- appended for the SFTP listener (mandates) ----
+    /// An SFTP mandate was issued after a TOTP step-up. Details carry the
+    /// asset, the mandate id, where it was issued from and the client
+    /// address. Never the secret nor its hash.
+    SftpMandateIssued,
+    /// An SFTP mandate was revoked. Details carry the mandate id, the
+    /// author and the reason.
+    SftpMandateRevoked,
 }
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 82;
+    pub const COUNT: usize = 84;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -2637,6 +2919,8 @@ impl AuditEventType {
         AuditEventType::McpToolCallUpstreamFailed,
         AuditEventType::McpToolDefinitionDrift,
         AuditEventType::RdpAuthFailed,
+        AuditEventType::SftpMandateIssued,
+        AuditEventType::SftpMandateRevoked,
     ];
 
     /// Coarse category, for log pivoting and the drift test. EXHAUSTIVE match
@@ -2660,7 +2944,9 @@ impl AuditEventType {
             | AuditEventType::SessionRequested
             | AuditEventType::SessionTerminated
             | AuditEventType::CommandExecuted
-            | AuditEventType::RdpAuthFailed => "session",
+            | AuditEventType::RdpAuthFailed
+            | AuditEventType::SftpMandateIssued
+            | AuditEventType::SftpMandateRevoked => "session",
             AuditEventType::UserCreated
             | AuditEventType::UserUpdated
             | AuditEventType::UserDeleted
@@ -4375,6 +4661,56 @@ pub enum Message {
         /// H.264 NAL unit(s) for this frame.
         data: Vec<u8>,
     },
+
+    // ========== SFTP listener (appended at END) ==========
+    /// An address the SFTP listener may answer to (Web -> ProxySsh).
+    ///
+    /// Sent when a mandate is issued. The proxy drops the entry by itself
+    /// at `window_ends_at`. Carries no secret and no hash. Appended at END.
+    SftpMandateAnnounce {
+        mandate_uuid: String,
+        ip: String,
+        window_ends_at: i64,
+    },
+    /// A mandate is revoked (Web -> ProxySsh): forget its address and
+    /// close every connection it opened. Appended at END.
+    SftpMandateRevoke {
+        mandate_uuid: String,
+    },
+    /// Close one SFTP connection (Web -> ProxySsh). Appended at END.
+    SftpSessionClose {
+        session_id: String,
+    },
+    /// An SFTP connection is bridged (ProxySsh -> Web). Appended at END.
+    SftpSessionOpened {
+        session_id: String,
+        mandate_uuid: String,
+        peer_ip: String,
+    },
+    /// An SFTP connection ended (ProxySsh -> Web). Appended at END.
+    SftpSessionClosed {
+        session_id: String,
+        cause: SftpCloseCause,
+        bytes_read: u64,
+        bytes_written: u64,
+        requests: u64,
+        /// Relative directory of the journal, `YYYY/MM/<session>/`.
+        recording_dir: String,
+    },
+    /// The proxy-owned SFTP journal is sealed (ProxySsh -> Audit).
+    ///
+    /// Audit persists the integrity metadata into `meta.json`, as for
+    /// `SshRecordingEnd`. Appended at END.
+    SftpRecordingEnd {
+        session_id: String,
+        blake3_hex: String,
+        total_bytes: u64,
+        total_events: u64,
+        duration_ms: u64,
+        /// True when the journal stopped on a write failure.
+        partial: bool,
+        meta_json_relative_path: String,
+    },
 }
 
 /// Largest payload of one [`Message::McpRelayBody`] or [`Message::McpTunnelData`].
@@ -4820,7 +5156,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 82);
+        assert_eq!(AuditEventType::COUNT, 84);
     }
 
     #[test]
@@ -6567,13 +6903,256 @@ mod tests {
     }
 
     #[test]
-    fn test_rdp_auth_failed_audit_event_is_appended_last() {
-        assert_eq!(
-            AuditEventType::ALL.last(),
-            Some(&AuditEventType::RdpAuthFailed)
-        );
+    fn test_rdp_auth_failed_audit_event_keeps_its_index() {
+        // Appended last when it was added; later variants follow it and
+        // never move it.
+        assert_eq!(AuditEventType::ALL[81], AuditEventType::RdpAuthFailed);
         assert_eq!(serialize(&AuditEventType::RdpAuthFailed), vec![81]);
         assert_eq!(AuditEventType::RdpAuthFailed.category(), "session");
+    }
+
+    #[test]
+    fn test_sftp_audit_events_are_appended_last() {
+        assert_eq!(serialize(&AuditEventType::SftpMandateIssued), vec![82]);
+        assert_eq!(serialize(&AuditEventType::SftpMandateRevoked), vec![83]);
+        assert_eq!(
+            AuditEventType::ALL.last(),
+            Some(&AuditEventType::SftpMandateRevoked)
+        );
+        assert_eq!(AuditEventType::SftpMandateIssued.category(), "session");
+        assert_eq!(AuditEventType::SftpMandateRevoked.category(), "session");
+    }
+
+    // ------------------------------------------------------------------
+    // SFTP listener: wire order and closed sets
+    // ------------------------------------------------------------------
+
+    fn sftp_wire_tag(bytes: &[u8]) -> u32 {
+        match bytes[0] {
+            b if b < 251 => u32::from(b),
+            251 => u32::from(u16::from_le_bytes([bytes[1], bytes[2]])),
+            other => panic!("unexpected varint marker {other}"),
+        }
+    }
+
+    fn sample_resolution() -> SftpMandateResolution {
+        SftpMandateResolution {
+            mandate_uuid: "m".into(),
+            session_id: "s".into(),
+            user_uuid: "u".into(),
+            asset_uuid: "a".into(),
+            asset_host: "srv01.contoso.com".into(),
+            asset_port: 22,
+            username: "jdoe".into(),
+            auth_type: "password".into(),
+            password_ciphertext: Some("v1:ciphertext".into()),
+            private_key_ciphertext: None,
+            passphrase_ciphertext: None,
+            expected_host_key: Some("ssh-ed25519 AAAA".into()),
+            session_token: vec![1, 2, 3],
+            connection_deadline: Some(1_800_000_000),
+        }
+    }
+
+    #[test]
+    fn test_sftp_messages_are_appended_after_rdp_video_aux_frame() {
+        let aux = serialize(&Message::RdpVideoAuxFrame {
+            session_id: String::new(),
+            timestamp_us: 0,
+            is_keyframe: false,
+            data: Vec::new(),
+        });
+        let base = sftp_wire_tag(&aux);
+        let appended = [
+            serialize(&Message::SftpMandateAnnounce {
+                mandate_uuid: String::new(),
+                ip: String::new(),
+                window_ends_at: 0,
+            }),
+            serialize(&Message::SftpMandateRevoke {
+                mandate_uuid: String::new(),
+            }),
+            serialize(&Message::SftpSessionClose {
+                session_id: String::new(),
+            }),
+            serialize(&Message::SftpSessionOpened {
+                session_id: String::new(),
+                mandate_uuid: String::new(),
+                peer_ip: String::new(),
+            }),
+            serialize(&Message::SftpSessionClosed {
+                session_id: String::new(),
+                cause: SftpCloseCause::ClientClosed,
+                bytes_read: 0,
+                bytes_written: 0,
+                requests: 0,
+                recording_dir: String::new(),
+            }),
+            serialize(&Message::SftpRecordingEnd {
+                session_id: String::new(),
+                blake3_hex: String::new(),
+                total_bytes: 0,
+                total_events: 0,
+                duration_ms: 0,
+                partial: false,
+                meta_json_relative_path: String::new(),
+            }),
+        ];
+        for (offset, bytes) in appended.iter().enumerate() {
+            assert_eq!(
+                sftp_wire_tag(bytes),
+                base + 1 + u32::try_from(offset).expect("small"),
+                "SFTP message #{offset} is not at its appended index"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sftp_access_ipc_variant_indices_appended() {
+        let prune = AccessRequest::PruneMcpRuleTools {
+            asset_group_ids: None,
+        };
+        let base = bincode_variant_index(&serialize(&prune));
+        let requests = [
+            AccessRequest::IssueSftpMandate {
+                user_uuid: "u".into(),
+                asset_uuid: "a".into(),
+                secret_hash: [0; 32],
+                secret_prefix: "vbs_0000".into(),
+                client_ip: "192.0.2.10".into(),
+                issued_from: SftpIssuedFrom::Terminal,
+                parent_session_id: None,
+            },
+            AccessRequest::ResolveSftpMandate {
+                secret_hash: [0; 32],
+                peer_ip: "192.0.2.10".into(),
+            },
+            AccessRequest::RevokeSftpMandate {
+                mandate_uuid: "m".into(),
+                revoked_by_uuid: "u".into(),
+                reason: "user".into(),
+            },
+            AccessRequest::ListSftpMandateAddresses,
+        ];
+        for (offset, request) in requests.iter().enumerate() {
+            assert_eq!(
+                bincode_variant_index(&serialize(request)),
+                base + 1 + u8::try_from(offset).expect("small")
+            );
+        }
+
+        let pruned = AccessResponse::McpRuleToolsPruned { rules_changed: 0 };
+        let base = bincode_variant_index(&serialize(&pruned));
+        let responses = [
+            AccessResponse::SftpMandateIssued {
+                mandate_uuid: "m".into(),
+                window_ends_at: 0,
+            },
+            AccessResponse::SftpMandateDenied {
+                reason: SftpMandateDenial::NotAllowed,
+            },
+            AccessResponse::SftpMandateResolved(Box::new(sample_resolution())),
+            AccessResponse::SftpMandateRefused,
+            AccessResponse::SftpMandateRevoked { revoked: true },
+            AccessResponse::SftpMandateAddresses { entries: vec![] },
+        ];
+        for (offset, response) in responses.iter().enumerate() {
+            assert_eq!(
+                bincode_variant_index(&serialize(response)),
+                base + 1 + u8::try_from(offset).expect("small")
+            );
+        }
+    }
+
+    #[test]
+    fn test_sftp_closed_sets_round_trip_and_reject_unknown() {
+        for v in SftpIssuedFrom::ALL {
+            assert_eq!(SftpIssuedFrom::parse(v.as_str()), Some(v));
+        }
+        for v in SftpMandateDenial::ALL {
+            assert_eq!(SftpMandateDenial::parse(v.as_str()), Some(v));
+        }
+        for v in SftpCloseCause::ALL {
+            assert_eq!(SftpCloseCause::parse(v.as_str()), Some(v));
+            assert_eq!(SftpCloseCause::from_wire(Some(v.as_str())), v);
+        }
+        for unknown in ["", "Terminal", "TERMINAL", " terminal", "other"] {
+            assert_eq!(SftpIssuedFrom::parse(unknown), None);
+            assert_eq!(SftpMandateDenial::parse(unknown), None);
+            assert_eq!(SftpCloseCause::parse(unknown), None);
+        }
+        assert_eq!(SftpCloseCause::from_wire(None), SftpCloseCause::Internal);
+        assert_eq!(
+            SftpCloseCause::from_wire(Some("made up")),
+            SftpCloseCause::Internal
+        );
+    }
+
+    /// The refusal the proxy receives has no field: it cannot tell an
+    /// unknown secret from an expired, revoked or misplaced mandate.
+    #[test]
+    fn attack_sftp_refusal_carries_no_reason() {
+        let bytes = serialize(&AccessResponse::SftpMandateRefused);
+        let tag_only = bincode_variant_index(&bytes);
+        let again = serialize(&AccessResponse::SftpMandateRefused);
+        assert_eq!(bytes, again);
+        // A unit variant is its tag and nothing else.
+        assert!(bytes.len() <= 3, "refusal has a payload: {bytes:?}");
+        let _ = tag_only;
+    }
+
+    /// The address list handed to the proxy at boot carries no hash and
+    /// no secret: only what is needed to answer or reset a connection.
+    #[test]
+    fn attack_sftp_address_list_carries_no_hash() {
+        let src = include_str!("messages.rs");
+        let def = src
+            .split("pub struct SftpMandateAddress {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("SftpMandateAddress definition");
+        for forbidden in ["hash", "secret", "token", "ciphertext"] {
+            assert!(
+                !def.to_lowercase().contains(forbidden),
+                "SftpMandateAddress must not carry `{forbidden}`"
+            );
+        }
+        let fields: Vec<&str> = def
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("pub "))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                "mandate_uuid: String,",
+                "ip: String,",
+                "window_ends_at: i64,"
+            ]
+        );
+    }
+
+    /// `Debug` of a resolution prints neither the ciphertexts nor the token.
+    #[test]
+    fn test_sftp_resolution_debug_is_redacted() {
+        let printed = format!("{:?}", sample_resolution());
+        assert!(!printed.contains("v1:ciphertext"));
+        assert!(!printed.contains("[1, 2, 3]"));
+        assert!(printed.contains("[REDACTED]"));
+        assert!(printed.contains("srv01.contoso.com"));
+    }
+
+    #[test]
+    fn test_sftp_resolution_round_trips() {
+        let resp = AccessResponse::SftpMandateResolved(Box::new(sample_resolution()));
+        let decoded: AccessResponse = deserialize(&serialize(&resp));
+        match decoded {
+            AccessResponse::SftpMandateResolved(r) => {
+                assert_eq!(r.asset_port, 22);
+                assert_eq!(r.session_token, vec![1, 2, 3]);
+                assert_eq!(r.connection_deadline, Some(1_800_000_000));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

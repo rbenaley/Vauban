@@ -38,6 +38,7 @@ blake3 = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 sha2 = { version = "0.10", optional = true }
+sha3 = { workspace = true, optional = true }
 x509-cert = { version = "0.2", default-features = false, features = ["std"], optional = true }
 rand = { version = "0.8", optional = true }
 subtle = { version = "2.5", optional = true }
@@ -100,6 +101,9 @@ iacs-protocol = []
 # Tokio-free pure matching. Crates that never face clients (vault,
 # audit, auth) MUST NOT enable this.
 client-acl = ["dep:ipnetwork"]
+# Enables shared::sftp_mandate (secret shape, SHA3-256 hash, canonical
+# address, bounds of the SFTP listener). Tokio-free pure functions.
+sftp-mandate = ["dep:sha3", "dep:subtle"]
 json-redact = ["dep:serde_json"]
 mcp-mandate = ["dep:blake3", "dep:serde_json"]
 # SPKI fingerprint and pin compare for MCP upstream and the hop-2 tunnel.
@@ -158,6 +162,14 @@ required-features = ["client-acl"]
 [[test]]
 name = "access_guard_legacy_iacs_proptest"
 required-features = ["access-guard"]
+
+[[test]]
+name = "sftp_mandate_proptest"
+required-features = ["sftp-mandate"]
+
+[[test]]
+name = "sftp_mandate_battle_test"
+required-features = ["sftp-mandate"]
 
 [[test]]
 name = "mcp_policy_proptest"

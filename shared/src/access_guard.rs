@@ -76,6 +76,15 @@ pub const PROTOCOL_IACS_TUNNEL: &str = "iacs_tunnel";
 /// MCP JSON-RPC sessions. MUST match `assets.asset_type = 'mcp'` and
 /// `proxy_sessions.session_type = 'mcp'`.
 pub const PROTOCOL_MCP: &str = "mcp";
+/// SFTP file transfer through the bastion's own sshd. MUST match the
+/// value stored in `access_rules.allowed_protocols`,
+/// `proxy_sessions.session_type = 'sftp'` and the `protocol` field of
+/// every `SessionToken` minted for an SFTP connection.
+///
+/// It is a protocol of its own: [`expand_protocol_for_access_match`]
+/// returns it verbatim, so a rule that allows `ssh` does not allow
+/// `sftp`, and a rule that allows `sftp` does not open a shell.
+pub const PROTOCOL_SFTP: &str = "sftp";
 
 /// Every applicative IACS protocol the access-rule UI persists.
 ///
@@ -440,26 +449,37 @@ impl AccessGuard {
     /// // Proceed with credential lookup + upstream connect.
     /// ```
     pub async fn authorize(&self, user_uuid: &str, asset_uuid: &str) -> AccessDecision {
+        self.authorize_protocol(user_uuid, asset_uuid, self.protocol)
+            .await
+    }
+
+    /// Same decision as [`AccessGuard::authorize`], for a protocol other
+    /// than the one this guard was wired for.
+    ///
+    /// A proxy that serves two protocols over one channel to
+    /// vauban-access (vauban-proxy-ssh: `ssh` for the terminal, `sftp`
+    /// for a file transfer) names the protocol of the session it is
+    /// checking. The protocol is a compile-time constant at every call
+    /// site, never a value read from a peer.
+    pub async fn authorize_protocol(
+        &self,
+        user_uuid: &str,
+        asset_uuid: &str,
+        protocol: &'static str,
+    ) -> AccessDecision {
         let fut = self
             .client
-            .check_access_by_uuid(user_uuid, asset_uuid, self.protocol);
+            .check_access_by_uuid(user_uuid, asset_uuid, protocol);
         match tokio::time::timeout(self.timeout, fut).await {
             Ok(Ok(true)) => {
-                debug!(
-                    user_uuid,
-                    asset_uuid,
-                    protocol = self.protocol,
-                    "AccessGuard granted"
-                );
+                debug!(user_uuid, asset_uuid, protocol, "AccessGuard granted");
                 self.metrics.record_granted();
                 AccessDecision::Granted
             }
             Ok(Ok(false)) => {
                 warn!(
                     user_uuid,
-                    asset_uuid,
-                    protocol = self.protocol,
-                    "AccessGuard denied (policy)"
+                    asset_uuid, protocol, "AccessGuard denied (policy)"
                 );
                 self.metrics.record_denied();
                 AccessDecision::Denied
@@ -467,7 +487,7 @@ impl AccessGuard {
             Ok(Err(e)) => {
                 let msg = e.to_string();
                 error!(
-                    user_uuid, asset_uuid, protocol = self.protocol, error = %msg,
+                    user_uuid, asset_uuid, protocol, error = %msg,
                     "AccessGuard IPC error - denying fail-closed"
                 );
                 self.metrics.record_ipc_error();
@@ -477,7 +497,7 @@ impl AccessGuard {
                 error!(
                     user_uuid,
                     asset_uuid,
-                    protocol = self.protocol,
+                    protocol,
                     timeout_secs = self.timeout.as_secs(),
                     "AccessGuard timeout - denying fail-closed (vauban-access \
                      may be wedged or saturated; check its peer attachment count \
@@ -584,6 +604,52 @@ impl AccessGuard {
                 session_id: session_id.to_string(),
             })
             .await;
+    }
+
+    /// Resolve the SFTP secret a client just presented.
+    ///
+    /// `None` for every refusal and for every failure of the channel: the
+    /// caller answers "authentication rejected" in all cases and cannot
+    /// tell them apart. vauban-access logs the cause.
+    pub async fn resolve_sftp_mandate(
+        &self,
+        secret_hash: [u8; 32],
+        peer_ip: &str,
+    ) -> Option<crate::messages::SftpMandateResolution> {
+        match self
+            .access_rpc(AccessRequest::ResolveSftpMandate {
+                secret_hash,
+                peer_ip: peer_ip.to_string(),
+            })
+            .await
+        {
+            Ok(AccessResponse::SftpMandateResolved(resolution)) => Some(*resolution),
+            Ok(_) => None,
+            Err(e) => {
+                error!(error = %e, "AccessGuard: SFTP mandate resolution failed - denying fail-closed");
+                self.metrics.record_ipc_error();
+                None
+            }
+        }
+    }
+
+    /// Addresses of the mandates whose opening window is running.
+    /// `None` when vauban-access did not answer: the caller keeps an
+    /// empty list, which closes every connection.
+    pub async fn list_sftp_mandate_addresses(
+        &self,
+    ) -> Option<Vec<crate::messages::SftpMandateAddress>> {
+        match self
+            .access_rpc(AccessRequest::ListSftpMandateAddresses)
+            .await
+        {
+            Ok(AccessResponse::SftpMandateAddresses { entries }) => Some(entries),
+            Ok(_) => None,
+            Err(e) => {
+                error!(error = %e, "AccessGuard: SFTP address list failed");
+                None
+            }
+        }
     }
 
     async fn access_rpc(&self, request: AccessRequest) -> Result<AccessResponse, String> {

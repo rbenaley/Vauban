@@ -54,8 +54,14 @@ pub const ACCESS_KINDS: &[ResourceKind] = &[ResourceKind::IpcPipe];
 /// (recvmsg only, hence a dedicated fd receiver).
 pub const AUDIT_KINDS: &[ResourceKind] = &[ResourceKind::IpcPipe, ResourceKind::FdReceiver];
 
-/// vauban-proxy-ssh: IPC pipes + an SCM_RIGHTS fd receiver.
-pub const PROXY_SSH_KINDS: &[ResourceKind] = &[ResourceKind::IpcPipe, ResourceKind::FdReceiver];
+/// vauban-proxy-ssh: IPC pipes + an SCM_RIGHTS fd receiver + the inherited
+/// SFTP sshd listener. The listener is present only when `[ssh.sftp]` is
+/// enabled; the catalogue lists the kinds the service may declare.
+pub const PROXY_SSH_KINDS: &[ResourceKind] = &[
+    ResourceKind::IpcPipe,
+    ResourceKind::FdReceiver,
+    ResourceKind::Listener,
+];
 
 /// vauban-proxy-iacs: IPC pipes + fd receiver + the inherited sshd listener.
 pub const PROXY_IACS_KINDS: &[ResourceKind] = &[

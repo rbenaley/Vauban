@@ -577,10 +577,13 @@ mod tests {
         let access = setup_profile_only(&[3, 4], None, None, None);
         assert_eq!(unique_kinds(&access), sorted(profiles::ACCESS_KINDS));
 
-        // proxy-ssh / proxy-rdp: IPC pipes + fd receiver.
-        let ssh = setup_profile_only(&[3, 4], None, Some(&[5]), None);
+        // proxy-rdp: IPC pipes + fd receiver.
+        let rdp = setup_profile_only(&[3, 4], None, Some(&[5]), None);
+        assert_eq!(unique_kinds(&rdp), sorted(profiles::PROXY_RDP_KINDS));
+
+        // proxy-ssh: IPC pipes + fd receiver + the SFTP sshd listener.
+        let ssh = setup_profile_only(&[3, 4], None, Some(&[5]), Some(&[6]));
         assert_eq!(unique_kinds(&ssh), sorted(profiles::PROXY_SSH_KINDS));
-        assert_eq!(unique_kinds(&ssh), sorted(profiles::PROXY_RDP_KINDS));
 
         // proxy-iacs: IPC pipes + fd receiver + listener.
         let iacs = setup_profile_only(&[3, 4], None, Some(&[5]), Some(&[6]));
