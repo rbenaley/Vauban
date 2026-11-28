@@ -181,14 +181,3 @@ Skip when `trusted_proxies` is empty.
 3. Break TLS on the target for another reason (for example a TLS 1.0
    only listener). **Expected:** the toast says the TLS handshake
    failed, and the asset page does **not** turn red.
-
-## Sign-off
-
-| Section | Result | Operator | Date |
-|---------|--------|----------|------|
-| A | | | |
-| B | | | |
-| C | | | |
-| D | | | |
-| E | | | |
-| F | | | |

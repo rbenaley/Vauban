@@ -141,13 +141,3 @@ Skip when `[server.tls.acme] enabled = false`.
    certificate inside the renewal window. **Expected:** the fourth
    request is refused with `reason=acme_too_soon`. Wait fifteen
    minutes and restart once more. **Expected:** the renewal runs.
-
-## Sign-off
-
-| Section | Result | Operator | Date |
-|---------|--------|----------|------|
-| A | | | |
-| B | | | |
-| C | | | |
-| D | | | |
-| E | | | |
