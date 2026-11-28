@@ -682,3 +682,272 @@ fn mcp_migrations_up_then_down_round_trip() {
     );
     assert!(gone.is_empty(), "mcp_drift_iam must be reverted");
 }
+
+// ==================== SFTP mandates (20261129000000) ====================
+
+const SFTP_VERSION: &str = "20261129000000";
+const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// Minimal owner and target for a mandate row. Returns `(user_id, asset_id)`.
+fn seed_user_and_asset(conn: &mut PgConnection, tag: &str) -> (i32, i32) {
+    use diesel::sql_types::Integer;
+    #[derive(diesel::QueryableByName)]
+    struct Id {
+        #[diesel(sql_type = Integer)]
+        id: i32,
+    }
+    let user: Id = diesel::sql_query(format!(
+        "INSERT INTO users (username, email, password_hash) \
+         VALUES ('sftp-{tag}', 'sftp-{tag}@example.com', 'x') RETURNING id"
+    ))
+    .get_result(conn)
+    .expect("insert user");
+    let asset: Id = diesel::sql_query(format!(
+        "INSERT INTO assets (name, hostname) \
+         VALUES ('sftp-{tag}', 'srv01.contoso.com') RETURNING id"
+    ))
+    .get_result(conn)
+    .expect("insert asset");
+    (user.id, asset.id)
+}
+
+fn insert_mandate_sql(user_id: i32, asset_id: i32, hash: &str, extra: &str) -> String {
+    format!(
+        "INSERT INTO sftp_mandates \
+         (user_id, asset_id, secret_hash, secret_prefix, allowed_ip, window_ends_at, issued_from{extra_cols}) \
+         VALUES ({user_id}, {asset_id}, '{hash}', 'vbs_aaaa', '192.0.2.10', NOW() + interval '15 minutes', \
+                 'terminal'{extra_vals})",
+        extra_cols = if extra.is_empty() { "" } else { ", revoked_at" },
+        extra_vals = if extra.is_empty() {
+            String::new()
+        } else {
+            format!(", {extra}")
+        },
+    )
+}
+
+/// The migration applies on a fresh database, and its `down.sql` puts
+/// the two widened constraints back exactly as they were.
+#[test]
+fn sftp_migration_up_then_down_round_trip() {
+    let db = ScratchDb::create("sftp_rt");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+
+    let table = text_rows(
+        &mut conn,
+        "SELECT table_name AS item FROM information_schema.tables \
+         WHERE table_schema = 'public' AND table_name = 'sftp_mandates'",
+    );
+    assert_eq!(table, vec!["sftp_mandates".to_string()]);
+    let column = text_rows(
+        &mut conn,
+        "SELECT column_name AS item FROM information_schema.columns \
+         WHERE table_name = 'proxy_sessions' AND column_name = 'sftp_mandate_id'",
+    );
+    assert_eq!(column, vec!["sftp_mandate_id".to_string()]);
+
+    let constraint = |conn: &mut PgConnection, name: &str| -> String {
+        text_rows(
+            conn,
+            &format!(
+                "SELECT pg_get_constraintdef(oid) AS item FROM pg_constraint WHERE conname = '{name}'"
+            ),
+        )
+        .join("\n")
+    };
+    let consistency_up = constraint(&mut conn, "proxy_sessions_iacs_consistency");
+    let format_up = constraint(&mut conn, "recording_format_enum");
+    assert!(consistency_up.contains("'sftp'"), "{consistency_up}");
+    assert!(format_up.contains("'sftp-jsonl-v1'"), "{format_up}");
+
+    use diesel::migration::MigrationSource;
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    let _ = MigrationSource::<diesel::pg::Pg>::migrations(&source).expect("list");
+    let mut guard = 0;
+    while tracked_versions(&mut conn)
+        .iter()
+        .any(|v| v == SFTP_VERSION)
+    {
+        conn.revert_last_migration(source.clone()).expect("revert");
+        guard += 1;
+        assert!(guard < 10, "revert loop did not reach the SFTP migration");
+    }
+
+    let table = text_rows(
+        &mut conn,
+        "SELECT table_name AS item FROM information_schema.tables \
+         WHERE table_schema = 'public' AND table_name = 'sftp_mandates'",
+    );
+    assert!(table.is_empty(), "sftp_mandates must be dropped");
+    let column = text_rows(
+        &mut conn,
+        "SELECT column_name AS item FROM information_schema.columns \
+         WHERE table_name = 'proxy_sessions' AND column_name = 'sftp_mandate_id'",
+    );
+    assert!(column.is_empty(), "sftp_mandate_id must be dropped");
+    let consistency_down = constraint(&mut conn, "proxy_sessions_iacs_consistency");
+    let format_down = constraint(&mut conn, "recording_format_enum");
+    assert!(!consistency_down.contains("'sftp'"), "{consistency_down}");
+    assert!(consistency_down.contains("'mcp'"), "{consistency_down}");
+    assert!(!format_down.contains("sftp-jsonl-v1"), "{format_down}");
+    assert!(format_down.contains("mcp-jsonl-v1"), "{format_down}");
+
+    // Re-applying converges again.
+    run(&mut conn).expect("re-apply");
+    assert_eq!(
+        constraint(&mut conn, "proxy_sessions_iacs_consistency"),
+        consistency_up
+    );
+}
+
+/// The table refuses what the code must never write: a hash that is not
+/// 64 lowercase hex digits, an unknown origin, a window that ends before
+/// it starts, a revocation without a reason.
+#[test]
+fn sftp_mandate_constraints_refuse_malformed_rows() {
+    let db = ScratchDb::create("sftp_chk");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (user_id, asset_id) = seed_user_and_asset(&mut conn, "chk");
+
+    conn.batch_execute(&insert_mandate_sql(user_id, asset_id, HASH_A, ""))
+        .expect("a well-formed mandate is accepted");
+
+    let refused = |conn: &mut PgConnection, sql: String, constraint: &str| {
+        let err = conn.batch_execute(&sql).expect_err("must be refused");
+        assert!(
+            err.to_string().contains(constraint),
+            "expected {constraint}, got {err}"
+        );
+    };
+
+    for bad in [
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+    ] {
+        refused(
+            &mut conn,
+            insert_mandate_sql(user_id, asset_id, bad, ""),
+            "sftp_mandates_secret_hash_chk",
+        );
+    }
+    refused(
+        &mut conn,
+        insert_mandate_sql(
+            user_id,
+            asset_id,
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "",
+        )
+        .replace("'terminal'", "'elsewhere'"),
+        "sftp_mandates_issued_from_chk",
+    );
+    refused(
+        &mut conn,
+        insert_mandate_sql(
+            user_id,
+            asset_id,
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "",
+        )
+        .replace(
+            "NOW() + interval '15 minutes'",
+            "NOW() - interval '1 minute'",
+        ),
+        "sftp_mandates_window_chk",
+    );
+    refused(
+        &mut conn,
+        insert_mandate_sql(
+            user_id,
+            asset_id,
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "NOW()",
+        ),
+        "sftp_mandates_revocation_chk",
+    );
+    refused(
+        &mut conn,
+        insert_mandate_sql(user_id, asset_id, HASH_A, ""),
+        "sftp_mandates_secret_hash_key",
+    );
+}
+
+/// A session row names a mandate only when its type is `sftp`, and an
+/// `sftp` row passes the consistency check without IACS columns.
+#[test]
+fn sftp_session_rows_obey_the_session_constraints() {
+    let db = ScratchDb::create("sftp_sess");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (user_id, asset_id) = seed_user_and_asset(&mut conn, "sess");
+    conn.batch_execute(&insert_mandate_sql(user_id, asset_id, HASH_A, ""))
+        .expect("mandate");
+
+    let session = |session_type: &str, mandate: &str, format: &str| {
+        format!(
+            "INSERT INTO proxy_sessions \
+             (user_id, asset_id, credential_id, credential_username, session_type, status, \
+              client_ip, sftp_mandate_id, recording_format) \
+             VALUES ({user_id}, {asset_id}, 'pending', 'jdoe', '{session_type}', 'connecting', \
+                     '192.0.2.10', {mandate}, {format})"
+        )
+    };
+    let mandate = "(SELECT id FROM sftp_mandates LIMIT 1)";
+
+    conn.batch_execute(&session("sftp", mandate, "'sftp-jsonl-v1'"))
+        .expect("an sftp session with its mandate and format is accepted");
+    conn.batch_execute(&session("sftp", "NULL", "NULL"))
+        .expect("an sftp session whose mandate was deleted keeps its row");
+
+    let err = conn
+        .batch_execute(&session("ssh", mandate, "NULL"))
+        .expect_err("a shell session must not name a mandate");
+    assert!(
+        err.to_string().contains("proxy_sessions_sftp_mandate_chk"),
+        "{err}"
+    );
+    let err = conn
+        .batch_execute(&session("sftp", mandate, "'sftp-jsonl-v2'"))
+        .expect_err("an unknown journal format is refused");
+    assert!(err.to_string().contains("recording_format_enum"), "{err}");
+}
+
+/// Two writers present the same secret hash at once: exactly one row
+/// exists afterwards. The unique index, not the application, decides.
+#[test]
+fn battle_concurrent_inserts_of_one_secret_hash() {
+    let db = ScratchDb::create("sftp_battle");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (user_id, asset_id) = seed_user_and_asset(&mut conn, "battle");
+
+    const WRITERS: usize = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS));
+    let sql = insert_mandate_sql(user_id, asset_id, HASH_A, "");
+    let handles: Vec<_> = (0..WRITERS)
+        .map(|_| {
+            let mut writer = db.connect();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let sql = sql.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                writer.batch_execute(&sql).is_ok()
+            })
+        })
+        .collect();
+    let accepted = handles
+        .into_iter()
+        .map(|h| h.join().expect("writer thread"))
+        .filter(|ok| *ok)
+        .count();
+    assert_eq!(accepted, 1, "exactly one insert may win");
+
+    let rows = text_rows(
+        &mut conn,
+        "SELECT count(*)::text AS item FROM sftp_mandates",
+    );
+    assert_eq!(rows, vec!["1".to_string()]);
+}

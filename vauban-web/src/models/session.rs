@@ -415,6 +415,9 @@ pub struct ProxySession {
     pub decision_source_group_id: Option<i32>,
     /// All groups removed on MCP `suspend_group` drift (JSONB int array).
     pub decision_source_group_ids: Option<serde_json::Value>,
+    /// Mandate an `sftp` session was opened with. `None` for every other
+    /// session type (CHECK `proxy_sessions_sftp_mandate_chk`).
+    pub sftp_mandate_id: Option<i32>,
 }
 
 /// New session for insertion.
@@ -549,6 +552,7 @@ mod tests {
             decision_at: None,
             decision_source_group_id: None,
             decision_source_group_ids: None,
+            sftp_mandate_id: None,
         }
     }
 

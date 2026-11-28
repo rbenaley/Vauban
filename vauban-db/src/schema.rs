@@ -281,6 +281,30 @@ diesel::table! {
 }
 
 diesel::table! {
+    sftp_mandates (id) {
+        id -> Int4,
+        uuid -> Uuid,
+        user_id -> Int4,
+        asset_id -> Int4,
+        #[max_length = 64]
+        secret_hash -> Varchar,
+        #[max_length = 8]
+        secret_prefix -> Varchar,
+        allowed_ip -> Inet,
+        issued_at -> Timestamptz,
+        window_ends_at -> Timestamptz,
+        #[max_length = 16]
+        issued_from -> Varchar,
+        parent_session_id -> Nullable<Uuid>,
+        revoked_at -> Nullable<Timestamptz>,
+        revoked_by_id -> Nullable<Int4>,
+        #[max_length = 32]
+        revoke_reason -> Nullable<Varchar>,
+        last_used_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
     proxy_sessions (id) {
         id -> Int4,
         uuid -> Uuid,
@@ -346,6 +370,7 @@ diesel::table! {
         decision_at -> Nullable<Timestamptz>,
         decision_source_group_id -> Nullable<Int4>,
         decision_source_group_ids -> Nullable<Jsonb>,
+        sftp_mandate_id -> Nullable<Int4>,
     }
 }
 
@@ -486,6 +511,8 @@ diesel::joinable!(asset_asset_groups -> asset_groups (asset_group_id));
 diesel::joinable!(asset_asset_groups -> assets (asset_id));
 diesel::joinable!(auth_sessions -> users (user_id));
 diesel::joinable!(proxy_sessions -> assets (asset_id));
+diesel::joinable!(proxy_sessions -> sftp_mandates (sftp_mandate_id));
+diesel::joinable!(sftp_mandates -> assets (asset_id));
 diesel::joinable!(proxy_sessions -> vauban_groups (decision_source_group_id));
 diesel::joinable!(secret_access_rules -> asset_groups (asset_group_id));
 diesel::joinable!(secret_access_rules -> secret_groups (secret_group_id));
@@ -513,6 +540,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     secret_access_rules,
     secret_groups,
     secret_secret_groups,
+    sftp_mandates,
     user_groups,
     users,
     vauban_groups,
