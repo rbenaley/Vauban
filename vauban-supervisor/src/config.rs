@@ -2740,11 +2740,22 @@ mod tests {
 
     #[test]
     fn test_service_env_vars_proxy_ssh() {
-        let config = test_config();
+        // With the SFTP listener off, the proxy receives one variable.
+        let config = load_default_toml_only();
         let vars = config.service_env_vars("proxy_ssh");
         assert_eq!(vars.len(), 1);
         assert_eq!(vars[0].0, "VAUBAN_RECORDING_ENABLED");
         assert_eq!(vars[0].1, "true");
+        // development.toml turns the listener on: the proxy also learns
+        // how many connections one mandate may hold.
+        let dev = test_config();
+        assert!(dev.ssh.sftp.enabled);
+        let vars = dev.service_env_vars("proxy_ssh");
+        assert_eq!(vars[0].0, "VAUBAN_RECORDING_ENABLED");
+        assert!(
+            vars.iter()
+                .any(|(k, _)| k == "VAUBAN_SFTP_MAX_CONNECTIONS_PER_MANDATE")
+        );
     }
 
     #[test]
@@ -3011,7 +3022,7 @@ mod tests {
     }
 
     const LOCAL_SFTP_ON: &str = "[ssh.sftp]\nenabled = true\nbind_addr = \"127.0.0.1:2222\"\n\
-        advertised_host = \"localhost\"\nhost_key_path = \"certs/sftp_host_ed25519\"\n";
+        advertised_host = \"override.example.com\"\nhost_key_path = \"certs/sftp_host_ed25519\"\n";
 
     /// `local.toml` is the third development layer, as for vauban-web:
     /// a personal override must reach the supervisor too.
@@ -3020,17 +3031,17 @@ mod tests {
         let dir = layered_dir("local-dev", Some(LOCAL_SFTP_ON));
         let layered =
             SupervisorConfig::load_layers(&dir, Environment::Development, true).expect("load");
-        assert!(layered.ssh.sftp.enabled);
-        assert_eq!(layered.ssh.sftp.advertised_host, "localhost");
+        assert_eq!(layered.ssh.sftp.advertised_host, "override.example.com");
+        assert_eq!(layered.ssh.sftp.bind_addr, "127.0.0.1:2222");
         // The explicit loader reads the versioned files only.
         let versioned =
             SupervisorConfig::load_from_dir_with_env(&dir, Environment::Development).expect("load");
-        assert!(!versioned.ssh.sftp.enabled);
+        assert_eq!(versioned.ssh.sftp.advertised_host, "localhost");
         // Absent, nothing changes.
         let bare = layered_dir("local-absent", None);
         let config =
             SupervisorConfig::load_layers(&bare, Environment::Development, true).expect("load");
-        assert!(!config.ssh.sftp.enabled);
+        assert_eq!(config.ssh.sftp.advertised_host, "localhost");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
     }
@@ -3048,7 +3059,9 @@ mod tests {
 
     #[test]
     fn sftp_env_reaches_the_ssh_proxy_only_when_enabled() {
-        let mut config = test_config();
+        // default.toml and vauban.conf ship with the listener off;
+        // development.toml turns it on for local trials.
+        let mut config = load_default_toml_only();
         assert!(
             !config.ssh.sftp.enabled,
             "shipped configuration keeps SFTP off"
