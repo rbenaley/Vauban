@@ -370,7 +370,9 @@ mod tests {
         assert!(result.is_ok(), "ActiveListStatsWidget should render");
 
         let html = unwrap_ok!(result);
-        assert!(html.contains("Active Sessions"));
+        // Short label: "Active Sessions" was cut in the tile.
+        assert!(html.contains(">Connected<"));
+        assert!(!html.contains("Active Sessions"));
         assert!(html.contains("1")); // 1 session
     }
 
