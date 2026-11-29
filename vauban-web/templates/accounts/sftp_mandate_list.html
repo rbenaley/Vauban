@@ -1,26 +1,28 @@
 {% extends "base.html" %}
 
-{% block title %}SFTP access - {{ vauban.brand_name }}{% endblock %}
+{% block title %}SFTP Access - {{ vauban.brand_name }}{% endblock %}
 
 {% block content %}
 <div class="space-y-6" hx-ext="ws" ws-connect="/ws/notifications">
     <div class="md:flex md:items-center md:justify-between">
         <div class="min-w-0 flex-1">
             <h2 class="text-xl font-bold leading-7 text-gray-900 dark:text-white sm:truncate sm:text-2xl lg:text-3xl sm:tracking-tight">
-                SFTP access
+                SFTP Access
             </h2>
             <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                One-time secrets issued for your own SFTP client. A secret opens a connection for
-                {{ window_minutes }} minute{% if window_minutes != 1 %}s{% endif %} after it is issued;
-                a connection already open continues within the session duration of the access rule.
-            </p>
-            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                To get a new one, use the <strong>SFTP</strong> button of an SSH asset in
-                <a href="/assets" class="underline">Assets</a>, or from an open SSH terminal.
+                One-time passwords for your own SFTP client
             </p>
         </div>
         <div class="mt-4 flex flex-col items-stretch sm:items-end md:ml-4 md:mt-0">
-            <p class="text-xs font-mono text-gray-400 dark:text-gray-500 text-center sm:text-right">{{ vauban.version }}</p>
+            <a href="/assets"
+               data-testid="sftp-get-access"
+               class="inline-flex items-center justify-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 dark:focus:ring-offset-gray-900">
+                <svg class="-ml-1 mr-2 h-5 w-5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path fill-rule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clip-rule="evenodd" />
+                </svg>
+                Get SFTP Access
+            </a>
+            <p class="mt-1.5 text-xs font-mono text-gray-400 dark:text-gray-500 text-center sm:text-right">{{ vauban.version }}</p>
         </div>
     </div>
 
@@ -30,19 +32,33 @@
     <div id="sftp-mandates-refresh" class="hidden"></div>
 
     <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
+        {% if show_all %}
         <div class="px-3 py-3 sm:px-4 lg:px-6 border-b border-gray-200 dark:border-gray-700">
-            <h3 class="text-sm font-semibold text-gray-900 dark:text-white">My SFTP access</h3>
+            <h3 class="text-sm font-medium text-gray-900 dark:text-white">My SFTP access</h3>
         </div>
+        {% endif %}
         <div class="overflow-x-auto">
             <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
                 <thead class="bg-gray-50 dark:bg-gray-900">
                     <tr>
-                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Asset</th>
-                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Issued</th>
-                        <th scope="col" class="hidden sm:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Connect before</th>
-                        <th scope="col" class="hidden lg:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Last used</th>
-                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">State</th>
-                        <th scope="col" class="relative px-3 py-3 sm:px-4 lg:px-6"><span class="sr-only">Actions</span></th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Asset
+                        </th>
+                        <th scope="col" class="hidden sm:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Password
+                        </th>
+                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Connect before
+                        </th>
+                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Last used
+                        </th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            State
+                        </th>
+                        <th scope="col" class="relative px-3 py-3 sm:px-4 lg:px-6">
+                            <span class="sr-only">Actions</span>
+                        </th>
                     </tr>
                 </thead>
                 <tbody id="sftp-mandates-body"
@@ -60,19 +76,34 @@
     <div id="sftp-mandates-all-refresh" class="hidden"></div>
     <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
         <div class="px-3 py-3 sm:px-4 lg:px-6 border-b border-gray-200 dark:border-gray-700">
-            <h3 class="text-sm font-semibold text-gray-900 dark:text-white">All SFTP access (supervision)</h3>
+            <h3 class="text-sm font-medium text-gray-900 dark:text-white">All SFTP access (supervision)</h3>
+            <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">Every user. Revoking an access closes the connections opened with it.</p>
         </div>
         <div class="overflow-x-auto">
             <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
                 <thead class="bg-gray-50 dark:bg-gray-900">
                     <tr>
-                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Asset</th>
-                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">User</th>
-                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Issued</th>
-                        <th scope="col" class="hidden sm:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Connect before</th>
-                        <th scope="col" class="hidden lg:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Last used</th>
-                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">State</th>
-                        <th scope="col" class="relative px-3 py-3 sm:px-4 lg:px-6"><span class="sr-only">Actions</span></th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Asset
+                        </th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            User
+                        </th>
+                        <th scope="col" class="hidden sm:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Password
+                        </th>
+                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Connect before
+                        </th>
+                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Last used
+                        </th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            State
+                        </th>
+                        <th scope="col" class="relative px-3 py-3 sm:px-4 lg:px-6">
+                            <span class="sr-only">Actions</span>
+                        </th>
                     </tr>
                 </thead>
                 <tbody id="sftp-mandates-all-body"
@@ -86,5 +117,27 @@
         </div>
     </div>
     {% endif %}
+
+    <div class="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4">
+        <div class="flex">
+            <div class="flex-shrink-0">
+                <svg class="h-5 w-5 text-blue-400" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clip-rule="evenodd" />
+                </svg>
+            </div>
+            <div class="ml-3">
+                <h3 class="text-sm font-medium text-blue-800 dark:text-blue-200">How SFTP Access Works</h3>
+                <div class="mt-2 text-sm text-blue-700 dark:text-blue-300">
+                    <ul class="list-disc pl-5 space-y-1">
+                        <li>To get one, use the <strong>SFTP</strong> button of an SSH asset in <a href="/assets" class="underline">Assets</a>, or of an open SSH terminal. A code from your authenticator app is asked every time.</li>
+                        <li>The password is shown once. Paste it into your SFTP client with the user name <code class="font-mono">vauban</code>.</li>
+                        <li>It opens connections for {{ window_minutes }} minute{% if window_minutes != 1 %}s{% endif %}, from the computer that asked for it. A connection already open continues until your access to the asset ends.</li>
+                        <li>One access holds {{ max_connections }} connection{% if max_connections != 1 %}s{% endif %} at a time. A new access to the same asset replaces the previous password.</li>
+                        <li>Revoke an access you no longer need, or whose password went where it should not: its connections are closed at once.</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </div>
 </div>
 {% endblock %}

@@ -24,6 +24,8 @@ pub struct SftpMandateListTemplate {
     pub header_user: Option<crate::templates::base::UserContext>,
     /// Length of the opening window of a mandate, in minutes.
     pub window_minutes: u32,
+    /// Connections one mandate may hold open at once.
+    pub max_connections: u32,
     /// Whether the supervision table is shown (`sessions:supervise`).
     pub show_all: bool,
 }
@@ -85,6 +87,65 @@ mod tests {
         }
         .render()
         .expect("rows render")
+    }
+
+    fn page(show_all: bool) -> String {
+        let (title, user, vauban, messages, language_code, sidebar_content, header_user) =
+            crate::templates::base::BaseTemplate::new(
+                "SFTP Access".to_string(),
+                None,
+                chrono_tz::Tz::UTC,
+            )
+            .into_fields();
+        SftpMandateListTemplate {
+            title,
+            user,
+            vauban,
+            messages,
+            language_code,
+            sidebar_content,
+            header_user,
+            window_minutes: 15,
+            max_connections: 2,
+            show_all,
+        }
+        .render()
+        .expect("page render")
+    }
+
+    /// The page tells the user how SFTP access works, with the limits
+    /// of this instance, and where to get one.
+    #[test]
+    fn page_explains_how_sftp_access_works() {
+        let html = page(false);
+        assert!(html.contains("How SFTP Access Works"));
+        assert!(html.contains("for 15 minutes"));
+        assert!(html.contains("holds 2 connections"));
+        assert!(html.contains("The password is shown once"));
+        assert!(html.contains("data-testid=\"sftp-get-access\""));
+        assert!(html.contains("href=\"/assets\""));
+        // The table loads its rows itself and reloads on a signal.
+        assert!(html.contains("id=\"sftp-mandates-body\""));
+        assert!(html.contains("id=\"sftp-mandates-refresh\""));
+        assert!(!html.contains("sftp-mandates-all-body"));
+    }
+
+    #[test]
+    fn supervision_table_is_for_supervisors_only() {
+        let html = page(true);
+        assert!(html.contains("All SFTP access (supervision)"));
+        assert!(html.contains("id=\"sftp-mandates-all-body\""));
+        assert!(html.contains("My SFTP access"));
+    }
+
+    #[test]
+    fn a_mandate_that_can_do_nothing_more_says_so_instead_of_revoke() {
+        let mut ended = row();
+        ended.window_ends_at = Utc::now() - chrono::Duration::minutes(1);
+        let html = render(vec![ended], false);
+        assert!(html.contains("Window closed"));
+        assert!(html.contains(">Ended<"));
+        assert!(!html.contains("/revoke"));
     }
 
     #[test]

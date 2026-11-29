@@ -293,6 +293,7 @@ pub async fn sftp_mandates_page(
         sidebar_content,
         header_user,
         window_minutes: state.config.ssh.sftp.max_mandate_minutes,
+        max_connections: state.config.ssh.sftp.max_connections_per_mandate,
         show_all: perms.sessions_supervise,
     };
     let html = template
