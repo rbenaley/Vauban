@@ -898,6 +898,69 @@ async fn attack_supervision_view_without_permission_is_rejected() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// The page lists what can still be used or revoked, nothing else: an
+/// open access, and one whose window closed while it still holds a
+/// connection. A closed or a revoked one is history; it stays in the
+/// database and is not shown, in the user's list or in supervision.
+#[tokio::test]
+#[serial]
+async fn only_usable_mandates_are_listed() {
+    use vauban_web::schema::{proxy_sessions as ps, sftp_mandates as m};
+    let app = TestApp::spawn_sftp().await;
+    let mut conn = app.get_conn().await;
+    let open = Fixture::new(&mut conn, app, "sftp_lu_open", &["sftp"]).await;
+    let closed = Fixture::new(&mut conn, app, "sftp_lu_closed", &["sftp"]).await;
+    let holding = Fixture::new(&mut conn, app, "sftp_lu_hold", &["sftp"]).await;
+    let revoked = Fixture::new(&mut conn, app, "sftp_lu_rev", &["sftp"]).await;
+
+    let open_id = open.mandate(app).await;
+    let closed_id = closed.mandate(app).await;
+    let holding_id = holding.mandate(app).await;
+    let revoked_id = revoked.mandate(app).await;
+
+    let (row_id, _) = connecting_session(&mut conn, &holding, holding_id).await;
+    diesel::update(ps::table.filter(ps::id.eq(row_id)))
+        .set(ps::status.eq("active"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let past = chrono::Utc::now() - chrono::Duration::minutes(5);
+    diesel::update(m::table.filter(m::uuid.eq_any([closed_id, holding_id])))
+        .set((
+            m::issued_at.eq(past - chrono::Duration::minutes(10)),
+            m::window_ends_at.eq(past),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        post_revoke(app, &revoked.user, revoked_id).await,
+        StatusCode::NO_CONTENT
+    );
+
+    let shown = |html: &str, id: Uuid| html.contains(&format!("sftp-mandate-{id}"));
+    assert!(shown(&rows(app, &open.user, false).await.text(), open_id));
+    assert!(!shown(
+        &rows(app, &closed.user, false).await.text(),
+        closed_id
+    ));
+    assert!(!shown(
+        &rows(app, &revoked.user, false).await.text(),
+        revoked_id
+    ));
+    let still = rows(app, &holding.user, false).await.text();
+    assert!(shown(&still, holding_id), "it still holds a connection");
+    assert!(still.contains("1 open connection"));
+    assert!(still.contains(&format!("/accounts/sftp-mandates/{holding_id}/revoke")));
+
+    // Nothing was deleted: the four rows are in the database.
+    for f in [&open, &closed, &holding, &revoked] {
+        assert_eq!(mandates_of(&mut conn, f.user.user.id).await.len(), 1);
+    }
+
+    test_db::cleanup(&mut conn).await;
+}
+
 #[tokio::test]
 #[serial]
 async fn owner_revokes_and_the_proxy_is_told() {
@@ -930,10 +993,10 @@ async fn owner_revokes_and_the_proxy_is_told() {
     let again = mandates_of(&mut conn, f.user.user.id).await;
     assert_eq!(again[0].5, revoked_at);
     assert_eq!(again[0].6.as_deref(), Some("owner"));
-    // The row no longer offers to revoke.
+    // A revoked access leaves the page: only its database row remains.
     let own = rows(app, &f.user, false).await.text();
-    assert!(own.contains("Revoked"));
-    assert!(!own.contains(&format!("/accounts/sftp-mandates/{mandate}/revoke")));
+    assert!(!own.contains(&format!("sftp-mandate-{mandate}")));
+    assert!(own.contains("No open SFTP access"));
 
     test_db::cleanup(&mut conn).await;
 }

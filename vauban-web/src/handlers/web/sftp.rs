@@ -349,7 +349,9 @@ pub async fn sftp_mandate_rows(
             .map_err(|_| AppError::NotFound("Not found".to_string()))?;
         Scope::Owner(user_id)
     };
-    let mandates = sftp_mandate::list(&mut conn, scope).await;
+    // Only what can still be used or revoked. History stays in the
+    // database; listing it would bury the rows that matter.
+    let mandates = sftp_mandate::list_usable(&mut conn, scope).await;
     let html = SftpMandateRowsTemplate {
         mandates,
         show_owner: all,

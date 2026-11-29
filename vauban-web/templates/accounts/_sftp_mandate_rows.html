@@ -9,9 +9,9 @@
             <svg class="mx-auto h-12 w-12 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" />
             </svg>
-            <h3 class="mt-2 text-sm font-medium text-gray-900 dark:text-white">No SFTP access yet.</h3>
+            <h3 class="mt-2 text-sm font-medium text-gray-900 dark:text-white">No open SFTP access</h3>
             <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                {% if show_owner %}No user has asked for SFTP access.{% else %}Use the SFTP button of an SSH asset to transfer files with your own client.{% endif %}
+                {% if show_owner %}No user holds an SFTP access that can still be used.{% else %}Use the SFTP button of an SSH asset to transfer files with your own client.{% endif %}
             </p>
         </div>
     </td>

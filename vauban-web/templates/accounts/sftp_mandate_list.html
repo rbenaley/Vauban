@@ -134,6 +134,7 @@
                         <li>It opens connections for {{ window_minutes }} minute{% if window_minutes != 1 %}s{% endif %}, from the computer that asked for it. A connection already open continues until your access to the asset ends.</li>
                         <li>One access holds {{ max_connections }} connection{% if max_connections != 1 %}s{% endif %} at a time. A new access to the same asset replaces the previous password.</li>
                         <li>Revoke an access you no longer need, or whose password went where it should not: its connections are closed at once.</li>
+                        <li>Only an access that can still be used is listed. One that expired or was revoked leaves this page.</li>
                     </ul>
                 </div>
             </div>

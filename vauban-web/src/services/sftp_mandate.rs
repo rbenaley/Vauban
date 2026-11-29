@@ -658,8 +658,22 @@ pub enum Scope {
     One(Uuid),
 }
 
-/// Load mandates for a list, newest first.
+/// Load mandates for a list, newest first: every one, whatever its
+/// state.
 pub async fn list(conn: &mut Conn, scope: Scope) -> Vec<MandateRow> {
+    load_mandates(conn, scope, false).await
+}
+
+/// Load the mandates the SFTP access page shows: those that can still
+/// do something. A mandate is usable while it is not revoked and
+/// either its opening window is open or a connection it opened is still
+/// open. The rest is history: it stays in the database and is not
+/// listed, so the page does not fill up with rows nobody can act on.
+pub async fn list_usable(conn: &mut Conn, scope: Scope) -> Vec<MandateRow> {
+    load_mandates(conn, scope, true).await
+}
+
+async fn load_mandates(conn: &mut Conn, scope: Scope, usable_only: bool) -> Vec<MandateRow> {
     use crate::schema::{assets, proxy_sessions, sftp_mandates as m, users};
 
     let mut query = m::table
@@ -689,6 +703,17 @@ pub async fn list(conn: &mut Conn, scope: Scope) -> Vec<MandateRow> {
         Scope::All => query,
         Scope::One(uuid) => query.filter(m::uuid.eq(uuid)),
     };
+    if usable_only {
+        let holding_a_connection = proxy_sessions::table
+            .filter(proxy_sessions::sftp_mandate_id.is_not_null())
+            .filter(proxy_sessions::status.eq_any(["connecting", "active"]))
+            .select(proxy_sessions::sftp_mandate_id.assume_not_null());
+        query = query.filter(m::revoked_at.is_null()).filter(
+            m::window_ends_at
+                .gt(Utc::now())
+                .or(m::id.eq_any(holding_a_connection)),
+        );
+    }
     let rows: Vec<MandateTuple> = match query.load(conn).await {
         Ok(rows) => rows,
         Err(e) => {

@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn empty_list_says_so() {
-        assert!(render(Vec::new(), false).contains("No SFTP access yet."));
+        assert!(render(Vec::new(), false).contains("No open SFTP access"));
     }
 
     #[test]
