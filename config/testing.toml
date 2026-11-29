@@ -69,6 +69,26 @@ memory_size_kb = 1024
 iterations = 1
 parallelism = 1
 
+# SFTP listener for native clients. Off here: the tests that need it
+# build their own application with the listener on. This file has no
+# [rdp] section; the block sits where vauban.conf has it, before [mcp].
+[ssh.sftp]
+enabled = false
+# Address the listener binds, "ip:port". Bound by the supervisor before
+# privileges are dropped, so a port under 1024 is possible.
+bind_addr = "0.0.0.0:2222"
+# Host name or address shown to users with the mandate. It is the one
+# they give to their SFTP client.
+advertised_host = "bastion.example.com"
+# Ed25519 host key of the listener, created on first start (mode 0600).
+# Its fingerprint is shown with the mandate.
+host_key_path = "vauban-proxy-ssh/certs/sftp_host_ed25519"
+# Minutes during which a mandate can open a connection. An open
+# connection lives as long as a terminal session would. 1 to 1440.
+max_mandate_minutes = 15
+# Connections one mandate may hold open at once. 1 to 16.
+max_connections_per_mandate = 2
+
 # MCP leaf is opt-in in production. The integration suite turns it on
 # so hop 1 / HITL / access pages are reachable. Loopback targets stay
 # refused; there is no demo upstream URL.
