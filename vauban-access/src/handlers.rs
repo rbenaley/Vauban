@@ -249,19 +249,58 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             AccessResponse::SessionTokenDenied
         }
 
-        // SFTP mandates: not implemented yet. Every verb fails closed.
-        // The proxy verbs answer the bare refusal the proxy expects; the
-        // web verbs answer a denial with a closed code.
-        AccessRequest::IssueSftpMandate { .. } => AccessResponse::SftpMandateDenied {
-            reason: shared::messages::SftpMandateDenial::Internal,
-        },
-        AccessRequest::ResolveSftpMandate { .. } => AccessResponse::SftpMandateRefused,
-        AccessRequest::RevokeSftpMandate { .. } => {
-            AccessResponse::SftpMandateRevoked { revoked: false }
+        // SFTP mandates. `ResolveSftpMandate` needs the token key: the
+        // main loop routes it to `sftp_mandate::handle_resolve`. Reaching
+        // this arm means the routing dropped the variant; refuse.
+        AccessRequest::IssueSftpMandate {
+            user_uuid,
+            asset_uuid,
+            secret_hash,
+            secret_prefix,
+            client_ip,
+            issued_from,
+            parent_session_id,
+        } => {
+            crate::sftp_mandate::handle_issue(
+                &mut conn,
+                crate::sftp_mandate::IssueParams {
+                    user_uuid: &user_uuid,
+                    asset_uuid: &asset_uuid,
+                    secret_hash,
+                    secret_prefix: &secret_prefix,
+                    client_ip: &client_ip,
+                    issued_from,
+                    parent_session_id: parent_session_id.as_deref(),
+                },
+                Utc::now(),
+                crate::sftp_mandate::max_mandate_minutes(),
+            )
+            .await
         }
-        AccessRequest::ListSftpMandateAddresses => AccessResponse::SftpMandateAddresses {
-            entries: Vec::new(),
-        },
+        AccessRequest::ResolveSftpMandate { .. } => {
+            warn!(
+                "ResolveSftpMandate reached handle_access_request dispatch; \
+                 routing bug in vauban-access main loop. Fail-closed refusal."
+            );
+            AccessResponse::SftpMandateRefused
+        }
+        AccessRequest::RevokeSftpMandate {
+            mandate_uuid,
+            revoked_by_uuid,
+            reason,
+        } => {
+            crate::sftp_mandate::handle_revoke(
+                &mut conn,
+                &mandate_uuid,
+                &revoked_by_uuid,
+                &reason,
+                Utc::now(),
+            )
+            .await
+        }
+        AccessRequest::ListSftpMandateAddresses => {
+            crate::sftp_mandate::handle_list_addresses(&mut conn, Utc::now()).await
+        }
 
         AccessRequest::CheckApprovalEligibility {
             actor_user_uuid,
@@ -1589,7 +1628,7 @@ async fn handle_check_access_multi(
 /// so the proxy can treat the response as a clean denial without having to
 /// distinguish "policy says no" from "infrastructure error". The diagnostic
 /// detail still surfaces in logs at `warn` level.
-async fn handle_check_access_by_uuid(
+pub(crate) async fn handle_check_access_by_uuid(
     conn: &mut DbConnection,
     user_uuid: &str,
     asset_uuid: &str,

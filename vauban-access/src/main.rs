@@ -637,6 +637,28 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                             AccessResponse::SessionTokenDenied
                         }
                     },
+                    // SECURITY: ResolveSftpMandate mints a session token
+                    // for the connection it accepts; it needs the MAC
+                    // key. Without the key the answer is the fieldless
+                    // refusal (fail-closed).
+                    AccessRequest::ResolveSftpMandate {
+                        secret_hash,
+                        peer_ip,
+                    } => match &state.session_token_key {
+                        Some(key) => rt.block_on(vauban_access::sftp_mandate::handle_resolve(
+                            pool,
+                            key,
+                            secret_hash,
+                            &peer_ip,
+                        )),
+                        None => {
+                            warn!(
+                                "ResolveSftpMandate request received but no \
+                                 MAC key loaded; fail-closed refusal"
+                            );
+                            AccessResponse::SftpMandateRefused
+                        }
+                    },
                     other => rt.block_on(handlers::handle_access_request(pool, other)),
                 },
                 _ => {

@@ -51,6 +51,22 @@ pub const JOURNAL_FILE_NAME: &str = "session.sftp.jsonl";
 /// Value of `proxy_sessions.recording_format` for an SFTP journal.
 pub const RECORDING_FORMAT: &str = "sftp-jsonl-v1";
 
+/// `sftp_mandates.revoke_reason`: the owner revoked the mandate.
+pub const REVOKE_REASON_OWNER: &str = "owner";
+/// `sftp_mandates.revoke_reason`: a holder of `sessions:supervise` did.
+pub const REVOKE_REASON_SUPERVISOR: &str = "supervisor";
+/// `sftp_mandates.revoke_reason`: a newer mandate for the same user and
+/// asset replaced it. Written by vauban-access only, never requested.
+pub const REVOKE_REASON_SUPERSEDED: &str = "superseded";
+
+/// The reasons a caller may give when it revokes a mandate.
+///
+/// `superseded` is absent on purpose: vauban-access writes it itself
+/// when a new mandate replaces the previous one.
+pub fn is_requestable_revoke_reason(reason: &str) -> bool {
+    reason == REVOKE_REASON_OWNER || reason == REVOKE_REASON_SUPERVISOR
+}
+
 /// Bounds of the listener and of the SFTP decoder.
 ///
 /// They are constants of the code, not configuration: a bound that an

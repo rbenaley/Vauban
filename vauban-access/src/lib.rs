@@ -23,6 +23,7 @@ pub mod mcp_pdp;
 pub mod mcp_rule_tools;
 pub mod peer_authz;
 pub mod secrets;
+pub mod sftp_mandate;
 pub mod virtual_group;
 pub mod virtual_secret_group;
 pub use vauban_db::schema;
