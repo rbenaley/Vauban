@@ -29,7 +29,7 @@ vauban-access/        # Access control, groups, and instance-level authorization
 vauban-vault/         # Secrets management, encryption/decryption service
 vauban-audit/         # Audit logging, session recording
 vauban-mailer/        # Sealed SMTP outbox drainer (Capsicum leaf)
-vauban-proxy-ssh/     # SSH protocol proxy (russh)
+vauban-proxy-ssh/     # SSH protocol proxy (russh): web terminal and SFTP listener
 vauban-proxy-rdp/     # RDP protocol proxy (IronRDP, H.264 encoding)
 vauban-proxy-iacs/    # Industrial Automation and Control Systems (IACS) protocols proxy
 vauban-proxy-mcp/     # Model Context Protocol (MCP) protocol proxy
@@ -48,7 +48,11 @@ docs/                 # Technical architecture documentation
   role invariants and per-session access checks
 - **Asset Management**: SSH, RDP, and IACS assets with admin/user URL zones
 - **Session Management**: Track, record, and monitor proxy sessions (SSH asciicast,
-  RDP fMP4, IACS PCAP bundles)
+  RDP fMP4, IACS PCAP bundles, SFTP request journals)
+- **SFTP for Native Clients**: FileZilla, WinSCP, or OpenSSH `sftp` reach an SSH
+  asset through Vauban with a one-time mandate issued after a TOTP code; no asset
+  credential leaves the bastion, and every request is journaled with a BLAKE3
+  hash of the files transferred
 - **IACS Tunnel**: EWS-facing SSH local-forward proxy with protocol-aware Inspect
   Capture for industrial recordings
 - **MCP Proxy**: Agent tool-call proxy with a frozen allow-list, Mission Seal (a
@@ -89,18 +93,19 @@ Detailed technical architecture documents are available in [`docs/technical/`](d
 
 | Document | Description |
 |----------|-------------|
-| [Privilege Separation Architecture](docs/technical/Vauban_Privsep_Architecture_EN(1.3).md) | Process model, IPC protocol, Capsicum sandboxing, supervisor design |
+| [Privilege Separation Architecture](docs/technical/Vauban_Privsep_Architecture_EN(1.4).md) | Process model, IPC protocol, Capsicum sandboxing, supervisor design, inherited listeners (IACS, SFTP) |
 | [Vault Architecture](docs/technical/Vauban_Vault_Architecture_EN(1.2).md) | Cryptographic design, key management, threat model, Vault Secrets (org secrets manager, M2M API, asset provenance) |
 | [RDP Session Architecture](docs/technical/Vauban_RDP_Architecture_EN(1.0).md) | H.264 encoding, WebCodecs decoding, dynamic resolution, input pipeline |
 | [OpenH264 AVX2 Optimizations](docs/technical/Vauban_OpenH264_AVX2_Optimizations_EN(1.1).md) | AVX2 build flag and custom assembly for SAD and intra prediction, with measured encoder gains |
 | [ACME TLS Certificate Architecture](docs/technical/Vauban_ACME_TLS_Architecture_EN(1.0).md) | Automatic certificate renewal, TLS-ALPN-01, zero-downtime rotation |
-| [Session Recording Architecture](docs/technical/Vauban_Recording_Architecture_EN(1.9).md) | RDP segmented fMP4 + SSH asciicast v2 + IACS PCAP bundle (`pcap-bundle`) with synthetic L3/L4 (Wireshark-compatible); IACS gzip+BLAKE3 in audit; input redaction, DASH/asciinema playback, ZIP download |
-| [IAM Architecture](docs/technical/Vauban_IAM_Architecture_EN(1.1).md) | Three-layer authorization (Casbin / `PermissionContext`, role invariants, session access), Argon2id auth service, JIT approval audit & separation of duties |
+| [Session Recording Architecture](docs/technical/Vauban_Recording_Architecture_EN(1.10).md) | RDP segmented fMP4 + SSH asciicast v2 + SFTP request journal (`sftp-jsonl-v1`) + IACS PCAP bundle (`pcap-bundle`) with synthetic L3/L4 (Wireshark-compatible); IACS gzip+BLAKE3 in audit; input redaction, DASH/asciinema playback, ZIP download |
+| [IAM Architecture](docs/technical/Vauban_IAM_Architecture_EN(1.2).md) | Three-layer authorization (Casbin / `PermissionContext`, role invariants, session access), Argon2id auth service, JIT approval audit & separation of duties, `sftp` protocol and SFTP mandates |
 | [LDAPS Auth Architecture](docs/technical/Vauban_LDAPS_Auth_Architecture_EN(1.1).md) | Directory-backed login, LDAPS bind via vauban-auth, JIT provisioning, User Group aggregation (`resolve` / `static` / `match` mapping file), anti-downgrade |
 | [AccessGuard Architecture](docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md) | Shared `shared::access_guard` defense-in-depth RBAC re-check gate (fail-closed, 10s timeout, RAII pending-map) |
 | [IACS Proxy Architecture](docs/technical/Vauban_IACS_Proxy_Architecture_EN(1.1).md) | EWS-facing russh sshd, per-asset target resolution, Capsicum-aware FD passing (listener + Ed25519 host key), anti-SSRF supervisor broker, BLAKE3 session-token gate, boot Snapshot resync |
 | [IACS Inspect Capture](docs/technical/Vauban_IACS_Inspect_Capture_EN(1.1).md) | Admin-only inline PCAP analyzer for IACS recordings: industrial-protocol-aware dissectors (Modbus/TCP, IEC-104, OPC-UA, PROFINET, passthrough), bounded TCP reassembly, tree<->hex bidirectional highlight, server-rendered HTMX + Tailwind, no inline JavaScript |
 | [MCP Architecture](docs/technical/Vauban_MCP_Architecture_EN(1.0).md) | Fourth asset type: `vauban-proxy-mcp` L7 JSON-RPC PEP (POST `/mcp`), frozen allow-list, Mission Seal CheckStep, JSONL recording, supervisor-brokered upstream TCP |
+| [SFTP Architecture](docs/technical/Vauban_SFTP_Architecture_EN(1.0).md) | SFTP for native clients (FileZilla, WinSCP, OpenSSH): SSH listener in `vauban-proxy-ssh` limited to the `sftp` subsystem, one-time mandate issued after TOTP, `sftp` access-rule protocol, supervisor-brokered second hop, per-request journal with BLAKE3 content hashes |
 
 ## Security Model
 

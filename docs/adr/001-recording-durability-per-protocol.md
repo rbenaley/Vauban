@@ -1,9 +1,9 @@
 # ADR 001: Recording durability per protocol
 
-**Status:** Accepted (amended 2026-07-24)  
+**Status:** Accepted (amended 2026-11-29)  
 **Date:** 2026-07-21  
-**Amended:** 2026-07-24 (proxy-owned SSH/RDP FDs)  
-**Related:** [Recording Architecture 1.9](../technical/Vauban_Recording_Architecture_EN(1.9).md)
+**Amended:** 2026-07-24 (proxy-owned SSH/RDP FDs), 2026-11-29 (SFTP journal)  
+**Related:** [Recording Architecture 1.10](../technical/Vauban_Recording_Architecture_EN(1.10).md)
 
 ## Context
 
@@ -43,10 +43,21 @@ ack-blocking the PTY / RDP stream.
 5. Before sharding `vauban-audit`, treat IACS `rate(ack_timeouts) > 0`
    or sustained high `ack_wait_ms_max` as capacity alerts.
 
+6. **SFTP** (`sftp-jsonl-v1`, amendment of 2026-11-29) writes its
+   journal on a supervisor-brokered FD owned by the proxy, like SSH,
+   and syncs it once per second and at every `SSH_FXP_CLOSE` line.
+   Unlike SSH, a failed write or sync is **fail-stop**: the proxy
+   closes the connection with the cause `journal_lost`. A terminal
+   that keeps working with an incomplete recording is degraded
+   evidence of a session a human watched; a file transfer that keeps
+   working without its journal is unrecorded access. There is no
+   interactive UX to protect, so the IACS posture applies without
+   its ack round-trip.
+
 ## Consequences
 
 - Protocol-dependent durability remains intentional: IACS ack-block vs
-  SSH/RDP local FD write.
+  SSH/RDP local FD write vs SFTP local FD write with fail-stop.
 - Forensic completeness for SSH/RDP no longer depends on audit IPC
   queue depth; loss requires real I/O or broker failure.
 - Shared plumbing: `shared::recording_fd` (also used by audit for

@@ -6,7 +6,7 @@ doc-family only).
 
 | ADR | Title | Status |
 |-----|-------|--------|
-| [001](001-recording-durability-per-protocol.md) | Recording durability per protocol | Accepted (amended 2026-07-24) |
+| [001](001-recording-durability-per-protocol.md) | Recording durability per protocol | Accepted (amended 2026-11-29) |
 | [002](002-single-appliance-ha-posture.md) | Single-appliance scope and HA posture | Accepted |
 | [003](003-local-first-recording-storage.md) | Local-first recording storage | Accepted |
 | [004](004-flat-message-enum.md) | Retain flat IPC `Message` enum | Accepted |
@@ -16,3 +16,4 @@ doc-family only).
 | [008](008-ldaps-mapping-file-dsl.md) | LDAPS mapping file (`resolve` / `static` / `match`) | Accepted (amended 2026-08-22) |
 | [009](009-mcp-no-oauth-for-now.md) | MCP hop 2 keeps the Vauban visit ticket (no MCP OAuth for now) | Accepted |
 | [010](010-mcp-upstream-spki-pin.md) | MCP upstream TLS is pinned to the asset SPKI | Accepted |
+| [011](011-sftp-mandate.md) | SFTP access is carried by a short-lived bearer mandate | Accepted |
