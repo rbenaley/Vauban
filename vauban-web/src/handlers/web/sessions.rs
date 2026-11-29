@@ -845,6 +845,11 @@ pub async fn recording_play(
         r_commands_count,
     ) = recording_row;
 
+    // An SFTP session has no player: its recording is a journal.
+    if r_session_type == "sftp" {
+        return Redirect::to(&format!("/sessions/recordings/{}/journal", r_uuid)).into_response();
+    }
+
     // Calculate duration
     let duration = match (r_connected_at, r_disconnected_at) {
         (Some(start), Some(end)) => {
@@ -3806,7 +3811,11 @@ pub async fn recording_detail(
         rejection_reason,
         integrity,
         corrupt_integrity,
-        play_url: format!("/sessions/recordings/{}/play", session_id),
+        play_url: if s_type == SessionType::Sftp {
+            format!("/sessions/recordings/{}/journal", session_uuid_str)
+        } else {
+            format!("/sessions/recordings/{}/play", session_id)
+        },
         download_url: format!("/sessions/recordings/{}/download", session_uuid_str),
         back_url: "/sessions/recordings".to_string(),
         list_url: "/sessions/recordings".to_string(),

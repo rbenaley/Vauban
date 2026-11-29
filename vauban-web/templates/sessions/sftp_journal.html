@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+
+{% block title %}SFTP Journal - {{ view.asset_name }} - {{ vauban.brand_name }}{% endblock %}
+
+{% block content %}
+{# Journal of an SFTP session. Every value below comes from evidence
+   written during the session (paths chosen by a client, names sent by
+   a target): it is text. No `safe` filter in this template. #}
+<div class="space-y-4 sm:space-y-6">
+
+    <nav class="flex overflow-x-auto" aria-label="Breadcrumb">
+        <ol class="flex items-center space-x-2 whitespace-nowrap">
+            <li>
+                <a href="/sessions/recordings" class="text-sm font-medium text-vauban-400 hover:text-vauban-300">Recordings</a>
+            </li>
+            <li>
+                <div class="flex items-center">
+                    <svg class="h-5 w-5 flex-shrink-0 text-gray-300 dark:text-gray-600" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                        <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/>
+                    </svg>
+                    <a href="{{ view.detail_url }}" class="ml-2 text-sm font-medium text-vauban-400 hover:text-vauban-300 break-words">{{ view.asset_name }}</a>
+                </div>
+            </li>
+            <li>
+                <div class="flex items-center">
+                    <svg class="h-5 w-5 flex-shrink-0 text-gray-300 dark:text-gray-600" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                        <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/>
+                    </svg>
+                    <span class="ml-2 text-sm font-medium text-gray-500 dark:text-gray-400">SFTP Journal</span>
+                </div>
+            </li>
+        </ol>
+    </nav>
+
+    <div class="md:flex md:items-center md:justify-between">
+        <div class="min-w-0 flex-1">
+            <h1 class="text-2xl font-bold leading-7 text-gray-900 dark:text-white break-words">SFTP Journal</h1>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400 break-words">
+                {{ view.username }} on {{ view.asset_name }} ({{ view.asset_hostname }})
+            </p>
+            <p class="mt-1 text-xs font-mono text-gray-500 dark:text-gray-400 break-all">
+                Session {{ view.session_uuid }}{% if let Some(format) = view.format %} &middot; {{ format }}{% endif %} &middot; {{ view.total }} lines
+            </p>
+        </div>
+        <div class="mt-3 flex flex-wrap items-center gap-2 md:mt-0">
+            <a href="{{ view.download_url }}"
+               class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
+                Download
+            </a>
+        </div>
+    </div>
+
+    <div id="sftp-journal-integrity" role="status" class="rounded-md px-4 py-3 text-sm font-medium {{ view.integrity.class() }}">
+        {{ view.integrity.label() }}
+    </div>
+
+    {% if view.cut_short %}
+    <div role="status" class="rounded-md px-4 py-3 text-sm font-medium bg-amber-50 text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
+        This journal does not end with a complete line: its writing was interrupted.
+    </div>
+    {% endif %}
+
+    <div class="overflow-x-auto rounded-lg shadow ring-1 ring-black/5 dark:ring-white/10">
+        <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+            <thead class="bg-gray-50 dark:bg-gray-800">
+                <tr>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Line</th>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Time</th>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Ch.</th>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Request</th>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Details</th>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Status</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-gray-200 dark:divide-gray-700 bg-white dark:bg-gray-900">
+                {% for entry in view.entries %}
+                <tr class="align-top">
+                    <td class="px-3 py-2 text-xs font-mono text-gray-500 dark:text-gray-400">{{ entry.line }}</td>
+                    <td class="px-3 py-2 text-xs whitespace-nowrap text-gray-700 dark:text-gray-300">
+                        {% if let Some(ts) = entry.ts %}{{ ts|local_seconds(vauban.tz) }}{% else %}&mdash;{% endif %}
+                    </td>
+                    <td class="px-3 py-2 text-xs font-mono text-gray-500 dark:text-gray-400">
+                        {% if let Some(channel) = entry.channel %}{{ channel }}{% else %}&mdash;{% endif %}
+                    </td>
+                    <td class="px-3 py-2 text-xs font-mono text-gray-900 dark:text-white break-all">
+                        {{ entry.packet }}
+                        {% if entry.synthetic %}
+                        <span class="ml-1 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-900/50 dark:text-indigo-300">proxy</span>
+                        {% endif %}
+                    </td>
+                    <td class="px-3 py-2 text-xs text-gray-700 dark:text-gray-300">
+                        {% for detail in entry.details %}
+                        <div class="break-all"><span class="text-gray-500 dark:text-gray-400">{{ detail.0 }}:</span> <span class="font-mono">{{ detail.1 }}</span></div>
+                        {% endfor %}
+                    </td>
+                    <td class="px-3 py-2 text-xs">
+                        {% if let Some(status) = entry.status %}
+                        <span class="inline-flex items-center rounded-full px-2 py-0.5 font-medium break-all {{ entry.status_class() }}">{{ status }}</span>
+                        {% else %}&mdash;{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+                {% if view.entries.is_empty() %}
+                <tr>
+                    <td colspan="6" class="px-3 py-6 text-center text-sm text-gray-500 dark:text-gray-400">No request was recorded in this journal.</td>
+                </tr>
+                {% endif %}
+            </tbody>
+        </table>
+    </div>
+
+    <nav class="flex items-center justify-between" aria-label="Pagination">
+        <p class="text-sm text-gray-500 dark:text-gray-400">Page {{ view.page }} of {{ view.pages }}</p>
+        <div class="flex gap-2">
+            {% if view.has_prev() %}
+            <a href="{{ view.journal_url }}?page={{ view.prev_page() }}" class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">Previous</a>
+            {% endif %}
+            {% if view.has_next() %}
+            <a href="{{ view.journal_url }}?page={{ view.next_page() }}" class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">Next</a>
+            {% endif %}
+        </div>
+    </nav>
+</div>
+{% endblock %}

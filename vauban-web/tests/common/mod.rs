@@ -1051,6 +1051,12 @@ pub fn build_test_router(state: AppState) -> Router {
             "/sessions/recordings/{uuid}/download",
             get(handlers::web::download_recording),
         )
+        // Journal of an SFTP session, as a table. `admin_view`, 404
+        // otherwise.
+        .route(
+            "/sessions/recordings/{uuid}/journal",
+            get(handlers::web::sftp_journal),
+        )
         // IACS Inspect Capture: mounted so the suite can pin the
         // zero-channel 404 contract of `resolve_inspect_target`.
         .route(

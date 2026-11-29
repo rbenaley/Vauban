@@ -1760,6 +1760,12 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
             "/sessions/recordings/{uuid}/download",
             get(handlers::web::download_recording),
         )
+        // Journal of an SFTP session, as a table. `admin_view`, 404
+        // otherwise.
+        .route(
+            "/sessions/recordings/{uuid}/journal",
+            get(handlers::web::sftp_journal),
+        )
         .route(
             "/sessions/recordings/{id}/play",
             get(handlers::web::recording_play),
