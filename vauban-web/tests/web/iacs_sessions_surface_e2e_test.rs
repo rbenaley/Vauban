@@ -249,6 +249,8 @@ fn active_list_stats_widget_hides_iacs_tile_under_kill_switch() {
     let killed = ActiveListStatsWidget {
         sessions: Vec::new(),
         industrial_enabled: false,
+        sftp_enabled: false,
+        mcp_enabled: false,
     };
     let html = askama::Template::render(&killed).expect("kill-switch render must succeed");
     assert!(
@@ -265,6 +267,8 @@ fn active_list_stats_widget_hides_iacs_tile_under_kill_switch() {
     let baseline = ActiveListStatsWidget {
         sessions: Vec::new(),
         industrial_enabled: true,
+        sftp_enabled: false,
+        mcp_enabled: false,
     };
     let html = askama::Template::render(&baseline).expect("baseline render must succeed");
     assert!(

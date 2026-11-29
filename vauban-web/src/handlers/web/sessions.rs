@@ -3314,6 +3314,8 @@ pub async fn active_sessions(
         sessions,
         pagination,
         industrial_enabled: state.config.industrial.enabled,
+        sftp_enabled: state.config.ssh.sftp.enabled,
+        mcp_enabled: state.config.mcp.enabled,
         tz: browser_tz.0,
     };
 

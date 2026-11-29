@@ -1708,8 +1708,13 @@ pub async fn verify_ssh_host_key(
     }
 }
 
-/// True when the SSH session `session_id` belongs to `user_uuid`.
-async fn terminal_belongs_to(state: &AppState, session_id: &str, user_uuid: &str) -> bool {
+/// Whether the terminal page of `session_id` shows the SFTP button to
+/// `user_uuid`: the user owns this SSH session, and an active access
+/// rule grants `sftp` to them on its asset.
+///
+/// Display only, like the button of the asset list. vauban-access
+/// evaluates the rule again when a mandate is asked for.
+async fn terminal_offers_sftp(state: &AppState, session_id: &str, user_uuid: &str) -> bool {
     use crate::schema::{proxy_sessions, users};
     let (Ok(session), Ok(user)) = (
         ::uuid::Uuid::parse_str(session_id),
@@ -1720,15 +1725,27 @@ async fn terminal_belongs_to(state: &AppState, session_id: &str, user_uuid: &str
     let Ok(mut conn) = state.db_pool.get().await else {
         return false;
     };
-    proxy_sessions::table
+    let Ok((user_id, asset_id)) = proxy_sessions::table
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
         .filter(proxy_sessions::uuid.eq(session))
         .filter(users::uuid.eq(user))
         .filter(proxy_sessions::session_type.eq(crate::models::session::SessionType::Ssh))
-        .select(proxy_sessions::id)
-        .first::<i32>(&mut conn)
+        .select((proxy_sessions::user_id, proxy_sessions::asset_id))
+        .first::<(i32, i32)>(&mut conn)
         .await
-        .is_ok()
+    else {
+        return false;
+    };
+    let buttons =
+        crate::services::sftp_mandate::asset_buttons(&mut conn, user_id, &[asset_id]).await;
+    // `Request` counts: a rule grants `sftp` and wants an approval; the
+    // dialog then says to submit a request.
+    buttons.get(&asset_id).is_some_and(|button| {
+        !matches!(
+            button,
+            crate::templates::assets::asset_list::SftpButton::Hidden
+        )
+    })
 }
 
 /// Terminal page for SSH sessions.
@@ -1806,9 +1823,12 @@ pub async fn terminal_page(
 
     // The SFTP button is for the owner of the terminal: a supervisor
     // who watches someone else's session gets no mandate from it (the
-    // issuance route checks the same thing).
+    // issuance route checks the same thing). And it is shown only when
+    // an access rule grants the protocol `sftp` on this asset: a rule
+    // for `ssh` alone gives a terminal and no file transfer, so neither
+    // the button nor its dialog is rendered.
     let sftp_available = perms.assets_connect_sftp
-        && terminal_belongs_to(&state, &session_id, &auth_user.uuid).await;
+        && terminal_offers_sftp(&state, &session_id, &auth_user.uuid).await;
 
     let user = Some(user_context_from_auth(&auth_user));
 

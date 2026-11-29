@@ -85,6 +85,10 @@ pub struct ActiveListTemplate {
     /// the IACS stat tile is hidden (layer 5); the active-list query
     /// (layer 2) already excludes IACS tunnels so the count is 0.
     pub industrial_enabled: bool,
+    /// SFTP listener switch (`[ssh.sftp].enabled`): shows the SFTP tile.
+    pub sftp_enabled: bool,
+    /// MCP switch (`[mcp].enabled`): shows the MCP tile.
+    pub mcp_enabled: bool,
     /// Viewer's browser timezone (IANA), used to render `connected_at`
     /// in local time in the embedded `active_list_content.html`
     /// partial. Resolved from the `vbn_tz` cookie via the `BrowserTz`
@@ -111,6 +115,20 @@ impl ActiveListTemplate {
         self.sessions
             .iter()
             .filter(|s| s.session_type == "iacs_tunnel")
+            .count()
+    }
+
+    pub fn sftp_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| s.session_type == "sftp")
+            .count()
+    }
+
+    pub fn mcp_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| s.session_type == "mcp")
             .count()
     }
 }
@@ -148,6 +166,10 @@ pub struct ActiveListStatsWidget {
     /// Industrial kill-switch (`industrial.enabled`). Hides the IACS
     /// stat tile (layer 5) when `false`.
     pub industrial_enabled: bool,
+    /// SFTP listener switch (`[ssh.sftp].enabled`): shows the SFTP tile.
+    pub sftp_enabled: bool,
+    /// MCP switch (`[mcp].enabled`): shows the MCP tile.
+    pub mcp_enabled: bool,
 }
 
 impl ActiveListStatsWidget {
@@ -169,6 +191,20 @@ impl ActiveListStatsWidget {
         self.sessions
             .iter()
             .filter(|s| s.session_type == "iacs_tunnel")
+            .count()
+    }
+
+    pub fn sftp_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| s.session_type == "sftp")
+            .count()
+    }
+
+    pub fn mcp_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| s.session_type == "mcp")
             .count()
     }
 }
@@ -264,6 +300,8 @@ mod tests {
             sessions: vec![create_test_active_session_item("ssh")],
             pagination: None,
             industrial_enabled: true,
+            sftp_enabled: true,
+            mcp_enabled: true,
             tz: chrono_tz::Tz::UTC,
         };
 
@@ -325,6 +363,8 @@ mod tests {
         let widget = ActiveListStatsWidget {
             sessions: vec![create_test_active_session_item("ssh")],
             industrial_enabled: true,
+            sftp_enabled: true,
+            mcp_enabled: true,
         };
         let result = widget.render();
         assert!(result.is_ok(), "ActiveListStatsWidget should render");
@@ -334,11 +374,53 @@ mod tests {
         assert!(html.contains("1")); // 1 session
     }
 
+    /// An SFTP or an MCP session is counted in a tile of its own, like
+    /// the other protocols: it was listed below and counted nowhere.
+    #[test]
+    fn stats_widget_counts_sftp_and_mcp_sessions() {
+        let widget = ActiveListStatsWidget {
+            sessions: vec![
+                create_test_active_session_item("sftp"),
+                create_test_active_session_item("sftp"),
+                create_test_active_session_item("mcp"),
+                create_test_active_session_item("ssh"),
+            ],
+            industrial_enabled: true,
+            sftp_enabled: true,
+            mcp_enabled: true,
+        };
+        assert_eq!(widget.sftp_count(), 2);
+        assert_eq!(widget.mcp_count(), 1);
+        assert_eq!(widget.ssh_count(), 1);
+        let html = unwrap_ok!(widget.render());
+        assert!(html.contains(">SFTP<"));
+        assert!(html.contains(">MCP<"));
+        assert!(html.contains("data-testid=\"active-sftp-count\">2<"));
+        assert!(html.contains("data-testid=\"active-mcp-count\">1<"));
+    }
+
+    /// A feature that is off has no tile.
+    #[test]
+    fn stats_widget_hides_the_tile_of_a_feature_that_is_off() {
+        let widget = ActiveListStatsWidget {
+            sessions: Vec::new(),
+            industrial_enabled: false,
+            sftp_enabled: false,
+            mcp_enabled: false,
+        };
+        let html = unwrap_ok!(widget.render());
+        assert!(!html.contains(">SFTP<"));
+        assert!(!html.contains(">MCP<"));
+        assert!(!html.contains(">IACS<"));
+    }
+
     #[test]
     fn test_active_list_stats_widget_empty() {
         let widget = ActiveListStatsWidget {
             sessions: Vec::new(),
             industrial_enabled: true,
+            sftp_enabled: true,
+            mcp_enabled: true,
         };
         let result = widget.render();
         assert!(result.is_ok(), "ActiveListStatsWidget should render with 0");
@@ -355,6 +437,8 @@ mod tests {
                 create_test_active_session_item("rdp"),
             ],
             industrial_enabled: true,
+            sftp_enabled: true,
+            mcp_enabled: true,
         };
         let result = widget.render();
         assert!(result.is_ok());

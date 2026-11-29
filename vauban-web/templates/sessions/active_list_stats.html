@@ -1,5 +1,5 @@
 <!-- Active sessions stats (WebSocket partial) -->
-<div class="bg-white dark:bg-gray-800 overflow-hidden shadow rounded-lg">
+<div class="flex-1 min-w-[11rem] bg-white dark:bg-gray-800 overflow-hidden shadow rounded-lg">
     <div class="p-5">
         <div class="flex items-center">
             <div class="flex-shrink-0">
@@ -16,7 +16,7 @@
         </div>
     </div>
 </div>
-<div class="bg-white dark:bg-gray-800 overflow-hidden shadow rounded-lg">
+<div class="flex-1 min-w-[11rem] bg-white dark:bg-gray-800 overflow-hidden shadow rounded-lg">
     <div class="p-5">
         <div class="flex items-center">
             <div class="flex-shrink-0">
@@ -33,7 +33,7 @@
         </div>
     </div>
 </div>
-<div class="bg-white dark:bg-gray-800 overflow-hidden shadow rounded-lg">
+<div class="flex-1 min-w-[11rem] bg-white dark:bg-gray-800 overflow-hidden shadow rounded-lg">
     <div class="p-5">
         <div class="flex items-center">
             <div class="flex-shrink-0">
@@ -50,8 +50,27 @@
         </div>
     </div>
 </div>
+{% if sftp_enabled %}
+<div class="flex-1 min-w-[11rem] bg-white dark:bg-gray-800 overflow-hidden shadow rounded-lg">
+    <div class="p-5">
+        <div class="flex items-center">
+            <div class="flex-shrink-0">
+                <svg class="h-6 w-6 text-teal-600 dark:text-teal-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5"/>
+                </svg>
+            </div>
+            <div class="ml-5 w-0 flex-1">
+                <dl>
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400 truncate">SFTP</dt>
+                    <dd class="text-lg font-medium text-gray-900 dark:text-white" data-testid="active-sftp-count">{{ self.sftp_count() }}</dd>
+                </dl>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
 {% if industrial_enabled %}
-<div class="bg-white dark:bg-gray-800 overflow-hidden shadow rounded-lg">
+<div class="flex-1 min-w-[11rem] bg-white dark:bg-gray-800 overflow-hidden shadow rounded-lg">
     <div class="p-5">
         <div class="flex items-center">
             <div class="flex-shrink-0">
@@ -63,6 +82,25 @@
                 <dl>
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400 truncate">IACS</dt>
                     <dd class="text-lg font-medium text-gray-900 dark:text-white">{{ self.iacs_count() }}</dd>
+                </dl>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+{% if mcp_enabled %}
+<div class="flex-1 min-w-[11rem] bg-white dark:bg-gray-800 overflow-hidden shadow rounded-lg">
+    <div class="p-5">
+        <div class="flex items-center">
+            <div class="flex-shrink-0">
+                <svg class="h-6 w-6 text-orange-600 dark:text-orange-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 002.25-2.25V6.75a2.25 2.25 0 00-2.25-2.25H6.75A2.25 2.25 0 004.5 6.75v10.5a2.25 2.25 0 002.25 2.25z"/>
+                </svg>
+            </div>
+            <div class="ml-5 w-0 flex-1">
+                <dl>
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400 truncate">MCP</dt>
+                    <dd class="text-lg font-medium text-gray-900 dark:text-white" data-testid="active-mcp-count">{{ self.mcp_count() }}</dd>
                 </dl>
             </div>
         </div>

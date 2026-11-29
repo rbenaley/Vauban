@@ -435,6 +435,61 @@ async fn ask_from_terminal(
         .await
 }
 
+async fn terminal_page(app: &TestApp, user: &TestUserWithMfa, session_uuid: Uuid) -> String {
+    let response = app
+        .server
+        .get(&format!("/sessions/terminal/{session_uuid}"))
+        .add_header(COOKIE, format!("access_token={}", user.token))
+        .await;
+    assert_eq!(response.status_code(), StatusCode::OK);
+    response.text()
+}
+
+/// A terminal opened under a rule for `ssh` alone shows no SFTP button
+/// and carries no SFTP dialog: the rule gives a shell, not file
+/// transfer. The route behind it refuses as well.
+#[tokio::test]
+#[serial]
+async fn attack_ssh_rule_does_not_show_sftp_button_in_the_terminal() {
+    let app = TestApp::spawn_sftp().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "sftp_term_ssh", &["ssh"]).await;
+    let (_, session_uuid) =
+        create_test_session_with_uuid(&mut conn, f.user.user.id, f.asset_id, "ssh", "active").await;
+
+    let page = terminal_page(app, &f.user, session_uuid).await;
+    assert!(!page.contains("data-testid=\"terminal-sftp-btn\""));
+    assert!(!page.contains("id=\"sftp-mandate-result\""), "no dialog");
+    assert!(
+        !page.contains(&format!("/sessions/terminal/{session_uuid}/sftp-mandate")),
+        "no issuance URL in the page"
+    );
+
+    let body = ask_from_terminal(app, &f.user, session_uuid).await.text();
+    assert!(secret_in(&body).is_none(), "{body}");
+    assert!(mandates_of(&mut conn, f.user.user.id).await.is_empty());
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// With a rule that grants `sftp`, the same terminal shows the button.
+#[tokio::test]
+#[serial]
+async fn terminal_shows_the_sftp_button_when_a_rule_grants_sftp() {
+    let app = TestApp::spawn_sftp().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "sftp_term_both", &["ssh", "sftp"]).await;
+    let (_, session_uuid) =
+        create_test_session_with_uuid(&mut conn, f.user.user.id, f.asset_id, "ssh", "active").await;
+
+    let page = terminal_page(app, &f.user, session_uuid).await;
+    assert!(page.contains("data-testid=\"terminal-sftp-btn\""));
+    assert!(page.contains(&format!("/sessions/terminal/{session_uuid}/sftp-mandate")));
+    assert!(page.contains("id=\"sftp-mandate-result\""));
+
+    test_db::cleanup(&mut conn).await;
+}
+
 #[tokio::test]
 #[serial]
 async fn issuance_from_a_terminal_records_the_parent_session() {

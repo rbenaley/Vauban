@@ -1322,7 +1322,12 @@ pub async fn active_sessions_ws(
 /// Render the active-sessions-list broadcast payload into the two
 /// out-of-band HTMX fragments (stats + content), localised to `tz`.
 /// Returns `None` if the payload is malformed (skip the tick).
-fn render_active_list_oob(json: &str, tz: chrono_tz::Tz) -> Option<Vec<String>> {
+fn render_active_list_oob(
+    json: &str,
+    tz: chrono_tz::Tz,
+    sftp_enabled: bool,
+    mcp_enabled: bool,
+) -> Option<Vec<String>> {
     use crate::services::broadcast::WsMessage;
     use crate::templates::sessions::{
         ActiveListContentWidget, ActiveListPayload, ActiveListStatsWidget,
@@ -1332,6 +1337,8 @@ fn render_active_list_oob(json: &str, tz: chrono_tz::Tz) -> Option<Vec<String>> 
     let stats = ActiveListStatsWidget {
         sessions: payload.sessions.clone(),
         industrial_enabled: payload.industrial_enabled,
+        sftp_enabled,
+        mcp_enabled,
     };
     if let Ok(html) = stats.render() {
         out.push(WsMessage::new("ws-sessions-stats", html).to_htmx_html());
@@ -1429,7 +1436,12 @@ async fn handle_active_sessions_socket(
             // THIS connection's timezone so `connected_at` is local.
             result = sessions_rx.recv() => {
                 if let Ok(json) = result
-                    && let Some(fragments) = render_active_list_oob(&json, tz)
+                    && let Some(fragments) = render_active_list_oob(
+                        &json,
+                        tz,
+                        state.config.ssh.sftp.enabled,
+                        state.config.mcp.enabled,
+                    )
                 {
                     for html in fragments {
                         if sender.send(Message::Text(html.into())).await.is_err() {
@@ -1469,6 +1481,8 @@ async fn send_initial_active_sessions_data(
     let stats_widget = ActiveListStatsWidget {
         sessions: sessions.clone(),
         industrial_enabled: state.config.industrial.enabled,
+        sftp_enabled: state.config.ssh.sftp.enabled,
+        mcp_enabled: state.config.mcp.enabled,
     };
     if let Ok(html) = stats_widget.render() {
         let msg = WsMessage::new("ws-sessions-stats", html);
