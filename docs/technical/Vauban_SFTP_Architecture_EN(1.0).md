@@ -880,6 +880,10 @@ carries it.
 | End to end | A real SSH client against the listener and a real SFTP server as the target: upload, download, rename, removal, deadline, revocation, host key mismatch; and the web flow from the SFTP button to the mandate list | `vauban-proxy-ssh` integration tests, `vauban-web` integration tests |
 | Runbook | Acceptance on a live FreeBSD instance with FileZilla, WinSCP and OpenSSH | [SFTP smoke test](../runbooks/sftp_mandate_smoke_test.md) |
 
-One end-to-end test drives the OpenSSH `sftp` binary against the
-listener. It is ignored by default because it needs the binary on the
-test host; the runbook covers the same ground on a live instance.
+One end-to-end test runs the OpenSSH `sftp` command against the
+listener as a user would: it logs in with a mandate secret at the
+password prompt and lists a directory. It runs wherever the binary
+exists. Real clients ask for the method "none" before they send the
+password; the listener refuses that probe without counting it against
+the one password attempt (`none_probe_then_the_secret_is_accepted`,
+`attack_none_probe_does_not_grant_a_second_password_attempt`).

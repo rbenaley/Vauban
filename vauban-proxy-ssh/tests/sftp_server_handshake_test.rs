@@ -173,6 +173,46 @@ async fn attack_none_and_keyboard_interactive_are_rejected() {
     assert!(bench.backend.calls().is_empty());
 }
 
+/// OpenSSH, WinSCP and FileZilla ask "none" first, to learn which
+/// methods the server offers, then send the password. The probe is
+/// refused and must not use up the one password attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn none_probe_then_the_secret_is_accepted() {
+    let bench = Bench::start().await;
+    let target = spawn_target().await;
+    let secret = bench.backend.issue("m1", &target);
+    let mut client = bench.connect().await;
+    let probe = client.authenticate_none("vauban").await;
+    assert!(!matches!(probe, Ok(r) if r.success()));
+    let outcome = client
+        .authenticate_password("vauban", secret.as_str())
+        .await
+        .expect("the connection survives the probe");
+    assert!(outcome.success(), "the secret is accepted after the probe");
+    assert_eq!(bench.backend.opened().len(), 1);
+}
+
+/// The probe does not buy a second password attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_none_probe_does_not_grant_a_second_password_attempt() {
+    let bench = Bench::start().await;
+    let target = spawn_target().await;
+    let secret = bench.backend.issue("m1", &target);
+    let mut client = bench.connect().await;
+    let _ = client.authenticate_none("vauban").await;
+    let unknown = format!("vbs_{}", "1".repeat(64));
+    let first = client
+        .authenticate_password("vauban", unknown.as_str())
+        .await;
+    assert!(!matches!(first, Ok(r) if r.success()));
+    let second = client
+        .authenticate_password("vauban", secret.as_str())
+        .await;
+    assert!(!matches!(second, Ok(r) if r.success()), "no second attempt");
+    assert!(bench.backend.opened().is_empty());
+    assert_eq!(bench.backend.count("resolve"), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attack_wrong_username_is_rejected_like_wrong_secret() {
     let bench = Bench::start().await;
@@ -459,7 +499,11 @@ fn listener_opens_no_socket_by_itself() {
 #[test]
 fn server_configuration_is_password_only_with_one_attempt() {
     assert!(SERVER_SRC.contains("methods: MethodSet::from(&[MethodKind::Password][..])"));
-    assert!(SERVER_SRC.contains("max_auth_attempts: limits::MAX_AUTH_ATTEMPTS"));
+    // The SSH layer lets through the "none" probe every client sends
+    // and one password; the handler bounds passwords to one.
+    assert!(SERVER_SRC.contains("max_auth_attempts: MAX_AUTH_REQUESTS"));
+    assert_eq!(vauban_proxy_ssh::sftp::server::MAX_AUTH_REQUESTS, 2);
+    assert!(SERVER_SRC.contains("self.attempts > limits::MAX_AUTH_ATTEMPTS"));
     assert_eq!(shared::sftp_mandate::limits::MAX_AUTH_ATTEMPTS, 1);
     assert_eq!(
         shared::sftp_mandate::limits::AUTH_TIMEOUT,
@@ -597,4 +641,89 @@ async fn openssh_client_negotiates_the_short_list() {
         log.contains("Authentications that can continue: password"),
         "{log}"
     );
+}
+
+/// The OpenSSH `sftp` command, as a user types it: default options,
+/// the secret given at the password prompt, one `ls`.
+///
+/// Runs wherever the `sftp` binary exists and is skipped elsewhere. The
+/// password is handed over by an askpass helper, since there is no
+/// terminal here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_sftp_command_logs_in_with_the_secret_and_lists_a_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::process::Command::new("sftp")
+        .arg("-V")
+        .output()
+        .is_err()
+        && !std::path::Path::new("/usr/bin/sftp").exists()
+    {
+        // No sftp binary on this host: nothing to run.
+        return;
+    }
+    let bench = Bench::start().await;
+    let target = spawn_target().await;
+    target.state.put("/hello.txt", b"hello");
+    let secret = bench.backend.issue("m1", &target);
+    let port = bench.addr.port().to_string();
+
+    let dir = std::env::temp_dir().join(format!("vauban-sftp-askpass-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let askpass = dir.join("askpass.sh");
+    // The helper prints the secret it finds in its environment: the
+    // secret is not written to the file.
+    std::fs::write(
+        &askpass,
+        "#!/bin/sh\nprintf '%s\\n' \"$VAUBAN_TEST_SECRET\"\n",
+    )
+    .expect("askpass");
+    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    let askpass_path = askpass.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut sftp = std::process::Command::new("sftp");
+        sftp.args(["-F", "/dev/null", "-P", &port]);
+        for option in [
+            "StrictHostKeyChecking=no",
+            "UserKnownHostsFile=/dev/null",
+            "IdentityAgent=none",
+            "ConnectTimeout=10",
+            "NumberOfPasswordPrompts=1",
+        ] {
+            sftp.args(["-o", option]);
+        }
+        sftp.arg("vauban@127.0.0.1")
+            .env("SSH_ASKPASS", &askpass_path)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("VAUBAN_TEST_SECRET", &secret)
+            .env_remove("DISPLAY")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = sftp.spawn().expect("run sftp");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"ls /\nbye\n")
+            .expect("commands");
+        child.wait_with_output().expect("sftp output")
+    })
+    .await
+    .expect("join");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "sftp failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("hello.txt"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(!stderr.contains("Too many authentication"), "{stderr}");
+    assert_eq!(bench.backend.opened().len(), 1);
 }

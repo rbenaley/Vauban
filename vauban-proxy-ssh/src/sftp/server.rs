@@ -53,6 +53,18 @@ pub type TargetHandle = russh::client::Handle<SshHandler>;
 /// own decoder state, itself bounded.
 pub const MAX_SFTP_CHANNELS_PER_CONNECTION: usize = 8;
 
+/// Authentication requests the SSH layer refuses before it disconnects:
+/// the "none" probe, then the password.
+///
+/// OpenSSH, WinSCP and FileZilla all ask "none" first, to learn which
+/// methods are offered. The SSH layer counts that refusal. With a cap
+/// of one, the password that follows was never read: the client was
+/// disconnected with "Too many authentication attempts". The bound on
+/// passwords is not this one: it is [`limits::MAX_AUTH_ATTEMPTS`],
+/// enforced by the handler, which refuses a second password without a
+/// lookup whatever came before.
+pub const MAX_AUTH_REQUESTS: usize = limits::MAX_AUTH_ATTEMPTS + 1;
+
 /// How long opening the `sftp` subsystem on the target may take.
 pub const TARGET_CHANNEL_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -130,7 +142,7 @@ pub fn build_server_config(host_key: PrivateKey) -> Arc<ServerConfig> {
             ..russh::Preferred::default()
         },
         methods: MethodSet::from(&[MethodKind::Password][..]),
-        max_auth_attempts: limits::MAX_AUTH_ATTEMPTS,
+        max_auth_attempts: MAX_AUTH_REQUESTS,
         auth_rejection_time: Duration::from_secs(1),
         keys: vec![host_key],
         inactivity_timeout: Some(Duration::from_secs(600)),

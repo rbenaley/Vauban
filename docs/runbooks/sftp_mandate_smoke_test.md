@@ -41,8 +41,10 @@ rtk cargo test --all-features -p vauban-access -p vauban-supervisor -p vauban-we
 just validate
 ```
 
-The `--ignored` test drives the OpenSSH `sftp` binary of the test
-host against the listener.
+The suite of `vauban-proxy-ssh` logs in with the OpenSSH `sftp`
+binary of the test host, as a user would, and lists a directory; it
+is skipped on a host without the binary. The `--ignored` test checks
+the algorithms OpenSSH negotiates.
 
 ## Lab prerequisites
 
