@@ -28,6 +28,7 @@ mod input_redactor;
 mod ipc;
 mod session;
 mod session_manager;
+mod sftp_backend;
 mod ssh_cast_writer;
 mod vault;
 
@@ -55,6 +56,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, error, info, warn};
+use vauban_proxy_ssh::sftp::broker::BrokerClient;
+use vauban_proxy_ssh::sftp::server::Listener as SftpListener;
 use vault::{DOMAIN_CREDENTIALS, VaultDecryptClient};
 
 /// Service runtime state (shared across async tasks).
@@ -342,6 +345,24 @@ async fn run_service() -> Result<ServiceExit> {
         None
     };
 
+    // SFTP listener (`[ssh.sftp]`). The supervisor bound the socket and
+    // prepared the host key; both arrive as inherited descriptors. No
+    // listener descriptor: the proxy serves terminals only, as before.
+    let sftp_listener_fd: Option<RawFd> = std::env::var(shared::sftp_mandate::env::LISTENER_FD)
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let sftp_host_key_fd: Option<RawFd> = std::env::var(shared::sftp_mandate::env::HOST_KEY_FD)
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let sftp_max_per_mandate: usize =
+        std::env::var(shared::sftp_mandate::env::MAX_CONNECTIONS_PER_MANDATE)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|n| {
+                (1..=shared::sftp_mandate::MAX_CONNECTIONS_PER_MANDATE_CEILING as usize).contains(n)
+            })
+            .unwrap_or(shared::sftp_mandate::DEFAULT_MAX_CONNECTIONS_PER_MANDATE as usize);
+
     // SECURITY: load and CLEAR the session-token MAC key BEFORE any
     // other thread is spawned, BEFORE Capsicum closes us out of env
     // mutation, and BEFORE we accept any session-open. Without it the
@@ -369,6 +390,9 @@ async fn run_service() -> Result<ServiceExit> {
         std::env::remove_var("VAUBAN_AUDIT_IPC_WRITE");
         std::env::remove_var("VAUBAN_VAULT_IPC_READ");
         std::env::remove_var("VAUBAN_VAULT_IPC_WRITE");
+        std::env::remove_var(shared::sftp_mandate::env::LISTENER_FD);
+        std::env::remove_var(shared::sftp_mandate::env::HOST_KEY_FD);
+        std::env::remove_var(shared::sftp_mandate::env::MAX_CONNECTIONS_PER_MANDATE);
     }
 
     // Create IPC channels
@@ -470,11 +494,37 @@ async fn run_service() -> Result<ServiceExit> {
     // FD passing socket needs different rights (receive-only for SCM_RIGHTS)
     let fd_receiver_fds: Option<Vec<RawFd>> = fd_passing_socket.map(|fd| vec![fd]);
 
+    // SFTP host key: read from the inherited descriptor and parsed HERE,
+    // before the sandbox. The descriptor is consumed (closed) by the
+    // read; the proxy never opens the key path. A listener without its
+    // key is a boot error, not a degraded mode.
+    let sftp_host_key = match (sftp_listener_fd, sftp_host_key_fd) {
+        (Some(_), Some(fd)) => {
+            use std::os::unix::io::FromRawFd;
+            // SAFETY: the supervisor handed this descriptor to this
+            // process alone; nothing else owns it.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            Some(
+                shared::sshd_host_key::read_host_key_from_fd(owned)
+                    .context("Failed to read the SFTP host key from its inherited descriptor")?,
+            )
+        }
+        (Some(_), None) => anyhow::bail!(
+            "SFTP listener descriptor present without its host key descriptor \
+             (refusing to start: the sshd cannot be served)"
+        ),
+        (None, _) => None,
+    };
+    // The listening socket keeps its own right set: accept, and what an
+    // accepted connection needs.
+    let listener_fds: Option<Vec<RawFd>> = sftp_listener_fd.map(|fd| vec![fd]);
+
     // Enter Capsicum sandbox with appropriate rights for each FD type
-    let sealed = capsicum::setup_service_sandbox_extended(
+    let sealed = capsicum::setup_service_sandbox_with_listeners(
         &ipc_fds,
         None, // No database connection
         fd_receiver_fds.as_deref(),
+        listener_fds.as_deref(),
     )
     .context("Failed to setup sandbox")?;
 
@@ -517,6 +567,65 @@ async fn run_service() -> Result<ServiceExit> {
     let (web_tx, web_rx) = mpsc::channel::<Message>(256);
     let (recording_lease_tx, recording_lease_rx) = mpsc::channel::<RecordingLeaseReq>(64);
 
+    // SFTP listener. Built after the sandbox: it only wraps the
+    // inherited socket (already non-blocking, set by the supervisor
+    // before the fork) and never opens anything.
+    let (supervisor_out_tx, supervisor_out_rx) = mpsc::unbounded_channel::<Message>();
+    let sftp: Option<SftpRuntime> = match (sftp_listener_fd, sftp_host_key) {
+        (Some(fd), Some(host_key)) => {
+            let broker = Arc::new(BrokerClient::new(supervisor_out_tx.clone()));
+            let backend = Arc::new(sftp_backend::SupervisorBackend {
+                access: Arc::clone(&access_guard),
+                broker: Arc::clone(&broker),
+                leases: RecordingLeaseClient {
+                    tx: recording_lease_tx.clone(),
+                },
+                vault: vault_client.clone(),
+                web_tx: web_tx.clone(),
+                audit_tx: audit_tx.clone(),
+            });
+            let listener = SftpListener::new(backend, host_key, sftp_max_per_mandate);
+            // The addresses of the mandates still inside their opening
+            // window, in case the proxy restarted. vauban-web keeps the
+            // book current from here on.
+            let loader = Arc::clone(&listener);
+            let access = Arc::clone(&access_guard);
+            tokio::spawn(async move {
+                match access.list_sftp_mandate_addresses().await {
+                    Some(entries) => {
+                        info!(mandates = entries.len(), "sftp: address book loaded");
+                        loader.load_addresses(&entries);
+                    }
+                    None => warn!(
+                        "sftp: address book not loaded from vauban-access; \
+                         only mandates issued from now on are answered"
+                    ),
+                }
+            });
+            use std::os::unix::io::FromRawFd;
+            // SAFETY: the supervisor handed this descriptor to this
+            // process alone; it is wrapped once, here.
+            let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+            let bind_addr = std_listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| "<unknown>".to_string());
+            let tokio_listener = tokio::net::TcpListener::from_std(std_listener)
+                .context("tokio::net::TcpListener::from_std on the inherited SFTP listener")?;
+            info!(
+                sftp_bind_addr = %bind_addr,
+                max_connections_per_mandate = sftp_max_per_mandate,
+                "SFTP listener inherited from supervisor"
+            );
+            tokio::spawn(Arc::clone(&listener).serve(tokio_listener));
+            Some(SftpRuntime { listener, broker })
+        }
+        _ => {
+            info!("SFTP listener not configured (ssh.sftp.enabled = false)");
+            None
+        }
+    };
+
     // Run the main event loop
     main_loop(
         sealed,
@@ -530,8 +639,17 @@ async fn run_service() -> Result<ServiceExit> {
         (recording_lease_tx, recording_lease_rx),
         access_guard,
         vault_client,
+        (sftp, supervisor_out_rx),
     )
     .await
+}
+
+/// What the main loop needs of the SFTP listener.
+struct SftpRuntime {
+    /// Receives the messages of vauban-web addressed to the listener.
+    listener: Arc<SftpListener>,
+    /// Receives the answers of the supervisor to its connect requests.
+    broker: Arc<BrokerClient>,
 }
 
 #[allow(clippy::too_many_arguments)] // orchestration entry point; grouping these into a struct would obscure the wiring
@@ -550,7 +668,9 @@ async fn main_loop(
     ),
     access_guard: Arc<AccessGuard>,
     vault_client: Option<Arc<VaultDecryptClient>>,
+    sftp_wiring: (Option<SftpRuntime>, mpsc::UnboundedReceiver<Message>),
 ) -> Result<ServiceExit> {
+    let (sftp, mut supervisor_out_rx) = sftp_wiring;
     let (web_tx, mut web_rx) = web_mpsc;
     let (recording_lease_tx, mut recording_lease_rx) = recording_lease_mpsc;
     info!("Main event loop started");
@@ -569,6 +689,14 @@ async fn main_loop(
         // Check shutdown flag before blocking on select.
         if state.shutdown_requested.load(Ordering::SeqCst) {
             info!("Shutdown flag set, exiting main loop to run destructors");
+            if let Some(ref sftp) = sftp {
+                // Each connection seals its journal and reports its end.
+                let asked = sftp.listener.shutdown();
+                if asked > 0 {
+                    info!(connections = asked, "sftp: closing open connections");
+                    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                }
+            }
             break;
         }
         pending_recording_leases.retain(|session_id, reply| {
@@ -600,7 +728,20 @@ async fn main_loop(
                                 match fd_result {
                                     Ok(fd) => {
                                         debug!(session_id = %session_id, fd = ?fd, "Received TCP connection FD from supervisor");
-                                        fp.pending.lock().await.insert(session_id, fd);
+                                        // A socket the SFTP listener asked
+                                        // for goes to its waiter; any other
+                                        // is a terminal's.
+                                        let fd = match sftp.as_ref() {
+                                            Some(sftp) => match sftp.broker.deliver(&session_id, Ok(fd)) {
+                                                Ok(()) => None,
+                                                Err(Ok(fd)) => Some(fd),
+                                                Err(Err(_)) => None,
+                                            },
+                                            None => Some(fd),
+                                        };
+                                        if let Some(fd) = fd {
+                                            fp.pending.lock().await.insert(session_id, fd);
+                                        }
                                     }
                                     Err(e) if e.to_string().contains("not available") || e.to_string().contains("Unsupported") => {
                                         debug!(session_id = %session_id, "FD passing not available on this platform, session will connect directly");
@@ -614,6 +755,10 @@ async fn main_loop(
                             }
                         } else {
                             warn!(session_id = %session_id, error = ?error, "TCP connection failed");
+                            if let Some(ref sftp) = sftp {
+                                let reason = error.unwrap_or_else(|| "refused".to_string());
+                                let _ = sftp.broker.deliver(&session_id, Err(reason));
+                            }
                         }
                     }
                     Ok(Message::RecordingFileResponse {
@@ -676,6 +821,13 @@ async fn main_loop(
                 match classify_web_recv(class, state.shutdown_requested.load(Ordering::SeqCst)) {
                     WebRecvAction::Handle => {
                         let Ok(msg) = result else { continue };
+                        // Announcements, revocations and closes of the
+                        // SFTP listener.
+                        if let Some(ref sftp) = sftp
+                            && sftp.listener.handle_web_message(&msg)
+                        {
+                            continue;
+                        }
                         if let Err(e) = handle_web_message(
                             &response_tx,
                             Arc::clone(&state),
@@ -707,6 +859,19 @@ async fn main_loop(
                             error!(error = %e, "Error receiving from web");
                         }
                         state.increment_failed();
+                    }
+                }
+            }
+
+            // Connect requests of the SFTP listener, for the supervisor.
+            // The main loop is the only writer of that pipe too.
+            Some(request) = supervisor_out_rx.recv() => {
+                if let Err(e) = supervisor_channel.send(&request) {
+                    warn!(error = %e, "Failed to send SFTP connect request to supervisor");
+                    if let (Some(sftp), Message::TcpConnectRequest { session_id, .. }) =
+                        (sftp.as_ref(), &request)
+                    {
+                        let _ = sftp.broker.deliver(session_id, Err(e.to_string()));
                     }
                 }
             }

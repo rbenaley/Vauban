@@ -33,6 +33,20 @@ if ! grep -Eq 'blake3_hex' "${SRC}/session_manager.rs"; then
     fail "SshRecordingEnd path must include blake3_hex seal stats"
 fi
 
+# SFTP journal: same ownership rule. The journal is a descriptor leased
+# by the supervisor; the proxy opens no path for it and seals it itself.
+if grep -Eq 'File::(open|create)|OpenOptions' "${SRC}/sftp/journal.rs"; then
+    fail "sftp/journal.rs must not open a path (the journal is a leased FD)"
+fi
+
+if ! grep -Eq 'RecordingLeaseReq' "${SRC}/sftp_backend.rs"; then
+    fail "the SFTP journal must be leased through the main loop (RecordingLeaseReq)"
+fi
+
+if ! grep -Eq 'SftpRecordingEnd' "${SRC}/sftp/server.rs"; then
+    fail "the SFTP listener must send SftpRecordingEnd with the journal seal"
+fi
+
 if [[ "$errors" -ne 0 ]]; then
     exit 1
 fi

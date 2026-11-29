@@ -1489,6 +1489,20 @@ pub struct ServiceConfig {
 }
 
 impl SupervisorConfig {
+    /// An SFTP connection is never relayed without its journal, and the
+    /// journal is sealed by vauban-audit over the SSH recording channel.
+    /// The listener therefore needs SSH recording on; asking for one
+    /// without the other stops the boot.
+    pub fn validate_sftp_recording(&self) -> Result<()> {
+        if self.ssh.sftp.enabled && !self.recording.ssh_recording_enabled() {
+            anyhow::bail!(
+                "[ssh.sftp] enabled = true requires [recording] enabled = true and ssh = true: \
+                 an SFTP connection is never relayed without its journal"
+            );
+        }
+        Ok(())
+    }
+
     /// Load configuration from a TOML file.
     /// Used by tests and for loading from specific paths.
     #[allow(dead_code)]
@@ -1504,6 +1518,7 @@ impl SupervisorConfig {
         config.auth.kerberos.validate()?;
         config.security.validate()?;
         config.ssh.sftp.validate()?;
+        config.validate_sftp_recording()?;
 
         Ok(config)
     }
@@ -1592,6 +1607,7 @@ impl SupervisorConfig {
         config.auth.kerberos.validate()?;
         config.security.validate()?;
         config.ssh.sftp.validate()?;
+        config.validate_sftp_recording()?;
 
         Ok(config)
     }
@@ -2928,6 +2944,28 @@ mod tests {
         let source = include_str!("config.rs");
         let prod = source.split("#[cfg(test)]").next().unwrap();
         assert_eq!(prod.matches("config.ssh.sftp.validate()?;").count(), 2);
+        assert_eq!(
+            prod.matches("config.validate_sftp_recording()?;").count(),
+            2
+        );
+    }
+
+    #[test]
+    fn sftp_requires_ssh_recording() {
+        let mut config = test_config();
+        assert!(config.validate_sftp_recording().is_ok(), "listener off");
+        config.ssh.sftp = sftp_enabled();
+        assert!(config.recording.ssh_recording_enabled());
+        assert!(config.validate_sftp_recording().is_ok());
+        config.recording.ssh = false;
+        let err = config.validate_sftp_recording().unwrap_err().to_string();
+        assert!(
+            err.contains("[ssh.sftp]") && err.contains("journal"),
+            "{err}"
+        );
+        config.recording.ssh = true;
+        config.recording.enabled = false;
+        assert!(config.validate_sftp_recording().is_err());
     }
 
     #[test]

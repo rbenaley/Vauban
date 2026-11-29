@@ -1626,6 +1626,43 @@ fn handle_recording_message(
     Ok(())
 }
 
+/// Recording format of an SFTP journal, as `proxy_sessions` and
+/// `meta.json` name it. Same value as `shared::sftp_mandate`.
+const SFTP_RECORDING_FORMAT: &str = "sftp-jsonl-v1";
+
+/// `meta.json` of an SFTP session: the seal of `session.sftp.jsonl`.
+///
+/// `partial` is true when the proxy could not write the journal to its
+/// end: the hash then covers what reached the writer.
+fn serialize_sftp_meta_json(
+    blake3_hex: &str,
+    total_bytes: u64,
+    total_events: u64,
+    duration_ms: u64,
+    partial: bool,
+) -> String {
+    #[derive(serde::Serialize)]
+    struct Meta<'a> {
+        format: &'a str,
+        blake3_hex: &'a str,
+        total_bytes: u64,
+        total_events: u64,
+        duration_secs: f64,
+        duration_ms: u64,
+        partial: bool,
+    }
+    let meta = Meta {
+        format: SFTP_RECORDING_FORMAT,
+        blake3_hex,
+        total_bytes,
+        total_events,
+        duration_secs: duration_ms as f64 / 1000.0,
+        duration_ms,
+        partial,
+    };
+    serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".to_string())
+}
+
 fn handle_ssh_recording_message(
     state: &mut ServiceState,
     ssh_recording_mgr: &mut Option<SshRecordingManager>,
@@ -1718,6 +1755,58 @@ fn handle_ssh_recording_message(
                 }
                 Err(e) => {
                     error!(session_id, error = %e, "Failed to obtain SSH meta.json file from supervisor");
+                }
+            }
+            state.requests_processed += 1;
+        }
+        Message::SftpRecordingEnd {
+            session_id,
+            blake3_hex,
+            total_bytes,
+            total_events,
+            duration_ms,
+            partial,
+            meta_json_relative_path,
+        } => {
+            // Same rule as for a terminal: the path comes from the proxy
+            // and this handler writes a `meta.json`, nothing else.
+            if !names_meta_json(&meta_json_relative_path) {
+                error!(
+                    session_id = ?session_id,
+                    path = ?meta_json_relative_path,
+                    "Refused SFTP recording end: the metadata path is not a meta.json"
+                );
+                state.requests_failed += 1;
+                return Ok(());
+            }
+            let meta_json = serialize_sftp_meta_json(
+                &blake3_hex,
+                total_bytes,
+                total_events,
+                duration_ms,
+                partial,
+            );
+            match request_file_from_supervisor(
+                supervisor_channel,
+                fd_passing_socket,
+                &session_id,
+                &meta_json_relative_path,
+                Service::ProxySsh,
+            ) {
+                Ok(meta_file) => {
+                    use std::io::Write;
+                    let mut meta_file = meta_file;
+                    if let Err(e) = meta_file
+                        .write_all(meta_json.as_bytes())
+                        .and_then(|_| meta_file.flush())
+                    {
+                        error!(session_id, error = %e, "Failed to write SFTP meta.json");
+                    } else {
+                        info!(session_id, partial, "SFTP meta.json written successfully");
+                    }
+                }
+                Err(e) => {
+                    error!(session_id, error = %e, "Failed to obtain SFTP meta.json file from supervisor");
                 }
             }
             state.requests_processed += 1;
@@ -2946,6 +3035,7 @@ mod tests {
         for arm in [
             "\n        Message::RdpRecordingEnd {\n",
             "\n        Message::SshRecordingEnd {\n",
+            "\n        Message::SftpRecordingEnd {\n",
         ] {
             assert_eq!(source.matches(arm).count(), 1, "one arm for {arm:?}");
             let body = source.split(arm).nth(1).expect("counted above");
@@ -3396,5 +3486,68 @@ mod tests {
             prop_assert_eq!(state.events_persisted, 0);
             prop_assert_eq!(state.worm.as_ref().unwrap().records_in_segment(), 0);
         }
+    }
+
+    // ==================== SFTP journal seal ====================
+
+    #[test]
+    fn sftp_meta_json_carries_the_seal_of_the_journal() {
+        let text = serialize_sftp_meta_json(&"cd".repeat(32), 2048, 17, 61_500, false);
+        let meta: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(meta["format"], "sftp-jsonl-v1");
+        assert_eq!(meta["blake3_hex"], "cd".repeat(32));
+        assert_eq!(meta["total_bytes"], 2048);
+        assert_eq!(meta["total_events"], 17);
+        assert_eq!(meta["duration_ms"], 61_500);
+        assert_eq!(meta["duration_secs"], 61.5);
+        assert_eq!(meta["partial"], false);
+        let partial = serialize_sftp_meta_json("00", 1, 1, 0, true);
+        assert!(partial.contains("\"partial\": true"));
+    }
+
+    #[test]
+    fn sftp_recording_format_matches_the_shared_constant() {
+        let shared_src = include_str!("../../shared/src/sftp_mandate.rs");
+        assert!(shared_src.contains(&format!(
+            "pub const RECORDING_FORMAT: &str = \"{SFTP_RECORDING_FORMAT}\";"
+        )));
+    }
+
+    #[test]
+    fn forged_sftp_meta_path_is_rejected() {
+        // A proxy that names another file than a meta.json gets nothing
+        // written: the handler returns before any lease.
+        let (audit_channel, supervisor_channel) = shared::ipc::IpcChannel::pair().unwrap();
+        let mut state = ServiceState::default();
+        let mut ssh_mgr = Some(SshRecordingManager::new());
+        for path in [
+            "2026/11/sess/session.sftp.jsonl",
+            "2026/11/sess/session.json",
+            "../../etc/meta.json.d/x",
+            "2026/11/sess/meta.json.bak",
+        ] {
+            handle_ssh_recording_message(
+                &mut state,
+                &mut ssh_mgr,
+                &audit_channel,
+                None,
+                Message::SftpRecordingEnd {
+                    session_id: "sess".to_string(),
+                    blake3_hex: "ab".repeat(32),
+                    total_bytes: 10,
+                    total_events: 2,
+                    duration_ms: 5,
+                    partial: false,
+                    meta_json_relative_path: path.to_string(),
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(state.requests_failed, 4);
+        assert_eq!(state.requests_processed, 0);
+        assert!(
+            supervisor_channel.try_recv().is_err(),
+            "no lease was requested for a forged path"
+        );
     }
 }

@@ -53,6 +53,7 @@ secrecy.workspace = true
 # replacing invalid UTF-8.
 russh-sftp = { version = "=4.0.0", default-features = false, features = ["raw-string"] }
 bytes = "1"
+async-trait.workspace = true
 
 [dev-dependencies]
 # Testing utilities
@@ -67,3 +68,9 @@ getrandom = { workspace = true }
 async-trait.workspace = true
 proptest = "1"
 blake3.workspace = true
+# End-to-end tests of the SFTP listener: the SFTP client and the SFTP
+# server of the crate play the two ends (client side and fake target).
+# The listener itself only parses packets with it (see above).
+russh-sftp = { version = "=4.0.0", features = ["raw-string"] }
+secrecy.workspace = true
+serde_json.workspace = true

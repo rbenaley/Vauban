@@ -14,8 +14,13 @@
 //! - [`tracker`]: from packets to journal lines;
 //! - [`journal`]: the journal file and the recorder the relay calls.
 
+pub mod address_book;
+pub mod broker;
 pub mod content_hash;
+pub mod gate;
 pub mod journal;
+pub mod registry;
+pub mod server;
 pub mod tracker;
 pub mod wire;
 
