@@ -14,7 +14,15 @@ workspace = true
 # Shared IPC and sandboxing utilities. The `access-guard` feature is
 # mandatory: it brings in shared::access_guard, which re-verifies every
 # SshSessionOpen against vauban-access (defense-in-depth RBAC re-check).
-shared = { workspace = true, features = ["access-guard", "session-token"] }
+shared = { workspace = true, features = [
+    "access-guard",
+    "session-token",
+    # SFTP listener: secret shape and hash, canonical addresses, bounds.
+    "sftp-mandate",
+    # Host key of the SFTP sshd, read from the descriptor the supervisor
+    # prepared (shared::sshd_host_key).
+    "iacs-host-key",
+] }
 
 # Core dependencies
 libc.workspace = true
@@ -35,6 +43,16 @@ russh.workspace = true
 
 # Secret management
 secrecy.workspace = true
+
+# SFTP journal. `russh-sftp` is used for ONE thing: parsing an SFTP
+# packet that our own code has already delimited and bounded (256 KiB).
+# Its client, its server and its session types are not used; the relay
+# is ours. It is named in `src/sftp/wire.rs` only (pinned by a test).
+# Pinned exactly: an upgrade goes through the property tests of the
+# decoder again. `raw-string` keeps path bytes as they are instead of
+# replacing invalid UTF-8.
+russh-sftp = { version = "=4.0.0", default-features = false, features = ["raw-string"] }
+bytes = "1"
 
 [dev-dependencies]
 # Testing utilities

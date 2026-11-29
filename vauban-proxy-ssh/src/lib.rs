@@ -35,5 +35,6 @@ pub mod input_redactor;
 pub mod ipc;
 pub mod session;
 pub mod session_manager;
+pub mod sftp;
 pub mod ssh_cast_writer;
 pub mod vault;
