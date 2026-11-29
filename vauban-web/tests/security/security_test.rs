@@ -5062,7 +5062,15 @@ fn test_credential_auth_uses_expose_secret() {
 /// memory read to extract the host key.
 #[test]
 fn test_iacs_host_key_pem_is_zeroized() {
-    let shared_src = include_str!("../../../shared/src/iacs_host_key.rs");
+    // The code lives in `shared::sshd_host_key` since the SFTP listener
+    // shares it; `shared::iacs_host_key` re-exports it under its
+    // historical path. The hygiene is pinned where the buffers are.
+    let reexport_src = include_str!("../../../shared/src/iacs_host_key.rs");
+    assert!(
+        reexport_src.contains("pub use crate::sshd_host_key::"),
+        "shared::iacs_host_key must re-export shared::sshd_host_key, not carry a second copy"
+    );
+    let shared_src = include_str!("../../../shared/src/sshd_host_key.rs");
     assert!(
         shared_src.contains("data.zeroize();"),
         "shared::iacs_host_key::load_or_generate_host_key MUST zeroize the PEM `data` buffer"

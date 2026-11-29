@@ -1023,6 +1023,7 @@ mod tests {
             ("assets", "read_all"),
             ("assets", "manage"),
             ("assets", "connect_iacs"),
+            ("assets", "connect_sftp"),
             ("sessions", "read"),
             ("sessions", "write"),
             ("sessions", "supervise"),

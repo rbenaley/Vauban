@@ -276,6 +276,7 @@ pub(crate) async fn run_once(
             SessionType::Rdp => "rdp",
             SessionType::IacsTunnel => shared::access_guard::PROTOCOL_IACS_TUNNEL,
             SessionType::Mcp => "mcp",
+            SessionType::Sftp => shared::access_guard::PROTOCOL_SFTP,
         };
 
         match access

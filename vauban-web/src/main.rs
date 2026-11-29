@@ -1015,6 +1015,9 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
     // Bind DB pool for SSH/RDP RecordingLossObserved (process_incoming already running).
     if let Some(ref client) = app_state.ssh_proxy {
         client.set_db_pool(db_pool.clone()).await;
+        // Reports of the SFTP listener need the whole state (session
+        // row, lists, journal hydration).
+        client.set_app_state(app_state.clone()).await;
     }
     if let Some(ref client) = app_state.rdp_proxy {
         client.set_db_pool(db_pool.clone()).await;
@@ -1685,6 +1688,18 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
                 Redirect::permanent(&format!("/accounts/all-login-sessions/{uuid}/revoke"))
             }),
         )
+        .route(
+            "/accounts/sftp-mandates",
+            get(handlers::web::sftp_mandates_page),
+        )
+        .route(
+            "/accounts/sftp-mandates/rows",
+            get(handlers::web::sftp_mandate_rows),
+        )
+        .route(
+            "/accounts/sftp-mandates/{uuid}/revoke",
+            post(handlers::web::revoke_sftp_mandate),
+        )
         .route("/accounts/apikeys", get(handlers::web::api_keys))
         .route(
             "/accounts/apikeys/create",
@@ -1958,6 +1973,18 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
         .route(
             "/sessions/terminal/{session_id}",
             get(handlers::web::terminal_page),
+        )
+        // SFTP access for native clients (`[ssh.sftp]`). User zone: a
+        // mandate is for the caller, never for someone else. Both routes
+        // answer 404 while the listener is off or without
+        // `assets:connect_sftp`.
+        .route(
+            "/assets/{uuid}/sftp-mandate",
+            post(handlers::web::issue_sftp_mandate_for_asset),
+        )
+        .route(
+            "/sessions/terminal/{session_id}/sftp-mandate",
+            post(handlers::web::issue_sftp_mandate_from_terminal),
         )
         // RDP connection endpoints
         .route(

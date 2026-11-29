@@ -1,0 +1,56 @@
+{#- Fragment returned by the issuance routes into #sftp-mandate-result.
+    Shows the secret ONCE. The secret is text content of one element;
+    it appears in no attribute and in no script. -#}
+<div x-data x-init="$store.sftpModal.issued = true" class="space-y-4">
+    <div class="rounded-md bg-amber-50 dark:bg-amber-900/30 p-3 text-sm text-amber-800 dark:text-amber-200">
+        This secret is shown once. Copy it now: it cannot be displayed again.
+    </div>
+
+    <dl class="grid grid-cols-1 gap-x-4 gap-y-3 sm:grid-cols-3 text-sm">
+        <dt class="font-medium text-gray-500 dark:text-gray-400">Host</dt>
+        <dd class="sm:col-span-2 font-mono text-gray-900 dark:text-white break-all">{{ host }}</dd>
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">Port</dt>
+        <dd class="sm:col-span-2 font-mono text-gray-900 dark:text-white">{{ port }}</dd>
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">User name</dt>
+        <dd class="sm:col-span-2 font-mono text-gray-900 dark:text-white">{{ username }}</dd>
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">Password</dt>
+        <dd class="sm:col-span-2">
+            <code x-ref="secret" class="block rounded bg-gray-100 dark:bg-gray-900 px-2 py-1 font-mono text-xs text-gray-900 dark:text-white break-all select-all">{{ secret }}</code>
+            <button type="button"
+                    @click="navigator.clipboard.writeText($refs.secret.textContent.trim())"
+                    class="mt-2 inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-2.5 py-1.5 text-xs font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
+                Copy the password
+            </button>
+        </dd>
+
+        {% if let Some(fingerprint) = host_key_fingerprint %}
+        <dt class="font-medium text-gray-500 dark:text-gray-400">Server key</dt>
+        <dd class="sm:col-span-2 font-mono text-xs text-gray-900 dark:text-white break-all">{{ fingerprint }}</dd>
+        {% endif %}
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">Connect before</dt>
+        <dd class="sm:col-span-2 text-gray-900 dark:text-white">{{ window_ends_at|local_seconds(tz) }}</dd>
+    </dl>
+
+    <div class="rounded-md bg-gray-50 dark:bg-gray-900/50 p-3 text-xs text-gray-600 dark:text-gray-300 space-y-1">
+        <p>Command line: <code class="font-mono">sftp -P {{ port }} {{ username }}@{{ host }}</code></p>
+        <p>WinSCP, FileZilla: protocol SFTP, the host, port, user name and password above.</p>
+        <p>The password opens a connection from this computer only, until the time above, and at most
+           {{ max_connections }} connection{% if max_connections != 1 %}s{% endif %} at once. A connection already open continues after that
+           time, within the session duration of your access rule.</p>
+        {% if host_key_fingerprint.is_some() %}
+        <p>At the first connection your client shows the key of the server: it must match the one above.</p>
+        {% endif %}
+        <p>You can revoke this access at any time from <a href="/accounts/sftp-mandates" class="underline">SFTP access</a>.</p>
+    </div>
+
+    <div class="flex justify-end">
+        <button type="button" @click="$store.sftpModal.close()"
+                class="inline-flex justify-center rounded-md bg-teal-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-teal-500">
+            Done
+        </button>
+    </div>
+</div>

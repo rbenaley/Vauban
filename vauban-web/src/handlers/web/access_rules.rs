@@ -85,6 +85,8 @@ pub struct CreateAccessRuleWebForm {
     pub asset_group_id: i32,
     pub allowed_ssh: Option<String>,
     pub allowed_rdp: Option<String>,
+    /// SFTP for native clients. Not implied by `allowed_ssh`.
+    pub allowed_sftp: Option<String>,
     /// Master "IACS (all industrial protocols)" checkbox -- expanded
     /// at save time to every `iacs_*` asset_type so the admin does
     /// not have to tick five protocols separately. See
@@ -114,6 +116,8 @@ pub struct UpdateAccessRuleWebForm {
     pub asset_group_id: i32,
     pub allowed_ssh: Option<String>,
     pub allowed_rdp: Option<String>,
+    /// SFTP for native clients. Not implied by `allowed_ssh`.
+    pub allowed_sftp: Option<String>,
     /// Master IACS checkbox; see [`CreateAccessRuleWebForm::allowed_iacs`].
     pub allowed_iacs: Option<String>,
     pub valid_from: Option<String>,
@@ -163,6 +167,7 @@ fn iacs_protocols() -> Vec<String> {
 fn build_protocols(
     ssh: &Option<String>,
     rdp: &Option<String>,
+    sftp: &Option<String>,
     iacs: &Option<String>,
 ) -> Vec<String> {
     let mut protocols = Vec::new();
@@ -171,6 +176,10 @@ fn build_protocols(
     }
     if rdp.is_some() {
         protocols.push("rdp".to_string());
+    }
+    // A protocol of its own: ticking SSH never adds it.
+    if sftp.is_some() {
+        protocols.push(shared::access_guard::PROTOCOL_SFTP.to_string());
     }
     if iacs.is_some() {
         protocols.extend(iacs_protocols());
@@ -542,6 +551,7 @@ pub async fn access_rule_create_form(
         user_groups,
         asset_groups,
         industrial_enabled: state.config.industrial.enabled,
+        sftp_enabled: state.config.ssh.sftp.enabled,
     };
 
     match template.render() {
@@ -614,7 +624,20 @@ pub async fn create_access_rule_web(
         }
         None
     };
-    let protocols = build_protocols(&form.allowed_ssh, &form.allowed_rdp, &allowed_iacs_form);
+    // The SFTP checkbox is hidden while the listener is off; a forged
+    // field is refused rather than silently dropped.
+    if form.allowed_sftp.is_some() && !state.config.ssh.sftp.enabled {
+        return flash_redirect(
+            flash.error("SFTP cannot be added to an access rule while ssh.sftp.enabled = false"),
+            "/assets/access/new",
+        );
+    }
+    let protocols = build_protocols(
+        &form.allowed_ssh,
+        &form.allowed_rdp,
+        &form.allowed_sftp,
+        &allowed_iacs_form,
+    );
     if protocols.is_empty() {
         return flash_redirect(
             flash.error("At least one protocol must be selected"),
@@ -770,6 +793,10 @@ pub async fn access_rule_edit(
             asset_group_id: info.asset_group_id,
             allowed_ssh: info.allowed_protocols.iter().any(|p| p == "ssh"),
             allowed_rdp: info.allowed_protocols.iter().any(|p| p == "rdp"),
+            allowed_sftp: info
+                .allowed_protocols
+                .iter()
+                .any(|p| p == shared::access_guard::PROTOCOL_SFTP),
             allowed_iacs: any_iacs_protocol(&info.allowed_protocols),
             valid_from: format_rfc3339_to_local(&info.valid_from, browser_tz.0),
             valid_until: format_rfc3339_to_local(&info.valid_until, browser_tz.0),
@@ -807,6 +834,7 @@ pub async fn access_rule_edit(
         user_groups,
         asset_groups,
         industrial_enabled: state.config.industrial.enabled,
+        sftp_enabled: state.config.ssh.sftp.enabled,
     };
 
     match template.render() {
@@ -900,7 +928,34 @@ pub async fn update_access_rule_web(
         }
         None
     };
-    let mut protocols = build_protocols(&form.allowed_ssh, &form.allowed_rdp, &allowed_iacs_form);
+    if form.allowed_sftp.is_some() && !state.config.ssh.sftp.enabled {
+        return flash_redirect(
+            flash.error("SFTP cannot be added to an access rule while ssh.sftp.enabled = false"),
+            &format!("/assets/access/{}/edit", uuid_str),
+        );
+    }
+    let mut protocols = build_protocols(
+        &form.allowed_ssh,
+        &form.allowed_rdp,
+        &form.allowed_sftp,
+        &allowed_iacs_form,
+    );
+
+    // Same rule for SFTP as for IACS below: with the listener off the
+    // checkbox is hidden, so an edit must not strip `sftp` from a rule
+    // that already carries it.
+    if !state.config.ssh.sftp.enabled
+        && let Ok(existing) = state.access_client.get_access_rule(&uuid_str).await
+        && existing
+            .allowed_protocols
+            .iter()
+            .any(|p| p == shared::access_guard::PROTOCOL_SFTP)
+        && !protocols
+            .iter()
+            .any(|p| p == shared::access_guard::PROTOCOL_SFTP)
+    {
+        protocols.push(shared::access_guard::PROTOCOL_SFTP.to_string());
+    }
 
     // Frozen-but-preserved: when industrial is off, fetch the rule's
     // current `iacs_*` protocols and merge them back in so a no-op
@@ -1148,7 +1203,12 @@ mod tests {
 
     #[test]
     fn build_protocols_with_iacs_master_expands_to_every_iacs_variant() {
-        let protos = build_protocols(&Some("true".to_string()), &None, &Some("true".to_string()));
+        let protos = build_protocols(
+            &Some("true".to_string()),
+            &None,
+            &None,
+            &Some("true".to_string()),
+        );
         assert!(protos.contains(&"ssh".to_string()));
         assert!(!protos.contains(&"rdp".to_string()));
         assert!(protos.contains(&"iacs_modbus".to_string()));
@@ -1163,8 +1223,26 @@ mod tests {
     }
 
     #[test]
+    fn build_protocols_adds_sftp_only_when_ticked() {
+        let yes = Some("true".to_string());
+        // SSH alone is the terminal alone.
+        assert_eq!(build_protocols(&yes, &None, &None, &None), ["ssh"]);
+        assert_eq!(build_protocols(&None, &None, &yes, &None), ["sftp"]);
+        assert_eq!(
+            build_protocols(&yes, &yes, &yes, &None),
+            ["ssh", "rdp", "sftp"]
+        );
+        assert!(build_protocols(&None, &None, &None, &None).is_empty());
+    }
+
+    #[test]
     fn build_protocols_without_iacs_master_yields_no_iacs_protocols() {
-        let protos = build_protocols(&Some("true".to_string()), &Some("true".to_string()), &None);
+        let protos = build_protocols(
+            &Some("true".to_string()),
+            &Some("true".to_string()),
+            &None,
+            &None,
+        );
         assert_eq!(protos, vec!["ssh".to_string(), "rdp".to_string()]);
         assert!(!protos.iter().any(|p| p.starts_with("iacs_")));
     }

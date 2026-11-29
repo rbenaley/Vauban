@@ -26,6 +26,7 @@ pub fn session_kind_from_session_type(session_type: SessionType) -> SessionKind 
         SessionType::Rdp => SessionKind::Rdp,
         SessionType::IacsTunnel => SessionKind::Iacs,
         SessionType::Mcp => SessionKind::Mcp,
+        SessionType::Sftp => SessionKind::Sftp,
     }
 }
 

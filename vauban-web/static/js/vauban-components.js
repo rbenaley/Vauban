@@ -256,17 +256,66 @@ document.addEventListener('alpine:init', function () {
         asset_uuid: '',
         asset_type: '',
         require_mfa: false,
+        // Session type asked for, when the caller names one. An SSH asset
+        // serves two: `ssh` (terminal) and `sftp` (file transfer). The
+        // asset type alone does not say which is requested.
+        session_type: '',
         open: function (uuid, type, requireMfa) {
             this.asset_uuid = String(uuid || '');
             this.asset_type = String(type || '');
             this.require_mfa = !!requireMfa;
+            this.session_type = '';
             this.show = true;
         },
-        // The session type a request is filed under. An industrial asset
+        // As `open`, for a session type the asset type does not imply
+        // (`sftp` on an SSH asset).
+        openFor: function (uuid, type, requireMfa, sessionType) {
+            this.open(uuid, type, requireMfa);
+            this.session_type = String(sessionType || '');
+        },
+        // The session type a request is filed under: the one the caller
+        // named, else the one the asset type implies. An industrial asset
         // has one asset type per protocol (iacs_modbus, iacs_opcua, ...)
         // and a single session type; SSH, RDP and MCP use their own name.
         sessionType: function () {
+            if (this.session_type) {
+                return this.session_type;
+            }
             return this.asset_type.indexOf('iacs_') === 0 ? 'iacs_tunnel' : this.asset_type;
+        },
+    });
+
+    // Global store for the SFTP access modal.
+    //
+    // `open(url, label)` takes the issuance URL of an asset or of a
+    // terminal session. The secret the server returns is rendered by
+    // the server into the modal and is never held here: closing the
+    // modal empties the element that shows it.
+    Alpine.store('sftpModal', {
+        show: false,
+        url: '',
+        label: '',
+        totp_code: '',
+        issued: false,
+        open: function (url, label) {
+            this.url = String(url || '');
+            this.label = label ? '\u2014 ' + String(label) : '';
+            this.totp_code = '';
+            this.issued = false;
+            this.clearResult();
+            this.show = true;
+        },
+        close: function () {
+            this.show = false;
+            this.totp_code = '';
+            this.issued = false;
+            this.clearResult();
+        },
+        clearResult: function () {
+            var result = document.getElementById('sftp-mandate-result');
+            if (result) {
+                result.textContent = '';
+            }
         },
     });
 
@@ -1368,7 +1417,16 @@ document.addEventListener('DOMContentLoaded', function () {
         var store = Alpine.store('accessModal');
         var detail = evt.detail || {};
         if (typeof store.open === 'function' && detail.asset_uuid) {
-            store.open(detail.asset_uuid, detail.asset_type || '', !!detail.require_mfa);
+            if (detail.session_type && typeof store.openFor === 'function') {
+                store.openFor(
+                    detail.asset_uuid,
+                    detail.asset_type || '',
+                    !!detail.require_mfa,
+                    detail.session_type
+                );
+            } else {
+                store.open(detail.asset_uuid, detail.asset_type || '', !!detail.require_mfa);
+            }
         } else {
             store.show = true;
         }

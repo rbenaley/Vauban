@@ -13,6 +13,8 @@ pub enum SessionKind {
     Rdp,
     Iacs,
     Mcp,
+    /// SFTP connection: `session.sftp.jsonl`, sealed in `meta.json`.
+    Sftp,
 }
 
 /// Row selected for hydration (`recording_finalized_at IS NULL`).

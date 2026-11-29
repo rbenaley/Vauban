@@ -271,6 +271,10 @@ pub struct Config {
     /// MCP visit knobs. `enabled = false` hides connect and skips the leaf.
     #[serde(default)]
     pub mcp: McpSettings,
+    /// SSH proxy settings read by the web tier: `[ssh.sftp]`, the SFTP
+    /// listener for native clients.
+    #[serde(default)]
+    pub ssh: SshSettings,
     /// White-label / branding configuration. Currently only carries
     /// `[product.brand].name` -- the visible brand displayed in the
     /// top-left corner of every sidebar-bearing page. Defaults to
@@ -381,6 +385,92 @@ impl WebLdapConfig {
             self.login_username_min_length,
             self.login_password_min_length,
         )
+    }
+}
+
+/// Web-side `[ssh]` settings.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SshSettings {
+    /// The SFTP listener served by `vauban-proxy-ssh`.
+    #[serde(default)]
+    pub sftp: SftpSettings,
+}
+
+/// Web-side view of `[ssh.sftp]`.
+///
+/// The supervisor reads the same section, binds the socket and hands it
+/// to the proxy. The web tier needs it to decide whether mandates can be
+/// issued and to show the user where to connect.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SftpSettings {
+    /// Master switch. `false`: no button, and the issuance routes answer
+    /// as if they did not exist.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Address the listener binds, `ip:port`. The web tier shows its
+    /// port.
+    #[serde(default)]
+    pub bind_addr: String,
+    /// Host name or address users give to their SFTP client.
+    #[serde(default)]
+    pub advertised_host: String,
+    /// Read by the supervisor; kept here so both validate the same set.
+    #[serde(default = "SftpSettings::default_host_key_path")]
+    pub host_key_path: String,
+    /// Minutes during which a mandate can open a connection.
+    #[serde(default = "SftpSettings::default_max_mandate_minutes")]
+    pub max_mandate_minutes: u32,
+    /// Connections one mandate may hold open at once.
+    #[serde(default = "SftpSettings::default_max_connections_per_mandate")]
+    pub max_connections_per_mandate: u32,
+}
+
+impl Default for SftpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: String::new(),
+            advertised_host: String::new(),
+            host_key_path: Self::default_host_key_path(),
+            max_mandate_minutes: Self::default_max_mandate_minutes(),
+            max_connections_per_mandate: Self::default_max_connections_per_mandate(),
+        }
+    }
+}
+
+impl SftpSettings {
+    fn default_host_key_path() -> String {
+        "/var/lib/vauban/sftp_host_ed25519".to_string()
+    }
+
+    fn default_max_mandate_minutes() -> u32 {
+        shared::sftp_mandate::DEFAULT_MAX_MANDATE_MINUTES
+    }
+
+    fn default_max_connections_per_mandate() -> u32 {
+        shared::sftp_mandate::DEFAULT_MAX_CONNECTIONS_PER_MANDATE
+    }
+
+    /// Fail-closed validation, with the checker the supervisor uses. A
+    /// disabled listener is not checked.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.listen_port().map(|_| ())
+    }
+
+    /// Port users connect to, for an enabled listener.
+    pub fn listen_port(&self) -> Result<u16, String> {
+        shared::sftp_mandate::ListenerSettings {
+            bind_addr: &self.bind_addr,
+            advertised_host: &self.advertised_host,
+            host_key_path: &self.host_key_path,
+            max_mandate_minutes: self.max_mandate_minutes,
+            max_connections_per_mandate: self.max_connections_per_mandate,
+        }
+        .validate()
+        .map(|addr| addr.port())
     }
 }
 
@@ -1894,6 +1984,14 @@ impl Config {
         // must stop the boot (fail-closed), never silently alter the policy.
         config
             .security
+            .validate()
+            .map_err(crate::error::AppError::Config)?;
+
+        // `[ssh.sftp]`: an enabled listener with a value out of range
+        // stops the web tier, as it stops the supervisor.
+        config
+            .ssh
+            .sftp
             .validate()
             .map_err(crate::error::AppError::Config)?;
 

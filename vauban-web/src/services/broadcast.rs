@@ -59,6 +59,13 @@ pub enum WsChannel {
     /// One inner-TLS tunnel on `GET /mcp/tunnel`. High-cardinality:
     /// one channel instance per attached shim.
     McpTunnel(String),
+    /// SFTP mandates of one user (for /accounts/sftp-mandates). One
+    /// channel per user: a row pushed here is that user's own mandate
+    /// and never carries the secret or its hash. High-cardinality.
+    UserSftpMandates(String),
+    /// Every SFTP mandate, for holders of `sessions:supervise` on the
+    /// same page. Singleton; subscribed only with the permission.
+    AdminSftpMandates,
 }
 
 impl WsChannel {
@@ -80,6 +87,8 @@ impl WsChannel {
             }
             WsChannel::IacsRequests => "iacs:requests".to_string(),
             WsChannel::McpTunnel(id) => format!("mcp:tunnel:{id}"),
+            WsChannel::UserSftpMandates(user_id) => format!("user:{}:sftp-mandates", user_id),
+            WsChannel::AdminSftpMandates => "admin:sftp-mandates".to_string(),
         }
     }
 
@@ -116,6 +125,7 @@ impl WsChannel {
             | WsChannel::Notifications
             | WsChannel::SessionsList
             | WsChannel::AdminAuthSessions
+            | WsChannel::AdminSftpMandates
             | WsChannel::IacsRequests => true,
             // Parametric channels: one instance per session / user.
             // DashboardStatsUser is parametric because we open one
@@ -126,6 +136,7 @@ impl WsChannel {
             | WsChannel::UserAuthSessions(_)
             | WsChannel::UserApiKeys(_)
             | WsChannel::DashboardStatsUser(_)
+            | WsChannel::UserSftpMandates(_)
             | WsChannel::McpTunnel(_) => false,
         }
     }
@@ -151,6 +162,7 @@ impl WsChannel {
             "dashboard:recent-activity" => Some(WsChannel::RecentActivity),
             "notifications" => Some(WsChannel::Notifications),
             "iacs:requests" => Some(WsChannel::IacsRequests),
+            "admin:sftp-mandates" => Some(WsChannel::AdminSftpMandates),
             s if s.starts_with("mcp:tunnel:") => {
                 let id = s.strip_prefix("mcp:tunnel:")?.to_string();
                 if id.is_empty() {
@@ -169,6 +181,17 @@ impl WsChannel {
                     .strip_suffix(":auth-sessions")?
                     .to_string();
                 Some(WsChannel::UserAuthSessions(user_id))
+            }
+            s if s.starts_with("user:") && s.ends_with(":sftp-mandates") => {
+                let user_id = s
+                    .strip_prefix("user:")?
+                    .strip_suffix(":sftp-mandates")?
+                    .to_string();
+                if user_id.is_empty() {
+                    None
+                } else {
+                    Some(WsChannel::UserSftpMandates(user_id))
+                }
             }
             s if s.starts_with("user:") && s.ends_with(":api-keys") => {
                 let user_id = s
@@ -1331,6 +1354,25 @@ mod tests {
     // ========================================================================
 
     #[test]
+    fn sftp_mandate_channels_have_their_wire_names() {
+        let user = WsChannel::UserSftpMandates("u-1".into());
+        assert_eq!(user.as_str(), "user:u-1:sftp-mandates");
+        assert_eq!(WsChannel::parse("user:u-1:sftp-mandates"), Some(user));
+        assert_eq!(WsChannel::AdminSftpMandates.as_str(), "admin:sftp-mandates");
+        assert_eq!(
+            WsChannel::parse("admin:sftp-mandates"),
+            Some(WsChannel::AdminSftpMandates)
+        );
+        // No user, no channel.
+        assert_eq!(WsChannel::parse("user::sftp-mandates"), None);
+        // The two users' channels are different names.
+        assert_ne!(
+            WsChannel::UserSftpMandates("a".into()).as_str(),
+            WsChannel::UserSftpMandates("b".into()).as_str()
+        );
+    }
+
+    #[test]
     fn is_low_cardinality_classification_is_exhaustive() {
         // Singleton channels: ONE per service. Logging at INFO is safe.
         for low in &[
@@ -1341,6 +1383,7 @@ mod tests {
             WsChannel::Notifications,
             WsChannel::SessionsList,
             WsChannel::AdminAuthSessions,
+            WsChannel::AdminSftpMandates,
             WsChannel::IacsRequests,
         ] {
             assert!(
@@ -1357,6 +1400,7 @@ mod tests {
             WsChannel::UserAuthSessions("any".into()),
             WsChannel::UserApiKeys("any".into()),
             WsChannel::DashboardStatsUser("any-uuid".into()),
+            WsChannel::UserSftpMandates("any-uuid".into()),
             WsChannel::McpTunnel("1".into()),
         ] {
             assert!(
@@ -1730,6 +1774,7 @@ mod tests {
                 Just(WsChannel::Notifications),
                 Just(WsChannel::SessionsList),
                 Just(WsChannel::AdminAuthSessions),
+                Just(WsChannel::AdminSftpMandates),
                 Just(WsChannel::IacsRequests),
             ]
         }
@@ -1745,6 +1790,7 @@ mod tests {
                 safe_id().prop_map(WsChannel::SessionLive),
                 safe_id().prop_map(WsChannel::UserAuthSessions),
                 safe_id().prop_map(WsChannel::UserApiKeys),
+                safe_id().prop_map(WsChannel::UserSftpMandates),
                 safe_id().prop_map(WsChannel::DashboardStatsUser),
             ]
         }

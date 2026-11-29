@@ -66,6 +66,14 @@ pub async fn start_cleanup_tasks(state: AppState, idle_timeout_secs: u64) {
 /// never aborts the loop.
 async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
     let db_pool = &state.db_pool;
+    // SFTP mandates whose opening window ended since the previous
+    // tick: their lists reload and show "Window closed". One tick of
+    // margin so a late pass does not skip a window.
+    if state.config.ssh.sftp.enabled {
+        let now = chrono::Utc::now();
+        let since = now - chrono::Duration::seconds(2 * CLEANUP_INTERVAL_SECS as i64);
+        crate::services::sftp_mandate::broadcast_closed_windows(state, since, now).await;
+    }
     // Cleanup expired or long-idle auth sessions (Issue #8).
     match cleanup_expired_or_idle_sessions(db_pool, idle_timeout_secs).await {
         Ok(count) => {

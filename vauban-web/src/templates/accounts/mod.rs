@@ -12,6 +12,7 @@ pub mod mfa_setup;
 pub mod mfa_verify;
 pub mod profile;
 pub mod session_list;
+pub mod sftp_mandates;
 pub mod user_create;
 pub mod user_detail;
 pub mod user_edit;

@@ -1279,6 +1279,57 @@ async fn revoke_refuses_what_it_cannot_attribute() {
     assert!(s.resolve(hash).await.is_ok());
 }
 
+#[tokio::test]
+async fn revoke_by_policy_works_for_an_account_just_disabled() {
+    // The account is disabled, then its mandates are revoked in its
+    // name: the revocation must not depend on the account being active.
+    let s = Scenario::new().await;
+    let (hash, mandate_uuid) = s.issue().await;
+    let mut conn = s.pool.get().await.unwrap();
+    diesel::update(users::table.filter(users::id.eq(s.user_id)))
+        .set(users::is_active.eq(false))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let as_owner = handle_revoke(
+        &mut conn,
+        &mandate_uuid.to_string(),
+        &s.user_uuid.to_string(),
+        REVOKE_REASON_OWNER,
+        Utc::now(),
+    )
+    .await;
+    assert!(
+        matches!(
+            as_owner,
+            AccessResponse::SftpMandateRevoked { revoked: false }
+        ),
+        "a disabled account revokes nothing as a person"
+    );
+    let by_policy = handle_revoke(
+        &mut conn,
+        &mandate_uuid.to_string(),
+        &s.user_uuid.to_string(),
+        shared::sftp_mandate::REVOKE_REASON_POLICY,
+        Utc::now(),
+    )
+    .await;
+    assert!(matches!(
+        by_policy,
+        AccessResponse::SftpMandateRevoked { revoked: true }
+    ));
+    let (reason, by): (Option<String>, Option<i32>) = sftp_mandates::table
+        .filter(sftp_mandates::uuid.eq(mandate_uuid))
+        .select((sftp_mandates::revoke_reason, sftp_mandates::revoked_by_id))
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(reason.as_deref(), Some("policy"));
+    assert_eq!(by, None);
+    drop(conn);
+    assert!(s.resolve(hash).await.is_err());
+}
+
 async fn listed(pool: &DbPool, now: DateTime<Utc>) -> Vec<SftpMandateAddress> {
     let mut conn = pool.get().await.unwrap();
     match handle_list_addresses(&mut conn, now).await {

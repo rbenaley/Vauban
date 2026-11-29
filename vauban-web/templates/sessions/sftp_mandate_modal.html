@@ -1,0 +1,98 @@
+<!--
+  SFTP access modal -- Alpine.js driven. Included ONCE per page (asset
+  list, SSH terminal, My Requests).
+
+  The per-row "SFTP" button calls `$store.sftpModal.open(url, label)`
+  with the issuance URL of the asset (or of the terminal session). The
+  form asks for a code from the authenticator app, every time, whatever
+  the access rule says about MFA: the secret it returns is a bearer
+  credential.
+
+  The secret is shown ONCE, in the fragment the server returns into
+  `#sftp-mandate-result`. It is never placed in a JavaScript string or
+  in an attribute: the copy button reads the text of the element.
+  Closing the modal empties the result.
+-->
+<div x-show="$store.sftpModal.show"
+     x-transition:enter="transition ease-out duration-300"
+     x-transition:enter-start="opacity-0"
+     x-transition:enter-end="opacity-100"
+     x-transition:leave="transition ease-in duration-200"
+     x-transition:leave-start="opacity-100"
+     x-transition:leave-end="opacity-0"
+     class="fixed inset-0 z-50 overflow-y-auto"
+     x-cloak>
+    <div class="flex min-h-full items-end justify-center p-4 text-center sm:items-center sm:p-0">
+        <div class="fixed inset-0 bg-gray-500/75 dark:bg-gray-900/75 transition-opacity"
+             @click="$store.sftpModal.close()"></div>
+
+        <div x-show="$store.sftpModal.show"
+             class="relative transform overflow-hidden rounded-lg bg-white dark:bg-gray-800 px-4 pb-4 pt-5 text-left shadow-xl transition-all sm:my-8 sm:w-full sm:max-w-xl sm:p-6">
+
+            <div class="absolute right-0 top-0 pr-4 pt-4">
+                <button type="button" @click="$store.sftpModal.close()"
+                        class="rounded-md bg-white dark:bg-gray-800 text-gray-400 hover:text-gray-500 dark:hover:text-gray-300">
+                    <span class="sr-only">Close</span>
+                    <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/>
+                    </svg>
+                </button>
+            </div>
+
+            <div class="sm:flex sm:items-start">
+                <div class="mx-auto flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-full bg-teal-100 dark:bg-teal-900/50 sm:mx-0 sm:h-10 sm:w-10">
+                    <svg class="h-6 w-6 text-teal-600 dark:text-teal-400" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M7.5 7.5h-.75A2.25 2.25 0 004.5 9.75v7.5a2.25 2.25 0 002.25 2.25h7.5a2.25 2.25 0 002.25-2.25v-7.5a2.25 2.25 0 00-2.25-2.25h-.75m0-3l-3-3m0 0l-3 3m3-3v11.25m6-2.25h.75a2.25 2.25 0 012.25 2.25v7.5a2.25 2.25 0 01-2.25 2.25h-7.5a2.25 2.25 0 01-2.25-2.25v-.75"/>
+                    </svg>
+                </div>
+                <div class="mt-3 text-center sm:ml-4 sm:mt-0 sm:text-left flex-1 min-w-0">
+                    <h3 class="text-base font-semibold leading-6 text-gray-900 dark:text-white">
+                        SFTP access
+                        <span class="font-normal text-gray-500 dark:text-gray-400" x-text="$store.sftpModal.label"></span>
+                    </h3>
+                    <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                        Use your own SFTP client (sftp, WinSCP, FileZilla). Vauban gives you a one-time
+                        secret to use as the password. Every request is recorded.
+                    </p>
+
+                    <form class="mt-4 space-y-4"
+                          x-data="csrf"
+                          x-show="!$store.sftpModal.issued"
+                          @submit.prevent="htmx.ajax('POST', $store.sftpModal.url, {source: $el, target: '#sftp-mandate-result', swap: 'innerHTML'})">
+                        <input type="hidden" name="csrf_token" x-model="token" />
+                        <div>
+                            <label for="sftp-modal-totp" class="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                                Authenticator code <span class="text-red-500">*</span>
+                            </label>
+                            <input id="sftp-modal-totp"
+                                   name="totp_code"
+                                   type="text"
+                                   inputmode="numeric"
+                                   pattern="[0-9]{6}"
+                                   maxlength="6"
+                                   autocomplete="one-time-code"
+                                   required
+                                   x-model="$store.sftpModal.totp_code"
+                                   class="mt-1 block w-full sm:w-40 rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm font-mono tracking-widest">
+                            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                                Asked each time, even when the access rule does not require MFA for a terminal.
+                            </p>
+                        </div>
+                        <div class="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+                            <button type="button" @click="$store.sftpModal.close()"
+                                    class="inline-flex justify-center rounded-md bg-white dark:bg-gray-700 px-3 py-2 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
+                                Cancel
+                            </button>
+                            <button type="submit"
+                                    class="inline-flex justify-center rounded-md bg-teal-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-teal-500">
+                                Get SFTP access
+                            </button>
+                        </div>
+                    </form>
+
+                    <div id="sftp-mandate-result" class="mt-4"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>

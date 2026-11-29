@@ -242,6 +242,13 @@ mod detector_proptests {
             // `shield` itself in a firing sequence; `before` is clean
             // ([a-z0-9 ] only, no `=`) and `shield` breaks attribute
             // position, so the whole document is clean.
+            // The padding can spell a handler of its own: `before` ending
+            // in `on` followed by an alphabetic shield gives `ona…=` in
+            // attribute position (before = "on", shield = 'a'). That
+            // document is rightly detected and is not what this property
+            // is about, so it is set aside: the surroundings must be
+            // clean once the shielded token is taken out.
+            prop_assume!(is_clean(&format!("{before}{shield}{gap}=\"x\"")));
             let doc = format!("{before}{shield}on{suffix}{gap}=\"x\"");
             prop_assert!(
                 is_clean(&doc),

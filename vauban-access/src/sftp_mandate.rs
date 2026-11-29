@@ -756,8 +756,9 @@ pub(crate) async fn resolve(
 /// `RevokeSftpMandate`: mark a live mandate revoked.
 ///
 /// Whether the actor may revoke (owner, or `sessions:supervise`) is
-/// decided by vauban-web, which holds the session. Here the actor must
-/// exist and the reason must be one a caller may give.
+/// decided by vauban-web, which holds the session. Here the reason must
+/// be one a caller may give, and a person who revokes must be an active
+/// account.
 pub async fn handle_revoke(
     conn: &mut DbConnection,
     mandate_uuid: &str,
@@ -776,8 +777,13 @@ pub async fn handle_revoke(
         warn!(reason, "RevokeSftpMandate: reason outside the closed set");
         return not_revoked;
     }
-    let Some(actor_id) = active_user_id(conn, actor_uuid).await else {
-        return not_revoked;
+    // A person who revokes must be an active account. A revocation by
+    // policy (account disabled, asset deleted) is the appliance acting:
+    // the account it is attributed to may be the one just disabled.
+    let actor_id = match active_user_id(conn, actor_uuid).await {
+        Some(id) => Some(id),
+        None if reason == shared::sftp_mandate::REVOKE_REASON_POLICY => None,
+        None => return not_revoked,
     };
     let updated = diesel::update(
         sftp_mandates::table
@@ -786,7 +792,7 @@ pub async fn handle_revoke(
     )
     .set((
         sftp_mandates::revoked_at.eq(Some(now)),
-        sftp_mandates::revoked_by_id.eq(Some(actor_id)),
+        sftp_mandates::revoked_by_id.eq(actor_id),
         sftp_mandates::revoke_reason.eq(Some(reason)),
     ))
     .execute(conn)

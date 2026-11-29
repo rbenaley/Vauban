@@ -156,6 +156,9 @@ pub struct ProxySshClient {
     pending_test_requests: StdMutex<HashMap<u64, SimpleResultSender>>,
     /// Late-bound DB pool for `RecordingLossObserved` (I-LOSS-3).
     db_pool: Mutex<Option<DbPool>>,
+    /// Late-bound application state, for what an SFTP connection needs
+    /// when it opens or ends: session row, lists, journal hydration.
+    app_state: Mutex<Option<crate::AppState>>,
 }
 
 impl ProxySshClient {
@@ -172,6 +175,7 @@ impl ProxySshClient {
             pending_push_requests: StdMutex::new(HashMap::new()),
             pending_test_requests: StdMutex::new(HashMap::new()),
             db_pool: Mutex::new(None),
+            app_state: Mutex::new(None),
         }))
     }
 
@@ -179,6 +183,13 @@ impl ProxySshClient {
     /// already be running).
     pub async fn set_db_pool(&self, pool: DbPool) {
         *self.db_pool.lock().await = Some(pool);
+    }
+
+    /// Bind the application state after it is built, so the reports of
+    /// the SFTP listener (`SftpSessionOpened`, `SftpSessionClosed`) can
+    /// be persisted. Until then they are logged and dropped.
+    pub async fn set_app_state(&self, state: crate::AppState) {
+        *self.app_state.lock().await = Some(state);
     }
 
     /// Subscribe to SSH data for a specific session.
@@ -303,6 +314,47 @@ impl ProxySshClient {
             session_id: session_id.to_string(),
         };
 
+        self.core
+            .send_fire_and_forget(&msg)
+            .map_err(|e| e.into_app_ipc())
+    }
+
+    // ==================== SFTP listener ====================
+
+    /// Tell the proxy the address a new mandate was issued to: until the
+    /// opening window ends, that address may reach the SFTP sshd.
+    pub fn announce_sftp_mandate(
+        &self,
+        mandate_uuid: &str,
+        ip: &str,
+        window_ends_at: i64,
+    ) -> AppResult<()> {
+        let msg = Message::SftpMandateAnnounce {
+            mandate_uuid: mandate_uuid.to_string(),
+            ip: ip.to_string(),
+            window_ends_at,
+        };
+        self.core
+            .send_fire_and_forget(&msg)
+            .map_err(|e| e.into_app_ipc())
+    }
+
+    /// A mandate was revoked: the proxy forgets its address and closes
+    /// every connection opened with it.
+    pub fn revoke_sftp_mandate(&self, mandate_uuid: &str) -> AppResult<()> {
+        let msg = Message::SftpMandateRevoke {
+            mandate_uuid: mandate_uuid.to_string(),
+        };
+        self.core
+            .send_fire_and_forget(&msg)
+            .map_err(|e| e.into_app_ipc())
+    }
+
+    /// Close one SFTP connection.
+    pub fn close_sftp_session(&self, session_id: &str) -> AppResult<()> {
+        let msg = Message::SftpSessionClose {
+            session_id: session_id.to_string(),
+        };
         self.core
             .send_fire_and_forget(&msg)
             .map_err(|e| e.into_app_ipc())
@@ -757,6 +809,49 @@ impl ProxySshClient {
                     debug!(session_id = %session_id, "SSH data received but no WebSocket subscribed");
                 }
             }
+
+            Message::SftpSessionOpened { session_id, .. } => {
+                // What the proxy says is checked against the database:
+                // only a row vauban-access inserted for an SFTP session
+                // changes.
+                match self.app_state.lock().await.clone() {
+                    Some(state) => {
+                        crate::services::sftp_mandate::on_opened(&state, &session_id).await;
+                    }
+                    None => warn!(
+                        session_id = %session_id,
+                        "SftpSessionOpened before the application state is bound; ignored"
+                    ),
+                }
+            }
+
+            Message::SftpSessionClosed {
+                session_id,
+                cause,
+                bytes_read,
+                bytes_written,
+                requests,
+                recording_dir,
+            } => match self.app_state.lock().await.clone() {
+                Some(state) => {
+                    crate::services::sftp_mandate::on_closed(
+                        &state,
+                        crate::services::sftp_mandate::ClosedReport {
+                            session_id: &session_id,
+                            cause,
+                            bytes_read,
+                            bytes_written,
+                            requests,
+                            recording_dir: &recording_dir,
+                        },
+                    )
+                    .await;
+                }
+                None => warn!(
+                    session_id = %session_id,
+                    "SftpSessionClosed before the application state is bound; ignored"
+                ),
+            },
 
             Message::RecordingLossObserved { session_id } => {
                 if let Some(pool) = self.db_pool.lock().await.as_ref() {

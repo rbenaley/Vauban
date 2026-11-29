@@ -38,6 +38,40 @@ pub struct AssetListItem {
     /// (Modbus, OPC-UA, ...). Empty string for non-IACS rows. Drives
     /// the small grey badge displayed on every IACS row.
     pub iacs_protocol_label: String,
+    /// The SFTP button of this row, pre-resolved by the handler.
+    pub sftp: SftpButton,
+    /// An SSH asset the user sees only through a rule for `sftp`: no
+    /// rule grants the terminal, so the row offers file transfer and no
+    /// Connect button.
+    pub terminal_hidden: bool,
+}
+
+/// What the row offers for SFTP access with a native client.
+///
+/// Resolved per user and per asset from the access rules that name the
+/// protocol `sftp`. It only drives the display: vauban-access decides
+/// again when a mandate is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SftpButton {
+    /// No button: not an SSH asset, listener off, no permission, or no
+    /// rule grants `sftp`.
+    #[default]
+    Hidden,
+    /// A rule grants `sftp` and wants an approval the user does not
+    /// hold: the button files a request for the protocol `sftp`.
+    Request,
+    /// The user can ask for a mandate now.
+    Available,
+}
+
+impl SftpButton {
+    pub fn is_available(&self) -> bool {
+        matches!(self, SftpButton::Available)
+    }
+
+    pub fn needs_request(&self) -> bool {
+        matches!(self, SftpButton::Request)
+    }
 }
 
 #[derive(Template)]
@@ -102,6 +136,8 @@ mod tests {
             require_mfa: false,
             is_iacs: false,
             iacs_protocol_label: String::new(),
+            sftp: Default::default(),
+            terminal_hidden: false,
         }
     }
 

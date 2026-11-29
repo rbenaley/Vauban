@@ -114,6 +114,7 @@ impl LiveSession {
             "rdp" => "RDP",
             "iacs_tunnel" => "IACS",
             "mcp" => "MCP",
+            "sftp" => "SFTP",
             _ => "OTHER",
         }
     }

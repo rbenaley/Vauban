@@ -66,6 +66,9 @@ pub async fn terminate_live_session(
         SessionType::Rdp => state.config.recording.rdp_recording_enabled(),
         SessionType::IacsTunnel => state.config.recording.iacs_recording_enabled(),
         SessionType::Mcp => state.config.recording.mcp_recording_enabled(),
+        // The SFTP journal is written by the SSH proxy and sealed over
+        // the SSH recording channel.
+        SessionType::Sftp => state.config.recording.ssh_recording_enabled(),
     };
 
     let updated_session = if is_recording {
@@ -122,6 +125,15 @@ pub async fn terminate_live_session(
             if let Some(ref proxy) = state.rdp_proxy {
                 let _ = proxy.close_session(&session_uuid_str);
                 proxy.unsubscribe_session(&session_uuid_str).await;
+            }
+        }
+        // An SFTP connection lives in vauban-proxy-ssh, next to the
+        // terminals. The close is pushed; the proxy seals the journal
+        // and answers `SftpSessionClosed`, which is a no-op on a row
+        // already terminated here.
+        SessionType::Sftp => {
+            if let Some(ref proxy) = state.ssh_proxy {
+                let _ = proxy.close_sftp_session(&session_uuid_str);
             }
         }
         // IACS tunnels live exclusively in `vauban-proxy-iacs`.
@@ -331,6 +343,10 @@ pub async fn resend_lost_terminates(state: &AppState) -> usize {
                 .rdp_proxy
                 .as_ref()
                 .is_some_and(|p| p.close_session(&sid).is_ok()),
+            SessionType::Sftp => state
+                .ssh_proxy
+                .as_ref()
+                .is_some_and(|p| p.close_sftp_session(&sid).is_ok()),
             SessionType::IacsTunnel => state
                 .proxy_iacs
                 .as_ref()

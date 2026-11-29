@@ -84,14 +84,20 @@ pub fn approval_gate(require_approval: bool, grant: Option<ApprovedGrant>) -> Ap
 
 type Conn = diesel_async::pooled_connection::deadpool::Object<diesel_async::AsyncPgConnection>;
 
-/// The caller's live approved request for `asset_id`: status `approved`,
-/// its own (`user_id`), and not past its validity horizon at `now`.
+/// The caller's live approved request for `asset_id` **and for this
+/// session type**: status `approved`, its own (`user_id`), and not past
+/// its validity horizon at `now`.
+///
+/// The session type is part of the grant. An SSH asset serves a
+/// terminal (`ssh`) and file transfer (`sftp`); an approver who read a
+/// request for one did not approve the other.
 ///
 /// A database error is no grant (fail-closed).
 pub async fn find_approved_grant(
     conn: &mut Conn,
     user_id: i32,
     asset_id: i32,
+    session_type: crate::models::session::SessionType,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<ApprovedGrant> {
     use crate::schema::proxy_sessions;
@@ -101,6 +107,7 @@ pub async fn find_approved_grant(
     proxy_sessions::table
         .filter(proxy_sessions::user_id.eq(user_id))
         .filter(proxy_sessions::asset_id.eq(asset_id))
+        .filter(proxy_sessions::session_type.eq(session_type))
         .filter(proxy_sessions::status.eq("approved"))
         .filter(
             proxy_sessions::expires_at

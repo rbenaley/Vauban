@@ -122,6 +122,25 @@ scan_handler "${SRC_DIR}/handlers/web/ssh.rs"      "pub async fn terminal_page("
 scan_handler "${SRC_DIR}/handlers/web/rdp.rs"      "pub async fn rdp_page("         "rdp.rs:rdp_page"
 scan_handler "${SRC_DIR}/handlers/web/sessions.rs" "pub async fn session_detail("   "sessions.rs:session_detail"
 
+# SFTP mandate issued from a terminal: the route takes a session UUID,
+# so it goes through the seam like the pages above. It then reads the
+# row once more to require strict ownership (the supervision override
+# of the seam must not let a supervisor draw a mandate from someone
+# else's terminal); that read must come AFTER the seam.
+SFTP_HANDLER="${SRC_DIR}/handlers/web/sftp.rs"
+if [[ -f "${SFTP_HANDLER}" ]]; then
+    sftp_body="$(awk '/pub async fn issue_sftp_mandate_from_terminal\(/{f=1} f{print} f&&/^}/{exit}' "${SFTP_HANDLER}")"
+    seam_line="$(grep -n 'session_access::verify(' <<<"${sftp_body}" | head -n1 | cut -d: -f1)"
+    read_line="$(grep -n 'proxy_sessions::uuid.eq(' <<<"${sftp_body}" | head -n1 | cut -d: -f1)"
+    if [[ -z "${seam_line}" ]]; then
+        echo "sftp.rs:issue_sftp_mandate_from_terminal: must call session_access::verify(" >&2
+        errors=1
+    elif [[ -n "${read_line}" && "${read_line}" -lt "${seam_line}" ]]; then
+        echo "sftp.rs:issue_sftp_mandate_from_terminal: session row read before session_access::verify(" >&2
+        errors=1
+    fi
+fi
+
 if [[ ${errors} -ne 0 ]]; then
     echo >&2
     echo "[lint] Forbidden bypass of services::session_access detected." >&2

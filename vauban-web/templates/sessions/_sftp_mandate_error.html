@@ -1,0 +1,14 @@
+{#- Fragment returned by the issuance routes when no mandate was created.
+    `message` is one of the constant sentences of the handler. -#}
+<div class="rounded-md bg-red-50 dark:bg-red-900/30 p-3 text-sm text-red-800 dark:text-red-200" role="alert">
+    {{ message }}
+    {% if request_access %}
+    <div class="mt-2">
+        <button type="button"
+                @click="$store.sftpModal.close(); $store.accessModal.openFor('{{ asset_uuid }}', 'ssh', false, 'sftp')"
+                class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-2.5 py-1.5 text-xs font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
+            Request SFTP access
+        </button>
+    </div>
+    {% endif %}
+</div>

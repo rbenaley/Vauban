@@ -202,6 +202,29 @@
                         </div>
                     </div>
                     <div class="flex flex-wrap items-center gap-2 sm:flex-shrink-0">
+                        {# SFTP access with a native client, for SSH assets a rule
+                           grants `sftp` on. Its own button: `sftp` is a protocol
+                           of its own, with its own rule and its own approval. The
+                           label of the asset is read from a data attribute, never
+                           interpolated in a script. #}
+                        {% if asset.sftp.needs_request() %}
+                        <button type="button"
+                                data-testid="request-sftp-btn"
+                                title="SFTP access to this asset requires an approval"
+                                @click="$store.accessModal.openFor('{{ asset.uuid }}', 'ssh', {{ asset.require_mfa }}, 'sftp')"
+                                class="rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-amber-700 dark:text-amber-300 shadow-sm ring-1 ring-inset ring-amber-300 dark:ring-amber-700 hover:bg-amber-50 dark:hover:bg-gray-600">
+                            Request SFTP
+                        </button>
+                        {% else if asset.sftp.is_available() %}
+                        <button type="button"
+                                data-testid="sftp-btn"
+                                data-label="{{ asset.name }}"
+                                title="File transfer with your own SFTP client"
+                                @click="$store.sftpModal.open('/assets/{{ asset.uuid }}/sftp-mandate', $el.dataset.label)"
+                                class="rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-teal-700 dark:text-teal-300 shadow-sm ring-1 ring-inset ring-teal-300 dark:ring-teal-700 hover:bg-teal-50 dark:hover:bg-gray-600">
+                            SFTP
+                        </button>
+                        {% endif %}
                         {# Issue #27 - asset zone split: no View link in the user zone.
                            CRUD lives at /assets/manage/* (admin-only).
 
@@ -217,7 +240,10 @@
                            with only the three fields the modaux need:
                            `asset.uuid`, `asset.asset_type`,
                            `asset.require_mfa`. #}
-                        {% if asset.is_iacs %}
+                        {% if asset.terminal_hidden %}
+                        {# Listed through a rule for `sftp` alone: file transfer only,
+                           no terminal to connect to. #}
+                        {% else if asset.is_iacs %}
                         {# IACS Connect button (lot L2 -- Connect blue + EWS gate).
                            Three-way decision tree:
                              1. Casbin/kill-switch denies (`!iacs_connect_allowed`)
@@ -442,6 +468,7 @@
        modaux is now a 410 Gone -- see `gone_asset_user_view`. #}
     {% include "sessions/access_request_modal.html" %}
     {% include "sessions/justification_modal.html" %}
+    {% include "sessions/sftp_mandate_modal.html" %}
 </div>
 {% endblock %}
 

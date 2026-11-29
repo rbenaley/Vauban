@@ -167,6 +167,7 @@ pub mod session_history_presentation_proptest;
 pub mod session_identity_pair_e2e_test;
 pub mod session_pages_test;
 pub mod session_status_families_proptest;
+pub mod sftp_mandate_test;
 pub mod sidebar_assets_split_test;
 pub mod sidebar_menu_test;
 pub mod sidebar_user_zone_test;

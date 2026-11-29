@@ -269,6 +269,11 @@ pub async fn connect_rdp(
                 proxy_sessions::table
                     .filter(proxy_sessions::user_id.eq(user_id))
                     .filter(proxy_sessions::asset_id.eq(asset_id))
+                    // The approval of this protocol, not of another one
+                    // the same asset serves.
+                    .filter(
+                        proxy_sessions::session_type.eq(crate::models::session::SessionType::Rdp),
+                    )
                     .filter(proxy_sessions::status.eq("approved"))
                     .filter(
                         proxy_sessions::expires_at

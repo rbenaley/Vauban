@@ -1141,6 +1141,8 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
             | AuditEventType::McpToolCallUpstreamFailed
             | AuditEventType::McpToolDefinitionDrift
             | AuditEventType::RdpAuthFailed
+            | AuditEventType::SftpMandateIssued
+            | AuditEventType::SftpMandateRevoked
     )
 }
 

@@ -20,6 +20,8 @@ pub const FORMAT_FMP4_DASH: &str = "fmp4-dash";
 pub const FORMAT_FMP4_FLAT: &str = "fmp4-flat";
 pub const FORMAT_PCAP_BUNDLE: &str = "pcap-bundle";
 pub const FORMAT_MCP_JSONL: &str = "mcp-jsonl-v1";
+/// One JSON line per SFTP request, written by vauban-proxy-ssh.
+pub const FORMAT_SFTP_JSONL: &str = "sftp-jsonl-v1";
 
 #[derive(Debug, Deserialize)]
 struct SshMeta {
@@ -73,6 +75,17 @@ struct McpJsonlMeta {
     /// vauban-proxy-mcp writes `total_events` in `meta.json`.
     #[serde(alias = "event_count")]
     total_events: u64,
+}
+
+/// `meta.json` of an SFTP session, written by vauban-audit.
+#[derive(Debug, Deserialize)]
+struct SftpJsonlMeta {
+    /// Required: an SFTP seal without its format is not accepted.
+    format: String,
+    blake3_hex: String,
+    total_bytes: u64,
+    total_events: u64,
+    duration_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -504,6 +517,29 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 codec: None,
             })
         }
+        SessionKind::Sftp => {
+            let meta: SftpJsonlMeta =
+                serde_json::from_str(buf).map_err(|e| format!("sftp meta.json parse: {e}"))?;
+            if !is_valid_blake3_hex(&meta.blake3_hex) {
+                return Err("sftp meta.json: invalid blake3_hex".to_string());
+            }
+            // The seal of another format under an SFTP session is a
+            // file that was swapped: refused, not coerced.
+            if meta.format != FORMAT_SFTP_JSONL {
+                return Err(format!("sftp meta.json: unexpected format {}", meta.format));
+            }
+            Ok(IntegrityBundle {
+                blake3_hex: meta.blake3_hex,
+                size_bytes: i64::try_from(meta.total_bytes).unwrap_or(i64::MAX),
+                duration_ms: i64::try_from(meta.duration_ms).unwrap_or(i64::MAX),
+                event_count: Some(i32::try_from(meta.total_events).unwrap_or(i32::MAX)),
+                format: meta.format,
+                width: 0,
+                height: 0,
+                segment_count: None,
+                codec: None,
+            })
+        }
     }
 }
 
@@ -665,6 +701,79 @@ mod tests {
         assert_eq!(bundle.size_bytes, 743);
         assert_eq!(bundle.duration_ms, 1006);
         assert_eq!(bundle.event_count, Some(4));
+    }
+
+    #[test]
+    fn test_parse_meta_sftp_audit_shape() {
+        // What vauban-audit writes for `SftpRecordingEnd`.
+        let json = r#"{
+            "format": "sftp-jsonl-v1",
+            "blake3_hex": "4cad24c50f7fdbce88c18387664e9f92c98444f2036b51b9c21c93ceda5ae8f8",
+            "total_bytes": 2048,
+            "total_events": 17,
+            "duration_secs": 61.5,
+            "duration_ms": 61500,
+            "partial": false
+        }"#;
+        let bundle = parse_meta(SessionKind::Sftp, json).unwrap();
+        assert_eq!(bundle.format, FORMAT_SFTP_JSONL);
+        assert_eq!(bundle.size_bytes, 2048);
+        assert_eq!(bundle.duration_ms, 61_500);
+        assert_eq!(bundle.event_count, Some(17));
+        assert_eq!((bundle.width, bundle.height), (0, 0));
+        assert_eq!(bundle.segment_count, None);
+    }
+
+    #[test]
+    fn forged_meta_json_is_rejected() {
+        let hash = "4cad24c50f7fdbce88c18387664e9f92c98444f2036b51b9c21c93ceda5ae8f8";
+        let with = |format: &str, hash: &str| {
+            format!(
+                r#"{{"format":"{format}","blake3_hex":"{hash}","total_bytes":1,"total_events":1,"duration_ms":1}}"#
+            )
+        };
+        assert!(parse_meta(SessionKind::Sftp, &with("sftp-jsonl-v1", hash)).is_ok());
+        // The seal of another recorder.
+        for format in [
+            "asciicast-v2",
+            "mcp-jsonl-v1",
+            "pcap-bundle",
+            "",
+            "SFTP-JSONL-V1",
+        ] {
+            assert!(
+                parse_meta(SessionKind::Sftp, &with(format, hash)).is_err(),
+                "{format}"
+            );
+        }
+        // A hash that is not one.
+        for bad in ["", "abc", &hash.to_uppercase(), &format!("{hash}00")] {
+            assert!(
+                parse_meta(SessionKind::Sftp, &with("sftp-jsonl-v1", bad)).is_err(),
+                "{bad}"
+            );
+        }
+        // No format at all, or not JSON.
+        assert!(
+            parse_meta(
+                SessionKind::Sftp,
+                &format!(
+                    r#"{{"blake3_hex":"{hash}","total_bytes":1,"total_events":1,"duration_ms":1}}"#
+                )
+            )
+            .is_err()
+        );
+        assert!(parse_meta(SessionKind::Sftp, "not json").is_err());
+        // And an SFTP seal is not accepted for another kind of session.
+        assert!(parse_meta(SessionKind::Mcp, &with("sftp-jsonl-v1", hash)).is_err());
+    }
+
+    #[test]
+    fn sftp_format_matches_the_shared_constant() {
+        let shared_src = include_str!("../../../shared/src/sftp_mandate.rs");
+        assert!(shared_src.contains(&format!(
+            "pub const RECORDING_FORMAT: &str = \"{FORMAT_SFTP_JSONL}\";"
+        )));
     }
 
     #[test]

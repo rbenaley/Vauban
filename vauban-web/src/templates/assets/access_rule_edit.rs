@@ -15,6 +15,8 @@ pub struct AccessRuleEdit {
     pub asset_group_id: i32,
     pub allowed_ssh: bool,
     pub allowed_rdp: bool,
+    /// SFTP for native clients; see `AccessRuleCreateForm::allowed_sftp`.
+    pub allowed_sftp: bool,
     /// Master "IACS (all industrial protocols)" toggle, mirroring
     /// `AccessRuleCreateForm::allowed_iacs`. Pre-checked when ANY
     /// `iacs_*` value is present in the rule's persisted
@@ -50,6 +52,9 @@ pub struct AccessRuleEditTemplate {
     /// rule are PRESERVED across edits in this mode (frozen-but-
     /// preserved), see `update_access_rule_web`.
     pub industrial_enabled: bool,
+    /// `[ssh.sftp].enabled`. When `false` the SFTP checkbox is hidden;
+    /// an `sftp` protocol already on a rule is kept across edits.
+    pub sftp_enabled: bool,
 }
 
 #[cfg(test)]
@@ -65,6 +70,7 @@ mod tests {
             asset_group_id: 2,
             allowed_ssh: true,
             allowed_rdp: false,
+            allowed_sftp: false,
             allowed_iacs: false,
             valid_from: String::new(),
             valid_until: String::new(),
@@ -120,6 +126,7 @@ mod tests {
                 virtual_asset_count: None,
             }],
             industrial_enabled: true,
+            sftp_enabled: false,
         };
         let result = template.render();
         assert!(result.is_ok(), "AccessRuleEditTemplate should render");

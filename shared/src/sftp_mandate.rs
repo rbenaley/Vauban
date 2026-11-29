@@ -84,12 +84,18 @@ pub const REVOKE_REASON_SUPERVISOR: &str = "supervisor";
 /// asset replaced it. Written by vauban-access only, never requested.
 pub const REVOKE_REASON_SUPERSEDED: &str = "superseded";
 
+/// `sftp_mandates.revoke_reason`: what the mandate rested on was
+/// withdrawn (account disabled, asset deleted, access revoked).
+pub const REVOKE_REASON_POLICY: &str = "policy";
+
 /// The reasons a caller may give when it revokes a mandate.
 ///
 /// `superseded` is absent on purpose: vauban-access writes it itself
 /// when a new mandate replaces the previous one.
 pub fn is_requestable_revoke_reason(reason: &str) -> bool {
-    reason == REVOKE_REASON_OWNER || reason == REVOKE_REASON_SUPERVISOR
+    reason == REVOKE_REASON_OWNER
+        || reason == REVOKE_REASON_SUPERVISOR
+        || reason == REVOKE_REASON_POLICY
 }
 
 /// Bounds of the listener and of the SFTP decoder.
@@ -514,6 +520,7 @@ mod tests {
         );
         assert!(is_requestable_revoke_reason(REVOKE_REASON_OWNER));
         assert!(is_requestable_revoke_reason(REVOKE_REASON_SUPERVISOR));
+        assert!(is_requestable_revoke_reason(REVOKE_REASON_POLICY));
         assert!(!is_requestable_revoke_reason(REVOKE_REASON_SUPERSEDED));
         assert!(!is_requestable_revoke_reason(""));
     }

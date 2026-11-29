@@ -214,6 +214,8 @@ fn one_asset() -> AssetListItem {
         require_mfa: false,
         is_iacs: false,
         iacs_protocol_label: String::new(),
+        sftp: Default::default(),
+        terminal_hidden: false,
     }
 }
 

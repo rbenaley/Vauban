@@ -112,6 +112,7 @@ async fn check_rbac_staff_grants_admin_set_only() {
         ("assets", "manage"),
         ("assets", "connect_iacs"),
         ("assets", "connect_mcp"),
+        ("assets", "connect_sftp"),
         ("sessions", "read"),
         ("sessions", "write"),
         ("sessions", "supervise"),
@@ -162,6 +163,7 @@ async fn check_rbac_user_grants_only_self_serve_set() {
         ("assets", "read"),
         ("assets", "connect_iacs"),
         ("assets", "connect_mcp"),
+        ("assets", "connect_sftp"),
         ("profile", "read"),
         ("profile", "write"),
         ("sessions", "read"),
@@ -333,6 +335,36 @@ async fn check_rbac_staff_denied_users_manage_admins() {
         check_rbac(&state, &user, "users", "write").await,
         "staff must keep users:write for non-admin user CRUD"
     );
+}
+
+/// `assets:connect_sftp` is granted by the policy to every role that
+/// connects, and the loaded flag is still false while the listener is
+/// off: the kill-switch wins over the policy.
+#[tokio::test]
+#[serial]
+async fn connect_sftp_is_folded_on_the_listener_switch() {
+    let off = build_state_from(TestApp::spawn().await).await;
+    let on = build_state_from(TestApp::spawn_sftp().await).await;
+    for user in [
+        make_user(true, false),
+        make_user(false, true),
+        make_user(false, false),
+    ] {
+        assert!(
+            check_rbac(&off, &user, "assets", "connect_sftp").await,
+            "the policy grants it"
+        );
+        assert!(
+            !PermissionContext::load(&off, &user)
+                .await
+                .assets_connect_sftp
+        );
+        assert!(
+            PermissionContext::load(&on, &user)
+                .await
+                .assets_connect_sftp
+        );
+    }
 }
 
 #[tokio::test]
@@ -620,6 +652,7 @@ const TRACKED_PERMS: &[(&str, &str)] = &[
     ("iacs", "manage"),
     ("assets", "connect_iacs"),
     ("assets", "connect_mcp"),
+    ("assets", "connect_sftp"),
     ("vault_secrets", "read"),
     ("vault_secrets", "manage"),
 ];
@@ -652,6 +685,10 @@ async fn manual_load(state: &vauban_web::AppState, user: &AuthUser) -> Permissio
         iacs_manage: check_rbac(state, user, "iacs", "manage").await,
         assets_connect_iacs: check_rbac(state, user, "assets", "connect_iacs").await,
         assets_connect_mcp: check_rbac(state, user, "assets", "connect_mcp").await,
+        // Folded on `[ssh.sftp].enabled`, like the load: the listener is
+        // off in the default test configuration, as it ships.
+        assets_connect_sftp: check_rbac(state, user, "assets", "connect_sftp").await
+            && state.config.ssh.sftp.enabled,
         vault_secrets_read: check_rbac(state, user, "vault_secrets", "read").await,
         vault_secrets_manage: check_rbac(state, user, "vault_secrets", "manage").await,
     }

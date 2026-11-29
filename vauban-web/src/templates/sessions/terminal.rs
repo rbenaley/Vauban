@@ -28,6 +28,9 @@ pub struct TerminalTemplate {
     pub session_id: String,
     /// WebSocket URL for terminal communication.
     pub websocket_url: String,
+    /// Show the SFTP button: the viewer owns this terminal and holds
+    /// `assets:connect_sftp` (off when the listener is off).
+    pub sftp_available: bool,
 }
 
 #[cfg(test)]
@@ -55,6 +58,7 @@ mod tests {
             header_user: None,
             session_id: "test-session-123".to_string(),
             websocket_url: "ws://localhost/ws/terminal/test-session-123".to_string(),
+            sftp_available: false,
         };
 
         assert_eq!(template.title, "SSH Terminal");
@@ -81,6 +85,7 @@ mod tests {
             header_user: Some(user),
             session_id: "session-456".to_string(),
             websocket_url: String::new(),
+            sftp_available: false,
         };
 
         assert!(template.user.is_some());
@@ -104,9 +109,50 @@ mod tests {
             header_user: None,
             session_id: session_id.to_string(),
             websocket_url: format!("wss://example.com/ws/terminal/{}", session_id),
+            sftp_available: false,
         };
 
         assert_eq!(template.session_id, session_id);
         assert!(template.websocket_url.contains(session_id));
+    }
+}
+
+#[cfg(test)]
+mod sftp_button_tests {
+    use super::*;
+
+    fn template(sftp_available: bool) -> TerminalTemplate {
+        TerminalTemplate {
+            title: "SSH Terminal".to_string(),
+            user: None,
+            vauban: VaubanConfig::default(),
+            messages: Vec::new(),
+            language_code: "en".to_string(),
+            sidebar_content: None,
+            header_user: None,
+            session_id: "5b0f2a3c-1111-4222-8333-444455556666".to_string(),
+            websocket_url: String::new(),
+            sftp_available,
+        }
+    }
+
+    #[test]
+    fn sftp_button_targets_the_route_of_this_terminal() {
+        let html = template(true).render().unwrap();
+        assert!(html.contains("data-testid=\"terminal-sftp-btn\""));
+        assert!(
+            html.contains("/sessions/terminal/5b0f2a3c-1111-4222-8333-444455556666/sftp-mandate")
+        );
+        assert!(
+            html.contains("id=\"sftp-mandate-result\""),
+            "the modal is included"
+        );
+    }
+
+    #[test]
+    fn without_the_flag_neither_button_nor_modal_is_rendered() {
+        let html = template(false).render().unwrap();
+        assert!(!html.contains("terminal-sftp-btn"));
+        assert!(!html.contains("sftp-mandate"));
     }
 }

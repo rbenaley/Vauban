@@ -111,6 +111,13 @@
                                    class="rounded border-gray-300 text-vauban-600 focus:ring-vauban-500 dark:border-gray-600 dark:bg-gray-700">
                             <span class="ml-2 text-sm text-gray-700 dark:text-gray-300">RDP</span>
                         </label>
+                        {% if sftp_enabled %}
+                        <label class="flex items-center">
+                            <input type="checkbox" name="allowed_sftp" value="true" {% if form.allowed_sftp %}checked{% endif %}
+                                   class="rounded border-gray-300 text-vauban-600 focus:ring-vauban-500 dark:border-gray-600 dark:bg-gray-700">
+                            <span class="ml-2 text-sm text-gray-700 dark:text-gray-300">SFTP <span class="text-xs text-gray-500 dark:text-gray-400">(file transfer, native clients)</span></span>
+                        </label>
+                        {% endif %}
                         {% if industrial_enabled %}
                         <label class="flex items-center">
                             <input type="checkbox" name="allowed_iacs" value="true" {% if form.allowed_iacs %}checked{% endif %}
@@ -119,6 +126,9 @@
                         </label>
                         {% endif %}
                     </div>
+                    {% if sftp_enabled %}
+                    <p class="mt-2 text-xs text-gray-500 dark:text-gray-400"><strong>SFTP</strong> is a protocol of its own: <strong>SSH</strong> grants the terminal, not file transfer. It applies to SSH assets. A code from the authenticator app is asked each time a user requests SFTP access, whatever <em>Require MFA</em> says.</p>
+                    {% endif %}
                     {% if industrial_enabled %}
                     <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Ticking <strong>IACS</strong> grants every industrial protocol. Combined with the virtual <em>All assets</em> group, every IACS asset is included.</p>
                     {% endif %}

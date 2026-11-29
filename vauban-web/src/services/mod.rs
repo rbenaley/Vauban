@@ -60,6 +60,7 @@ pub mod session_lifecycle;
 pub mod session_limits;
 pub mod session_revocation;
 pub mod session_termination;
+pub mod sftp_mandate;
 pub mod ssh_open_failure;
 pub mod status_vocab;
 pub mod system_health;

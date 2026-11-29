@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+
+{% block title %}SFTP access - {{ vauban.brand_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-6" hx-ext="ws" ws-connect="/ws/notifications">
+    <div class="md:flex md:items-center md:justify-between">
+        <div class="min-w-0 flex-1">
+            <h2 class="text-xl font-bold leading-7 text-gray-900 dark:text-white sm:truncate sm:text-2xl lg:text-3xl sm:tracking-tight">
+                SFTP access
+            </h2>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                One-time secrets issued for your own SFTP client. A secret opens a connection for
+                {{ window_minutes }} minute{% if window_minutes != 1 %}s{% endif %} after it is issued;
+                a connection already open continues within the session duration of the access rule.
+            </p>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                To get a new one, use the <strong>SFTP</strong> button of an SSH asset in
+                <a href="/assets" class="underline">Assets</a>, or from an open SSH terminal.
+            </p>
+        </div>
+        <div class="mt-4 flex flex-col items-stretch sm:items-end md:ml-4 md:mt-0">
+            <p class="text-xs font-mono text-gray-400 dark:text-gray-500 text-center sm:text-right">{{ vauban.version }}</p>
+        </div>
+    </div>
+
+    {#- Refresh signals. The notification socket replaces these two
+        elements when a mandate changes; each then reloads its table
+        with the viewer's own time zone and permissions. -#}
+    <div id="sftp-mandates-refresh" class="hidden"></div>
+
+    <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
+        <div class="px-3 py-3 sm:px-4 lg:px-6 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-sm font-semibold text-gray-900 dark:text-white">My SFTP access</h3>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+                <thead class="bg-gray-50 dark:bg-gray-900">
+                    <tr>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Asset</th>
+                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Issued</th>
+                        <th scope="col" class="hidden sm:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Connect before</th>
+                        <th scope="col" class="hidden lg:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Last used</th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">State</th>
+                        <th scope="col" class="relative px-3 py-3 sm:px-4 lg:px-6"><span class="sr-only">Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody id="sftp-mandates-body"
+                       hx-get="/accounts/sftp-mandates/rows"
+                       hx-trigger="load"
+                       hx-swap="innerHTML"
+                       class="bg-white dark:bg-gray-800 divide-y divide-gray-200 dark:divide-gray-700">
+                    <tr><td colspan="6" class="px-3 py-8 sm:px-4 lg:px-6 text-center text-sm text-gray-500 dark:text-gray-400">Loading…</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    {% if show_all %}
+    <div id="sftp-mandates-all-refresh" class="hidden"></div>
+    <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
+        <div class="px-3 py-3 sm:px-4 lg:px-6 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-sm font-semibold text-gray-900 dark:text-white">All SFTP access (supervision)</h3>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+                <thead class="bg-gray-50 dark:bg-gray-900">
+                    <tr>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Asset</th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">User</th>
+                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Issued</th>
+                        <th scope="col" class="hidden sm:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Connect before</th>
+                        <th scope="col" class="hidden lg:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Last used</th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">State</th>
+                        <th scope="col" class="relative px-3 py-3 sm:px-4 lg:px-6"><span class="sr-only">Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody id="sftp-mandates-all-body"
+                       hx-get="/accounts/sftp-mandates/rows?scope=all"
+                       hx-trigger="load"
+                       hx-swap="innerHTML"
+                       class="bg-white dark:bg-gray-800 divide-y divide-gray-200 dark:divide-gray-700">
+                    <tr><td colspan="7" class="px-3 py-8 sm:px-4 lg:px-6 text-center text-sm text-gray-500 dark:text-gray-400">Loading…</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

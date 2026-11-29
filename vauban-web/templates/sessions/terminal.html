@@ -20,6 +20,17 @@
             <h1 class="text-lg sm:text-xl lg:text-2xl font-semibold text-gray-900 dark:text-white break-words min-w-0">{{ title }}</h1>
         </div>
         <div class="flex items-center gap-2 sm:flex-shrink-0">
+            {% if sftp_available %}
+            {# File transfer with a native client, for the asset of this
+               terminal. A new code from the authenticator app is asked. #}
+            <button type="button"
+                    data-testid="terminal-sftp-btn"
+                    title="File transfer with your own SFTP client"
+                    @click="$store.sftpModal.open('/sessions/terminal/{{ session_id }}/sftp-mandate', 'this terminal')"
+                    class="px-3 py-1.5 text-sm bg-teal-600 hover:bg-teal-700 text-white rounded-md">
+                SFTP
+            </button>
+            {% endif %}
             <button @click="toggleFullscreen()" class="px-3 py-1.5 text-sm bg-gray-600 hover:bg-gray-700 text-white rounded-md">
                 Fullscreen
             </button>
@@ -41,6 +52,10 @@
         <div id="terminal" x-ref="terminal"></div>
     </div>
 </div>
+{% if sftp_available %}
+{% include "sessions/sftp_mandate_modal.html" %}
+{% include "sessions/access_request_modal.html" %}
+{% endif %}
 {% endblock %}
 
 {% block extra_js %}

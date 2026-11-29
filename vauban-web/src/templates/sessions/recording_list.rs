@@ -88,6 +88,7 @@ impl RecordingListItem {
             "rdp" => "RDP",
             "iacs_tunnel" => "IACS",
             "mcp" => "MCP",
+            "sftp" => "SFTP",
             _ => &self.session_type,
         }
     }
@@ -98,6 +99,7 @@ impl RecordingListItem {
             "ssh" => "asciinema",
             "rdp" => "h264-avc",
             "iacs_tunnel" => "pcap-bundle",
+            "sftp" => "sftp-jsonl-v1",
             _ => "raw",
         }
     }
@@ -108,6 +110,7 @@ impl RecordingListItem {
             "ssh" => "Asciinema",
             "rdp" => "H.264/AVC",
             "iacs_tunnel" => "PCAP bundle",
+            "sftp" => "SFTP journal",
             _ => "Raw",
         }
     }

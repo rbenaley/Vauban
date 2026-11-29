@@ -3678,6 +3678,7 @@ pub async fn recording_detail(
         SessionType::Rdp => "RDP (port 3389)",
         SessionType::IacsTunnel => "IACS tunnel",
         SessionType::Mcp => "MCP",
+        SessionType::Sftp => "SFTP (file transfer)",
     };
 
     let (status_label, status_pill_class) = status_pill(&s_status);
@@ -3964,6 +3965,33 @@ pub async fn download_recording(
             let tokio_file = tokio::fs::File::from_std(std_file);
             let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
             let filename = format!("{}.mcp.jsonl", session_uuid_db);
+            axum::http::Response::builder()
+                .header(header::CONTENT_TYPE, "application/x-ndjson")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{}\"", filename),
+                )
+                .body(Body::from_stream(stream))
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
+        }
+        SessionType::Sftp => {
+            // The journal of the connection: one JSON line per request.
+            let relative = format!("{}{}", base_dir, shared::sftp_mandate::JOURNAL_FILE_NAME);
+            let result = supervisor
+                .request_recording_file(&session_uuid_db.to_string(), &relative)
+                .await
+                .map_err(|e| {
+                    AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e))
+                })?;
+            if !result.success {
+                return Err(AppError::NotFound("Recording file missing".to_string()));
+            }
+            let std_file = result.file.ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!("Supervisor returned success but no FD"))
+            })?;
+            let tokio_file = tokio::fs::File::from_std(std_file);
+            let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
+            let filename = format!("{}.sftp.jsonl", session_uuid_db);
             axum::http::Response::builder()
                 .header(header::CONTENT_TYPE, "application/x-ndjson")
                 .header(

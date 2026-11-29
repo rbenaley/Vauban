@@ -1,0 +1,57 @@
+{#- Rows of a mandate table. Rendered inside the page and returned alone
+    by GET /accounts/sftp-mandates/rows (the list refreshes itself when
+    the notification socket says a mandate changed). No secret, no hash:
+    the row type has no such field. -#}
+{% if mandates.is_empty() %}
+<tr>
+    <td colspan="{% if show_owner %}7{% else %}6{% endif %}" class="px-3 py-8 sm:px-4 lg:px-6 text-center text-sm text-gray-500 dark:text-gray-400">
+        No SFTP access yet.
+    </td>
+</tr>
+{% endif %}
+{% for m in mandates %}
+<tr id="sftp-mandate-{{ m.uuid }}{% if show_owner %}-all{% endif %}" class="{% if !m.is_open() && m.open_connections == 0 %}opacity-60{% endif %}">
+    <td class="px-3 py-4 sm:px-4 lg:px-6 align-top">
+        <div class="text-sm font-medium text-gray-900 dark:text-white break-words">{{ m.asset_name }}</div>
+        <code class="mt-1 inline-block px-2 py-0.5 text-xs font-mono bg-gray-100 dark:bg-gray-700 rounded text-gray-600 dark:text-gray-300">{{ m.secret_prefix }}••••</code>
+        <div class="mt-1 text-xs text-gray-500 dark:text-gray-400 md:hidden">
+            Issued {{ m.issued_at|local(tz) }} · from {{ m.issued_from_label() }}
+        </div>
+    </td>
+    {% if show_owner %}
+    <td class="px-3 py-4 sm:px-4 lg:px-6 align-top text-sm text-gray-700 dark:text-gray-300 break-words">{{ m.owner_username }}</td>
+    {% endif %}
+    <td class="hidden md:table-cell px-3 py-4 sm:px-4 lg:px-6 align-top text-sm text-gray-500 dark:text-gray-400">
+        {{ m.issued_at|local(tz) }}
+        <div class="text-xs">from {{ m.issued_from_label() }} · {{ m.client_ip }}</div>
+    </td>
+    <td class="hidden sm:table-cell px-3 py-4 sm:px-4 lg:px-6 align-top text-sm text-gray-500 dark:text-gray-400">
+        {{ m.window_ends_at|local(tz) }}
+    </td>
+    <td class="hidden lg:table-cell px-3 py-4 sm:px-4 lg:px-6 align-top text-sm text-gray-500 dark:text-gray-400">
+        {% if let Some(used) = m.last_used_at %}{{ used|local(tz) }}{% else %}Never{% endif %}
+    </td>
+    <td class="px-3 py-4 sm:px-4 lg:px-6 align-top">
+        <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium {{ m.state_class() }}">{{ m.state_label() }}</span>
+        {% if m.is_revoked() %}
+        <div class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ m.revoke_reason_label() }}</div>
+        {% endif %}
+        {% if m.open_connections > 0 %}
+        <div class="mt-1 text-xs text-teal-700 dark:text-teal-300">{{ m.open_connections }} open connection{% if m.open_connections != 1 %}s{% endif %}</div>
+        {% endif %}
+    </td>
+    <td class="px-3 py-4 sm:px-4 lg:px-6 align-top text-right text-sm">
+        {% if m.can_revoke() %}
+        <form hx-post="/accounts/sftp-mandates/{{ m.uuid }}/revoke"
+              hx-swap="none"
+              hx-confirm="Revoke this SFTP access? Connections opened with it are closed."
+              x-data="csrf">
+            <input type="hidden" name="csrf_token" x-model="token" />
+            <button type="submit" class="text-red-600 hover:text-red-900 dark:text-red-400 dark:hover:text-red-300 font-medium">
+                Revoke
+            </button>
+        </form>
+        {% endif %}
+    </td>
+</tr>
+{% endfor %}

@@ -72,6 +72,7 @@ impl SessionListItem {
             "rdp" => "RDP",
             "iacs_tunnel" => "IACS",
             "mcp" => "MCP",
+            "sftp" => "SFTP",
             _ => &self.session_type,
         }
     }

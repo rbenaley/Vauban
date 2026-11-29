@@ -44,6 +44,10 @@ pub enum SessionType {
     Rdp,
     IacsTunnel,
     Mcp,
+    /// A file transfer through the SFTP listener, opened with a mandate.
+    /// A session of its own type: it is not a terminal and an approval
+    /// or a rule for `ssh` does not cover it.
+    Sftp,
 }
 
 impl SessionType {
@@ -53,6 +57,7 @@ impl SessionType {
             Self::Rdp => "rdp",
             Self::IacsTunnel => "iacs_tunnel",
             Self::Mcp => "mcp",
+            Self::Sftp => "sftp",
         }
     }
 
@@ -64,6 +69,7 @@ impl SessionType {
             "rdp" => Self::Rdp,
             "iacs_tunnel" => Self::IacsTunnel,
             "mcp" => Self::Mcp,
+            "sftp" => Self::Sftp,
             _ => Self::Ssh,
         }
     }
@@ -77,6 +83,7 @@ impl SessionType {
             "rdp" => Some(Self::Rdp),
             "iacs_tunnel" => Some(Self::IacsTunnel),
             "mcp" => Some(Self::Mcp),
+            "sftp" => Some(Self::Sftp),
             _ => None,
         }
     }
@@ -92,7 +99,8 @@ impl SessionType {
         use crate::models::asset::AssetType;
         match self {
             Self::Mcp => matches!(asset, AssetType::Mcp),
-            Self::Ssh => matches!(asset, AssetType::Ssh),
+            // SFTP is served by the SSH daemon of an SSH asset.
+            Self::Ssh | Self::Sftp => matches!(asset, AssetType::Ssh),
             Self::Rdp => matches!(asset, AssetType::Rdp),
             Self::IacsTunnel => asset.is_iacs(),
         }
@@ -104,6 +112,7 @@ impl SessionType {
         SessionType::Rdp,
         SessionType::IacsTunnel,
         SessionType::Mcp,
+        SessionType::Sftp,
     ];
 }
 
@@ -588,10 +597,11 @@ mod tests {
                 SessionType::Ssh
                 | SessionType::Rdp
                 | SessionType::IacsTunnel
-                | SessionType::Mcp => {}
+                | SessionType::Mcp
+                | SessionType::Sftp => {}
             }
         }
-        assert_eq!(SessionType::ALL.len(), 4);
+        assert_eq!(SessionType::ALL.len(), 5);
     }
 
     #[test]

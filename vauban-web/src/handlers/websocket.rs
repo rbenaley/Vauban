@@ -1097,6 +1097,26 @@ async fn handle_notifications_socket(
         .broadcast
         .subscribe(&WsChannel::UserApiKeys(user.uuid.clone()))
         .await;
+    // SFTP mandates. The user's own channel always; the supervision
+    // channel only with `sessions:supervise`. What travels on them is a
+    // reload signal without data (see `services::sftp_mandate`), so a
+    // subscription gives nothing by itself: the rows are fetched under
+    // the viewer's permissions.
+    let mut sftp_mandates_rx = state
+        .broadcast
+        .subscribe(&WsChannel::UserSftpMandates(user.uuid.clone()))
+        .await;
+    let mut sftp_mandates_all_rx =
+        if crate::auth::check_rbac(&state, &user, "sessions", "supervise").await {
+            Some(
+                state
+                    .broadcast
+                    .subscribe(&WsChannel::AdminSftpMandates)
+                    .await,
+            )
+        } else {
+            None
+        };
 
     info!(
         channel = %channel,
@@ -1203,6 +1223,33 @@ async fn handle_notifications_socket(
             result = api_keys_rx.recv() => {
                 if let Ok(html) = result {
                     debug!(user = %user.username, "Sending API keys update");
+                    if sender.send(Message::Text(html.into())).await.is_err() {
+                        should_close = true;
+                    }
+                }
+            }
+
+            // SFTP mandates of this user (for /accounts/sftp-mandates)
+            result = sftp_mandates_rx.recv() => {
+                if let Ok(html) = result {
+                    debug!(user = %user.username, "Sending SFTP mandates reload signal");
+                    if sender.send(Message::Text(html.into())).await.is_err() {
+                        should_close = true;
+                    }
+                }
+            }
+
+            // Every SFTP mandate, for a holder of `sessions:supervise`.
+            // Without the permission there is no receiver and this arm
+            // never completes.
+            result = async {
+                match sftp_mandates_all_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(html) = result {
+                    debug!(user = %user.username, "Sending SFTP supervision reload signal");
                     if sender.send(Message::Text(html.into())).await.is_err() {
                         should_close = true;
                     }

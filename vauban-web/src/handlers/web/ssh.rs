@@ -464,6 +464,11 @@ pub async fn connect_ssh(
                 proxy_sessions::table
                     .filter(proxy_sessions::user_id.eq(user_id))
                     .filter(proxy_sessions::asset_id.eq(asset.id))
+                    // The approval of this protocol, not of another one
+                    // the same asset serves.
+                    .filter(
+                        proxy_sessions::session_type.eq(crate::models::session::SessionType::Ssh),
+                    )
                     .filter(proxy_sessions::status.eq("approved"))
                     .filter(
                         proxy_sessions::expires_at
@@ -1703,6 +1708,29 @@ pub async fn verify_ssh_host_key(
     }
 }
 
+/// True when the SSH session `session_id` belongs to `user_uuid`.
+async fn terminal_belongs_to(state: &AppState, session_id: &str, user_uuid: &str) -> bool {
+    use crate::schema::{proxy_sessions, users};
+    let (Ok(session), Ok(user)) = (
+        ::uuid::Uuid::parse_str(session_id),
+        ::uuid::Uuid::parse_str(user_uuid),
+    ) else {
+        return false;
+    };
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return false;
+    };
+    proxy_sessions::table
+        .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
+        .filter(proxy_sessions::uuid.eq(session))
+        .filter(users::uuid.eq(user))
+        .filter(proxy_sessions::session_type.eq(crate::models::session::SessionType::Ssh))
+        .select(proxy_sessions::id)
+        .first::<i32>(&mut conn)
+        .await
+        .is_ok()
+}
+
 /// Terminal page for SSH sessions.
 ///
 /// GET /sessions/terminal/{session_id}
@@ -1776,6 +1804,12 @@ pub async fn terminal_page(
         }
     }
 
+    // The SFTP button is for the owner of the terminal: a supervisor
+    // who watches someone else's session gets no mandate from it (the
+    // issuance route checks the same thing).
+    let sftp_available = perms.assets_connect_sftp
+        && terminal_belongs_to(&state, &session_id, &auth_user.uuid).await;
+
     let user = Some(user_context_from_auth(&auth_user));
 
     // Build base template with sidebar
@@ -1794,6 +1828,7 @@ pub async fn terminal_page(
         language_code,
         sidebar_content,
         header_user,
+        sftp_available,
         session_id,
         websocket_url: String::new(), // Will be constructed client-side
     };

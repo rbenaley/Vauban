@@ -165,6 +165,55 @@ pub fn spawn_mock_proxy_iacs_always_open()
     client
 }
 
+/// What vauban-web sent to the mock SSH proxy of the SFTP test app.
+pub static SFTP_PROXY_LOG: std::sync::Mutex<Vec<shared::messages::Message>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The messages the SFTP test app sent to its proxy so far.
+pub fn sftp_proxy_log() -> Vec<shared::messages::Message> {
+    SFTP_PROXY_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Wait until the mock proxy has received a message `matches` accepts.
+pub async fn wait_sftp_proxy_message(
+    matches: impl Fn(&shared::messages::Message) -> bool,
+) -> shared::messages::Message {
+    for _ in 0..200 {
+        if let Some(found) = sftp_proxy_log().into_iter().find(|m| matches(m)) {
+            return found;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the mock SSH proxy did not receive the expected message");
+}
+
+/// A `ProxySshClient` whose other end records what it receives. Stands
+/// for vauban-proxy-ssh in the SFTP test app: the web tier announces
+/// mandate addresses to it and pushes revocations and closes.
+pub fn spawn_mock_proxy_ssh_recording() -> std::sync::Arc<vauban_web::ipc::ProxySshClient> {
+    let (web_side, proxy_side) = shared::ipc::IpcChannel::pair().expect("ssh mock ipc pair");
+    let read_fd = web_side.read_fd();
+    let write_fd = web_side.write_fd();
+    std::mem::forget(web_side);
+    let client =
+        vauban_web::ipc::ProxySshClient::new(read_fd, write_fd).expect("mock ProxySshClient");
+    std::thread::Builder::new()
+        .name("mock-proxy-ssh".into())
+        .spawn(move || {
+            while let Ok(message) = proxy_side.recv() {
+                SFTP_PROXY_LOG
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(message);
+            }
+        })
+        .expect("spawn mock-proxy-ssh thread");
+    client
+}
+
 /// Test application wrapper.
 pub struct TestApp {
     pub server: TestServer,
@@ -271,6 +320,28 @@ impl TestApp {
                         vec!["127.0.0.1".to_string(), "::1".to_string()];
                     config.security.allowed_client_networks =
                         vec!["10.0.0.0/8".to_string(), "203.0.113.3/32".to_string()];
+                })
+                .await
+            })
+            .await
+    }
+
+    /// Variant with `[ssh.sftp] enabled = true` and a recording mock in
+    /// place of vauban-proxy-ssh. Its own singleton: the default app
+    /// keeps the listener off, as the shipped configuration does.
+    pub async fn spawn_sftp() -> &'static TestApp {
+        static SFTP_APP: OnceCell<TestApp> = OnceCell::const_new();
+        SFTP_APP
+            .get_or_init(|| async {
+                let auth_client = Self::shared_ldap_auth_client().await;
+                Self::create_inner_with(Some(auth_client), |config| {
+                    config.ssh.sftp.enabled = true;
+                    config.ssh.sftp.bind_addr = "192.0.2.10:2222".to_string();
+                    config.ssh.sftp.advertised_host = "bastion.contoso.com".to_string();
+                    // Its own pool, next to the default app's: kept small
+                    // so the two together stay under the server's limit.
+                    // The SFTP tests are serial and need few connections.
+                    config.database.max_connections = 8;
                 })
                 .await
             })
@@ -497,7 +568,9 @@ impl TestApp {
             user_connections: user_connections.clone(),
             ws_counter: ws_counter.clone(),
             rate_limiter,
-            ssh_proxy: None, // No SSH proxy in tests
+            // No SSH proxy in tests, except in the SFTP variant, where
+            // a recording mock stands for it.
+            ssh_proxy: config.ssh.sftp.enabled.then(spawn_mock_proxy_ssh_recording),
             rdp_proxy: None, // No RDP proxy in tests
             proxy_iacs,
             proxy_mcp: None,
@@ -1380,6 +1453,18 @@ pub fn build_test_router(state: AppState) -> Router {
                 Redirect::permanent(&format!("/accounts/all-login-sessions/{uuid}/revoke"))
             }),
         )
+        .route(
+            "/accounts/sftp-mandates",
+            get(handlers::web::sftp_mandates_page),
+        )
+        .route(
+            "/accounts/sftp-mandates/rows",
+            get(handlers::web::sftp_mandate_rows),
+        )
+        .route(
+            "/accounts/sftp-mandates/{uuid}/revoke",
+            post(handlers::web::revoke_sftp_mandate),
+        )
         .route("/accounts/apikeys", get(handlers::web::api_keys))
         .route(
             "/accounts/apikeys/create",
@@ -1435,6 +1520,14 @@ pub fn build_test_router(state: AppState) -> Router {
         .route(
             "/sessions/terminal/{session_id}",
             get(handlers::web::terminal_page),
+        )
+        .route(
+            "/assets/{uuid}/sftp-mandate",
+            post(handlers::web::issue_sftp_mandate_for_asset),
+        )
+        .route(
+            "/sessions/terminal/{session_id}/sftp-mandate",
+            post(handlers::web::issue_sftp_mandate_from_terminal),
         )
         // Terminal WebSocket (owner-only guard)
         .route(

@@ -481,6 +481,7 @@ pub async fn connect_iacs(
                     &mut conn,
                     user_id,
                     asset.id,
+                    crate::models::session::SessionType::IacsTunnel,
                     chrono::Utc::now(),
                 )
                 .await

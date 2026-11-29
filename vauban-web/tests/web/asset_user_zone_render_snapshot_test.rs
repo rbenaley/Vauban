@@ -63,6 +63,8 @@ fn sample_user_item() -> AssetListItem {
         require_mfa: false,
         is_iacs: false,
         iacs_protocol_label: String::new(),
+        sftp: Default::default(),
+        terminal_hidden: false,
     }
 }
 

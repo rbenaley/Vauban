@@ -110,6 +110,12 @@ pub struct PermissionContext {
     /// `POST /assets/{uuid}/connect-mcp`). Forced off when
     /// `[mcp].enabled` is false.
     pub assets_connect_mcp: bool,
+    /// Issue an SFTP mandate for an SSH asset (`POST
+    /// /assets/{uuid}/sftp-mandate` and the same from a terminal).
+    /// Forced off when `[ssh.sftp].enabled` is false: the buttons
+    /// disappear and the routes answer as if they did not exist. The
+    /// access rule must still grant the protocol `sftp` for the asset.
+    pub assets_connect_sftp: bool,
     /// Consume the organisational vault-secrets M2M API
     /// (`GET /api/v1/vault/secrets*`). This is the FUNCTIONAL capability
     /// only; the instance-level decision (which secrets) is governed by
@@ -159,6 +165,7 @@ impl PermissionContext {
             iacs_manage,
             assets_connect_iacs,
             assets_connect_mcp,
+            assets_connect_sftp,
             vault_secrets_read,
             vault_secrets_manage,
         ) = tokio::join!(
@@ -187,6 +194,7 @@ impl PermissionContext {
             check_rbac(state, user, "iacs", "manage"),
             check_rbac(state, user, "assets", "connect_iacs"),
             check_rbac(state, user, "assets", "connect_mcp"),
+            check_rbac(state, user, "assets", "connect_sftp"),
             check_rbac(state, user, "vault_secrets", "read"),
             check_rbac(state, user, "vault_secrets", "manage"),
         );
@@ -229,6 +237,7 @@ impl PermissionContext {
             // button is hidden in that mode (see asset_list.html).
             assets_connect_iacs: assets_connect_iacs && industrial_enabled,
             assets_connect_mcp: assets_connect_mcp && state.config.mcp.enabled,
+            assets_connect_sftp: assets_connect_sftp && state.config.ssh.sftp.enabled,
             vault_secrets_read,
             vault_secrets_manage,
         }

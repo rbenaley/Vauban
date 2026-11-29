@@ -118,6 +118,7 @@ impl SessionDetail {
             "rdp" => "bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300",
             "iacs_tunnel" => "bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300",
             "mcp" => "bg-orange-100 text-orange-800 dark:bg-orange-900/50 dark:text-orange-300",
+            "sftp" => "bg-teal-100 text-teal-800 dark:bg-teal-900/50 dark:text-teal-300",
             _ => "bg-gray-100 text-gray-800 dark:bg-gray-900/50 dark:text-gray-300",
         }
     }
@@ -135,6 +136,7 @@ impl SessionDetail {
             "rdp" => "RDP",
             "iacs_tunnel" => "IACS",
             "mcp" => "MCP",
+            "sftp" => "SFTP",
             other => other,
         }
     }

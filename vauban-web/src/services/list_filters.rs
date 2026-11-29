@@ -196,8 +196,8 @@ pub fn matches_bool(value: bool, filter: Option<bool>) -> bool {
     filter.is_none_or(|f| value == f)
 }
 
-/// Protocol select filter for access rules: `ssh` / `rdp` match
-/// exactly, `iacs` matches any `iacs_*` protocol (rules store the
+/// Protocol select filter for access rules: `ssh` / `rdp` / `sftp` match
+/// exactly (a rule for `ssh` is not a rule for `sftp`), `iacs` matches any `iacs_*` protocol (rules store the
 /// concrete IACS protocol names, e.g. `iacs_modbus`). Unknown filter
 /// values match nothing (fail-closed). `None` matches everything.
 #[must_use]
@@ -206,6 +206,7 @@ pub fn protocol_matches(protocols: &[String], filter: Option<&str>) -> bool {
         None => true,
         Some("ssh") => protocols.iter().any(|p| p == "ssh"),
         Some("rdp") => protocols.iter().any(|p| p == "rdp"),
+        Some("sftp") => protocols.iter().any(|p| p == "sftp"),
         Some("iacs") => protocols.iter().any(|p| p.starts_with("iacs_")),
         Some(_) => false,
     }
@@ -396,6 +397,12 @@ mod tests {
         assert!(protocol_matches(&protos, Some("iacs")));
         assert!(!protocol_matches(&[], Some("iacs")));
         assert!(!protocol_matches(&protos, Some("bogus")));
+        // `sftp` is a protocol of its own: a rule for `ssh` does not
+        // match it, and the reverse.
+        assert!(!protocol_matches(&protos, Some("sftp")));
+        let sftp_only = vec!["sftp".to_string()];
+        assert!(protocol_matches(&sftp_only, Some("sftp")));
+        assert!(!protocol_matches(&sftp_only, Some("ssh")));
     }
 
     #[test]

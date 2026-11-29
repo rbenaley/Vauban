@@ -2122,6 +2122,17 @@ pub async fn delete_asset_web(
                 );
             }
 
+            // SFTP mandates that point at the asset: revoked, so the
+            // lists stop offering a secret vauban-access would refuse.
+            crate::services::sftp_mandate::revoke_for(
+                &state,
+                &mut conn,
+                None,
+                Some(asset_id),
+                &auth_user.uuid,
+            )
+            .await;
+
             if let Err(err) = diesel::update(
                 ps::proxy_sessions
                     .filter(ps::asset_id.eq(asset_id))

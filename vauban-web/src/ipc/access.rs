@@ -24,6 +24,26 @@ use std::sync::Mutex as StdMutex;
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
+/// Parameters of [`AccessIpcClient::issue_sftp_mandate`]. Carries the
+/// hash of the secret, never the secret.
+pub struct SftpMandateIssue<'a> {
+    pub user_uuid: &'a str,
+    pub asset_uuid: &'a str,
+    pub secret_hash: [u8; 32],
+    pub secret_prefix: &'a str,
+    pub client_ip: &'a str,
+    pub issued_from: shared::messages::SftpIssuedFrom,
+    pub parent_session_id: Option<&'a str>,
+}
+
+/// A mandate vauban-access created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedSftpMandate {
+    pub mandate_uuid: String,
+    /// Unix seconds: end of the opening window.
+    pub window_ends_at: i64,
+}
+
 /// Successful session-token mint from vauban-access, including the
 /// access-rule constraint bits that previously required a separate
 /// `CheckAccessMulti` round-trip on the SSH/RDP connect path
@@ -239,6 +259,66 @@ impl AccessIpcClient {
             AccessResp::McpRuleToolsPruned { rules_changed } => Ok(rules_changed),
             AccessResp::Error(e) => Err(AppError::Ipc(e)),
             _ => Err(AppError::Ipc("unexpected response".to_string())),
+        }
+    }
+
+    /// Ask vauban-access to create an SFTP mandate.
+    ///
+    /// vauban-access evaluates the access rule for the protocol `sftp`
+    /// itself and reads the asset again; a refusal comes back as a
+    /// closed code, never as free text.
+    pub async fn issue_sftp_mandate(
+        &self,
+        params: SftpMandateIssue<'_>,
+    ) -> AppResult<Result<IssuedSftpMandate, shared::messages::SftpMandateDenial>> {
+        let resp = self
+            .send_access_request(AccessReq::IssueSftpMandate {
+                user_uuid: params.user_uuid.to_string(),
+                asset_uuid: params.asset_uuid.to_string(),
+                secret_hash: params.secret_hash,
+                secret_prefix: params.secret_prefix.to_string(),
+                client_ip: params.client_ip.to_string(),
+                issued_from: params.issued_from,
+                parent_session_id: params.parent_session_id.map(String::from),
+            })
+            .await?;
+        match resp {
+            AccessResp::SftpMandateIssued {
+                mandate_uuid,
+                window_ends_at,
+            } => Ok(Ok(IssuedSftpMandate {
+                mandate_uuid,
+                window_ends_at,
+            })),
+            AccessResp::SftpMandateDenied { reason } => Ok(Err(reason)),
+            AccessResp::Error(e) => Err(AppError::Ipc(e)),
+            _ => Err(AppError::Ipc(
+                "unexpected response for IssueSftpMandate".to_string(),
+            )),
+        }
+    }
+
+    /// Ask vauban-access to revoke an SFTP mandate. `Ok(false)` when it
+    /// was unknown or already revoked.
+    pub async fn revoke_sftp_mandate(
+        &self,
+        mandate_uuid: &str,
+        revoked_by_uuid: &str,
+        reason: &str,
+    ) -> AppResult<bool> {
+        let resp = self
+            .send_access_request(AccessReq::RevokeSftpMandate {
+                mandate_uuid: mandate_uuid.to_string(),
+                revoked_by_uuid: revoked_by_uuid.to_string(),
+                reason: reason.to_string(),
+            })
+            .await?;
+        match resp {
+            AccessResp::SftpMandateRevoked { revoked } => Ok(revoked),
+            AccessResp::Error(e) => Err(AppError::Ipc(e)),
+            _ => Err(AppError::Ipc(
+                "unexpected response for RevokeSftpMandate".to_string(),
+            )),
         }
     }
 

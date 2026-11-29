@@ -28,6 +28,9 @@ pub struct AccessRuleCreateForm {
     pub asset_group_id: String,
     pub allowed_ssh: bool,
     pub allowed_rdp: bool,
+    /// SFTP for native clients. A protocol of its own, not implied by
+    /// `allowed_ssh`.
+    pub allowed_sftp: bool,
     /// Master "IACS (all industrial protocols)" toggle. When true,
     /// the persisted `allowed_protocols` carries every `iacs_*`
     /// value in lockstep so a rule on the virtual "All assets"
@@ -55,6 +58,7 @@ impl Default for AccessRuleCreateForm {
             asset_group_id: String::new(),
             allowed_ssh: false,
             allowed_rdp: false,
+            allowed_sftp: false,
             allowed_iacs: false,
             valid_from: String::new(),
             valid_until: String::new(),
@@ -90,6 +94,9 @@ pub struct AccessRuleCreateTemplate {
     /// flag (layer 4 / defense-in-depth) and refuses a hand-crafted
     /// POST that sets `allowed_iacs = true`.
     pub industrial_enabled: bool,
+    /// `[ssh.sftp].enabled`. When `false` the SFTP checkbox is hidden;
+    /// an `sftp` protocol already on a rule is kept across edits.
+    pub sftp_enabled: bool,
 }
 
 #[cfg(test)]
@@ -166,6 +173,7 @@ mod tests {
                 virtual_asset_count: None,
             }],
             industrial_enabled: true,
+            sftp_enabled: false,
         };
         let html = template
             .render()

@@ -228,6 +228,17 @@
                             </a>
                             {% endif %}
                             {% endif %}
+                            {% else if req.session_type == "sftp" %}
+                            {# An approval for file transfer opens the SFTP access
+                               modal, never a terminal: the approver read a request
+                               for `sftp`. #}
+                            <button type="button"
+                                    data-testid="sftp-btn"
+                                    data-label="{{ req.asset_name }}"
+                                    @click="$store.sftpModal.open('/assets/{{ req.asset_uuid }}/sftp-mandate', $el.dataset.label)"
+                                    class="rounded-md bg-teal-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-teal-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600">
+                                Get SFTP access
+                            </button>
                             {% else if require_justification || req.require_mfa || req.asset_type == "mcp" %}
                             <button type="button"
                                     @click="$store.justificationModal.open('{{ req.asset_uuid }}', '{{ req.asset_type }}', {{ req.require_mfa }}, {{ require_justification || req.asset_type == "mcp" }})"
@@ -595,6 +606,7 @@
        `show-access-request-modal` when the approval has lapsed. #}
     {% include "sessions/access_request_modal.html" %}
     {% include "sessions/justification_modal.html" %}
+    {% include "sessions/sftp_mandate_modal.html" %}
 </div>
 {% endblock %}
 </parameter>

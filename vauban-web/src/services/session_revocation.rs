@@ -60,6 +60,28 @@ pub async fn revoke_auth_sessions(
         return 0;
     };
 
+    // Every login session of the account dies: what was minted for it
+    // goes too. Its SFTP mandates are revoked, which also closes the
+    // connections opened with them.
+    if keep.is_none() {
+        let revoked = crate::services::sftp_mandate::revoke_for(
+            state,
+            &mut conn,
+            Some(user_id),
+            None,
+            user_uuid,
+        )
+        .await;
+        if revoked > 0 {
+            tracing::info!(
+                user_uuid = %user_uuid,
+                reason = %reason,
+                revoked,
+                "SFTP mandates revoked with the login sessions"
+            );
+        }
+    }
+
     let deleted: usize;
     match keep {
         None => {

@@ -211,6 +211,7 @@ pub fn format_label(format: &str) -> &'static str {
         "fmp4-flat" => "MP4 (legacy)",
         "pcap-bundle" => "PCAP bundle",
         "mcp-jsonl-v1" => "MCP JSONL",
+        "sftp-jsonl-v1" => "SFTP journal (JSON lines)",
         _ => "unknown",
     }
 }

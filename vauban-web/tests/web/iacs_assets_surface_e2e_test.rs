@@ -247,6 +247,7 @@ fn access_rule_create_template_hides_iacs_checkbox_under_kill_switch() {
             virtual_asset_count: None,
         }],
         industrial_enabled: false,
+        sftp_enabled: false,
     };
     let html = askama::Template::render(&template).expect("template must render");
 
@@ -305,6 +306,7 @@ fn access_rule_edit_template_hides_iacs_checkbox_under_kill_switch() {
             asset_group_id: 1,
             allowed_ssh: true,
             allowed_rdp: false,
+            allowed_sftp: false,
             allowed_iacs: true,
             valid_from: String::new(),
             valid_until: String::new(),
@@ -328,6 +330,7 @@ fn access_rule_edit_template_hides_iacs_checkbox_under_kill_switch() {
             virtual_asset_count: None,
         }],
         industrial_enabled: false,
+        sftp_enabled: false,
     };
     let html = askama::Template::render(&template).expect("edit template must render");
 

@@ -78,10 +78,13 @@ pub async fn asset_list(
     // The bootstrap superuser MUST own at least one access_rule for itself
     // (the Vauban admin runbook covers this); otherwise its asset list will
     // legitimately be empty, mirroring what the proxy would enforce.
-    let accessible_ids: Vec<i32> = crate::services::access::list_accessible_asset_ids(
+    // With `assets:connect_sftp` (off while the listener is off), a rule
+    // for `sftp` lists the SSH assets of its group too.
+    let accessible_ids: Vec<i32> = crate::services::access::list_accessible_asset_ids_with(
         &state.access_client,
         &mut conn,
         user_internal_id,
+        perms.assets_connect_sftp,
     )
     .await?;
 
@@ -252,8 +255,12 @@ pub async fn asset_list(
             approval_ids.dedup();
         }
 
+        // The Connect button follows the approval of the session the
+        // button opens. An approval for file transfer (`sftp`) is not
+        // one: it has its own flag, further down.
         let approved_ids: Vec<i32> = proxy_sessions::table
             .filter(proxy_sessions::user_id.eq(user_internal_id))
+            .filter(proxy_sessions::session_type.ne(crate::models::session::SessionType::Sftp))
             .filter(proxy_sessions::status.eq("approved"))
             .filter(
                 proxy_sessions::expires_at
@@ -317,6 +324,28 @@ pub async fn asset_list(
         (a_set, p_set, m_set)
     };
 
+    // SFTP button per SSH asset. Skipped without `assets:connect_sftp`
+    // (off when `[ssh.sftp].enabled = false`): every row stays Hidden.
+    let (sftp_buttons, terminal_granted) = if perms.assets_connect_sftp {
+        let ids: Vec<i32> = db_assets.iter().map(|row| row.0).collect();
+        (
+            crate::services::sftp_mandate::asset_buttons(&mut conn, user_internal_id, &ids).await,
+            // Which of these assets a rule grants the terminal on: an
+            // SSH asset listed through `sftp` alone has no Connect.
+            Some(
+                crate::services::sftp_mandate::assets_granted(
+                    &mut conn,
+                    user_internal_id,
+                    &ids,
+                    "ssh",
+                )
+                .await,
+            ),
+        )
+    } else {
+        (std::collections::HashMap::new(), None)
+    };
+
     let asset_items: Vec<AssetListItem> = db_assets
         .into_iter()
         .map(|(id, uuid, name, hostname, port, asset_type, status)| {
@@ -332,6 +361,17 @@ pub async fn asset_list(
                 .map(|p| p.as_str().to_string())
                 .unwrap_or_default();
             AssetListItem {
+                // SSH assets only, and only with the permission (which
+                // is off when the listener is off).
+                sftp: if asset_type == crate::models::asset::AssetType::Ssh {
+                    sftp_buttons.get(&id).copied().unwrap_or_default()
+                } else {
+                    Default::default()
+                },
+                terminal_hidden: asset_type == crate::models::asset::AssetType::Ssh
+                    && terminal_granted
+                        .as_ref()
+                        .is_some_and(|granted| !granted.contains(&id)),
                 requires_request: approval_set.contains(&id) && !approved_set.contains(&id),
                 require_mfa: mfa_set.contains(&id),
                 id,

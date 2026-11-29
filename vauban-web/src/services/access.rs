@@ -47,6 +47,23 @@ pub async fn list_accessible_asset_ids(
     conn: &mut AsyncPgConnection,
     user_id: i32,
 ) -> Result<Vec<i32>, AppError> {
+    list_accessible_asset_ids_with(access_client, conn, user_id, false).await
+}
+
+/// As [`list_accessible_asset_ids`], with one more way to see an asset.
+///
+/// A rule names protocols, and an asset is listed when its type is one
+/// of them. `sftp` is a protocol without an asset type of its own: it
+/// is served by SSH assets. With `sftp_lists_ssh_assets`, a rule that
+/// names `sftp` lists the SSH assets of its group, so a user granted
+/// file transfer alone still finds the asset. It lists; it grants
+/// nothing: a terminal on that asset still needs a rule for `ssh`.
+pub async fn list_accessible_asset_ids_with(
+    access_client: &Arc<AccessIpcClient>,
+    conn: &mut AsyncPgConnection,
+    user_id: i32,
+    sftp_lists_ssh_assets: bool,
+) -> Result<Vec<i32>, AppError> {
     use crate::schema::{asset_asset_groups, assets};
 
     let entries = match access_client.list_accessible_groups(user_id).await {
@@ -82,6 +99,7 @@ pub async fn list_accessible_asset_ids(
         } else {
             entry.protocols.clone()
         };
+        let exact = asset_types_listed_by(exact, sftp_lists_ssh_assets);
         // Special-case the virtual "All assets" group: instead of joining
         // through `asset_asset_groups` (which has zero rows for the
         // virtual id, by trigger invariant), enumerate every non-deleted
@@ -147,6 +165,21 @@ pub async fn list_accessible_asset_ids(
     all_ids.sort_unstable();
     all_ids.dedup();
     Ok(all_ids)
+}
+
+/// The asset types a rule lists, from the protocols it names.
+///
+/// Every protocol but one is also an asset type. `sftp` is served by SSH
+/// assets: when `sftp_lists_ssh_assets` is set, a rule that names it
+/// also lists the type `ssh`.
+fn asset_types_listed_by(mut protocols: Vec<String>, sftp_lists_ssh_assets: bool) -> Vec<String> {
+    let names_sftp = protocols
+        .iter()
+        .any(|p| p == shared::access_guard::PROTOCOL_SFTP);
+    if sftp_lists_ssh_assets && names_sftp && !protocols.iter().any(|p| p == "ssh") {
+        protocols.push("ssh".to_string());
+    }
+    protocols
 }
 
 /// Check whether a user can access a specific asset for a given protocol.
@@ -244,6 +277,18 @@ pub async fn can_access_asset(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sftp_rule_lists_ssh_assets_only_when_asked() {
+        let sftp = vec!["sftp".to_string()];
+        assert_eq!(super::asset_types_listed_by(sftp.clone(), false), ["sftp"]);
+        assert_eq!(super::asset_types_listed_by(sftp, true), ["sftp", "ssh"]);
+        let both = vec!["ssh".to_string(), "sftp".to_string()];
+        assert_eq!(super::asset_types_listed_by(both.clone(), true), both);
+        // A rule that does not name sftp lists nothing more.
+        let rdp = vec!["rdp".to_string()];
+        assert_eq!(super::asset_types_listed_by(rdp.clone(), true), rdp);
+    }
+
     use super::*;
 
     #[test]
