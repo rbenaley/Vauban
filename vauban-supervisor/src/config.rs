@@ -1549,7 +1549,11 @@ impl SupervisorConfig {
     /// Load configuration from a directory containing TOML files.
     ///
     /// - Production (default): loads only `vauban.conf`
-    /// - Development: loads `default.toml` + `development.toml`
+    /// - Development: loads `default.toml` + `development.toml` +
+    ///   `local.toml` (personal overrides, not versioned), the same
+    ///   layers vauban-web reads. Without the last one a key set in
+    ///   `local.toml` would be seen by vauban-web and not by the
+    ///   supervisor: a listener shown as enabled and never bound.
     pub fn load_from_dir(config_dir: &Path) -> Result<Self> {
         let environment = std::env::var("VAUBAN_ENVIRONMENT")
             .map(|e| match e.to_lowercase().as_str() {
@@ -1558,11 +1562,22 @@ impl SupervisorConfig {
             })
             .unwrap_or(Environment::Production);
 
-        Self::load_from_dir_with_env(config_dir, environment)
+        Self::load_layers(config_dir, environment, true)
     }
 
     /// Load configuration from a directory with an explicit environment.
+    ///
+    /// Reads the versioned files only: `local.toml` is left out, so
+    /// that what this returns does not depend on the machine. Tests
+    /// only: the supervisor itself goes through [`Self::load_from_dir`].
+    #[allow(dead_code)]
     pub fn load_from_dir_with_env(config_dir: &Path, environment: Environment) -> Result<Self> {
+        Self::load_layers(config_dir, environment, false)
+    }
+
+    /// The layers of `environment`, with or without `local.toml`.
+    /// Production reads `vauban.conf` alone, whatever `with_local` says.
+    fn load_layers(config_dir: &Path, environment: Environment, with_local: bool) -> Result<Self> {
         let mut builder = config::Config::builder();
 
         if environment.is_production() {
@@ -1589,6 +1604,15 @@ impl SupervisorConfig {
             if env_path.exists() {
                 let contents = std::fs::read_to_string(&env_path).with_context(|| {
                     format!("Failed to read config file: {}", env_path.display())
+                })?;
+                builder =
+                    builder.add_source(config::File::from_str(&contents, config::FileFormat::Toml));
+            }
+
+            let local_path = config_dir.join("local.toml");
+            if with_local && local_path.exists() {
+                let contents = std::fs::read_to_string(&local_path).with_context(|| {
+                    format!("Failed to read config file: {}", local_path.display())
                 })?;
                 builder =
                     builder.add_source(config::File::from_str(&contents, config::FileFormat::Toml));
@@ -2966,6 +2990,60 @@ mod tests {
         config.recording.ssh = true;
         config.recording.enabled = false;
         assert!(config.validate_sftp_recording().is_err());
+    }
+
+    /// A directory holding copies of the versioned development layers,
+    /// plus `local.toml` when `local` is given.
+    fn layered_dir(name: &str, local: Option<&str>) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vauban-supervisor-config-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp config dir");
+        for file in ["default.toml", "development.toml", "vauban.conf"] {
+            std::fs::copy(test_config_dir().join(file), dir.join(file)).expect("copy layer");
+        }
+        if let Some(local) = local {
+            std::fs::write(dir.join("local.toml"), local).expect("local.toml");
+        }
+        dir
+    }
+
+    const LOCAL_SFTP_ON: &str = "[ssh.sftp]\nenabled = true\nbind_addr = \"127.0.0.1:2222\"\n\
+        advertised_host = \"localhost\"\nhost_key_path = \"certs/sftp_host_ed25519\"\n";
+
+    /// `local.toml` is the third development layer, as for vauban-web:
+    /// a personal override must reach the supervisor too.
+    #[test]
+    fn local_toml_is_layered_in_development() {
+        let dir = layered_dir("local-dev", Some(LOCAL_SFTP_ON));
+        let layered =
+            SupervisorConfig::load_layers(&dir, Environment::Development, true).expect("load");
+        assert!(layered.ssh.sftp.enabled);
+        assert_eq!(layered.ssh.sftp.advertised_host, "localhost");
+        // The explicit loader reads the versioned files only.
+        let versioned =
+            SupervisorConfig::load_from_dir_with_env(&dir, Environment::Development).expect("load");
+        assert!(!versioned.ssh.sftp.enabled);
+        // Absent, nothing changes.
+        let bare = layered_dir("local-absent", None);
+        let config =
+            SupervisorConfig::load_layers(&bare, Environment::Development, true).expect("load");
+        assert!(!config.ssh.sftp.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// Production reads `vauban.conf` alone: a `local.toml` left in the
+    /// directory changes nothing.
+    #[test]
+    fn attack_local_toml_in_production_is_ignored() {
+        let dir = layered_dir("local-prod", Some(LOCAL_SFTP_ON));
+        let config =
+            SupervisorConfig::load_layers(&dir, Environment::Production, true).expect("load");
+        assert!(!config.ssh.sftp.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
