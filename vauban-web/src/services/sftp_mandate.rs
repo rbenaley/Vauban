@@ -267,17 +267,41 @@ impl Revoker {
 /// returns `false`. The proxy is told in both cases, so a revocation
 /// whose first push was lost still closes the connections.
 pub async fn revoke(state: &AppState, mandate_uuid: &str, actor_uuid: &str, by: Revoker) -> bool {
-    let revoked = state
+    try_revoke(state, mandate_uuid, actor_uuid, by)
+        .await
+        .unwrap_or(false)
+}
+
+/// The revocation could not be recorded by vauban-access: the mandate
+/// is still valid in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokeNotRecorded;
+
+/// As [`revoke`], and says when vauban-access did not record it.
+///
+/// The proxy is told to close the connections either way: closing too
+/// much is the safe side. But the caller must not report a success,
+/// since the secret may still open a connection.
+pub async fn try_revoke(
+    state: &AppState,
+    mandate_uuid: &str,
+    actor_uuid: &str,
+    by: Revoker,
+) -> Result<bool, RevokeNotRecorded> {
+    let recorded = state
         .access_client
         .revoke_sftp_mandate(mandate_uuid, actor_uuid, by.reason())
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, mandate_uuid, "sftp mandate: revoke not recorded");
-            false
-        });
+        .await;
     if let Some(ref proxy) = state.ssh_proxy {
         let _ = proxy.revoke_sftp_mandate(mandate_uuid);
     }
+    let revoked = match recorded {
+        Ok(revoked) => revoked,
+        Err(e) => {
+            tracing::warn!(error = %e, mandate_uuid, "sftp mandate: revoke not recorded");
+            return Err(RevokeNotRecorded);
+        }
+    };
     if revoked {
         crate::services::emit_audit(
             state,
@@ -293,11 +317,16 @@ pub async fn revoke(state: &AppState, mandate_uuid: &str, actor_uuid: &str, by: 
         );
         broadcast_mandate(state, mandate_uuid).await;
     }
-    revoked
+    Ok(revoked)
 }
 
 /// Revoke every live mandate of a user, or of an asset, because what
 /// they rested on was withdrawn. Returns how many were revoked.
+///
+/// Live means: not revoked, and either its opening window is open or a
+/// connection it opened is still open. A mandate whose window closed
+/// can still hold a transfer; it is revoked too, so that the transfer
+/// ends as `mandate_revoked` now and not at the next re-check.
 pub async fn revoke_for(
     state: &AppState,
     conn: &mut Conn,
@@ -309,9 +338,18 @@ pub async fn revoke_for(
     if user_id.is_none() && asset_id.is_none() {
         return 0;
     }
+    use crate::schema::proxy_sessions as ps;
+    let holding_a_connection = ps::table
+        .filter(ps::sftp_mandate_id.is_not_null())
+        .filter(ps::status.eq_any(["connecting", "active"]))
+        .select(ps::sftp_mandate_id.assume_not_null());
     let mut query = m::table
         .filter(m::revoked_at.is_null())
-        .filter(m::window_ends_at.gt(Utc::now()))
+        .filter(
+            m::window_ends_at
+                .gt(Utc::now())
+                .or(m::id.eq_any(holding_a_connection)),
+        )
         .select(m::uuid)
         .into_boxed();
     if let Some(user_id) = user_id {

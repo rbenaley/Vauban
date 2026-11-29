@@ -72,8 +72,8 @@ credential and without storing a Vauban password in it.
 
 A compromised `vauban-proxy-ssh` is outside this table. It sees the
 secrets presented to it and the credentials of the assets reached
-through it, and the session token it exchanges with the broker is
-not signed. This residue predates SFTP and applies to terminal
+through it, and it holds the symmetric key of the session token
+it presents to the broker, so it could fabricate one. This residue predates SFTP and applies to terminal
 sessions as well. Signed session tokens are a separate piece of work.
 
 ## Consequences

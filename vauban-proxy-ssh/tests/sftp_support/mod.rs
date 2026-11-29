@@ -588,6 +588,8 @@ pub struct TestBackend {
     pub authorized: AtomicBool,
     pub broker_fails: AtomicBool,
     pub lease_fails: AtomicBool,
+    /// When set, the target never finishes its authentication.
+    pub authenticate_stalls: AtomicBool,
     /// When set, every journal fails once it holds this many bytes.
     pub journal_fail_after: Mutex<Option<usize>>,
     sessions: AtomicUsize,
@@ -744,6 +746,9 @@ impl Backend for TestBackend {
         socket: OwnedFd,
     ) -> Result<TargetHandle, String> {
         self.calls.lock().unwrap().push("authenticate");
+        if self.authenticate_stalls.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         // The double is the vault: the ciphertext "decrypts" to this.
         let credential = SshCredential::Password(SecretString::from(TARGET_PASSWORD.to_string()));
         connect_authenticated(AuthenticatedConnect {

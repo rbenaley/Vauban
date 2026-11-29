@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use shared::messages::SftpCloseCause;
 use tokio::sync::Notify;
@@ -66,13 +67,30 @@ struct Entry {
     closer: Closer,
 }
 
+/// Revoked mandates remembered at most. Past it the oldest is dropped.
+pub const MAX_REVOKED: usize = 16_384;
+
+/// How long a revocation is remembered: the longest opening window a
+/// mandate can have. After it, vauban-access refuses the secret on its
+/// own and no connection of the mandate can still be opening.
+pub const REVOKED_TTL: Duration =
+    Duration::from_secs(shared::sftp_mandate::MAX_MANDATE_MINUTES_CEILING as u64 * 60);
+
 /// The live connections of the listener.
 #[derive(Debug, Default)]
 pub struct Registry {
     by_session: Mutex<HashMap<String, Entry>>,
+    /// Mandates revoked recently, with the instant of the revocation.
+    ///
+    /// A connection is registered after vauban-access answered its
+    /// resolution. A revocation handled in between finds nothing to
+    /// close; without this memory the connection would then register
+    /// and live on. Lock order: `by_session`, then `revoked`.
+    revoked: Mutex<HashMap<String, Instant>>,
 }
 
-/// The mandate already holds as many connections as it may.
+/// The mandate may not hold this connection: it already holds as many
+/// as it may, or it was revoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MandateFull;
 
@@ -96,6 +114,9 @@ impl Registry {
         max_per_mandate: usize,
     ) -> Result<Registration, MandateFull> {
         let mut sessions = self.lock();
+        if self.is_revoked(mandate_uuid, Instant::now()) {
+            return Err(MandateFull);
+        }
         let held = sessions
             .values()
             .filter(|entry| entry.mandate_uuid == mandate_uuid)
@@ -127,9 +148,44 @@ impl Registry {
         }
     }
 
+    fn is_revoked(&self, mandate_uuid: &str, now: Instant) -> bool {
+        self.revoked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(mandate_uuid)
+            .is_some_and(|at| now.duration_since(*at) < REVOKED_TTL)
+    }
+
+    fn remember_revoked(&self, mandate_uuid: &str, now: Instant) {
+        let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        if revoked.len() >= MAX_REVOKED && !revoked.contains_key(mandate_uuid) {
+            revoked.retain(|_, at| now.duration_since(*at) < REVOKED_TTL);
+            if revoked.len() >= MAX_REVOKED
+                && let Some(oldest) = revoked
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(uuid, _)| uuid.clone())
+            {
+                revoked.remove(&oldest);
+            }
+        }
+        revoked.insert(mandate_uuid.to_string(), now);
+    }
+
+    /// Mandates currently remembered as revoked.
+    pub fn revoked_len(&self) -> usize {
+        self.revoked.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Ask every connection of a mandate to close. Returns how many.
+    ///
+    /// With the cause `MandateRevoked` the mandate is also remembered:
+    /// a connection of it that is still opening will not register.
     pub fn close_mandate(&self, mandate_uuid: &str, cause: SftpCloseCause) -> usize {
         let sessions = self.lock();
+        if cause == SftpCloseCause::MandateRevoked {
+            self.remember_revoked(mandate_uuid, Instant::now());
+        }
         let mut closed = 0;
         for entry in sessions.values() {
             if entry.mandate_uuid == mandate_uuid {
@@ -231,6 +287,42 @@ mod tests {
         // A place freed can be taken again.
         drop(first);
         assert!(registry.register("s5", "m1", Closer::new(), 2).is_ok());
+    }
+
+    /// The revocation arrives while the connection is still opening
+    /// (resolved by vauban-access, not registered yet): it must not
+    /// register afterwards.
+    #[test]
+    fn attack_connection_opening_during_a_revocation_is_rejected() {
+        let registry = Registry::new();
+        assert_eq!(
+            registry.close_mandate("m1", SftpCloseCause::MandateRevoked),
+            0,
+            "nothing is live yet"
+        );
+        assert!(registry.register("s1", "m1", Closer::new(), 2).is_err());
+        // Another mandate is not concerned.
+        assert!(registry.register("s2", "m2", Closer::new(), 2).is_ok());
+    }
+
+    #[test]
+    fn a_close_for_another_cause_is_not_remembered() {
+        let registry = Registry::new();
+        registry.close_mandate("m1", SftpCloseCause::Terminated);
+        assert_eq!(registry.revoked_len(), 0);
+        assert!(registry.register("s1", "m1", Closer::new(), 2).is_ok());
+    }
+
+    #[test]
+    fn revoked_memory_is_bounded() {
+        let registry = Registry::new();
+        for n in 0..MAX_REVOKED + 10 {
+            registry.close_mandate(&format!("m{n}"), SftpCloseCause::MandateRevoked);
+        }
+        assert_eq!(registry.revoked_len(), MAX_REVOKED);
+        // The most recent ones are kept.
+        let last = format!("m{}", MAX_REVOKED + 9);
+        assert!(registry.register("s", &last, Closer::new(), 2).is_err());
     }
 
     #[test]

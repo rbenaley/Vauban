@@ -500,6 +500,64 @@ fn reused_identifier_writes_the_displaced_request() {
     assert_eq!(b.last().str("path"), Some("/second"));
 }
 
+/// Two reads under one identifier: the data that comes back cannot be
+/// attributed, so neither file gets a hash, and the displaced read is
+/// written. Without this, the content of the first file would be
+/// hashed and counted on the second.
+#[test]
+fn attack_reused_identifier_on_reads_yields_no_hash() {
+    let mut b = Bench::default();
+    b.open_file(1, b"/secret", 0x01, b"hA");
+    b.open_file(2, b"/decoy", 0x01, b"hB");
+    b.client(tk::read(5, b"hA", 0, 4));
+    b.client(tk::read(5, b"hB", 0, 4));
+    let displaced = b.last();
+    assert_eq!(displaced.str("packet"), Some("SSH_FXP_READ"));
+    assert_eq!(displaced.str("path"), Some("/secret"));
+    assert_eq!(displaced.str("status"), Some(STATUS_ID_REUSED));
+
+    b.target(tk::data(5, b"abcd")).target(tk::data(5, b"wxyz"));
+    b.client(tk::read(6, b"hB", 4, 4))
+        .target(tk::status(6, EOF));
+    b.client(tk::close(7, b"hB")).target(tk::status(7, OK));
+    let decoy = b.last();
+    assert_eq!(decoy.str("path"), Some("/decoy"));
+    assert_eq!(decoy.get("blake3_read"), None);
+    assert_eq!(decoy.str("blake3_read_omitted"), Some("non_contiguous"));
+
+    b.client(tk::close(8, b"hA")).target(tk::status(8, OK));
+    let secret = b.last();
+    assert_eq!(secret.str("path"), Some("/secret"));
+    assert_eq!(secret.get("blake3_read"), None);
+    assert_eq!(secret.str("blake3_read_omitted"), Some("non_contiguous"));
+}
+
+/// Two writes under one identifier, the second refused: the refusal
+/// cannot be attributed, so neither file claims a hash of content the
+/// target may not have written.
+#[test]
+fn attack_reused_identifier_on_writes_yields_no_hash() {
+    let mut b = Bench::default();
+    b.open_file(1, b"/kept", 0x1a, b"hA");
+    b.open_file(2, b"/refused", 0x1a, b"hB");
+    b.client(tk::write(7, b"hA", 0, b"aaaa"));
+    b.client(tk::write(7, b"hB", 0, b"bbbb"));
+    let displaced = b.last();
+    assert_eq!(displaced.str("packet"), Some("SSH_FXP_WRITE"));
+    assert_eq!(displaced.str("path"), Some("/kept"));
+    assert_eq!(displaced.str("status"), Some(STATUS_ID_REUSED));
+
+    b.target(tk::status(7, OK)).target(tk::status(7, 4));
+    b.client(tk::close(8, b"hB")).target(tk::status(8, OK));
+    assert_eq!(b.last().get("blake3_written"), None);
+    assert_eq!(
+        b.last().str("blake3_written_omitted"),
+        Some("non_contiguous")
+    );
+    b.client(tk::close(9, b"hA")).target(tk::status(9, OK));
+    assert_eq!(b.last().get("blake3_written"), None);
+}
+
 #[test]
 fn end_of_connection_writes_a_synthetic_close_per_open_handle() {
     let mut b = Bench::default();
@@ -565,6 +623,41 @@ fn finish_twice_writes_nothing_more() {
 // ---------------------------------------------------------------------
 // Bounds
 // ---------------------------------------------------------------------
+
+#[test]
+fn attack_oversized_handle_from_the_client_closes_connection() {
+    let mut b = Bench::default();
+    b.open_file(1, b"/f", 0x01, b"h");
+    let huge = vec![b'x'; MAX_HANDLE_BYTES + 1];
+    let raw = tk::read(2, &huge, 0, 4);
+    let mut events = Vec::new();
+    assert!(b.tracker.on_client_bytes(&raw, &mut events).is_err());
+    let line = bound_of(&events);
+    assert_eq!(line.str("bound"), Some(bound::HANDLE_BYTES));
+    assert_eq!(line.str("from"), Some("client"));
+    // A handle at the cap is a handle like any other.
+    let mut ok = Bench::default();
+    let at_cap = vec![b'y'; MAX_HANDLE_BYTES];
+    ok.open_file(1, b"/g", 0x01, &at_cap);
+    ok.client(tk::close(2, &at_cap)).target(tk::status(2, OK));
+    assert_eq!(ok.last().str("packet"), Some("SSH_FXP_CLOSE"));
+}
+
+#[test]
+fn attack_oversized_handle_from_the_target_closes_connection() {
+    let mut b = Bench::default();
+    b.client(tk::open(1, b"/f", 0x01, Vec::new()));
+    let huge = vec![b'x'; MAX_HANDLE_BYTES + 1];
+    let mut events = Vec::new();
+    assert!(
+        b.tracker
+            .on_target_bytes(&tk::handle(1, &huge), &mut events)
+            .is_err()
+    );
+    let line = bound_of(&events);
+    assert_eq!(line.str("bound"), Some(bound::HANDLE_BYTES));
+    assert_eq!(line.str("from"), Some("target"));
+}
 
 fn bound_of(events: &[Event]) -> &Line {
     match events.last() {

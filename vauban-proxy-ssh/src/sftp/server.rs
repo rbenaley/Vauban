@@ -393,6 +393,8 @@ impl Listener {
                     deadline_checked = true;
                     if !conn.authenticated.load(Ordering::SeqCst) {
                         debug!("sftp: not authenticated within the deadline");
+                        // Wakes an opening still in progress.
+                        conn.closer.close(SftpCloseCause::ClientClosed);
                         let _ = session
                             .disconnect(Disconnect::ByApplication, String::new(), String::new())
                             .await;
@@ -409,6 +411,9 @@ impl Listener {
                 }
             }
         };
+        // First cause wins. An opening still in progress sees it and
+        // gives up; one that just finished closes what it established.
+        conn.closer.close(cause);
         conn.finish(self.backend.as_ref(), cause).await;
     }
 }
@@ -512,6 +517,52 @@ fn report_failed_open(backend: &dyn Backend, session_id: &str, cause: SftpCloseC
     });
 }
 
+/// Reports the end of a connection that never got established.
+///
+/// Armed once vauban-access created the session row. If `open` returns
+/// an error, or is dropped while it waits (authentication deadline,
+/// close asked during the opening), the drop seals the journal when one
+/// was leased and tells vauban-web the session is over. Without it the
+/// row would stay `connecting` and a leased journal would have a header,
+/// no end line and no seal.
+struct OpenGuard {
+    backend: Arc<dyn Backend>,
+    session_id: String,
+    /// Recorder, recording directory, `meta.json` path.
+    journal: Option<(Arc<Mutex<Recorder>>, String, String)>,
+    /// Says why, when the opening was dropped because a close was asked.
+    closer: Closer,
+    /// Set by the step that failed; `Internal` when none did.
+    cause: SftpCloseCause,
+    armed: bool,
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // No step failed: the future was dropped. A close that was
+        // asked (revocation, termination) names the cause.
+        if self.cause == SftpCloseCause::Internal
+            && let Some(asked) = self.closer.cause()
+        {
+            self.cause = asked;
+        }
+        match self.journal.take() {
+            Some((recorder, recording_dir, meta_path)) => seal(
+                self.backend.as_ref(),
+                &self.session_id,
+                &recorder,
+                &recording_dir,
+                &meta_path,
+                self.cause,
+            ),
+            None => report_failed_open(self.backend.as_ref(), &self.session_id, self.cause),
+        }
+    }
+}
+
 /// Per-connection russh handler.
 struct SftpHandler {
     listener: Arc<Listener>,
@@ -537,6 +588,17 @@ impl SftpHandler {
             return Err(());
         };
         let session_id = resolution.session_id.clone();
+        // From here a session row exists. Whatever ends this function
+        // before the client is accepted, an error or the future being
+        // dropped by the authentication deadline, reports its end.
+        let mut guard = OpenGuard {
+            backend: Arc::clone(&backend),
+            session_id: session_id.clone(),
+            journal: None,
+            closer: self.conn.closer.clone(),
+            cause: SftpCloseCause::Internal,
+            armed: true,
+        };
 
         let registration = match self.listener.registry.register(
             &session_id,
@@ -546,8 +608,8 @@ impl SftpHandler {
         ) {
             Ok(registration) => registration,
             Err(_) => {
-                info!(session_id = %session_id, "sftp: mandate already holds its connections");
-                report_failed_open(backend.as_ref(), &session_id, SftpCloseCause::BoundExceeded);
+                info!(session_id = %session_id, "sftp: mandate full or revoked, not registered");
+                guard.cause = SftpCloseCause::BoundExceeded;
                 return Err(());
             }
         };
@@ -556,7 +618,7 @@ impl SftpHandler {
             Ok(socket) => socket,
             Err(e) => {
                 warn!(session_id = %session_id, error = %e, "sftp: no socket to the target");
-                report_failed_open(backend.as_ref(), &session_id, SftpCloseCause::TargetFailed);
+                guard.cause = SftpCloseCause::TargetFailed;
                 return Err(());
             }
         };
@@ -575,24 +637,22 @@ impl SftpHandler {
             Ok(journal) => journal,
             Err(e) => {
                 warn!(session_id = %session_id, error = %e, "sftp: journal not available");
-                report_failed_open(backend.as_ref(), &session_id, SftpCloseCause::JournalLost);
+                guard.cause = SftpCloseCause::JournalLost;
                 return Err(());
             }
         };
         let recorder = Arc::new(Mutex::new(Recorder::new(journal)));
+        guard.journal = Some((
+            Arc::clone(&recorder),
+            recording_dir.clone(),
+            meta_path.clone(),
+        ));
 
         let target = match backend.authenticate(&resolution, socket).await {
             Ok(target) => Arc::new(target),
             Err(e) => {
                 warn!(session_id = %session_id, error = %e, "sftp: target not authenticated");
-                seal(
-                    backend.as_ref(),
-                    &session_id,
-                    &recorder,
-                    &recording_dir,
-                    &meta_path,
-                    SftpCloseCause::TargetFailed,
-                );
+                guard.cause = SftpCloseCause::TargetFailed;
                 return Err(());
             }
         };
@@ -607,6 +667,8 @@ impl SftpHandler {
             resolution.connection_deadline,
             self.listener.recheck_interval,
         ));
+        // Established: the end is now reported by `Connection::finish`.
+        guard.armed = false;
         *self.conn.established() = Some(Established {
             session_id: session_id.clone(),
             target,
@@ -616,6 +678,13 @@ impl SftpHandler {
             watchdog,
             _registration: registration,
         });
+        // A close asked while the last step ran: the owner of the
+        // connection may already have finished it and found nothing to
+        // close. What was just established is closed here.
+        if let Some(cause) = self.conn.closer.cause() {
+            self.conn.finish(backend.as_ref(), cause).await;
+            return Err(());
+        }
         self.conn.authenticated.store(true, Ordering::SeqCst);
         if let Some(admission) = self.admission.as_mut() {
             admission.mark_authenticated();
@@ -814,7 +883,17 @@ impl Handler for SftpHandler {
         let Some(secret_hash) = hash_secret(password) else {
             return Ok(Auth::reject());
         };
-        match self.open(secret_hash.to_bytes()).await {
+        // The session runs in a task of its own: nothing drops this
+        // future when the connection is given up (authentication
+        // deadline, close asked by vauban-web). The opening therefore
+        // races the closer itself. Dropped, it reports its end.
+        let closer = self.conn.closer.clone();
+        let opened = tokio::select! {
+            biased;
+            _ = closer.closed() => Err(()),
+            opened = self.open(secret_hash.to_bytes()) => opened,
+        };
+        match opened {
             Ok(()) => Ok(Auth::Accept),
             Err(()) => Ok(Auth::reject()),
         }

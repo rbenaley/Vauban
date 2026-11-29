@@ -158,18 +158,43 @@ async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
     // Disconnect stale active sessions without expires_at. These
     // *may* have been recorded; enqueue hydration for each.
     match disconnect_stale_active_sessions(db_pool).await {
-        Ok(ids) => {
-            if !ids.is_empty() {
+        Ok(rows) => {
+            if !rows.is_empty() {
                 info!(
-                    disconnected = ids.len(),
+                    disconnected = rows.len(),
                     "Disconnected stale active sessions (no expiry, no update for {}h)",
                     STALE_ACTIVE_TTL_HOURS
                 );
+                // An SFTP connection has no browser behind it: its row
+                // is written at the opening and at the end only, so a
+                // transfer under a rule with no limit reaches this
+                // sweep while it is still live. The row now says
+                // disconnected; the connection must be, too. Without
+                // this push it would keep transferring, absent from
+                // every list.
+                close_swept_sftp_connections(state, &rows);
+                let ids: Vec<i32> = rows.iter().map(|(id, _, _)| *id).collect();
                 enqueue_hydration_for(state, &ids);
             }
         }
         Err(e) => error!(error = %e, "Failed to disconnect stale active sessions"),
     }
+}
+
+/// Tell vauban-proxy-ssh to close the SFTP connections whose rows the
+/// stale sweep just marked disconnected. Returns how many were asked.
+pub fn close_swept_sftp_connections(state: &AppState, rows: &[(i32, uuid::Uuid, String)]) -> usize {
+    let Some(ref proxy) = state.ssh_proxy else {
+        return 0;
+    };
+    let mut asked = 0;
+    for (_, session_uuid, session_type) in rows {
+        if session_type == shared::access_guard::PROTOCOL_SFTP {
+            let _ = proxy.close_sftp_session(&session_uuid.to_string());
+            asked += 1;
+        }
+    }
+    asked
 }
 
 /// Issue an `enqueue_hydration` for every session id transitioned to
@@ -307,14 +332,16 @@ async fn expire_stale_connecting_sessions(db_pool: &DbPool) -> Result<usize, Str
 /// WebSocket closures that failed to update the database. Returns the
 /// IDs of the rows actually transitioned so the caller can schedule a
 /// recording-hydration enqueue for each (issue #29 v1.4 PRIMARY path).
-async fn disconnect_stale_active_sessions(db_pool: &DbPool) -> Result<Vec<i32>, String> {
+async fn disconnect_stale_active_sessions(
+    db_pool: &DbPool,
+) -> Result<Vec<(i32, uuid::Uuid, String)>, String> {
     use diesel_async::RunQueryDsl;
 
     let mut conn = db_pool.get().await.map_err(|e| e.to_string())?;
     let now = Utc::now();
     let cutoff = now - chrono::Duration::hours(STALE_ACTIVE_TTL_HOURS);
 
-    let disconnected_ids: Vec<i32> = diesel::update(
+    let disconnected: Vec<(i32, uuid::Uuid, String)> = diesel::update(
         proxy_sessions::table
             .filter(proxy_sessions::status.eq("active"))
             .filter(proxy_sessions::expires_at.is_null())
@@ -325,12 +352,16 @@ async fn disconnect_stale_active_sessions(db_pool: &DbPool) -> Result<Vec<i32>, 
         proxy_sessions::disconnected_at.eq(Some(now)),
         proxy_sessions::updated_at.eq(now),
     ))
-    .returning(proxy_sessions::id)
+    .returning((
+        proxy_sessions::id,
+        proxy_sessions::uuid,
+        proxy_sessions::session_type,
+    ))
     .get_results(&mut conn)
     .await
     .map_err(|e| e.to_string())?;
 
-    Ok(disconnected_ids)
+    Ok(disconnected)
 }
 
 #[cfg(test)]

@@ -219,7 +219,7 @@ weakest.
 |---|---|---|---|
 | Mandate secret | The user, and the SFTP client it was pasted into | Only its SHA3-256 hash, in the database | New connections to one asset, from one address, during the opening window |
 | Asset credential | `vauban-vault`; `vauban-proxy-ssh` for the time of one connection | Encrypted in the database | The asset account |
-| Session token | `vauban-access` and `vauban-proxy-ssh` | Memory only, 30 seconds | One outbound socket from the broker, to the target of the session |
+| Session token | `vauban-access`, `vauban-proxy-ssh`, the supervisor | Memory only, 30 seconds | One outbound socket from the broker, to the target of the session |
 
 The asset credential never reaches the workstation, the browser or
 `vauban-web`. `vauban-access` returns it encrypted with the
@@ -304,12 +304,20 @@ disabled, expired or withdrawn closes the window at once
 `attack_rule_expired_after_issuance_is_rejected`,
 `attack_approval_revoked_after_issuance_is_rejected`).
 
-**Connection deadline.** It is the earliest of the end of validity of
-the rule, the expiry of the approval, and the opening time plus the
-maximum session duration. `vauban-access` returns it with the
-resolution and the proxy arms it. It may be absent, as for a terminal
-under a rule with no limit. A connection does not outlive its
-deadline (`attack_connection_survives_no_deadline`).
+**Connection deadline.** It is the earlier of the expiry of the
+approval and the opening time plus the maximum session duration.
+`vauban-access` returns it with the resolution and the proxy arms it.
+It may be absent, as for a terminal under a rule with no limit. A
+connection does not outlive its deadline
+(`attack_connection_survives_no_deadline`).
+
+The end of validity of the rule is not part of the armed deadline. It
+is enforced by the re-check below: a connection ends within thirty
+seconds of the rule ending.
+
+A connection with no deadline is not kept forever. `vauban-web` marks
+as disconnected a session that has run for 24 hours without one, and
+tells the proxy to close it.
 
 Between the two, every thirty seconds, the proxy asks `vauban-access`
 whether the session is still allowed. A refusal closes the connection
@@ -353,6 +361,7 @@ and pinned by a test; the last two lines are configuration keys.
 | Length of one SFTP packet | 256 KiB |
 | Open handles per connection | 64 |
 | Requests awaiting an answer per connection | 128 |
+| Length of a handle | 256 bytes |
 | Length of a path | 4096 bytes |
 | `sftp` channels per connection | 8 |
 | Connections open per mandate (`max_connections_per_mandate`) | 2 |
@@ -365,7 +374,8 @@ leaves a line in the journal. The corresponding tests are
 `attack_oversized_packet_closes_connection`,
 `attack_handle_exhaustion_closes_connection`,
 `attack_pipelined_request_flood_closes_connection`,
-`attack_overlong_path_closes_connection` and
+`attack_overlong_path_closes_connection`,
+`attack_oversized_handle_from_the_client_closes_connection` and
 `attack_third_connection_of_a_mandate_is_rejected`.
 
 ---
@@ -597,7 +607,12 @@ close line names why it is omitted:
 
 Clients that pipeline blocks out of order therefore get no hash, not
 a wrong one (`attack_out_of_order_blocks_yield_no_hash`,
-`attack_out_of_order_answers_yield_no_hash`).
+`attack_out_of_order_answers_yield_no_hash`). A client that reuses a
+request identifier still awaiting its answer makes the answers
+ambiguous: the handles concerned lose their hash and the displaced
+request is written to the journal
+(`attack_reused_identifier_on_reads_yields_no_hash`,
+`attack_reused_identifier_on_writes_yields_no_hash`).
 
 ### 10.5 Durability and Loss of the Journal
 
@@ -640,6 +655,8 @@ so (`forged_journal_fails_the_integrity_check`). The seal carries a
 | Operator terminates the session | None | That connection closed | `terminated` |
 | Rule disabled, expired or withdrawn | Refused at the next resolution | Closed at the next re-check, within 30 seconds | `access_revoked` |
 | Approval expires | Refused | Closed at the deadline | `deadline` |
+| Approval revoked | Refused | Every open session of that user on that asset is terminated, whatever its protocol | `terminated` |
+| Connection open for 24 hours with no deadline | None | That connection closed | `terminated` |
 | User account deactivated | Mandates revoked (`policy`) | Closed | `mandate_revoked` |
 | Asset deleted | Mandates revoked (`policy`) | Closed | `mandate_revoked` |
 | Journal cannot be written | None | That connection closed | `journal_lost` |
@@ -653,6 +670,19 @@ A user can revoke only their own mandates
 (`attack_revoke_of_another_users_mandate_is_rejected`); a supervisor
 needs the supervision permission
 (`attack_supervision_view_without_permission_is_rejected`).
+
+A revocation can reach the proxy while a connection of the mandate is
+still opening: resolved by `vauban-access` a moment earlier, not yet
+counted by the proxy. The proxy remembers revoked mandates for as long
+as a window can last and refuses to register such a connection
+(`attack_connection_opening_during_a_revocation_is_rejected`,
+`attack_connection_resolved_before_a_revocation_is_rejected`). A
+revocation that `vauban-access` could not record is reported to the
+user as a failure, not as a success.
+
+An opening that is given up midway, because the client did not finish
+in time or a close was asked, still reports its end and seals the
+journal it had leased.
 
 A disabled owner no longer resolves a mandate
 (`attack_owner_disabled_after_issuance_is_rejected`), and an asset
@@ -789,10 +819,11 @@ listener; the mandate address is the filter.
 
 **A compromised `vauban-proxy-ssh`.** The proxy sees the secrets of
 the clients that present themselves and the decrypted credential of
-the assets they reach, for the time of a connection. It also takes
-part in the session token exchange with the broker, and that token is
-not signed: a compromised proxy could fabricate a token for a session
-it knows. This residue predates SFTP and is the same for terminal
+the assets they reach, for the time of a connection. It also holds
+the key of the session token. That token is authenticated with a
+symmetric key shared by `vauban-access`, which issues it, and by every
+service that verifies it, the proxy included: a compromised proxy
+could fabricate a token and present it to the broker. This residue predates SFTP and is the same for terminal
 sessions. It is not covered by an attack test. Signed session tokens
 are the subject of a separate plan that follows this release.
 
@@ -801,6 +832,14 @@ together. A restart of either closes the open transfers, with the
 cause `proxy_shutdown` when the proxy has time to write it. Mandates
 survive, since they are rows in the database, and the proxy reloads
 the announced addresses at start.
+
+**Connections per user.** The limit of two connections is per
+mandate. A new mandate for the same asset revokes the previous secret
+and leaves its open connections alone, so a user who issues mandates
+one after the other, with a TOTP code each time, accumulates
+connections. The process-wide bound of 256 connections is the only
+ceiling. An operator sees them in the session list and can terminate
+them.
 
 **Hash coverage.** The content hash exists only for a contiguous pass
 from the first byte to the last. Resumed transfers, parallel segment

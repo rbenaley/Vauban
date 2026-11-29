@@ -109,7 +109,14 @@ pub mod bound {
     pub const PATH_BYTES: &str = "path_bytes";
     pub const PENDING_REQUESTS: &str = "pending_requests";
     pub const OPEN_HANDLES: &str = "open_handles";
+    pub const HANDLE_BYTES: &str = "handle_bytes";
 }
+
+/// Longest handle accepted, from the target that issues it or from the
+/// client that quotes it. The SFTP draft caps a handle at 256 bytes.
+/// Handles are kept in the table of requests awaiting an answer: with
+/// no cap, a client could park a packet-sized handle in every slot.
+pub const MAX_HANDLE_BYTES: usize = 256;
 
 fn bound_line(which: &'static str, announced: u64, limit: usize, from: &'static str) -> Line {
     Line::new(PACKET_BOUND)
@@ -362,6 +369,32 @@ impl ChannelTracker {
         line
     }
 
+    /// A read or a write whose answer can no longer be attributed: the
+    /// handle keeps its counters and loses its content hashes. With an
+    /// identifier, the request is also written, since no answer will
+    /// ever be matched to it.
+    fn distrust_transfer(
+        &mut self,
+        pending: &Pending,
+        displaced: Option<u32>,
+        out: &mut Vec<Event>,
+    ) {
+        let (name, handle) = match pending {
+            Pending::Read { handle, .. } => ("SSH_FXP_READ", handle),
+            Pending::Write { handle, .. } => ("SSH_FXP_WRITE", handle),
+            _ => return,
+        };
+        if let Some(state) = self.handles.get_mut(handle) {
+            state.read_hash.abandon(Omitted::NonContiguous);
+            state.write_hash.abandon(Omitted::NonContiguous);
+        }
+        if let Some(id) = displaced {
+            let mut line = self.handle_line(name, id, handle);
+            line.set("status", STATUS_ID_REUSED);
+            out.push(Event::Line(line));
+        }
+    }
+
     fn insert_pending(
         &mut self,
         id: u32,
@@ -369,8 +402,13 @@ impl ChannelTracker {
         out: &mut Vec<Event>,
     ) -> Result<(), BoundReached> {
         if let Some(previous) = self.pending.remove(&id) {
-            // The client reused an identifier still waiting: the first
-            // request is written now, it will never be matched.
+            // The client reused an identifier still waiting. The two
+            // answers that will come cannot be told apart, so nothing
+            // read or written under this identifier may enter a content
+            // hash: both handles lose theirs. The first request is
+            // written now, it will never be matched.
+            self.distrust_transfer(&pending, None, out);
+            self.distrust_transfer(&previous, Some(id), out);
             self.emit_unanswered(previous, STATUS_ID_REUSED, None, out);
         }
         if self.pending.len() >= limits::MAX_PENDING_REQUESTS {
@@ -403,6 +441,24 @@ impl ChannelTracker {
                     out,
                 ));
             }
+        }
+        let quoted_handle = match &packet {
+            Packet::Close { handle, .. }
+            | Packet::Read { handle, .. }
+            | Packet::Write { handle, .. }
+            | Packet::ReadDir { handle, .. } => handle.len(),
+            _ => 0,
+        };
+        if quoted_handle > MAX_HANDLE_BYTES {
+            return Err(self.stop(
+                bound_line(
+                    bound::HANDLE_BYTES,
+                    quoted_handle as u64,
+                    MAX_HANDLE_BYTES,
+                    "client",
+                ),
+                out,
+            ));
         }
         self.counters.requests = self.counters.requests.saturating_add(1);
         match packet {
@@ -733,6 +789,13 @@ impl ChannelTracker {
         };
         line.set("status", wire::status_name(STATUS_OK));
         out.push(Event::Line(line));
+        if handle.len() > MAX_HANDLE_BYTES {
+            let announced = handle.len() as u64;
+            return Err(self.stop(
+                bound_line(bound::HANDLE_BYTES, announced, MAX_HANDLE_BYTES, "target"),
+                out,
+            ));
+        }
         if !self.handles.contains_key(&handle) && self.handles.len() >= limits::MAX_OPEN_HANDLES {
             let announced = self.handles.len() as u64 + 1;
             return Err(self.stop(

@@ -1302,6 +1302,83 @@ async fn disabling_an_account_revokes_its_mandates() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// A mandate whose opening window closed can still hold a transfer.
+/// Deactivating its holder revokes it too, so that the transfer ends
+/// now; a mandate with a closed window and no connection is history
+/// and is left as it is.
+#[tokio::test]
+#[serial]
+async fn disabling_an_account_revokes_a_closed_window_mandate_that_holds_a_connection() {
+    use vauban_web::schema::{proxy_sessions as ps, sftp_mandates as m};
+    let app = TestApp::spawn_sftp().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "sftp_cascade_w", &["sftp"]).await;
+    let idle = Fixture::new(&mut conn, app, "sftp_cascade_i", &["sftp"]).await;
+    let holding = f.mandate(app).await;
+    let (row_id, _) = connecting_session(&mut conn, &f, holding).await;
+    diesel::update(ps::table.filter(ps::id.eq(row_id)))
+        .set(ps::status.eq("active"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let history = idle.mandate(app).await;
+    let past = chrono::Utc::now() - chrono::Duration::minutes(5);
+    diesel::update(m::table.filter(m::uuid.eq_any([holding, history])))
+        .set((
+            m::issued_at.eq(past - chrono::Duration::minutes(10)),
+            m::window_ends_at.eq(past),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    for fixture in [&f, &idle] {
+        vauban_web::services::session_revocation::revoke_auth_sessions(
+            &app.app_state,
+            fixture.user.user.id,
+            &fixture.user.user.uuid.to_string(),
+            None,
+            "deactivated",
+        )
+        .await;
+    }
+    let stored = mandates_of(&mut conn, f.user.user.id).await;
+    assert!(stored[0].5.is_some(), "the mandate that holds a transfer");
+    assert_eq!(stored[0].6.as_deref(), Some("policy"));
+    let wanted = holding.to_string();
+    wait_sftp_proxy_message(
+        |msg| matches!(msg, Message::SftpMandateRevoke { mandate_uuid } if *mandate_uuid == wanted),
+    )
+    .await;
+    let theirs = mandates_of(&mut conn, idle.user.user.id).await;
+    assert_eq!(theirs[0].0, history);
+    assert!(theirs[0].5.is_none(), "a closed mandate with no connection");
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The stale sweep marks a long SFTP connection disconnected: the proxy
+/// is told to close it, and no other kind of session is pushed to it.
+#[tokio::test]
+#[serial]
+async fn sessions_swept_as_stale_are_closed_on_the_proxy_when_sftp() {
+    let app = TestApp::spawn_sftp().await;
+    let sftp = Uuid::new_v4();
+    let ssh = Uuid::new_v4();
+    let rows = vec![(1, sftp, "sftp".to_string()), (2, ssh, "ssh".to_string())];
+    let asked = vauban_web::tasks::cleanup::close_swept_sftp_connections(&app.app_state, &rows);
+    assert_eq!(asked, 1);
+    let wanted = sftp.to_string();
+    wait_sftp_proxy_message(
+        |msg| matches!(msg, Message::SftpSessionClose { session_id } if *session_id == wanted),
+    )
+    .await;
+    let other = ssh.to_string();
+    assert!(!sftp_proxy_log().iter().any(
+        |msg| matches!(msg, Message::SftpSessionClose { session_id } if *session_id == other)
+    ));
+}
+
 #[tokio::test]
 #[serial]
 async fn access_rule_form_offers_sftp_only_when_the_listener_is_on() {

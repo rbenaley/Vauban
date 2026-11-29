@@ -357,6 +357,96 @@ async fn connection_without_deadline_stays_open() {
     assert!(bench.backend.closed().is_empty());
 }
 
+/// The revocation reaches the proxy while a connection of the mandate
+/// is not registered yet. vauban-access (here the double) answered the
+/// resolution before it saw the revocation: the proxy alone must refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attack_connection_resolved_before_a_revocation_is_rejected() {
+    let bench = Bench::start_with(2, Duration::from_secs(30), false).await;
+    bench.announce("m1");
+    // A second mandate keeps the address announced.
+    bench.announce("m2");
+    let target = spawn_target().await;
+    let secret = bench.backend.issue("m1", &target);
+
+    assert!(
+        bench
+            .listener
+            .handle_web_message(&Message::SftpMandateRevoke {
+                mandate_uuid: "m1".into(),
+            })
+    );
+    let mut client = bench.connect().await;
+    let outcome = client
+        .authenticate_password("vauban", &secret)
+        .await
+        .expect("authentication exchange");
+    assert!(!outcome.success(), "a revoked mandate opens nothing");
+    assert_eq!(bench.backend.count("broker_connect"), 0);
+    assert_eq!(bench.listener.connections(), 0);
+    let (_, cause) = bench.backend.wait_closed().await;
+    assert_eq!(cause, SftpCloseCause::BoundExceeded);
+}
+
+/// The session is terminated while the target is still authenticating.
+/// The session row exists and the journal is leased: both must be
+/// closed, not left `connecting` with a journal that has no end. The
+/// same path serves the authentication deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opening_abandoned_midway_reports_its_end_and_seals_the_journal() {
+    let bench = Bench::start().await;
+    let target = spawn_target().await;
+    let secret = bench.backend.issue("bench", &target);
+    bench
+        .backend
+        .authenticate_stalls
+        .store(true, Ordering::SeqCst);
+
+    let mut client = bench.connect().await;
+    let attempt = tokio::spawn(async move {
+        let _ = client.authenticate_password("vauban", &secret).await;
+    });
+    // Wait until the opening reached the target, then close it.
+    for _ in 0..200 {
+        if bench.backend.count("authenticate") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(bench.backend.count("authenticate"), 1);
+    let session_id = bench
+        .backend
+        .journals
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .cloned()
+        .expect("the journal was leased before the target");
+    assert!(
+        bench
+            .listener
+            .handle_web_message(&Message::SftpSessionClose {
+                session_id: session_id.clone(),
+            })
+    );
+
+    let (closed_id, cause) = bench.backend.wait_closed().await;
+    assert_eq!(closed_id, session_id);
+    assert_eq!(cause, SftpCloseCause::Terminated);
+    assert!(
+        bench.backend.opened().is_empty(),
+        "never reported as opened"
+    );
+    attempt.abort();
+    let journal = bench.backend.journal(&session_id);
+    assert_eq!(
+        journal.packets().last().map(String::as_str),
+        Some("VAUBAN_SESSION_END")
+    );
+    assert_eq!(bench.listener.connections(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attack_revoked_mandate_closes_open_connections() {
     let bench = Bench::start_with(2, Duration::from_secs(30), false).await;

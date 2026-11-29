@@ -257,6 +257,11 @@ impl Recorder {
         if let Some(cause) = self.verdict {
             return Verdict::Close(cause);
         }
+        // The journal is sealed: its hash was reported. A relay task
+        // that still holds bytes must not add a line after the seal.
+        if self.finished {
+            return Verdict::Close(SftpCloseCause::Internal);
+        }
         let mut events = Vec::new();
         let outcome = match self.channels.get_mut(ch) {
             Some(tracker) if from_client => tracker.on_client_bytes(data, &mut events),

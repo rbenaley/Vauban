@@ -399,8 +399,14 @@ pub async fn revoke_sftp_mandate(
     } else {
         return Err(not_found());
     };
-    // Idempotent: revoking twice changes nothing the second time.
-    sftp_mandate::revoke(&state, &uuid.to_string(), &auth_user.uuid, by).await;
+    // Idempotent: revoking twice changes nothing the second time. A
+    // revocation vauban-access did not record is not a success: the
+    // secret may still open a connection, and the user must know.
+    sftp_mandate::try_revoke(&state, &uuid.to_string(), &auth_user.uuid, by)
+        .await
+        .map_err(|_| {
+            AppError::Internal(anyhow::anyhow!("sftp mandate revocation was not recorded"))
+        })?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
