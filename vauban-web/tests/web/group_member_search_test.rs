@@ -365,16 +365,17 @@ async fn test_search_response_escapes_username_and_email() {
     // create_test_user goes through AuthService and its validation; we
     // bypass deliberately because we are testing OUTPUT escaping, not
     // input validation -- defense-in-depth.
-    let evil_username = format!(
-        "test_xss_<script>alert(1)</script>_{}",
-        &Uuid::new_v4().to_string()[..8]
-    );
-    let evil_email = format!(
-        "x@<svg/onload=alert(1)>_{}.test",
-        &Uuid::new_v4().to_string()[..8]
-    );
+    // One tag for this run, in the user name and in the email. The
+    // search below asks for it, so the answer is this user alone: the
+    // search returns 50 users at most, and a generic needle such as
+    // "xss_" also matches the users other tests leave in the shared
+    // database, which pushed this one out of the answer.
+    let run_tag = Uuid::new_v4().simple().to_string()[..12].to_string();
+    let evil_username = format!("test_xss_<script>alert(1)</script>_{run_tag}");
+    let evil_email = format!("x@<svg/onload=alert(1)>_{run_tag}.test");
+    let evil_user_uuid = Uuid::new_v4();
     let new_user = NewUser {
-        uuid: Uuid::new_v4(),
+        uuid: evil_user_uuid,
         username: evil_username.clone(),
         email: evil_email.clone(),
         password_hash: "hash".to_string(),
@@ -399,7 +400,7 @@ async fn test_search_response_escapes_username_and_email() {
             .await
     );
 
-    let needle = "xss_";
+    let needle = run_tag.as_str();
 
     let response = app
         .server
@@ -432,11 +433,30 @@ async fn test_search_response_escapes_username_and_email() {
         "Expected an entity-encoded script tag (named or numeric) in the response."
     );
 
-    // Cleanup: hand-delete the user we inserted so cleanup() doesn't
-    // miss it (its username doesn't start with `test_<something>` --
-    // wait, it does: `test_xss_<script>...`. The `LIKE 'test_%'` clause
-    // catches it. Still, run cleanup for full hygiene.).
+    assert!(
+        body.contains(&run_tag),
+        "the user of this run is in the answer. Body: {body}"
+    );
+
+    // Clean up after ourselves: delete the user this test inserted, by
+    // its own identifier, and check it is gone. The shared cleanup
+    // deletes by name pattern and swallows its errors; a row it missed
+    // stayed in the database for every later run.
+    let deleted = unwrap_ok!(
+        diesel::delete(users::table.filter(users::uuid.eq(evil_user_uuid)))
+            .execute(&mut conn)
+            .await
+    );
+    assert_eq!(deleted, 1, "the inserted user is deleted");
     test_db::cleanup(&mut conn).await;
+    let left: i64 = unwrap_ok!(
+        users::table
+            .filter(users::uuid.eq(evil_user_uuid))
+            .count()
+            .get_result(&mut conn)
+            .await
+    );
+    assert_eq!(left, 0, "nothing of this test is left behind");
 }
 
 /// 6. Negative test: the response MUST NOT include users that are
