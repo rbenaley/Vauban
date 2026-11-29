@@ -76,6 +76,7 @@ lint:
     # Packaging pin lives next to pkg/, not under scripts/, so the find
     # above does not see it. One run, with the other structural checks.
     just check-mcp-pkg
+    just check-sftp-pkg
     just deny
     just semgrep
 
@@ -148,6 +149,10 @@ package:
 # Dry-check MCP FreeBSD packaging (vb-mcp 910). On FreeBSD after pkg add: --live
 check-mcp-pkg *args:
     ./pkg/check-mcp-pkg.sh {{args}}
+
+# Dry-check the shipped [ssh.sftp] configuration (listener off by default).
+check-sftp-pkg:
+    ./pkg/check-sftp-pkg.sh
 
 # Update dependencies in the workspace lockfile
 update *ARGS:

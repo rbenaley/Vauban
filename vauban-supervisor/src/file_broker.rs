@@ -189,7 +189,12 @@ pub fn is_raw_capture(session_id: &str, relative_path: &str) -> bool {
 /// stay. A session identifier whose entry is gone can be claimed again,
 /// for another service. The directory still says whose it was: an IACS
 /// file is refused where another recorder's media is.
-pub const FOREIGN_TO_IACS: [&str; 3] = ["session.cast", "session.mcp.jsonl", "001.mp4"];
+pub const FOREIGN_TO_IACS: [&str; 4] = [
+    "session.cast",
+    "session.mcp.jsonl",
+    "session.sftp.jsonl",
+    "001.mp4",
+];
 
 /// The session directory of a well-formed lease path
 /// (`YYYY/MM/<session_id>`), for the on-disk IACS check.
@@ -225,7 +230,9 @@ pub fn write_lease(
         return None;
     }
     match (service_key, file.as_slice()) {
-        ("proxy_ssh", ["session.cast"]) => Some(WriteLease::CreateNew),
+        // A terminal writes its cast, an SFTP connection its journal.
+        // Both are created once and never reopened.
+        ("proxy_ssh", ["session.cast" | "session.sftp.jsonl"]) => Some(WriteLease::CreateNew),
         ("proxy_rdp", [segment]) if is_numbered(segment, ".mp4") => Some(WriteLease::CreateNew),
         ("proxy_mcp", ["session.mcp.jsonl" | "session.cast" | "meta.json"]) => {
             Some(WriteLease::CreateNew)
@@ -276,6 +283,72 @@ pub fn audit_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sftp_journal_is_leased_to_the_serving_ssh_proxy_only() {
+        let path = "2026/11/sess-1/session.sftp.jsonl";
+        assert_eq!(
+            write_lease("proxy_ssh", "sess-1", path, Some("proxy_ssh")),
+            Some(WriteLease::CreateNew)
+        );
+        assert_eq!(write_lease("proxy_ssh", "sess-1", path, None), None);
+        assert_eq!(
+            write_lease("proxy_ssh", "sess-1", path, Some("proxy_rdp")),
+            None
+        );
+        for other in ["proxy_rdp", "proxy_mcp", "proxy_iacs", "audit", "web"] {
+            assert_eq!(
+                write_lease(other, "sess-1", path, Some(other)),
+                None,
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn sftp_journal_name_matches_the_shared_constant() {
+        assert_eq!(
+            shared::sftp_mandate::JOURNAL_FILE_NAME,
+            "session.sftp.jsonl"
+        );
+        assert!(FOREIGN_TO_IACS.contains(&shared::sftp_mandate::JOURNAL_FILE_NAME));
+    }
+
+    #[test]
+    fn sftp_journal_lease_refuses_near_miss_names() {
+        for file in [
+            "session.sftp.jsonl.bak",
+            "session.sftp.json",
+            "Session.sftp.jsonl",
+            "sub/session.sftp.jsonl",
+            "session.sftp.jsonl/",
+            "",
+        ] {
+            let path = format!("2026/11/sess-1/{file}");
+            assert_eq!(
+                write_lease("proxy_ssh", "sess-1", &path, Some("proxy_ssh")),
+                None,
+                "{file:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever the path, proxy_ssh obtains a lease only on the two
+        /// file names of its formats, in the directory of its session.
+        #[test]
+        fn ssh_proxy_lease_only_on_its_two_files(path in "[a-z0-9./_-]{0,48}") {
+            let granted = write_lease("proxy_ssh", "sess-1", &path, Some("proxy_ssh"));
+            if granted.is_some() {
+                let parts: Vec<&str> = path.split('/').collect();
+                proptest::prop_assert_eq!(parts.len(), 4);
+                proptest::prop_assert_eq!(parts[2], "sess-1");
+                proptest::prop_assert!(
+                    parts[3] == "session.cast" || parts[3] == "session.sftp.jsonl"
+                );
+            }
+        }
+    }
 
     /// Every service key the supervisor spawns, plus values no service has.
     const SERVICES: [&str; 13] = [

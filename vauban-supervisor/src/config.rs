@@ -44,6 +44,9 @@ pub struct SupervisorConfig {
     /// RDP proxy configuration (injected as env vars at spawn).
     #[serde(default)]
     pub rdp: RdpProxyConfig,
+    /// SSH proxy configuration (`[ssh.sftp]`: the SFTP listener).
+    #[serde(default)]
+    pub ssh: SshConfig,
     /// Session recording configuration.
     #[serde(default)]
     pub recording: RecordingConfig,
@@ -722,6 +725,97 @@ impl Default for RdpProxyConfig {
             remote_guard_outbound_identity: shared::messages::RemoteGuardOutboundIdentity::default(
             ),
         }
+    }
+}
+
+/// SSH proxy configuration.
+///
+/// The terminal needs no key here. The section exists for `[ssh.sftp]`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SshConfig {
+    /// The SFTP listener served by `vauban-proxy-ssh`.
+    #[serde(default)]
+    pub sftp: SftpConfig,
+}
+
+/// `[ssh.sftp]`: the SFTP listener for native clients.
+///
+/// The supervisor binds the socket and prepares the host key before it
+/// forks; `vauban-proxy-ssh` inherits both descriptors. `vauban-web`
+/// reads the same section from the same file to show the host and the
+/// port; `vauban-access` receives `max_mandate_minutes`.
+#[derive(Debug, Deserialize)]
+pub struct SftpConfig {
+    /// Master switch. `false`: nothing is bound, no key is created, no
+    /// mandate can be issued.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Address the listener binds, `ip:port`. Bound before privileges
+    /// are dropped, so a port under 1024 is possible.
+    #[serde(default)]
+    pub bind_addr: String,
+    /// Host name or address shown to users, the one they give to their
+    /// SFTP client.
+    #[serde(default)]
+    pub advertised_host: String,
+    /// Persistent path of the listener's Ed25519 host key.
+    #[serde(default = "default_sftp_host_key_path")]
+    pub host_key_path: String,
+    /// Length of the opening window of a mandate, in minutes.
+    #[serde(default = "default_sftp_max_mandate_minutes")]
+    pub max_mandate_minutes: u32,
+    /// Connections one mandate may hold open at once.
+    #[serde(default = "default_sftp_max_connections_per_mandate")]
+    pub max_connections_per_mandate: u32,
+}
+
+fn default_sftp_host_key_path() -> String {
+    "/var/lib/vauban/sftp_host_ed25519".to_string()
+}
+
+fn default_sftp_max_mandate_minutes() -> u32 {
+    shared::sftp_mandate::DEFAULT_MAX_MANDATE_MINUTES
+}
+
+fn default_sftp_max_connections_per_mandate() -> u32 {
+    shared::sftp_mandate::DEFAULT_MAX_CONNECTIONS_PER_MANDATE
+}
+
+impl Default for SftpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: String::new(),
+            advertised_host: String::new(),
+            host_key_path: default_sftp_host_key_path(),
+            max_mandate_minutes: default_sftp_max_mandate_minutes(),
+            max_connections_per_mandate: default_sftp_max_connections_per_mandate(),
+        }
+    }
+}
+
+impl SftpConfig {
+    /// Fail-closed validation. A disabled listener is not checked: its
+    /// keys may be left empty. An enabled one with a value out of range
+    /// stops the supervisor at boot.
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.bind_socket_addr().map(|_| ())
+    }
+
+    /// The address to bind, for an enabled listener.
+    pub fn bind_socket_addr(&self) -> Result<std::net::SocketAddr> {
+        shared::sftp_mandate::ListenerSettings {
+            bind_addr: &self.bind_addr,
+            advertised_host: &self.advertised_host,
+            host_key_path: &self.host_key_path,
+            max_mandate_minutes: self.max_mandate_minutes,
+            max_connections_per_mandate: self.max_connections_per_mandate,
+        }
+        .validate()
+        .map_err(|e| anyhow::anyhow!(e))
     }
 }
 
@@ -1409,6 +1503,7 @@ impl SupervisorConfig {
         config.auth.ldaps.validate()?;
         config.auth.kerberos.validate()?;
         config.security.validate()?;
+        config.ssh.sftp.validate()?;
 
         Ok(config)
     }
@@ -1496,6 +1591,7 @@ impl SupervisorConfig {
         config.auth.ldaps.validate()?;
         config.auth.kerberos.validate()?;
         config.security.validate()?;
+        config.ssh.sftp.validate()?;
 
         Ok(config)
     }
@@ -1579,6 +1675,11 @@ impl SupervisorConfig {
                 vars.push((
                     "MCP_SESSION_TTL_SECONDS".to_string(),
                     clamp_mcp_ttl_secs(self.mcp.session_ttl_seconds).to_string(),
+                )); // Opening window of an SFTP mandate. Always set, so
+                // vauban-access never guesses from an absent variable.
+                vars.push((
+                    shared::sftp_mandate::env::MAX_MANDATE_MINUTES.to_string(),
+                    self.ssh.sftp.max_mandate_minutes.to_string(),
                 ));
             }
             "proxy_rdp" => {
@@ -1634,7 +1735,14 @@ impl SupervisorConfig {
                 vars.push((
                     "VAUBAN_RECORDING_ENABLED".to_string(),
                     ssh_recording.to_string(),
-                ));
+                )); // SFTP listener: only when enabled. The two descriptors
+                // are added by the spawn sites, which hold them.
+                if self.ssh.sftp.enabled {
+                    vars.push((
+                        shared::sftp_mandate::env::MAX_CONNECTIONS_PER_MANDATE.to_string(),
+                        self.ssh.sftp.max_connections_per_mandate.to_string(),
+                    ));
+                }
             }
             "auth" => {
                 vars.push((
@@ -2685,11 +2793,193 @@ mod tests {
         assert_eq!(sec.client_acl_env_value(), "");
     }
 
+    // ==================== [ssh.sftp] ====================
+
+    fn sftp_enabled() -> SftpConfig {
+        SftpConfig {
+            enabled: true,
+            bind_addr: "192.0.2.10:2222".to_string(),
+            advertised_host: "bastion.contoso.com".to_string(),
+            host_key_path: "/var/lib/vauban/sftp_host_ed25519".to_string(),
+            max_mandate_minutes: 15,
+            max_connections_per_mandate: 2,
+        }
+    }
+
+    #[test]
+    fn sftp_is_disabled_by_default_and_then_unchecked() {
+        let sftp = SftpConfig::default();
+        assert!(!sftp.enabled);
+        assert_eq!(sftp.bind_addr, "");
+        assert_eq!(sftp.max_mandate_minutes, 15);
+        assert_eq!(sftp.max_connections_per_mandate, 2);
+        assert_eq!(sftp.host_key_path, "/var/lib/vauban/sftp_host_ed25519");
+        // Empty keys are fine while the listener is off.
+        assert!(sftp.validate().is_ok());
+        assert!(!SshConfig::default().sftp.enabled);
+    }
+
+    #[test]
+    fn sftp_section_is_read_from_toml() {
+        let ssh: SshConfig = toml::from_str(
+            r#"
+            [sftp]
+            enabled = true
+            bind_addr = "192.0.2.10:2222"
+            advertised_host = "bastion.contoso.com"
+            host_key_path = "/var/lib/vauban/sftp_host_ed25519"
+            max_mandate_minutes = 30
+            max_connections_per_mandate = 4
+            "#,
+        )
+        .unwrap();
+        assert!(ssh.sftp.enabled);
+        assert_eq!(ssh.sftp.max_mandate_minutes, 30);
+        assert_eq!(ssh.sftp.max_connections_per_mandate, 4);
+        assert_eq!(
+            ssh.sftp.bind_socket_addr().unwrap().to_string(),
+            "192.0.2.10:2222"
+        );
+    }
+
+    #[test]
+    fn sftp_enabled_with_a_bad_value_is_refused() {
+        assert!(sftp_enabled().validate().is_ok());
+        let cases: Vec<(&str, SftpConfig)> = vec![
+            (
+                "bind_addr",
+                SftpConfig {
+                    bind_addr: String::new(),
+                    ..sftp_enabled()
+                },
+            ),
+            (
+                "bind_addr",
+                SftpConfig {
+                    bind_addr: "bastion:22".into(),
+                    ..sftp_enabled()
+                },
+            ),
+            (
+                "bind_addr",
+                SftpConfig {
+                    bind_addr: "192.0.2.10:0".into(),
+                    ..sftp_enabled()
+                },
+            ),
+            (
+                "advertised_host",
+                SftpConfig {
+                    advertised_host: String::new(),
+                    ..sftp_enabled()
+                },
+            ),
+            (
+                "advertised_host",
+                SftpConfig {
+                    advertised_host: "a b".into(),
+                    ..sftp_enabled()
+                },
+            ),
+            (
+                "host_key_path",
+                SftpConfig {
+                    host_key_path: String::new(),
+                    ..sftp_enabled()
+                },
+            ),
+            (
+                "max_mandate_minutes",
+                SftpConfig {
+                    max_mandate_minutes: 0,
+                    ..sftp_enabled()
+                },
+            ),
+            (
+                "max_mandate_minutes",
+                SftpConfig {
+                    max_mandate_minutes: 1441,
+                    ..sftp_enabled()
+                },
+            ),
+            (
+                "max_connections_per_mandate",
+                SftpConfig {
+                    max_connections_per_mandate: 0,
+                    ..sftp_enabled()
+                },
+            ),
+            (
+                "max_connections_per_mandate",
+                SftpConfig {
+                    max_connections_per_mandate: 17,
+                    ..sftp_enabled()
+                },
+            ),
+        ];
+        for (key, cfg) in cases {
+            let err = cfg.validate().expect_err(key).to_string();
+            assert!(err.contains(key), "{err}");
+        }
+    }
+
+    #[test]
+    fn sftp_validation_runs_at_both_load_sites() {
+        let source = include_str!("config.rs");
+        let prod = source.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(prod.matches("config.ssh.sftp.validate()?;").count(), 2);
+    }
+
+    #[test]
+    fn sftp_env_reaches_the_ssh_proxy_only_when_enabled() {
+        let mut config = test_config();
+        assert!(
+            !config.ssh.sftp.enabled,
+            "shipped configuration keeps SFTP off"
+        );
+        let vars = config.service_env_vars("proxy_ssh");
+        assert!(!vars.iter().any(|(k, _)| k.starts_with("VAUBAN_SFTP_")));
+
+        config.ssh.sftp = SftpConfig {
+            max_connections_per_mandate: 3,
+            ..sftp_enabled()
+        };
+        let vars = config.service_env_vars("proxy_ssh");
+        assert!(vars.contains(&(
+            "VAUBAN_SFTP_MAX_CONNECTIONS_PER_MANDATE".to_string(),
+            "3".to_string()
+        )));
+        // No other service receives an SFTP variable but vauban-access.
+        for service in [
+            "web",
+            "auth",
+            "vault",
+            "audit",
+            "proxy_rdp",
+            "proxy_iacs",
+            "proxy_mcp",
+            "mailer",
+        ] {
+            let vars = config.service_env_vars(service);
+            assert!(
+                !vars.iter().any(|(k, _)| k.starts_with("VAUBAN_SFTP_")),
+                "{service}"
+            );
+        }
+        config.ssh.sftp.max_mandate_minutes = 45;
+        assert!(config.service_env_vars("access").contains(&(
+            "VAUBAN_SFTP_MAX_MANDATE_MINUTES".to_string(),
+            "45".to_string()
+        )));
+    }
+
     #[test]
     fn test_service_env_vars_access() {
         let config = test_config();
         let vars = config.service_env_vars("access");
-        assert_eq!(vars.len(), 4);
+        assert_eq!(vars.len(), 5);
+        assert_eq!(vars[4].0, "VAUBAN_SFTP_MAX_MANDATE_MINUTES");
+        assert_eq!(vars[4].1, "15");
         assert_eq!(vars[0].0, "VAUBAN_ACCESS_MODEL_PATH");
         assert_eq!(vars[0].1, "config/access/model.conf");
         assert_eq!(vars[1].0, "VAUBAN_ACCESS_POLICY_PATH");

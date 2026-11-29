@@ -51,6 +51,31 @@ pub const JOURNAL_FILE_NAME: &str = "session.sftp.jsonl";
 /// Value of `proxy_sessions.recording_format` for an SFTP journal.
 pub const RECORDING_FORMAT: &str = "sftp-jsonl-v1";
 
+/// Environment variables the supervisor hands to the children. One
+/// definition, so the two ends of each hand-off cannot drift.
+pub mod env {
+    /// To vauban-proxy-ssh: the pre-bound listening socket.
+    pub const LISTENER_FD: &str = "VAUBAN_SFTP_LISTENER_FD";
+    /// To vauban-proxy-ssh: read-only descriptor on the host key file.
+    pub const HOST_KEY_FD: &str = "VAUBAN_SFTP_HOST_KEY_FD";
+    /// To vauban-proxy-ssh: `[ssh.sftp].max_connections_per_mandate`.
+    pub const MAX_CONNECTIONS_PER_MANDATE: &str = "VAUBAN_SFTP_MAX_CONNECTIONS_PER_MANDATE";
+    /// To vauban-access: `[ssh.sftp].max_mandate_minutes`.
+    pub const MAX_MANDATE_MINUTES: &str = "VAUBAN_SFTP_MAX_MANDATE_MINUTES";
+    /// To vauban-web: SHA-256 fingerprint of the listener's host key,
+    /// shown next to the secret so the user can check the server.
+    pub const HOST_KEY_FINGERPRINT: &str = "VAUBAN_SFTP_HOST_KEY_FINGERPRINT";
+}
+
+/// Default of `[ssh.sftp].max_mandate_minutes`.
+pub const DEFAULT_MAX_MANDATE_MINUTES: u32 = 15;
+/// Largest `[ssh.sftp].max_mandate_minutes` (one day).
+pub const MAX_MANDATE_MINUTES_CEILING: u32 = 24 * 60;
+/// Default of `[ssh.sftp].max_connections_per_mandate`.
+pub const DEFAULT_MAX_CONNECTIONS_PER_MANDATE: u32 = 2;
+/// Largest `[ssh.sftp].max_connections_per_mandate`.
+pub const MAX_CONNECTIONS_PER_MANDATE_CEILING: u32 = 16;
+
 /// `sftp_mandates.revoke_reason`: the owner revoked the mandate.
 pub const REVOKE_REASON_OWNER: &str = "owner";
 /// `sftp_mandates.revoke_reason`: a holder of `sessions:supervise` did.
@@ -240,9 +265,258 @@ pub fn same_address(a: IpAddr, b: IpAddr) -> bool {
     canonical_ip(a) == canonical_ip(b)
 }
 
+/// True when `host` may be shown to a user as the server to connect to:
+/// an IP literal, or a DNS name made of labels of letters, digits and
+/// hyphens. No scheme, no port, no path, no space.
+pub fn is_valid_advertised_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    host.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// The keys of `[ssh.sftp]`, as read from the configuration file.
+///
+/// The supervisor and vauban-web each read the file; both validate with
+/// [`ListenerSettings::validate`], so a value one accepts the other
+/// accepts too.
+#[derive(Debug, Clone, Copy)]
+pub struct ListenerSettings<'a> {
+    pub bind_addr: &'a str,
+    pub advertised_host: &'a str,
+    pub host_key_path: &'a str,
+    pub max_mandate_minutes: u32,
+    pub max_connections_per_mandate: u32,
+}
+
+impl ListenerSettings<'_> {
+    /// Check the settings of an **enabled** listener and return the
+    /// address to bind. The error names the key at fault.
+    pub fn validate(&self) -> Result<std::net::SocketAddr, String> {
+        let addr: std::net::SocketAddr = self.bind_addr.parse().map_err(|_| {
+            format!(
+                "[ssh.sftp] bind_addr = {:?} is not an address of the form ip:port",
+                self.bind_addr
+            )
+        })?;
+        if addr.port() == 0 {
+            return Err("[ssh.sftp] bind_addr must name a port other than 0".to_string());
+        }
+        if !is_valid_advertised_host(self.advertised_host) {
+            return Err(format!(
+                "[ssh.sftp] advertised_host = {:?} must be a host name or an IP address",
+                self.advertised_host
+            ));
+        }
+        if self.host_key_path.trim().is_empty() {
+            return Err("[ssh.sftp] host_key_path must not be empty".to_string());
+        }
+        if !(1..=MAX_MANDATE_MINUTES_CEILING).contains(&self.max_mandate_minutes) {
+            return Err(format!(
+                "[ssh.sftp] max_mandate_minutes = {} must be between 1 and {}",
+                self.max_mandate_minutes, MAX_MANDATE_MINUTES_CEILING
+            ));
+        }
+        if !(1..=MAX_CONNECTIONS_PER_MANDATE_CEILING).contains(&self.max_connections_per_mandate) {
+            return Err(format!(
+                "[ssh.sftp] max_connections_per_mandate = {} must be between 1 and {}",
+                self.max_connections_per_mandate, MAX_CONNECTIONS_PER_MANDATE_CEILING
+            ));
+        }
+        Ok(addr)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settings() -> ListenerSettings<'static> {
+        ListenerSettings {
+            bind_addr: "192.0.2.10:2222",
+            advertised_host: "bastion.contoso.com",
+            host_key_path: "/var/lib/vauban/sftp_host_ed25519",
+            max_mandate_minutes: 15,
+            max_connections_per_mandate: 2,
+        }
+    }
+
+    #[test]
+    fn listener_settings_accept_the_documented_example() {
+        let addr = settings().validate().expect("valid");
+        assert_eq!(addr.port(), 2222);
+        assert!(
+            ListenerSettings {
+                bind_addr: "[2001:db8::10]:22",
+                advertised_host: "2001:db8::10",
+                ..settings()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn listener_settings_refuse_each_bad_value() {
+        let cases: [(ListenerSettings<'static>, &str); 12] = [
+            (
+                ListenerSettings {
+                    bind_addr: "",
+                    ..settings()
+                },
+                "bind_addr",
+            ),
+            (
+                ListenerSettings {
+                    bind_addr: "bastion.contoso.com:22",
+                    ..settings()
+                },
+                "bind_addr",
+            ),
+            (
+                ListenerSettings {
+                    bind_addr: "192.0.2.10",
+                    ..settings()
+                },
+                "bind_addr",
+            ),
+            (
+                ListenerSettings {
+                    bind_addr: "192.0.2.10:0",
+                    ..settings()
+                },
+                "bind_addr",
+            ),
+            (
+                ListenerSettings {
+                    advertised_host: "",
+                    ..settings()
+                },
+                "advertised_host",
+            ),
+            (
+                ListenerSettings {
+                    advertised_host: "sftp://bastion",
+                    ..settings()
+                },
+                "advertised_host",
+            ),
+            (
+                ListenerSettings {
+                    advertised_host: "bastion.contoso.com:22",
+                    ..settings()
+                },
+                "advertised_host",
+            ),
+            (
+                ListenerSettings {
+                    advertised_host: "bas tion",
+                    ..settings()
+                },
+                "advertised_host",
+            ),
+            (
+                ListenerSettings {
+                    host_key_path: "  ",
+                    ..settings()
+                },
+                "host_key_path",
+            ),
+            (
+                ListenerSettings {
+                    max_mandate_minutes: 0,
+                    ..settings()
+                },
+                "max_mandate_minutes",
+            ),
+            (
+                ListenerSettings {
+                    max_mandate_minutes: 1441,
+                    ..settings()
+                },
+                "max_mandate_minutes",
+            ),
+            (
+                ListenerSettings {
+                    max_connections_per_mandate: 0,
+                    ..settings()
+                },
+                "max_connections_per_mandate",
+            ),
+        ];
+        for (candidate, key) in cases {
+            let err = candidate.validate().expect_err(key);
+            assert!(err.contains(key), "{err}");
+        }
+        assert!(
+            ListenerSettings {
+                max_connections_per_mandate: 17,
+                ..settings()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn advertised_host_shape() {
+        for good in [
+            "bastion",
+            "bastion.contoso.com",
+            "192.0.2.10",
+            "2001:db8::10",
+            "a-b.c",
+        ] {
+            assert!(is_valid_advertised_host(good), "{good}");
+        }
+        let long = "a".repeat(254);
+        for bad in [
+            "",
+            "-a.com",
+            "a-.com",
+            "a..b",
+            "a_b",
+            "a/b",
+            "a b",
+            "a:22",
+            long.as_str(),
+        ] {
+            assert!(!is_valid_advertised_host(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn configuration_defaults_and_env_names_are_pinned() {
+        assert_eq!(DEFAULT_MAX_MANDATE_MINUTES, 15);
+        assert_eq!(MAX_MANDATE_MINUTES_CEILING, 1440);
+        assert_eq!(DEFAULT_MAX_CONNECTIONS_PER_MANDATE, 2);
+        assert_eq!(MAX_CONNECTIONS_PER_MANDATE_CEILING, 16);
+        assert_eq!(env::LISTENER_FD, "VAUBAN_SFTP_LISTENER_FD");
+        assert_eq!(env::HOST_KEY_FD, "VAUBAN_SFTP_HOST_KEY_FD");
+        assert_eq!(
+            env::MAX_CONNECTIONS_PER_MANDATE,
+            "VAUBAN_SFTP_MAX_CONNECTIONS_PER_MANDATE"
+        );
+        assert_eq!(env::MAX_MANDATE_MINUTES, "VAUBAN_SFTP_MAX_MANDATE_MINUTES");
+        assert_eq!(
+            env::HOST_KEY_FINGERPRINT,
+            "VAUBAN_SFTP_HOST_KEY_FINGERPRINT"
+        );
+        assert!(is_requestable_revoke_reason(REVOKE_REASON_OWNER));
+        assert!(is_requestable_revoke_reason(REVOKE_REASON_SUPERVISOR));
+        assert!(!is_requestable_revoke_reason(REVOKE_REASON_SUPERSEDED));
+        assert!(!is_requestable_revoke_reason(""));
+    }
 
     const SAMPLE: [u8; 32] = [
         0x00, 0x01, 0x02, 0x03, 0x0a, 0x0b, 0x0c, 0x0d, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70,

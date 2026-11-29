@@ -54,13 +54,15 @@ use crate::schema::{assets, proxy_sessions, sftp_mandates, users};
 
 /// Environment variable set by the supervisor from
 /// `[ssh.sftp].max_mandate_minutes`.
-pub const MAX_MANDATE_MINUTES_ENV: &str = "VAUBAN_SFTP_MAX_MANDATE_MINUTES";
+pub const MAX_MANDATE_MINUTES_ENV: &str = shared::sftp_mandate::env::MAX_MANDATE_MINUTES;
 
 /// Opening window when the variable is absent or unreadable.
-pub const DEFAULT_MAX_MANDATE_MINUTES: i64 = 15;
+pub const DEFAULT_MAX_MANDATE_MINUTES: i64 =
+    shared::sftp_mandate::DEFAULT_MAX_MANDATE_MINUTES as i64;
 
 /// Largest opening window the configuration may ask for (one day).
-pub const MAX_MANDATE_MINUTES_CEILING: i64 = 24 * 60;
+pub const MAX_MANDATE_MINUTES_CEILING: i64 =
+    shared::sftp_mandate::MAX_MANDATE_MINUTES_CEILING as i64;
 
 /// Resolutions accepted per mandate and per minute. A proxy that asks in
 /// a loop is slowed down; a client reconnecting by hand never gets near.

@@ -515,7 +515,182 @@ fn service_env_with_token(config: &SupervisorConfig, service_key: &str) -> Vec<(
     {
         env.push((SESSION_TOKEN_KEY_ENV.to_string(), key.to_base64()));
     }
+    // vauban-web shows the fingerprint of the SFTP host key next to a
+    // mandate. It is public; it is computed here because only the
+    // supervisor reads the key file.
+    if service_key == "web"
+        && let Some(runtime) = SFTP_LISTENER.get()
+    {
+        env.push((
+            shared::sftp_mandate::env::HOST_KEY_FINGERPRINT.to_string(),
+            runtime.fingerprint.clone(),
+        ));
+    }
     env
+}
+
+/// What the supervisor prepared for the SFTP listener, once, at boot.
+struct SftpListenerRuntime {
+    /// The bound, non-blocking listening socket.
+    listener_fd: RawFd,
+    /// Read-only descriptor on the host key file.
+    host_key_fd: RawFd,
+    /// SHA-256 fingerprint of the host key.
+    fingerprint: String,
+}
+
+/// Set once in `run_supervisor` when `[ssh.sftp].enabled`. Absent
+/// otherwise: no descriptor is handed out and the guard refuses nothing.
+static SFTP_LISTENER: OnceLock<SftpListenerRuntime> = OnceLock::new();
+
+/// Addresses the broker must never connect `proxy_ssh` to. Set with
+/// [`SFTP_LISTENER`], kept apart so the guard can be exercised alone.
+static SFTP_LISTENER_GUARD: OnceLock<SftpListenerGuard> = OnceLock::new();
+
+/// Anti-self-listener guard of the TCP broker for `Service::ProxySsh`.
+///
+/// vauban-proxy-ssh asks the broker for the socket to the asset. An
+/// asset row whose host resolves to the SFTP listener itself would make
+/// the bastion connect to its own sshd, with a session token it minted:
+/// a loop that never reaches a target. The broker refuses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SftpListenerGuard {
+    port: u16,
+    /// Bind address and the addresses of the advertised host.
+    ips: Vec<std::net::IpAddr>,
+    /// The listener is bound to every address.
+    unspecified: bool,
+}
+
+impl SftpListenerGuard {
+    /// Build the guard from the bind address and the addresses the
+    /// advertised host resolves to.
+    fn new(bind: std::net::SocketAddr, advertised: &[std::net::IpAddr]) -> Self {
+        let mut ips: Vec<std::net::IpAddr> = Vec::new();
+        if !bind.ip().is_unspecified() {
+            ips.push(bind.ip().to_canonical());
+        }
+        for ip in advertised {
+            let ip = ip.to_canonical();
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        Self {
+            port: bind.port(),
+            ips,
+            unspecified: bind.ip().is_unspecified(),
+        }
+    }
+
+    /// True when `(ip, port)` is the SFTP listener.
+    fn refuses(&self, ip: std::net::IpAddr, port: u16) -> bool {
+        if port != self.port {
+            return false;
+        }
+        let ip = ip.to_canonical();
+        self.ips.contains(&ip) || (self.unspecified && (ip.is_loopback() || ip.is_unspecified()))
+    }
+}
+
+/// True when the broker must refuse to connect a `ProxySsh` target to
+/// `(ip, port)`. `guard` is absent when the listener is disabled.
+fn sftp_listener_refused(
+    guard: Option<&SftpListenerGuard>,
+    ip: std::net::IpAddr,
+    port: u16,
+) -> bool {
+    guard.is_some_and(|g| g.refuses(ip, port))
+}
+
+/// The guard of the running supervisor, when the listener is enabled.
+fn sftp_listener_guard() -> Option<&'static SftpListenerGuard> {
+    SFTP_LISTENER_GUARD.get()
+}
+
+/// Descriptors of the SFTP listener, for `proxy_ssh` and no one else.
+///
+/// The host key descriptor is rewound before every hand-off: the file
+/// position lives on the file table entry shared with the children, and
+/// the previous proxy read it to the end.
+fn push_sftp_inheritable_fds(service_key: &str, fds: &mut Vec<(&str, i32)>) {
+    if service_key != "proxy_ssh" {
+        return;
+    }
+    let Some(runtime) = SFTP_LISTENER.get() else {
+        return;
+    };
+    if let Err(e) = shared::sshd_host_key::rewind_host_key_fd(runtime.host_key_fd) {
+        warn!(
+            error = %e,
+            host_key_fd = runtime.host_key_fd,
+            "Failed to rewind SFTP host key FD before execv (proxy_ssh may fail to parse it)"
+        );
+    }
+    fds.push((shared::sftp_mandate::env::LISTENER_FD, runtime.listener_fd));
+    fds.push((shared::sftp_mandate::env::HOST_KEY_FD, runtime.host_key_fd));
+}
+
+/// Bind the SFTP listener and prepare its host key.
+///
+/// Called before any child is spawned and before privileges are
+/// dropped. Every failure stops the boot: an enabled listener that
+/// cannot be served is a configuration error, not a degraded mode.
+fn prepare_sftp_listener(
+    cfg: &crate::config::SftpConfig,
+) -> Result<(SftpListenerRuntime, SftpListenerGuard)> {
+    let sftp_addr = cfg.bind_socket_addr()?;
+    let sftp_socket = std::net::TcpListener::bind(sftp_addr).with_context(|| {
+        format!("Failed to bind SFTP listening socket on {sftp_addr} (ssh.sftp.bind_addr)")
+    })?;
+    // Before fork: the proxy cannot do it after `cap_enter`.
+    sftp_socket.set_nonblocking(true).with_context(|| {
+        format!("Failed to set O_NONBLOCK on SFTP listener at {sftp_addr} before fork")
+    })?;
+
+    let key_path = std::path::PathBuf::from(&cfg.host_key_path);
+    let key_owned_fd =
+        shared::sshd_host_key::prepare_host_key_fd(&key_path).with_context(|| {
+            format!(
+                "Failed to prepare SFTP host key at {} (ssh.sftp.host_key_path)",
+                key_path.display()
+            )
+        })?;
+    // The key exists now; read it once more for its fingerprint, then
+    // drop the private half.
+    let fingerprint = {
+        let key = shared::sshd_host_key::load_or_generate_host_key(&key_path)
+            .with_context(|| format!("Failed to read SFTP host key at {}", key_path.display()))?;
+        shared::sshd_host_key::host_key_fingerprint(&key)
+    };
+
+    // Best effort: a host name that does not resolve at boot leaves the
+    // guard with the bind address alone.
+    let advertised: Vec<std::net::IpAddr> = (cfg.advertised_host.as_str(), 0u16)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .unwrap_or_else(|e| {
+            warn!(
+                advertised_host = %cfg.advertised_host,
+                error = %e,
+                "ssh.sftp.advertised_host does not resolve at boot; \
+                 the broker guard covers the bind address only"
+            );
+            Vec::new()
+        });
+
+    let listener_fd = sftp_socket.as_raw_fd();
+    // The child inherits the descriptor across execv.
+    std::mem::forget(sftp_socket);
+    let host_key_fd = std::os::fd::IntoRawFd::into_raw_fd(key_owned_fd);
+    Ok((
+        SftpListenerRuntime {
+            listener_fd,
+            host_key_fd,
+            fingerprint,
+        },
+        SftpListenerGuard::new(sftp_addr, &advertised),
+    ))
 }
 
 /// Boot-time schema freshness check (fail-closed on pending migrations).
@@ -782,6 +957,28 @@ fn run_supervisor() -> Result<()> {
             (None, None)
         };
 
+    // SFTP listener of vauban-proxy-ssh (`[ssh.sftp]`), same hand-off as
+    // the IACS sshd above: the socket is bound here, before privileges
+    // are dropped, with O_NONBLOCK already set (the proxy has no
+    // CAP_FCNTL after `cap_enter`); the host key is created or loaded
+    // here and reaches the proxy as a read-only descriptor. Nothing is
+    // bound and no key is created when the listener is disabled.
+    if config.ssh.sftp.enabled {
+        let (sftp_runtime, sftp_guard) = prepare_sftp_listener(&config.ssh.sftp)?;
+        info!(
+            sftp_bind_addr = %config.ssh.sftp.bind_addr,
+            sftp_host_key_fingerprint = %sftp_runtime.fingerprint,
+            "Pre-bound SFTP listening socket (non-blocking) and pre-loaded its host key; \
+             both descriptors are inherited by vauban-proxy-ssh only"
+        );
+        if SFTP_LISTENER.set(sftp_runtime).is_err() || SFTP_LISTENER_GUARD.set(sftp_guard).is_err()
+        {
+            anyhow::bail!("SFTP listener prepared twice");
+        }
+    } else {
+        info!("ssh.sftp.enabled = false, skipping SFTP listener pre-bind and host key pre-load");
+    }
+
     // Auto-provision the audit WORM signing key on first boot (idempotent), so
     // every environment gets a signed tamper-evident log without a manual step.
     // MUST run before the startup loop: `audit` is the first service spawned and
@@ -866,6 +1063,7 @@ fn run_supervisor() -> Result<()> {
         //     for the duration of the runtime).
         // Both are exposed only to vauban-proxy-iacs.
         let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
+        push_sftp_inheritable_fds(service_key, &mut inheritable_fds);
         if service_key == "proxy_iacs" {
             if let Some(fd) = iacs_listener_fd {
                 inheritable_fds.push(("VAUBAN_IACS_LISTENER_FD", fd));
@@ -2267,6 +2465,7 @@ fn respawn_service(
 
     let svc_env = service_env_with_token(config, &state.service_key);
     let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
+    push_sftp_inheritable_fds(&state.service_key, &mut inheritable_fds);
     if state.service_key == "proxy_iacs" {
         if let Some(fd) = iacs_listener_fd {
             inheritable_fds.push(("VAUBAN_IACS_LISTENER_FD", fd));
@@ -2516,6 +2715,7 @@ fn respawn_linked_group(
 
             let svc_env = service_env_with_token(config, service_key);
             let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
+            push_sftp_inheritable_fds(service_key, &mut inheritable_fds);
             if service_key == "proxy_iacs" {
                 if let Some(fd) = iacs_listener_fd {
                     inheritable_fds.push(("VAUBAN_IACS_LISTENER_FD", fd));
@@ -3150,6 +3350,22 @@ fn handle_tcp_connect_request(
         &candidates,
         Duration::from_secs(10),
         |socket_addr| {
+            if matches!(target_service, Service::ProxySsh)
+                && sftp_listener_refused(
+                    sftp_listener_guard(),
+                    socket_addr.ip(),
+                    socket_addr.port(),
+                )
+            {
+                warn!(
+                    session_id = %session_id,
+                    requested_host = %host,
+                    requested_port = port,
+                    target_resolved_ip = %socket_addr.ip(),
+                    "ssh anti-SSRF: refused target == SFTP self-listener"
+                );
+                return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
+            }
             if matches!(target_service, Service::ProxyMcp) {
                 if mcp_target_refused(socket_addr.ip(), socket_addr.port(), mcp_guards) {
                     warn!(
@@ -9449,6 +9665,491 @@ mod tests {
             };
             let refused = a == 127 || (a == 169 && b == 254);
             proptest::prop_assert_eq!(mcp_target_refused(ip, 443, &guards), refused);
+        }
+    }
+
+    // ==================== SFTP listener ====================
+
+    mod sftp_listener {
+        use super::*;
+        use std::net::{IpAddr, SocketAddr};
+
+        fn guard(bind: &str, advertised: &[&str]) -> SftpListenerGuard {
+            let advertised: Vec<IpAddr> = advertised.iter().map(|a| a.parse().unwrap()).collect();
+            SftpListenerGuard::new(bind.parse::<SocketAddr>().unwrap(), &advertised)
+        }
+
+        fn ip(text: &str) -> IpAddr {
+            text.parse().unwrap()
+        }
+
+        #[test]
+        fn guard_refuses_the_exact_bind_address() {
+            let g = guard("192.0.2.10:2222", &[]);
+            assert!(g.refuses(ip("192.0.2.10"), 2222));
+            assert!(g.refuses(ip("::ffff:192.0.2.10"), 2222));
+        }
+
+        #[test]
+        fn guard_lets_another_port_or_address_through() {
+            let g = guard("192.0.2.10:2222", &[]);
+            assert!(!g.refuses(ip("192.0.2.10"), 22));
+            assert!(!g.refuses(ip("192.0.2.11"), 2222));
+            // No loopback ban: a lab asset on the bastion itself is a
+            // legitimate terminal target.
+            assert!(!g.refuses(ip("127.0.0.1"), 2222));
+            assert!(!g.refuses(ip("127.0.0.1"), 22));
+        }
+
+        #[test]
+        fn guard_of_an_unspecified_bind_refuses_local_forms() {
+            for bind in ["0.0.0.0:2222", "[::]:2222"] {
+                let g = guard(bind, &[]);
+                assert!(g.refuses(ip("127.0.0.1"), 2222), "{bind}");
+                assert!(g.refuses(ip("::1"), 2222), "{bind}");
+                assert!(g.refuses(ip("0.0.0.0"), 2222), "{bind}");
+                assert!(!g.refuses(ip("127.0.0.1"), 22), "{bind}");
+                assert!(!g.refuses(ip("192.0.2.50"), 2222), "{bind}");
+            }
+        }
+
+        #[test]
+        fn guard_covers_the_addresses_of_the_advertised_host() {
+            let g = guard(
+                "0.0.0.0:2222",
+                &["192.0.2.10", "2001:db8::10", "192.0.2.10"],
+            );
+            assert!(g.refuses(ip("192.0.2.10"), 2222));
+            assert!(g.refuses(ip("2001:db8::10"), 2222));
+            assert!(!g.refuses(ip("192.0.2.10"), 443));
+            assert_eq!(g.ips.len(), 2, "duplicates are folded");
+        }
+
+        #[test]
+        fn absent_guard_refuses_nothing() {
+            assert!(!sftp_listener_refused(None, ip("127.0.0.1"), 2222));
+            let g = guard("192.0.2.10:2222", &[]);
+            assert!(sftp_listener_refused(Some(&g), ip("192.0.2.10"), 2222));
+        }
+
+        proptest::proptest! {
+            /// A specific bind address is refused, and nothing else is.
+            #[test]
+            fn guard_refuses_the_listener_and_no_other_target(
+                bind in proptest::array::uniform4(1u8..255),
+                bind_port in 1u16..,
+                target in proptest::array::uniform4(0u8..),
+                target_port in 0u16..,
+            ) {
+                let bind_ip = IpAddr::from(bind);
+                let g = SftpListenerGuard::new(SocketAddr::new(bind_ip, bind_port), &[]);
+                let target_ip = IpAddr::from(target);
+                let expected = target_ip == bind_ip && target_port == bind_port;
+                proptest::prop_assert_eq!(g.refuses(target_ip, target_port), expected);
+                proptest::prop_assert!(g.refuses(bind_ip, bind_port));
+            }
+        }
+
+        /// The handler consults the guard for `ProxySsh` targets, inside
+        /// the per-address decision, before any connect.
+        #[test]
+        fn broker_consults_the_guard_for_proxy_ssh_targets() {
+            let source = supervisor_prod_source();
+            let start = source.find("fn handle_tcp_connect_request(").unwrap();
+            let handler = &source[start..];
+            let guard_pos = handler
+                .find("sftp_listener_refused(")
+                .expect("handle_tcp_connect_request must call sftp_listener_refused");
+            let window = &handler[guard_pos.saturating_sub(120)..guard_pos];
+            assert!(window.contains("matches!(target_service, Service::ProxySsh)"));
+            let decide = handler.find("connect_first_reachable(").unwrap();
+            assert!(guard_pos > decide, "the guard runs per resolved address");
+        }
+
+        /// Descriptors of the listener go to `proxy_ssh` and to nothing
+        /// else; without a prepared listener nothing is handed out.
+        #[test]
+        fn listener_descriptors_go_to_proxy_ssh_only() {
+            let source = supervisor_prod_source();
+            let start = source.find("fn push_sftp_inheritable_fds(").unwrap();
+            let body = &source[start..start + 400];
+            assert!(body.contains("if service_key != \"proxy_ssh\" {\n        return;"));
+            assert_eq!(
+                source.matches("push_sftp_inheritable_fds(").count(),
+                4,
+                "one definition and the three spawn sites"
+            );
+            for service in ["web", "access", "proxy_rdp", "proxy_iacs", "audit", ""] {
+                let mut fds: Vec<(&str, i32)> = Vec::new();
+                push_sftp_inheritable_fds(service, &mut fds);
+                assert!(fds.is_empty(), "{service}");
+            }
+        }
+
+        /// A proxy_ssh child with a descriptor-passing socket, and the
+        /// two ends a test needs.
+        fn proxy_ssh_child() -> (HashMap<String, ChildState>, IpcChannel, OwnedFd) {
+            let (mut state, service_channel) = broker_test_child("proxy_ssh");
+            let (supervisor_end, service_end) = socketpair_for_fd_passing().unwrap();
+            state.fd_passing_socket = Some(supervisor_end);
+            let mut children = HashMap::new();
+            children.insert("proxy_ssh".to_string(), state);
+            (children, service_channel, service_end)
+        }
+
+        fn sftp_token(session_id: &str, host: &str, port: u16) -> Vec<u8> {
+            let key = SESSION_TOKEN_KEY.get_or_init(TokenKey::generate);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            SessionToken::mint(
+                key,
+                now,
+                shared::session_token::SessionTokenParams {
+                    session_id: session_id.to_string(),
+                    user_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+                    asset_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
+                    protocol: "sftp".to_string(),
+                    host: host.to_string(),
+                    port,
+                    target_service: Service::ProxySsh,
+                },
+            )
+            .to_bytes()
+            .unwrap()
+        }
+
+        /// proxy_ssh asks the broker for its own target, as the SFTP
+        /// path does. Returns what proxy_ssh reads back on its pipe.
+        fn request_own_target(
+            children: &HashMap<String, ChildState>,
+            service_channel: &IpcChannel,
+            session_id: &str,
+            host: &str,
+            port: u16,
+            token: Vec<u8>,
+        ) -> Vec<Message> {
+            handle_tcp_connect_request(
+                TcpConnectPayload {
+                    request_id: 77,
+                    session_id: session_id.to_string(),
+                    host: host.to_string(),
+                    port,
+                    target_service: Service::ProxySsh,
+                    session_token: token,
+                },
+                &children["proxy_ssh"].channel,
+                "proxy_ssh",
+                children,
+                &crate::config::MailerConfig::default(),
+                &crate::config::LdapConfig::default(),
+                &IacsTunnelGuards::from_config(
+                    &crate::config::IacsTunnelSupervisorConfig::default(),
+                ),
+                &McpConnectGuards::from_config(&crate::config::McpConfig::default(), 443),
+            );
+            let mut replies = Vec::new();
+            while let Ok(reply) = service_channel.try_recv() {
+                replies.push(reply);
+            }
+            replies
+        }
+
+        /// The SFTP path end to end at the broker: proxy_ssh asks for
+        /// its own target, receives the socket once and one message.
+        #[test]
+        fn e2e_proxy_ssh_brokers_its_own_sftp_target_with_one_reply() {
+            let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = target.local_addr().unwrap().port();
+            let (children, service_channel, service_end) = proxy_ssh_child();
+            let sid = unowned_session();
+
+            let replies = request_own_target(
+                &children,
+                &service_channel,
+                &sid,
+                "127.0.0.1",
+                port,
+                sftp_token(&sid, "127.0.0.1", port),
+            );
+            assert!(
+                matches!(
+                    replies.as_slice(),
+                    [Message::TcpConnectResponse {
+                        request_id: 77,
+                        success: true,
+                        ..
+                    }]
+                ),
+                "exactly one success message, got {replies:?}"
+            );
+            let fd = shared::recording_fd::recv_fd_timed(
+                service_end.as_raw_fd(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .expect("the socket to the target is passed");
+            drop(fd);
+            let (_accepted, _) = target.accept().expect("the broker connected to the target");
+            // The accepted token made proxy_ssh the owner: the journal
+            // lease follows.
+            assert_eq!(session_owner::owner(&sid).as_deref(), Some("proxy_ssh"));
+        }
+
+        #[test]
+        fn attack_sftp_token_replay_is_rejected() {
+            let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            target.set_nonblocking(true).unwrap();
+            let port = target.local_addr().unwrap().port();
+            let (children, service_channel, service_end) = proxy_ssh_child();
+            let sid = unowned_session();
+            let token = sftp_token(&sid, "127.0.0.1", port);
+
+            let first = request_own_target(
+                &children,
+                &service_channel,
+                &sid,
+                "127.0.0.1",
+                port,
+                token.clone(),
+            );
+            assert!(matches!(
+                first.as_slice(),
+                [Message::TcpConnectResponse { success: true, .. }]
+            ));
+            let _fd = shared::recording_fd::recv_fd_timed(
+                service_end.as_raw_fd(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+            assert!(target.accept().is_ok());
+
+            // The same token again: one socket per token.
+            let second =
+                request_own_target(&children, &service_channel, &sid, "127.0.0.1", port, token);
+            match second.as_slice() {
+                [
+                    Message::TcpConnectResponse {
+                        success: false,
+                        error,
+                        ..
+                    },
+                ] => {
+                    assert_eq!(error.as_deref(), Some("Access denied"));
+                }
+                other => panic!("expected one refusal, got {other:?}"),
+            }
+            assert!(
+                target.accept().is_err(),
+                "a replayed token must not reach the target"
+            );
+        }
+
+        #[test]
+        fn attack_sftp_token_for_another_endpoint_is_rejected() {
+            let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            target.set_nonblocking(true).unwrap();
+            let port = target.local_addr().unwrap().port();
+            let (children, service_channel, _service_end) = proxy_ssh_child();
+            let sid = unowned_session();
+            // Minted for the asset; presented for another host.
+            let replies = request_own_target(
+                &children,
+                &service_channel,
+                &sid,
+                "127.0.0.1",
+                port,
+                sftp_token(&sid, "192.0.2.1", port),
+            );
+            match replies.as_slice() {
+                [
+                    Message::TcpConnectResponse {
+                        success: false,
+                        error,
+                        ..
+                    },
+                ] => {
+                    assert_eq!(error.as_deref(), Some("Access denied"));
+                }
+                other => panic!("expected one refusal, got {other:?}"),
+            }
+            assert!(target.accept().is_err());
+            assert_eq!(session_owner::owner(&sid), None);
+        }
+
+        /// An asset row that points at the SFTP listener itself: the
+        /// bastion would connect to its own sshd.
+        #[test]
+        fn attack_connect_to_sftp_listener_is_rejected() {
+            // Stands for the SFTP listener; the port is ours alone, so
+            // the process-wide guard disturbs no other test.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            SFTP_LISTENER_GUARD
+                .set(SftpListenerGuard::new(addr, &[]))
+                .expect("only this test sets the guard");
+
+            let (children, service_channel, _service_end) = proxy_ssh_child();
+            let sid = unowned_session();
+            let replies = request_own_target(
+                &children,
+                &service_channel,
+                &sid,
+                "127.0.0.1",
+                addr.port(),
+                sftp_token(&sid, "127.0.0.1", addr.port()),
+            );
+            match replies.as_slice() {
+                [
+                    Message::TcpConnectResponse {
+                        success: false,
+                        error,
+                        ..
+                    },
+                ] => {
+                    assert_eq!(error.as_deref(), Some("Access denied"));
+                }
+                other => panic!("expected one refusal, got {other:?}"),
+            }
+            assert!(
+                listener.accept().is_err(),
+                "the broker must not connect to the SFTP listener"
+            );
+        }
+
+        /// The journal is leased to proxy_ssh for a session it serves,
+        /// created once, and to nobody else.
+        #[test]
+        fn journal_lease_is_granted_once_to_the_serving_proxy() {
+            use std::io::Write;
+            let dir = tempfile::tempdir().unwrap();
+            let sid = session_served_by("proxy_ssh");
+            let relative = format!("2026/11/{sid}/session.sftp.jsonl");
+            let (replies, fd) =
+                dispatch_with_fd_socket("proxy_ssh", write_request(&sid, &relative), dir.path());
+            assert!(lease_granted(&replies), "{replies:?}");
+            fd.expect("descriptor").write_all(b"{}\n").unwrap();
+            assert_eq!(std::fs::read(dir.path().join(&relative)).unwrap(), b"{}\n");
+
+            // A second lease would reopen evidence.
+            let (replies, fd) =
+                dispatch_with_fd_socket("proxy_ssh", write_request(&sid, &relative), dir.path());
+            assert_eq!(
+                recording_refusal(&replies).as_deref(),
+                Some(file_broker::FILE_EXISTS)
+            );
+            assert!(fd.is_none());
+        }
+
+        #[test]
+        fn attack_journal_lease_by_non_owner_is_rejected() {
+            let dir = tempfile::tempdir().unwrap();
+            // Another proxy, on a session proxy_ssh serves.
+            let sid = session_served_by("proxy_ssh");
+            let relative = format!("2026/11/{sid}/session.sftp.jsonl");
+            for (intruder, refusal) in [
+                ("proxy_rdp", file_broker::PATH_NOT_ALLOWED),
+                ("proxy_mcp", file_broker::PATH_NOT_ALLOWED),
+                // proxy_iacs never leases a file itself: audit does.
+                ("proxy_iacs", file_broker::CALLER_NOT_ALLOWED),
+            ] {
+                let (replies, fd) =
+                    dispatch_with_fd_socket(intruder, write_request(&sid, &relative), dir.path());
+                assert_eq!(
+                    recording_refusal(&replies).as_deref(),
+                    Some(refusal),
+                    "{intruder}"
+                );
+                assert!(fd.is_none(), "{intruder}");
+            }
+            // proxy_ssh, on a session it does not serve.
+            for victim in [session_served_by("proxy_rdp"), unowned_session()] {
+                let relative = format!("2026/11/{victim}/session.sftp.jsonl");
+                let (replies, fd) = dispatch_with_fd_socket(
+                    "proxy_ssh",
+                    write_request(&victim, &relative),
+                    dir.path(),
+                );
+                assert_eq!(
+                    recording_refusal(&replies).as_deref(),
+                    Some(file_broker::PATH_NOT_ALLOWED)
+                );
+                assert!(fd.is_none());
+            }
+            assert!(
+                std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+                "a refused lease must not create a directory"
+            );
+        }
+
+        /// A lease never hands out a journal that holds data, however
+        /// many requests race for it. (An empty file is reopened on
+        /// purpose: a lease whose reply was lost must not strand the
+        /// session; see `handle_recording_file_request`.)
+        #[test]
+        fn battle_concurrent_leases_never_reopen_a_written_journal() {
+            use std::io::Write;
+            let dir = tempfile::tempdir().unwrap();
+            let sid = session_served_by("proxy_ssh");
+            let relative = format!("2026/11/{sid}/session.sftp.jsonl");
+            let (replies, fd) =
+                dispatch_with_fd_socket("proxy_ssh", write_request(&sid, &relative), dir.path());
+            assert!(lease_granted(&replies));
+            fd.expect("descriptor").write_all(b"{\"n\":1}\n").unwrap();
+
+            let granted = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let (replies, _) = dispatch_with_fd_socket(
+                            "proxy_ssh",
+                            write_request(&sid, &relative),
+                            dir.path(),
+                        );
+                        if lease_granted(&replies) {
+                            granted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            assert_eq!(granted.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(
+                std::fs::read(dir.path().join(&relative)).unwrap(),
+                b"{\"n\":1}\n"
+            );
+        }
+
+        /// Concurrent presentations of one token: one socket.
+        #[test]
+        fn battle_concurrent_presentations_of_one_token_pass_once() {
+            let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = target.local_addr().unwrap().port();
+            let sid = unowned_session();
+            let token = sftp_token(&sid, "127.0.0.1", port);
+            let passed = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let (children, service_channel, _end) = proxy_ssh_child();
+                        let replies = request_own_target(
+                            &children,
+                            &service_channel,
+                            &sid,
+                            "127.0.0.1",
+                            port,
+                            token.clone(),
+                        );
+                        if matches!(
+                            replies.as_slice(),
+                            [Message::TcpConnectResponse { success: true, .. }]
+                        ) {
+                            passed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            assert_eq!(passed.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
     }
 }
