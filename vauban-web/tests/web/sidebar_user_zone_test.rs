@@ -252,16 +252,15 @@ fn test_user_zone_label_matches_administration_typography() {
 // ---------------------------------------------------------------
 
 /// The IACS and Vault Secrets labels stay in the Administration
-/// block. Their preview tags were removed; MCP keeps its own.
+/// block, without a preview tag. The IACS entry is labelled
+/// "OT Workstations".
 #[test]
 fn test_iacs_and_vault_sidebar_entries_have_no_beta_tag() {
     let html = render_with(make_sidebar(user_ctx(true), admin_perms()));
 
     let iacs_idx = html
-        .find(">IACS\n")
-        .or_else(|| html.find(">IACS<"))
-        .or_else(|| html.find("IACS\n"))
-        .expect("sidebar must carry the IACS entry label");
+        .find("OT Workstations")
+        .expect("sidebar must carry the IACS entry label, \"OT Workstations\"");
     let count_idx = html
         .find("id=\"sidebar-iacs-badge\"")
         .expect("sidebar IACS entry must keep its pending-count badge");
@@ -307,33 +306,31 @@ fn test_iacs_sidebar_entry_hidden_when_iacs_manage_is_false() {
 }
 
 // ---------------------------------------------------------------
-// MCP sidebar entry carries a "Beta" badge
+// MCP sidebar entry: no "Beta" badge any more
 // ---------------------------------------------------------------
 
-/// The MCP administration entry must surface the Beta tag next to
-/// its label. IACS and Vault Secrets do not.
+/// The MCP administration entry is no longer marked as a preview:
+/// the label stands alone, followed only by its pending-count badge.
 #[test]
-fn test_mcp_sidebar_entry_carries_beta_tag() {
+fn test_mcp_sidebar_entry_has_no_beta_tag() {
     let html = render_with(make_sidebar(user_ctx(true), admin_perms()));
 
     let mcp_idx = html
-        .find(">MCP\n")
-        .or_else(|| html.find(">MCP<"))
-        .or_else(|| html.find("MCP\n"))
-        .expect("sidebar must carry the MCP entry label");
-    let beta_rel = html[mcp_idx..]
-        .find(">Beta<")
-        .or_else(|| html[mcp_idx..].find("Beta\n"))
-        .expect("sidebar MCP entry must carry a 'Beta' badge");
-    let beta_idx = mcp_idx + beta_rel;
+        .find("href=\"/sessions/mcp\"")
+        .expect("sidebar must carry the MCP entry");
+    let badge_idx = html
+        .find("id=\"sidebar-mcp-badge\"")
+        .expect("sidebar MCP entry must keep its pending-count badge");
+    assert!(mcp_idx < badge_idx);
+    let entry = &html[mcp_idx..badge_idx];
+    assert!(entry.contains("MCP"), "the entry keeps its label");
+    assert!(!entry.contains("Beta"), "the MCP label carries no Beta tag");
     assert!(
-        mcp_idx < beta_idx,
-        "the Beta badge must appear after the MCP label"
+        !html.contains("MCP is a beta preview surface"),
+        "the MCP Beta tooltip must be gone"
     );
-    assert!(
-        html.contains("MCP is a beta preview surface"),
-        "the MCP Beta badge MUST carry a title tooltip explaining that the surface is a preview"
-    );
+    // No entry of the sidebar is marked Beta.
+    assert!(!html.contains(">Beta<") && !html.contains("Beta\n"));
 }
 
 #[test]
