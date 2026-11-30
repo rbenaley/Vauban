@@ -401,6 +401,45 @@ mod tests {
         assert!(html.contains("data-testid=\"active-mcp-count\">1<"));
     }
 
+    /// Tiles in the order of the page: the protocols that are always
+    /// there, then SFTP, MCP, and IACS last. IACS is the one a
+    /// configuration switch removes, so its absence moves nothing.
+    #[test]
+    fn stats_tiles_put_mcp_before_iacs() {
+        let widget = ActiveListStatsWidget {
+            sessions: Vec::new(),
+            industrial_enabled: true,
+            sftp_enabled: true,
+            mcp_enabled: true,
+        };
+        let html = unwrap_ok!(widget.render());
+        let at = |label: &str| html.find(label).unwrap_or(usize::MAX);
+        let order = [">Connected<", ">SSH<", ">RDP<", ">SFTP<", ">MCP<", ">IACS<"];
+        for pair in order.windows(2) {
+            assert!(at(pair[0]) < at(pair[1]), "{} before {}", pair[0], pair[1]);
+        }
+    }
+
+    /// Admin zone of the sidebar: MCP sits between Assets and Users,
+    /// and IACS is the last entry, after Vault Secrets.
+    #[test]
+    fn sidebar_puts_mcp_after_assets_and_iacs_last() {
+        let sidebar = include_str!("../../../templates/partials/sidebar_content.html");
+        let at = |href: &str| {
+            sidebar
+                .find(&format!("href=\"{href}\""))
+                .unwrap_or(usize::MAX)
+        };
+        assert!(at("/assets/manage") < at("/sessions/mcp"));
+        assert!(at("/sessions/mcp") < at("/accounts/users"));
+        assert!(at("/accounts/users") < at("/accounts/groups"));
+        for earlier in ["/sessions/active", "/assets/access", "/vault/secrets"] {
+            assert!(at(earlier) < at("/iacs/admin"), "{earlier} before IACS");
+        }
+        // Still inside the admin zone, before the account menu.
+        assert!(at("/iacs/admin") < at("/accounts/profile"));
+    }
+
     /// A feature that is off has no tile.
     #[test]
     fn stats_widget_hides_the_tile_of_a_feature_that_is_off() {

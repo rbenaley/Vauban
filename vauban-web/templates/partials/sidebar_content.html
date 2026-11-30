@@ -133,28 +133,31 @@
                     </li>
                     {% endif %}
 
-                    {# IACS / EWS admin entry (palier 8 of the IACS roll-out).
-                       Sits between Assets and Users intentionally: IACS is
-                       a sibling of Assets in the operational hierarchy
-                       (industrial control plane vs. IT control plane), and
-                       both predate identity management. The kill-switch
-                       is enforced upstream: when `[industrial].enabled =
-                       false`, `permission_context_middleware` collapses
-                       `iacs_manage` to false so this `{% if %}` block is
-                       skipped and the entry disappears entirely. The icon
-                       is a custom sawtooth-roof factory glyph: closed
-                       right wall, centred bay door, north-light roof,
-                       and a small chimney on the left. Visually distinct
-                       from Assets / Users icons in the same sidebar. #}
-                    {% if sc.perms.iacs_manage %}
+                    <!-- show_mcp: one MCP entry, not a Contestations row.
+                         Icon is the IA robot-head glyph (rounded body,
+                         short centred antenna, two eyes). Stroke and
+                         eyes use currentColor so the mark tracks the
+                         sidebar: gray-400 at rest, white on hover. -->
+                    {% if sc.perms.sessions_supervise || sc.perms.access_rules_read %}
                     <li>
-                        <a href="/iacs/admin"
-                           class="group flex gap-x-3 rounded-md p-2 text-sm font-semibold leading-6 {% if sc.is_iacs %}bg-gray-800 text-white{% else %}text-gray-400 hover:bg-gray-800 hover:text-white{% endif %}">
-                            <svg class="h-6 w-6 shrink-0" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
-                                <path stroke-linecap="round" stroke-linejoin="round" d="M2.25 21h19.5M3 21V12l3-4v4l3-4v4l3-4v4l3-4v4l3-4v4l3-4v4V21L13.5 21V16H10.5V21H3M4.75 10.25V4.75H7.25V10.25H4.75Z"/>
+                        <a href="/sessions/mcp"
+                           class="group flex gap-x-3 rounded-md p-2 text-sm font-semibold leading-6 {% if sc.is_mcp %}bg-gray-800 text-white{% else %}text-gray-400 hover:bg-gray-800 hover:text-white{% endif %}">
+                            <svg class="h-6 w-6 shrink-0" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M7 7.3H11.05V6.6A.95.95 0 0 0 12.95 6.6V7.3H17A3 3 0 0 1 20 10.3V15.7A3 3 0 0 1 17 18.7H7A3 3 0 0 1 4 15.7V10.3A3 3 0 0 1 7 7.3Z"/>
+                                <circle cx="9.15" cy="13" r="1.55" fill="currentColor" stroke="none"/>
+                                <circle cx="14.85" cy="13" r="1.55" fill="currentColor" stroke="none"/>
                             </svg>
-                            IACS
-                            <span id="sidebar-iacs-badge" {% if sc.pending_iacs_count > 0 %}class="ml-auto inline-flex items-center rounded-full bg-vauban-600 px-2 py-0.5 text-xs font-medium text-white"{% endif %}>{% if sc.pending_iacs_count > 0 %}{{ sc.pending_iacs_count }}{% endif %}</span>
+                            MCP
+                            {# Beta marker: MCP is a preview surface; UX, schema
+                               and audit shape may still shift between minor
+                               releases. #}
+                            <span class="inline-flex items-center rounded bg-amber-50 dark:bg-amber-900/30 px-1 py-0 text-[10px] leading-tight font-medium uppercase tracking-wide text-amber-700 dark:text-amber-300 ring-1 ring-inset ring-amber-700/10 dark:ring-amber-300/20"
+                                  title="MCP is a beta preview surface; UX, schema and audit shape may change between releases.">
+                                Beta
+                            </span>
+                            {% if sc.perms.sessions_supervise %}
+                            <span id="sidebar-mcp-badge" data-testid="sidebar-mcp-badge" {% if sc.pending_mcp_count > 0 %}class="ml-auto inline-flex items-center rounded-full bg-vauban-600 px-2 py-0.5 text-xs font-medium text-white"{% endif %}>{% if sc.pending_mcp_count > 0 %}{{ sc.pending_mcp_count }}{% endif %}</span>
+                            {% endif %}
                         </a>
                     </li>
                     {% endif %}
@@ -185,34 +188,6 @@
                     </li>
                     {% endif %}
 
-                    <!-- show_mcp: one MCP entry, not a Contestations row.
-                         Icon is the IA robot-head glyph (rounded body,
-                         short centred antenna, two eyes). Stroke and
-                         eyes use currentColor so the mark tracks the
-                         sidebar: gray-400 at rest, white on hover. -->
-                    {% if sc.perms.sessions_supervise || sc.perms.access_rules_read %}
-                    <li>
-                        <a href="/sessions/mcp"
-                           class="group flex gap-x-3 rounded-md p-2 text-sm font-semibold leading-6 {% if sc.is_mcp %}bg-gray-800 text-white{% else %}text-gray-400 hover:bg-gray-800 hover:text-white{% endif %}">
-                            <svg class="h-6 w-6 shrink-0" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true">
-                                <path stroke-linecap="round" stroke-linejoin="round" d="M7 7.3H11.05V6.6A.95.95 0 0 0 12.95 6.6V7.3H17A3 3 0 0 1 20 10.3V15.7A3 3 0 0 1 17 18.7H7A3 3 0 0 1 4 15.7V10.3A3 3 0 0 1 7 7.3Z"/>
-                                <circle cx="9.15" cy="13" r="1.55" fill="currentColor" stroke="none"/>
-                                <circle cx="14.85" cy="13" r="1.55" fill="currentColor" stroke="none"/>
-                            </svg>
-                            MCP
-                            {# Beta marker: MCP is a preview surface; UX, schema
-                               and audit shape may still shift between minor
-                               releases. #}
-                            <span class="inline-flex items-center rounded bg-amber-50 dark:bg-amber-900/30 px-1 py-0 text-[10px] leading-tight font-medium uppercase tracking-wide text-amber-700 dark:text-amber-300 ring-1 ring-inset ring-amber-700/10 dark:ring-amber-300/20"
-                                  title="MCP is a beta preview surface; UX, schema and audit shape may change between releases.">
-                                Beta
-                            </span>
-                            {% if sc.perms.sessions_supervise %}
-                            <span id="sidebar-mcp-badge" data-testid="sidebar-mcp-badge" {% if sc.pending_mcp_count > 0 %}class="ml-auto inline-flex items-center rounded-full bg-vauban-600 px-2 py-0.5 text-xs font-medium text-white"{% endif %}>{% if sc.pending_mcp_count > 0 %}{{ sc.pending_mcp_count }}{% endif %}</span>
-                            {% endif %}
-                        </a>
-                    </li>
-                    {% endif %}
 
                     <!-- Sessions (admin only) -->
                     <li>
@@ -298,6 +273,32 @@
                        not as a top-level destination. The
                        `assets_manage` middleware still gates the
                        route server-side. #}
+
+                    {# IACS / EWS admin entry (palier 8 of the IACS roll-out).
+                       Last entry of the admin zone: it is the one that
+                       comes and goes with a configuration switch, so its
+                       absence moves no other entry. MCP holds the place
+                       between Assets and Users. The kill-switch
+                       is enforced upstream: when `[industrial].enabled =
+                       false`, `permission_context_middleware` collapses
+                       `iacs_manage` to false so this `{% if %}` block is
+                       skipped and the entry disappears entirely. The icon
+                       is a custom sawtooth-roof factory glyph: closed
+                       right wall, centred bay door, north-light roof,
+                       and a small chimney on the left. Visually distinct
+                       from Assets / Users icons in the same sidebar. #}
+                    {% if sc.perms.iacs_manage %}
+                    <li>
+                        <a href="/iacs/admin"
+                           class="group flex gap-x-3 rounded-md p-2 text-sm font-semibold leading-6 {% if sc.is_iacs %}bg-gray-800 text-white{% else %}text-gray-400 hover:bg-gray-800 hover:text-white{% endif %}">
+                            <svg class="h-6 w-6 shrink-0" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M2.25 21h19.5M3 21V12l3-4v4l3-4v4l3-4v4l3-4v4l3-4v4l3-4v4V21L13.5 21V16H10.5V21H3M4.75 10.25V4.75H7.25V10.25H4.75Z"/>
+                            </svg>
+                            IACS
+                            <span id="sidebar-iacs-badge" {% if sc.pending_iacs_count > 0 %}class="ml-auto inline-flex items-center rounded-full bg-vauban-600 px-2 py-0.5 text-xs font-medium text-white"{% endif %}>{% if sc.pending_iacs_count > 0 %}{{ sc.pending_iacs_count }}{% endif %}</span>
+                        </a>
+                    </li>
+                    {% endif %}
                 </ul>
             </li>
             {% endif %}
