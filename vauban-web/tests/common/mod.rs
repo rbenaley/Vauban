@@ -1750,26 +1750,43 @@ pub mod test_db {
             .execute(conn)
             .await
             .ok();
-        diesel::sql_query("DELETE FROM asset_groups WHERE name LIKE 'test-%'")
+        // Every asset group a test created, not only `test-%`. The two
+        // virtual groups ("All assets", kind `all`, and its industrial
+        // twin, kind `all_iacs`) are seeded by migrations and protected
+        // by triggers: they stay. Everything else has the kind `static`.
+        // The name filter left more than a thousand groups after a few
+        // runs.
+        diesel::sql_query("DELETE FROM asset_groups WHERE kind = 'static'")
             .execute(conn)
             .await
             .ok();
-        // Groups named `test-%`: the memberships first, then the groups.
-        // This used to be `DELETE FROM user_groups WHERE name LIKE ...`:
+        // Every user group: no migration seeds one. The memberships go
+        // first. The two tables that reference a group without a cascade
+        // (`access_contestations`, `proxy_sessions`) were emptied above.
+        //
+        // This used to target `user_groups WHERE name LIKE ...`:
         // `user_groups` is the membership table and has no `name`, so the
         // statement failed, the `.ok()` hid it, and no group was ever
         // removed.
-        diesel::sql_query(
-            "DELETE FROM user_groups WHERE group_id IN \
-             (SELECT id FROM vauban_groups WHERE name LIKE 'test-%')",
-        )
-        .execute(conn)
-        .await
-        .ok();
-        diesel::sql_query("DELETE FROM vauban_groups WHERE name LIKE 'test-%'")
+        diesel::sql_query("DELETE FROM user_groups")
             .execute(conn)
             .await
             .ok();
+        if let Err(e) = diesel::sql_query("DELETE FROM vauban_groups")
+            .execute(conn)
+            .await
+        {
+            panic!("test cleanup could not delete the user groups: {e}");
+        }
+        // The mail outbox: one row per notification a test triggered,
+        // never read again. It was the bulk of the test database, close
+        // to a million rows before it was purged.
+        if let Err(e) = diesel::sql_query("DELETE FROM email_outbox")
+            .execute(conn)
+            .await
+        {
+            panic!("test cleanup could not empty the mail outbox: {e}");
+        }
         // Every user, not only `test_%`: no migration seeds a user, and
         // the name filter left behind every user a test had named
         // otherwise (`admin_xss_...`, `e2e_...`, `revprop_...`), one to
