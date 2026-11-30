@@ -15,10 +15,10 @@ use crate::fixtures::{create_admin_user, unique_name};
 async fn test_dashboard_ws_connection() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
+    // Clean first, then create: the cleanup deletes every user.
+    test_db::cleanup(&mut conn).await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("wsadmin")).await;
     drop(conn);
-    let mut conn = app.get_conn().await;
-    test_db::cleanup(&mut conn).await;
 
     // Note: axum-test doesn't support WebSocket directly,
     // so we test via the HTTP upgrade request
@@ -79,12 +79,10 @@ async fn test_dashboard_ws_requires_auth() {
 async fn test_session_ws_endpoint_exists() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
+    // Clean first, then create: the cleanup deletes every user.
+    test_db::cleanup(&mut conn).await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("wssession")).await;
     drop(conn);
-    {
-        let mut c = app.get_conn().await;
-        test_db::cleanup(&mut c).await;
-    }
 
     // "test-session-id" is not a valid UUID. The new session_access
     // gate collapses every denial reason (including malformed UUID) to
@@ -144,12 +142,10 @@ async fn test_session_ws_requires_auth() {
 async fn test_notifications_ws_endpoint_exists() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
+    // Clean first, then create: the cleanup deletes every user.
+    test_db::cleanup(&mut conn).await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("wsnotif")).await;
     drop(conn);
-    {
-        let mut c = app.get_conn().await;
-        test_db::cleanup(&mut c).await;
-    }
 
     let response = app
         .server
@@ -204,6 +200,8 @@ async fn test_notifications_ws_requires_auth() {
 async fn test_active_sessions_ws_endpoint_exists() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
+    // Clean first, then create: the cleanup deletes every user.
+    test_db::cleanup(&mut conn).await;
     let admin = create_admin_user(
         &mut conn,
         &app.auth_service,
@@ -211,10 +209,6 @@ async fn test_active_sessions_ws_endpoint_exists() {
     )
     .await;
     drop(conn);
-    {
-        let mut c = app.get_conn().await;
-        test_db::cleanup(&mut c).await;
-    }
 
     let response = app
         .server
@@ -431,12 +425,10 @@ async fn test_broadcast_channel_isolation() {
 async fn test_terminal_ws_endpoint_exists() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
+    // Clean first, then create: the cleanup deletes every user.
+    test_db::cleanup(&mut conn).await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("wsterminal")).await;
     drop(conn);
-    {
-        let mut c = app.get_conn().await;
-        test_db::cleanup(&mut c).await;
-    }
 
     // "test-session-id" is not a valid UUID. The new session_access
     // gate collapses every denial reason (including malformed UUID) to
@@ -494,13 +486,11 @@ async fn test_terminal_ws_requires_auth() {
 async fn test_terminal_ws_uuid_session_id() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
+    // Clean first, then create: the cleanup deletes every user.
+    test_db::cleanup(&mut conn).await;
     let admin =
         create_admin_user(&mut conn, &app.auth_service, &unique_name("wsterminaluuid")).await;
     drop(conn);
-    {
-        let mut c = app.get_conn().await;
-        test_db::cleanup(&mut c).await;
-    }
 
     // Valid UUID format but no corresponding session in DB -> ownership check returns 404
     let session_uuid = "550e8400-e29b-41d4-a716-446655440000";
@@ -533,12 +523,10 @@ async fn test_terminal_ws_uuid_session_id() {
 async fn test_ws_connection_limit_enforced() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
+    // Clean first, then create: the cleanup deletes every user.
+    test_db::cleanup(&mut conn).await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("wslimit")).await;
     drop(conn);
-    {
-        let mut c = app.get_conn().await;
-        test_db::cleanup(&mut c).await;
-    }
 
     let limit = app.config.websocket.max_connections_per_user;
 
@@ -614,12 +602,10 @@ async fn test_ws_connection_limit_enforced() {
 async fn test_ws_rejection_contains_limit_message() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
+    // Clean first, then create: the cleanup deletes every user.
+    test_db::cleanup(&mut conn).await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("wslimmsg")).await;
     drop(conn);
-    {
-        let mut c = app.get_conn().await;
-        test_db::cleanup(&mut c).await;
-    }
 
     let limit = app.config.websocket.max_connections_per_user;
 
@@ -668,13 +654,11 @@ async fn test_ws_rejection_contains_limit_message() {
 async fn test_ws_limit_per_user_independent() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
+    // Clean first, then create: the cleanup deletes every user.
+    test_db::cleanup(&mut conn).await;
     let admin1 = create_admin_user(&mut conn, &app.auth_service, &unique_name("wslim1")).await;
     let admin2 = create_admin_user(&mut conn, &app.auth_service, &unique_name("wslim2")).await;
     drop(conn);
-    {
-        let mut c = app.get_conn().await;
-        test_db::cleanup(&mut c).await;
-    }
 
     let limit = app.config.websocket.max_connections_per_user;
 
@@ -733,13 +717,11 @@ async fn test_ws_limit_per_user_independent() {
 async fn test_session_list_ws_endpoint_exists() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
+    // Clean first, then create: the cleanup deletes every user.
+    test_db::cleanup(&mut conn).await;
     let admin =
         create_admin_user(&mut conn, &app.auth_service, &unique_name("wssessionlist")).await;
     drop(conn);
-    {
-        let mut c = app.get_conn().await;
-        test_db::cleanup(&mut c).await;
-    }
 
     let response = app
         .server

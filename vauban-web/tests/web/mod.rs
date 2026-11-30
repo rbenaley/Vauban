@@ -181,6 +181,7 @@ pub mod ssh_rdp_fd_recording_e2e_test;
 pub mod status_vocab_drift_test;
 pub mod status_vocab_proptest;
 pub mod terminate_session_test;
+pub mod test_db_cleanup_test;
 pub mod timezone_e2e_test;
 pub mod timezone_lints_test;
 pub mod timezone_snippet_test;

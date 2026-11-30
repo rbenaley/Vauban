@@ -1770,10 +1770,29 @@ pub mod test_db {
             .execute(conn)
             .await
             .ok();
-        diesel::sql_query("DELETE FROM users WHERE username LIKE 'test_%'")
+        // Every user, not only `test_%`: no migration seeds a user, and
+        // the name filter left behind every user a test had named
+        // otherwise (`admin_xss_...`, `e2e_...`, `revprop_...`), one to
+        // two thousand per run. They piled up until a search capped at
+        // 50 rows no longer returned the user a test had just created.
+        //
+        // Two tables reference `users` with RESTRICT and must go first:
+        // `ews` (which itself references `ews_onboarding_requests`),
+        // then the onboarding requests. Every other reference cascades
+        // or is set to NULL.
+        diesel::sql_query("DELETE FROM ews")
             .execute(conn)
             .await
             .ok();
+        diesel::sql_query("DELETE FROM ews_onboarding_requests")
+            .execute(conn)
+            .await
+            .ok();
+        // Not `.ok()`: a failure here is the bug this block fixes
+        // coming back, and it must not be silent.
+        if let Err(e) = diesel::sql_query("DELETE FROM users").execute(conn).await {
+            panic!("test cleanup could not delete the users: {e}");
+        }
     }
 }
 
