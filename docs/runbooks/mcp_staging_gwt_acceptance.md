@@ -80,6 +80,9 @@ Each user opens a visit (A, steps 2 to 4) and calls `list_tasks` once.
    `tools/call` on it gets `-32001` `tool_not_allowed` with
    `data.status` `disapproved`, and the upstream log shows no call.
    U1's rule shows no `delete_task` mode.
-5. **Approve all pending** is hidden or does not count `delete_task`.
-   Click **Approve** on the `delete_task` row. Pass: it is `approved`
-   again and Off in U1's rule until an administrator sets it.
+5. Next to **Discover tools**, **Approve all (N)** counts `delete_task`.
+   Click it. Pass: `delete_task` is `approved` again and Off in U1's
+   rule until an administrator sets it.
+6. A forwarding asset and a user whose directory name has an accent
+   (`josé`): the visit opens and the upstream log shows
+   `X-Vauban-User-Name: jos%C3%A9`.

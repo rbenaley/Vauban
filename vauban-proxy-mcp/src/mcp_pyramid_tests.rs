@@ -266,10 +266,11 @@ fn header_candidate() -> impl Strategy<Value = String> {
 proptest! {
     #![proptest_config(Config { cases: 256, failure_persistence: None, ..Config::default() })]
 
-    /// A caller can be named exactly when its three values are non-blank
-    /// printable ASCII: nothing else is ever written in a header.
+    /// A caller can be named exactly when its ids are non-blank printable
+    /// ASCII and its name is not blank. Whatever the name, its header value
+    /// is printable ASCII and decodes back to the name.
     #[test]
-    fn forwarded_identity_takes_printable_ascii_only(
+    fn forwarded_identity_takes_printable_ids_and_any_name(
         user_id in header_candidate(),
         user_name in header_candidate(),
         session_id in header_candidate(),
@@ -279,12 +280,25 @@ proptest! {
         let built = upstream_http::ForwardedIdentity::new(&user_id, &user_name, &session_id);
         prop_assert_eq!(
             built.is_ok(),
-            nameable(&user_id) && nameable(&user_name) && nameable(&session_id),
+            nameable(&user_id) && !user_name.trim().is_empty() && nameable(&session_id),
             "{:?} {:?} {:?}",
             user_id,
             user_name,
             session_id
         );
+        let sent = upstream_http::encode_user_name(&user_name);
+        prop_assert!(sent.bytes().all(|b| (0x20..=0x7e).contains(&b)), "{:?}", sent);
+        let mut back = Vec::new();
+        let mut bytes = sent.bytes();
+        while let Some(b) = bytes.next() {
+            if b == b'%' {
+                let hex: String = bytes.by_ref().take(2).map(char::from).collect();
+                back.push(u8::from_str_radix(&hex, 16).unwrap());
+            } else {
+                back.push(b);
+            }
+        }
+        prop_assert_eq!(String::from_utf8(back).unwrap(), user_name);
     }
 }
 

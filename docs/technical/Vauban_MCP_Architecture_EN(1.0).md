@@ -1017,7 +1017,7 @@ quarantined. Every MCP web `POST` needs a session, CSRF and the
 permission; an API key Bearer is never accepted there.
 
 The MCP asset edit page has a "Discovered tools" panel: Discover,
-"Approve all pending (N)", per-tool Approve and Disapprove, the pending
+"Approve all (N)", per-tool Approve and Disapprove, the pending
 reason, a "View change" before/after, the upstream instructions row, and
 the "Upstream TLS" SPKI pin field (required, ADR 010).
 
@@ -1025,8 +1025,10 @@ A tool's catalogue status is `pending`, `approved`, `tombstone` (the
 server no longer offers it) or `disapproved` (refused by an
 administrator). Only `approved` names are in `allowed_tools`. A
 `disapproved` tool keeps its status through every discovery, present or
-not, and is never taken by "Approve all pending"; only an Approve that
-names it, with the fingerprint shown, lifts it. Disapprove
+not; a discovery that does not see it sets `upstream_absent`, and while
+that flag is set no Approve can lift it (`mcp_discover::approvable`).
+Otherwise an Approve on its row, or "Approve all", lifts it, and the
+tool comes back Off in the rules. Disapprove
 (`POST /assets/manage/{uuid}/disapprove-mcp-tool`) carries no `shown`:
 taking a tool away grants nothing. Like Approve and drift quarantine,
 it asks vauban-access to prune the rule modes. Like an access-rule
@@ -1045,9 +1047,10 @@ have escaped the list. A call already sent upstream finishes.
 
 An approval names what it approves. Each Approve form carries `shown`:
 the fingerprint of the definition (or of the instructions) the page
-displayed, or, for "Approve pending", one digest over every pending
-tool with its fingerprint and the pending instructions
-(`mcp_discover::pending_digest`). The approval is applied to the stored
+displayed, or, for "Approve all", one digest over every approvable
+tool with its status and fingerprint and the pending instructions
+(`mcp_discover::approve_all_digest`): a tool refused, or changed, after
+the page was rendered is not swept in. The approval is applied to the stored
 catalogue only if that value still matches
 (`mcp_discover::approval_is_current`); a definition replaced by a drift
 notice, or a tool that became pending after the page was rendered, is
@@ -1129,7 +1132,10 @@ removed entirely by tunnel mode.
   `connection_config.forward_identity_headers` also names the caller on
   every request of a visit (`X-Vauban-User-Id`, `X-Vauban-User-Name`,
   `X-Vauban-Session-Id`); these headers are not signed and are worth
-  what the vaulted secret is worth.
+  what the vaulted secret is worth. The user name is percent-encoded
+  UTF-8 (`upstream_http::encode_user_name`), so a directory name with
+  accents or a line break opens and stays on one header line; only a
+  blank name, or an id that is not printable ASCII, refuses the open.
 - **Audit:** the ExecutionSeal match job is not yet recomputed by
   audit.
 - **UX:** no live MCP "watch" like an SSH terminal; contestations are
@@ -1198,7 +1204,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Dispatcher (unknown methods never reach upstream), constraints fail closed, merge only tightens, JSON-RPC frames, JSONL lines | `vauban-proxy-mcp/src/mcp_pyramid_tests.rs` |
 | Attribute diff (NULL ≠ `[]`) | `vauban-web/src/services/mcp_attribute_diff.rs` |
 | Closing sentences: an access-rule change and a tool disapproval read back as themselves, never as the other; a newline in a name cannot split the wire form | `shared/tests/access_rule_revoke_proptest.rs` |
-| Catalogue under random Discover, Approve, Approve all and Disapprove: `allowed_tools` is exactly the approved names, no duplicate name, a disapproved tool leaves that status only through an Approve that names it | `vauban-web/src/services/mcp_discover.rs` (`catalogue_props`) |
+| Catalogue under random Discover, Approve, Approve all and Disapprove: `allowed_tools` is exactly the approved names, no duplicate name, a disapproved tool leaves that status only through an Approve (its row or all), never while the upstream does not serve it | `vauban-web/src/services/mcp_discover.rs` (`catalogue_props`) |
 | Deleting or reconfiguring one asset, among random assets and visits in random states, ends exactly its open visits, once each, and never touches the visits of another asset | `vauban-web/tests/web/cutting_events_proptest.rs` |
 
 ### 13.4 Battle
@@ -1207,7 +1213,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 |---|---|
 | Concurrent CheckStep allows one | `shared/tests/mcp_mandate_battle.rs` |
 | Replay cache, same token from N threads | `shared/tests/mcp_replay_battle_test.rs` |
-| Disapprove and Approve all racing on one asset through the router: every answer a redirect, `allowed_tools` equal to the approved names | `vauban-web/tests/web/mcp_tool_disapprove_e2e_test.rs` |
+| Disapprove and Approve all racing on one asset through the router: every answer a redirect, `allowed_tools` equal to the approved names, every tool refused in the race stays refused (an Approve all shown before a refusal never lifts it) | `vauban-web/tests/web/mcp_tool_disapprove_e2e_test.rs` |
 | Duplicate open, drift reported once, approve/deny race, suspend vs calls, recording writer, suspend or terminate during the PDP wait; an asset-deletion terminate (sent several times) racing the agent's calls: nothing relayed after the cut, the recording closed once | `vauban-proxy-mcp/src/mcp_pyramid_tests.rs` |
 | WORM overflow keeps accepted order; a closed or full pipe refuses the visit | `vauban-proxy-mcp/src/audit.rs` |
 | PDP effective tools vs rule mutation | `vauban-access/src/handlers.rs` |
@@ -1225,7 +1231,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | `attack_*` (proxy): forged or cross-session pending, replayed token, oversized frame, batch smuggling, homoglyph tool, pin mismatch, TLS downgrade, `arguments.vauban` stripped, description rewrite quarantined, call while suspended or after revocation, malformed or expired bearer, foreign `Mcp-Session-Id`, unsupported protocol version, missing or swapped `clientInfo` | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | `attack_*` (web): contestation by another user or self-review, cross-session or forged HITL decision; a forged rule form or a direct IPC write naming a pending tool, rule forms without token, name or approval, Discover / Approve on a forged, unknown or non-MCP target | `vauban-web/tests/web/mcp_attack_e2e_test.rs`, `mcp_hitl_decide_e2e_test.rs` |
 | Approved-only rules: deleting an asset, taking it out of its group, a quarantine and an « All assets » rule erase the modes; a new asset or a re-approval starts Off; an asset edit keeps approved modes; the matrix and the form offer and save approved tools only; an access refusal is flashed | `vauban-web/tests/web/mcp_rule_prune_e2e_test.rs` |
-| Disapproving a tool: the rule modes are erased, every open visit granted the tool is ended with the tool sentence and a decision, a visit whose rule left it Off and a visit on another asset go on, an unused tool ends nothing, "Approve all pending" never lifts a refusal, an Approve naming the tool with its shown fingerprint brings it back Off, the visit owner (and only them) gets the notice, refusals and approvals racing on one catalogue keep `allowed_tools` equal to the approved names; (attack) without CSRF or `assets:manage`, unknown or non-MCP asset, unknown or tombstoned tool; (proxy) after the terminate the agent gets `-32004` with the sentence and `data.reason` `tool_disapproved`; should a visit escape, a call to a disapproved tool is `-32001` with the reason and reaches nothing, a call in flight finishes and the next is refused, an approval given after the refusal and a sealed step reach nothing | `vauban-web/tests/web/mcp_tool_disapprove_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
+| Disapproving a tool: the rule modes are erased, every open visit granted the tool is ended with the tool sentence and a decision, a visit whose rule left it Off and a visit on another asset go on, an unused tool ends nothing, "Approve all" from the current page lifts refusals and brings tools back Off while one shown before a refusal approves nothing, an Approve naming the tool with its shown fingerprint brings it back Off, a refused tool the upstream dropped cannot be approved by name or by all and shows "no longer served", a lost `tool_disapproved` terminate is resent by the recheck with its sentence, the visit owner (and only them) gets the notice, refusals and approvals racing on one catalogue keep `allowed_tools` equal to the approved names; (attack) without CSRF or `assets:manage`, unknown or non-MCP asset, unknown or tombstoned tool; (proxy) after the terminate the agent gets `-32004` with the sentence and `data.reason` `tool_disapproved`; should a visit escape, a call to a disapproved tool is `-32001` with the reason and reaches nothing, a call in flight finishes and the next is refused, an approval given after the refusal and a sealed step reach nothing | `vauban-web/tests/web/mcp_tool_disapprove_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | Cutting events: deleting an asset ends its live and paused MCP visits, SSH sessions and industrial tunnels, once; a lost terminate is resent, including one lost by the access recheck; a new pin ends visits, a rename does not; deleting a rule or taking the asset out of its group cuts without waiting for the recheck; creating an MCP rule over the API cuts its cohort, and moving the rule cuts both the old group and the new one; an in-flight relay answers with the access-rule sentence; a HITL call on a deleted asset cannot be approved; (proxy) calls after an `asset_deleted` or `asset_reconfigured` terminate are refused and reach nothing | `vauban-web/tests/web/mcp_cutting_events_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 
 ### 13.6 Wire
@@ -1233,7 +1239,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Component | Artifact |
 |---|---|
 | `Message` / `AccessRequest` / `AccessResponse` MCP indices and golden bytes (relay and tunnel 111..119, `McpProxyReady` 120, `McpToolDefinitionDrift` 121, `PruneMcpRuleTools` 57, `McpRuleToolsPruned` 42), `AuditEventType` MCP indices, `ServiceStats` layout, `Service::ProxyMcp` = 10 | `shared/tests/mcp_wire_frozen_test.rs` |
-| JSON-RPC codes, `arguments.vauban` schema on Require plan tools only, JSONL and `meta.json` field names; the `asset_deleted` and `asset_reconfigured` reasons reach the recording's `session_end` unchanged; the closing sentences and `data.reason` (`access_rule_changed`, `tool_disapproved`) of `-32004`; the catalogue statuses `pending`, `tombstone`, `disapproved` with the code, token and `data.message` each one gets | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
+| JSON-RPC codes, `arguments.vauban` schema on Require plan tools only, JSONL and `meta.json` field names; the `asset_deleted` and `asset_reconfigured` reasons reach the recording's `session_end` unchanged; the closing sentences and `data.reason` (`access_rule_changed`, `tool_disapproved`) of `-32004`; the catalogue statuses `pending`, `tombstone`, `disapproved` with the code, token and `data.message` each one gets; the percent-encoding of `X-Vauban-User-Name` | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 
 ### 13.7 Smoke
 

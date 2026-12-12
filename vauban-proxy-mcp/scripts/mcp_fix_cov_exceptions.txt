@@ -166,7 +166,7 @@ vauban-supervisor/src/main.rs:~handle_audit_log_file_request(request_id, &segmen
 # hyper hands the request back only when the connection closes between
 # `ready()` and `try_send_request` (a race); the Lost branch next to it and
 # the NotSent from `ready()` are tested.
-vauban-proxy-mcp/src/upstream_http.rs:301
+vauban-proxy-mcp/src/upstream_http.rs:322
 
 # Connect success swaps the page: it needs a session token minted by access
 # and an opened visit on proxy-mcp (same as the MCP open entries above).

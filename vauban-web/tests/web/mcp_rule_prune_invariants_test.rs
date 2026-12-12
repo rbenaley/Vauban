@@ -140,7 +140,7 @@ fn shrinks_approved(body: &str) -> bool {
             || t.starts_with("a::is_deleted.eq(true)")
             || t.starts_with("assets::is_deleted.eq(true)")
             || t.contains("apply_discovered_catalog(")
-            || t.contains("approve_pending_catalog(")
+            || t.contains("approve_all_catalog(")
             || t.contains("approve_tool_in_catalog(")
             || t.contains("disapprove_tool_in_catalog(")
             || t.contains("apply_report(")

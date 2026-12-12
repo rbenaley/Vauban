@@ -334,6 +334,25 @@ fn lost_terminates_are_resent_by_the_safety_net() {
     ] {
         assert!(net.contains(verb), "the safety net must use `{verb}`");
     }
+    // Every closing sentence an administrator's cut stores must be picked
+    // up again: one `*_PREFIX` of access_rule_revoke per kind.
+    let kinds = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shared/src/access_rule_revoke.rs"),
+    )
+    .expect("access_rule_revoke.rs");
+    let prefixes: Vec<&str> = kinds
+        .lines()
+        .filter_map(|l| l.strip_prefix("pub const "))
+        .filter_map(|l| l.split(':').next())
+        .filter(|name| name.ends_with("PREFIX"))
+        .collect();
+    assert!(prefixes.len() >= 2, "{prefixes:?}");
+    for prefix in prefixes {
+        assert!(
+            net.contains(&format!("access_rule_revoke::{prefix}")),
+            "the safety net must resend visits closed with `{prefix}`"
+        );
+    }
     let loop_src = read("services/policy_recheck.rs");
     assert!(
         fn_body(prod(&loop_src), "spawn_policy_recheck")
@@ -447,7 +466,7 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
             prod(&read("services/session_termination.rs")),
             "resend_lost_terminates"
         )
-        .is_some_and(|b| b.contains("Session closed because the access rule %")),
+        .is_some_and(|b| b.contains("access_rule_revoke::SENTENCE_PREFIX")),
         "a lost MCP rule-change IPC is resent"
     );
 }

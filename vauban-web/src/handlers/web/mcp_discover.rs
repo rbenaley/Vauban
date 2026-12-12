@@ -10,7 +10,7 @@ use crate::models::asset::{Asset, AssetType};
 use crate::schema::{asset_asset_groups, asset_groups, assets};
 use crate::services::mcp_discover::{
     DiscoveredTool, GroupCatalogTool, ToolCatalogStatus, apply_discovered_catalog,
-    apply_discovered_instructions_at, approval_is_current, approve_pending_catalog,
+    apply_discovered_instructions_at, approval_is_current, approve_all_catalog,
     approve_tool_in_catalog, catalog_from_asset, disapprove_tool_in_catalog,
     discover_tools_from_upstream, merge_approved_group_catalog,
 };
@@ -168,7 +168,7 @@ pub struct ApproveMcpToolsForm {
     pub tool_name: Option<String>,
     /// What the page showed for this approval: the fingerprint of the
     /// tool (or of the instructions), or the pending digest for
-    /// "Approve pending" (`mcp_discover::approval_is_current`).
+    /// "Approve all" (`mcp_discover::approval_is_current`).
     pub shown: Option<String>,
 }
 
@@ -257,7 +257,7 @@ pub async fn approve_mcp_tools_web(
         }
         Some(match tool_name {
             Some(name) => approve_tool_in_catalog(current.clone(), name),
-            None => approve_pending_catalog(current.clone()),
+            None => approve_all_catalog(current.clone()),
         })
     };
     match crate::models::asset::update_connection_config_with(&mut conn, asset.id, approve).await {

@@ -55,8 +55,10 @@ pub struct ForwardedIdentity {
 }
 
 impl ForwardedIdentity {
-    /// Refuses a value that is blank or is not printable ASCII, so the
-    /// visit is refused at open and no call leaves without its caller.
+    /// Refuses a blank value, or a user or session id that is not
+    /// printable ASCII, so the visit is refused at open and no call leaves
+    /// without its caller. The user name is sent encoded
+    /// ([`encode_user_name`]): a directory name with accents still opens.
     pub fn new(user_id: &str, user_name: &str, session_id: &str) -> Result<Self, String> {
         let value = |what: &str, raw: &str| {
             if raw.trim().is_empty() {
@@ -67,12 +69,31 @@ impl ForwardedIdentity {
                 _ => Err(format!("{what} cannot be sent in a header")),
             }
         };
+        if user_name.trim().is_empty() {
+            return Err("user name is empty".to_string());
+        }
         Ok(Self {
             user_id: value("user id", user_id)?,
-            user_name: value("user name", user_name)?,
+            user_name: value("user name", &encode_user_name(user_name))?,
             session_id: value("session id", session_id)?,
         })
     }
+}
+
+/// `X-Vauban-User-Name` value: the name's UTF-8 bytes, percent-encoded
+/// (RFC 3986) except printable ASCII other than `%`. An ASCII name is sent
+/// unchanged; `josé` is sent `jos%C3%A9`; a CR or LF can never split the
+/// header. The upstream percent-decodes it.
+pub fn encode_user_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if (b.is_ascii_graphic() || b == b' ') && b != b'%' {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Per-method upstream deadlines.
@@ -668,26 +689,38 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_identity_refuses_blank_and_unprintable_values() {
+    fn forwarded_identity_refuses_blank_and_unprintable_ids() {
         assert!(ForwardedIdentity::new("u", "first last", "s").is_ok());
         for (user_id, user_name, session_id, why) in [
             ("", "alice", "s", "user id is empty"),
             ("u", "  ", "s", "user name is empty"),
+            ("u", "", "s", "user name is empty"),
             ("u", "alice", "", "session id is empty"),
+            ("u\t1", "alice", "s", "user id cannot be sent in a header"),
             (
                 "u",
-                "a\r\nX-Evil: 1",
-                "s",
-                "user name cannot be sent in a header",
+                "alice",
+                "s\u{e9}",
+                "session id cannot be sent in a header",
             ),
-            ("u", "zo\u{e9}", "s", "user name cannot be sent in a header"),
-            ("u\t1", "alice", "s", "user id cannot be sent in a header"),
         ] {
             assert_eq!(
                 ForwardedIdentity::new(user_id, user_name, session_id).unwrap_err(),
                 why
             );
         }
+    }
+
+    #[test]
+    fn user_name_is_percent_encoded_and_never_refused_for_its_characters() {
+        assert_eq!(encode_user_name("alice"), "alice");
+        assert_eq!(encode_user_name("first last"), "first last");
+        assert_eq!(encode_user_name("jos\u{e9}"), "jos%C3%A9");
+        assert_eq!(encode_user_name("100%"), "100%25");
+        assert_eq!(encode_user_name("a\r\nX-Evil: 1"), "a%0D%0AX-Evil: 1");
+        let who = ForwardedIdentity::new("u", "jos\u{e9}", "s").unwrap();
+        assert_eq!(who.user_name, "jos%C3%A9");
+        assert!(ForwardedIdentity::new("u", "a\r\nX-Evil: 1", "s").is_ok());
     }
 
     #[tokio::test]

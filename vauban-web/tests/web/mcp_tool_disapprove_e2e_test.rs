@@ -3,8 +3,8 @@
 //! An administrator refuses a tool on the asset page. The real router,
 //! the real vauban-access (in process) and a fake proxy-mcp on an IPC
 //! pair show that the tool leaves the catalogue's approved set, its mode
-//! is erased from the rule, open visits lose it at once, and nothing but
-//! an Approve that names it brings it back.
+//! is erased from the rule, the visits that held it end, and only an
+//! Approve (its row, or Approve all) brings it back, Off in the rules.
 use axum::http::header::COOKIE;
 use axum_test::TestServer;
 use diesel::{ExpressionMethods, QueryDsl};
@@ -18,7 +18,10 @@ use uuid::Uuid;
 use vauban_web::ipc::ProxyMcpClient;
 use vauban_web::models::asset::Asset;
 use vauban_web::schema::{assets, proxy_sessions, user_groups};
-use vauban_web::services::mcp_discover::{ToolCatalogStatus, catalog_from_config, pending_digest};
+use vauban_web::services::mcp_discover::{
+    DiscoveredTool, ToolCatalogStatus, apply_discovered_catalog, approve_all_digest,
+    catalog_from_config,
+};
 
 use super::mcp_rule_prune_e2e_test::{
     Fixture, catalogue, cols_of, cookie, fixture, mcp_asset, pg, rule,
@@ -344,47 +347,63 @@ async fn gwt_disapproving_an_unused_tool_ends_nothing() {
 
 #[tokio::test]
 #[serial]
-async fn gwt_approve_all_keeps_a_refusal_and_approve_by_name_lifts_it_with_mode_off() {
+async fn gwt_approve_all_lifts_refusals_and_brings_them_back_off() {
     let app = TestApp::spawn().await;
     let b = Bench::new(app).await;
     let f = fixture(app, "dis_lift").await;
     let mut cfg = catalogue(&["echo", "purge", "list"], false);
     cfg["mcp_upstream_tls_spki"] = serde_json::json!(PIN);
     let asset = mcp_asset(app, f.ag_id, cfg).await;
+    let approve_path = format!("/assets/manage/{}/approve-mcp-tools", asset.uuid);
 
-    // Refuse one pending tool, then approve everything that is pending.
+    // The page was shown, then another administrator refused `purge`:
+    // that page's Approve all no longer matches and changes nothing.
+    let before = approve_all_digest(&config_of(app, &asset).await);
     b.disapprove(app, &f, &asset, "purge").await;
-    let shown = pending_digest(&config_of(app, &asset).await);
-    let r = b
-        .post(
-            app,
-            &f,
-            &format!("/assets/manage/{}/approve-mcp-tools", asset.uuid),
-            &[("shown", shown.as_str())],
-        )
+    let stale = b
+        .post(app, &f, &approve_path, &[("shown", before.as_str())])
         .await;
-    assert!(matches!(r.status_code().as_u16(), 302 | 303));
+    assert!(matches!(stale.status_code().as_u16(), 302 | 303));
     let cfg = config_of(app, &asset).await;
     assert_eq!(
         status_in(&cfg, "purge"),
         Some(ToolCatalogStatus::Disapproved)
     );
-    assert_eq!(cfg["allowed_tools"], serde_json::json!(["echo", "list"]));
+    assert_eq!(cfg["allowed_tools"], serde_json::json!([]));
 
-    // A rule written now cannot name it.
-    let rule = rule(app, &f, (pg(&["echo"]), None, None)).await;
+    // Approve all from the page as it is now: pending and refused alike.
+    let shown = approve_all_digest(&cfg);
+    let r = b
+        .post(app, &f, &approve_path, &[("shown", shown.as_str())])
+        .await;
+    assert!(matches!(r.status_code().as_u16(), 302 | 303));
+    let cfg = config_of(app, &asset).await;
+    for t in ["echo", "purge", "list"] {
+        assert_eq!(status_in(&cfg, t), Some(ToolCatalogStatus::Approved), "{t}");
+    }
+    assert_eq!(
+        cfg["allowed_tools"],
+        serde_json::json!(["echo", "list", "purge"])
+    );
+}
 
-    // Lift the refusal for the definition the page showed.
-    let fp = catalog_from_config(&cfg)
-        .into_iter()
-        .find(|t| t.name == "purge")
-        .unwrap()
-        .fingerprint();
+#[tokio::test]
+#[serial]
+async fn gwt_approve_by_name_lifts_a_refusal_for_the_definition_shown_only() {
+    let app = TestApp::spawn().await;
+    let b = Bench::new(app).await;
+    let f = fixture(app, "dis_byname").await;
+    let asset = approved_asset(app, &f, &["echo", "purge"]).await;
+    let rule = rule(app, &f, (pg(&["echo", "purge"]), None, None)).await;
+    b.disapprove(app, &f, &asset, "purge").await;
+    assert_eq!(cols_of(app, rule).await, (pg(&["echo"]), None, None));
+    let approve_path = format!("/assets/manage/{}/approve-mcp-tools", asset.uuid);
+
     let stale = b
         .post(
             app,
             &f,
-            &format!("/assets/manage/{}/approve-mcp-tools", asset.uuid),
+            &approve_path,
             &[("tool_name", "purge"), ("shown", "not-what-was-shown")],
         )
         .await;
@@ -394,23 +413,92 @@ async fn gwt_approve_all_keeps_a_refusal_and_approve_by_name_lifts_it_with_mode_
         Some(ToolCatalogStatus::Disapproved),
         "an approval for another definition changes nothing"
     );
+    let fp = catalog_from_config(&config_of(app, &asset).await)
+        .into_iter()
+        .find(|t| t.name == "purge")
+        .unwrap()
+        .fingerprint();
     b.post(
         app,
         &f,
-        &format!("/assets/manage/{}/approve-mcp-tools", asset.uuid),
+        &approve_path,
         &[("tool_name", "purge"), ("shown", fp.as_str())],
     )
     .await;
     let cfg = config_of(app, &asset).await;
     assert_eq!(status_in(&cfg, "purge"), Some(ToolCatalogStatus::Approved));
-    assert_eq!(
-        cfg["allowed_tools"],
-        serde_json::json!(["echo", "list", "purge"])
-    );
+    assert_eq!(cfg["allowed_tools"], serde_json::json!(["echo", "purge"]));
     assert_eq!(
         cols_of(app, rule).await,
         (pg(&["echo"]), None, None),
         "the re-approved tool comes back Off"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn attack_a_refused_tool_the_upstream_dropped_cannot_be_approved() {
+    let app = TestApp::spawn().await;
+    let b = Bench::new(app).await;
+    let f = fixture(app, "dis_dropped").await;
+    let asset = approved_asset(app, &f, &["echo", "purge"]).await;
+    b.disapprove(app, &f, &asset, "purge").await;
+    let fp = catalog_from_config(&config_of(app, &asset).await)
+        .into_iter()
+        .find(|t| t.name == "purge")
+        .unwrap()
+        .fingerprint();
+
+    // A discovery no longer sees `purge`.
+    let served: Vec<DiscoveredTool> = catalog_from_config(&config_of(app, &asset).await)
+        .into_iter()
+        .filter(|t| t.name == "echo")
+        .collect();
+    let dropped = apply_discovered_catalog(config_of(app, &asset).await, &served);
+    {
+        let mut conn = app.get_conn().await;
+        diesel::update(assets::table.filter(assets::id.eq(asset.id)))
+            .set(assets::connection_config.eq(&dropped))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let approve_path = format!("/assets/manage/{}/approve-mcp-tools", asset.uuid);
+    let by_name = b
+        .post(
+            app,
+            &f,
+            &approve_path,
+            &[("tool_name", "purge"), ("shown", fp.as_str())],
+        )
+        .await;
+    assert!(matches!(by_name.status_code().as_u16(), 302 | 303));
+    assert_eq!(
+        status_in(&config_of(app, &asset).await, "purge"),
+        Some(ToolCatalogStatus::Disapproved),
+        "an Approve naming a dropped tool changes nothing"
+    );
+    let all = approve_all_digest(&config_of(app, &asset).await);
+    b.post(app, &f, &approve_path, &[("shown", all.as_str())])
+        .await;
+    let cfg = config_of(app, &asset).await;
+    assert_eq!(
+        status_in(&cfg, "purge"),
+        Some(ToolCatalogStatus::Disapproved)
+    );
+    assert_eq!(cfg["allowed_tools"], serde_json::json!(["echo"]));
+
+    let csrf = app.generate_csrf_token();
+    let html = b
+        .server
+        .get(&format!("/assets/manage/{}/edit", asset.uuid))
+        .add_header(COOKIE, cookie(&f.admin, &csrf))
+        .await
+        .text();
+    assert!(html.contains("no longer served"));
+    assert!(
+        !html.contains("data-testid=\"mcp-approve-pending\""),
+        "nothing to approve"
     );
 }
 
@@ -434,8 +522,8 @@ async fn gwt_the_page_shows_the_refusal_and_counts_what_approve_all_covers() {
     assert_eq!(page.status_code().as_u16(), 200);
     let html = page.text();
     assert!(
-        html.contains("Approve all pending (1)"),
-        "only echo is pending"
+        html.contains("Approve all (2)"),
+        "echo pending and purge refused"
     );
     assert!(html.contains(">disapproved<"));
     assert!(html.contains("/disapprove-mcp-tool"));
@@ -556,7 +644,7 @@ async fn battle_disapprove_and_approve_race_on_one_catalogue() {
     let mut cfg = catalogue(&refs, false);
     cfg["mcp_upstream_tls_spki"] = serde_json::json!(PIN);
     let asset = mcp_asset(app, f.ag_id, cfg).await;
-    let shown = pending_digest(&config_of(app, &asset).await);
+    let shown = approve_all_digest(&config_of(app, &asset).await);
 
     let approve_path = format!("/assets/manage/{}/approve-mcp-tools", asset.uuid);
     let refuse_path = format!("/assets/manage/{}/disapprove-mcp-tool", asset.uuid);
@@ -594,6 +682,12 @@ async fn battle_disapprove_and_approve_race_on_one_catalogue() {
         let s = status_in(&cfg, n).unwrap();
         if i % 2 == 1 {
             assert_ne!(s, ToolCatalogStatus::Disapproved, "{n} was never refused");
+        } else {
+            assert_eq!(
+                s,
+                ToolCatalogStatus::Disapproved,
+                "{n}: an Approve all shown before the refusal never lifts it"
+            );
         }
         assert_ne!(s, ToolCatalogStatus::Tombstone);
     }

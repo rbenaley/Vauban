@@ -194,7 +194,7 @@ administrator. `<route>` is `ssh-host-key`, then `rdp-server-cert`.
    still pending.
 3. Reload the second browser, review the change, approve.
    **Expected:** approved.
-4. Repeat with **Approve pending** after a discovery that adds a tool.
+4. Repeat with **Approve all** after a discovery that adds a tool.
    **Expected:** refused until the page is reloaded.
 5. Stop the upstream server and use **Discover tools**. **Expected:**
    one sentence that discovery failed, quoting nothing; the cause is

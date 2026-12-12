@@ -291,3 +291,19 @@ async fn refused_tool_statuses_and_messages_are_frozen() {
         assert_eq!(out["error"]["data"]["message"], message, "{out}");
     }
 }
+
+/// What an upstream reads in `X-Vauban-User-Name`: UTF-8, percent-encoded
+/// except printable ASCII other than `%`. Upstreams decode it; the form is
+/// frozen here as literals.
+#[test]
+fn forwarded_user_name_encoding_is_frozen() {
+    for (name, sent) in [
+        ("alice", "alice"),
+        ("first last", "first last"),
+        ("jos\u{e9}", "jos%C3%A9"),
+        ("50%", "50%25"),
+        ("a\r\nb", "a%0D%0Ab"),
+    ] {
+        assert_eq!(upstream_http::encode_user_name(name), sent);
+    }
+}

@@ -485,6 +485,46 @@ async fn gwt_lost_access_recheck_terminate_is_resent() {
     );
 }
 
+/// The terminate of a visit ended by a tool disapproval is lost: the
+/// recheck resends it with the closing sentence, which the proxy turns
+/// into `-32004` with `data.reason` `tool_disapproved`.
+#[tokio::test]
+#[serial]
+async fn gwt_lost_tool_disapproval_terminate_is_resent() {
+    let app = TestApp::spawn().await;
+    let lost = Bench::without_mcp_proxy(app).await;
+    let asset = asset_of(app, lost.admin.user.id, AssetType::Mcp, 19002).await;
+    let visit = session(app, lost.admin.user.id, &asset, "mcp", "active").await;
+    let held = load(app, visit).await;
+
+    let ended = vauban_web::services::rule_revoke::revoke_sessions_for_tool_disapproval(
+        &lost.state,
+        &[held],
+        "purge",
+        &asset.name,
+    )
+    .await;
+    assert_eq!(ended.len(), 1);
+    let sentence = shared::access_rule_revoke::tool_disapproved_sentence("purge", &asset.name);
+    let row = load(app, visit).await;
+    assert_eq!(row.status, "terminated");
+    assert_eq!(row.termination_reason.as_deref(), Some(sentence.as_str()));
+
+    let b = Bench::new(app).await;
+    let (_, _, resent) = recheck_tick(&b.state, &mut FailureTracker::default()).await;
+    assert!(resent >= 1);
+    let cut = mcp_terminates(&received(&b.mcp).await);
+    assert!(
+        cut.contains(&(visit.to_string(), sentence.clone())),
+        "the lost close reaches proxy-mcp with its sentence: {cut:?}"
+    );
+    assert_eq!(
+        shared::access_rule_revoke::reason_code(&sentence),
+        Some("tool_disapproved"),
+        "the proxy reads the cause back from the sentence"
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn gwt_an_unreachable_database_is_logged_not_fatal() {

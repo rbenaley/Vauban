@@ -287,8 +287,9 @@ pub async fn end_visits_on_reconfigured_asset(state: &AppState, asset_id: i32) {
 /// Safety net for cuts that mark the DB row `terminated` before telling
 /// the proxy: if that IPC was lost, no recheck would look at the row
 /// again. Resend the proxy-side close for sessions ended because their
-/// asset was deleted or reconfigured, or cut by the MCP access recheck,
-/// within the longest window a ticket could still be alive. The proxies
+/// asset was deleted or reconfigured, cut by the MCP access recheck, or
+/// closed by an access-rule change or a tool disapproval, within the
+/// longest window a ticket could still be alive. The proxies
 /// treat a repeat as a no-op. Returns how many resends were dispatched.
 pub async fn resend_lost_terminates(state: &AppState) -> usize {
     use crate::schema::{assets, proxy_sessions};
@@ -309,7 +310,11 @@ pub async fn resend_lost_terminates(state: &AppState) -> usize {
                 .or(proxy_sessions::termination_reason.eq(REASON_ASSET_RECONFIGURED))
                 .or(proxy_sessions::decision_actor.eq(ACTOR_MCP_RECHECK))
                 .or(proxy_sessions::termination_reason
-                    .like("Session closed because the access rule %")),
+                    .like(format!("{}%", shared::access_rule_revoke::SENTENCE_PREFIX)))
+                .or(proxy_sessions::termination_reason.like(format!(
+                    "{}%",
+                    shared::access_rule_revoke::TOOL_SENTENCE_PREFIX
+                ))),
         )
         .select((
             proxy_sessions::uuid,

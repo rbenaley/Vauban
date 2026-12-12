@@ -13,8 +13,8 @@ use vauban_web::models::access_rule::NewAccessRule;
 use vauban_web::models::asset::{Asset, AssetType, NewAsset, NewAssetAssetGroup};
 use vauban_web::schema::{access_rules, asset_asset_groups, asset_groups, assets, vauban_groups};
 use vauban_web::services::mcp_discover::{
-    DiscoveredTool, apply_discovered_catalog, approve_pending_catalog, catalog_from_config,
-    pending_digest,
+    DiscoveredTool, apply_discovered_catalog, approve_all_catalog, approve_all_digest,
+    catalog_from_config,
 };
 use vauban_web::services::mcp_tool_drift::{DriftReport, handle_drift};
 
@@ -50,7 +50,7 @@ pub fn catalogue(tools: &[&str], approved: bool) -> serde_json::Value {
         .collect();
     let cfg = apply_discovered_catalog(serde_json::json!({}), &discovered);
     if approved {
-        approve_pending_catalog(cfg)
+        approve_all_catalog(cfg)
     } else {
         cfg
     }
@@ -188,7 +188,7 @@ async fn pending_shown(app: &TestApp, asset: Uuid) -> String {
         .first(&mut conn)
         .await
         .unwrap();
-    pending_digest(&cfg)
+    approve_all_digest(&cfg)
 }
 
 async fn edit_page(app: &TestApp, admin: &TestUser, rule: Uuid) -> String {

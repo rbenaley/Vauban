@@ -52,6 +52,8 @@ pub struct McpToolRow {
     pub schema_changed: bool,
     pub approved_schema: String,
     pub current_schema: String,
+    /// Refused, and the last discovery did not see it: no Approve offered.
+    pub upstream_absent: bool,
 }
 
 impl McpToolRow {
@@ -91,6 +93,7 @@ impl McpToolRow {
             schema_changed: changed && t.changed_fields.iter().any(|f| f == CHANGED_INPUT_SCHEMA),
             approved_schema: pretty(t.approved_input_schema.as_ref()),
             current_schema: pretty(t.input_schema.as_ref()),
+            upstream_absent: t.upstream_absent,
         }
     }
 }
@@ -191,12 +194,12 @@ pub struct AssetEdit {
     pub mcp_tools: Vec<McpToolRow>,
     /// Pinned upstream instructions (MCP only, when the upstream sends any).
     pub mcp_instructions: Option<McpInstructionsRow>,
-    /// What "Approve pending" would approve on this page
-    /// (`mcp_discover::pending_digest`); that form sends it back.
-    pub mcp_pending_digest: String,
-    /// How many items "Approve all pending" covers (`mcp_discover::pending_count`).
+    /// What "Approve all" would approve on this page
+    /// (`mcp_discover::approve_all_digest`); that form sends it back.
+    pub mcp_approve_all_digest: String,
+    /// How many items "Approve all" covers (`mcp_discover::approvable_count`).
     /// The button is hidden at zero.
-    pub mcp_pending_count: usize,
+    pub mcp_approve_all_count: usize,
 }
 
 #[derive(Template)]
@@ -254,8 +257,8 @@ mod tests {
             mcp_forward_identity: false,
             mcp_tools: Vec::new(),
             mcp_instructions: None,
-            mcp_pending_digest: String::new(),
-            mcp_pending_count: 0,
+            mcp_approve_all_digest: String::new(),
+            mcp_approve_all_count: 0,
         }
     }
 
@@ -620,11 +623,15 @@ mod tests {
         let html = render_mcp(asset.clone());
         assert!(!html.contains("data-testid=\"mcp-approve-pending\""));
 
-        asset.mcp_pending_count = 3;
-        asset.mcp_pending_digest = "digest-xyz".into();
+        asset.mcp_approve_all_count = 3;
+        asset.mcp_approve_all_digest = "digest-xyz".into();
         let html = render_mcp(asset);
         assert!(html.contains("data-testid=\"mcp-approve-pending\""));
-        assert!(html.contains("Approve all pending (3)"));
+        assert!(html.contains("Approve all (3)"));
+        assert!(
+            html.contains("Approves pending and disapproved tools"),
+            "the button says it also lifts refusals"
+        );
         assert!(html.contains("value=\"digest-xyz\""));
     }
 
@@ -637,6 +644,10 @@ mod tests {
             row("wait", "pending"),
             row("no", "disapproved"),
             row("gone", "tombstone"),
+            McpToolRow {
+                upstream_absent: true,
+                ..row("dropped", "disapproved")
+            },
         ];
         let html = render_mcp(asset);
         let approve = "data-testid=\"mcp-tool-approve\"";
@@ -660,6 +671,22 @@ mod tests {
 
         let gone = tool_li(&html, "gone");
         assert!(!gone.contains(approve) && !gone.contains(refuse));
+
+        let dropped = tool_li(&html, "dropped");
+        assert!(!dropped.contains(approve) && !dropped.contains(refuse));
+        assert!(dropped.contains("no longer served"));
+        assert!(!no.contains("no longer served"));
+    }
+
+    #[test]
+    fn a_row_built_from_a_dropped_refusal_offers_no_approve() {
+        let t = DiscoveredTool {
+            name: "x".into(),
+            status: Some(crate::services::mcp_discover::ToolCatalogStatus::Disapproved),
+            upstream_absent: true,
+            ..Default::default()
+        };
+        assert!(McpToolRow::from_tool(&t, chrono_tz::UTC).upstream_absent);
     }
 
     #[test]

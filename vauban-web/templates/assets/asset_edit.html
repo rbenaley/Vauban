@@ -424,7 +424,7 @@
                 <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
                     TOFU catalogue from upstream <code>tools/list</code>. New or changed tools stay <em>pending</em> until approved.
                     Access rules and sessions only use <strong>approved</strong> tools.
-                    A <em>disapproved</em> tool stays refused, even after a new discovery, until you approve it on its row.
+                    A <em>disapproved</em> tool stays refused, even after a new discovery, until you approve it on its row or with <strong>Approve all</strong>.
                 </p>
             </div>
             <div class="flex gap-2 shrink-0">
@@ -435,13 +435,14 @@
                         Discover tools
                     </button>
                 </form>
-                {% if asset.mcp_pending_count > 0 %}
+                {% if asset.mcp_approve_all_count > 0 %}
                 <form method="post" action="/assets/manage/{{ asset.uuid }}/approve-mcp-tools" x-data="csrf">
                     <input type="hidden" name="csrf_token" x-model="token" />
-                    <input type="hidden" name="shown" value="{{ asset.mcp_pending_digest }}" />
+                    <input type="hidden" name="shown" value="{{ asset.mcp_approve_all_digest }}" />
                     <button type="submit" data-testid="mcp-approve-pending"
+                            title="Approves pending and disapproved tools. They come back Off in access rules."
                             class="inline-flex items-center rounded-md bg-green-700 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-green-600">
-                        Approve all pending ({{ asset.mcp_pending_count }})
+                        Approve all ({{ asset.mcp_approve_all_count }})
                     </button>
                 </form>
                 {% endif %}
@@ -463,6 +464,9 @@
                                 {% elif tool.status == "pending" %}bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200
                                 {% elif tool.status == "disapproved" %}bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200
                                 {% else %}bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300{% endif %}">{{ tool.status }}</span>
+                            {% if tool.upstream_absent %}
+                            <span class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300" title="The last discovery did not see this tool. Run Discover tools once the server offers it again.">no longer served</span>
+                            {% endif %}
                             {% if tool.hitl %}
                             <span class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200">HITL</span>
                             {% endif %}
@@ -472,7 +476,7 @@
                         </div>
                         {% if tool.status == "pending" || tool.status == "approved" || tool.status == "disapproved" %}
                         <div class="flex shrink-0 gap-3">
-                            {% if tool.status == "pending" || tool.status == "disapproved" %}
+                            {% if tool.status == "pending" || (tool.status == "disapproved" && !tool.upstream_absent) %}
                             <form method="post" action="/assets/manage/{{ asset.uuid }}/approve-mcp-tools" x-data="csrf">
                                 <input type="hidden" name="csrf_token" x-model="token" />
                                 <input type="hidden" name="tool_name" value="{{ tool.name }}" />

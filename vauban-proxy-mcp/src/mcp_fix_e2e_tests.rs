@@ -858,19 +858,15 @@ async fn e2e_open_freezes_forwarded_identity() {
     assert_eq!(forwarded(&rx[1]), [None, None, None]);
 }
 
-/// An asset that forwards identity refuses a visit whose caller cannot be
-/// named in a header: no session, nothing sent upstream.
+/// An asset that forwards identity refuses a visit without a caller name:
+/// no session, nothing sent upstream.
 #[tokio::test]
 async fn e2e_open_refuses_unforwardable_identity() {
     let up = FakeUpstream::start(Mode::default()).await;
     let dir = std::env::temp_dir().join(format!("mcp-fix-noidentity-{}", std::process::id()));
     let rec = crate::mcp_recording::McpRecording::with_storage_base(dir);
     let state = GatewayState::new(McpAudit::with_recording(rec).attach_blackhole(), None);
-    for (sid, name) in [
-        ("s-id-blank", ""),
-        ("s-id-crlf", "a\r\nX-Evil: 1"),
-        ("s-id-utf8", "zo\u{e9}"),
-    ] {
+    for (sid, name) in [("s-id-blank", ""), ("s-id-spaces", "   ")] {
         let Message::McpSessionOpened { success, error, .. } =
             open_forwarding(&state, &up, sid, true, name).await
         else {
@@ -878,15 +874,42 @@ async fn e2e_open_refuses_unforwardable_identity() {
         };
         assert!(!success, "{name:?}");
         let error = error.unwrap();
-        assert!(
-            error.starts_with("Identity cannot be forwarded: user name"),
-            "{error}"
-        );
+        assert_eq!(error, "Identity cannot be forwarded: user name is empty");
     }
     assert!(state.lock_inner().sessions.is_empty());
     assert!(
         up.received().is_empty(),
         "no request may reach the upstream"
+    );
+}
+
+/// A directory name with accents, or with a line break, opens: the
+/// upstream receives it percent-encoded on one header line.
+#[tokio::test]
+async fn e2e_a_non_ascii_name_reaches_the_upstream_encoded() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let dir = std::env::temp_dir().join(format!("mcp-fix-utf8-identity-{}", std::process::id()));
+    let rec = crate::mcp_recording::McpRecording::with_storage_base(dir);
+    let state = GatewayState::new(McpAudit::with_recording(rec).attach_blackhole(), None);
+    let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
+    for (sid, name) in [("s-id-utf8", "jos\u{e9}"), ("s-id-crlf", "a\r\nX-Evil: 1")] {
+        let Message::McpSessionOpened { success, error, .. } =
+            open_forwarding(&state, &up, sid, true, name).await
+        else {
+            panic!("expected McpSessionOpened");
+        };
+        assert!(success, "{name:?}: {error:?}");
+        let sess = state.lock_inner().sessions[sid].clone_snapshot();
+        post_json_on_brokered_fd(&state, &sess, "tools/list", &list)
+            .await
+            .unwrap();
+    }
+    let rx = up.received();
+    assert_eq!(forwarded(&rx[0])[1], Some("jos%C3%A9"));
+    assert_eq!(forwarded(&rx[1])[1], Some("a%0D%0AX-Evil: 1"));
+    assert!(
+        rx.iter().all(|r| !r.headers.contains_key("x-evil")),
+        "a line break in a name never adds a header"
     );
 }
 

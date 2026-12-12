@@ -255,7 +255,7 @@ mod tests {
     use super::*;
     use crate::services::mcp_discover::{
         DiscoveredTool, PendingReason, ToolCatalogStatus, apply_discovered_catalog_at,
-        apply_discovered_instructions_at, approve_pending_catalog, instructions_from_config,
+        apply_discovered_instructions_at, approve_all_catalog, instructions_from_config,
     };
     use serde_json::json;
 
@@ -284,7 +284,7 @@ mod tests {
             T0,
         );
         let cfg = apply_discovered_instructions_at(cfg, Some("Use tasks wisely."), T0);
-        approve_pending_catalog(cfg)
+        approve_all_catalog(cfg)
     }
 
     fn report(tool: &str, live: &Value, live_fp: String) -> DriftReport {

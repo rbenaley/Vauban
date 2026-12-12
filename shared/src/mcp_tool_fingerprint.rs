@@ -16,13 +16,13 @@ pub const RESERVED_PREFIX: &str = "__vauban";
 /// instructions fingerprint, and the `tool` value of an instructions drift.
 pub const INSTRUCTIONS_KEY: &str = "__vauban_upstream_instructions";
 
-/// Text shown to the agent (`-32002` `data.message`) and to the session
-/// owner (web sidebar) when an approved tool is quarantined after an
-/// upstream definition change.
 /// Told to the agent (`data.message` of `-32001`) and to the visit owner
 /// (sidebar notice) when an administrator disapproves a tool.
 pub const DISAPPROVED_TOOL_MESSAGE: &str = "This tool was disapproved by an administrator and can no longer be used. Ask an administrator if you need it.";
 
+/// Text shown to the agent (`-32002` `data.message`) and to the session
+/// owner (web sidebar) when an approved tool is quarantined after an
+/// upstream definition change.
 pub const QUARANTINED_TOOL_MESSAGE: &str = "This tool is temporarily unavailable: its definition changed on the upstream server since it was approved. An administrator must review and re-approve it.";
 
 /// BLAKE3 hex over `name \0 description \0 serde_json(inputSchema)`.

@@ -15,8 +15,8 @@ use vauban_web::models::asset::{Asset, AssetType, NewAsset};
 use vauban_web::schema::{assets, email_outbox, users};
 use vauban_web::services::mcp_discover::{
     DiscoveredTool, PendingReason, ToolCatalogStatus, apply_discovered_catalog,
-    apply_discovered_instructions_at, approve_pending_catalog, catalog_from_config,
-    instructions_from_config, pending_digest, tool_constraints_json_for_asset,
+    apply_discovered_instructions_at, approve_all_catalog, approve_all_digest, catalog_from_config,
+    instructions_from_config, tool_constraints_json_for_asset,
 };
 use vauban_web::services::mcp_tool_drift::{DriftReport, USER_NOTICE, handle_drift};
 
@@ -53,7 +53,7 @@ fn approved_config() -> serde_json::Value {
         .with_computed_fingerprint()],
     );
     let cfg = apply_discovered_instructions_at(cfg, Some(INSTRUCTIONS), "2026-10-03T00:00:00Z");
-    approve_pending_catalog(cfg)
+    approve_all_catalog(cfg)
 }
 
 async fn seed_asset(conn: &mut diesel_async::AsyncPgConnection, created_by: i32) -> Asset {
@@ -351,7 +351,7 @@ async fn instructions_drift_goes_pending_without_user_notice_and_pin_follows_app
     assert!(html.contains("data-testid=\"mcp-instructions-diff\""));
     assert!(html.contains("(instructions)"));
 
-    let shown = pending_digest(&config_of(&mut conn, asset.id).await);
+    let shown = approve_all_digest(&config_of(&mut conn, asset.id).await);
     assert!(html.contains(&format!("name=\"shown\" value=\"{shown}\"")));
     let csrf = app.generate_csrf_token();
     app.server

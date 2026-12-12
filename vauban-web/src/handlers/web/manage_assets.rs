@@ -1442,8 +1442,12 @@ pub async fn asset_edit(
         ),
         mcp_tools,
         mcp_instructions,
-        mcp_pending_digest: crate::services::mcp_discover::pending_digest(&asset_connection_config),
-        mcp_pending_count: crate::services::mcp_discover::pending_count(&asset_connection_config),
+        mcp_approve_all_digest: crate::services::mcp_discover::approve_all_digest(
+            &asset_connection_config,
+        ),
+        mcp_approve_all_count: crate::services::mcp_discover::approvable_count(
+            &asset_connection_config,
+        ),
     };
 
     let base = BaseTemplate::new(

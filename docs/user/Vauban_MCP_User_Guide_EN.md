@@ -84,7 +84,7 @@ Vauban always talks to the MCP server in HTTPS, even on `127.0.0.1`, and checks 
 | Header | Value |
 |---|---|
 | `X-Vauban-User-Id` | UUID of the Vauban user who opened the visit (the agent's account). Stable. |
-| `X-Vauban-User-Name` | That user's Vauban username. |
+| `X-Vauban-User-Name` | That user's Vauban username, percent-encoded as UTF-8 (RFC 3986): plain ASCII names are sent as they are, `josé` is sent `jos%C3%A9`. Decode it on the server. |
 | `X-Vauban-Session-Id` | UUID of the visit, the one shown in `/sessions/mcp`. Never the `vbw_…` ticket. |
 
 The tool name is in the request body, so the server can log which agent called which tool. These headers are not signed: the server can trust them as far as it trusts the upstream secret, which only Vauban holds. Vauban never relays a header sent by the agent, so an agent cannot name itself. Tool discovery by an administrator does not send them.
@@ -97,7 +97,7 @@ Asset page → **Edit** → **Discovered tools** panel. Run **Discover tools**. 
 
 | Button | Where | What it does |
 |---|---|---|
-| **Approve all pending (N)** | top of the panel, shown when something waits | Approves every pending tool, and the server instructions if they wait too. Never approves a disapproved tool. |
+| **Approve all (N)** | next to **Discover tools**, shown when something can be approved | Approves every pending and every disapproved tool, and the server instructions if they wait too. Approved tools start **Off** in the access rules. |
 | **Approve** | row of a pending or disapproved tool | Approves that tool, as the page showed it. |
 | **Disapprove** | row of an approved or pending tool | Refuses that tool. |
 
@@ -108,7 +108,10 @@ A **disapproved** tool:
 - leaves running the visits that never had it (their rule left it Off). The message after **Disapprove** says how many visits were closed;
 - a call already running when you click finishes; nothing more goes through that visit, not even a call a human had approved (HITL) or a step of a sealed mission;
 - stays disapproved after a new **Discover tools**, even if the server drops it and offers it again;
-- comes back only through **Approve** on its row, and then starts **Off** in the access rules, like any newly approved tool.
+- shows **no longer served**, with no Approve button, while the last discovery did not see it: it cannot be approved until a discovery sees it again;
+- comes back through **Approve** on its row or **Approve all**, and then starts **Off** in the access rules, like any newly approved tool.
+
+**Approve all** approves what the page showed. If another administrator refuses or changes a tool before you click, nothing is approved and you are asked to review the page again.
 
 Discover fails, and keeps the current catalogue, if the server offers a tool name that is not printable ASCII (spaces, accents, look-alike letters from other alphabets) or two names that differ only by case (`Read_File` and `read_file`). The error names the tools. Ask the server owner to rename them.
 
@@ -119,7 +122,7 @@ Each pending tool says why, next to the badge:
 
 Vauban also catches the change live: if the MCP server changes an approved tool during a session, that tool disappears for the agent, its calls are refused, the tool goes back to pending here, and approvers get a `mcp.tool_definition_drift` mail (the session owner does not). **Approve** pins the new definition; sessions opened after that can use it again.
 
-The panel also shows the MCP server's own **instructions** (the text it sends at `initialize`). They reach the agent only once approved, after the Vauban rules, in a block marked as untrusted. If the server changes them, they are withheld from agents and go back to pending with the same **View change**. **Approve all pending** approves them too.
+The panel also shows the MCP server's own **instructions** (the text it sends at `initialize`). They reach the agent only once approved, after the Vauban rules, in a block marked as untrusted. If the server changes them, they are withheld from agents and go back to pending with the same **View change**. **Approve all** approves them too.
 
 ### 4. Grant access
 
