@@ -17,8 +17,6 @@ ignore = [
     "RUSTSEC-2023-0071",
     # rustls-pemfile archived; migrate to rustls-pki-types later.
     "RUSTSEC-2025-0134",
-    # smartstring via rhai/casbin; archived upstream.
-    "RUSTSEC-2026-0249",
     # atomic-polyfill via ironrdp/sspi (vauban-proxy-rdp).
     "RUSTSEC-2023-0089",
     # 2026-11-10: pin-utils archived (RUSTSEC-2026-0441). async-dnssd 0.5
