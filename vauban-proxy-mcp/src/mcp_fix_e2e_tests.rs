@@ -53,6 +53,7 @@ pub(crate) fn e2e_session(sid: &str, token: &str) -> Session {
         instructions_drift_notified: false,
         transport: "direct".into(),
         require_seal: false,
+        identity: None,
     }
 }
 
@@ -621,44 +622,272 @@ pub(crate) async fn open_session_full(
     require_seal: bool,
     constraints_json: &str,
 ) -> Message {
+    let msg = open_message(
+        port,
+        pin,
+        sid,
+        token,
+        transport,
+        require_seal,
+        constraints_json,
+    );
+    deliver_open(state, tcp, guard, msg).await
+}
+
+/// `McpSessionOpen` as vauban-web builds it for `user-o` on `asset-o`.
+fn open_message(
+    port: u16,
+    pin: Option<String>,
+    sid: String,
+    token: Vec<u8>,
+    transport: &str,
+    require_seal: bool,
+    constraints_json: &str,
+) -> Message {
+    Message::McpSessionOpen {
+        request_id: 1,
+        ipc_version: 1,
+        session_id: sid,
+        asset_id: "asset-o".into(),
+        user_id: "user-o".into(),
+        api_key_id: String::new(),
+        expires_at: String::new(),
+        vbw_hash: *blake3::hash(b"vbw_open").as_bytes(),
+        allowed_tools: Some(vec!["echo".into()]),
+        tool_constraints_json: constraints_json.into(),
+        envelope_max_calls: 100,
+        envelope_window_seconds: 60,
+        envelope_on_exceed: "throttle".into(),
+        upstream_host: "localhost".into(),
+        upstream_port: port,
+        upstream_tls_spki_pin: pin,
+        forward_identity_headers: false,
+        credential_blob: Vec::new(),
+        justification: "e2e open over TLS".into(),
+        max_body_bytes: upstream_http::MAX_UPSTREAM_BODY_BYTES as u64,
+        session_token: token,
+        recording_open_unix: unix_now() as u64,
+        transport: transport.into(),
+        require_seal,
+        user_name: String::new(),
+    }
+}
+
+/// Hand an open to the real handler, with `tcp` as its brokered upstream FD.
+async fn deliver_open(
+    state: &GatewayState,
+    tcp: tokio::net::TcpStream,
+    guard: Arc<AccessGuard>,
+    msg: Message,
+) -> Message {
     use std::os::fd::OwnedFd;
+    let Message::McpSessionOpen { session_id, .. } = &msg else {
+        panic!("expected McpSessionOpen");
+    };
     let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let fd = OwnedFd::from(tcp.into_std().unwrap());
-    pending.lock().await.insert(sid.clone(), fd);
-    handle_mcp_session_open(
-        state,
-        Some(guard),
-        Some(pending),
-        None,
-        Message::McpSessionOpen {
-            request_id: 1,
-            ipc_version: 1,
-            session_id: sid,
-            asset_id: "asset-o".into(),
-            user_id: "user-o".into(),
-            api_key_id: String::new(),
-            expires_at: String::new(),
-            vbw_hash: *blake3::hash(b"vbw_open").as_bytes(),
-            allowed_tools: Some(vec!["echo".into()]),
-            tool_constraints_json: constraints_json.into(),
-            envelope_max_calls: 100,
-            envelope_window_seconds: 60,
-            envelope_on_exceed: "throttle".into(),
-            upstream_host: "localhost".into(),
-            upstream_port: port,
-            upstream_tls_spki_pin: pin,
-            forward_identity_headers: false,
-            credential_blob: Vec::new(),
-            justification: "e2e open over TLS".into(),
-            max_body_bytes: upstream_http::MAX_UPSTREAM_BODY_BYTES as u64,
-            session_token: token,
-            recording_open_unix: unix_now() as u64,
-            transport: transport.into(),
-            require_seal,
-        },
-    )
+    pending.lock().await.insert(session_id.clone(), fd);
+    handle_mcp_session_open(state, Some(guard), Some(pending), None, msg)
+        .await
+        .unwrap()
+}
+
+/// The identity headers one upstream request carried: user id, user name,
+/// visit id.
+pub(crate) fn forwarded(r: &crate::test_upstream::Received) -> [Option<&str>; 3] {
+    [
+        "x-vauban-user-id",
+        "x-vauban-user-name",
+        "x-vauban-session-id",
+    ]
+    .map(|h| r.headers.get(h).map(String::as_str))
+}
+
+/// A visit whose asset forwards identity, opened by `alice`.
+async fn forwarding_session() -> E2e {
+    E2e::start_with(Mode::default(), |s| {
+        s.identity = Some(Arc::new(
+            upstream_http::ForwardedIdentity::new("user-e2e", "alice", &s.session_id).unwrap(),
+        ));
+    })
     .await
-    .unwrap()
+}
+
+/// The asset asks who calls it: every request of the visit names the user
+/// and the visit, beside the unchanged Bearer.
+#[tokio::test]
+async fn e2e_identity_forwarded_on_every_request() {
+    let e = forwarding_session().await;
+    e.rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    e.rpc("tools/list", json!({})).await;
+    let (st, out) = e.call("echo", json!({"msg": "hi"})).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let rx = e.up.received();
+    assert!(rx.len() >= 3, "{}", rx.len());
+    for r in &rx {
+        assert_eq!(
+            forwarded(r),
+            [Some("user-e2e"), Some("alice"), Some(e.sid.as_str())],
+            "{}",
+            r.body
+        );
+        assert_eq!(
+            r.headers.get("authorization").map(String::as_str),
+            Some("Bearer upstream-secret")
+        );
+    }
+}
+
+/// Without the setting the upstream learns nothing about the caller.
+#[tokio::test]
+async fn e2e_identity_not_forwarded_by_default() {
+    let e = E2e::start(Mode::default()).await;
+    e.rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    e.rpc("tools/list", json!({})).await;
+    e.call("echo", json!({"msg": "hi"})).await;
+    let rx = e.up.received();
+    assert!(rx.len() >= 3, "{}", rx.len());
+    for r in &rx {
+        assert!(
+            !r.headers.keys().any(|k| k.starts_with("x-vauban-")),
+            "{:?}",
+            r.headers.keys()
+        );
+    }
+}
+
+/// An agent cannot name itself: identity headers on its own request never
+/// reach the upstream, which sees the visit's caller or nothing.
+#[tokio::test]
+async fn e2e_agent_cannot_forge_forwarded_identity() {
+    for forwarding in [true, false] {
+        let e = if forwarding {
+            forwarding_session().await
+        } else {
+            E2e::start(Mode::default()).await
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", e.token).parse().unwrap(),
+        );
+        for name in [
+            "x-vauban-user-id",
+            "x-vauban-user-name",
+            "x-vauban-session-id",
+        ] {
+            headers.insert(name, "forged".parse().unwrap());
+        }
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let resp = handle_mcp(
+            State(e.state.clone()),
+            headers,
+            Some(direct_ingress()),
+            Json(list),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rx = e.up.received();
+        let expected = if forwarding {
+            [Some("user-e2e"), Some("alice"), Some(e.sid.as_str())]
+        } else {
+            [None, None, None]
+        };
+        assert_eq!(forwarded(&rx[0]), expected);
+    }
+}
+
+/// `McpSessionOpen` for `user_name` on an asset that forwards identity or not.
+async fn open_forwarding(
+    state: &GatewayState,
+    up: &FakeUpstream,
+    sid: &str,
+    forward: bool,
+    name: &str,
+) -> Message {
+    let port = up.addr.port();
+    let mut msg = open_message(
+        port,
+        Some(up.spki_pin.clone()),
+        sid.into(),
+        mint_open_token(sid, port),
+        "direct",
+        false,
+        "{}",
+    );
+    if let Message::McpSessionOpen {
+        forward_identity_headers,
+        user_name,
+        ..
+    } = &mut msg
+    {
+        *forward_identity_headers = forward;
+        *user_name = name.into();
+    }
+    deliver_open(state, up.tcp().await, granting_access_guard(), msg).await
+}
+
+/// On open: an asset that forwards identity freezes the caller on the
+/// visit; without the setting nothing is sent, whatever name web gives.
+#[tokio::test]
+async fn e2e_open_freezes_forwarded_identity() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let dir = std::env::temp_dir().join(format!("mcp-fix-identity-{}", std::process::id()));
+    let rec = crate::mcp_recording::McpRecording::with_storage_base(dir);
+    let state = GatewayState::new(McpAudit::with_recording(rec).attach_blackhole(), None);
+    let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
+    for (sid, forward) in [("s-id-on", true), ("s-id-off", false)] {
+        let Message::McpSessionOpened { success, error, .. } =
+            open_forwarding(&state, &up, sid, forward, "alice").await
+        else {
+            panic!("expected McpSessionOpened");
+        };
+        assert!(success, "{error:?}");
+        let sess = state.lock_inner().sessions[sid].clone_snapshot();
+        post_json_on_brokered_fd(&state, &sess, "tools/list", &list)
+            .await
+            .unwrap();
+    }
+    let rx = up.received();
+    assert_eq!(
+        forwarded(&rx[0]),
+        [Some("user-o"), Some("alice"), Some("s-id-on")]
+    );
+    assert_eq!(forwarded(&rx[1]), [None, None, None]);
+}
+
+/// An asset that forwards identity refuses a visit whose caller cannot be
+/// named in a header: no session, nothing sent upstream.
+#[tokio::test]
+async fn e2e_open_refuses_unforwardable_identity() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let dir = std::env::temp_dir().join(format!("mcp-fix-noidentity-{}", std::process::id()));
+    let rec = crate::mcp_recording::McpRecording::with_storage_base(dir);
+    let state = GatewayState::new(McpAudit::with_recording(rec).attach_blackhole(), None);
+    for (sid, name) in [
+        ("s-id-blank", ""),
+        ("s-id-crlf", "a\r\nX-Evil: 1"),
+        ("s-id-utf8", "zo\u{e9}"),
+    ] {
+        let Message::McpSessionOpened { success, error, .. } =
+            open_forwarding(&state, &up, sid, true, name).await
+        else {
+            panic!("expected McpSessionOpened");
+        };
+        assert!(!success, "{name:?}");
+        let error = error.unwrap();
+        assert!(
+            error.starts_with("Identity cannot be forwarded: user name"),
+            "{error}"
+        );
+    }
+    assert!(state.lock_inner().sessions.is_empty());
+    assert!(
+        up.received().is_empty(),
+        "no request may reach the upstream"
+    );
 }
 
 /// On open: the session upstream is pinned TLS (https URL), and

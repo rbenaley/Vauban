@@ -108,6 +108,12 @@ const ROUTES: &[Route] = &[
         src: MCP_DISCOVER,
         perm: "assets_manage",
     },
+    Route {
+        path: "/assets/manage/{U}/disapprove-mcp-tool",
+        handler: "disapprove_mcp_tool_web",
+        src: MCP_DISCOVER,
+        perm: "assets_manage",
+    },
 ];
 
 fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {

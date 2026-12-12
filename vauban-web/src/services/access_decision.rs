@@ -38,10 +38,14 @@ pub fn mint_decision_id() -> String {
 /// Operator-facing label for a stored `termination_reason` code.
 #[must_use]
 pub fn reason_label(reason: &str) -> &'static str {
-    if reason == shared::access_rule_revoke::REASON
-        || shared::access_rule_revoke::client_message(reason).is_some()
-    {
-        return "Session closed because an access rule was changed. Open a new session to continue.";
+    match shared::access_rule_revoke::reason_code(reason) {
+        Some(shared::access_rule_revoke::TOOL_DISAPPROVED) => {
+            return "Session closed because an administrator disapproved one of its tools. Open a new session to continue.";
+        }
+        Some(_) => {
+            return "Session closed because an access rule was changed. Open a new session to continue.";
+        }
+        None => {}
     }
     match reason {
         "user_terminated" => "Ended by an administrator or API call",
@@ -243,6 +247,12 @@ mod tests {
         assert!(
             reason_label(&shared::access_rule_revoke::sentence("Night shift"))
                 .contains("Open a new session")
+        );
+        let tool = shared::access_rule_revoke::tool_disapproved_sentence("purge", "ops");
+        assert!(reason_label(&tool).contains("disapproved one of its tools"));
+        assert!(
+            reason_label(shared::access_rule_revoke::TOOL_DISAPPROVED)
+                .contains("disapproved one of its tools")
         );
     }
 }

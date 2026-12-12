@@ -214,3 +214,80 @@ async fn session_jsonl_and_meta_fields_are_frozen() {
     );
     assert_eq!(meta["equivalence_verified"], true);
 }
+
+/// What an agent reads when an administrator takes a tool or a rule away.
+/// Agents and lab clients branch on `data.reason` and show `message` to
+/// the human, so the literal strings are frozen here, not the constants.
+#[tokio::test]
+async fn closing_reasons_and_sentences_are_frozen() {
+    let cases = [
+        (
+            shared::access_rule_revoke::wire_reason("ops rule"),
+            "access_rule_changed",
+            "Session closed because the access rule \"ops rule\" was changed. Open a new session to continue.",
+        ),
+        (
+            shared::access_rule_revoke::tool_disapproved_wire_reason("delete_task", "mcp ops"),
+            "tool_disapproved",
+            "Session closed because the tool \"delete_task\" was disapproved on \"mcp ops\". Open a new session to continue.",
+        ),
+    ];
+    for (wire, code, sentence) in cases {
+        let e = E2e::start(Mode::default()).await;
+        handle_mcp_session_terminate(
+            &e.state,
+            Message::McpSessionTerminate {
+                request_id: 1,
+                session_id: e.sid.clone(),
+                reason: wire,
+            },
+        );
+        let (_, out) = e.call("echo", json!({"msg": "after"})).await;
+        assert_eq!(out["error"]["code"], -32004, "{out}");
+        assert_eq!(out["error"]["message"], sentence, "{out}");
+        assert_eq!(out["error"]["data"]["reason"], code, "{out}");
+    }
+}
+
+/// The catalogue statuses web sends in `tool_constraints`, and the
+/// code, token and sentence (`data.message`) an agent gets for each refused one.
+#[tokio::test]
+async fn refused_tool_statuses_and_messages_are_frozen() {
+    let cases = [
+        (
+            "pending",
+            -32002,
+            "tool_pending_or_drift",
+            "This tool is waiting for administrator approval before it can be used.",
+        ),
+        (
+            "tombstone",
+            -32002,
+            "tool_pending_or_drift",
+            "This tool is no longer offered by the upstream server.",
+        ),
+        (
+            "disapproved",
+            -32001,
+            "tool_not_allowed",
+            "This tool was disapproved by an administrator and can no longer be used. Ask an administrator if you need it.",
+        ),
+    ];
+    for (status, code, token, message) in cases {
+        let constraints = tool_constraints::parse_constraints_json(&format!(
+            r#"{{"delete_task":{{"status":"{status}"}}}}"#
+        ))
+        .unwrap();
+        let e = E2e::start_with(Mode::default(), |s| {
+            s.allowed_tools = Some(vec!["echo".into()]);
+            s.tool_constraints = constraints;
+        })
+        .await;
+        let (_, out) = e.call("delete_task", json!({"id": 1})).await;
+        assert_eq!(out["error"]["code"], code, "{status}: {out}");
+        assert_eq!(out["error"]["message"], token, "{out}");
+        assert_eq!(e.up.tool_calls(), 0, "{status} reached the upstream");
+        assert_eq!(out["error"]["data"]["status"], status, "{out}");
+        assert_eq!(out["error"]["data"]["message"], message, "{out}");
+    }
+}

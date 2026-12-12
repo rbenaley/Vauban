@@ -164,6 +164,73 @@ pub async fn revoke_sessions_for_rule_change(
     Ok(ended)
 }
 
+/// Open MCP visits on `asset` that are granted `tool` right now: the
+/// visits an administrator's Disapprove takes a grant from. Read before
+/// the catalogue is written, while the tool still counts. A visit whose
+/// grant cannot be read is kept in the list (fail closed): ending it is
+/// safe, leaving it running with a refused tool is not.
+pub async fn visits_granted_tool(
+    state: &AppState,
+    asset: &crate::models::asset::Asset,
+    tool: &str,
+) -> AppResult<Vec<ProxySession>> {
+    use crate::schema::{proxy_sessions, users};
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| crate::error::AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let open: Vec<(ProxySession, uuid::Uuid)> = proxy_sessions::table
+        .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
+        .filter(proxy_sessions::asset_id.eq(asset.id))
+        .filter(proxy_sessions::session_type.eq(crate::models::session::SessionType::Mcp.as_str()))
+        .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
+        .select((proxy_sessions::all_columns, users::uuid))
+        .load(&mut conn)
+        .await
+        .map_err(crate::error::AppError::Database)?;
+    drop(conn);
+    let mut granted = Vec::new();
+    for (session, user_uuid) in open {
+        let has_it = state
+            .access_client
+            .compute_mcp_effective_tools(&user_uuid.to_string(), &asset.uuid.to_string())
+            .await
+            .map_or(true, |tools| tools.iter().any(|t| t == tool));
+        if has_it {
+            granted.push(session);
+        }
+    }
+    Ok(granted)
+}
+
+/// End `visits` because `tool` was disapproved on `asset_name`, and tell
+/// proxy-mcp why. Returns the visits that were ended.
+pub async fn revoke_sessions_for_tool_disapproval(
+    state: &AppState,
+    visits: &[ProxySession],
+    tool: &str,
+    asset_name: &str,
+) -> Vec<ProxySession> {
+    let reason = shared::access_rule_revoke::tool_disapproved_wire_reason(tool, asset_name);
+    let mut ended = Vec::new();
+    for session in visits {
+        match terminate_live_session(state, session, &reason).await {
+            Ok(_) => ended.push(session.clone()),
+            Err(e) => tracing::warn!(
+                session_uuid = %session.uuid,
+                tool,
+                error = %e,
+                "tool disapproval: failed to end an open visit"
+            ),
+        }
+    }
+    if !ended.is_empty() {
+        broadcast_session_list_updates(state).await;
+    }
+    ended
+}
+
 fn scopes_of(cohorts: &[RuleCohort]) -> Vec<RuleScope> {
     let virtual_id = crate::services::virtual_group::virtual_asset_group_id();
     let virtual_ready = virtual_id != crate::services::virtual_group::UNINITIALIZED_VIRTUAL_ID;

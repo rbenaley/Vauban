@@ -39,6 +39,41 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
 const ACCEPT_MCP: HeaderValue = HeaderValue::from_static("application/json, text/event-stream");
 const JSON: HeaderValue = HeaderValue::from_static("application/json");
+const VAUBAN_USER_ID: HeaderName = HeaderName::from_static("x-vauban-user-id");
+const VAUBAN_USER_NAME: HeaderName = HeaderName::from_static("x-vauban-user-name");
+const VAUBAN_SESSION_ID: HeaderName = HeaderName::from_static("x-vauban-session-id");
+
+/// Who is behind a visit, told to an upstream whose asset asks for it:
+/// the Vauban user (UUID and username) and the visit UUID. Never the
+/// visit ticket. Not signed: the upstream trusts it as far as the Bearer
+/// sent with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedIdentity {
+    user_id: HeaderValue,
+    user_name: HeaderValue,
+    session_id: HeaderValue,
+}
+
+impl ForwardedIdentity {
+    /// Refuses a value that is blank or is not printable ASCII, so the
+    /// visit is refused at open and no call leaves without its caller.
+    pub fn new(user_id: &str, user_name: &str, session_id: &str) -> Result<Self, String> {
+        let value = |what: &str, raw: &str| {
+            if raw.trim().is_empty() {
+                return Err(format!("{what} is empty"));
+            }
+            match HeaderValue::from_str(raw) {
+                Ok(v) if raw.bytes().all(|b| b.is_ascii_graphic() || b == b' ') => Ok(v),
+                _ => Err(format!("{what} cannot be sent in a header")),
+            }
+        };
+        Ok(Self {
+            user_id: value("user id", user_id)?,
+            user_name: value("user name", user_name)?,
+            session_id: value("session id", session_id)?,
+        })
+    }
+}
 
 /// Per-method upstream deadlines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +222,17 @@ impl Upstream {
         body: &Value,
         timeout: Duration,
     ) -> Result<(u16, Value), UpstreamError> {
+        self.post_as(bearer, None, body, timeout).await
+    }
+
+    /// [`Self::post`], telling the upstream who is behind the visit.
+    pub async fn post_as(
+        &self,
+        bearer: Option<&str>,
+        identity: Option<&ForwardedIdentity>,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<(u16, Value), UpstreamError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut conn = tokio::time::timeout_at(deadline, self.conn.lock())
             .await
@@ -196,7 +242,7 @@ impl Upstream {
                 "connection poisoned by an earlier timeout".into(),
             ));
         }
-        let req = self.request(bearer, body)?;
+        let req = self.request(bearer, identity, body)?;
         match tokio::time::timeout_at(deadline, self.exchange(&mut conn, req, body.get("id"))).await
         {
             Ok(r) => r,
@@ -210,6 +256,7 @@ impl Upstream {
     fn request(
         &self,
         bearer: Option<&str>,
+        identity: Option<&ForwardedIdentity>,
         body: &Value,
     ) -> Result<Request<Full<Bytes>>, UpstreamError> {
         let mut req = Request::new(Full::new(Bytes::from(body.to_string())));
@@ -228,6 +275,11 @@ impl Upstream {
             })?;
             v.set_sensitive(true);
             h.insert(AUTHORIZATION, v);
+        }
+        if let Some(who) = identity {
+            h.insert(VAUBAN_USER_ID, who.user_id.clone());
+            h.insert(VAUBAN_USER_NAME, who.user_name.clone());
+            h.insert(VAUBAN_SESSION_ID, who.session_id.clone());
         }
         Ok(req)
     }
@@ -575,6 +627,67 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, UpstreamError::Protocol(m) if m.contains("bearer")));
+    }
+
+    #[tokio::test]
+    async fn forwarded_identity_is_sent_only_when_given() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            for _ in 0..2 {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap();
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                s.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+        let who = ForwardedIdentity::new("u-1", "alice", "s-1").unwrap();
+        up.post_as(Some("s3cret"), Some(&who), &rpc(1), DEFAULT_TIMEOUT)
+            .await
+            .unwrap();
+        up.post(Some("s3cret"), &rpc(2), DEFAULT_TIMEOUT)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen[0].contains("x-vauban-user-id: u-1\r\n"), "{}", seen[0]);
+        assert!(seen[0].contains("x-vauban-user-name: alice\r\n"));
+        assert!(seen[0].contains("x-vauban-session-id: s-1\r\n"));
+        assert!(seen[0].contains("authorization: bearer s3cret"));
+        assert!(seen[1].contains("authorization: bearer s3cret"));
+        assert!(!seen[1].contains("x-vauban-"), "{}", seen[1]);
+    }
+
+    #[test]
+    fn forwarded_identity_refuses_blank_and_unprintable_values() {
+        assert!(ForwardedIdentity::new("u", "first last", "s").is_ok());
+        for (user_id, user_name, session_id, why) in [
+            ("", "alice", "s", "user id is empty"),
+            ("u", "  ", "s", "user name is empty"),
+            ("u", "alice", "", "session id is empty"),
+            (
+                "u",
+                "a\r\nX-Evil: 1",
+                "s",
+                "user name cannot be sent in a header",
+            ),
+            ("u", "zo\u{e9}", "s", "user name cannot be sent in a header"),
+            ("u\t1", "alice", "s", "user id cannot be sent in a header"),
+        ] {
+            assert_eq!(
+                ForwardedIdentity::new(user_id, user_name, session_id).unwrap_err(),
+                why
+            );
+        }
     }
 
     #[tokio::test]

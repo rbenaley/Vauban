@@ -52,3 +52,34 @@ stays false.
 2. Pass: the supervisor restarts the linked group `{web, proxy_ssh, proxy_rdp, proxy_mcp}` and the pipes come back.
 3. `vauban-proxy-mcp` does not link `reqwest`. `bash vauban-proxy-mcp/scripts/check_mcp_no_lab_escape.sh` is clean.
 4. A `TcpConnect` aimed at the proxy's own listen port is refused.
+
+## D -- taking access away ends open visits
+
+Setup: two MCP assets, `ops` with tools `list_tasks` and `delete_task`,
+and `other` with `list_tasks`. User U1 is in a group whose rule allows
+both tools on `ops`. User U2 is in another group whose rule allows only
+`list_tasks` on `ops` (`delete_task` Off). U3 has a visit on `other`.
+Each user opens a visit (A, steps 2 to 4) and calls `list_tasks` once.
+
+1. Access-rule change: edit U1's rule (any field) and save.
+   Pass: within a second U1's next call gets `-32004`,
+   `data.reason` `access_rule_changed`, message
+   `Session closed because the access rule "<rule>" was changed. Open a new session to continue.`
+   U2's and U3's visits still answer.
+2. Disapprove: U1 opens a new visit. On `ops`, in the tool catalogue,
+   click **Disapprove** on `delete_task`.
+   Pass: the flash reads `MCP tool disapproved. 1 open session(s) that used it were closed.`;
+   within a second U1's next call gets `-32004`, `data.reason`
+   `tool_disapproved`, message
+   `Session closed because the tool "delete_task" was disapproved on "ops". Open a new session to continue.`;
+   U1 sees the same sentence in the sidebar; `/sessions/mcp` shows the
+   visit terminated with a `D-` decision U1 can contest from My Requests.
+3. Pass: U2's visit (rule had `delete_task` Off) and U3's visit (other
+   asset) still answer; neither user gets a notice.
+4. U1 opens a new visit. Pass: `tools/list` has no `delete_task`; a
+   `tools/call` on it gets `-32001` `tool_not_allowed` with
+   `data.status` `disapproved`, and the upstream log shows no call.
+   U1's rule shows no `delete_task` mode.
+5. **Approve all pending** is hidden or does not count `delete_task`.
+   Click **Approve** on the `delete_task` row. Pass: it is `approved`
+   again and Off in U1's rule until an administrator sets it.

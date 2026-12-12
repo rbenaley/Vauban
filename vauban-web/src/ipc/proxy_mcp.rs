@@ -81,6 +81,9 @@ pub struct McpSessionOpenRequest {
     pub transport: String,
     /// When true the leaf refuses a `tools/call` outside a sealed mandate.
     pub require_seal: bool,
+    /// Vauban username of `user_id`, told to an upstream whose asset
+    /// forwards identity.
+    pub user_name: String,
 }
 
 /// Response from opening an MCP session.
@@ -245,6 +248,7 @@ impl ProxyMcpClient {
             recording_open_unix: request.recording_open_unix,
             transport: request.transport,
             require_seal: request.require_seal,
+            user_name: request.user_name,
         };
 
         self.core
@@ -755,6 +759,7 @@ mod tests {
             recording_open_unix: 1_700_000_000,
             transport: "direct".to_string(),
             require_seal: false,
+            user_name: "alice".to_string(),
         };
         let c = r.clone();
         assert_eq!(c.session_id, r.session_id);

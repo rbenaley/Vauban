@@ -3642,6 +3642,9 @@ pub enum Message {
         require_seal: bool,
         /// Visit-start unix seconds; proxy YYYY/MM recording dir (not `now()`).
         recording_open_unix: u64,
+        /// Vauban username of `user_id`. Sent upstream with the user and
+        /// visit UUIDs when `forward_identity_headers` is set.
+        user_name: String,
     },
     McpSessionOpened {
         request_id: u64,
@@ -6097,6 +6100,7 @@ mod tests {
             recording_open_unix: 1_700_000_000,
             transport: "direct".into(),
             require_seal: true,
+            user_name: "alice".into(),
         };
         assert_eq!(open.request_id(), Some(9));
         let decoded: Message = deserialize(&serialize(&open));

@@ -126,6 +126,7 @@ pub mod mcp_rule_prune_invariants_test;
 pub mod mcp_security_fixes_e2e_test;
 pub mod mcp_session_control_e2e_test;
 pub mod mcp_session_ttl_e2e_test;
+pub mod mcp_tool_disapprove_e2e_test;
 pub mod mcp_tunnel_spki_page_test;
 pub mod mfa_audit_critical_pins_test;
 pub mod mfa_setup_vau008_test;

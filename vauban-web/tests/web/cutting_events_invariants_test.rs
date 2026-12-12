@@ -11,13 +11,14 @@
 use std::path::{Path, PathBuf};
 
 /// Shared seams that end or tighten live sessions in DB **and** proxy.
-const SEAMS: [&str; 9] = [
+const SEAMS: [&str; 10] = [
     "terminate_live_session",
     "api::sessions::terminate_session(",
     "terminate_open_sessions_on_asset",
     "end_visits_on_reconfigured_asset",
     "notify_policy_changed",
     "revoke_sessions_for_rule_change",
+    "revoke_sessions_for_tool_disapproval",
     "deactivate_user(",
     "after_api_key_invalidated(",
     "cascade_terminate_grant_sessions(",
@@ -26,6 +27,11 @@ const SEAMS: [&str; 9] = [
 /// The single list of events that take access away: (source file under
 /// `src/`, function, what it removes).
 const CUTTING_EVENTS: &[(&str, &str, &str)] = &[
+    (
+        "handlers/web/mcp_discover.rs",
+        "disapprove_mcp_tool_web",
+        "disapproving an MCP tool (its visits end)",
+    ),
     (
         "handlers/web/users.rs",
         "update_user_web",

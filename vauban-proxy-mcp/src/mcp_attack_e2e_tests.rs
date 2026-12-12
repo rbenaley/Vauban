@@ -630,3 +630,175 @@ async fn attack_call_after_revocation_is_rejected() {
         "a revoked token reaches nothing"
     );
 }
+
+/// An administrator disapproved `delete_task`: web leaves it out of the
+/// allow-list and sends it with its status only. The agent no longer
+/// sees it, and a call is refused as outside the allow-list (-32001),
+/// not as "waiting for approval": nothing reaches the upstream.
+#[tokio::test]
+async fn attack_call_to_a_disapproved_tool_is_rejected() {
+    let constraints =
+        tool_constraints::parse_constraints_json(r#"{"delete_task":{"status":"disapproved"}}"#)
+            .expect("web's shape for a refused tool parses");
+    assert_eq!(
+        constraints["delete_task"].status.as_deref(),
+        Some("disapproved")
+    );
+    let e = E2e::start_with(Mode::default(), |s| {
+        s.allowed_tools = Some(vec!["echo".into()]);
+        s.tool_constraints = constraints;
+    })
+    .await;
+
+    let (_, list) = e.rpc("tools/list", json!({})).await;
+    assert!(!list.to_string().contains("delete_task"), "{list}");
+
+    let (_, out) = e.call("delete_task", json!({"id": 1})).await;
+    assert_eq!(out["error"]["code"], rpc_codes::TOOL_NOT_ALLOWED, "{out}");
+    assert_eq!(out["error"]["message"], "tool_not_allowed", "{out}");
+    assert_eq!(
+        out["error"]["data"]["message"],
+        tool_drift::DISAPPROVED_MESSAGE,
+        "the agent can tell the human why: {out}"
+    );
+    assert_eq!(e.up.tool_calls(), 0);
+
+    let (_, ok) = e.call("echo", json!({"text": "hi"})).await;
+    assert!(
+        ok.get("result").is_some(),
+        "the other tool still works: {ok}"
+    );
+}
+
+/// Web's `McpSessionUpdate` after an administrator disapproves `refused`:
+/// the allow-list without it, the tool sent with its status only.
+async fn disapprove_live(e: &E2e, keep: &[&str], refused: &str) {
+    let (max, window) = {
+        let g = e.state.lock_inner();
+        let s = &g.sessions[&e.sid];
+        (s.envelope_max, s.envelope_window)
+    };
+    handle_mcp_session_update(
+        &e.state,
+        Message::McpSessionUpdate {
+            request_id: 7,
+            session_id: e.sid.clone(),
+            allowed_tools: Some(keep.iter().map(|t| (*t).to_string()).collect()),
+            tool_constraints_json: json!({ refused: {"status": "disapproved"} }).to_string(),
+            envelope_max_calls: max,
+            envelope_window_seconds: window,
+            envelope_on_exceed: String::new(),
+            expires_at: None,
+        },
+    )
+    .await;
+}
+
+/// A call already sent upstream when the tool is disapproved finishes:
+/// it passed every gate before the update. The next call is refused and
+/// reaches nothing.
+#[tokio::test]
+async fn attack_disapproval_during_a_call_refuses_the_next_one() {
+    let e = E2e::start(Mode {
+        call_delay: Some(Duration::from_millis(600)),
+        ..Mode::default()
+    })
+    .await;
+    let (in_flight, ()) = tokio::join!(e.call("echo", json!({"msg": "slow"})), async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        disapprove_live(&e, &["delete_task"], "echo").await;
+    });
+    assert!(in_flight.1.get("result").is_some(), "{}", in_flight.1);
+    assert_eq!(e.up.tool_calls(), 1);
+
+    let (_, out) = e.call("echo", json!({"msg": "after"})).await;
+    assert_eq!(out["error"]["code"], rpc_codes::TOOL_NOT_ALLOWED, "{out}");
+    assert_eq!(
+        out["error"]["data"]["message"],
+        tool_drift::DISAPPROVED_MESSAGE,
+        "a live update carries the reason too: {out}"
+    );
+    assert_eq!(e.up.tool_calls(), 1, "the refused call reaches nothing");
+}
+
+/// A HITL call waiting for a human, then the tool is disapproved: even
+/// approved afterwards, the retry is refused and reaches nothing.
+#[tokio::test]
+async fn attack_disapproval_beats_a_pending_hitl_approval() {
+    let mut e = hitl_session(false).await;
+    let pid = first_hitl_call(&mut e, json!({"msg": "wait"})).await;
+    disapprove_live(&e, &["delete_task"], "echo").await;
+    decide(&e, &pid, "approve", "admin-e2e").await;
+
+    let (_, out) = e.call("echo", json!({"msg": "wait"})).await;
+    assert_eq!(out["error"]["code"], rpc_codes::TOOL_NOT_ALLOWED, "{out}");
+    let (_, out) = e
+        .rpc(
+            "tools/call",
+            json!({"name": "echo", "arguments": {"msg": "wait"},
+                   "_meta": {"vauban": {"pending_id": pid}}}),
+        )
+        .await;
+    assert_eq!(out["error"]["code"], rpc_codes::TOOL_NOT_ALLOWED, "{out}");
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// A sealed mission whose next step uses a tool disapproved mid-mission:
+/// the step is refused and reaches nothing, the approval does not carry it.
+#[tokio::test]
+async fn attack_disapproval_stops_the_rest_of_a_sealed_mission() {
+    let mut e = hitl_session(true).await;
+    let vauban = json!({
+        "story": {
+            "summary": "Echo a message then delete a lab task.",
+            "context": "Local MCP lab asset used for disapproval tests.",
+            "objective": "Prove a refused tool cannot run as a sealed step.",
+            "risks": "Approve allows these two steps only, while approved."
+        },
+        "contract": {
+            "approval": "mission",
+            "edges": [],
+            "steps": [
+                {"step_id": "1", "intent": "Echo the sealed message", "operation": "echo",
+                 "mode": "literal", "arguments": {"msg": "seal-ok"}},
+                {"step_id": "2", "intent": "Delete the lab task", "operation": "delete_task",
+                 "mode": "literal", "arguments": {"id": "t1"}}
+            ]
+        }
+    });
+    let pid = first_hitl_call(&mut e, json!({"msg": "seal-ok", "vauban": vauban})).await;
+    decide(&e, &pid, "approve", "admin-e2e").await;
+    let (_, out) = e.call("echo", json!({"msg": "seal-ok"})).await;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(e.up.tool_calls(), 1);
+
+    disapprove_live(&e, &["echo"], "delete_task").await;
+    let (_, out) = e.call("delete_task", json!({"id": "t1"})).await;
+    assert_eq!(out["error"]["code"], rpc_codes::TOOL_NOT_ALLOWED, "{out}");
+    assert_eq!(e.up.tool_calls(), 1, "the sealed step reaches nothing");
+}
+
+/// Web ends the visit because a tool it held was disapproved: the next
+/// call gets `-32004` with the sentence that names the tool, and
+/// `data.reason` says `tool_disapproved`. Nothing reaches the upstream.
+#[tokio::test]
+async fn attack_call_after_a_tool_disapproval_gets_the_closing_sentence() {
+    let e = E2e::start(Mode::default()).await;
+    handle_mcp_session_terminate(
+        &e.state,
+        Message::McpSessionTerminate {
+            request_id: 9,
+            session_id: e.sid.clone(),
+            reason: shared::access_rule_revoke::tool_disapproved_wire_reason("echo", "ops"),
+        },
+    );
+    let (_, out) = e.call("echo", json!({"msg": "after"})).await;
+    assert_eq!(out["error"]["code"], rpc_codes::SESSION_TERMINATED, "{out}");
+    assert_eq!(
+        out["error"]["message"],
+        shared::access_rule_revoke::tool_disapproved_sentence("echo", "ops"),
+        "{out}"
+    );
+    assert_eq!(out["error"]["data"]["reason"], "tool_disapproved", "{out}");
+    assert_eq!(e.up.tool_calls(), 0);
+}

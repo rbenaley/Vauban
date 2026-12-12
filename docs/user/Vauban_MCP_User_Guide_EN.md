@@ -79,11 +79,36 @@ flowchart TD
 
 Vauban always talks to the MCP server in HTTPS, even on `127.0.0.1`, and checks the server key against the pin (`SHA256:<base64>` of the SubjectPublicKeyInfo). Without a pin, discover and sessions are refused.
 
+**Forward identity** (off by default) tells the MCP server who is behind each visit. When it is on, every request Vauban sends for a visit carries three headers beside the upstream secret:
+
+| Header | Value |
+|---|---|
+| `X-Vauban-User-Id` | UUID of the Vauban user who opened the visit (the agent's account). Stable. |
+| `X-Vauban-User-Name` | That user's Vauban username. |
+| `X-Vauban-Session-Id` | UUID of the visit, the one shown in `/sessions/mcp`. Never the `vbw_…` ticket. |
+
+The tool name is in the request body, so the server can log which agent called which tool. These headers are not signed: the server can trust them as far as it trusts the upstream secret, which only Vauban holds. Vauban never relays a header sent by the agent, so an agent cannot name itself. Tool discovery by an administrator does not send them.
+
 On a packaged FreeBSD install, MCP is **off by default**. Set `[mcp].enabled = true` and restart, or the proxy does not start.
 
 ### 2–3. Discover and approve tools
 
 Asset page → **Edit** → **Discovered tools** panel. Run **Discover tools**. New or changed tools appear as **pending**. Approve the ones you accept. An unapproved tool can never be called, whatever the access rules say.
+
+| Button | Where | What it does |
+|---|---|---|
+| **Approve all pending (N)** | top of the panel, shown when something waits | Approves every pending tool, and the server instructions if they wait too. Never approves a disapproved tool. |
+| **Approve** | row of a pending or disapproved tool | Approves that tool, as the page showed it. |
+| **Disapprove** | row of an approved or pending tool | Refuses that tool. |
+
+A **disapproved** tool:
+
+- leaves the access rules at once: its mode (Allow, HITL, Require plan) is erased;
+- ends, at once, every open agent visit that was granted it, like a change to its access rule. The agent receives *Session closed because the tool "…" was disapproved on "…". Open a new session to continue.* and the visit owner sees the same sentence in the sidebar. The visit gets a contestable decision `D-…`. A new visit is opened without the tool;
+- leaves running the visits that never had it (their rule left it Off). The message after **Disapprove** says how many visits were closed;
+- a call already running when you click finishes; nothing more goes through that visit, not even a call a human had approved (HITL) or a step of a sealed mission;
+- stays disapproved after a new **Discover tools**, even if the server drops it and offers it again;
+- comes back only through **Approve** on its row, and then starts **Off** in the access rules, like any newly approved tool.
 
 Discover fails, and keeps the current catalogue, if the server offers a tool name that is not printable ASCII (spaces, accents, look-alike letters from other alphabets) or two names that differ only by case (`Read_File` and `read_file`). The error names the tools. Ask the server owner to rename them.
 
@@ -94,7 +119,7 @@ Each pending tool says why, next to the badge:
 
 Vauban also catches the change live: if the MCP server changes an approved tool during a session, that tool disappears for the agent, its calls are refused, the tool goes back to pending here, and approvers get a `mcp.tool_definition_drift` mail (the session owner does not). **Approve** pins the new definition; sessions opened after that can use it again.
 
-The panel also shows the MCP server's own **instructions** (the text it sends at `initialize`). They reach the agent only once approved, after the Vauban rules, in a block marked as untrusted. If the server changes them, they are withheld from agents and go back to pending with the same **View change**. Approve pending approves them too.
+The panel also shows the MCP server's own **instructions** (the text it sends at `initialize`). They reach the agent only once approved, after the Vauban rules, in a block marked as untrusted. If the server changes them, they are withheld from agents and go back to pending with the same **View change**. **Approve all pending** approves them too.
 
 ### 4. Grant access
 
@@ -272,7 +297,9 @@ them in memory, so it would keep talking to the old server. Vauban
 therefore ends every open visit on the asset as soon as you save a new
 pin, host, port or transport. This is on purpose: after a key
 compromise, an old visit must not keep talking to a server you no longer
-trust. Agents simply open a new visit. Renaming the asset or editing its
+trust. Agents simply open a new visit. Turning **Forward identity** on
+or off ends the open visits for the same reason: a visit decided at its
+start whether it names its caller. Renaming the asset or editing its
 description ends nothing.
 
 **Deleting or narrowing an access rule.** As soon as you save, Vauban

@@ -26,6 +26,9 @@ pub enum ToolCatalogStatus {
     #[default]
     Pending,
     Tombstone,
+    /// Refused by an administrator. Kept across discoveries, never taken
+    /// by "Approve all pending": only an Approve that names it lifts it.
+    Disapproved,
 }
 
 impl ToolCatalogStatus {
@@ -34,6 +37,7 @@ impl ToolCatalogStatus {
             Self::Approved => "approved",
             Self::Pending => "pending",
             Self::Tombstone => "tombstone",
+            Self::Disapproved => "disapproved",
         }
     }
 }
@@ -423,6 +427,12 @@ pub fn tool_constraints_json_for_session_extra(
     let mut map = serde_json::Map::new();
     for t in tools {
         let status = t.status_or_legacy_approved();
+        if status == ToolCatalogStatus::Disapproved {
+            // Status only: the proxy refuses it like any tool outside the
+            // allow-list (-32001), with no schema or flag to act on.
+            map.insert(t.name.clone(), json!({ "status": "disapproved" }));
+            continue;
+        }
         if status == ToolCatalogStatus::Tombstone {
             // Still record tombstones so tools/call can return -32002.
             map.insert(
@@ -652,6 +662,7 @@ pub fn approved_tool_names(tools: &[DiscoveredTool]) -> Vec<String> {
 ///   (`definition_changed`, previous version kept for review)
 /// - Still present + was `pending` → stay `pending`
 /// - Was `tombstone` and reappears → `pending` (`new_tool`)
+/// - Was `disapproved` → stays `disapproved`, present or not
 /// - Missing from upstream → `tombstone`
 ///
 /// `allowed_tools` is rewritten to **approved** names only.
@@ -704,6 +715,11 @@ pub fn apply_discovered_catalog_at(
                         next.pending_reason = Some(PendingReason::NewTool);
                         next.drift_detected_at = Some(now.to_string());
                     }
+                    // A refusal survives discovery; the definition shown
+                    // is refreshed so a later Approve pins what is served.
+                    ToolCatalogStatus::Disapproved => {
+                        next.status = Some(ToolCatalogStatus::Disapproved);
+                    }
                 }
             }
             None => {
@@ -715,7 +731,10 @@ pub fn apply_discovered_catalog_at(
     }
 
     for (name, prev) in by_name.clone() {
-        if !discovered_names.contains(&name) {
+        // A server that drops then re-offers a tool must not erase a refusal.
+        if !discovered_names.contains(&name)
+            && prev.status_or_legacy_approved() != ToolCatalogStatus::Disapproved
+        {
             let mut t = DiscoveredTool {
                 status: Some(ToolCatalogStatus::Tombstone),
                 ..prev
@@ -758,8 +777,8 @@ pub fn approve_pending_catalog(mut config: Value) -> Value {
     store_catalog(config, catalog)
 }
 
-/// Approve one pending tool, or the upstream instructions for
-/// [`INSTRUCTIONS_KEY`]. A tombstone is not approved: the upstream no
+/// Approve one pending or disapproved tool, or the upstream instructions
+/// for [`INSTRUCTIONS_KEY`]. A tombstone is not approved: the upstream no
 /// longer serves that tool, and only a discovery brings it back, as
 /// pending.
 pub fn approve_tool_in_catalog(mut config: Value, tool_name: &str) -> Value {
@@ -769,11 +788,51 @@ pub fn approve_tool_in_catalog(mut config: Value, tool_name: &str) -> Value {
     }
     let mut catalog = catalog_from_config(&config);
     for t in &mut catalog {
-        if t.name == tool_name && t.status_or_legacy_approved() == ToolCatalogStatus::Pending {
+        if t.name == tool_name && approvable_by_name(t.status_or_legacy_approved()) {
             approve_tool(t);
         }
     }
     store_catalog(config, catalog)
+}
+
+/// Statuses an Approve that names the tool may lift.
+fn approvable_by_name(status: ToolCatalogStatus) -> bool {
+    matches!(
+        status,
+        ToolCatalogStatus::Pending | ToolCatalogStatus::Disapproved
+    )
+}
+
+/// Refuse one approved or pending tool: it leaves `allowed_tools` and
+/// stays refused until an Approve names it. `None` when nothing changes
+/// (unknown name, tombstone, already disapproved).
+pub fn disapprove_tool_in_catalog(config: Value, tool_name: &str) -> Option<Value> {
+    let mut catalog = catalog_from_config(&config);
+    let t = catalog.iter_mut().find(|t| t.name == tool_name)?;
+    if !matches!(
+        t.status_or_legacy_approved(),
+        ToolCatalogStatus::Approved | ToolCatalogStatus::Pending
+    ) {
+        return None;
+    }
+    t.status = Some(ToolCatalogStatus::Disapproved);
+    if t.schema_fingerprint.is_none() {
+        t.schema_fingerprint = Some(t.fingerprint());
+    }
+    t.clear_pending_reason();
+    Some(store_catalog(config, catalog))
+}
+
+/// Items "Approve all pending" would approve: the pending tools, plus
+/// the upstream instructions when they wait for approval.
+pub fn pending_count(config: &Value) -> usize {
+    let tools = catalog_from_config(config)
+        .iter()
+        .filter(|t| t.status_or_legacy_approved() == ToolCatalogStatus::Pending)
+        .count();
+    let instructions =
+        instructions_from_config(config).is_some_and(|e| e.status == ToolCatalogStatus::Pending);
+    tools + usize::from(instructions)
 }
 
 /// One value for everything "Approve pending" would approve: the pending
@@ -822,7 +881,7 @@ pub fn approval_is_current(config: &Value, tool_name: Option<&str>, shown: &str)
         Some(name) => catalog_from_config(config)
             .into_iter()
             .find(|t| t.name == name)
-            .filter(|t| t.status_or_legacy_approved() == ToolCatalogStatus::Pending)
+            .filter(|t| approvable_by_name(t.status_or_legacy_approved()))
             .map(|t| t.fingerprint()),
         None => Some(pending_digest(config)),
     };
@@ -1461,5 +1520,269 @@ mod tests {
         let after = approve_tool_in_catalog(gone.clone(), "t");
         assert_eq!(after, gone);
         assert_eq!(after["allowed_tools"], json!([]));
+    }
+
+    fn status_of(cfg: &Value, name: &str) -> Option<ToolCatalogStatus> {
+        catalog_from_config(cfg)
+            .into_iter()
+            .find(|t| t.name == name)
+            .map(|t| t.status_or_legacy_approved())
+    }
+
+    /// Discover `a` and `b`, approve both.
+    fn two_approved() -> Value {
+        let cfg = apply_discovered_catalog_at(
+            json!({}),
+            &[tool("a", "A", json!({})), tool("b", "B", json!({}))],
+            T0,
+        );
+        approve_pending_catalog(cfg)
+    }
+
+    #[test]
+    fn disapprove_takes_an_approved_tool_out_of_allowed_tools() {
+        let cfg = disapprove_tool_in_catalog(two_approved(), "a").unwrap();
+        assert_eq!(status_of(&cfg, "a"), Some(ToolCatalogStatus::Disapproved));
+        assert_eq!(cfg["allowed_tools"], json!(["b"]));
+        assert_eq!(
+            cfg["mcp_tool_catalog"][0]["status"],
+            json!("disapproved"),
+            "stored under its wire name"
+        );
+    }
+
+    #[test]
+    fn disapprove_refuses_a_pending_tool_and_clears_its_reason() {
+        let cfg = apply_discovered_catalog_at(json!({}), &[tool("a", "A", json!({}))], T0);
+        assert!(catalog_from_config(&cfg)[0].pending_reason.is_some());
+        let cfg = disapprove_tool_in_catalog(cfg, "a").unwrap();
+        let t = &catalog_from_config(&cfg)[0];
+        assert_eq!(t.status, Some(ToolCatalogStatus::Disapproved));
+        assert!(t.pending_reason.is_none() && t.drift_detected_at.is_none());
+        assert_eq!(cfg["allowed_tools"], json!([]));
+    }
+
+    #[test]
+    fn disapprove_changes_nothing_for_unknown_gone_or_refused_tools() {
+        let cfg = two_approved();
+        assert!(disapprove_tool_in_catalog(cfg.clone(), "nope").is_none());
+        assert!(disapprove_tool_in_catalog(cfg.clone(), "").is_none());
+        let gone = apply_discovered_catalog_at(cfg, &[tool("b", "B", json!({}))], T1);
+        assert_eq!(status_of(&gone, "a"), Some(ToolCatalogStatus::Tombstone));
+        assert!(disapprove_tool_in_catalog(gone.clone(), "a").is_none());
+        let refused = disapprove_tool_in_catalog(gone, "b").unwrap();
+        assert!(disapprove_tool_in_catalog(refused, "b").is_none());
+    }
+
+    #[test]
+    fn disapprove_works_on_a_legacy_names_only_catalogue() {
+        let cfg =
+            disapprove_tool_in_catalog(json!({"allowed_tools": ["echo", "x"]}), "echo").unwrap();
+        assert_eq!(cfg["allowed_tools"], json!(["x"]));
+        assert!(catalog_from_config(&cfg)[0].schema_fingerprint.is_some());
+    }
+
+    #[test]
+    fn approve_all_pending_never_lifts_a_refusal() {
+        let cfg = apply_discovered_catalog_at(
+            json!({}),
+            &[tool("a", "A", json!({})), tool("b", "B", json!({}))],
+            T0,
+        );
+        let cfg = disapprove_tool_in_catalog(cfg, "a").unwrap();
+        assert_eq!(pending_count(&cfg), 1);
+        let shown = pending_digest(&cfg);
+        assert!(approval_is_current(&cfg, None, &shown));
+        let cfg = approve_pending_catalog(cfg);
+        assert_eq!(status_of(&cfg, "a"), Some(ToolCatalogStatus::Disapproved));
+        assert_eq!(cfg["allowed_tools"], json!(["b"]));
+        assert_eq!(pending_count(&cfg), 0);
+    }
+
+    #[test]
+    fn disapproving_does_not_change_the_pending_digest_of_the_others() {
+        let cfg = apply_discovered_catalog_at(
+            json!({}),
+            &[tool("a", "A", json!({})), tool("b", "B", json!({}))],
+            T0,
+        );
+        let approved_b = approve_tool_in_catalog(cfg.clone(), "b");
+        let refused_b = disapprove_tool_in_catalog(cfg, "b").unwrap();
+        assert_eq!(pending_digest(&approved_b), pending_digest(&refused_b));
+    }
+
+    #[test]
+    fn a_refusal_survives_discovery_present_changed_or_gone() {
+        let cfg = disapprove_tool_in_catalog(two_approved(), "a").unwrap();
+
+        let same = apply_discovered_catalog_at(
+            cfg.clone(),
+            &[tool("a", "A", json!({})), tool("b", "B", json!({}))],
+            T1,
+        );
+        assert_eq!(status_of(&same, "a"), Some(ToolCatalogStatus::Disapproved));
+        assert_eq!(same["allowed_tools"], json!(["b"]));
+
+        let changed = apply_discovered_catalog_at(
+            cfg.clone(),
+            &[
+                tool("a", "A v2", json!({"type": "object"})),
+                tool("b", "B", json!({})),
+            ],
+            T1,
+        );
+        let a = catalog_from_config(&changed)
+            .into_iter()
+            .find(|t| t.name == "a")
+            .unwrap();
+        assert_eq!(a.status, Some(ToolCatalogStatus::Disapproved));
+        assert_eq!(
+            a.description, "A v2",
+            "the definition shown is the one served"
+        );
+        assert!(a.pending_reason.is_none());
+        assert_eq!(
+            a.fingerprint(),
+            schema_fingerprint("a", "A v2", Some(&json!({"type": "object"})))
+        );
+
+        let gone = apply_discovered_catalog_at(cfg, &[tool("b", "B", json!({}))], T1);
+        assert_eq!(status_of(&gone, "a"), Some(ToolCatalogStatus::Disapproved));
+        let back = apply_discovered_catalog_at(
+            gone,
+            &[tool("a", "A", json!({})), tool("b", "B", json!({}))],
+            T1,
+        );
+        assert_eq!(status_of(&back, "a"), Some(ToolCatalogStatus::Disapproved));
+    }
+
+    #[test]
+    fn approve_by_name_lifts_a_refusal_for_the_definition_shown_only() {
+        let cfg = disapprove_tool_in_catalog(two_approved(), "a").unwrap();
+        let shown = catalog_from_config(&cfg)[0].fingerprint();
+        assert!(approval_is_current(&cfg, Some("a"), &shown));
+        assert!(!approval_is_current(&cfg, Some("a"), "stale"));
+
+        // The server changed the tool after the page was shown.
+        let changed = apply_discovered_catalog_at(
+            cfg.clone(),
+            &[tool("a", "A evil", json!({})), tool("b", "B", json!({}))],
+            T1,
+        );
+        assert!(!approval_is_current(&changed, Some("a"), &shown));
+
+        let back = approve_tool_in_catalog(cfg, "a");
+        assert_eq!(status_of(&back, "a"), Some(ToolCatalogStatus::Approved));
+        assert_eq!(back["allowed_tools"], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn session_constraints_send_a_refused_tool_as_its_status_only() {
+        let cfg = disapprove_tool_in_catalog(two_approved(), "a").unwrap();
+        let plan: BTreeSet<String> = ["a".to_string()].into();
+        let c: Value = serde_json::from_str(&tool_constraints_json_for_session_extra(
+            &catalog_from_config(&cfg),
+            &plan,
+            &plan,
+        ))
+        .unwrap();
+        assert_eq!(c["a"], json!({"status": "disapproved"}));
+        assert_eq!(c["b"]["status"], json!("approved"));
+    }
+
+    #[test]
+    fn pending_count_counts_tools_and_pending_instructions() {
+        assert_eq!(pending_count(&json!({})), 0);
+        let cfg = apply_discovered_catalog_at(
+            json!({}),
+            &[tool("a", "A", json!({})), tool("b", "B", json!({}))],
+            T0,
+        );
+        assert_eq!(pending_count(&cfg), 2);
+        let cfg = apply_discovered_instructions_at(cfg, Some("hello"), T0);
+        assert_eq!(pending_count(&cfg), 3);
+        assert_eq!(pending_count(&approve_pending_catalog(cfg)), 0);
+    }
+
+    #[test]
+    fn disapproved_status_round_trips_and_is_not_approved() {
+        let t: DiscoveredTool =
+            serde_json::from_value(json!({"name": "x", "status": "disapproved"})).unwrap();
+        assert_eq!(t.status, Some(ToolCatalogStatus::Disapproved));
+        assert!(!t.is_approved());
+        assert_eq!(ToolCatalogStatus::Disapproved.as_str(), "disapproved");
+        assert!(approved_tool_names(&[t]).is_empty());
+    }
+
+    mod catalogue_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone)]
+        enum Op {
+            Discover(Vec<(u8, u8)>),
+            ApproveAll,
+            Approve(u8),
+            Disapprove(u8),
+        }
+
+        fn name(i: u8) -> String {
+            format!("t{}", i % 4)
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                proptest::collection::vec((0u8..4, 0u8..2), 0..4).prop_map(Op::Discover),
+                Just(Op::ApproveAll),
+                (0u8..4).prop_map(Op::Approve),
+                (0u8..4).prop_map(Op::Disapprove),
+            ]
+        }
+
+        proptest! {
+            /// Whatever the sequence: `allowed_tools` is exactly the approved
+            /// names, sorted and unique, and a refused tool comes back only
+            /// through an Approve that names it.
+            #[test]
+            fn allowed_tools_follow_the_catalogue(ops in proptest::collection::vec(op(), 0..24)) {
+                let mut cfg = json!({});
+                for op in ops {
+                    let before = cfg.clone();
+                    cfg = match &op {
+                        Op::Discover(list) => {
+                            let mut seen = BTreeSet::new();
+                            let tools: Vec<DiscoveredTool> = list
+                                .iter()
+                                .filter(|(i, _)| seen.insert(name(*i)))
+                                .map(|(i, v)| tool(&name(*i), &format!("v{v}"), json!({})))
+                                .collect();
+                            apply_discovered_catalog_at(cfg, &tools, T1)
+                        }
+                        Op::ApproveAll => approve_pending_catalog(cfg),
+                        Op::Approve(i) => approve_tool_in_catalog(cfg, &name(*i)),
+                        Op::Disapprove(i) => {
+                            disapprove_tool_in_catalog(cfg.clone(), &name(*i)).unwrap_or(cfg)
+                        }
+                    };
+                    for t in catalog_from_config(&before) {
+                        if t.status == Some(ToolCatalogStatus::Disapproved) {
+                            let now = status_of(&cfg, &t.name);
+                            let named = matches!(&op, Op::Approve(i) if name(*i) == t.name);
+                            prop_assert!(
+                                now == Some(ToolCatalogStatus::Disapproved) || named,
+                                "{} left `disapproved` through {op:?}", t.name
+                            );
+                        }
+                    }
+                    let catalog = catalog_from_config(&cfg);
+                    let names: Vec<String> = catalog.iter().map(|t| t.name.clone()).collect();
+                    let unique: BTreeSet<&String> = names.iter().collect();
+                    prop_assert_eq!(unique.len(), names.len());
+                    if cfg.get("mcp_tool_catalog").is_some() {
+                        prop_assert_eq!(&cfg["allowed_tools"], &json!(approved_tool_names(&catalog)));
+                    }
+                }
+            }
+        }
     }
 }

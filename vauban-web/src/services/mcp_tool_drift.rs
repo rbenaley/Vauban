@@ -97,6 +97,47 @@ pub fn sidebar_notice_html(asset_name: &str, tool: &str) -> String {
     )
 }
 
+/// Sidebar notice for the owner of a visit closed because an
+/// administrator disapproved one of its tools. Same slot as the
+/// quarantine notice.
+pub fn disapproved_notice_html(asset_name: &str, tool: &str) -> String {
+    format!(
+        r#"<div id="sidebar-mcp-notice" data-testid="sidebar-mcp-notice" hx-swap-oob="true" class="mb-4 rounded-md bg-red-900/40 p-3 text-xs text-red-100 ring-1 ring-inset ring-red-500/30" role="status"><p class="font-semibold">MCP tool disapproved: {} on {}</p><p class="mt-1">{}</p></div>"#,
+        html_escape(tool),
+        html_escape(asset_name),
+        html_escape(&shared::access_rule_revoke::tool_disapproved_sentence(
+            tool, asset_name
+        )),
+    )
+}
+
+/// UUIDs of the owners of `visits`, each once. Empty on a lookup failure:
+/// a notice is a courtesy, never a gate.
+pub async fn owners_of(
+    state: &AppState,
+    visits: &[crate::models::session::ProxySession],
+) -> Vec<String> {
+    if visits.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<i32> = visits.iter().map(|v| v.user_id).collect();
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return Vec::new();
+    };
+    let mut owners: Vec<String> = users::table
+        .filter(users::id.eq_any(&ids))
+        .select(users::uuid)
+        .load::<Uuid>(&mut conn)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| u.to_string())
+        .collect();
+    owners.sort();
+    owners.dedup();
+    owners
+}
+
 /// Apply one proxy report end to end. Errors are logged by the caller.
 pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String> {
     let asset_uuid =
@@ -217,6 +258,16 @@ mod tests {
         apply_discovered_instructions_at, approve_pending_catalog, instructions_from_config,
     };
     use serde_json::json;
+
+    #[test]
+    fn disapproved_notice_escapes_upstream_and_admin_text() {
+        let html = disapproved_notice_html("ops <prod>", "rm\"<script>");
+        assert!(html.contains("id=\"sidebar-mcp-notice\""));
+        assert!(html.contains("hx-swap-oob=\"true\""));
+        assert!(!html.contains("<script>") && !html.contains("<prod>"));
+        assert!(html.contains("&lt;script&gt;") && html.contains("ops &lt;prod&gt;"));
+        assert!(html.contains("MCP tool disapproved"));
+    }
     use shared::mcp_tool_fingerprint::{ToolDefinition, instructions_fingerprint};
 
     const T0: &str = "2026-10-03T14:02:00Z";

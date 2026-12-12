@@ -185,6 +185,8 @@ pub struct AssetEdit {
     pub mcp_tls_spki: Option<String>,
     /// Stored hop-2 transport (`direct` | `tunnel`, MCP only).
     pub mcp_transport: String,
+    /// Whether the upstream is told who is behind each visit (MCP only).
+    pub mcp_forward_identity: bool,
     /// TOFU catalogue rows (MCP only).
     pub mcp_tools: Vec<McpToolRow>,
     /// Pinned upstream instructions (MCP only, when the upstream sends any).
@@ -192,6 +194,9 @@ pub struct AssetEdit {
     /// What "Approve pending" would approve on this page
     /// (`mcp_discover::pending_digest`); that form sends it back.
     pub mcp_pending_digest: String,
+    /// How many items "Approve all pending" covers (`mcp_discover::pending_count`).
+    /// The button is hidden at zero.
+    pub mcp_pending_count: usize,
 }
 
 #[derive(Template)]
@@ -246,9 +251,11 @@ mod tests {
             rdp_auth_mode: "ntlm".to_string(),
             mcp_tls_spki: None,
             mcp_transport: "direct".to_string(),
+            mcp_forward_identity: false,
             mcp_tools: Vec::new(),
             mcp_instructions: None,
             mcp_pending_digest: String::new(),
+            mcp_pending_count: 0,
         }
     }
 
@@ -338,6 +345,37 @@ mod tests {
             "tunnel not preselected"
         );
         assert!(!html.contains(r#"<option value="direct" selected>"#));
+    }
+
+    #[test]
+    fn edit_form_keeps_the_stored_identity_forwarding() {
+        use askama::Template;
+        for (stored, selected, other) in [(true, "on", "off"), (false, "off", "on")] {
+            let mut asset = create_test_asset_edit();
+            asset.asset_type = "mcp".to_string();
+            asset.mcp_forward_identity = stored;
+            let html = AssetEditTemplate {
+                title: "Edit Asset".to_string(),
+                user: None,
+                vauban: create_test_vauban_config(),
+                messages: Vec::new(),
+                language_code: "en".to_string(),
+                sidebar_content: None,
+                header_user: None,
+                asset,
+                iacs_asset_types: AssetType::iacs_select_options(),
+                ntlm_denied: false,
+                remote_guard_outbound_identity_allowed: false,
+            }
+            .render()
+            .unwrap();
+            assert!(html.contains(r#"name="mcp_forward_identity""#));
+            assert!(
+                html.contains(&format!(r#"<option value="{selected}" selected>"#)),
+                "{selected} not preselected"
+            );
+            assert!(!html.contains(&format!(r#"<option value="{other}" selected>"#)));
+        }
     }
 
     #[test]
@@ -534,6 +572,94 @@ mod tests {
         assert!(html.contains("data-testid=\"mcp-tool-schema-changed\""));
         assert!(html.contains("data-testid=\"mcp-instructions-diff\""));
         assert!(html.contains("value=\"__vauban_upstream_instructions\""));
+    }
+
+    fn render_mcp(asset: AssetEdit) -> String {
+        AssetEditTemplate {
+            title: "Edit".into(),
+            user: None,
+            vauban: create_test_vauban_config(),
+            messages: Vec::new(),
+            language_code: "en".into(),
+            sidebar_content: None,
+            header_user: None,
+            asset,
+            iacs_asset_types: AssetType::iacs_select_options(),
+            ntlm_denied: false,
+            remote_guard_outbound_identity_allowed: false,
+        }
+        .render()
+        .unwrap()
+    }
+
+    fn row(name: &str, status: &str) -> McpToolRow {
+        McpToolRow {
+            name: name.into(),
+            fingerprint: format!("fp-{name}"),
+            status: status.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The `<li>` of one tool.
+    fn tool_li<'a>(html: &'a str, name: &str) -> &'a str {
+        let start = html
+            .find(&format!("data-tool=\"{name}\""))
+            .unwrap_or_else(|| panic!("row {name}"));
+        let end = html[start..]
+            .find("</li>")
+            .map_or(html.len(), |e| start + e);
+        &html[start..end]
+    }
+
+    #[test]
+    fn approve_all_shows_how_many_and_hides_at_zero() {
+        let mut asset = create_test_asset_edit();
+        asset.asset_type = "mcp".into();
+        asset.mcp_tools = vec![row("a", "approved")];
+        let html = render_mcp(asset.clone());
+        assert!(!html.contains("data-testid=\"mcp-approve-pending\""));
+
+        asset.mcp_pending_count = 3;
+        asset.mcp_pending_digest = "digest-xyz".into();
+        let html = render_mcp(asset);
+        assert!(html.contains("data-testid=\"mcp-approve-pending\""));
+        assert!(html.contains("Approve all pending (3)"));
+        assert!(html.contains("value=\"digest-xyz\""));
+    }
+
+    #[test]
+    fn each_status_offers_the_right_actions() {
+        let mut asset = create_test_asset_edit();
+        asset.asset_type = "mcp".into();
+        asset.mcp_tools = vec![
+            row("ok", "approved"),
+            row("wait", "pending"),
+            row("no", "disapproved"),
+            row("gone", "tombstone"),
+        ];
+        let html = render_mcp(asset);
+        let approve = "data-testid=\"mcp-tool-approve\"";
+        let refuse = "data-testid=\"mcp-tool-disapprove\"";
+
+        let ok = tool_li(&html, "ok");
+        assert!(!ok.contains(approve) && ok.contains(refuse));
+        assert!(ok.contains("/disapprove-mcp-tool"));
+
+        let wait = tool_li(&html, "wait");
+        assert!(wait.contains(approve) && wait.contains(refuse));
+        assert!(wait.contains("value=\"fp-wait\""));
+
+        let no = tool_li(&html, "no");
+        assert!(no.contains(approve) && !no.contains(refuse));
+        assert!(no.contains("bg-red-100"), "refused badge");
+        assert!(
+            no.contains("value=\"fp-no\""),
+            "Approve pins what was shown"
+        );
+
+        let gone = tool_li(&html, "gone");
+        assert!(!gone.contains(approve) && !gone.contains(refuse));
     }
 
     #[test]

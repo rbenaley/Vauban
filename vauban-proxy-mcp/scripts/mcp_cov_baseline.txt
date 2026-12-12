@@ -25,14 +25,14 @@ vauban-web/src/services/mcp_session.rs 57.89
 vauban-web/src/services/mcp_mail.rs 92.29
 vauban-web/src/services/mcp_control.rs 92.25
 vauban-web/src/services/mcp_attribute_diff.rs 100.00
-vauban-web/src/services/mcp_discover.rs 82.73
+vauban-web/src/services/mcp_discover.rs 84.73
 vauban-web/src/services/mcp_recheck.rs 58.76
 vauban-web/src/services/mcp_drift.rs 80.60
 vauban-web/src/services/mcp_tool_drift.rs 100.00
 vauban-web/src/services/mcp_rule_prune.rs 95.12
 vauban-web/src/handlers/web/mcp.rs 35.59
 vauban-web/src/handlers/web/mcp_access.rs 90.24
-vauban-web/src/handlers/web/mcp_discover.rs 75.70
+vauban-web/src/handlers/web/mcp_discover.rs 79.86
 vauban-web/src/handlers/web/mcp_hitl.rs 74.29
 vauban-web/src/handlers/api/mcp_sessions.rs 5.92
 vauban-web/src/ipc/proxy_mcp.rs 75.53

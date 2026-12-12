@@ -533,3 +533,63 @@ async fn mcp_edit_page_preselects_the_stored_transport() {
     }
     crate::common::test_db::cleanup(&mut conn).await;
 }
+
+/// "Forward identity" on the create form: only `on` turns it on, and a
+/// form without it stores nothing, which reads as off.
+#[tokio::test]
+#[serial]
+async fn mcp_asset_create_stores_identity_forwarding() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin =
+        create_admin_user(&mut conn, &app.auth_service, &unique_name("mcp_create_id")).await;
+    for (answer, stored) in [
+        (Some("on"), Some(true)),
+        (Some("off"), Some(false)),
+        (Some("yes"), Some(false)),
+        (None, None),
+    ] {
+        let csrf = app.generate_csrf_token();
+        let name = unique_name("mcp-id");
+        let hostname = format!("{}.mcp.test", unique_name("upstream"));
+        let mut form = vec![
+            ("csrf_token", csrf.as_str()),
+            ("name", name.as_str()),
+            ("hostname", hostname.as_str()),
+            ("port", "19001"),
+            ("asset_type", "mcp"),
+            ("status", "online"),
+        ];
+        if let Some(answer) = answer {
+            form.push(("mcp_forward_identity", answer));
+        }
+        let response = app
+            .server
+            .post("/assets/manage/new")
+            .add_header(COOKIE, auth_csrf_cookie(&admin.token, &csrf))
+            .form(&form)
+            .await;
+        assert!(
+            matches!(response.status_code().as_u16(), 302 | 303),
+            "{answer:?}: {}",
+            response.status_code()
+        );
+        let asset = read_asset_by_hostname(&mut conn, &hostname)
+            .await
+            .expect("MCP asset must be persisted");
+        assert_eq!(
+            asset
+                .connection_config
+                .get("forward_identity_headers")
+                .and_then(|v| v.as_bool()),
+            stored,
+            "{answer:?}"
+        );
+        assert_eq!(
+            vauban_web::services::mcp_session::mcp_forward_identity(&asset.connection_config),
+            answer == Some("on"),
+            "{answer:?}"
+        );
+    }
+    crate::common::test_db::cleanup(&mut conn).await;
+}

@@ -5,7 +5,7 @@
 //! web asks it to (`AccessRequest::PruneMcpRuleTools`). Web must ask after
 //! every write that can shrink an asset group's approved set: deleting an
 //! asset, editing it, taking it out of a group, deleting a group, Discover,
-//! Approve and drift quarantine. A forgotten call once let the modes of a
+//! Approve, Disapprove and drift quarantine. A forgotten call once let the modes of a
 //! deleted asset come back on a new asset with the same tool names.
 
 use std::path::{Path, PathBuf};
@@ -44,6 +44,11 @@ const SHRINKING_WRITES: &[(&str, &str, &str)] = &[
         "handlers/web/mcp_discover.rs",
         "approve_mcp_tools_web",
         "approving tools",
+    ),
+    (
+        "handlers/web/mcp_discover.rs",
+        "disapprove_mcp_tool_web",
+        "disapproving a tool",
     ),
     (
         "services/mcp_tool_drift.rs",
@@ -137,6 +142,7 @@ fn shrinks_approved(body: &str) -> bool {
             || t.contains("apply_discovered_catalog(")
             || t.contains("approve_pending_catalog(")
             || t.contains("approve_tool_in_catalog(")
+            || t.contains("disapprove_tool_in_catalog(")
             || t.contains("apply_report(")
     })
 }

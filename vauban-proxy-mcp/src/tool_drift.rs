@@ -24,6 +24,9 @@ pub const PENDING_MESSAGE: &str =
 /// `data.message` of `-32002` for a tool the upstream no longer offers.
 pub const TOMBSTONE_MESSAGE: &str = "This tool is no longer offered by the upstream server.";
 
+/// `data.message` of `-32001` for a tool an administrator disapproved.
+pub const DISAPPROVED_MESSAGE: &str = shared::mcp_tool_fingerprint::DISAPPROVED_TOOL_MESSAGE;
+
 /// Cap on the upstream definition forwarded to web for the before/after view.
 pub const MAX_LIVE_DEFINITION_BYTES: usize = 256 * 1024;
 
@@ -75,11 +78,14 @@ pub fn remove_quarantined(mut result: Value, quarantined: &HashSet<String>) -> V
     result
 }
 
-/// `data.message` for a `-32002` by catalogue status.
-pub fn status_message(status: Option<&str>) -> &'static str {
+/// `data.message` of a refused `tools/call`, by catalogue status. `None`
+/// for a tool the visit was simply never granted.
+pub fn refusal_message(status: Option<&str>) -> Option<&'static str> {
     match status {
-        Some("tombstone") => TOMBSTONE_MESSAGE,
-        _ => PENDING_MESSAGE,
+        Some("pending") => Some(PENDING_MESSAGE),
+        Some("tombstone") => Some(TOMBSTONE_MESSAGE),
+        Some("disapproved") => Some(DISAPPROVED_MESSAGE),
+        _ => None,
     }
 }
 
@@ -190,9 +196,14 @@ mod tests {
 
     #[test]
     fn messages_by_status() {
-        assert_eq!(status_message(Some("tombstone")), TOMBSTONE_MESSAGE);
-        assert_eq!(status_message(Some("pending")), PENDING_MESSAGE);
-        assert_eq!(status_message(None), PENDING_MESSAGE);
+        assert_eq!(refusal_message(Some("pending")), Some(PENDING_MESSAGE));
+        assert_eq!(refusal_message(Some("tombstone")), Some(TOMBSTONE_MESSAGE));
+        assert_eq!(
+            refusal_message(Some("disapproved")),
+            Some(DISAPPROVED_MESSAGE)
+        );
+        assert_eq!(refusal_message(Some("approved")), None);
+        assert_eq!(refusal_message(None), None);
         assert!(DRIFT_MESSAGE.contains("re-approve"));
     }
 

@@ -36,6 +36,7 @@ fn sample_open() -> McpSessionOpenRequest {
         transport: "direct".into(),
         require_seal: false,
         recording_open_unix: 1_700_000_000,
+        user_name: "alice".into(),
     }
 }
 

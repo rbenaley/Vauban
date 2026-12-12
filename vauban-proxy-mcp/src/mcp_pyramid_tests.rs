@@ -252,6 +252,74 @@ fn prop_recording_lines_survive_any_text() {
         .unwrap();
 }
 
+/// Values a caller could carry: nameable, blank, arbitrary text, or
+/// printable text with one control character inside.
+fn header_candidate() -> impl Strategy<Value = String> {
+    prop_oneof![
+        3 => "[!-~][ -~]{0,11}",
+        1 => "[ ]{0,3}",
+        1 => any::<String>(),
+        1 => "[ -~]{0,4}[\\r\\n\\t\\x7f][ -~]{0,4}",
+    ]
+}
+
+proptest! {
+    #![proptest_config(Config { cases: 256, failure_persistence: None, ..Config::default() })]
+
+    /// A caller can be named exactly when its three values are non-blank
+    /// printable ASCII: nothing else is ever written in a header.
+    #[test]
+    fn forwarded_identity_takes_printable_ascii_only(
+        user_id in header_candidate(),
+        user_name in header_candidate(),
+        session_id in header_candidate(),
+    ) {
+        let nameable =
+            |s: &str| !s.trim().is_empty() && s.bytes().all(|b| (0x20..=0x7e).contains(&b));
+        let built = upstream_http::ForwardedIdentity::new(&user_id, &user_name, &session_id);
+        prop_assert_eq!(
+            built.is_ok(),
+            nameable(&user_id) && nameable(&user_name) && nameable(&session_id),
+            "{:?} {:?} {:?}",
+            user_id,
+            user_name,
+            session_id
+        );
+    }
+}
+
+/// Arbitrary agent frames on a visit whose asset forwards identity: every
+/// request that reaches the upstream names that visit's caller, exactly.
+#[test]
+fn prop_every_upstream_request_names_the_visits_caller() {
+    let rt = runtime();
+    let e = rt.block_on(E2e::start_with(Mode::default(), |s| {
+        s.envelope_max = 10_000;
+        s.identity = Some(Arc::new(
+            upstream_http::ForwardedIdentity::new("user-e2e", "alice", &s.session_id).unwrap(),
+        ));
+    }));
+    runner(120)
+        .run(&agent_frame(), |frame| {
+            let (st, _) = rt.block_on(e.send(frame.clone()));
+            prop_assert!(!st.is_server_error(), "{st} for {frame}");
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        e.up.tool_calls() > 0,
+        "no generated frame reached the upstream"
+    );
+    for r in e.up.received() {
+        assert_eq!(
+            crate::mcp_fix_e2e_tests::forwarded(&r),
+            [Some("user-e2e"), Some("alice"), Some(e.sid.as_str())],
+            "{}",
+            r.body
+        );
+    }
+}
+
 /// Arbitrary agent frames through the real handler: no 5xx, every JSON
 /// answer is JSON-RPC 2.0, and the upstream only ever sees supported
 /// methods, granted tools, and no `vauban` key.
@@ -718,6 +786,86 @@ async fn battle_drift_reported_once_under_contention() {
             .quarantined
             .contains("echo")
     );
+}
+
+/// Battle: two visits by different callers share one upstream and call at
+/// once. Every request names the caller of the visit that sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_forwarded_identity_never_crosses_visits() {
+    use upstream_http::{ForwardedIdentity, Upstream};
+    let e = E2e::start_with(Mode::default(), |s| {
+        s.envelope_max = 10_000;
+        s.identity = Some(Arc::new(
+            ForwardedIdentity::new("user-a", "alice", &s.session_id).unwrap(),
+        ));
+    })
+    .await;
+
+    let (bob_sid, bob_token) = ("s-battle-bob", "vbw_battle_bob".to_string());
+    e.state
+        .audit
+        .record_session_opened(bob_sid, Some("user-b"), json!({}), e.open_unix)
+        .await
+        .unwrap();
+    let tls = tls_pin::connect_pinned(e.up.tcp().await, "localhost", &e.up.spki_pin)
+        .await
+        .unwrap();
+    let authority = format!("localhost:{}", e.up.addr.port());
+    let mut bob = crate::mcp_fix_e2e_tests::e2e_session(bob_sid, &bob_token);
+    bob.envelope_max = 10_000;
+    bob.upstream_port = e.up.addr.port();
+    bob.upstream_tls_spki_pin = Some(e.up.spki_pin.clone());
+    bob.upstream_stream = Some(Arc::new(
+        Upstream::handshake(tls, &authority).await.unwrap(),
+    ));
+    bob.identity = Some(Arc::new(
+        ForwardedIdentity::new("user-b", "bob", bob_sid).unwrap(),
+    ));
+    {
+        let mut g = e.state.lock_inner();
+        g.by_hash.insert(bob.vbw_hash.clone(), bob_sid.to_string());
+        g.sessions.insert(bob_sid.to_string(), bob);
+    }
+
+    let (st, alice_token) = (e.state.clone(), e.token.clone());
+    let answered = race(16, move |i| {
+        let (st, who, token) = if i % 2 == 0 {
+            (st.clone(), "alice", alice_token.clone())
+        } else {
+            (st.clone(), "bob", bob_token.clone())
+        };
+        async move {
+            let mut ok = 0u32;
+            for j in 0..4 {
+                let body = rpc_body(
+                    "tools/call",
+                    json!({ "name": "echo", "arguments": { "msg": format!("{who}-{i}-{j}") } }),
+                );
+                let (status, out) =
+                    crate::mcp_fix_e2e_tests::post(st.clone(), token.clone(), body).await;
+                if status == StatusCode::OK && out.get("result").is_some() {
+                    ok += 1;
+                }
+            }
+            ok
+        }
+    })
+    .await;
+    assert_eq!(answered.iter().sum::<u32>(), 64);
+
+    let rx = e.up.received();
+    assert_eq!(rx.len(), 64);
+    for r in &rx {
+        let msg = r.body["params"]["arguments"]["msg"]
+            .as_str()
+            .unwrap_or_default();
+        let want = if msg.starts_with("alice-") {
+            [Some("user-a"), Some("alice"), Some(e.sid.as_str())]
+        } else {
+            [Some("user-b"), Some("bob"), Some(bob_sid)]
+        };
+        assert_eq!(crate::mcp_fix_e2e_tests::forwarded(r), want, "{msg}");
+    }
 }
 
 /// Battle: approvers and deniers hit the same pending at once. Exactly one

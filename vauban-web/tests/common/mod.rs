@@ -1252,6 +1252,10 @@ pub fn build_test_router(state: AppState) -> Router {
                     "/{uuid}/approve-mcp-tools",
                     post(handlers::web::approve_mcp_tools_web),
                 )
+                .route(
+                    "/{uuid}/disapprove-mcp-tool",
+                    post(handlers::web::disapprove_mcp_tool_web),
+                )
                 .route_layer(axum::middleware::from_fn(
                     middleware::require_assets_manage::require_assets_manage,
                 )),

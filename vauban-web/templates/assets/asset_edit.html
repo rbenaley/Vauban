@@ -189,6 +189,15 @@
                     </select>
                     <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">Tunnel requires the vauban-mcp stdio shim. Direct accepts Authorization: Bearer.</p>
                 </div>
+                <div x-show="assetType === 'mcp'" x-cloak class="sm:col-span-2">
+                    <label for="mcp_forward_identity" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Forward identity</label>
+                    <select name="mcp_forward_identity" id="mcp_forward_identity"
+                            class="mt-1 block w-full max-w-md rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
+                        <option value="off" {% if !asset.mcp_forward_identity %}selected{% endif %}>Off</option>
+                        <option value="on" {% if asset.mcp_forward_identity %}selected{% endif %}>On</option>
+                    </select>
+                    <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">On tells the upstream server who is behind each visit, on every request: X-Vauban-User-Id, X-Vauban-User-Name and X-Vauban-Session-Id. Changing this ends the open visits on this asset.</p>
+                </div>
                 <div x-show="assetType === 'ssh'" x-cloak>
                         <label for="ssh_auth_type" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Authentication Type</label>
                         <select name="ssh_auth_type" id="ssh_auth_type" x-model="authType"
@@ -415,6 +424,7 @@
                 <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
                     TOFU catalogue from upstream <code>tools/list</code>. New or changed tools stay <em>pending</em> until approved.
                     Access rules and sessions only use <strong>approved</strong> tools.
+                    A <em>disapproved</em> tool stays refused, even after a new discovery, until you approve it on its row.
                 </p>
             </div>
             <div class="flex gap-2 shrink-0">
@@ -425,14 +435,16 @@
                         Discover tools
                     </button>
                 </form>
+                {% if asset.mcp_pending_count > 0 %}
                 <form method="post" action="/assets/manage/{{ asset.uuid }}/approve-mcp-tools" x-data="csrf">
                     <input type="hidden" name="csrf_token" x-model="token" />
                     <input type="hidden" name="shown" value="{{ asset.mcp_pending_digest }}" />
                     <button type="submit" data-testid="mcp-approve-pending"
                             class="inline-flex items-center rounded-md bg-green-700 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-green-600">
-                        Approve pending
+                        Approve all pending ({{ asset.mcp_pending_count }})
                     </button>
                 </form>
+                {% endif %}
             </div>
         </div>
         <div class="px-4 py-5 sm:p-6">
@@ -449,6 +461,7 @@
                             <span class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium
                                 {% if tool.status == "approved" %}bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200
                                 {% elif tool.status == "pending" %}bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200
+                                {% elif tool.status == "disapproved" %}bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200
                                 {% else %}bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300{% endif %}">{{ tool.status }}</span>
                             {% if tool.hitl %}
                             <span class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200">HITL</span>
@@ -457,13 +470,24 @@
                             <span class="text-sm text-gray-500 dark:text-gray-400 truncate">{{ tool.description }}</span>
                             {% endif %}
                         </div>
-                        {% if tool.status == "pending" %}
-                        <form method="post" action="/assets/manage/{{ asset.uuid }}/approve-mcp-tools" x-data="csrf" class="shrink-0">
-                            <input type="hidden" name="csrf_token" x-model="token" />
-                            <input type="hidden" name="tool_name" value="{{ tool.name }}" />
-                            <input type="hidden" name="shown" value="{{ tool.fingerprint }}" />
-                            <button type="submit" class="text-sm text-green-700 hover:text-green-500 dark:text-green-400">Approve</button>
-                        </form>
+                        {% if tool.status == "pending" || tool.status == "approved" || tool.status == "disapproved" %}
+                        <div class="flex shrink-0 gap-3">
+                            {% if tool.status == "pending" || tool.status == "disapproved" %}
+                            <form method="post" action="/assets/manage/{{ asset.uuid }}/approve-mcp-tools" x-data="csrf">
+                                <input type="hidden" name="csrf_token" x-model="token" />
+                                <input type="hidden" name="tool_name" value="{{ tool.name }}" />
+                                <input type="hidden" name="shown" value="{{ tool.fingerprint }}" />
+                                <button type="submit" data-testid="mcp-tool-approve" class="text-sm text-green-700 hover:text-green-500 dark:text-green-400">Approve</button>
+                            </form>
+                            {% endif %}
+                            {% if tool.status == "pending" || tool.status == "approved" %}
+                            <form method="post" action="/assets/manage/{{ asset.uuid }}/disapprove-mcp-tool" x-data="csrf">
+                                <input type="hidden" name="csrf_token" x-model="token" />
+                                <input type="hidden" name="tool_name" value="{{ tool.name }}" />
+                                <button type="submit" data-testid="mcp-tool-disapprove" class="text-sm text-red-700 hover:text-red-500 dark:text-red-400">Disapprove</button>
+                            </form>
+                            {% endif %}
+                        </div>
                         {% endif %}
                     </div>
                     {% if let Some(msg) = tool.pending_message %}

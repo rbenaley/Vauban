@@ -1626,6 +1626,67 @@ mod tests {
         assert!(open_audit_channel().is_none());
     }
 
+    /// `park_locked` runs on the fast path, where the queue is empty; its
+    /// own cap still refuses when called on a full queue.
+    #[test]
+    fn worm_park_on_a_full_queue_refuses_without_growing() {
+        let (audit, mut rx) = worm_audit(1);
+        fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(v) => v,
+                std::task::Poll::Pending => panic!("no-runtime path must not wait"),
+            }
+        }
+        block_on(emit(&audit)).unwrap();
+        let msg = rx.try_recv().unwrap();
+        block_on(emit(&audit)).unwrap();
+        for _ in 0..WORM_OVERFLOW_MAX {
+            assert!(block_on(emit(&audit)).is_err());
+        }
+        let before = audit.worm_dropped();
+        let worm = &audit.inner.worm;
+        let mut st = worm.lock();
+        worm.park_locked(&mut st, AuditEventType::McpHitlExpired, msg);
+        assert_eq!(st.queue.len(), WORM_OVERFLOW_MAX);
+        drop(st);
+        assert_eq!(audit.worm_dropped(), before + 1);
+    }
+
+    /// A waiter whose queued event disappears without an answer is
+    /// refused, not left hanging.
+    #[tokio::test]
+    async fn worm_waiter_dropped_by_the_drain_is_refused() {
+        let (audit, _rx) = worm_audit(1);
+        audit.inner.worm.lock().running = true;
+        let waiter = {
+            let audit = audit.clone();
+            tokio::spawn(async move { emit(&audit).await })
+        };
+        until(|| audit.inner.worm.queued_len() == 1).await;
+        audit.inner.worm.lock().queue.clear();
+        let err = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("the waiter must not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("dropped the waiter"), "{err}");
+    }
+
+    /// Finalizing with the Audit pipe gone: the WORM event is refused and
+    /// counted, the recording is still closed.
+    #[tokio::test]
+    async fn finalize_with_audit_gone_is_refused_and_counted() {
+        let (audit, rx, dir) = two_phase_audit("sess-fin-gone").await;
+        drop(rx);
+        let before = audit.worm_dropped();
+        audit.finalize_recording("sess-fin-gone", Some("u1"), "terminate", false);
+        until(|| audit.worm_dropped() > before).await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn audit_writer_forwards_then_stops_on_broken_pipe() {
         let (ours, theirs) = shared::ipc::IpcChannel::pair().unwrap();

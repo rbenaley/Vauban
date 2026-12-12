@@ -187,6 +187,9 @@ struct Session {
     transport: String,
     /// Production visits treat every unsealed `tools/call` as Require plan.
     require_seal: bool,
+    /// Who the upstream is told is calling, when the asset asks for it.
+    /// Frozen at `McpSessionOpen`; `None` sends nothing.
+    identity: Option<Arc<upstream_http::ForwardedIdentity>>,
 }
 
 impl Session {
@@ -372,6 +375,7 @@ impl GatewayState {
             instructions_drift_notified: sess.instructions_drift_notified,
             transport: sess.transport.clone(),
             require_seal: sess.require_seal,
+            identity: sess.identity.clone(),
         })
     }
 
@@ -572,13 +576,19 @@ fn session_error_with(
     )
 }
 
-/// `-32004` with the access-rule sentence, or the bare `session_terminated` token.
+/// Machine code of a closing sentence (`access_rule_changed`,
+/// `tool_disapproved`). Only those sentences are stored as a close message.
+fn close_reason_code(sentence: &str) -> &'static str {
+    shared::access_rule_revoke::reason_code(sentence).unwrap_or(shared::access_rule_revoke::REASON)
+}
+
+/// `-32004` with the closing sentence, or the bare `session_terminated` token.
 fn terminated_http_error(close_message: Option<&str>) -> (StatusCode, Json<Value>) {
     match close_message {
         Some(sentence) => session_error_with(
             rpc_codes::SESSION_TERMINATED,
             sentence,
-            Some(json!({ "reason": shared::access_rule_revoke::REASON })),
+            Some(json!({ "reason": close_reason_code(sentence) })),
             StatusCode::UNAUTHORIZED,
         ),
         None => session_error(
@@ -601,7 +611,7 @@ fn terminated_refusal(close_message: Option<&str>) -> RelayRefusal {
         Some(sentence) => RelayRefusal {
             code: rpc_codes::SESSION_TERMINATED,
             message: sentence.to_string(),
-            data: Some(json!({ "reason": shared::access_rule_revoke::REASON })),
+            data: Some(json!({ "reason": close_reason_code(sentence) })),
         },
         None => RelayRefusal {
             code: rpc_codes::SESSION_TERMINATED,
@@ -2114,8 +2124,8 @@ async fn handle_mcp(
                         .tool_constraints
                         .get(name)
                         .and_then(|c| c.schema_fingerprint.as_ref()),
-                    "message": (code == rpc_codes::TOOL_PENDING_OR_DRIFT)
-                        .then(|| tool_drift::status_message(tofu_status)),
+                    // Plain text the agent can relay: why this tool is refused.
+                    "message": tool_drift::refusal_message(tofu_status),
                 })),
             );
             if let Err(e) = state
@@ -2653,8 +2663,9 @@ async fn post_json_on_brokered_fd(
         .as_ref()
         .ok_or_else(|| UpstreamError::Unavailable("no brokered upstream stream".into()))?;
     let bearer = sess.upstream_bearer.as_deref();
+    let identity = sess.identity.as_deref();
     let timeout = state.upstream_timeouts.for_method(method);
-    match stream.post(bearer, body, timeout).await {
+    match stream.post_as(bearer, identity, body, timeout).await {
         Err(e) if should_rebroker(method, &e) => {
             let detail = e.to_string();
             info!(
@@ -2665,7 +2676,7 @@ async fn post_json_on_brokered_fd(
             let io = replace_brokered_upstream(state, sess, stream.session_id())
                 .await
                 .map_err(|e| UpstreamError::Unavailable(format!("{e:#}")))?;
-            io.post(bearer, body, timeout).await
+            io.post_as(bearer, identity, body, timeout).await
         }
         other => other,
     }
@@ -2748,6 +2759,8 @@ async fn handle_mcp_session_open(
         recording_open_unix,
         transport,
         require_seal: web_require_seal,
+        forward_identity_headers,
+        user_name,
         ..
     } = msg
     else {
@@ -2804,6 +2817,29 @@ async fn handle_mcp_session_open(
             error: Some("Access denied".to_string()),
         });
     }
+
+    // The asset asks who calls it: a caller that cannot be named refuses
+    // the visit, so no call leaves without its identity.
+    let identity = if forward_identity_headers {
+        match upstream_http::ForwardedIdentity::new(&user_id, &user_name, &session_id) {
+            Ok(who) => Some(Arc::new(who)),
+            Err(e) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "McpSessionOpen refused: identity cannot be forwarded"
+                );
+                return Some(Message::McpSessionOpened {
+                    request_id,
+                    session_id,
+                    success: false,
+                    error: Some(format!("Identity cannot be forwarded: {e}")),
+                });
+            }
+        }
+    } else {
+        None
+    };
 
     match access_guard {
         Some(guard) => {
@@ -3040,6 +3076,7 @@ async fn handle_mcp_session_open(
             "direct".to_string()
         },
         require_seal,
+        identity,
     });
     if !inserted {
         warn!(
@@ -4385,6 +4422,7 @@ mod gwt_tests {
             instructions_drift_notified: false,
             transport: "direct".into(),
             require_seal: false,
+            identity: None,
         }
     }
 
@@ -4692,6 +4730,7 @@ mod gwt_tests {
                 instructions_drift_notified: self.instructions_drift_notified,
                 transport: self.transport.clone(),
                 require_seal: self.require_seal,
+                identity: self.identity.clone(),
             }
         }
     }
@@ -5090,7 +5129,8 @@ mod gwt_tests {
     }
 
     /// Dead hop-1 FD → supervisor TcpConnect → pinned TLS → one POST retry → 200,
-    /// with the upstream `Mcp-Session-Id` carried onto the new connection.
+    /// with the upstream `Mcp-Session-Id` and the forwarded identity carried
+    /// onto the new connection.
     #[tokio::test]
     async fn gwt_mcp_rebroker_e2e_retries_once() {
         use crate::test_upstream::{FakeUpstream, Mode};
@@ -5115,6 +5155,9 @@ mod gwt_tests {
         sess.upstream_host = "localhost".into();
         sess.upstream_port = up.addr.port();
         sess.upstream_tls_spki_pin = Some(up.spki_pin.clone());
+        sess.identity = Some(Arc::new(
+            upstream_http::ForwardedIdentity::new("user-1", "alice", "s-rb-retry").unwrap(),
+        ));
         insert_session(&state, sess.clone_snapshot());
 
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
@@ -5123,12 +5166,18 @@ mod gwt_tests {
             .expect("rebroker retry");
         assert_eq!(status, 200);
         assert!(v["result"]["tools"].is_array(), "{v}");
+        let resent = &up.received()[0].headers;
         assert_eq!(
-            up.received()[0]
-                .headers
-                .get("mcp-session-id")
-                .map(String::as_str),
+            resent.get("mcp-session-id").map(String::as_str),
             Some("sid-1")
+        );
+        assert_eq!(
+            resent.get("x-vauban-user-name").map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(
+            resent.get("x-vauban-session-id").map(String::as_str),
+            Some("s-rb-retry")
         );
         let g = state.inner.lock().unwrap();
         let live = g.sessions.get("s-rb-retry").unwrap();
@@ -6463,6 +6512,7 @@ mod gwt_tests {
             recording_open_unix: unix_now() as u64,
             transport: "tunnel".into(),
             require_seal,
+            user_name: String::new(),
         };
         let reply =
             handle_mcp_session_open(state, Some(Arc::clone(guard)), Some(pending), None, msg).await;

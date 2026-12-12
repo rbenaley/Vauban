@@ -29,7 +29,8 @@ pub struct ToolConstraint {
     pub hitl: bool,
     /// Mission Seal: tools/call must carry a Contract (`require_plan`).
     pub require_plan: bool,
-    /// TOFU status: `approved` | `pending` | `tombstone` (Phase 3.2).
+    /// TOFU status: `approved` | `pending` | `tombstone` | `disapproved`
+    /// (Phase 3.2). Only `approved` tools are in the allow-list.
     pub status: Option<String>,
     /// Frozen BLAKE3 schema fingerprint from catalogue.
     pub schema_fingerprint: Option<String>,
