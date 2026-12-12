@@ -7,11 +7,13 @@ use ed25519_dalek::{
     Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey,
     Verifier as Ed25519Verifier, VerifyingKey,
 };
+use getrandom::SysRng;
+use getrandom::rand_core::UnwrapErr;
 use hkdf::Hkdf;
 use ml_dsa::{
     Generate as MlDsaGenerate, KeyExport as MlDsaKeyExport, Keypair as MlDsaKeypair, MlDsa65,
     Signature as MlDsaSignature, SignatureEncoding, Signer as MlDsaSigner,
-    SigningKey as MlDsaSigningKey, Verifier as MlDsaVerifier, VerifyingKey as MlDsaVerifyingKey,
+    SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
 };
 use ml_kem::kem::Kem;
 use ml_kem::{
@@ -23,6 +25,12 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// OS CSPRNG for dalek 3 (`rand_core` 0.10). `rand` 0.8 `OsRng` does not
+/// implement that trait; the rest of vauban-web keeps using it.
+fn dalek_csprng() -> UnwrapErr<SysRng> {
+    UnwrapErr(SysRng)
+}
 
 /// FIPS 203 ML-KEM-768 encapsulation-key size (bytes).
 pub const ML_KEM_768_PUBLIC_KEY_BYTES: usize = 1184;
@@ -85,9 +93,8 @@ pub struct HybridKemCiphertext {
 impl HybridKemSecretKey {
     /// Generate a new hybrid keypair.
     pub fn generate() -> (HybridKemPublicKey, Self) {
-        use rand::rngs::OsRng;
-
-        let classical_secret = StaticSecret::random_from_rng(OsRng);
+        let mut rng = dalek_csprng();
+        let classical_secret = StaticSecret::random_from_rng(&mut rng);
         let classical_public = X25519PublicKey::from(&classical_secret);
 
         let (pq_secret, pq_public) = MlKem768::generate_keypair();
@@ -134,9 +141,8 @@ impl HybridKemPublicKey {
     /// Combines an ephemeral X25519 Diffie-Hellman share with ML-KEM-768
     /// encapsulation, then HKDF-SHA3-256 (`vauban-hybrid-kem-v1`).
     pub fn encapsulate(&self) -> CryptoResult<([u8; 32], HybridKemCiphertext)> {
-        use rand::rngs::OsRng;
-
-        let eph = StaticSecret::random_from_rng(OsRng);
+        let mut rng = dalek_csprng();
+        let eph = StaticSecret::random_from_rng(&mut rng);
         let eph_pub = X25519PublicKey::from(&eph);
         let classical_shared = eph.diffie_hellman(&self.classical);
 
@@ -215,9 +221,8 @@ pub struct HybridSignature {
 impl HybridSigSecretKey {
     /// Generate a new hybrid signature keypair.
     pub fn generate() -> (HybridSigPublicKey, Self) {
-        use rand::rngs::OsRng;
-
-        let classical_secret = SigningKey::generate(&mut OsRng);
+        let mut rng = dalek_csprng();
+        let classical_secret = SigningKey::generate(&mut rng);
         let classical_public = classical_secret.verifying_key();
 
         let pq_secret = MlDsaSigningKey::<MlDsa65>::generate();

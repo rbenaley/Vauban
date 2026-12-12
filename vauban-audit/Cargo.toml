@@ -24,7 +24,7 @@ blake3.workspace = true
 # (CPU work stays out of the supervisor root process).
 flate2 = "1"
 # WORM tamper-evidence: Ed25519 segment sealing + base64/hex encodings.
-ed25519-dalek = "2.1"
+ed25519-dalek = "3.0"
 base64.workspace = true
 hex = "0.4"
 

@@ -171,10 +171,14 @@ mod tests {
 
     async fn serve(io: tokio::io::DuplexStream, der: Vec<u8>, key_pem: String) {
         let key = rustls::pki_types::PrivateKeyDer::try_from(pem_der(&key_pem)).unwrap();
-        let cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(der)], key)
-            .unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(der)], key)
+        .unwrap();
         let tls = TlsAcceptor::from(Arc::new(cfg)).accept(io).await.unwrap();
         let service = hyper::service::service_fn(
             |req: hyper::Request<hyper::body::Incoming>| async move {

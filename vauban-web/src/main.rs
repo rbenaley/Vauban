@@ -1333,6 +1333,22 @@ fn enter_sandbox(
     Ok(sealed)
 }
 
+/// TLS 1.3 only, with the aws-lc-rs provider the process installs at startup.
+///
+/// `builder_with_protocol_versions` took that provider implicitly and is
+/// deprecated. The explicit builder fails only when the provider does not
+/// offer TLS 1.3.
+fn tls13_server_builder() -> Result<
+    rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>,
+    rustls::Error,
+> {
+    rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map(|builder| builder.with_no_client_auth())
+}
+
 /// Load TLS configuration from certificate files.
 /// Configures rustls for TLS 1.3 only (no TLS 1.2 or lower).
 ///
@@ -1353,7 +1369,6 @@ async fn load_tls_config(
     ),
     Box<dyn std::error::Error>,
 > {
-    use rustls::ServerConfig;
     use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
     use vauban_web::acme::resolver::AcmeResolver;
@@ -1390,10 +1405,8 @@ async fn load_tls_config(
                     )?,
                 )));
 
-                let mut server_config =
-                    ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                        .with_no_client_auth()
-                        .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
+                let mut server_config = tls13_server_builder()?
+                    .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
 
                 server_config.alpn_protocols =
                     vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"acme-tls/1".to_vec()];
@@ -1470,10 +1483,8 @@ async fn load_tls_config(
 
         let resolver = Arc::new(AcmeResolver::new(certified_key));
 
-        let mut server_config =
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
+        let mut server_config = tls13_server_builder()?
+            .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
 
         // Advertise both h2 and acme-tls/1 ALPN protocols
         server_config.alpn_protocols =
@@ -1489,10 +1500,7 @@ async fn load_tls_config(
         ))
     } else {
         // Static mode: standard certificate, no ACME support.
-        let server_config =
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_no_client_auth()
-                .with_single_cert(full_chain, private_key)?;
+        let server_config = tls13_server_builder()?.with_single_cert(full_chain, private_key)?;
 
         tracing::debug!(
             "TLS configured: TLS 1.3 only, {} cipher suites available",

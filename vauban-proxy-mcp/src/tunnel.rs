@@ -180,11 +180,15 @@ pub fn server_config(cert_der: Vec<u8>, key_pem: &str) -> Result<Arc<ServerConfi
     let key_der = pem_body(key_pem)?;
     let key = PrivateKeyDer::try_from(key_der).map_err(|e| format!("identity key: {e}"))?;
     let cert = CertificateDer::from(cert_der);
-    ServerConfig::builder_with_protocol_versions(&[&TLS13])
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .map(Arc::new)
-        .map_err(|e| format!("tunnel server config: {e}"))
+    ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&TLS13])
+    .map_err(|e| format!("tls13: {e}"))?
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .map(Arc::new)
+    .map_err(|e| format!("tunnel server config: {e}"))
 }
 
 fn pem_body(pem: &str) -> Result<Vec<u8>, String> {

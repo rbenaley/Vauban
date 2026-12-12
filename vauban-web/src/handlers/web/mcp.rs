@@ -48,11 +48,13 @@ struct McpSessionTemplate {
 /// (`200` + `HX-Trigger: showToast`). A non-2xx body is invisible when
 /// the client uses `hx-swap="none"` (justification modal / asset list).
 fn htmx_toast_error(message: &str) -> Response {
-    let escaped_message = message.replace('\\', r"\\").replace('"', r#"\""#);
-    let trigger_json = format!(
-        r#"{{"showToast": {{"message": "{}", "type": "error"}}}}"#,
-        escaped_message
-    );
+    let payload = serde_json::json!({
+        "showToast": { "message": message, "type": "error" }
+    });
+    // HeaderValue is visible ASCII. serde_json leaves non-ASCII as UTF-8
+    // (the empty-whitelist toast contains U+2229), which makes the whole
+    // response fail with "failed to parse header value".
+    let trigger_json = json_ascii_header(&payload.to_string());
     (
         axum::http::StatusCode::OK,
         [
@@ -62,6 +64,24 @@ fn htmx_toast_error(message: &str) -> Response {
         "",
     )
         .into_response()
+}
+
+/// Rewrite non-ASCII scalar values as JSON `\u` escapes so the result is
+/// a legal `HX-Trigger` value. HTMX parses the header as JSON and restores
+/// the original characters.
+fn json_ascii_header(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 fn fail_connect(
@@ -397,6 +417,25 @@ mod tests {
         assert!(trigger.contains("showToast"));
         assert!(trigger.contains("Connection to 127.0.0.1:19001 failed"));
         assert!(trigger.contains(r#"\"refused\""#) || trigger.contains("refused"));
+    }
+
+    #[test]
+    fn htmx_toast_error_escapes_non_ascii_for_the_header() {
+        let resp = htmx_toast_error(
+            "No MCP tools granted for asset 'srv': allow-list \u{2229} catalogue is empty",
+        );
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let trigger = resp
+            .headers()
+            .get("HX-Trigger")
+            .expect("HX-Trigger")
+            .to_str()
+            .expect("header must be visible ASCII");
+        assert!(trigger.is_ascii(), "{trigger}");
+        assert!(trigger.contains("No MCP tools granted"));
+        let parsed: serde_json::Value = serde_json::from_str(trigger).expect("json");
+        let message = parsed["showToast"]["message"].as_str().expect("message");
+        assert!(message.contains('\u{2229}'));
     }
 
     #[test]
