@@ -1,7 +1,7 @@
 # User guide — MCP in Vauban
 
 > For administrators and operators who use the UI.  
-> Date: 2026-10-10
+> Date: 2026-12-16
 
 ---
 
@@ -79,22 +79,70 @@ flowchart TD
 
 Vauban always talks to the MCP server in HTTPS, even on `127.0.0.1`, and checks the server key against the pin (`SHA256:<base64>` of the SubjectPublicKeyInfo). Without a pin, discover and sessions are refused.
 
+The upstream secret (and the identity signing key, below) is encrypted for **this asset only**: the MCP proxy can open it for this asset and nothing else, and it can never open an SSH or RDP password. A secret saved by an older version, or copied from another asset, is refused at Connect with *Credential refused: the secret is not sealed for this MCP asset (saved before the upgrade, or taken from another asset): run `vauban-supervisor migrate-mcp-secrets`, or enter the secret again* (for the signing key the sentence starts with *Identity cannot be signed:*). The refusal is written to the audit log. A secret that looks sealed for this asset but that the vault cannot open refuses the visit too, before the MCP server is reached: enter the secret again. After an upgrade, the operator runs `vauban-supervisor migrate-mcp-secrets` once. It refuses a secret, on its own line, and leaves it as it is, when the secret is not a string (*not a string: enter this secret again*), when an MCP asset holds another secret field such as an SSH key (*not a secret of an MCP asset: remove it from the asset*), and when an identity key is not a 32-byte Ed25519 seed (*not a 32-byte Ed25519 seed in standard base64: enter this secret again*). It exits non-zero while any secret is left, or when an asset changed while it ran: run it again. A secret copied from another asset must be entered again on the edit page. A secret still encrypted the old shared way, found on no other asset, is not re-sealed unless the operator names the asset: the step prints *a shared credentials ciphertext, maybe another asset's secret: check the upstream, then run again with --accept-shared <asset uuid>, or enter this secret again* with the upstream URL; after checking that upstream, run `vauban-supervisor migrate-mcp-secrets --accept-shared <asset uuid>` (one flag per asset), or enter the secret again. A UUID that names no MCP asset is refused (*no MCP asset has this UUID: nothing is accepted for it*) and the run fails.
+
+**Forward identity** (off by default) tells the MCP server who is behind each visit. When it is on, every request Vauban sends for a visit carries three headers beside the upstream secret:
+
+| Header | Value |
+|---|---|
+| `X-Vauban-User-Id` | UUID of the Vauban user who opened the visit (the agent's account). Stable. |
+| `X-Vauban-User-Name` | That user's Vauban username, percent-encoded as UTF-8 (RFC 3986): plain ASCII names are sent as they are, `josé` is sent `jos%C3%A9`. Decode it on the server. |
+| `X-Vauban-Session-Id` | UUID of the visit, the one shown in `/sessions/mcp`. Never the `vbw_…` ticket. |
+
+The tool name is in the request body, so the server can log which agent called which tool. Vauban never relays a header sent by the agent, so an agent cannot name itself. Tool discovery by an administrator does not send them.
+
+Each request also carries **`X-Vauban-Identity`**, a signed token (JWT, Ed25519, valid 60 seconds) with the same user, name and visit, and the asset UUID as audience. Each asset has its own key, made when the asset is saved with Forward identity on and the vault running (the private key is always stored encrypted; without a vault no key is made and visits to that asset are refused until it is saved again with the vault up): the edit page then shows its **Identity public key**. Give that key to the server owner; the server verifies the token before trusting who calls (the recipe is in the architecture document, "Signed identity"). **Never base an authorization decision on the three plain headers**: use the signed token. An asset that forwarded identity before this version gets its key at its next visit (if the vault is running); its new public key then shows on the edit page.
+
 On a packaged FreeBSD install, MCP is **off by default**. Set `[mcp].enabled = true` and restart, or the proxy does not start.
 
 ### 2–3. Discover and approve tools
 
 Asset page → **Edit** → **Discovered tools** panel. Run **Discover tools**. New or changed tools appear as **pending**. Approve the ones you accept. An unapproved tool can never be called, whatever the access rules say.
 
-Discover fails, and keeps the current catalogue, if the server offers a tool name that is not printable ASCII (spaces, accents, look-alike letters from other alphabets) or two names that differ only by case (`Read_File` and `read_file`). The error names the tools. Ask the server owner to rename them.
+| Button | Where | What it does |
+|---|---|---|
+| **Approve all (N)** | next to **Discover tools**, shown when something can be approved | Approves every pending and every disapproved tool, the extras waiting on approved tools, and the server instructions if they wait too. Approved tools start **Off** in the access rules. |
+| **Approve** | row of a pending or disapproved tool, or of an approved tool with **extras not approved** | Approves that tool, as the page showed it. |
+| **Disapprove** | row of an approved or pending tool | Refuses that tool. |
+
+A **disapproved** tool:
+
+- leaves the access rules at once: its mode (Allow, HITL, Require plan) is erased;
+- ends, at once, every open agent visit that was granted it, like a change to its access rule. The agent receives *Session closed because the tool "…" was disapproved on "…". Open a new session to continue.* and the visit owner sees the same sentence in the sidebar. The visit gets a contestable decision `D-…`. A new visit is opened without the tool;
+- leaves running the visits that never had it (their rule left it Off). The message after **Disapprove** says how many visits were closed;
+- a call already running when you click finishes; nothing more goes through that visit, not even a call a human had approved (HITL) or a step of a sealed mission;
+- stays disapproved after a new **Discover tools**, even if the server drops it and offers it again;
+- shows **no longer served**, with no Approve button, while the last discovery did not see it: it cannot be approved until a discovery sees it again;
+- comes back through **Approve** on its row or **Approve all**, and then starts **Off** in the access rules, like any newly approved tool.
+
+**Approve all** approves what the page showed. If another administrator refuses or changes a tool before you click, nothing is approved and you are asked to review the page again.
+
+**Discover tools**, **Approve**, **Approve all** and **Disapprove** are recorded in the audit log once saved. If another administrator changed the asset at the same moment, or the database failed, nothing is saved and you see an error: try again.
+
+A tool name may only use letters, digits and `_ . - /`, up to 128 characters. A tool whose name breaks this rule (a space, an accent, a look-alike letter from another alphabet, two names that differ only by case such as `Read_File` and `read_file`) does not stop the other tools: it appears with a red **not approvable** badge and the reason, and can never be approved. Ask the server owner to rename it.
 
 Each pending tool says why, next to the badge:
 
 - *New on the upstream server since …* — first time Vauban sees it.
 - *Definition changed on the upstream server on … (description, input schema). Review the change before approving again.* — it was approved, then the MCP server changed it. **View change** shows the approved and the current description side by side, and whether the input schema changed. A changed description can hide instructions aimed at the AI agent (rug pull): read it before approving.
 
-Vauban also catches the change live: if the MCP server changes an approved tool during a session, that tool disappears for the agent, its calls are refused, the tool goes back to pending here, and approvers get a `mcp.tool_definition_drift` mail (the session owner does not). **Approve** pins the new definition; sessions opened after that can use it again.
+Vauban also catches the change live. Agents never read the MCP server's list of tools: Vauban answers them itself with the cards you approved. It compares the server's list with the approved cards when a visit starts, then every 5 minutes while a visit is open on that server, and sooner when the server gives a sign that something changed (it announces a new list, its name, version or instructions changed, or it refuses a call that matched the approved card); at most once a minute per server. A server that changes a tool without saying so is caught all the same. If an approved tool changed, or the server no longer lists it, that tool is **quarantined**: it disappears for the agents of every open visit and of every visit opened later, until you approve it again, even if the server changes it back; its calls are refused (`-32002`), it goes back to pending here with the before and after, its modes are erased from the access rules, and approvers get a `mcp.tool_definition_drift` mail: one mail per server per hour at most, listing every changed tool (the session owner gets a sidebar notice). **Approve** pins the new definition; sessions opened after that can use it again. A server that sends change signals in bursts is recorded as noisy in the audit, once an hour.
 
-The panel also shows the MCP server's own **instructions** (the text it sends at `initialize`). They reach the agent only once approved, after the Vauban rules, in a block marked as untrusted. If the server changes them, they are withheld from agents and go back to pending with the same **View change**. Approve pending approves them too.
+If Vauban cannot compare at all (the list is too large, never ends, or the server keeps failing), it does not guess: the server is **unverifiable** and every approved tool of it is refused, in open visits and in visits opened later, until a comparison succeeds (calls get `-32002`), a critical `mcp_server_unverifiable` event is written and approvers are mailed (at most once an hour). This check protects you from an honest server that changes; against a hostile server, the modes (HITL, Require plan) and the missions are what protect you.
+
+The panel also shows the MCP server's own **instructions** (the text it sends at `initialize`). They reach the agent only once approved, after the Vauban rules, in a block marked as untrusted. If the server changes them, agents keep reading the approved version while the change goes back to pending with the same **View change**.
+
+Agents see exactly what you approved about a tool: its name, description and arguments, and, once approved, its title, its labels (annotations such as "read only") and its result format. **Full definition** on the row shows the whole card before you approve. Other fields a server adds never reach the agent. A tool approved before Vauban showed these extras keeps working without them and shows **extras not approved** with an **Approve** button; **Approve all** counts them.
+
+These tools can never be approved:
+
+- a tool whose name breaks the naming rule above (**not approvable**);
+- **schema unverifiable**: Vauban checks every rule of a tool's input schema (JSON Schema 2020-12 and draft-07) or refuses the tool; a schema using a rule Vauban does not check (`$dynamicRef`, `unevaluatedProperties`, a reference to another address, a `pattern` with syntax whose meaning Vauban cannot be sure of, such as `- next to \w inside a character class`…) is shown with the reason. If such a tool was already approved, its calls are refused (`-32602` `unsupported_schema`). After an upgrade, Vauban judges every kept schema again with its current rules, so a tool that was approved before may show **schema unverifiable**: check your MCP asset pages after each upgrade.
+- a tool whose definition is larger than 16 KiB.
+
+A tool whose schema uses `format` (for example `"format": "email"`) shows **format is not enforced by Vauban**: JSON Schema makes `format` a note, not a rule, so a value in another format is not refused. If the format matters, ask the server owner to use `pattern` instead, or set the tool to HITL.
+
+An asset approved by an old version keeps only a list of tool names, not the approved cards. Its granted tools are refused (`-32001`, `data.status` `not_approved`: *This tool has no approved definition: an administrator must approve it before it can be used.*) until you approve each of them again on the asset page.
 
 ### 4. Grant access
 
@@ -168,10 +216,24 @@ Replay is the same player as SSH. Full audit evidence stays on the server.
 
 When a tool has **Require plan**, hop 2 `tools/list` adds `arguments.vauban` (Story + Contract) to that tool’s `inputSchema`. The first `tools/call` must include `arguments.vauban.story` and `arguments.vauban.contract` (that call always queues `-32030` HITL). Retrying before a human Approves stays `-32030`; upstream is not called. `_meta.vauban` is still accepted (curl). After Approve, later **Contract** steps send the tool + args only — Vauban CheckSteps. During the mission, a call that is not in the Contract (even an Allow tool) is **drift** (`-32033`), not `-32001`. After every step is done, an Allow tool is a normal call; a Require plan tool without `vauban` is `-32602` (not IAM). Story+Contract again starts a **new** mission (replace).
 
+During a mission the agent runs **one step at a time**: a call sent while another step is still running gets `-32010` `step_inflight` and should be retried. If a step's call reached the MCP server but its result is unknown (timeout, connection lost, oversized answer), Vauban never sends that step again: the mission is **interrupted** (`data.reason` `step_outcome_unknown`, then `-32033` `mission_interrupted`). This is not a drift and triggers no sanction. To go on, the agent sends a new Story + Contract, which a human approves again.
+
+A visit runs **one mission at a time**. Approving a new plan while another mission of the visit is still in progress, or while another plan of the visit is being approved, is recorded as a denial (the audit line says why: `mission_active`), and so is an approval whose plan cannot be sealed (`seal_failed`). The agent sends the plan again once the running mission is done or expired.
+
 - **Story** (`summary`, `context`, `objective`, `risks`) is for the **human**. Vauban does not authorize from it.
 - **Contract** is the only perimeter Vauban checks after Approve.
 
 Write the Story in clear English. The HITL UI is English.
+
+### What the agent may send
+
+Vauban rebuilds every request it sends to the MCP server from the fields it checked. A request outside these bounds is refused, recorded, and never reaches the server:
+
+- **The first request is `initialize`.** Every other method sent before an `initialize` the server accepted gets `-32600` `initialize_required`. `initialize` counts against the call-rate limit like a tool call.
+- **`_meta`** must be an object. Vauban passes on only `progressToken` (a string or a number) and reads its own `_meta.vauban`. Any other key, or a `progressToken` of another shape, gets `-32600` `unknown_key` with HTTP 400 and `data.key` naming it (`_meta.traceparent`).
+- **A paused visit refuses every method** with `-32031`, not only `tools/call`.
+- **A call held back while the rules changed.** A `tools/call` may wait its turn behind another call of the visit. When it reaches the server connection, Vauban checks it again. If a tool was taken away, quarantined or tightened meanwhile, the call gets the refusal it would get now. If the new rules still allow it, it gets `-32010` with `data.reason` `refused_while_waiting` and *The visit's rules changed while this call waited; it was not sent. Send it again.*: send it again.
+- A refused tool's `data.status` tells why: `pending`, `tombstone`, `quarantined` or `unverifiable` (`-32002`), `disapproved` or `not_approved` (`-32001`), each with a sentence in `data.message`.
 
 ### Direct client
 
@@ -240,6 +302,15 @@ When a session is cut, the session page shows an **Access decision**: `D-…`, r
 
 - **Subject** (the session owner): open and follow from **User Zone → My Requests** or the session page. Status is read-only at `/sessions/contestations/{uuid}`.
 - **Reviewers**: claim / uphold / overturn stay under **Administration → MCP → Contestations** (separation of duties). The subject cannot open that nest.
+- **Who may decide.** These people can never claim, uphold, overturn or take over a contestation:
+  - the person who opened it, and the subject;
+  - the author of the contested decision: the administrator who cut the visit (terminated it, changed its rule, group or asset, disapproved its tool, deactivated the user or revoked the key). When the cut came from the background check that an administrator's change started, that administrator is the author;
+  - the administrator who removed the subject from the group whose removal took the visit's access away, even when another change cut the visit first;
+  - the person who approved the visit.
+
+  A cut Vauban made on its own (expiry, the 30-second safety check, a mission drift) has no author, but the approver is still excluded.
+- **What an overturn gives back.** An overturn gives a group back only when the contested cut was made by that group's removal (or by a mission drift whose sanction removed the group). The subject is added back to the group, and that is written to the audit log. If adding fails, the page reads *Not applied — add the subject to the group manually*, and you add them yourself. An overturn of any other cut (a disapproved tool, a termination, a rule change) records the overturn only: *Decision overturned — no group to restore: this cut did not come from a group removal. The subject must Connect again*.
+- **A claim expires.** A claimed contestation not decided within **24 hours** goes back to the queue as open, for any reviewer to claim. An administrator (`sessions:supervise` and `users:manage_admins`) can also **take over** another reviewer's claim from the contestation page. Both are audited.
 - **One contestation per decision.** Uphold and overturn are final: My Requests then shows the outcome instead of **Contest**, and a new contestation of the same `D-…` is refused. New facts after an uphold go to an administrator, who can add the user back to the group (audited).
 
 Opening a contestation emails reviewers; uphold / overturn emails the opener (and the subject if they are not the opener). **Claim does not mail.**
@@ -272,14 +343,23 @@ them in memory, so it would keep talking to the old server. Vauban
 therefore ends every open visit on the asset as soon as you save a new
 pin, host, port or transport. This is on purpose: after a key
 compromise, an old visit must not keep talking to a server you no longer
-trust. Agents simply open a new visit. Renaming the asset or editing its
+trust. Agents simply open a new visit. Turning **Forward identity** on
+or off ends the open visits for the same reason: a visit decided at its
+start whether it names its caller. Renaming the asset or editing its
 description ends nothing.
 
-**Deleting or narrowing an access rule.** As soon as you save, Vauban
-recomputes what each open visit may still do. A visit that lost all its
-tools ends. A visit that only lost some keeps running, and the removed
-tools are refused from the next call (`-32001`). This applies to rules
-under `/assets/access` and to MCP rules under `/sessions/mcp/access`.
+**Creating, editing or deleting an MCP access rule.** As soon as you
+save an MCP rule under `/sessions/mcp/access` (or through the API), every
+open MCP visit that rule covers ends, paused ones included, whether the
+change took tools away or not. The agent receives *Session closed because
+the access rule "…" was changed. Open a new session to continue.* and
+opens a new visit, which gets the rule as it is now.
+
+**Narrowing other access rules.** When you save a rule under
+`/assets/access` that does not cover MCP, Vauban recomputes what each
+open visit may still do. A visit that lost all its tools ends. A visit
+that only lost some keeps running, and the removed tools are refused from
+the next call (`-32001`).
 
 **Removing the asset from a group, or deleting the group.** A rule
 reaches an asset through its asset group. Taking the asset out of the
@@ -298,6 +378,8 @@ the key can no longer open new ones.
 **Deleting their account.** All their visits and keys end, and the
 account is kept as a tombstone for the audit trail.
 
+**Ending a visit from the console.** Ending a visit takes effect at once, even while one of its calls waits for a HITL decision to be recorded: the kill switch never waits behind the visit's earlier messages.
+
 **Why an old visit is never revived.** Giving access back (re-adding the
 rule, the group or the member, putting the right pin back) does not bring
 an ended visit back to life. The old `vbw_` bearer stays refused. The
@@ -313,7 +395,8 @@ checked against the rules as they are now.
 - Removing access cuts open visits at once (see "What ends an agent's visit"). About every 30 s Vauban also rechecks rights as a safety net, and resends the cut if the proxy missed it.
 - Too many tool calls too fast may throttle or pause the session (envelope).
 - If the agent changes name / version (`clientInfo`) mid-session, the session may be terminated.
-- If the session recording cannot be written (full or failing disk), the proxy returns `-32010` `recording_sync_failed`. Vauban never runs a call it cannot record: the call is written first, then sent. If that first write fails, the MCP server never sees the call. If only the result cannot be written, the call ran and its result is withheld. The same applies to `initialize` and `tools/list`. Open a **new** hop 1 once the disk is fixed. A lost connection to the MCP server (after a long HITL wait or a server restart) is **not** this case: Vauban retries the same `vbw_` on a new connection by itself.
+- A HITL approval covers one call with the arguments the human saw: other arguments are refused (`-32602` `hitl_args_mismatch`), and a visit holds at most 5 open requests (`-32032`).
+- If the session recording cannot be written (full or failing disk), the proxy returns `-32010` `recording_sync_failed`. Vauban never runs a call it cannot record: the call is written first, then sent. If that first write fails, the MCP server never sees the call. If only the result cannot be written, the call ran and its result is withheld. The same applies to `initialize`, and to `tools/list`, which Vauban answers itself from the approved cards (the MCP server never receives it). Open a **new** hop 1 once the disk is fixed. A lost connection to the MCP server (after a long HITL wait or a server restart) is **not** this case: Vauban retries the same `vbw_` on a new connection by itself.
 - Supervisors with a mailbox get HITL / Mission Seal / contestation / drift / changed-tool mail. Empty mailbox or mailer off: no email, the action is still recorded.
 
 ---
@@ -328,5 +411,5 @@ checked against the rules as they are now.
 | Why no MCP OAuth | [`009-mcp-no-oauth-for-now.md`](../adr/009-mcp-no-oauth-for-now.md) |
 | Why the upstream is always HTTPS | [`Vauban_MCP_Architecture_EN(1.0).md`](../technical/Vauban_MCP_Architecture_EN(1.0).md) |
 | Compromised `vbn_` | [`mcp_api_key_compromise.md`](../runbooks/mcp_api_key_compromise.md) |
-| Tool changed upstream | [`Vauban_MCP_Architecture_EN(1.0).md`, §5.4](../technical/Vauban_MCP_Architecture_EN(1.0).md#54-live-tool-definition-drift) |
+| Tool changed upstream | [`Vauban_MCP_Architecture_EN(1.0).md`, §5.4](../technical/Vauban_MCP_Architecture_EN(1.0).md#54-approved-tool-cards-and-change-signals) |
 | FreeBSD staging | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) |
