@@ -366,3 +366,204 @@ async fn attack_rule_form_refusals_create_nothing() {
         "a user without access_rules:write gets no matrix"
     );
 }
+
+/// Separation of duties holds for the person the decision was about,
+/// even when they are a supervisor and someone else opened the case;
+/// once claimed, only the claimer resolves.
+#[tokio::test]
+#[serial]
+async fn attack_contestation_subject_and_non_claimer_cannot_decide() {
+    use vauban_web::error::AppError;
+    use vauban_web::services::access_contestation as svc;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let subject = create_admin_user(&mut conn, &app.auth_service, &unique_name("sod_subj")).await;
+    let opener = create_admin_user(&mut conn, &app.auth_service, &unique_name("sod_open")).await;
+    let first = create_admin_user(&mut conn, &app.auth_service, &unique_name("sod_rev1")).await;
+    let second = create_admin_user(&mut conn, &app.auth_service, &unique_name("sod_rev2")).await;
+    let (session_uuid, _) = seed_terminated_mcp(&mut conn, subject.user.id, opener.user.id).await;
+    let st = &app.app_state;
+    let session = svc::load_session_by_uuid(st, session_uuid).await.unwrap();
+    let c = svc::open_contestation(
+        st,
+        &session,
+        opener.user.id,
+        "Opened for the subject by ops",
+    )
+    .await
+    .unwrap();
+
+    // The page offers the subject (a supervisor) no review action.
+    let page = |token: String| {
+        let path = format!("/sessions/mcp/contestations/{}", c.uuid);
+        async move {
+            app.server
+                .get(&path)
+                .add_header(AUTHORIZATION, app.auth_header(&token))
+                .add_header(COOKIE, format!("access_token={token}"))
+                .await
+        }
+    };
+    let html = page(subject.token.clone()).await.text();
+    assert!(
+        !html.contains("/claim\"") && !html.contains("/uphold\""),
+        "{html}"
+    );
+    let html = page(first.token.clone()).await.text();
+    assert!(html.contains(&format!("/sessions/mcp/contestations/{}/claim", c.uuid)));
+
+    let subj = subject.user.id;
+    assert!(matches!(
+        svc::claim_contestation(st, c.uuid, subj).await,
+        Err(AppError::Authorization(m)) if m.contains("about your own access")
+    ));
+    assert!(matches!(
+        svc::uphold_contestation(st, c.uuid, subj, "self").await,
+        Err(AppError::Authorization(_))
+    ));
+    assert!(
+        svc::claim_contestation(st, c.uuid, opener.user.id)
+            .await
+            .is_err()
+    );
+    assert_eq!(svc::get_by_uuid(st, c.uuid).await.unwrap().status, "open");
+
+    svc::claim_contestation(st, c.uuid, first.user.id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        svc::uphold_contestation(st, c.uuid, second.user.id, "not mine").await,
+        Err(AppError::Authorization(m)) if m.contains("who claimed")
+    ));
+    assert!(matches!(
+        svc::claim_contestation(st, c.uuid, second.user.id).await,
+        Err(AppError::Validation(_))
+    ));
+    let row = svc::get_by_uuid(st, c.uuid).await.unwrap();
+    assert_eq!(
+        (row.status.as_str(), row.claimed_by_id),
+        ("under_review", Some(first.user.id))
+    );
+    let html = page(second.token.clone()).await.text();
+    assert!(
+        !html.contains("/uphold\""),
+        "a non-claimer gets no Uphold form"
+    );
+    let html = page(first.token.clone()).await.text();
+    assert!(html.contains(&format!("/sessions/mcp/contestations/{}/uphold", c.uuid)));
+
+    let done = svc::uphold_contestation(st, c.uuid, first.user.id, "confirmed")
+        .await
+        .unwrap();
+    assert_eq!(
+        (done.status.as_str(), done.resolved_by_id),
+        ("upheld", Some(first.user.id))
+    );
+    assert!(
+        svc::uphold_contestation(st, c.uuid, first.user.id, "again")
+            .await
+            .is_err()
+    );
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Two supervisors claim, then resolve, the same contestation at once:
+/// exactly one claim and one resolution land.
+#[tokio::test]
+#[serial]
+async fn battle_two_supervisors_race_on_one_contestation() {
+    use vauban_web::services::access_contestation as svc;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let subject = create_test_user(&mut conn, &app.auth_service, &unique_name("bt_subj")).await;
+    let a = create_admin_user(&mut conn, &app.auth_service, &unique_name("bt_a")).await;
+    let b = create_admin_user(&mut conn, &app.auth_service, &unique_name("bt_b")).await;
+    let st = app.app_state.clone();
+    for round in 0..4 {
+        let (session_uuid, _) = seed_terminated_mcp(&mut conn, subject.user.id, a.user.id).await;
+        let session = svc::load_session_by_uuid(&st, session_uuid).await.unwrap();
+        let c = svc::open_contestation(&st, &session, subject.user.id, "Battle round contest")
+            .await
+            .unwrap();
+        let (ra, rb) = tokio::join!(
+            svc::claim_contestation(&st, c.uuid, a.user.id),
+            svc::claim_contestation(&st, c.uuid, b.user.id)
+        );
+        assert_eq!(
+            ra.is_ok() as u8 + rb.is_ok() as u8,
+            1,
+            "round {round}: one claim"
+        );
+        let claimer = svc::get_by_uuid(&st, c.uuid)
+            .await
+            .unwrap()
+            .claimed_by_id
+            .unwrap();
+        let (ua, ub) = tokio::join!(
+            svc::uphold_contestation(&st, c.uuid, a.user.id, "a"),
+            svc::uphold_contestation(&st, c.uuid, b.user.id, "b")
+        );
+        assert_eq!(
+            ua.is_ok() as u8 + ub.is_ok() as u8,
+            1,
+            "round {round}: one decision"
+        );
+        let row = svc::get_by_uuid(&st, c.uuid).await.unwrap();
+        assert_eq!(row.status, "upheld");
+        assert_eq!(
+            row.resolved_by_id,
+            Some(claimer),
+            "only the claimer decided"
+        );
+    }
+
+    // Unclaimed: two resolutions racing, still exactly one lands.
+    let (session_uuid, _) = seed_terminated_mcp(&mut conn, subject.user.id, a.user.id).await;
+    let session = svc::load_session_by_uuid(&st, session_uuid).await.unwrap();
+    let c = svc::open_contestation(&st, &session, subject.user.id, "Battle unclaimed contest")
+        .await
+        .unwrap();
+    let (ua, ub) = tokio::join!(
+        svc::uphold_contestation(&st, c.uuid, a.user.id, "a"),
+        svc::uphold_contestation(&st, c.uuid, b.user.id, "b")
+    );
+    assert_eq!(ua.is_ok() as u8 + ub.is_ok() as u8, 1);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A signed-in user without `assets:manage` cannot discover, approve or
+/// disapprove tools, even with a valid token: the route refuses (403)
+/// and the catalogue stays as it was.
+#[tokio::test]
+#[serial]
+async fn attack_catalogue_writes_need_assets_manage() {
+    use crate::web::mcp_rule_prune_e2e_test::{catalogue, cookie, fixture, mcp_asset};
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "atk_cat").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["echo"], false)).await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("atk_cat_u")).await;
+
+    for action in [
+        "discover-mcp-tools",
+        "approve-mcp-tools",
+        "disapprove-mcp-tool",
+    ] {
+        let csrf = app.generate_csrf_token();
+        let r = app
+            .server
+            .post(&format!("/assets/manage/{}/{action}", asset.uuid))
+            .add_header(COOKIE, cookie(&user, &csrf))
+            .form(&[("csrf_token", csrf.as_str()), ("tool_name", "echo")])
+            .await;
+        assert_eq!(r.status_code().as_u16(), 403, "{action}");
+    }
+    let cfg: serde_json::Value = vauban_web::schema::assets::table
+        .filter(vauban_web::schema::assets::id.eq(asset.id))
+        .select(vauban_web::schema::assets::connection_config)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(cfg, asset.connection_config, "the catalogue is untouched");
+}

@@ -34,6 +34,8 @@ pub mod mcp_attribute_diff;
 pub mod mcp_control;
 pub mod mcp_discover;
 pub mod mcp_drift;
+pub mod mcp_drift_mail;
+pub mod mcp_identity_key;
 pub mod mcp_mail;
 pub mod mcp_recheck;
 pub mod mcp_rule_prune;

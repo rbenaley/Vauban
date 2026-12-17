@@ -22,7 +22,12 @@ pub async fn after_api_key_invalidated(
     actor_user_uuid: &str,
     action: ApiKeyLifecycleAction,
 ) {
-    let terminated = terminate_mcp_sessions_for_api_key(state, &key_uuid).await;
+    let decided_by = crate::services::dashboard::snapshot::resolve_user_id_from_uuid(
+        &state.db_pool,
+        actor_user_uuid,
+    )
+    .await;
+    let terminated = terminate_mcp_sessions_for_api_key(state, &key_uuid, decided_by).await;
     let details = serde_json::json!({
         "api_key_id": key_uuid.to_string(),
         "owner_user_id": owner_user_id,
@@ -40,7 +45,7 @@ pub async fn after_api_key_invalidated(
     )
     .await;
     if terminated > 0 {
-        mcp_recheck::notify_policy_changed(state).await;
+        mcp_recheck::notify_policy_changed(state, decided_by).await;
     }
 }
 
@@ -60,7 +65,11 @@ impl ApiKeyLifecycleAction {
 }
 
 /// Terminate live MCP sessions whose `metadata.api_key_id` matches.
-async fn terminate_mcp_sessions_for_api_key(state: &AppState, key_uuid: &Uuid) -> usize {
+async fn terminate_mcp_sessions_for_api_key(
+    state: &AppState,
+    key_uuid: &Uuid,
+    decided_by: Option<i32>,
+) -> usize {
     let Ok(mut conn) = state.db_pool.get().await else {
         tracing::warn!("R2.2: no DB conn; cannot terminate MCP sessions for API key");
         return 0;
@@ -91,8 +100,10 @@ async fn terminate_mcp_sessions_for_api_key(state: &AppState, key_uuid: &Uuid) -
             continue;
         }
         let session_id = session.uuid.to_string();
-        match crate::services::session_termination::terminate_live_session(state, &session, reason)
-            .await
+        match crate::services::session_termination::terminate_live_session(
+            state, &session, reason, decided_by,
+        )
+        .await
         {
             Ok(_) => {
                 n += 1;

@@ -462,15 +462,15 @@ async fn iacs_status_page_renders_canonical_ssh_command() {
     // The status page must render `ssh -i ~/.ssh/id_VAUBAN
     // -L <local>:<asset_host>:<asset_port> ... -p 22322 -N`. Three
     // independent invariants:
-    //   * Lot 3 -- the LHS host:port pair is per-asset, sourced from
+    //   * per-asset target -- the LHS host:port pair is per-asset, sourced from
     //     `proxy_sessions.tunnel_target_addr =
     //     asset.hostname:asset.port` snapshot at session creation.
-    //   * Lot A -- privileged-port unprivilegisation. An IacsModbus
+    //   * privileged-port unprivilegisation. An IacsModbus
     //     asset has `default_port() = 502`, which is privileged on
     //     Unix; the helper `derive_local_forward_port(502) = 50502`
     //     shifts the LHS into the user range so the EWS does not
     //     need root to bind locally.
-    //   * Lot 3+A -- the RHS now carries the asset's real hostname,
+    //   * both -- the RHS now carries the asset's real hostname,
     //     not a hardcoded `127.0.0.1`. The fixture seeds
     //     `<name>-<uuid_prefix>.test.local` so a regression that
     //     re-introduced the hardcoded loopback would fail this

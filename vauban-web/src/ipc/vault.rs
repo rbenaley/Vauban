@@ -92,6 +92,41 @@ impl VaultCryptoClient {
         }
     }
 
+    /// Encrypt plaintext for one asset in a domain bound to assets
+    /// (`mcp_credentials`, `mcp_identity`): the vault authenticates the
+    /// asset UUID with the text, so only the MCP proxy opening a visit of
+    /// that asset can open it. Web can seal, never open.
+    pub async fn encrypt_bound(
+        &self,
+        domain: &str,
+        asset_id: &str,
+        plaintext: &str,
+    ) -> AppResult<String> {
+        let request_id = self.core.alloc_id();
+        let msg = Message::VaultEncryptBound {
+            request_id,
+            domain: domain.to_string(),
+            asset_id: asset_id.to_string(),
+            plaintext: SensitiveString::new(plaintext.to_string()),
+        };
+        debug!(
+            request_id,
+            domain, asset_id, "VaultEncryptBound request sent"
+        );
+        match self.call(msg, request_id).await? {
+            VaultResponse::Encrypt {
+                ciphertext: Some(ct),
+                error: None,
+            } => Ok(ct),
+            VaultResponse::Encrypt { error: Some(e), .. } => {
+                Err(AppError::Ipc(format!("vault encrypt error: {}", e)))
+            }
+            _ => Err(AppError::Ipc(
+                "unexpected vault encrypt response".to_string(),
+            )),
+        }
+    }
+
     /// Decrypt ciphertext with the specified domain keyring.
     ///
     /// Returns the decrypted plaintext as a `SensitiveString`.
@@ -282,6 +317,59 @@ mod tests {
         let id2 = counter.fetch_add(1, Ordering::SeqCst);
         assert_eq!(id1, 1);
         assert_eq!(id2, 2);
+    }
+
+    /// `encrypt_bound` sends the bound verb (domain and asset) and maps the
+    /// vault's answer: a ciphertext, a refusal, or an answer with neither.
+    #[tokio::test]
+    async fn encrypt_bound_sends_the_bound_verb_and_maps_every_answer() {
+        let (web_side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+        let client = VaultCryptoClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+        std::mem::forget(web_side);
+        let pump = Arc::clone(&client);
+        tokio::spawn(async move { pump.process_incoming().await });
+        std::thread::spawn(move || {
+            for (ciphertext, error) in [
+                (Some("v1:SEALED".to_string()), None),
+                (
+                    None,
+                    Some("binding refused: asset id is not a canonical UUID".to_string()),
+                ),
+                (None, None),
+            ] {
+                let Ok(Message::VaultEncryptBound {
+                    request_id,
+                    domain,
+                    asset_id,
+                    plaintext,
+                }) = peer.recv()
+                else {
+                    panic!("expected VaultEncryptBound");
+                };
+                assert_eq!(domain, "mcp_credentials");
+                assert_eq!(asset_id, "a-1");
+                assert_eq!(plaintext.as_str(), "bearer");
+                peer.send(&Message::VaultEncryptResponse {
+                    request_id,
+                    ciphertext,
+                    error,
+                })
+                .unwrap();
+            }
+        });
+        let ask = || client.encrypt_bound("mcp_credentials", "a-1", "bearer");
+        assert_eq!(ask().await.unwrap(), "v1:SEALED");
+        assert_eq!(
+            ask().await.unwrap_err().to_string(),
+            AppError::Ipc(
+                "vault encrypt error: binding refused: asset id is not a canonical UUID".into()
+            )
+            .to_string()
+        );
+        assert_eq!(
+            ask().await.unwrap_err().to_string(),
+            AppError::Ipc("unexpected vault encrypt response".into()).to_string()
+        );
     }
 
     #[test]

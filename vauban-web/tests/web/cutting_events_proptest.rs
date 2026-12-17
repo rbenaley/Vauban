@@ -127,7 +127,7 @@ async fn run_case(app: &TestApp, state: &vauban_web::AppState, mcp: &IpcChannel,
         REASON_ASSET_RECONFIGURED
     };
     let target = assets_ids[case.target];
-    let ended = terminate_open_sessions_on_asset(state, target, reason)
+    let ended = terminate_open_sessions_on_asset(state, target, reason, None)
         .await
         .unwrap();
 
@@ -168,7 +168,7 @@ async fn run_case(app: &TestApp, state: &vauban_web::AppState, mcp: &IpcChannel,
     }
     drop(conn);
 
-    let again = terminate_open_sessions_on_asset(state, target, reason)
+    let again = terminate_open_sessions_on_asset(state, target, reason, None)
         .await
         .unwrap();
     assert_eq!(again, 0, "{case:?}");

@@ -477,10 +477,14 @@ pub async fn terminate_session(
     // Shared terminate core: DB update (+ recording fields), hydration
     // enqueue, proxy-side force-close (SSH/RDP/IACS). Same seam as
     // account deactivation and the JIT grant revocation cascade.
+    let decided_by =
+        crate::services::dashboard::snapshot::resolve_user_id_from_uuid(&state.db_pool, &user.uuid)
+            .await;
     let updated_session = crate::services::session_termination::terminate_live_session(
         &state,
         &session_row,
         "user_terminated",
+        decided_by,
     )
     .await?;
 

@@ -307,16 +307,10 @@ async fn decide_web(
     let _ = state
         .broadcast
         .send(
-            &crate::services::broadcast::WsChannel::Notifications,
-            crate::services::broadcast::WsMessage::new(
+            &crate::services::broadcast::WsChannel::AdminMcpSupervision,
+            crate::services::broadcast::WsMessage::signal(
                 "jit-notification",
-                serde_json::json!({
-                    "type": "mcp_hitl_decided",
-                    "session_uuid": session_id,
-                    "pending_id": pending_id,
-                    "decision": decision,
-                })
-                .to_string(),
+                &serde_json::json!({"type": "mcp_hitl_decided"}),
             ),
         )
         .await;

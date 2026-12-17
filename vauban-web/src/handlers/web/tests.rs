@@ -1769,3 +1769,130 @@ fn test_apply_mcp_tls_spki_validates_and_stores() {
     apply_mcp_tls_spki(&mut not_object, Some(&pin)).unwrap();
     assert!(not_object.is_null());
 }
+
+/// An MCP asset's bearer and identity seed go to their own domains bound
+/// to the asset; every other asset keeps the shared credentials domain.
+#[test]
+fn mcp_secrets_go_to_domains_bound_to_the_asset() {
+    use crate::models::asset::AssetType;
+    assert_eq!(
+        mcp_secret_domain(AssetType::Mcp, "password"),
+        Some("mcp_credentials")
+    );
+    assert_eq!(
+        mcp_secret_domain(AssetType::Mcp, "identity_signing_key"),
+        Some("mcp_identity")
+    );
+    assert_eq!(
+        mcp_secret_domain(AssetType::Mcp, "private_key"),
+        Some("mcp_credentials")
+    );
+    for t in AssetType::ALL.iter().filter(|t| **t != AssetType::Mcp) {
+        for f in crate::models::asset::CREDENTIAL_FIELDS {
+            assert_eq!(mcp_secret_domain(*t, f), None, "{t:?} {f}");
+        }
+    }
+}
+
+/// The seals a test vault saw: (verb, domain, asset id).
+type SealLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, String, String)>>>;
+
+/// A vault peer on a thread: it answers a seal of `"refuse"` with an error
+/// and every other seal with a ciphertext, and records (verb, domain, asset).
+fn seal_recording_vault() -> (std::sync::Arc<crate::ipc::VaultCryptoClient>, SealLog) {
+    use shared::messages::Message;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    let (web_side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+    let client =
+        crate::ipc::VaultCryptoClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+    std::mem::forget(web_side);
+    let pump = std::sync::Arc::clone(&client);
+    tokio::spawn(async move { pump.process_incoming().await });
+    std::thread::spawn(move || {
+        while let Ok(msg) = peer.recv() {
+            let (request_id, plaintext, entry) = match msg {
+                Message::VaultEncrypt {
+                    request_id,
+                    domain,
+                    plaintext,
+                } => (
+                    request_id,
+                    plaintext,
+                    ("VaultEncrypt", domain, String::new()),
+                ),
+                Message::VaultEncryptBound {
+                    request_id,
+                    domain,
+                    asset_id,
+                    plaintext,
+                } => (
+                    request_id,
+                    plaintext,
+                    ("VaultEncryptBound", domain, asset_id),
+                ),
+                other => panic!("web sent {other:?}"),
+            };
+            log.lock().unwrap().push(entry);
+            let refused = plaintext.as_str() == "refuse";
+            let _ = peer.send(&Message::VaultEncryptResponse {
+                request_id,
+                ciphertext: (!refused).then(|| "v1:SEALED".to_string()),
+                error: refused.then(|| "domain refused".to_string()),
+            });
+        }
+    });
+    (client, seen)
+}
+
+/// Saving an SSH asset seals its password in the shared `credentials`
+/// domain; an MCP asset's secrets are sealed for the asset; a vault refusal
+/// fails the save (nothing is stored in clear).
+#[tokio::test]
+async fn saved_secrets_are_sealed_in_the_domain_of_their_asset_type() {
+    use crate::models::asset::AssetType;
+    let (vault, seen) = seal_recording_vault();
+    let asset = ::uuid::Uuid::parse_str("0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01").unwrap();
+
+    let mut ssh = serde_json::json!({"username": "root", "password": "pw"});
+    encrypt_connection_config(&vault, &mut ssh, AssetType::Ssh, &asset)
+        .await
+        .unwrap();
+    assert_eq!(ssh["password"], "v1:SEALED");
+    assert_eq!(ssh["username"], "root");
+
+    let mut mcp = serde_json::json!({"password": "bearer", "identity_signing_key": "seed"});
+    encrypt_connection_config(&vault, &mut mcp, AssetType::Mcp, &asset)
+        .await
+        .unwrap();
+    assert_eq!(mcp["password"], "v1:SEALED");
+    assert_eq!(mcp["identity_signing_key"], "v1:SEALED");
+
+    let mut refused = serde_json::json!({"password": "refuse"});
+    let err = encrypt_connection_config(&vault, &mut refused, AssetType::Mcp, &asset)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("vault encrypt error: domain refused"),
+        "{err}"
+    );
+    assert_eq!(refused["password"], "refuse", "left for the caller to drop");
+
+    let id = asset.to_string();
+    let mut got = seen.lock().unwrap().clone();
+    got[1..3].sort();
+    assert_eq!(
+        got,
+        vec![
+            ("VaultEncrypt", "credentials".to_string(), String::new()),
+            (
+                "VaultEncryptBound",
+                "mcp_credentials".to_string(),
+                id.clone()
+            ),
+            ("VaultEncryptBound", "mcp_identity".to_string(), id.clone()),
+            ("VaultEncryptBound", "mcp_credentials".to_string(), id),
+        ]
+    );
+}

@@ -165,6 +165,32 @@ pub struct CreateAssetWebForm {
     pub mcp_tls_spki: Option<String>,
     /// Hop-2 transport for an MCP asset: `direct` or `tunnel`.
     pub mcp_transport: Option<String>,
+    /// `on` tells the MCP upstream who is behind each visit; stored as
+    /// `connection_config.forward_identity_headers`. Ignored for non-MCP assets.
+    pub mcp_forward_identity: Option<String>,
+}
+
+/// `on` turns identity forwarding on and any other answer turns it off.
+/// Blank keeps the stored setting.
+fn apply_mcp_forward_identity(
+    config: &mut serde_json::Value,
+    asset_type: crate::models::asset::AssetType,
+    raw: Option<&str>,
+) {
+    use crate::models::asset::AssetType;
+    if asset_type != AssetType::Mcp {
+        return;
+    }
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(obj) = config.as_object_mut() else {
+        return;
+    };
+    obj.insert(
+        "forward_identity_headers".to_string(),
+        serde_json::Value::Bool(raw == "on"),
+    );
 }
 
 fn apply_mcp_transport(
@@ -424,15 +450,16 @@ pub async fn create_asset_web(
         parsed_asset_type,
         form.mcp_transport.as_deref(),
     );
-
-    if let Some(ref vault) = state.vault_client
-        && let Err(e) = encrypt_connection_config(vault, &mut connection_config).await
-    {
-        tracing::error!("Failed to encrypt connection config: {}", e);
-        return flash_redirect(
-            flash.error("Failed to encrypt credentials"),
-            "/assets/manage/new",
-        );
+    apply_mcp_forward_identity(
+        &mut connection_config,
+        parsed_asset_type,
+        form.mcp_forward_identity.as_deref(),
+    );
+    // A forwarding asset gets its identity signing pair only when the vault
+    // can seal it: a private key never rests in clear in the database.
+    // Without a vault the open is refused until a key is sealed.
+    if state.vault_client.is_some() {
+        crate::services::mcp_identity_key::ensure_identity_key(&mut connection_config);
     }
 
     // Issue #17: every create produces a fresh UUID. Soft-deleted rows
@@ -441,8 +468,20 @@ pub async fn create_asset_web(
     // policy (RG-ASS-04) make any other path a security regression.
     // Uniqueness is now enforced on the asset `name` among active rows
     // (idx_assets_name_active); the same host/port/account may be
-    // registered under several distinct names.
+    // registered under several distinct names. Minted before the
+    // credentials are sealed: they are sealed for this asset.
     let new_uuid = ::uuid::Uuid::new_v4();
+
+    let (cfg, ty) = (&mut connection_config, parsed_asset_type);
+    if let Some(ref vault) = state.vault_client
+        && let Err(e) = encrypt_connection_config(vault, cfg, ty, &new_uuid).await
+    {
+        tracing::error!("Failed to encrypt connection config: {}", e);
+        return flash_redirect(
+            flash.error("Failed to encrypt credentials"),
+            "/assets/manage/new",
+        );
+    }
 
     // Issue #22 — stamp the audit pair on creation so the
     // Metadata UI surfaces "Created by" / "Updated by" without
@@ -1406,9 +1445,20 @@ pub async fn asset_edit(
             Some("tunnel") => "tunnel".to_string(),
             _ => "direct".to_string(),
         },
+        mcp_forward_identity: crate::services::mcp_session::mcp_forward_identity(
+            &asset_connection_config,
+        ),
+        mcp_identity_public_key: crate::services::mcp_identity_key::identity_public_key(
+            &asset_connection_config,
+        ),
         mcp_tools,
         mcp_instructions,
-        mcp_pending_digest: crate::services::mcp_discover::pending_digest(&asset_connection_config),
+        mcp_approve_all_digest: crate::services::mcp_discover::approve_all_digest(
+            &asset_connection_config,
+        ),
+        mcp_approve_all_count: crate::services::mcp_discover::approvable_count(
+            &asset_connection_config,
+        ),
     };
 
     let base = BaseTemplate::new(
@@ -1472,6 +1522,9 @@ pub struct UpdateAssetForm {
     pub ssh_key_source: Option<String>,
     pub rdp_domain: Option<String>,
     pub mcp_transport: Option<String>,
+    /// See `CreateAssetWebForm::mcp_forward_identity`. Blank keeps the
+    /// stored setting.
+    pub mcp_forward_identity: Option<String>,
     /// RDP NLA auth mode: `ntlm` | `kerberos_restricted_admin` | `kerberos`
     /// | `kerberos_remote_guard` (see `CreateAssetWebForm::rdp_auth_mode`).
     pub rdp_auth_mode: Option<String>,
@@ -1837,9 +1890,26 @@ pub async fn update_asset_web(
         effective_asset_type,
         form.mcp_transport.as_deref(),
     );
+    apply_mcp_forward_identity(
+        &mut connection_config,
+        effective_asset_type,
+        form.mcp_forward_identity.as_deref(),
+    );
+    // A forwarding asset gets its identity signing pair only when the vault
+    // can seal it: a private key never rests in clear in the database.
+    // Without a vault the open is refused until a key is sealed.
+    if state.vault_client.is_some() {
+        crate::services::mcp_identity_key::ensure_identity_key(&mut connection_config);
+    }
 
     if let Some(ref vault) = state.vault_client
-        && let Err(e) = encrypt_connection_config(vault, &mut connection_config).await
+        && let Err(e) = encrypt_connection_config(
+            vault,
+            &mut connection_config,
+            effective_asset_type,
+            &asset_uuid,
+        )
+        .await
     {
         tracing::error!("Failed to encrypt connection config: {}", e);
         return htmx_or_flash_redirect(
@@ -1927,6 +1997,7 @@ pub async fn update_asset_web(
                 crate::services::session_termination::end_visits_on_reconfigured_asset(
                     &state,
                     existing.id,
+                    actor_id,
                 )
                 .await;
             }
@@ -2112,6 +2183,7 @@ pub async fn delete_asset_web(
                 &state,
                 asset_id,
                 crate::services::session_termination::REASON_ASSET_DELETED,
+                actor_id,
             )
             .await
             {
@@ -2183,6 +2255,30 @@ mod tests {
     //! Forbidden patterns are built from `format!` so the test cannot
     //! match its own assertion strings (lesson learned from the
     //! recording hydrator test suite, issue #29).
+
+    /// "Forward identity": only `on` turns it on; blank, a non-MCP asset
+    /// or a config that is not an object leave what is stored.
+    #[test]
+    fn forward_identity_answer_is_stored_for_mcp_assets_only() {
+        use super::apply_mcp_forward_identity;
+        use crate::models::asset::AssetType;
+        use serde_json::json;
+
+        let apply = |mut config: serde_json::Value, ty, raw| {
+            apply_mcp_forward_identity(&mut config, ty, raw);
+            config
+        };
+        let on = json!({"forward_identity_headers": true});
+        let off = json!({"forward_identity_headers": false});
+
+        assert_eq!(apply(json!({}), AssetType::Mcp, Some(" on ")), on);
+        assert_eq!(apply(on.clone(), AssetType::Mcp, Some("off")), off);
+        assert_eq!(apply(on.clone(), AssetType::Mcp, Some("yes")), off);
+        assert_eq!(apply(on.clone(), AssetType::Mcp, Some("  ")), on);
+        assert_eq!(apply(on.clone(), AssetType::Mcp, None), on);
+        assert_eq!(apply(json!({}), AssetType::Ssh, Some("on")), json!({}));
+        assert_eq!(apply(json!(null), AssetType::Mcp, Some("on")), json!(null));
+    }
 
     /// The admin "Manage Assets" zone must NEVER expose a code path
     /// that can open a session. This source-level test enforces the

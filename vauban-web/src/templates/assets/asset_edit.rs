@@ -2,8 +2,8 @@
 use askama::Template;
 
 use crate::services::mcp_discover::{
-    CHANGED_DESCRIPTION, CHANGED_INPUT_SCHEMA, DiscoveredTool, INSTRUCTIONS_KEY, PendingReason,
-    UpstreamInstructionsEntry,
+    CHANGED_DESCRIPTION, CHANGED_EXTRAS, CHANGED_INPUT_SCHEMA, DiscoveredTool, INSTRUCTIONS_KEY,
+    PendingReason, UpstreamInstructionsEntry, schema_problem,
 };
 use crate::templates::base::{FlashMessage, UserContext, VaubanConfig};
 
@@ -52,6 +52,28 @@ pub struct McpToolRow {
     pub schema_changed: bool,
     pub approved_schema: String,
     pub current_schema: String,
+    /// Refused, and the last discovery did not see it: no Approve offered.
+    pub upstream_absent: bool,
+    /// Why the tool can never be approved (its name breaks the rule).
+    pub unapprovable: Option<String>,
+    /// Why Vauban cannot check its input schema: never approvable.
+    pub schema_unverifiable: Option<String>,
+    /// The input schema uses the `format` keyword, which JSON Schema makes
+    /// an annotation: Vauban does not check it, the page says so.
+    pub format_not_enforced: bool,
+    /// Whether the row offers Approve: the same rule the POST applies
+    /// (`mcp_discover::approvable`), so the page never offers what the
+    /// server refuses.
+    pub approvable: bool,
+    /// Approved before Vauban read extras, and the server serves some:
+    /// agents do not see them until an Approve covers them.
+    pub extras_pending: bool,
+    /// The extras the server serves (title, annotations, output schema),
+    /// pretty JSON; empty when none.
+    pub extras: String,
+    /// Before/after of the extras under "View change".
+    pub extras_changed: bool,
+    pub approved_extras: String,
 }
 
 impl McpToolRow {
@@ -65,6 +87,7 @@ impl McpToolRow {
             .map(|f| match f.as_str() {
                 CHANGED_DESCRIPTION => "description",
                 CHANGED_INPUT_SCHEMA => "input schema",
+                CHANGED_EXTRAS => "title, annotations or output schema",
                 other => other,
             })
             .collect();
@@ -74,7 +97,8 @@ impl McpToolRow {
         };
         Self {
             name: t.name.clone(),
-            fingerprint: t.fingerprint(),
+            // The whole card the page shows: the Approve form sends it back.
+            fingerprint: t.approval_fingerprint(),
             description: t.description.clone(),
             status,
             hitl: t.hitl,
@@ -91,8 +115,31 @@ impl McpToolRow {
             schema_changed: changed && t.changed_fields.iter().any(|f| f == CHANGED_INPUT_SCHEMA),
             approved_schema: pretty(t.approved_input_schema.as_ref()),
             current_schema: pretty(t.input_schema.as_ref()),
+            upstream_absent: t.upstream_absent,
+            unapprovable: t.unapprovable.clone(),
+            schema_unverifiable: schema_problem(t),
+            format_not_enforced: t.input_schema.as_ref().is_some_and(schema_uses_format),
+            approvable: crate::services::mcp_discover::approvable(t),
+            extras_pending: t.extras_pending(),
+            extras: t
+                .extras
+                .as_ref()
+                .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+                .unwrap_or_default(),
+            extras_changed: changed && t.changed_fields.iter().any(|f| f == CHANGED_EXTRAS),
+            approved_extras: pretty(t.approved_extras.as_ref()),
         }
     }
+}
+
+/// Whether a JSON Schema uses the `format` keyword anywhere (a property
+/// merely named `format`, or data under `enum`/`const`/`default`/
+/// `examples`, does not count). The validator's own list of unenforced
+/// annotations decides, so the page and the checker never disagree.
+pub fn schema_uses_format(schema: &serde_json::Value) -> bool {
+    shared::json_schema::unenforced_annotations(schema)
+        .iter()
+        .any(|path| path.ends_with("/format"))
 }
 
 /// Upstream `initialize.instructions` row of the panel.
@@ -185,13 +232,21 @@ pub struct AssetEdit {
     pub mcp_tls_spki: Option<String>,
     /// Stored hop-2 transport (`direct` | `tunnel`, MCP only).
     pub mcp_transport: String,
+    /// Whether the upstream is told who is behind each visit (MCP only).
+    pub mcp_forward_identity: bool,
+    /// The public key the upstream verifies `X-Vauban-Identity` with
+    /// (base64url Ed25519), once the asset has its pair (MCP only).
+    pub mcp_identity_public_key: Option<String>,
     /// TOFU catalogue rows (MCP only).
     pub mcp_tools: Vec<McpToolRow>,
     /// Pinned upstream instructions (MCP only, when the upstream sends any).
     pub mcp_instructions: Option<McpInstructionsRow>,
-    /// What "Approve pending" would approve on this page
-    /// (`mcp_discover::pending_digest`); that form sends it back.
-    pub mcp_pending_digest: String,
+    /// What "Approve all" would approve on this page
+    /// (`mcp_discover::approve_all_digest`); that form sends it back.
+    pub mcp_approve_all_digest: String,
+    /// How many items "Approve all" covers (`mcp_discover::approvable_count`).
+    /// The button is hidden at zero.
+    pub mcp_approve_all_count: usize,
 }
 
 #[derive(Template)]
@@ -246,9 +301,12 @@ mod tests {
             rdp_auth_mode: "ntlm".to_string(),
             mcp_tls_spki: None,
             mcp_transport: "direct".to_string(),
+            mcp_forward_identity: false,
+            mcp_identity_public_key: None,
             mcp_tools: Vec::new(),
             mcp_instructions: None,
-            mcp_pending_digest: String::new(),
+            mcp_approve_all_digest: String::new(),
+            mcp_approve_all_count: 0,
         }
     }
 
@@ -338,6 +396,69 @@ mod tests {
             "tunnel not preselected"
         );
         assert!(!html.contains(r#"<option value="direct" selected>"#));
+    }
+
+    #[test]
+    fn edit_form_shows_the_identity_public_key() {
+        use askama::Template;
+        for (forward, key, shown) in [
+            (true, Some("PUBKEY-b64url"), true),
+            (false, Some("PUBKEY-b64url"), false),
+            (true, None, false),
+        ] {
+            let mut asset = create_test_asset_edit();
+            asset.asset_type = "mcp".to_string();
+            asset.mcp_forward_identity = forward;
+            asset.mcp_identity_public_key = key.map(str::to_string);
+            let html = AssetEditTemplate {
+                title: "Edit Asset".to_string(),
+                user: None,
+                vauban: create_test_vauban_config(),
+                messages: Vec::new(),
+                language_code: "en".to_string(),
+                sidebar_content: None,
+                header_user: None,
+                asset,
+                iacs_asset_types: AssetType::iacs_select_options(),
+                ntlm_denied: false,
+                remote_guard_outbound_identity_allowed: false,
+            }
+            .render()
+            .unwrap();
+            assert_eq!(html.contains("PUBKEY-b64url"), shown, "{forward} {key:?}");
+            assert_eq!(html.contains(r#"id="mcp-identity-public-key""#), shown);
+        }
+    }
+
+    #[test]
+    fn edit_form_keeps_the_stored_identity_forwarding() {
+        use askama::Template;
+        for (stored, selected, other) in [(true, "on", "off"), (false, "off", "on")] {
+            let mut asset = create_test_asset_edit();
+            asset.asset_type = "mcp".to_string();
+            asset.mcp_forward_identity = stored;
+            let html = AssetEditTemplate {
+                title: "Edit Asset".to_string(),
+                user: None,
+                vauban: create_test_vauban_config(),
+                messages: Vec::new(),
+                language_code: "en".to_string(),
+                sidebar_content: None,
+                header_user: None,
+                asset,
+                iacs_asset_types: AssetType::iacs_select_options(),
+                ntlm_denied: false,
+                remote_guard_outbound_identity_allowed: false,
+            }
+            .render()
+            .unwrap();
+            assert!(html.contains(r#"name="mcp_forward_identity""#));
+            assert!(
+                html.contains(&format!(r#"<option value="{selected}" selected>"#)),
+                "{selected} not preselected"
+            );
+            assert!(!html.contains(&format!(r#"<option value="{other}" selected>"#)));
+        }
     }
 
     #[test]
@@ -534,6 +655,264 @@ mod tests {
         assert!(html.contains("data-testid=\"mcp-tool-schema-changed\""));
         assert!(html.contains("data-testid=\"mcp-instructions-diff\""));
         assert!(html.contains("value=\"__vauban_upstream_instructions\""));
+    }
+
+    #[test]
+    fn the_format_keyword_is_found_anywhere_but_in_names_and_data() {
+        use serde_json::json;
+        assert!(schema_uses_format(
+            &json!({"type": "string", "format": "email"})
+        ));
+        assert!(schema_uses_format(
+            &json!({"type": "object", "properties": {
+                "due": {"type": "string", "format": "date-time"}
+            }})
+        ));
+        assert!(schema_uses_format(
+            &json!({"anyOf": [{"type": "integer"}, {"format": "uri"}]})
+        ));
+        assert!(schema_uses_format(
+            &json!({"$defs": {"d": {"items": {"format": "uuid"}}}})
+        ));
+        // A property named "format", data and an empty schema do not count.
+        assert!(!schema_uses_format(
+            &json!({"type": "object", "properties": {
+                "format": {"type": "string"}
+            }})
+        ));
+        assert!(!schema_uses_format(
+            &json!({"enum": [{"format": "x"}], "default": {"format": "y"}})
+        ));
+        assert!(!schema_uses_format(&json!({"type": "object"})));
+    }
+
+    #[test]
+    fn a_tool_using_format_shows_that_vauban_does_not_enforce_it() {
+        let tool = |schema: serde_json::Value| {
+            McpToolRow::from_tool(
+                &DiscoveredTool {
+                    name: "create_task".into(),
+                    description: "d".into(),
+                    input_schema: Some(schema),
+                    ..Default::default()
+                },
+                chrono_tz::UTC,
+            )
+        };
+        let with = tool(serde_json::json!({"type": "object", "properties": {
+            "due": {"type": "string", "format": "date"}
+        }}));
+        let without = tool(serde_json::json!({"type": "object"}));
+        assert!(with.format_not_enforced && !without.format_not_enforced);
+        let mut asset = create_test_asset_edit();
+        asset.asset_type = "mcp".into();
+        asset.mcp_tools = vec![with];
+        let html = render_mcp(asset);
+        assert!(html.contains("data-testid=\"mcp-tool-format-not-enforced\""));
+        assert!(html.contains("format is not enforced by Vauban"));
+        let mut asset = create_test_asset_edit();
+        asset.asset_type = "mcp".into();
+        asset.mcp_tools = vec![without];
+        assert!(!render_mcp(asset).contains("mcp-tool-format-not-enforced"));
+    }
+
+    fn render_mcp(asset: AssetEdit) -> String {
+        AssetEditTemplate {
+            title: "Edit".into(),
+            user: None,
+            vauban: create_test_vauban_config(),
+            messages: Vec::new(),
+            language_code: "en".into(),
+            sidebar_content: None,
+            header_user: None,
+            asset,
+            iacs_asset_types: AssetType::iacs_select_options(),
+            ntlm_denied: false,
+            remote_guard_outbound_identity_allowed: false,
+        }
+        .render()
+        .unwrap()
+    }
+
+    /// A row as `from_tool` builds it for a plain tool of this status.
+    fn row(name: &str, status: &str) -> McpToolRow {
+        McpToolRow {
+            name: name.into(),
+            fingerprint: format!("fp-{name}"),
+            status: status.into(),
+            approvable: matches!(status, "pending" | "disapproved"),
+            ..Default::default()
+        }
+    }
+
+    /// The `<li>` of one tool.
+    fn tool_li<'a>(html: &'a str, name: &str) -> &'a str {
+        let start = html
+            .find(&format!("data-tool=\"{name}\""))
+            .unwrap_or_else(|| panic!("row {name}"));
+        let end = html[start..]
+            .find("</li>")
+            .map_or(html.len(), |e| start + e);
+        &html[start..end]
+    }
+
+    #[test]
+    fn approve_all_shows_how_many_and_hides_at_zero() {
+        let mut asset = create_test_asset_edit();
+        asset.asset_type = "mcp".into();
+        asset.mcp_tools = vec![row("a", "approved")];
+        let html = render_mcp(asset.clone());
+        assert!(!html.contains("data-testid=\"mcp-approve-pending\""));
+
+        asset.mcp_approve_all_count = 3;
+        asset.mcp_approve_all_digest = "digest-xyz".into();
+        let html = render_mcp(asset);
+        assert!(html.contains("data-testid=\"mcp-approve-pending\""));
+        assert!(html.contains("Approve all (3)"));
+        assert!(
+            html.contains("Approves pending and disapproved tools"),
+            "the button says it also lifts refusals"
+        );
+        assert!(html.contains("value=\"digest-xyz\""));
+    }
+
+    /// An approved tool whose extras were never approved shows the badge
+    /// and an Approve; every row shows its whole card in a fold, and a
+    /// changed card shows the extras before and after.
+    #[test]
+    fn full_cards_and_unapproved_extras_are_shown() {
+        let mut asset = create_test_asset_edit();
+        asset.asset_type = "mcp".into();
+        let long = format!("Deletes one task. {}", "Really. ".repeat(40));
+        asset.mcp_tools = vec![
+            McpToolRow {
+                extras_pending: true,
+                approvable: true,
+                extras: "{\"title\": \"Delete <b>\"}".into(),
+                description: long.clone(),
+                ..row("del", "approved")
+            },
+            McpToolRow {
+                approved_description: Some("Old".into()),
+                extras_changed: true,
+                approved_extras: "{}".into(),
+                ..row("chg", "pending")
+            },
+            row("plain", "approved"),
+        ];
+        let html = render_mcp(asset);
+        let del = tool_li(&html, "del");
+        assert!(del.contains("data-testid=\"mcp-tool-extras-pending\""));
+        assert!(
+            del.contains("data-testid=\"mcp-tool-approve\""),
+            "extras can be approved"
+        );
+        assert!(del.contains("data-testid=\"mcp-tool-card\""));
+        assert!(del.contains(long.trim_end()), "the whole description");
+        assert!(
+            del.contains("Delete &lt;b&gt;") || del.contains("Delete &#60;b&#62;"),
+            "{del}"
+        );
+        let chg = tool_li(&html, "chg");
+        assert!(chg.contains("data-testid=\"mcp-tool-extras-changed\""));
+        assert!(chg.contains("data-testid=\"mcp-tool-extras-after\">(none)"));
+        let plain = tool_li(&html, "plain");
+        assert!(!plain.contains("mcp-tool-extras-pending"));
+        assert!(!plain.contains("data-testid=\"mcp-tool-approve\""));
+        assert!(!plain.contains("mcp-tool-card-extras"));
+    }
+
+    #[test]
+    fn each_status_offers_the_right_actions() {
+        let mut asset = create_test_asset_edit();
+        asset.asset_type = "mcp".into();
+        asset.mcp_tools = vec![
+            row("ok", "approved"),
+            row("wait", "pending"),
+            row("no", "disapproved"),
+            row("gone", "tombstone"),
+            McpToolRow {
+                upstream_absent: true,
+                approvable: false,
+                ..row("dropped", "disapproved")
+            },
+            McpToolRow {
+                unapprovable: Some("Its name may only use letters <x>.".into()),
+                approvable: false,
+                ..row("bad name", "pending")
+            },
+        ];
+        let html = render_mcp(asset);
+        let approve = "data-testid=\"mcp-tool-approve\"";
+        let refuse = "data-testid=\"mcp-tool-disapprove\"";
+
+        let ok = tool_li(&html, "ok");
+        assert!(!ok.contains(approve) && ok.contains(refuse));
+        assert!(ok.contains("/disapprove-mcp-tool"));
+
+        let wait = tool_li(&html, "wait");
+        assert!(wait.contains(approve) && wait.contains(refuse));
+        assert!(wait.contains("value=\"fp-wait\""));
+
+        let no = tool_li(&html, "no");
+        assert!(no.contains(approve) && !no.contains(refuse));
+        assert!(no.contains("bg-red-100"), "refused badge");
+        assert!(
+            no.contains("value=\"fp-no\""),
+            "Approve pins what was shown"
+        );
+
+        let gone = tool_li(&html, "gone");
+        assert!(!gone.contains(approve) && !gone.contains(refuse));
+
+        let bad = tool_li(&html, "bad name");
+        assert!(!bad.contains(approve), "never approvable");
+        assert!(bad.contains("not approvable") && bad.contains("Its name may only use"));
+        assert!(!bad.contains("<x>") && bad.contains("&#60;x&#62;"), "{bad}");
+
+        let dropped = tool_li(&html, "dropped");
+        assert!(!dropped.contains(approve) && !dropped.contains(refuse));
+        assert!(dropped.contains("no longer served"));
+        assert!(!no.contains("no longer served"));
+    }
+
+    #[test]
+    fn a_row_built_from_a_dropped_refusal_offers_no_approve() {
+        let t = DiscoveredTool {
+            name: "x".into(),
+            status: Some(crate::services::mcp_discover::ToolCatalogStatus::Disapproved),
+            upstream_absent: true,
+            ..Default::default()
+        };
+        let row = McpToolRow::from_tool(&t, chrono_tz::UTC);
+        assert!(row.upstream_absent);
+        assert!(!row.approvable);
+    }
+
+    /// The row offers Approve exactly when the POST would accept it.
+    #[test]
+    fn a_row_offers_approve_by_the_server_rule() {
+        use crate::services::mcp_discover::{ToolCatalogStatus as S, approvable};
+        let tools = [
+            (S::Pending, false, None, true),
+            (S::Approved, false, None, false),
+            (S::Disapproved, false, None, true),
+            (S::Disapproved, true, None, false),
+            (S::Tombstone, false, None, false),
+            (S::Pending, false, Some("bad".to_string()), false),
+        ];
+        for (status, absent, unapprovable, offered) in tools {
+            let t = DiscoveredTool {
+                name: "t".into(),
+                status: Some(status),
+                upstream_absent: absent,
+                unapprovable,
+                ..Default::default()
+            };
+            let row = McpToolRow::from_tool(&t, chrono_tz::UTC);
+            assert_eq!(row.approvable, approvable(&t), "{status:?}");
+            assert_eq!(row.approvable, offered, "{status:?}");
+        }
     }
 
     #[test]

@@ -1962,7 +1962,12 @@ pub async fn revoke_access_request(
     // session -- layer 3 (WS probe) and the IACS watchdog backstop
     // any failure here.
     if let ApprovalOutcome::Recorded { session_uuid, .. } = &outcome {
-        cascade_terminate_grant_sessions(&state, *session_uuid).await;
+        let decided_by = crate::services::dashboard::snapshot::resolve_user_id_from_uuid(
+            &state.db_pool,
+            &auth_user.uuid,
+        )
+        .await;
+        cascade_terminate_grant_sessions(&state, *session_uuid, decided_by).await;
     }
 
     Ok(approval_outcome_to_response(
@@ -2054,7 +2059,11 @@ pub async fn update_access_duration(
 /// Terminate every open (live or suspended) proxy session of the (requester, asset) couple
 /// of a just-revoked grant. Best-effort: each failure is logged; the
 /// WS revalidation probe and the IACS watchdog backstop leftovers.
-async fn cascade_terminate_grant_sessions(state: &AppState, grant_uuid: ::uuid::Uuid) {
+async fn cascade_terminate_grant_sessions(
+    state: &AppState,
+    grant_uuid: ::uuid::Uuid,
+    decided_by: Option<i32>,
+) {
     use crate::models::session::ProxySession;
 
     let mut conn = match state.db_pool.get().await {
@@ -2093,6 +2102,7 @@ async fn cascade_terminate_grant_sessions(state: &AppState, grant_uuid: ::uuid::
             state,
             session,
             "access_revoked",
+            decided_by,
         )
         .await
         {
@@ -2282,12 +2292,13 @@ async fn dispatch_approval_decision(
                     .broadcast
                     .send(
                         &crate::services::broadcast::WsChannel::Notifications,
-                        crate::services::broadcast::WsMessage::new(
+                        crate::services::broadcast::WsMessage::signal(
                             "jit-notification",
-                            format!(
-                                r#"{{"type":"{}","session_uuid":"{}","user_uuid":"{}"}}"#,
-                                kind_str, session_uuid, req_uuid
-                            ),
+                            &serde_json::json!({
+                                "type": kind_str,
+                                "session_uuid": session_uuid.to_string(),
+                                "user_uuid": req_uuid.to_string(),
+                            }),
                         ),
                     )
                     .await;
@@ -2427,15 +2438,12 @@ pub(crate) async fn announce_access_request(state: &AppState, notice: &AccessReq
         .broadcast
         .send(
             &crate::services::broadcast::WsChannel::Notifications,
-            crate::services::broadcast::WsMessage::new(
+            crate::services::broadcast::WsMessage::signal(
                 "jit-notification",
-                serde_json::json!({
+                &serde_json::json!({
                     "type": "access_request",
-                    "user": notice.requester_username,
-                    "asset": notice.asset_name,
                     "uuid": notice.session_uuid.to_string(),
-                })
-                .to_string(),
+                }),
             ),
         )
         .await;
@@ -2829,12 +2837,13 @@ pub async fn cancel_access_request(
         .broadcast
         .send(
             &crate::services::broadcast::WsChannel::Notifications,
-            crate::services::broadcast::WsMessage::new(
+            crate::services::broadcast::WsMessage::signal(
                 "jit-notification",
-                format!(
-                    r#"{{"type":"request_cancelled","session_uuid":"{}","user_uuid":"{}"}}"#,
-                    session_uuid, auth_user.uuid
-                ),
+                &serde_json::json!({
+                    "type": "request_cancelled",
+                    "session_uuid": session_uuid.to_string(),
+                    "user_uuid": auth_user.uuid.to_string(),
+                }),
             ),
         )
         .await;

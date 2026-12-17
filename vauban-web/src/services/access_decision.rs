@@ -3,7 +3,8 @@
 //! When a live MCP visit is terminated or restricted, mint a stable
 //! `decision_id` (dossier number), persist it on `proxy_sessions`, and
 //! emit a critical WORM `McpAccessDecision` event. Contestation (R1)
-//! hangs off this id; R1+ stamps `decision_source_group_id` on group remove.
+//! hangs off this id. A group removal stamps `decision_source_group_id(s)`
+//! on the visits it takes the source of; only a cut of that removal keeps it.
 //!
 //! Machine codes stay in DB/WORM; UI uses [`reason_label`] / [`actor_label`].
 
@@ -38,10 +39,14 @@ pub fn mint_decision_id() -> String {
 /// Operator-facing label for a stored `termination_reason` code.
 #[must_use]
 pub fn reason_label(reason: &str) -> &'static str {
-    if reason == shared::access_rule_revoke::REASON
-        || shared::access_rule_revoke::client_message(reason).is_some()
-    {
-        return "Session closed because an access rule was changed. Open a new session to continue.";
+    match shared::access_rule_revoke::reason_code(reason) {
+        Some(shared::access_rule_revoke::TOOL_DISAPPROVED) => {
+            return "Session closed because an administrator disapproved one of its tools. Open a new session to continue.";
+        }
+        Some(_) => {
+            return "Session closed because an access rule was changed. Open a new session to continue.";
+        }
+        None => {}
     }
     match reason {
         "user_terminated" => "Ended by an administrator or API call",
@@ -83,62 +88,289 @@ pub fn actor_label(actor: &str) -> String {
 }
 
 /// Stamp live MCP sessions for `user_id` with the group about to cause
-/// (or that caused) an access cut. Call **before** `notify_policy_changed`
-/// on group-member remove so the subsequent terminate keeps the hint.
-pub async fn stamp_live_mcp_source_group(state: &AppState, user_id: i32, group_id: i32) {
-    stamp_live_mcp_source_groups(state, user_id, &[group_id]).await;
+/// (or that caused) an access cut. Call **before** the removal, and run
+/// the policy pass that follows inside [`during_group_removal`], so the
+/// cut that pass makes keeps the group for an overturn.
+///
+/// Only the visits that lose their source with the removal are stamped,
+/// each with the removed groups whose own active MCP rules granted its
+/// asset:
+/// the group (what an overturn may give back) and `decided_by` (the
+/// administrator removing the member, kept in `decision_removal_by_id`
+/// for the contestation's separation of duties). A visit another group
+/// of the user still grants, or that no removed group granted (its rule
+/// ended some other way), is not that removal's cut and gets neither.
+pub async fn stamp_live_mcp_source_group(
+    state: &AppState,
+    user_id: i32,
+    group_id: i32,
+    decided_by: Option<i32>,
+) {
+    stamp_live_mcp_source_groups(state, user_id, &[group_id], decided_by).await;
 }
 
-/// Stamp every group the drift `RemoveGroupMember` will cut.
-pub async fn stamp_live_mcp_source_groups(state: &AppState, user_id: i32, group_ids: &[i32]) {
+/// Live MCP visit states a group removal can cut.
+const LIVE: [&str; 4] = ["connecting", "active", "suspended", "approved"];
+
+/// The assets an active, currently valid MCP rule of one of `groups`
+/// grants; `None` means every asset (a rule on the virtual "All assets"
+/// group).
+async fn mcp_rule_assets(
+    conn: &mut diesel_async::AsyncPgConnection,
+    groups: &[i32],
+) -> QueryResult<Option<Vec<i32>>> {
+    use crate::schema::{access_rules, asset_asset_groups};
+    if groups.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let now = chrono::Utc::now();
+    let asset_groups: Vec<i32> = access_rules::table
+        .filter(access_rules::user_group_id.eq_any(groups))
+        .filter(access_rules::is_active.eq(true))
+        .filter(access_rules::allowed_protocols.contains(vec![Some("mcp".to_string())]))
+        .filter(
+            access_rules::valid_from
+                .is_null()
+                .or(access_rules::valid_from.le(now)),
+        )
+        .filter(
+            access_rules::valid_until
+                .is_null()
+                .or(access_rules::valid_until.gt(now)),
+        )
+        .select(access_rules::asset_group_id)
+        .distinct()
+        .load(conn)
+        .await?;
+    if asset_groups.contains(&crate::services::virtual_group::virtual_asset_group_id()) {
+        return Ok(None);
+    }
+    asset_asset_groups::table
+        .filter(asset_asset_groups::asset_group_id.eq_any(&asset_groups))
+        .select(asset_asset_groups::asset_id)
+        .distinct()
+        .load(conn)
+        .await
+        .map(Some)
+}
+
+/// The assets the user still reaches over an active, currently valid MCP
+/// rule of a group other than `removed`; `None` means every asset (a
+/// kept rule on the virtual "All assets" group).
+async fn assets_kept_after_removal(
+    conn: &mut diesel_async::AsyncPgConnection,
+    user_id: i32,
+    removed: &[i32],
+) -> QueryResult<Option<Vec<i32>>> {
+    use crate::schema::user_groups;
+    let kept_groups: Vec<i32> = user_groups::table
+        .filter(user_groups::user_id.eq(user_id))
+        .filter(user_groups::group_id.ne_all(removed))
+        .select(user_groups::group_id)
+        .load(conn)
+        .await?;
+    mcp_rule_assets(conn, &kept_groups).await
+}
+
+/// What a removal takes from each live visit: the removed groups whose own
+/// active MCP rules grant the visit's asset, for the visits no kept group
+/// grants. A visit no removed group granted is not the removal's cut (its
+/// grant ended some other way) and is left out.
+#[must_use]
+pub fn groups_losing_each_visit(
+    visits: &[(i32, i32)],
+    kept: &[i32],
+    granted: &[(i32, Option<Vec<i32>>)],
+) -> Vec<(i32, Vec<i32>)> {
+    visits
+        .iter()
+        .filter(|(_, asset)| !kept.contains(asset))
+        .filter_map(|&(visit, asset)| {
+            let groups: Vec<i32> = granted
+                .iter()
+                .filter(|(_, assets)| assets.as_ref().is_none_or(|a| a.contains(&asset)))
+                .map(|(g, _)| *g)
+                .collect();
+            (!groups.is_empty()).then_some((visit, groups))
+        })
+        .collect()
+}
+
+/// Stamp every group a removal (an administrator's, or the mission drift
+/// `suspend_group`) will take away, on the live visits that lose their
+/// source with it. See [`stamp_live_mcp_source_group`].
+pub async fn stamp_live_mcp_source_groups(
+    state: &AppState,
+    user_id: i32,
+    group_ids: &[i32],
+    decided_by: Option<i32>,
+) {
     if group_ids.is_empty() {
         return;
     }
-    let first = group_ids[0];
-    let ids_json = serde_json::json!(group_ids);
     let Ok(mut conn) = state.db_pool.get().await else {
-        tracing::warn!(
-            user_id,
-            "R1+: stamp decision_source_group_ids skipped (no DB conn)"
-        );
+        tracing::warn!(user_id, "removal stamp skipped (no DB conn)");
         return;
     };
-    match diesel::update(
+    // Live and not yet decided: a visit already cut keeps the decision
+    // (and the cause) it has.
+    let live = || {
         proxy_sessions::table
             .filter(proxy_sessions::user_id.eq(user_id))
             .filter(proxy_sessions::session_type.eq("mcp"))
-            .filter(proxy_sessions::status.eq_any([
-                "connecting",
-                "active",
-                "suspended",
-                "approved",
-            ])),
-    )
-    .set((
-        proxy_sessions::decision_source_group_id.eq(first),
-        proxy_sessions::decision_source_group_ids.eq(ids_json),
-    ))
-    .execute(&mut conn)
-    .await
-    {
-        Ok(n) if n > 0 => {
-            tracing::info!(
-                user_id,
-                first_group = first,
-                stamped = n,
-                groups = group_ids.len(),
-                "R1+: stamped decision_source_group_ids on live MCP sessions"
-            );
+            .filter(proxy_sessions::status.eq_any(LIVE))
+            .filter(proxy_sessions::decision_id.is_null())
+    };
+    let read = async {
+        let Some(kept) = assets_kept_after_removal(&mut conn, user_id, group_ids).await? else {
+            return Ok(None);
+        };
+        let mut granted = Vec::with_capacity(group_ids.len());
+        for &g in group_ids {
+            granted.push((g, mcp_rule_assets(&mut conn, &[g]).await?));
         }
-        Ok(_) => {}
+        let visits: Vec<(i32, i32)> = live()
+            .select((proxy_sessions::id, proxy_sessions::asset_id))
+            .load(&mut conn)
+            .await?;
+        QueryResult::Ok(Some(groups_losing_each_visit(&visits, &kept, &granted)))
+    };
+    let losing = match read.await {
+        // A kept rule grants every asset: no visit loses its source.
+        Ok(None) => return,
+        Ok(Some(losing)) => losing,
         Err(e) => {
-            tracing::warn!(
-                user_id,
-                error = %e,
-                "R1+: stamp decision_source_group_ids failed"
-            );
+            // What stays or what goes cannot be read: every live visit gets
+            // the author (an author too many only keeps one more person
+            // from reviewing) and none gets a group (a group too many would
+            // give back access an overturn has no ground to give).
+            tracing::warn!(user_id, error = %e, "removal stamp: grants unreadable");
+            if let Some(author) = decided_by
+                && let Err(e) = diesel::update(live())
+                    .set(proxy_sessions::decision_removal_by_id.eq(author))
+                    .execute(&mut conn)
+                    .await
+            {
+                tracing::warn!(user_id, error = %e, "removal stamp: author not written");
+            }
+            return;
+        }
+    };
+    let mut stamped = 0;
+    for (visit, groups) in &losing {
+        let row = || live().filter(proxy_sessions::id.eq(visit));
+        let source = (
+            proxy_sessions::decision_source_group_id.eq(groups[0]),
+            proxy_sessions::decision_source_group_ids.eq(serde_json::json!(groups)),
+        );
+        // An automatic removal (the mission drift) names no author and
+        // never erases the one an administrator's removal left.
+        let written = match decided_by {
+            Some(author) => {
+                diesel::update(row())
+                    .set((source, proxy_sessions::decision_removal_by_id.eq(author)))
+                    .execute(&mut conn)
+                    .await
+            }
+            None => diesel::update(row()).set(source).execute(&mut conn).await,
+        };
+        match written {
+            Ok(n) => stamped += n,
+            Err(e) => {
+                tracing::warn!(user_id, visit, error = %e, "removal stamp not written");
+            }
         }
     }
+    tracing::info!(user_id, stamped, groups = ?group_ids, "removal stamped on the live MCP visits it takes the source of");
+}
+
+/// The group removal a policy pass runs for: whose membership, of which
+/// groups, and the reasons its cuts carry.
+#[derive(Debug, Clone)]
+pub struct GroupRemoval {
+    pub user_id: i32,
+    pub group_ids: Vec<i32>,
+    pub reasons: &'static [&'static str],
+}
+
+/// The reasons a visit is cut for when a group removal takes its source
+/// away: the access check now denies it, or no tool is left.
+pub const REMOVAL_CUT_REASONS: &[&str] = &["access_revoked", "no_tools_granted"];
+
+/// Also the reason of the visit the mission drift cuts itself.
+pub const DRIFT_CUT_REASONS: &[&str] = &["access_revoked", "no_tools_granted", "mandate_drift"];
+
+tokio::task_local! {
+    static REMOVAL: GroupRemoval;
+}
+
+/// Run `f` (the cut and the policy pass right after a group removal) as
+/// the removal's own: a cut it makes on a visit stamped with those groups,
+/// for one of `removal.reasons`, keeps the groups for an overturn. Any
+/// other cut clears them ([`source_groups_for_cut`]).
+pub async fn during_group_removal<F: std::future::Future>(
+    removal: GroupRemoval,
+    f: F,
+) -> F::Output {
+    REMOVAL.scope(removal, f).await
+}
+
+/// The groups a cut keeps on the visit (`decision_source_group_id`,
+/// `decision_source_group_ids`), from those stamped on it: only the
+/// stamped groups of the removal this cut runs for, when the cut is of
+/// that removal's user and for one of its reasons. Every other cut (a
+/// tool disapproval, a termination, a rule change, a cut that raced the
+/// removal) keeps none: an overturn of it gives no group back.
+#[must_use]
+pub fn source_groups_for_cut(
+    user_id: i32,
+    reason: &str,
+    stamped: Option<&serde_json::Value>,
+    stamped_first: Option<i32>,
+) -> (Option<i32>, Option<serde_json::Value>) {
+    let removal = REMOVAL.try_with(Clone::clone).ok();
+    kept_source_groups(removal.as_ref(), user_id, reason, stamped, stamped_first)
+}
+
+/// [`source_groups_for_cut`] for an explicit removal (`None`: no removal).
+#[must_use]
+pub fn kept_source_groups(
+    removal: Option<&GroupRemoval>,
+    user_id: i32,
+    reason: &str,
+    stamped: Option<&serde_json::Value>,
+    stamped_first: Option<i32>,
+) -> (Option<i32>, Option<serde_json::Value>) {
+    let Some(removal) = removal.filter(|r| r.user_id == user_id && r.reasons.contains(&reason))
+    else {
+        return (None, None);
+    };
+    let mut ids = stamped_group_ids(stamped, stamped_first);
+    ids.retain(|g| removal.group_ids.contains(g));
+    match <[i32]>::first(&ids) {
+        Some(&first) => (Some(first), Some(serde_json::json!(ids))),
+        None => (None, None),
+    }
+}
+
+/// The group ids of a stamp: the JSON array, else the single column.
+#[must_use]
+pub fn stamped_group_ids(stamped: Option<&serde_json::Value>, first: Option<i32>) -> Vec<i32> {
+    let mut ids: Vec<i32> = stamped
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_i64().and_then(|n| i32::try_from(n).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty()
+        && let Some(gid) = first
+    {
+        ids.push(gid);
+    }
+    ids.dedup();
+    ids
 }
 
 /// Emit critical WORM `McpAccessDecision` (forced seal when audit is wired).
@@ -199,6 +431,203 @@ pub async fn emit_mcp_access_decision_with_group(
 mod tests {
     use super::*;
 
+    /// User in G1 (grants asset 10) and G2 (its rule on asset 20 expired,
+    /// the visit on 20 not yet cut). Removing G1 takes only the visit on
+    /// 10: G1 never granted 20.
+    #[test]
+    fn a_removal_takes_only_the_visits_its_groups_granted() {
+        let visits = [(1, 10), (2, 20)];
+        let granted = [(7, Some(vec![10]))];
+        assert_eq!(
+            groups_losing_each_visit(&visits, &[], &granted),
+            vec![(1, vec![7])]
+        );
+        // A kept group still grants 10: nothing lost.
+        assert!(groups_losing_each_visit(&visits, &[10], &granted).is_empty());
+        // "All assets": every visit no kept group grants.
+        assert_eq!(
+            groups_losing_each_visit(&visits, &[20], &[(7, None)]),
+            vec![(1, vec![7])]
+        );
+        // Each visit names only the removed groups that granted it.
+        assert_eq!(
+            groups_losing_each_visit(
+                &visits,
+                &[],
+                &[(7, Some(vec![10])), (8, Some(vec![10, 20]))]
+            ),
+            vec![(1, vec![7, 8]), (2, vec![8])]
+        );
+    }
+
+    proptest::proptest! {
+        /// A stamped visit is granted by no kept group and by every group
+        /// it names; every group naming it granted it; a visit some removed
+        /// group granted and no kept group grants is stamped.
+        #[test]
+        fn prop_a_removal_stamps_exactly_what_its_groups_granted(
+            assets in proptest::collection::vec(0..8i32, 0..12),
+            kept in proptest::collection::vec(0..8i32, 0..4),
+            granted in proptest::collection::vec(
+                (0..6i32, proptest::option::weighted(0.85, proptest::collection::vec(0..8i32, 0..5))),
+                0..4,
+            ),
+        ) {
+            // One visit id per visit, on any asset.
+            let visits: Vec<(i32, i32)> = (0..).zip(assets).collect();
+            let out = groups_losing_each_visit(&visits, &kept, &granted);
+            let grants = |g: &(i32, Option<Vec<i32>>), asset: i32| {
+                g.1.as_ref().is_none_or(|a| a.contains(&asset))
+            };
+            for (visit, groups) in &out {
+                let asset = visits.iter().find(|(v, _)| v == visit).unwrap().1;
+                proptest::prop_assert!(!kept.contains(&asset));
+                proptest::prop_assert!(!groups.is_empty());
+                for g in groups {
+                    proptest::prop_assert!(granted.iter().any(|e| e.0 == *g && grants(e, asset)));
+                }
+            }
+            for &(visit, asset) in &visits {
+                let should = !kept.contains(&asset) && granted.iter().any(|e| grants(e, asset));
+                proptest::prop_assert_eq!(out.iter().any(|(v, _)| *v == visit), should);
+            }
+        }
+    }
+
+    fn removal(user_id: i32, group_ids: Vec<i32>) -> GroupRemoval {
+        GroupRemoval {
+            user_id,
+            group_ids,
+            reasons: REMOVAL_CUT_REASONS,
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever the stamp, the removal and the cut: the groups kept
+        /// are stamped groups of that removal, and only for its own user
+        /// and its own reasons. No removal keeps nothing.
+        #[test]
+        fn kept_groups_are_never_more_than_the_removal_took(
+            stamped in proptest::collection::vec(1i32..8, 0..5),
+            removed in proptest::collection::vec(1i32..8, 0..4),
+            same_user in proptest::bool::ANY,
+            reason in proptest::sample::select(vec![
+                "access_revoked", "no_tools_granted", "mandate_drift", "tool_disapproved",
+            ]),
+        ) {
+            let json = serde_json::json!(stamped);
+            let r = removal(1, removed.clone());
+            let user = if same_user { 1 } else { 2 };
+            let (first, ids) = kept_source_groups(Some(&r), user, reason, Some(&json), None);
+            let kept: Vec<i32> = ids
+                .map(|v| serde_json::from_value(v).unwrap())
+                .unwrap_or_default();
+            proptest::prop_assert_eq!(first, <[i32]>::first(&kept).copied());
+            for g in &kept {
+                proptest::prop_assert!(stamped.contains(g) && removed.contains(g));
+            }
+            if !same_user || !REMOVAL_CUT_REASONS.contains(&reason) {
+                proptest::prop_assert!(kept.is_empty());
+            }
+            proptest::prop_assert_eq!(
+                kept_source_groups(None, user, reason, Some(&json), None),
+                (None, None)
+            );
+        }
+    }
+
+    /// Only a cut of the removal's own user, for one of its reasons, keeps
+    /// the stamped groups, and only those of that removal.
+    #[test]
+    fn a_cut_keeps_only_the_groups_of_the_removal_it_runs_for() {
+        let stamp = serde_json::json!([7, 9]);
+        let r = removal(5, vec![7, 9]);
+        assert_eq!(
+            kept_source_groups(Some(&r), 5, "access_revoked", Some(&stamp), Some(7)),
+            (Some(7), Some(serde_json::json!([7, 9])))
+        );
+        assert_eq!(
+            kept_source_groups(Some(&r), 5, "no_tools_granted", Some(&stamp), Some(7)),
+            (Some(7), Some(serde_json::json!([7, 9])))
+        );
+        // Another reason: a tool disapproval, a termination, a rule change.
+        for reason in [
+            shared::access_rule_revoke::TOOL_DISAPPROVED,
+            "user_terminated",
+            shared::access_rule_revoke::REASON,
+            "mandate_drift",
+            "session_expired",
+        ] {
+            assert_eq!(
+                kept_source_groups(Some(&r), 5, reason, Some(&stamp), Some(7)),
+                (None, None),
+                "{reason}"
+            );
+        }
+        // Another user, no removal, no stamp.
+        assert_eq!(
+            kept_source_groups(Some(&r), 6, "access_revoked", Some(&stamp), Some(7)),
+            (None, None)
+        );
+        assert_eq!(
+            kept_source_groups(None, 5, "access_revoked", Some(&stamp), Some(7)),
+            (None, None)
+        );
+        assert_eq!(
+            kept_source_groups(Some(&r), 5, "access_revoked", None, None),
+            (None, None)
+        );
+        // A group stamped by another removal is not this one's.
+        let other = removal(5, vec![9]);
+        assert_eq!(
+            kept_source_groups(Some(&other), 5, "access_revoked", Some(&stamp), Some(7)),
+            (Some(9), Some(serde_json::json!([9])))
+        );
+        // The drift's own cut keeps its groups.
+        let drift = GroupRemoval {
+            user_id: 5,
+            group_ids: vec![7],
+            reasons: DRIFT_CUT_REASONS,
+        };
+        assert_eq!(
+            kept_source_groups(Some(&drift), 5, "mandate_drift", None, Some(7)),
+            (Some(7), Some(serde_json::json!([7])))
+        );
+        // Outside any removal scope, the task-local reads as none.
+        assert_eq!(
+            source_groups_for_cut(5, "access_revoked", Some(&stamp), Some(7)),
+            (None, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn inside_a_removal_scope_its_cuts_keep_the_groups() {
+        let stamp = serde_json::json!([3]);
+        let got = during_group_removal(removal(1, vec![3]), async {
+            source_groups_for_cut(1, "access_revoked", Some(&stamp), Some(3))
+        })
+        .await;
+        assert_eq!(got, (Some(3), Some(serde_json::json!([3]))));
+    }
+
+    #[test]
+    fn stamped_group_ids_read_the_array_else_the_single_column() {
+        assert_eq!(
+            stamped_group_ids(Some(&serde_json::json!([4, 4, 2])), Some(9)),
+            vec![4, 2]
+        );
+        assert_eq!(stamped_group_ids(None, Some(9)), vec![9]);
+        assert_eq!(
+            stamped_group_ids(Some(&serde_json::json!([])), Some(9)),
+            vec![9]
+        );
+        assert_eq!(
+            stamped_group_ids(Some(&serde_json::json!(["x", 1_i64 << 40])), None),
+            Vec::<i32>::new()
+        );
+        assert!(stamped_group_ids(None, None).is_empty());
+    }
+
     #[test]
     fn asset_cut_reasons_have_plain_labels() {
         assert!(reason_label("asset_deleted").contains("deleted by an administrator"));
@@ -243,6 +672,12 @@ mod tests {
         assert!(
             reason_label(&shared::access_rule_revoke::sentence("Night shift"))
                 .contains("Open a new session")
+        );
+        let tool = shared::access_rule_revoke::tool_disapproved_sentence("purge", "ops");
+        assert!(reason_label(&tool).contains("disapproved one of its tools"));
+        assert!(
+            reason_label(shared::access_rule_revoke::TOOL_DISAPPROVED)
+                .contains("disapproved one of its tools")
         );
     }
 }

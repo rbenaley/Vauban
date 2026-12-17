@@ -244,7 +244,7 @@
                         {# Listed through a rule for `sftp` alone: file transfer only,
                            no terminal to connect to. #}
                         {% else if asset.is_iacs %}
-                        {# IACS Connect button (lot L2 -- Connect blue + EWS gate).
+                        {# IACS Connect button (Connect blue + EWS gate).
                            Three-way decision tree:
                              1. Casbin/kill-switch denies (`!iacs_connect_allowed`)
                                 -> button hidden entirely, NOT replaced by a

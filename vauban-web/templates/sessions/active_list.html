@@ -27,6 +27,16 @@
         {% include "sessions/active_list_stats.html" %}
     </div>
 
+    {# An MCP visit suspended or resumed: the list reloads under the
+       viewer's own rights (the signal carries no id, user or reason). #}
+    <div id="mcp-session-state-ws-trigger" class="hidden"
+         hx-get="/sessions/active{% if let Some(pg) = pagination.as_ref() %}?page={{ pg.current_page }}{% endif %}"
+         hx-trigger="htmx:wsAfterMessage[detail.message&&(detail.message.indexOf('mcp_session_suspended')>-1||detail.message.indexOf('mcp_session_resumed')>-1)] from:body throttle:500ms"
+         hx-select="#ws-sessions-list"
+         hx-target="#ws-sessions-list"
+         hx-swap="outerHTML">
+    </div>
+
     <!-- Sessions list (updated via WebSocket) -->
     <div id="ws-sessions-list" class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
         {% include "sessions/active_list_content.html" %}

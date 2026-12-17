@@ -1,4 +1,4 @@
-//! Pins and unit tests for IACS recording health telemetry (Lot F).
+//! Pins and unit tests for IACS recording health telemetry.
 
 use std::sync::atomic::Ordering;
 use vauban_web::services::system_health::{IacsRecordingTelemetry, SystemHealth};

@@ -1,6 +1,6 @@
 //! E2E: hybrid KEM + signature via the public `vauban_web::crypto` API only.
 //!
-//! This is the product seam for Lot A: no second encode/decode path, no
+//! This is the product seam for hybrid PQC: no second encode/decode path, no
 //! pqcrypto types, no private helpers.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]

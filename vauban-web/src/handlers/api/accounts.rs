@@ -406,6 +406,7 @@ pub async fn update_user(
                 target_user_id,
                 &user_uuid_str,
                 "account_deactivated",
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
             )
             .await;
         } else if !old_is_active && new_active {

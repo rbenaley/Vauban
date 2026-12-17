@@ -11,13 +11,14 @@
 use std::path::{Path, PathBuf};
 
 /// Shared seams that end or tighten live sessions in DB **and** proxy.
-const SEAMS: [&str; 9] = [
+const SEAMS: [&str; 10] = [
     "terminate_live_session",
     "api::sessions::terminate_session(",
     "terminate_open_sessions_on_asset",
     "end_visits_on_reconfigured_asset",
     "notify_policy_changed",
     "revoke_sessions_for_rule_change",
+    "revoke_sessions_for_tool_disapproval",
     "deactivate_user(",
     "after_api_key_invalidated(",
     "cascade_terminate_grant_sessions(",
@@ -26,6 +27,11 @@ const SEAMS: [&str; 9] = [
 /// The single list of events that take access away: (source file under
 /// `src/`, function, what it removes).
 const CUTTING_EVENTS: &[(&str, &str, &str)] = &[
+    (
+        "handlers/web/mcp_discover.rs",
+        "disapprove_mcp_tool_web",
+        "disapproving an MCP tool (its visits end)",
+    ),
     (
         "handlers/web/users.rs",
         "update_user_web",
@@ -328,6 +334,25 @@ fn lost_terminates_are_resent_by_the_safety_net() {
     ] {
         assert!(net.contains(verb), "the safety net must use `{verb}`");
     }
+    // Every closing sentence an administrator's cut stores must be picked
+    // up again: one `*_PREFIX` of access_rule_revoke per kind.
+    let kinds = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shared/src/access_rule_revoke.rs"),
+    )
+    .expect("access_rule_revoke.rs");
+    let prefixes: Vec<&str> = kinds
+        .lines()
+        .filter_map(|l| l.strip_prefix("pub const "))
+        .filter_map(|l| l.split(':').next())
+        .filter(|name| name.ends_with("PREFIX"))
+        .collect();
+    assert!(prefixes.len() >= 2, "{prefixes:?}");
+    for prefix in prefixes {
+        assert!(
+            net.contains(&format!("access_rule_revoke::{prefix}")),
+            "the safety net must resend visits closed with `{prefix}`"
+        );
+    }
     let loop_src = read("services/policy_recheck.rs");
     assert!(
         fn_body(prod(&loop_src), "spawn_policy_recheck")
@@ -441,7 +466,7 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
             prod(&read("services/session_termination.rs")),
             "resend_lost_terminates"
         )
-        .is_some_and(|b| b.contains("Session closed because the access rule %")),
+        .is_some_and(|b| b.contains("access_rule_revoke::SENTENCE_PREFIX")),
         "a lost MCP rule-change IPC is resent"
     );
 }

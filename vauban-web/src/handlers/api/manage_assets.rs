@@ -487,8 +487,10 @@ pub async fn update_asset(
         .user(user.uuid.clone()),
     );
     if mcp_upstream_moved {
-        crate::services::session_termination::end_visits_on_reconfigured_asset(&state, asset.id)
-            .await;
+        crate::services::session_termination::end_visits_on_reconfigured_asset(
+            &state, asset.id, actor_id,
+        )
+        .await;
     }
 
     if is_htmx {

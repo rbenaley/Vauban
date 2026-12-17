@@ -13,8 +13,8 @@ use vauban_web::models::access_rule::NewAccessRule;
 use vauban_web::models::asset::{Asset, AssetType, NewAsset, NewAssetAssetGroup};
 use vauban_web::schema::{access_rules, asset_asset_groups, asset_groups, assets, vauban_groups};
 use vauban_web::services::mcp_discover::{
-    DiscoveredTool, apply_discovered_catalog, approve_pending_catalog, catalog_from_config,
-    pending_digest,
+    DiscoveredTool, apply_discovered_catalog, approve_all_catalog, approve_all_digest,
+    catalog_from_config,
 };
 use vauban_web::services::mcp_tool_drift::{DriftReport, handle_drift};
 
@@ -50,7 +50,7 @@ pub fn catalogue(tools: &[&str], approved: bool) -> serde_json::Value {
         .collect();
     let cfg = apply_discovered_catalog(serde_json::json!({}), &discovered);
     if approved {
-        approve_pending_catalog(cfg)
+        approve_all_catalog(cfg)
     } else {
         cfg
     }
@@ -188,7 +188,7 @@ async fn pending_shown(app: &TestApp, asset: Uuid) -> String {
         .first(&mut conn)
         .await
         .unwrap();
-    pending_digest(&cfg)
+    approve_all_digest(&cfg)
 }
 
 async fn edit_page(app: &TestApp, admin: &TestUser, rule: Uuid) -> String {
@@ -572,4 +572,127 @@ async fn gwt_an_update_vauban_access_refuses_is_flashed_and_writes_nothing() {
         .to_string();
     assert_eq!(location, format!("/sessions/mcp/access/{rule}/edit"));
     assert_eq!(cols_of(app, rule).await, (Some(vec![]), None, None));
+}
+
+/// A name a failed prune once left on a rule, for a tool that was still
+/// pending, does not become a grant when the tool is approved: Approve
+/// cleans the rules first, so the tool comes back Off.
+#[tokio::test]
+#[serial]
+async fn gwt_a_name_left_on_a_rule_never_becomes_a_grant_on_approval() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "prune_first").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["echo", "list_tasks"], false)).await;
+    // Written past vauban-access, as a lost prune would have left it.
+    let rule = rule(app, &f, (pg(&["echo"]), pg(&["echo"]), None)).await;
+
+    let shown = pending_shown(app, asset.uuid).await;
+    let status = post(
+        app,
+        &f.admin,
+        &format!("/assets/manage/{}/approve-mcp-tools", asset.uuid),
+        &[("shown", shown.as_str())],
+    )
+    .await;
+    assert!(matches!(status, 302 | 303), "approve: {status}");
+    let (allowed, hitl, _) = cols_of(app, rule).await;
+    for col in [allowed, hitl] {
+        assert!(
+            !col.unwrap_or_default().contains(&Some("echo".to_string())),
+            "the leftover name was erased before the approval"
+        );
+    }
+    let mut conn = app.get_conn().await;
+    let cfg: serde_json::Value = assets::table
+        .filter(assets::id.eq(asset.id))
+        .select(assets::connection_config)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        catalog_from_config(&cfg)
+            .iter()
+            .all(|t| t.status
+                == Some(vauban_web::services::mcp_discover::ToolCatalogStatus::Approved)),
+        "{cfg}"
+    );
+}
+
+/// When vauban-access cannot clean the rules, nothing is approved and the
+/// administrator is told to try again.
+#[tokio::test]
+#[serial]
+async fn gwt_approve_is_refused_when_the_rules_cannot_be_checked() {
+    use shared::messages::{AccessResponse, Message, RbacResult};
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "prune_down").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["echo"], false)).await;
+
+    // An access service that grants every permission but cannot prune.
+    let (web_side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+    let client =
+        vauban_web::ipc::AccessIpcClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+    std::mem::forget(web_side);
+    let pump = std::sync::Arc::clone(&client);
+    tokio::spawn(async move { pump.process_incoming().await });
+    std::thread::spawn(move || {
+        loop {
+            let reply = match peer.recv() {
+                Ok(Message::RbacCheck { request_id, .. }) => Message::RbacResponse {
+                    request_id,
+                    result: RbacResult {
+                        allowed: true,
+                        reason: None,
+                    },
+                },
+                Ok(Message::AccessRequest { request_id, .. }) => Message::AccessResponse {
+                    request_id,
+                    response: AccessResponse::Error("access database unavailable".into()),
+                },
+                Ok(_) => continue,
+                Err(_) => return,
+            };
+            if peer.send(&reply).is_err() {
+                return;
+            }
+        }
+    });
+    let mut state = app.app_state.clone();
+    state.access_client = client;
+    let server = axum_test::TestServer::new(crate::common::build_test_router(state)).unwrap();
+
+    let shown = pending_shown(app, asset.uuid).await;
+    let csrf = app.generate_csrf_token();
+    let resp = server
+        .post(&format!("/assets/manage/{}/approve-mcp-tools", asset.uuid))
+        .add_header(COOKIE, cookie(&f.admin, &csrf))
+        .form(&[("csrf_token", csrf.as_str()), ("shown", shown.as_str())])
+        .await;
+    assert!(matches!(resp.status_code().as_u16(), 302 | 303));
+    use base64::Engine as _;
+    let cookie_value = resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| c.strip_prefix("__vauban_flash="))
+        .and_then(|c| c.split(['.', ';']).next())
+        .expect("a flash cookie");
+    let flash = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cookie_value)
+        .expect("flash payload");
+    assert!(
+        String::from_utf8_lossy(&flash).contains(
+            "Nothing was approved: the access rules could not be checked first. Try again."
+        ),
+        "{}",
+        String::from_utf8_lossy(&flash)
+    );
+    let mut conn = app.get_conn().await;
+    let cfg: serde_json::Value = assets::table
+        .filter(assets::id.eq(asset.id))
+        .select(assets::connection_config)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(cfg, asset.connection_config, "nothing was written");
 }

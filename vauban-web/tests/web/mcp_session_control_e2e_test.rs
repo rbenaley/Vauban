@@ -180,6 +180,57 @@ async fn mcp_proxy_state_notify_updates_a_live_session() {
     assert_eq!(status_after_notify(app, sid, "active").await, "active");
 }
 
+/// The proxy ended a visit by itself (a client identity drift): web stores
+/// the end, the time and the reason; a repeat changes nothing, and a
+/// visit web already ended keeps its own end.
+#[tokio::test]
+#[serial]
+async fn mcp_proxy_termination_is_recorded_with_its_reason() {
+    let app = TestApp::spawn().await;
+    let p = Proxy::new(app);
+    let (sid, _) = seed_mcp_session(app, "active").await;
+    let long = format!("clientinfo_drift{}", "!".repeat(400));
+    p.peer
+        .send(&Message::McpSessionStateNotify {
+            session_id: sid.to_string(),
+            status: "terminated".into(),
+            reason: long,
+        })
+        .unwrap();
+    assert_eq!(
+        status_after_notify(app, sid, "terminated").await,
+        "terminated"
+    );
+    let row = load(app, sid).await;
+    let reason = row.termination_reason.clone().unwrap();
+    assert!(reason.starts_with("clientinfo_drift"));
+    assert_eq!(reason.chars().count(), 200, "the reason is bounded");
+    let ended_at = row.disconnected_at.expect("end time stored");
+
+    p.peer
+        .send(&Message::McpSessionStateNotify {
+            session_id: sid.to_string(),
+            status: "terminated".into(),
+            reason: "missing_client_info".into(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let again = load(app, sid).await;
+    assert_eq!(again.termination_reason.as_deref(), Some(reason.as_str()));
+    assert_eq!(again.disconnected_at, Some(ended_at));
+
+    let (expired, _) = seed_mcp_session(app, "expired").await;
+    p.peer
+        .send(&Message::McpSessionStateNotify {
+            session_id: expired.to_string(),
+            status: "terminated".into(),
+            reason: "clientinfo_drift".into(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(load(app, expired).await.status, "expired");
+}
+
 #[tokio::test]
 #[serial]
 async fn mcp_late_state_notify_never_revives_an_ended_session() {
@@ -237,6 +288,7 @@ async fn mcp_revocation_cuts_live_and_suspended_sessions_on_the_proxy() {
         owner,
         &owner_uuid.to_string(),
         "account_deleted",
+        None,
     )
     .await;
 

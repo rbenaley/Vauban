@@ -77,10 +77,13 @@ pub fn covered_ticket_ids(
 
 /// End every open MCP visit covered by `cohorts` and tell proxy-mcp why.
 /// Returns how many visits were ended.
+/// `decided_by` is the user who changed the rule (see
+/// [`terminate_live_session`]).
 pub async fn revoke_sessions_for_rule_change(
     state: &AppState,
     rule_name: &str,
     cohorts: &[RuleCohort],
+    decided_by: Option<i32>,
 ) -> AppResult<usize> {
     if cohorts.is_empty() {
         return Ok(0);
@@ -148,7 +151,7 @@ pub async fn revoke_sessions_for_rule_change(
 
     let mut ended = 0usize;
     for session in open.iter().filter(|session| wanted.contains(&session.id)) {
-        match terminate_live_session(state, session, &reason).await {
+        match terminate_live_session(state, session, &reason, decided_by).await {
             Ok(_) => ended += 1,
             Err(e) => tracing::warn!(
                 session_uuid = %session.uuid,
@@ -162,6 +165,75 @@ pub async fn revoke_sessions_for_rule_change(
         broadcast_session_list_updates(state).await;
     }
     Ok(ended)
+}
+
+/// Open MCP visits on `asset` that are granted `tool` right now: the
+/// visits an administrator's Disapprove takes a grant from. Read before
+/// the catalogue is written, while the tool still counts. A visit whose
+/// grant cannot be read is kept in the list (fail closed): ending it is
+/// safe, leaving it running with a refused tool is not.
+pub async fn visits_granted_tool(
+    state: &AppState,
+    asset: &crate::models::asset::Asset,
+    tool: &str,
+) -> AppResult<Vec<ProxySession>> {
+    use crate::schema::{proxy_sessions, users};
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| crate::error::AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let open: Vec<(ProxySession, uuid::Uuid)> = proxy_sessions::table
+        .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
+        .filter(proxy_sessions::asset_id.eq(asset.id))
+        .filter(proxy_sessions::session_type.eq(crate::models::session::SessionType::Mcp.as_str()))
+        .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
+        .select((proxy_sessions::all_columns, users::uuid))
+        .load(&mut conn)
+        .await
+        .map_err(crate::error::AppError::Database)?;
+    drop(conn);
+    let mut granted = Vec::new();
+    for (session, user_uuid) in open {
+        let has_it = state
+            .access_client
+            .compute_mcp_effective_tools(&user_uuid.to_string(), &asset.uuid.to_string())
+            .await
+            .map_or(true, |tools| tools.iter().any(|t| t == tool));
+        if has_it {
+            granted.push(session);
+        }
+    }
+    Ok(granted)
+}
+
+/// End `visits` because `tool` was disapproved on `asset_name`, and tell
+/// proxy-mcp why. Returns the visits that were ended. `decided_by` is the
+/// administrator who disapproved the tool.
+pub async fn revoke_sessions_for_tool_disapproval(
+    state: &AppState,
+    visits: &[ProxySession],
+    tool: &str,
+    asset_name: &str,
+    decided_by: Option<i32>,
+) -> Vec<ProxySession> {
+    let reason = shared::access_rule_revoke::tool_disapproved_wire_reason(tool, asset_name);
+    let mut ended = Vec::new();
+    for session in visits {
+        match terminate_live_session(state, session, &reason, decided_by).await {
+            Ok(_) => ended.push(session.clone()),
+            Err(e) => tracing::warn!(
+                session_uuid = %session.uuid,
+                tool,
+                error = %e,
+                "tool disapproval: failed to end an open visit"
+            ),
+        }
+    }
+    if !ended.is_empty() {
+        broadcast_session_list_updates(state).await;
+    }
+    ended
 }
 
 fn scopes_of(cohorts: &[RuleCohort]) -> Vec<RuleScope> {

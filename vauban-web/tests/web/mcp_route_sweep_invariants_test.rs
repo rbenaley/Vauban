@@ -55,6 +55,12 @@ const ROUTES: &[Route] = &[
         perm: "sessions_supervise",
     },
     Route {
+        path: "/sessions/mcp/contestations/{U}/take-over",
+        handler: "contestation_take_over_web",
+        src: CONTESTATION,
+        perm: "sessions_supervise",
+    },
+    Route {
         path: "/sessions/mcp/contestations/{U}/uphold",
         handler: "contestation_uphold_web",
         src: CONTESTATION,
@@ -105,6 +111,12 @@ const ROUTES: &[Route] = &[
     Route {
         path: "/assets/manage/{U}/approve-mcp-tools",
         handler: "approve_mcp_tools_web",
+        src: MCP_DISCOVER,
+        perm: "assets_manage",
+    },
+    Route {
+        path: "/assets/manage/{U}/disapprove-mcp-tool",
+        handler: "disapprove_mcp_tool_web",
         src: MCP_DISCOVER,
         perm: "assets_manage",
     },

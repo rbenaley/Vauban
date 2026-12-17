@@ -1,4 +1,4 @@
-//! Lot 5/6 -- per-asset target pin tests for `vauban-web`.
+//! Per-asset target pin tests for `vauban-web`.
 //!
 //! These tests grep the production source (`vauban-web/src/`) for
 //! the EXACT call-graph contracts the IACS handler must follow.
@@ -27,14 +27,14 @@ fn iacs_handler_persists_per_asset_target_addr() {
     let src = read_src("handlers/web/iacs_tunnel.rs");
     assert!(
         src.contains("Some(format!(\"{}:{}\", asset.hostname, asset.port))"),
-        "Lot 3 contract: NewProxySession.tunnel_target_addr MUST be \
+        "Contract: NewProxySession.tunnel_target_addr MUST be \
          derived from asset.hostname:asset.port (the per-asset \
          resolution). Reverting to a config-wide constant would \
          silently disable per-asset targeting."
     );
     assert!(
         !src.contains("config.industrial.iacs_tunnel.target_addr.clone()"),
-        "Lot 5 cleanup: the legacy process-wide \
+        "Cleanup: the legacy process-wide \
          `config.industrial.iacs_tunnel.target_addr` MUST NOT be \
          used as the persisted tunnel target. The per-asset \
          (asset.hostname, asset.port) is the single source of truth."
@@ -116,12 +116,12 @@ fn iacs_handler_routes_through_proxy_iacs_ipc() {
     let src = read_src("handlers/web/iacs_tunnel.rs");
     assert!(
         src.contains("IacsTunnelOpenRequest"),
-        "Lot 3: the handler MUST send an IacsTunnelOpenRequest IPC \
+        "The handler MUST send an IacsTunnelOpenRequest IPC \
          message instead of calling an in-process registry directly."
     );
     assert!(
         src.contains("proxy_iacs_client.open_tunnel(open_req)"),
-        "Lot 3: the handler MUST go through the IPC client. \
+        "The handler MUST go through the IPC client. \
          A direct in-process register would bypass Capsicum, the \
          supervisor SCM_RIGHTS broker, and the per-asset target \
          contract."
@@ -144,7 +144,7 @@ fn iacs_handler_rolls_back_on_proxy_iacs_failure() {
     // Both must roll back the proxy_session row to avoid orphan
     // `waiting_client` entries that the watchdog would later expire
     // anyway, but it's cleaner to fail fast here.
-    // Lot A fail-closed: mint failure, proxy refusal, IPC failure, and
+    // Fail-closed: mint failure, proxy refusal, IPC failure, and
     // missing proxy client all DELETE the waiting_client row. Match on
     // the delete call site (formatting-independent).
     let rollback_count = src.matches("diesel::delete(").count();
@@ -171,7 +171,7 @@ fn iacs_tunnel_config_has_no_target_addr_field() {
     let struct_body = &body[..end];
     assert!(
         !struct_body.contains("target_addr"),
-        "Lot A: IacsTunnelConfig MUST NOT carry a process-wide \
+        "IacsTunnelConfig MUST NOT carry a process-wide \
          `target_addr` (per-asset targets live on proxy_sessions)"
     );
 }
@@ -182,7 +182,7 @@ fn vauban_web_cargo_toml_has_no_russh() {
         .expect("read Cargo.toml");
     assert!(
         !cargo.lines().any(|l| l.trim_start().starts_with("russh")),
-        "Lot A: vauban-web/Cargo.toml MUST NOT depend on russh \
+        "vauban-web/Cargo.toml MUST NOT depend on russh \
          (sshd lives in vauban-proxy-iacs)"
     );
 }
@@ -194,25 +194,25 @@ fn in_process_iacs_sshd_module_is_absent() {
         .join("services/iacs_tunnel/server.rs");
     assert!(
         !server_path.exists(),
-        "Lot A: vauban-web MUST NOT ship an in-process IACS sshd \
+        "vauban-web MUST NOT ship an in-process IACS sshd \
          (`services/iacs_tunnel/server.rs` must be deleted; sshd \
          lives exclusively in vauban-proxy-iacs)"
     );
     let mod_src = read_src("services/iacs_tunnel/mod.rs");
     assert!(
         !mod_src.contains("mod server") && !mod_src.contains("pub mod server"),
-        "Lot A: iacs_tunnel/mod.rs MUST NOT declare `mod server`"
+        "iacs_tunnel/mod.rs MUST NOT declare `mod server`"
     );
     assert!(
         !mod_src.contains("mod relay")
             && !mod_src.contains("mod auth")
             && !mod_src.contains("mod registry"),
-        "Lot A: iacs_tunnel/mod.rs MUST NOT re-export server/relay/auth/registry"
+        "iacs_tunnel/mod.rs MUST NOT re-export server/relay/auth/registry"
     );
     let main_src = read_src("main.rs");
     assert!(
         !main_src.contains("spawn_iacs_tunnel_server"),
-        "Lot A: main.rs MUST NOT spawn an in-process IACS sshd"
+        "main.rs MUST NOT spawn an in-process IACS sshd"
     );
 }
 
@@ -221,7 +221,7 @@ fn watchdog_uses_proxy_iacs_aware_spawn() {
     let src = read_src("main.rs");
     assert!(
         src.contains("spawn_watchdog_with_proxy_iacs"),
-        "Lot 5: the revocation watchdog MUST be spawned via \
+        "The revocation watchdog MUST be spawned via \
          `spawn_watchdog_with_proxy_iacs` so revoke decisions are \
          dispatched as IPC `IacsTunnelTerminate` messages to the \
          out-of-process proxy. The legacy in-process registry path \
@@ -234,13 +234,13 @@ fn watchdog_dispatches_terminate_via_ipc_when_client_present() {
     let src = read_src("services/iacs_tunnel/revocation.rs");
     assert!(
         src.contains("IacsTunnelTerminate"),
-        "Lot 5: the watchdog MUST emit `IacsTunnelTerminate` IPC \
+        "The watchdog MUST emit `IacsTunnelTerminate` IPC \
          messages when a `ProxyIacsClient` is wired. Without it, \
          a tunnel running in proxy-iacs would never be killed."
     );
     assert!(
         src.contains("spawn_watchdog_with_proxy_iacs"),
-        "Lot 5: revocation.rs MUST expose \
+        "revocation.rs MUST expose \
          `spawn_watchdog_with_proxy_iacs(... Option<Arc<ProxyIacsClient>>)`"
     );
 }
@@ -250,14 +250,14 @@ fn proxy_iacs_client_broadcasts_real_time_status_updates() {
     let src = read_src("ipc/proxy_iacs.rs");
     assert!(
         src.contains("process_incoming_with_broadcast"),
-        "Lot 5: the IPC client MUST expose a \
+        "The IPC client MUST expose a \
          `process_incoming_with_broadcast` task so the supervisor \
          dashboard receives `IacsTunnelStatusUpdate` and \
          `IacsTunnelClosed` events in real time."
     );
     assert!(
         src.contains("IacsTunnelStatusUpdate") && src.contains("IacsTunnelClosed"),
-        "Lot 5: the broadcast pump MUST forward both \
+        "The broadcast pump MUST forward both \
          `IacsTunnelStatusUpdate` and `IacsTunnelClosed` to the \
          WebSocket layer."
     );

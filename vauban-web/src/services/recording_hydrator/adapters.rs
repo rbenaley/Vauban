@@ -264,12 +264,15 @@ impl BroadcastNotify {
 #[async_trait]
 impl Notify for BroadcastNotify {
     async fn recording_hydrated(&self, session_uuid: &Uuid) {
-        let payload = recording_hydrated_json_payload(session_uuid);
+        // UUID only; sent as an escaped signal like every reload signal.
+        let payload: serde_json::Value =
+            serde_json::from_str(&recording_hydrated_json_payload(session_uuid))
+                .unwrap_or_default();
         match self
             .broadcast
             .send(
                 &WsChannel::Notifications,
-                WsMessage::new("jit-notification", payload.clone()),
+                WsMessage::signal("jit-notification", &payload),
             )
             .await
         {
@@ -295,7 +298,7 @@ impl Notify for BroadcastNotify {
             if let Err(()) = b_retry
                 .send(
                     &WsChannel::Notifications,
-                    WsMessage::new("jit-notification", payload),
+                    WsMessage::signal("jit-notification", &payload),
                 )
                 .await
             {
@@ -375,7 +378,7 @@ mod tests {
             .expect("subscriber must not be closed");
         assert!(payload.contains(r#"id="jit-notification""#));
         assert!(payload.contains("hx-swap-oob"));
-        assert!(payload.contains(r#""type":"recording_hydrated""#));
+        assert!(payload.contains("&quot;type&quot;:&quot;recording_hydrated&quot;"));
         assert!(payload.contains("11111111-2222-3333-4444-555555555555"));
     }
 

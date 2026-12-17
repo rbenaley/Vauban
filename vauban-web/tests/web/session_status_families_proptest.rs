@@ -1,4 +1,4 @@
-//! Property-based invariants for `SessionStatus` family consts (Lot D).
+//! Property-based invariants for `SessionStatus` family consts.
 //!
 //! Pins the closed vocabulary families introduced in
 //! `models::session::SessionStatus`: every `*_AS_STR` slice must agree

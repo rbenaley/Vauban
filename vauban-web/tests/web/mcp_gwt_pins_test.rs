@@ -211,8 +211,13 @@ fn gwt_r1_contestation_sod_and_overturn_restores_group() {
         "R1+: stamp helper must write decision_source_group_id"
     );
     assert!(
-        svc.contains("resolve_restore_group_for_session"),
-        "R1+: overturn must resolve the unique removed access group (1:1, no picker)"
+        svc.contains("resolve_restore_groups_for_session")
+            && !svc.contains("fn resolve_restore_group_for_session"),
+        "R1+: overturn restores only the groups the cut kept, never a guessed group"
+    );
+    assert!(
+        ad.contains("fn source_groups_for_cut") && ad.contains("during_group_removal"),
+        "R1+: only the removal's own cut keeps its group"
     );
 }
 
@@ -867,23 +872,20 @@ fn gwt_hitl_mirror_drops_after_ipc_write() {
     );
 }
 
+/// JSON is not HTML: the HITL signals go through `WsMessage::signal`
+/// (escaped, type only) on the supervisors' channel.
 #[test]
-fn gwt_mcp_ws_hitl_payloads_are_json() {
-    let hitl = include_str!("../../src/handlers/web/mcp_hitl.rs");
-    assert!(
-        hitl.contains("serde_json::json!") && hitl.contains("mcp_hitl_decided"),
-        "HITL decided WS payload must be serde_json, not format!"
-    );
-    let pending = include_str!("../../src/ipc/proxy_mcp.rs");
-    assert!(
-        pending.contains("serde_json::json!") && pending.contains("mcp_hitl_pending"),
-        "HITL pending WS payload must be serde_json, not format!"
-    );
-    let api = include_str!("../../src/handlers/web/mcp_hitl.rs");
-    assert!(
-        api.contains("serde_json::json!") && api.contains("mcp_hitl_decided"),
-        "HITL decided WS payload must be serde_json, not format!"
-    );
+fn gwt_mcp_ws_hitl_signals_are_escaped_and_supervisor_only() {
+    for (name, src) in [
+        (
+            "mcp_hitl.rs",
+            include_str!("../../src/handlers/web/mcp_hitl.rs"),
+        ),
+        ("proxy_mcp.rs", include_str!("../../src/ipc/proxy_mcp.rs")),
+    ] {
+        assert!(src.contains("WsMessage::signal("), "{name}");
+        assert!(src.contains("WsChannel::AdminMcpSupervision"), "{name}");
+    }
 }
 
 #[test]
@@ -926,8 +928,8 @@ fn gwt_mcp_audit_fixes_connected_at_groups_and_proxy_ready() {
     let contest = include_str!("../../src/services/access_contestation.rs");
     assert!(
         contest.contains("resolve_restore_groups_for_session")
-            && contest.contains("add_group_member(*gid"),
-        "overturn must AddGroupMember for every stamped group"
+            && contest.contains(".add_group_member(group.id"),
+        "overturn must AddGroupMember for every group the cut kept"
     );
 }
 
