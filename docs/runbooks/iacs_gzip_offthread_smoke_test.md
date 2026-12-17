@@ -82,7 +82,7 @@ If the worker fails to start, ChannelEnd will drop gzip jobs
 |---|--------|------|------|
 | B1 | Open an IACS session; send a short burst of traffic | Tunnel stays up; no premature channel close | Relay / ack timeout closing the channel |
 | B2 | Close channels, then end the session | Session terminates cleanly | Session stuck open |
-| B3 | Open the recording detail page | Hydrates (`meta.json` / blake3); not stuck on « Awaiting hydration » | Infinite hydrate wait |
+| B3 | Open the recording detail page | Hydrates (`meta.json` / blake3); not stuck on "Awaiting hydration" | Infinite hydrate wait |
 | B4 | Download the IACS ZIP | ZIP contains `meta.json` + `channels/NNN.pcap.gz` with Unix mode `0600` (`-rw-------`); gunzip / Wireshark opens the PCAP | Empty ZIP, missing gz, blake3 absent, or extract mode `----------` (0) |
 | B5 | Inspect `recording.storage_path` for the session | Only `.pcap.gz` remains (raw `.pcap` unlinked) | Orphan raw `.pcap` after SessionEnd |
 
