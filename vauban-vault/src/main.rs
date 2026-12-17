@@ -138,23 +138,7 @@ fn run_service() -> Result<()> {
     );
 
     // ── Build keyrings ──
-    let mut keyrings = HashMap::new();
-    keyrings.insert(
-        "mfa".to_string(),
-        Keyring::new(master_key.as_bytes(), "mfa", key_version),
-    );
-    keyrings.insert(
-        "credentials".to_string(),
-        Keyring::new(master_key.as_bytes(), "credentials", key_version),
-    );
-    keyrings.insert(
-        "audit".to_string(),
-        Keyring::new(master_key.as_bytes(), "audit", key_version),
-    );
-    keyrings.insert(
-        "secrets".to_string(),
-        Keyring::new(master_key.as_bytes(), "secrets", key_version),
-    );
+    let keyrings = build_keyrings(master_key.as_bytes(), key_version);
     // master_key is dropped here -- MasterKey::drop() zeroizes the memory
     drop(master_key);
 
@@ -347,6 +331,19 @@ fn load_master_key() -> Result<MasterKey> {
     unsafe { std::env::remove_var("VAUBAN_VAULT_MASTER_KEY_PATH") };
 
     MasterKey::from_file(&path).context(format!("Failed to load master key from '{}'", path))
+}
+
+/// One keyring per vault domain, all derived from the master key: the
+/// shared domains and the MCP domains bound to assets.
+fn build_keyrings(master_key: &[u8; 32], key_version: u32) -> HashMap<String, Keyring> {
+    ["mfa", "credentials", "audit", "secrets"]
+        .into_iter()
+        .chain(shared::vault_envelope::BOUND_DOMAINS)
+        .map(|domain| {
+            let keyring = Keyring::new(master_key, domain, key_version);
+            (domain.to_string(), keyring)
+        })
+        .collect()
 }
 
 /// Load the key version from file or environment variable.
@@ -563,6 +560,38 @@ fn handle_vault_request(
             transit::handle_decrypt(&state.keyrings, request_id, &domain, &ciphertext)
         }
 
+        Message::VaultEncryptBound {
+            request_id,
+            domain,
+            asset_id,
+            ref plaintext,
+        } => {
+            state.requests_processed += 1;
+            transit::handle_encrypt_bound(
+                &state.keyrings,
+                request_id,
+                &domain,
+                &asset_id,
+                plaintext,
+            )
+        }
+
+        Message::VaultDecryptBound {
+            request_id,
+            domain,
+            asset_id,
+            ciphertext,
+        } => {
+            state.requests_processed += 1;
+            transit::handle_decrypt_bound(
+                &state.keyrings,
+                request_id,
+                &domain,
+                &asset_id,
+                &ciphertext,
+            )
+        }
+
         Message::VaultMfaGenerate {
             request_id,
             username,
@@ -664,14 +693,30 @@ mod tests {
             0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
             0x1d, 0x1e, 0x1f, 0x20,
         ];
-        let mut keyrings = HashMap::new();
-        keyrings.insert("mfa".to_string(), Keyring::new(&mk, "mfa", 1));
-        keyrings.insert(
-            "credentials".to_string(),
-            Keyring::new(&mk, "credentials", 1),
+        build_keyrings(&mk, 1)
+    }
+
+    /// The service holds one keyring per domain, the MCP domains bound to
+    /// assets included, each named after its domain.
+    #[test]
+    fn the_service_has_a_keyring_for_every_domain() {
+        let keyrings = test_keyrings();
+        let mut names: Vec<&str> = keyrings.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "audit",
+                "credentials",
+                "mcp_credentials",
+                "mcp_identity",
+                "mfa",
+                "secrets"
+            ]
         );
-        keyrings.insert("secrets".to_string(), Keyring::new(&mk, "secrets", 1));
-        keyrings
+        for (name, kr) in &keyrings {
+            assert_eq!(kr.domain(), name);
+        }
     }
 
     fn test_state() -> ServiceState {
@@ -1107,58 +1152,201 @@ mod tests {
         assert_eq!(state.requests_denied, 0);
     }
 
-    /// `proxy_mcp` decrypts the upstream bearer (credentials)
-    /// on its own pipe, and nothing else.
-    #[test]
-    fn test_vau002_proxy_mcp_allowed_credentials_decrypt_only() {
-        let (client, service) = IpcChannel::pair().unwrap();
-        let mut state = test_state();
+    const MCP_ASSET_A: &str = "0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01";
+    const MCP_ASSET_B: &str = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
+    /// What a peer gets back for one request on its own pipe.
+    fn ask(state: &mut ServiceState, peer: &str, msg: Message) -> Message {
+        let (client, service) = IpcChannel::pair().unwrap();
+        handle_peer_message(&service, state, msg, peer).unwrap();
+        client.recv().unwrap()
+    }
+
+    fn sealed_by_web(state: &mut ServiceState, domain: &str, asset: &str, pt: &str) -> String {
+        let msg = Message::VaultEncryptBound {
+            request_id: 1,
+            domain: domain.to_string(),
+            asset_id: asset.to_string(),
+            plaintext: SensitiveString::new(pt.to_string()),
+        };
+        match ask(state, "web", msg) {
+            Message::VaultEncryptResponse {
+                ciphertext: Some(c),
+                error: None,
+                ..
+            } => c,
+            other => panic!("got {other:?}"),
+        }
+    }
+
+    fn proxy_mcp_opens(
+        state: &mut ServiceState,
+        domain: &str,
+        asset: &str,
+        ct: &str,
+    ) -> Result<String, String> {
+        let msg = Message::VaultDecryptBound {
+            request_id: 2,
+            domain: domain.to_string(),
+            asset_id: asset.to_string(),
+            ciphertext: ct.to_string(),
+        };
+        match ask(state, "proxy_mcp", msg) {
+            Message::VaultDecryptResponse {
+                plaintext: Some(pt),
+                error: None,
+                request_id: 2,
+            } => Ok(pt.as_str().to_string()),
+            Message::VaultDecryptResponse {
+                plaintext: None,
+                error: Some(e),
+                request_id: 2,
+            } => Err(e),
+            other => panic!("got {other:?}"),
+        }
+    }
+
+    /// `proxy_mcp` opens an MCP secret web sealed for the asset it names,
+    /// on its own pipe.
+    #[test]
+    fn proxy_mcp_opens_a_secret_sealed_for_its_asset() {
+        let mut state = test_state();
+        for domain in ["mcp_credentials", "mcp_identity"] {
+            let ct = sealed_by_web(&mut state, domain, MCP_ASSET_A, "upstream-bearer");
+            assert_eq!(
+                proxy_mcp_opens(&mut state, domain, MCP_ASSET_A, &ct).as_deref(),
+                Ok("upstream-bearer")
+            );
+        }
+        assert_eq!(state.requests_denied, 0);
+    }
+
+    /// SECURITY E2E: an SSH password (shared credentials domain) handed to
+    /// proxy_mcp never opens: not through the unbound verb (denied by the
+    /// matrix), not through the bound verb in an MCP domain (no binding).
+    #[test]
+    fn attack_proxy_mcp_cannot_open_an_ssh_password() {
+        let mut state = test_state();
         let enc = Message::VaultEncrypt {
             request_id: 1,
             domain: "credentials".to_string(),
-            plaintext: SensitiveString::new("upstream-bearer".to_string()),
+            plaintext: SensitiveString::new("root-password".to_string()),
         };
-        handle_peer_message(&service, &mut state, enc, "web").unwrap();
-        let ct = match client.recv().unwrap() {
+        let ssh_ct = match ask(&mut state, "web", enc) {
             Message::VaultEncryptResponse {
                 ciphertext: Some(c),
                 ..
             } => c,
             other => panic!("got {other:?}"),
         };
-
         let dec = Message::VaultDecrypt {
             request_id: 2,
             domain: "credentials".to_string(),
-            ciphertext: ct.clone(),
+            ciphertext: ssh_ct.clone(),
         };
-        handle_peer_message(&service, &mut state, dec, "proxy_mcp").unwrap();
-        match client.recv().unwrap() {
+        match ask(&mut state, "proxy_mcp", dec) {
             Message::VaultDecryptResponse {
-                plaintext: Some(pt),
-                error: None,
+                plaintext: None,
+                error: Some(e),
                 ..
-            } => assert_eq!(pt.as_str(), "upstream-bearer"),
+            } => assert_eq!(e, "unauthorized: vault capability denied"),
             other => panic!("got {other:?}"),
         }
-        assert_eq!(state.requests_denied, 0);
+        assert_eq!(state.requests_denied, 1);
+        for domain in ["mcp_credentials", "mcp_identity"] {
+            assert_eq!(
+                proxy_mcp_opens(&mut state, domain, MCP_ASSET_A, &ssh_ct),
+                Err("binding refused: ciphertext is not sealed for an asset".to_string())
+            );
+        }
+        assert_eq!(
+            proxy_mcp_opens(&mut state, "credentials", MCP_ASSET_A, &ssh_ct),
+            Err("unauthorized: vault capability denied".to_string())
+        );
+        assert_eq!(state.requests_denied, 2);
+    }
 
-        let enc_mcp = Message::VaultEncrypt {
+    /// SECURITY E2E: another asset's identity seed, or this asset's bearer
+    /// presented as its seed, never opens.
+    #[test]
+    fn attack_proxy_mcp_cannot_open_another_assets_secret() {
+        let mut state = test_state();
+        let seed_b = sealed_by_web(&mut state, "mcp_identity", MCP_ASSET_B, "seed-of-b");
+        assert_eq!(
+            proxy_mcp_opens(&mut state, "mcp_identity", MCP_ASSET_A, &seed_b),
+            Err("binding refused: ciphertext is sealed for another asset".to_string())
+        );
+        let bearer_a = sealed_by_web(&mut state, "mcp_credentials", MCP_ASSET_A, "bearer-a");
+        let swapped = proxy_mcp_opens(&mut state, "mcp_identity", MCP_ASSET_A, &bearer_a);
+        assert!(
+            swapped
+                .as_ref()
+                .is_err_and(|e| e.starts_with("crypto error: ")),
+            "{swapped:?}"
+        );
+        // proxy_mcp cannot seal; web cannot open.
+        let enc = Message::VaultEncryptBound {
             request_id: 3,
-            domain: "credentials".to_string(),
+            domain: "mcp_credentials".to_string(),
+            asset_id: MCP_ASSET_A.to_string(),
             plaintext: SensitiveString::new("x".to_string()),
         };
-        handle_peer_message(&service, &mut state, enc_mcp, "proxy_mcp").unwrap();
-        match client.recv().unwrap() {
+        assert!(matches!(
+            ask(&mut state, "proxy_mcp", enc),
             Message::VaultEncryptResponse {
                 ciphertext: None,
                 error: Some(_),
                 ..
-            } => {}
-            other => panic!("got {other:?}"),
+            }
+        ));
+        let dec = Message::VaultDecryptBound {
+            request_id: 4,
+            domain: "mcp_credentials".to_string(),
+            asset_id: MCP_ASSET_A.to_string(),
+            ciphertext: bearer_a,
+        };
+        assert!(matches!(
+            ask(&mut state, "web", dec),
+            Message::VaultDecryptResponse {
+                plaintext: None,
+                error: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(state.requests_denied, 2);
+    }
+
+    /// The bound handlers answer an unknown domain or a non canonical asset
+    /// id with an error, never a ciphertext or a plaintext.
+    #[test]
+    fn bound_handlers_refuse_unknown_domains_and_asset_ids() {
+        let keyrings = test_keyrings();
+        let pt = SensitiveString::new("x".to_string());
+        for (domain, asset, why) in [
+            ("nope", MCP_ASSET_A, "unknown domain: 'nope'"),
+            (
+                "mcp_credentials",
+                "asset-1",
+                "binding refused: asset id is not a canonical UUID",
+            ),
+        ] {
+            match transit::handle_encrypt_bound(&keyrings, 9, domain, asset, &pt) {
+                Message::VaultEncryptResponse {
+                    request_id: 9,
+                    ciphertext: None,
+                    error: Some(e),
+                } => assert_eq!(e, why),
+                other => panic!("got {other:?}"),
+            }
+            match transit::handle_decrypt_bound(&keyrings, 9, domain, asset, "v1:AAAA") {
+                Message::VaultDecryptResponse {
+                    request_id: 9,
+                    plaintext: None,
+                    error: Some(e),
+                } => assert_eq!(e, why),
+                other => panic!("got {other:?}"),
+            }
         }
-        assert_eq!(state.requests_denied, 1);
     }
 
     /// auth may verify an MFA code but is REFUSED MfaGetSecret (no exfiltration

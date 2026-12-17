@@ -25,6 +25,7 @@ mod admin;
 mod config;
 mod file_broker;
 mod kdc_broker;
+mod mcp_secret_migration;
 mod privsep_fs;
 mod recording_delete;
 mod session_owner;
@@ -79,6 +80,19 @@ enum AdminSubcommand {
         /// Show what would be migrated without making changes.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Re-seal the secrets of MCP assets (upstream bearer, identity signing
+    /// seed) for their asset, out of the shared credentials domain. Run once
+    /// after the upgrade: until then the MCP proxy refuses those assets.
+    MigrateMcpSecrets {
+        /// Show what would be re-sealed without making changes.
+        #[arg(long)]
+        dry_run: bool,
+        /// An MCP asset (UUID) whose shared-domain ciphertext is its own
+        /// secret, checked by the operator: re-sealed for it. Without it
+        /// such a secret is left and the step fails. Repeatable.
+        #[arg(long = "accept-shared", value_name = "ASSET_UUID")]
+        accept_shared: Vec<uuid::Uuid>,
     },
     /// Seed the database with test data (users, assets, sessions, groups).
     SeedData,

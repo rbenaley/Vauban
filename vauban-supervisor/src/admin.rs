@@ -28,6 +28,10 @@ pub fn run_admin_command(cmd: AdminSubcommand) -> Result<()> {
         AdminSubcommand::ResetPassword { username } => cmd_reset_password(&username),
         AdminSubcommand::Reset2fa { username } => cmd_reset_2fa(&username),
         AdminSubcommand::MigrateSecrets { dry_run } => cmd_migrate_secrets(dry_run),
+        AdminSubcommand::MigrateMcpSecrets {
+            dry_run,
+            accept_shared,
+        } => cmd_migrate_mcp_secrets(dry_run, &accept_shared),
         AdminSubcommand::SeedData => cmd_seed_data(),
         AdminSubcommand::Migrate {
             check,
@@ -500,6 +504,7 @@ fn cmd_reset_2fa(username: &str) -> Result<()> {
 }
 
 fn cmd_migrate_secrets(dry_run: bool) -> Result<()> {
+    use crate::mcp_secret_migration;
     println!("\nVAUBAN - Migrate Secrets");
     println!("========================\n");
 
@@ -523,6 +528,8 @@ fn cmd_migrate_secrets(dry_run: bool) -> Result<()> {
 
     let mfa_keyring = Keyring::new(master_key.as_bytes(), "mfa", key_version);
     let cred_keyring = Keyring::new(master_key.as_bytes(), "credentials", key_version);
+    let mcp_keys =
+        crate::mcp_secret_migration::MigrationKeys::new(master_key.as_bytes(), key_version);
     drop(master_key);
 
     let mut conn = load_db_connection()?;
@@ -541,11 +548,23 @@ fn cmd_migrate_secrets(dry_run: bool) -> Result<()> {
 
     // Migrate MFA secrets
     let mfa_count = migrate_mfa_secrets(&mut conn, &mfa_keyring, dry_run)?;
-    let cred_count = migrate_credential_secrets(&mut conn, &cred_keyring, dry_run)?;
+    let cred_count = migrate_credential_secrets(&mut conn, &cred_keyring, dry_run, "")?;
+    // MCP secrets are sealed for their asset, never in the shared domain.
+    println!("\nScanning MCP asset secrets...");
+    // No asset is vouched for here: a shared ciphertext waits for
+    // `migrate-mcp-secrets --accept-shared`.
+    let unvouched = std::collections::HashSet::new();
+    let mcp = mcp_secret_migration::migrate_mcp_secrets(&mut conn, &mcp_keys, dry_run, &unvouched)?;
 
     println!("\n--- Summary ---");
     println!("MFA secrets migrated:        {mfa_count}");
     println!("Asset credentials migrated:  {cred_count}");
+    println!("MCP secrets sealed:          {}", mcp.fields_resealed);
+    println!("MCP secrets left:            {}", mcp.fields_refused);
+    let changed = mcp.assets_changed_meanwhile;
+    println!("MCP rows changed meanwhile:  {changed}");
+    // A secret left fails the step, as `migrate-mcp-secrets` does.
+    mcp_secret_migration::check_report(&mcp)?;
     if dry_run {
         println!("\n[DRY RUN] No changes were made.");
     } else {
@@ -553,6 +572,21 @@ fn cmd_migrate_secrets(dry_run: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// `migrate-mcp-secrets`: re-seal MCP asset secrets for their asset (see
+/// `mcp_secret_migration`). Offline, with the vault master key.
+fn cmd_migrate_mcp_secrets(dry_run: bool, accept_shared: &[uuid::Uuid]) -> Result<()> {
+    use crate::mcp_secret_migration;
+    // The assets the operator named with `--accept-shared`.
+    let ids = accept_shared.iter().copied().collect();
+    let master_key_path = std::env::var("VAUBAN_VAULT_MASTER_KEY_PATH")
+        .unwrap_or_else(|_| "/var/vauban/vault/master.key".to_string());
+    let key_version = load_key_version("/var/vauban/vault/key_version")?;
+    let mut conn = load_db_connection()?;
+    let run = mcp_secret_migration::run;
+    let done = run(&mut conn, &master_key_path, key_version, dry_run, "", &ids);
+    done.map(drop)
 }
 
 fn cmd_seed_data() -> Result<()> {
@@ -827,6 +861,7 @@ fn migrate_mfa_secrets(
 struct AssetCredRow {
     id: i32,
     name: String,
+    asset_type: String,
     connection_config: serde_json::Value,
 }
 
@@ -848,10 +883,13 @@ fn write_config_if_unchanged(
     .execute(conn)
 }
 
+/// Seal plaintext credentials of the assets whose name starts with
+/// `name_prefix` (every asset: `""`) in the shared `credentials` domain.
 fn migrate_credential_secrets(
     conn: &mut PgConnection,
     keyring: &vauban_vault::keyring::Keyring,
     dry_run: bool,
+    name_prefix: &str,
 ) -> Result<usize> {
     println!("\nScanning asset credentials...");
 
@@ -863,7 +901,10 @@ fn migrate_credential_secrets(
         .context("Failed to query assets")?;
 
     let mut migrated = 0;
-    for row in &rows {
+    // MCP secrets are sealed for their asset by `migrate_mcp_secrets`.
+    let shared_domain =
+        |r: &&AssetCredRow| r.asset_type != "mcp" && r.name.starts_with(name_prefix);
+    for row in rows.iter().filter(shared_domain) {
         let mut config = row.connection_config.clone();
         let mut changed = false;
 
@@ -1151,6 +1192,10 @@ mod tests {
             username: "test".to_string(),
         };
         let _migrate = AdminSubcommand::MigrateSecrets { dry_run: true };
+        let _migrate_mcp = AdminSubcommand::MigrateMcpSecrets {
+            dry_run: true,
+            accept_shared: vec![],
+        };
         let _seed = AdminSubcommand::SeedData;
         let _db_migrate = AdminSubcommand::Migrate {
             check: false,
@@ -1443,6 +1488,57 @@ mod tests {
         assert_eq!(stored(&mut conn), migrated);
 
         diesel::delete(assets::table.filter(assets::id.eq(id)))
+            .execute(&mut conn)
+            .expect("cleanup");
+    }
+
+    /// The shared-domain migration seals an SSH asset's plaintext password
+    /// in `credentials` and leaves an MCP asset's alone: its secrets are
+    /// sealed for the asset by `migrate-mcp-secrets`, never in the domain
+    /// the MCP proxy cannot open.
+    #[test]
+    fn the_shared_domain_migration_leaves_mcp_secrets_to_their_own_step() {
+        use diesel::prelude::*;
+        let mut conn = test_db_connection();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
+        let prefix = format!("credmcp{ts}-");
+        for kind in ["ssh", "mcp"] {
+            let name = format!("{prefix}{kind}");
+            insert_test_asset(
+                &mut conn,
+                &name,
+                &format!("{kind}{ts}.example"),
+                "root",
+                serde_json::json!({"password": "plain"}),
+                false,
+            );
+            diesel::update(assets::table.filter(assets::name.eq(&name)))
+                .set(assets::asset_type.eq(kind))
+                .execute(&mut conn)
+                .expect("asset type");
+        }
+        let keyring = vauban_vault::keyring::Keyring::new(&[7u8; 32], "credentials", 1);
+
+        assert_eq!(
+            migrate_credential_secrets(&mut conn, &keyring, false, &prefix).expect("migrate"),
+            1
+        );
+        let password = |conn: &mut PgConnection, kind: &str| -> String {
+            let config: serde_json::Value = assets::table
+                .filter(assets::name.eq(format!("{prefix}{kind}")))
+                .select(assets::connection_config)
+                .first(conn)
+                .expect("asset");
+            config["password"].as_str().unwrap().to_string()
+        };
+        let ssh = password(&mut conn, "ssh");
+        assert_eq!(keyring.decrypt(&ssh).expect("credentials domain"), b"plain");
+        assert_eq!(password(&mut conn, "mcp"), "plain", "left to its own step");
+
+        diesel::delete(assets::table.filter(assets::name.like(format!("{prefix}%"))))
             .execute(&mut conn)
             .expect("cleanup");
     }

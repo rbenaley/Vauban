@@ -13,7 +13,7 @@ fn shared_messages_include_iacs_recording_variants() {
         // Wire-compat stubs (mid-enum; must remain for bincode discriminants).
         "RecordingFileGzipRequest",
         "RecordingFileGzipResponse",
-        // Lot C: unlink broker replaces root-side gzip.
+        // The unlink broker replaces root-side gzip.
         "RecordingFileUnlinkRequest",
         "RecordingFileUnlinkResponse",
     ] {

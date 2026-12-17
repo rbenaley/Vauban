@@ -70,6 +70,17 @@ if has '_ => true' "${stripped_authz}"; then
     errors=1
 fi
 
+# ---- 1b. proxy_mcp never opens the shared credentials domain ----
+# Its secrets are sealed for one MCP asset (mcp_credentials, mcp_identity,
+# bound verbs only). A grant on `credentials` would let a forged MCP open
+# carry an SSH / RDP password to an MCP upstream.
+authz_prod="$(sed '/^#\[cfg(test)\]/,$d' <<<"${stripped_authz}")"
+if grep -E 'VaultPeer::ProxyMcp' <<<"${authz_prod}" | grep -qE 'DOMAIN_CREDENTIALS|"credentials"|Message::VaultDecrypt[[:space:]]*\{'; then
+    echo "[lint] forbidden: ${AUTHZ} grants proxy_mcp the shared credentials domain"
+    echo "       or the unbound VaultDecrypt verb: MCP secrets are bound to an asset."
+    errors=1
+fi
+
 # ---- 2. main.rs wires the gate + anomaly counter ----
 if [[ ! -f "${MAIN}" ]]; then
     echo "[lint] missing file: ${MAIN}" >&2

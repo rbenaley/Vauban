@@ -74,6 +74,7 @@ fn vault_authz_lint_script_covers_core_invariants() {
         "fn deny_vault_request",
         "authz::is_authorized",
         "handle_vault_request",
+        "VaultPeer::ProxyMcp",
     ] {
         assert!(
             body.contains(needle),
