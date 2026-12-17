@@ -41,4 +41,6 @@ totp-rs.workspace = true
 
 [dev-dependencies]
 proptest = "1"
+# check_bound (the proxy's key-free read of a sealed secret's asset).
+shared = { workspace = true, features = ["vault-bound"] }
 aes-gcm.workspace = true

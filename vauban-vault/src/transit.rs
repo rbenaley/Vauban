@@ -75,6 +75,65 @@ pub fn handle_decrypt(
     }
 }
 
+/// Handle a VaultEncryptBound request: seal for one asset in a domain
+/// bound to assets (the keyring refuses any other domain or asset id).
+pub fn handle_encrypt_bound(
+    keyrings: &HashMap<String, Keyring>,
+    request_id: u64,
+    domain: &str,
+    asset_id: &str,
+    plaintext: &SensitiveString,
+) -> Message {
+    let result = match keyrings.get(domain) {
+        Some(keyring) => keyring
+            .encrypt_bound(plaintext.as_str().as_bytes(), asset_id)
+            .map_err(|e| e.to_string()),
+        None => Err(format!("unknown domain: '{}'", domain)),
+    };
+    let (ciphertext, error) = match result {
+        Ok(ct) => (Some(ct), None),
+        Err(e) => (None, Some(e)),
+    };
+    Message::VaultEncryptResponse {
+        request_id,
+        ciphertext,
+        error,
+    }
+}
+
+/// Handle a VaultDecryptBound request: open only a ciphertext sealed for
+/// `asset_id` in `domain`.
+pub fn handle_decrypt_bound(
+    keyrings: &HashMap<String, Keyring>,
+    request_id: u64,
+    domain: &str,
+    asset_id: &str,
+    ciphertext: &str,
+) -> Message {
+    let result = match keyrings.get(domain) {
+        Some(keyring) => keyring
+            .decrypt_bound(ciphertext, asset_id)
+            .map_err(|e| e.to_string()),
+        None => Err(format!("unknown domain: '{}'", domain)),
+    };
+    match result {
+        Ok(mut bytes) => {
+            let s = String::from_utf8_lossy(&bytes).to_string();
+            bytes.zeroize();
+            Message::VaultDecryptResponse {
+                request_id,
+                plaintext: Some(SensitiveString::new(s)),
+                error: None,
+            }
+        }
+        Err(e) => Message::VaultDecryptResponse {
+            request_id,
+            plaintext: None,
+            error: Some(e),
+        },
+    }
+}
+
 /// Handle a VaultMfaGenerate request.
 ///
 /// Generates a new TOTP secret, encrypts it with the "mfa" keyring, and returns

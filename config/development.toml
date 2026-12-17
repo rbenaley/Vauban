@@ -302,6 +302,9 @@ allow_loopback_targets = true
 require_seal = false
 session_ttl_seconds = 3600
 hitl_pending_ttl_seconds = 900
+# A quiet server's first changed tool is mailed this many seconds after it
+# is seen, so the changes of one comparison share one mail.
+drift_mail_grouping_seconds = 5
 relay_timeout_seconds = 120     # leaf gets 30 s less (floor 10 s)
 max_tunnels = 256
 max_tunnels_per_ip = 16
