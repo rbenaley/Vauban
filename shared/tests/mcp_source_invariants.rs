@@ -84,8 +84,14 @@ fn mission_seal_pdp_lives_in_access() {
         "\n/// HITL / Mission Seal for `tools/call`.",
     );
     assert!(
-        pep.contains(".check_step_authorized(&sess.session_id, name, &args_v, now)"),
+        pep.contains("check_step_owned(guard, &sess.session_id, name, args_v, now)"),
         "the proxy PEP must ask access per tools/call"
+    );
+    let owned = body(PROXY_MAIN, "async fn check_step_owned(", "\n}\n");
+    assert!(
+        owned.contains(".check_step_authorized(&sid, &tool, &args, now)")
+            && owned.contains("StepOutcome::NotSent"),
+        "an Allow whose request is gone is given back"
     );
     for (name, src) in WEB_MCP {
         let src = prod(src);
@@ -328,4 +334,42 @@ fn mcp_recording_plays_in_the_asciinema_player() {
         !serve.contains("session_type"),
         "the cast route must serve MCP casts too (no SSH-only filter)"
     );
+}
+
+/// A sealed step is settled by name, never "whatever is in flight": the
+/// proxy settles through one closure that carries the digest the step was
+/// allowed under, and only a call that never left Vauban gives it back.
+#[test]
+fn sealed_steps_are_settled_by_the_digest_they_were_allowed_under() {
+    let proxy = prod(PROXY_MAIN);
+    for legacy in [
+        "rollback_inflight(",
+        "settle_inflight(",
+        "commit_step_result(",
+    ] {
+        assert!(!proxy.contains(legacy), "proxy must not call {legacy}");
+    }
+    assert_eq!(
+        proxy.matches("finalize_mandate_upstream(").count(),
+        1,
+        "one definition; the calls live in the sealed-step guard"
+    );
+    let guard = prod(include_str!("../../vauban-proxy-mcp/src/sealed_step.rs"));
+    assert_eq!(
+        guard.matches("finalize_mandate_upstream(").count(),
+        2,
+        "settle and drop, nothing else"
+    );
+    assert!(
+        proxy.contains(".settle(if e.never_sent() {"),
+        "an upstream error gives the step back only when the call never left"
+    );
+    let access = prod(include_str!("../../vauban-access/src/mcp_pdp.rs"));
+    for verb in ["fn commit(", "fn rollback(", "fn settle("] {
+        let b = body(access, verb, "\n}\n");
+        assert!(
+            b.contains("settle_inflight(") || b.contains("settle_step("),
+            "access {verb} must go through the settle engine"
+        );
+    }
 }

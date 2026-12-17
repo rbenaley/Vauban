@@ -581,21 +581,38 @@ impl AccessGuard {
         }
     }
 
-    pub async fn commit_mcp_mandate_step(&self, session_id: &str, result: &serde_json::Value) {
-        let _ = self
-            .access_rpc(AccessRequest::CommitMcpMandateStep {
-                session_id: session_id.to_string(),
-                result_json: result.to_string(),
-            })
-            .await;
-    }
-
-    pub async fn rollback_mcp_mandate_step(&self, session_id: &str) {
-        let _ = self
-            .access_rpc(AccessRequest::RollbackMcpMandateStep {
-                session_id: session_id.to_string(),
-            })
-            .await;
+    /// Settle the step named by `call_digest`. Fire and forget, like the
+    /// other mandate verbs: the proxy's mirror is settled the same way.
+    pub async fn settle_mcp_mandate_step(
+        &self,
+        session_id: &str,
+        call_digest: &str,
+        outcome: &crate::mcp_mandate::StepOutcome,
+    ) -> bool {
+        let result_json = match outcome {
+            crate::mcp_mandate::StepOutcome::Committed(body) => body.to_string(),
+            _ => String::new(),
+        };
+        // A lost settle would leave the step in flight and refuse every
+        // later call until the mission expires: try again before giving up.
+        for attempt in 0..SETTLE_ATTEMPTS {
+            let sent = self
+                .access_rpc(AccessRequest::SettleMcpMandateStep {
+                    session_id: session_id.to_string(),
+                    call_digest: call_digest.to_string(),
+                    outcome: outcome.wire().to_string(),
+                    result_json: result_json.clone(),
+                })
+                .await;
+            match sent {
+                Ok(AccessResponse::Error(_)) | Err(_) => {
+                    tokio::time::sleep(SETTLE_BACKOFF * 4u32.pow(attempt)).await;
+                }
+                Ok(_) => return true,
+            }
+        }
+        tracing::error!(session_id, "mission step settle never reached access");
+        false
     }
 
     pub async fn clear_mcp_mandate(&self, session_id: &str) {
@@ -661,6 +678,10 @@ impl AccessGuard {
         }
     }
 }
+
+/// Tries of a mission step settle, and the first pause between them.
+const SETTLE_ATTEMPTS: u32 = 3;
+const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
 
 fn leak_mcp_reason(reason: &str) -> &'static str {
     match reason {
@@ -1428,6 +1449,42 @@ mod tests {
         stub_join.await.unwrap();
         assert!(decision.is_granted());
         assert_eq!(metrics.granted.load(Ordering::SeqCst), 1);
+    }
+
+    /// A settle access fails to take is sent again; three failures give up.
+    #[tokio::test]
+    async fn a_settle_is_retried_until_access_takes_it() {
+        let (read_fd, write_fd, stub) = pipe_pair();
+        let (guard, _) = wire_guard("mcp", read_fd, write_fd);
+        let stub = Arc::new(stub);
+        let answer = |stub: Arc<IpcChannel>, replies: Vec<AccessResponse>| {
+            tokio::task::spawn_blocking(move || {
+                for response in replies {
+                    let Message::AccessRequest { request_id, .. } = stub.recv().unwrap() else {
+                        unreachable!("settle is an AccessRequest")
+                    };
+                    stub.send(&Message::AccessResponse {
+                        request_id,
+                        response,
+                    })
+                    .unwrap();
+                }
+            })
+        };
+        let outcome = crate::mcp_mandate::StepOutcome::NotSent;
+        let replies = answer(
+            stub.clone(),
+            vec![
+                AccessResponse::Error("mandate persist failed".into()),
+                AccessResponse::McpMandateAck,
+            ],
+        );
+        assert!(guard.settle_mcp_mandate_step("s", "d", &outcome).await);
+        replies.await.unwrap();
+
+        let replies = answer(stub, vec![AccessResponse::Error("down".into()); 3]);
+        assert!(!guard.settle_mcp_mandate_step("s", "d", &outcome).await);
+        replies.await.unwrap();
     }
 
     /// Serializes tests that mutate `VAUBAN_ACCESS_IPC_*`. Those vars are

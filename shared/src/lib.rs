@@ -22,6 +22,8 @@ pub mod ipc;
 /// Recursive JSON redaction for MCP audit / session recordings.
 #[cfg(feature = "json-redact")]
 pub mod json_redact;
+#[cfg(feature = "json-schema")]
+pub mod json_schema;
 pub mod kerberos;
 pub mod ldap_dn;
 pub mod ldap_filter;
@@ -52,6 +54,8 @@ pub mod correlated_ipc;
 #[cfg(feature = "access-guard")]
 pub mod access_guard;
 
+#[cfg(feature = "mcp-mandate")]
+pub mod mcp_constraint_parts;
 #[cfg(feature = "mcp-mandate")]
 pub mod mcp_mandate;
 #[cfg(feature = "mcp-mandate")]

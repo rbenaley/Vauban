@@ -62,9 +62,10 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 transport: "d".into(),
                 require_seal: true,
                 recording_open_unix: 5,
+                user_name: "n".into(),
             },
             40,
-            "280101017301610175016b0165070707070707070707070707070707070707070707070707070707070707070701010174027b7d020301780168fbbb01010170010109016a04010801640105",
+            "280101017301610175016b0165070707070707070707070707070707070707070707070707070707070707070701010174027b7d020301780168fbbb01010170010109016a04010801640105016e",
         ),
         (
             "McpSessionOpened",
@@ -309,6 +310,70 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
             121,
             "7901730161017401660167027b7d",
         ),
+        (
+            "McpSessionCards",
+            Message::McpSessionCards {
+                session_id: "s".into(),
+                part: 1,
+                parts: 2,
+                chunk: "{".into(),
+            },
+            134,
+            "8601730102017b",
+        ),
+        (
+            "McpToolDefinitionDriftAck",
+            Message::McpToolDefinitionDriftAck {
+                asset_id: "a".into(),
+                tool: "t".into(),
+                live_fp: "g".into(),
+            },
+            135,
+            "87016101740167",
+        ),
+        (
+            "McpServerUnverifiable",
+            Message::McpServerUnverifiable {
+                session_id: "s".into(),
+                asset_id: "a".into(),
+                detail: "d".into(),
+            },
+            136,
+            "88017301610164",
+        ),
+        (
+            "McpSessionSigningKey",
+            Message::McpSessionSigningKey {
+                session_id: "s".into(),
+                key_blob: vec![1, 2],
+            },
+            137,
+            "890173020102",
+        ),
+        (
+            "VaultEncryptBound",
+            Message::VaultEncryptBound {
+                request_id: 7,
+                domain: "mcp_credentials".into(),
+                asset_id: "a".into(),
+                plaintext: shared::messages::SensitiveString::new("p".into()),
+            },
+            138,
+            // index, id, "mcp_credentials", "a", "p"
+            "8a070f6d63705f63726564656e7469616c7301610170",
+        ),
+        (
+            "VaultDecryptBound",
+            Message::VaultDecryptBound {
+                request_id: 7,
+                domain: "mcp_identity".into(),
+                asset_id: "a".into(),
+                ciphertext: "v1:x".into(),
+            },
+            139,
+            // index, id, "mcp_identity", "a", "v1:x"
+            "8b070c6d63705f6964656e7469747901610476313a78",
+        ),
     ]
 }
 
@@ -381,6 +446,16 @@ fn mcp_access_request_indices_are_frozen() {
                 session_id: "s".into(),
             },
             56,
+        ),
+        (
+            "SettleMcpMandateStep",
+            AccessRequest::SettleMcpMandateStep {
+                session_id: "s".into(),
+                call_digest: "d".into(),
+                outcome: "unknown".into(),
+                result_json: String::new(),
+            },
+            62,
         ),
     ];
     for (name, req, index) in cases {
@@ -479,6 +554,41 @@ fn mcp_rule_tools_prune_wire_is_frozen() {
     }
 }
 
+/// How a sealed step's call ended, as the proxy settles it with access
+/// (`SettleMcpMandateStep.outcome`): the strings and the bytes, literal.
+#[test]
+fn mcp_mandate_settle_outcomes_are_frozen() {
+    #[cfg(feature = "mcp-mandate")]
+    {
+        use shared::mcp_mandate::{OUTCOME_COMMITTED, OUTCOME_NOT_SENT, OUTCOME_UNKNOWN};
+        assert_eq!(OUTCOME_COMMITTED, "committed");
+        assert_eq!(OUTCOME_NOT_SENT, "not_sent");
+        assert_eq!(OUTCOME_UNKNOWN, "unknown");
+    }
+    let cases = [
+        (
+            "committed",
+            r#"{"ok":1}"#,
+            "3e0173016409636f6d6d6974746564087b226f6b223a317d",
+        ),
+        ("not_sent", "", "3e01730164086e6f745f73656e7400"),
+        ("unknown", "", "3e0173016407756e6b6e6f776e00"),
+    ];
+    for (outcome, result_json, golden) in cases {
+        let bytes = assert_frozen(
+            "SettleMcpMandateStep",
+            &AccessRequest::SettleMcpMandateStep {
+                session_id: "s".into(),
+                call_digest: "d".into(),
+                outcome: outcome.into(),
+                result_json: result_json.into(),
+            },
+            62,
+        );
+        assert_eq!(hex(&bytes), golden, "{outcome}: field layout moved");
+    }
+}
+
 #[test]
 fn mcp_audit_event_type_indices_are_frozen() {
     use AuditEventType::*;
@@ -501,6 +611,7 @@ fn mcp_audit_event_type_indices_are_frozen() {
         (McpContestationResolved, 73),
         (McpToolCallUpstreamFailed, 79),
         (McpToolDefinitionDrift, 80),
+        (McpContestationClaimChanged, 84),
     ];
     for (ev, index) in cases {
         assert_eq!(encode(&ev), vec![index], "{ev:?}: WORM index moved");

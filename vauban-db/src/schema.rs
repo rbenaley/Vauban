@@ -277,6 +277,7 @@ diesel::table! {
         state -> Jsonb,
         expires_at -> Timestamptz,
         updated_at -> Timestamptz,
+        version -> Int8,
     }
 }
 
@@ -371,6 +372,8 @@ diesel::table! {
         decision_source_group_id -> Nullable<Int4>,
         decision_source_group_ids -> Nullable<Jsonb>,
         sftp_mandate_id -> Nullable<Int4>,
+        decision_by_id -> Nullable<Int4>,
+        decision_removal_by_id -> Nullable<Int4>,
     }
 }
 

@@ -57,6 +57,9 @@ getrandom = { workspace = true, optional = true }
 # client IP allowlist). Same version as vauban-web/supervisor/access.
 ipnetwork = { version = "0.21", optional = true }
 serde_json = { workspace = true, optional = true }
+# JSON Schema check of MCP tool arguments (`json-schema`): linear-time
+# matcher, no backtracking.
+regex = { version = "1", optional = true }
 
 [features]
 default = []
@@ -105,6 +108,13 @@ client-acl = ["dep:ipnetwork"]
 # address, bounds of the SFTP listener). Tokio-free pure functions.
 sftp-mandate = ["dep:sha3", "dep:subtle"]
 json-redact = ["dep:serde_json"]
+# shared::vault_envelope bound form (MCP secrets sealed for one asset):
+# vauban-vault seals and opens it, proxy-mcp checks the asset before
+# asking the vault, the supervisor migration re-seals legacy rows.
+vault-bound = ["dep:base64"]
+# shared::json_schema: verify or refuse MCP tool arguments (web at
+# discovery, proxy-mcp at tools/call).
+json-schema = ["dep:serde_json", "dep:regex"]
 mcp-mandate = ["dep:blake3", "dep:serde_json"]
 # SPKI fingerprint and pin compare for MCP upstream and the hop-2 tunnel.
 # The presented certificate is never a trust anchor.
@@ -192,3 +202,19 @@ required-features = ["mcp-mandate"]
 
 [[test]]
 name = "mcp_source_invariants"
+
+[[test]]
+name = "json_schema_suite_test"
+required-features = ["json-schema"]
+
+[[test]]
+name = "json_schema_proptest"
+required-features = ["json-schema"]
+
+[[test]]
+name = "json_schema_cpu_attack_test"
+required-features = ["json-schema"]
+
+[[test]]
+name = "json_schema_wire_frozen_test"
+required-features = ["json-schema"]

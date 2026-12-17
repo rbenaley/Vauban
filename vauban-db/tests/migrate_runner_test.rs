@@ -951,3 +951,398 @@ fn battle_concurrent_inserts_of_one_secret_hash() {
     );
     assert_eq!(rows, vec!["1".to_string()]);
 }
+
+// ==================== decision authors (20261217090000, 20261217090100) ====================
+
+const REMOVAL_AUTHOR_BACKFILL: &str = "20261217090000";
+const DECISION_AUTHORS_KEPT: &str = "20261217090100";
+
+/// The migrations up to (not including) `version`, in a temporary tree.
+fn migrations_before(version: &str) -> (tempfile::TempDir, FileBasedMigrations) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_migrations_tree(&migrations_dir(), tmp.path());
+    for entry in std::fs::read_dir(tmp.path()).expect("read copy") {
+        let path = entry.expect("dir entry").path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name.as_str() >= version {
+            std::fs::remove_dir_all(&path).expect("drop later migration");
+        }
+    }
+    let source = FileBasedMigrations::from_path(tmp.path()).expect("file-based source");
+    (tmp, source)
+}
+
+fn id_of(conn: &mut PgConnection, query: &str) -> i32 {
+    #[derive(QueryableByName)]
+    struct Id {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        id: i32,
+    }
+    diesel::sql_query(query)
+        .get_result::<Id>(conn)
+        .expect(query)
+        .id
+}
+
+fn visit(
+    conn: &mut PgConnection,
+    (user, asset): (i32, i32),
+    kind: &str,
+    status: &str,
+    authors: &str,
+) -> i32 {
+    id_of(
+        conn,
+        &format!(
+            "INSERT INTO proxy_sessions (user_id, asset_id, credential_id, credential_username, \
+             session_type, status, client_ip, decision_id, decision_by_id, decision_removal_by_id) \
+             VALUES ({user}, {asset}, 'c', 'u', '{kind}', '{status}', '192.0.2.10', {authors}) \
+             RETURNING id"
+        ),
+    )
+}
+
+fn authors_of(conn: &mut PgConnection, visit: i32) -> String {
+    text_rows(
+        conn,
+        &format!(
+            "SELECT coalesce(decision_by_id::text, '-') || '/' || \
+             coalesce(decision_removal_by_id::text, '-') AS item \
+             FROM proxy_sessions WHERE id = {visit}"
+        ),
+    )
+    .join("")
+}
+
+/// A removal stamped before the upgrade wrote its author in
+/// `decision_by_id` of the live, undecided MCP visits. The backfill moves
+/// exactly those authors to `decision_removal_by_id`; a decided visit, a
+/// visit of another kind, an ended one and one already carrying a removal
+/// author keep theirs.
+#[test]
+fn the_removal_authors_stamped_before_the_upgrade_are_moved() {
+    let db = ScratchDb::create("rm_author");
+    let mut conn = db.connect();
+    let (_tmp, before) = migrations_before(REMOVAL_AUTHOR_BACKFILL);
+    run_with_source(&mut conn, before).expect("migrate to the version before");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "rm_s");
+    let (remover, _) = seed_user_and_asset(&mut conn, "rm_a");
+    let (other, _) = seed_user_and_asset(&mut conn, "rm_o");
+    let on = (subject, asset);
+    let stamped: Vec<i32> = ["connecting", "active", "suspended", "approved"]
+        .iter()
+        .map(|s| visit(&mut conn, on, "mcp", s, &format!("NULL, {remover}, NULL")))
+        .collect();
+    let kept = [
+        // Decided (cut, or restricted while live): its author is the decision's.
+        visit(
+            &mut conn,
+            on,
+            "mcp",
+            "terminated",
+            &format!("'D-1', {remover}, NULL"),
+        ),
+        visit(
+            &mut conn,
+            on,
+            "mcp",
+            "active",
+            &format!("'D-2', {remover}, NULL"),
+        ),
+        // Not an MCP visit, or no longer live.
+        visit(
+            &mut conn,
+            on,
+            "ssh",
+            "active",
+            &format!("NULL, {remover}, NULL"),
+        ),
+        visit(
+            &mut conn,
+            on,
+            "mcp",
+            "disconnected",
+            &format!("NULL, {remover}, NULL"),
+        ),
+        // A removal author already written by the new code.
+        visit(
+            &mut conn,
+            on,
+            "mcp",
+            "active",
+            &format!("NULL, {remover}, {other}"),
+        ),
+    ];
+    let kept_before: Vec<String> = kept.iter().map(|v| authors_of(&mut conn, *v)).collect();
+
+    let report = run(&mut conn).expect("upgrade");
+    assert!(
+        report
+            .applied
+            .contains(&REMOVAL_AUTHOR_BACKFILL.to_string())
+    );
+    for v in stamped {
+        assert_eq!(
+            authors_of(&mut conn, v),
+            format!("-/{remover}"),
+            "visit {v}"
+        );
+    }
+    let kept_after: Vec<String> = kept.iter().map(|v| authors_of(&mut conn, *v)).collect();
+    assert_eq!(kept_after, kept_before);
+}
+
+/// A decision's author cannot be hard-deleted while the decision is on
+/// record (the exclusion from reviewing it would vanish with the row);
+/// once the visit is gone, the user can be. The down migration puts
+/// `ON DELETE SET NULL` back.
+#[test]
+fn a_decisions_author_is_not_hard_deleted_from_under_it() {
+    let db = ScratchDb::create("authors_kept");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "ak_s");
+    for column in ["decision_by_id", "decision_removal_by_id"] {
+        let (author, _) = seed_user_and_asset(&mut conn, &format!("ak_{column}"));
+        let authors = if column == "decision_by_id" {
+            format!("'D-1', {author}, NULL")
+        } else {
+            format!("NULL, NULL, {author}")
+        };
+        let v = visit(&mut conn, (subject, asset), "mcp", "terminated", &authors);
+        let refused = conn.batch_execute(&format!("DELETE FROM users WHERE id = {author}"));
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("foreign key")),
+            "{column}: {refused:?}"
+        );
+        assert!(
+            authors_of(&mut conn, v).contains(&author.to_string()),
+            "{column}: the author stays on the decision"
+        );
+        conn.batch_execute(&format!("DELETE FROM proxy_sessions WHERE id = {v}"))
+            .unwrap();
+        conn.batch_execute(&format!("DELETE FROM users WHERE id = {author}"))
+            .expect("no decision left: the user can go");
+    }
+    // One statement deleting every user (the test cleanup) takes the
+    // visits with their subject, authored ones included.
+    let (author, _) = seed_user_and_asset(&mut conn, "ak_all");
+    visit(
+        &mut conn,
+        (subject, asset),
+        "mcp",
+        "terminated",
+        &format!("'D-2', {author}, {author}"),
+    );
+    conn.batch_execute("DELETE FROM users")
+        .expect("delete every user");
+
+    let fk = |conn: &mut PgConnection| {
+        text_rows(
+            conn,
+            "SELECT pg_get_constraintdef(oid) AS item FROM pg_constraint \
+             WHERE conname IN ('proxy_sessions_decision_by_id_fkey', \
+                               'proxy_sessions_decision_removal_by_id_fkey') ORDER BY conname",
+        )
+    };
+    assert!(
+        fk(&mut conn).iter().all(|d| !d.contains("ON DELETE")),
+        "{:?}",
+        fk(&mut conn)
+    );
+    use diesel::migration::MigrationSource;
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    let _ = MigrationSource::<diesel::pg::Pg>::migrations(&source).expect("list");
+    let mut guard = 0;
+    while tracked_versions(&mut conn)
+        .iter()
+        .any(|v| v == DECISION_AUTHORS_KEPT)
+    {
+        conn.revert_last_migration(source.clone()).expect("revert");
+        guard += 1;
+        assert!(guard < 10, "revert loop did not reach the migration");
+    }
+    let down = fk(&mut conn);
+    assert_eq!(down.len(), 2);
+    assert!(
+        down.iter().all(|d| d.contains("ON DELETE SET NULL")),
+        "{down:?}"
+    );
+}
+
+// ==================== rollback keeps the removal authors (20261216190000) ====================
+
+const REMOVAL_BY: &str = "20261216190000";
+const DECISION_AUTHORS_VALIDATED: &str = "20261217090200";
+
+/// Revert until `version` is the last one applied (not reverting it).
+fn revert_down_to(conn: &mut PgConnection, source: &FileBasedMigrations, version: &str) {
+    let mut guard = 0;
+    while tracked_versions(conn).iter().any(|v| v.as_str() > version) {
+        conn.revert_last_migration(source.clone()).expect("revert");
+        guard += 1;
+        assert!(guard < 20, "revert loop did not reach {version}");
+    }
+}
+
+/// Rolling back the column that keeps a removal's author is refused while
+/// a decision carries one, with a sentence that says why; nothing is
+/// dropped. Once no row carries one, the rollback goes through.
+#[test]
+fn a_rollback_never_drops_a_kept_removal_author() {
+    let db = ScratchDb::create("rm_by_down");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "rbd_s");
+    let (remover, _) = seed_user_and_asset(&mut conn, "rbd_r");
+    let v = visit(
+        &mut conn,
+        (subject, asset),
+        "mcp",
+        "terminated",
+        &format!("'D-1', NULL, {remover}"),
+    );
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    revert_down_to(&mut conn, &source, REMOVAL_BY);
+
+    let refused = conn.revert_last_migration(source.clone());
+    let err = refused.expect_err("a kept removal author refuses the rollback");
+    assert!(
+        err.to_string().contains(
+            "proxy_sessions holds decisions whose group removal author is kept in \
+             decision_removal_by_id; this rollback would lose it and the separation of \
+             duties it enforces. Refused."
+        ),
+        "{err}"
+    );
+    assert!(tracked_versions(&mut conn).contains(&REMOVAL_BY.to_string()));
+    assert_eq!(authors_of(&mut conn, v), format!("-/{remover}"));
+
+    conn.batch_execute(&format!(
+        "UPDATE proxy_sessions SET decision_removal_by_id = NULL WHERE id = {v}"
+    ))
+    .unwrap();
+    conn.revert_last_migration(source.clone())
+        .expect("no author left: the rollback goes through");
+    assert!(!tracked_versions(&mut conn).contains(&REMOVAL_BY.to_string()));
+    let column = text_rows(
+        &mut conn,
+        "SELECT column_name::text AS item FROM information_schema.columns \
+         WHERE table_name = 'proxy_sessions' AND column_name = 'decision_removal_by_id'",
+    );
+    assert!(column.is_empty(), "{column:?}");
+}
+
+// ==================== rollback keeps the decision authors (20261216090000) ====================
+
+const DECISION_BY: &str = "20261216090000";
+
+/// Rolling back the column that keeps who cut a visit is refused while a
+/// visit carries one, with a sentence that says why; nothing is dropped.
+/// Once no row carries one, the rollback goes through.
+#[test]
+fn a_rollback_never_drops_a_kept_decision_author() {
+    let db = ScratchDb::create("dec_by_down");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "dbd_s");
+    let (cutter, _) = seed_user_and_asset(&mut conn, "dbd_c");
+    let v = visit(
+        &mut conn,
+        (subject, asset),
+        "mcp",
+        "terminated",
+        &format!("'D-1', {cutter}, NULL"),
+    );
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    revert_down_to(&mut conn, &source, DECISION_BY);
+
+    let refused = conn.revert_last_migration(source.clone());
+    let err = refused.expect_err("a kept decision author refuses the rollback");
+    assert!(
+        err.to_string().contains(
+            "proxy_sessions holds decisions whose author is kept in decision_by_id; \
+             this rollback would lose it and the separation of duties it enforces. Refused."
+        ),
+        "{err}"
+    );
+    assert!(tracked_versions(&mut conn).contains(&DECISION_BY.to_string()));
+    let kept = text_rows(
+        &mut conn,
+        &format!(
+            "SELECT coalesce(decision_by_id::text, '-') AS item FROM proxy_sessions WHERE id = {v}"
+        ),
+    );
+    assert_eq!(kept, vec![cutter.to_string()]);
+
+    conn.batch_execute(&format!(
+        "UPDATE proxy_sessions SET decision_by_id = NULL WHERE id = {v}"
+    ))
+    .unwrap();
+    conn.revert_last_migration(source.clone())
+        .expect("no author left: the rollback goes through");
+    assert!(!tracked_versions(&mut conn).contains(&DECISION_BY.to_string()));
+    let column = text_rows(
+        &mut conn,
+        "SELECT column_name::text AS item FROM information_schema.columns \
+         WHERE table_name = 'proxy_sessions' AND column_name = 'decision_by_id'",
+    );
+    assert!(column.is_empty(), "{column:?}");
+}
+
+/// The decision author keys are swapped without a scan under the table
+/// lock and validated in a migration of their own, which runs while
+/// another transaction is writing visits (it would wait for that writer,
+/// past the lock timeout, under an ACCESS EXCLUSIVE lock). Both keys end
+/// up validated.
+#[test]
+fn battle_the_author_keys_are_validated_while_visits_are_written() {
+    let db = ScratchDb::create("authors_valid");
+    let mut conn = db.connect();
+    let (_tmp, before) = migrations_before(DECISION_AUTHORS_VALIDATED);
+    run_with_source(&mut conn, before).expect("migrate to the version before");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "av_s");
+    let not_valid = |conn: &mut PgConnection| {
+        text_rows(
+            conn,
+            "SELECT conname::text AS item FROM pg_constraint \
+             WHERE conname IN ('proxy_sessions_decision_by_id_fkey', \
+                               'proxy_sessions_decision_removal_by_id_fkey') \
+               AND NOT convalidated ORDER BY conname",
+        )
+    };
+    assert_eq!(not_valid(&mut conn).len(), 2, "added NOT VALID");
+
+    // A writer holds ROW EXCLUSIVE on proxy_sessions for the whole run.
+    let mut writer = db.connect();
+    writer.batch_execute("BEGIN").unwrap();
+    visit(
+        &mut writer,
+        (subject, asset),
+        "mcp",
+        "active",
+        "NULL, NULL, NULL",
+    );
+    conn.batch_execute("SET lock_timeout = '3s'").unwrap();
+    let report = run(&mut conn).expect("validated alongside the writer");
+    assert_eq!(report.applied, vec![DECISION_AUTHORS_VALIDATED.to_string()]);
+    writer.batch_execute("COMMIT").unwrap();
+    assert!(
+        not_valid(&mut conn).is_empty(),
+        "{:?}",
+        not_valid(&mut conn)
+    );
+
+    // The swap itself does not scan: a row already breaking the key is
+    // only caught by the validation.
+    let up = std::fs::read_to_string(
+        migrations_dir()
+            .join("20261217090100_proxy_session_decision_authors_kept")
+            .join("up.sql"),
+    )
+    .unwrap();
+    assert_eq!(up.matches("ON DELETE NO ACTION NOT VALID").count(), 2);
+    assert!(!up.contains("VALIDATE"));
+}
