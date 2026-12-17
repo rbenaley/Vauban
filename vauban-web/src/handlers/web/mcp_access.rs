@@ -723,6 +723,7 @@ pub async fn create_mcp_access_rule_web(
                     user_group_id: info.user_group_id,
                     asset_group_id: info.asset_group_id,
                 }],
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
             )
             .await;
             flash_redirect(
@@ -1024,7 +1025,10 @@ pub async fn update_mcp_access_rule_web(
                 });
             }
             let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
-                &state, &data.name, &cohorts,
+                &state,
+                &data.name,
+                &cohorts,
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
             )
             .await;
             flash_redirect(
@@ -1045,7 +1049,7 @@ pub async fn update_mcp_access_rule_web(
 #[allow(clippy::too_many_arguments)]
 pub async fn delete_mcp_access_rule_web(
     State(state): State<AppState>,
-    _auth_user: WebAuthUser,
+    auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     incoming_flash: IncomingFlash,
     jar: CookieJar,
@@ -1083,6 +1087,7 @@ pub async fn delete_mcp_access_rule_web(
                     user_group_id: previous.user_group_id,
                     asset_group_id: previous.asset_group_id,
                 }],
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
             )
             .await;
             htmx_or_flash_redirect(

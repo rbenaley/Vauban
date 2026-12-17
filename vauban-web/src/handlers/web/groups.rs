@@ -830,7 +830,11 @@ pub async fn add_group_member_web(
             );
             // A new group brings its rules: the MCP Allow intersection of
             // the member's open visits can only shrink, never widen.
-            crate::services::mcp_recheck::notify_policy_changed(&state).await;
+            crate::services::mcp_recheck::notify_policy_changed(
+                &state,
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+            )
+            .await;
             flash_redirect(
                 flash.success("Member added successfully"),
                 &format!("/accounts/groups/{}", uuid_str),
@@ -954,8 +958,13 @@ pub async fn remove_group_member_web(
         }
     };
 
-    crate::services::access_decision::stamp_live_mcp_source_group(&state, user_id, group_info.id)
-        .await;
+    crate::services::access_decision::stamp_live_mcp_source_group(
+        &state,
+        user_id,
+        group_info.id,
+        crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+    )
+    .await;
     match client.remove_group_member(group_info.id, user_id).await {
         Ok(_) => {
             crate::services::emit_audit(
@@ -969,7 +978,19 @@ pub async fn remove_group_member_web(
                 )
                 .user(auth_user.uuid.clone()),
             );
-            crate::services::mcp_recheck::notify_policy_changed(&state).await;
+            // The pass right after the removal is the removal's own: the
+            // visits it cuts keep the group for an overturn.
+            let decided_by =
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await;
+            crate::services::access_decision::during_group_removal(
+                crate::services::access_decision::GroupRemoval {
+                    user_id,
+                    group_ids: vec![group_info.id],
+                    reasons: crate::services::access_decision::REMOVAL_CUT_REASONS,
+                },
+                crate::services::mcp_recheck::notify_policy_changed(&state, decided_by),
+            )
+            .await;
             htmx_or_flash_redirect(
                 &headers,
                 flash.success("Member removed successfully"),

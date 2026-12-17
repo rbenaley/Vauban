@@ -63,8 +63,8 @@ pub async fn start_cleanup_tasks(state: AppState, idle_timeout_secs: u64) {
 
 /// One pass of all cleanup operations. Runs on every tick of the
 /// shared periodic scheduler. Any per-operation error is logged but
-/// never aborts the loop.
-async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
+/// never aborts the loop. Public so the integration tests run a real pass.
+pub async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
     let db_pool = &state.db_pool;
     // SFTP mandates whose opening window ended since the previous
     // tick: their lists reload and show "Window closed". One tick of
@@ -141,6 +141,14 @@ async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
             }
         }
         Err(e) => error!(error = %e, "Failed to expire stale approved sessions"),
+    }
+
+    // Contestation claims left without a decision go back to the queue
+    // (each release audited), so an absent reviewer never holds one.
+    match crate::handlers::web::release_expired_contestation_claims(state, Utc::now()).await {
+        Ok(0) => {}
+        Ok(n) => info!(released = n, "Released expired contestation claims"),
+        Err(e) => error!(error = %e, "Failed to release expired contestation claims"),
     }
 
     // Expire sessions stuck in "connecting" for too long.

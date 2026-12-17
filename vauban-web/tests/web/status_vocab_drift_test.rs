@@ -377,7 +377,7 @@ fn handlers_derive_status_filters_from_status_vocab() {
 }
 
 // ===================================================================
-// 5. SessionStatus family consts stay in lock-step (Lot D)
+// 5. SessionStatus family consts stay in lock-step
 // ===================================================================
 
 #[test]

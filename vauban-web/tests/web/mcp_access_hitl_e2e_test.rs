@@ -378,8 +378,9 @@ async fn connect_mcp_without_rule_is_denied() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Hop 1 API is vbn_-only. A JWT on /api/v1/sessions session_type=mcp
-/// must be rejected at the M2M gate (401), never 500.
+/// Hop 1 API is vbn_-only. A JWT on hop 1 (`/api/v1/mcp/sessions`), or on
+/// `/api/v1/sessions` with session_type=mcp, must be rejected at the M2M
+/// gate (401), never 500.
 #[tokio::test]
 #[serial]
 async fn api_mcp_open_with_jwt_is_forbidden() {
@@ -404,24 +405,47 @@ async fn api_mcp_open_with_jwt_is_forbidden() {
         .await
         .unwrap();
 
-    let resp = app
-        .server
-        .post("/api/v1/sessions")
-        .add_header(AUTHORIZATION, app.auth_header(&admin.token))
-        .json(&serde_json::json!({
-            "asset_id": asset.uuid.to_string(),
-            "credential_id": "mcp",
-            "session_type": "mcp",
-            "justification": "jwt must not open an MCP hop 1 session"
-        }))
-        .await;
-    assert_eq!(
-        resp.status_code().as_u16(),
-        401,
-        "JWT on /api/v1 MCP hop 1 must be rejected at the M2M gate (401), got {} body={}",
-        resp.status_code(),
-        resp.text()
-    );
+    // Hop 1 is `/api/v1/mcp/sessions`; the generic `/api/v1/sessions`
+    // with `session_type = mcp` must not be a way around it either.
+    for (route, body) in [
+        (
+            "/api/v1/mcp/sessions",
+            serde_json::json!({
+                "asset_id": asset.uuid.to_string(),
+                "justification": "jwt must not open an MCP hop 1 session"
+            }),
+        ),
+        (
+            "/api/v1/sessions",
+            serde_json::json!({
+                "asset_id": asset.uuid.to_string(),
+                "credential_id": "mcp",
+                "session_type": "mcp",
+                "justification": "jwt must not open an MCP hop 1 session"
+            }),
+        ),
+    ] {
+        let resp = app
+            .server
+            .post(route)
+            .add_header(AUTHORIZATION, app.auth_header(&admin.token))
+            .json(&body)
+            .await;
+        assert_eq!(
+            resp.status_code().as_u16(),
+            401,
+            "JWT on {route} must be rejected at the M2M gate (401), got {} body={}",
+            resp.status_code(),
+            resp.text()
+        );
+    }
+    let n: i64 = proxy_sessions::table
+        .filter(proxy_sessions::asset_id.eq(asset.id))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a refused JWT leaves no proxy_sessions row");
 
     test_db::cleanup(&mut conn).await;
 }

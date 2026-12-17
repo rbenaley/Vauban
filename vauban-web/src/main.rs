@@ -860,13 +860,13 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         tracing::info!("RDP proxy IPC processing task started");
     }
 
-    // Create IACS proxy client if running under supervisor (Lot 3:
-    // per-asset target resolution). IPC processing starts after
+    // Create IACS proxy client if running under supervisor
+    // (per-asset target resolution). IPC processing starts after
     // `AppState` is built so tunnel-close can enqueue hydration.
     // Boot Snapshot resync runs AFTER the IPC pump is started (below).
     let proxy_iacs = init_iacs_proxy_client();
 
-    // Create MCP proxy client if running under supervisor (Lot 1a).
+    // Create MCP proxy client if running under supervisor.
     // IPC pump starts after AppState so McpProxyReady can reap leftover rows.
     let proxy_mcp = init_mcp_proxy_client();
 
@@ -1093,7 +1093,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
     }
 
     // ========================================================================
-    // IACS tunnel boot resync via Snapshot IPC (Lot B)
+    // IACS tunnel boot resync via Snapshot IPC
     // ========================================================================
     // Must run AFTER the proxy_iacs pump is spawned so
     // `snapshot_tunnels` can receive `IacsTunnelSnapshotResponse`.
@@ -1164,6 +1164,8 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
     vauban_web::services::policy_recheck::spawn_policy_recheck(app_state.clone());
     if config.mcp.enabled {
         vauban_web::services::mcp_recheck::spawn_recheck(app_state.clone());
+        // Drift mails left due by a restart or a failed send.
+        vauban_web::services::mcp_drift_mail::spawn_sweep(app_state.clone());
     }
 
     // Recording integrity hydrator (issue #29 / UX-28 v1.4):
@@ -1843,6 +1845,10 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
                     post(handlers::web::contestation_claim_web),
                 )
                 .route(
+                    "/contestations/{uuid}/take-over",
+                    post(handlers::web::contestation_take_over_web),
+                )
+                .route(
                     "/contestations/{uuid}/uphold",
                     post(handlers::web::contestation_uphold_web),
                 )
@@ -2097,6 +2103,10 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
         .route(
             "/{uuid}/approve-mcp-tools",
             post(handlers::web::approve_mcp_tools_web),
+        )
+        .route(
+            "/{uuid}/disapprove-mcp-tool",
+            post(handlers::web::disapprove_mcp_tool_web),
         )
         .route_layer(axum::middleware::from_fn(
             middleware::require_assets_manage::require_assets_manage,

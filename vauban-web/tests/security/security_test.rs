@@ -5735,7 +5735,7 @@ fn test_deny_toml_has_no_pqclean_ignores() {
     }
 }
 
-/// Workspace lockfile must not retain PQClean crates after Lot A.
+/// Workspace lockfile must not retain PQClean crates after the move to the pure-Rust PQC crates.
 #[test]
 fn test_workspace_lock_has_no_pqcrypto() {
     let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock"))

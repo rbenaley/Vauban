@@ -1,7 +1,17 @@
 //! TRUSTED R1 — open / claim / uphold / overturn access contestations.
 //!
-//! SoD: opener cannot claim or resolve their own contestation.
-//! Overturn: `AddGroupMember` only — never resurrect old `vbw_`.
+//! SoD: neither the opener, nor the person the decision was about, nor
+//! the person recorded as having made the decision (the visit's
+//! `decision_by_id`), nor the person who approved the visit
+//! (`approved_by_id`) can claim or resolve it; only the reviewer who claimed it resolves it. A
+//! claim left without a decision for [`CLAIM_TIMEOUT_HOURS`] goes back to
+//! the queue, and an administrator may take a claim over; both are audited
+//! (`McpContestationClaimChanged`).
+//! Every status change is one conditional UPDATE, so two reviewers
+//! racing on one contestation cannot both win.
+//! Overturn: `AddGroupMember` only, and only for a cut that came from a
+//! group removal (the groups it kept on the visit) — never resurrect old
+//! `vbw_`. Every group given back is audited.
 
 use crate::AppState;
 use crate::error::{AppError, AppResult};
@@ -30,6 +40,35 @@ fn already_contested(status: &str) -> AppError {
         }
         _ => "This decision was already reviewed; contact an administrator".into(),
     })
+}
+
+/// A claim left this long without a decision goes back to the queue.
+pub const CLAIM_TIMEOUT_HOURS: i64 = 24;
+
+/// Separation of duties: the opener, the subject and the authors of the
+/// contested decision (`authors`: [`decision_authors`]) never review.
+pub fn sod_refusal(
+    row: &AccessContestation,
+    actor_user_id: i32,
+    verb: &str,
+    authors: &[i32],
+) -> Option<AppError> {
+    if authors.contains(&actor_user_id) {
+        return Some(AppError::Authorization(format!(
+            "You cannot {verb} a contestation of a decision you made or of a visit you approved (separation of duties)"
+        )));
+    }
+    if row.opened_by_id == actor_user_id {
+        return Some(AppError::Authorization(format!(
+            "You cannot {verb} a contestation you opened (separation of duties)"
+        )));
+    }
+    if row.subject_user_id == actor_user_id {
+        return Some(AppError::Authorization(format!(
+            "You cannot {verb} a contestation about your own access (separation of duties)"
+        )));
+    }
+    None
 }
 
 /// Open a contestation against a session's R0 `decision_id`.
@@ -140,30 +179,34 @@ pub async fn claim_contestation(
             other => AppError::Database(other),
         })?;
 
-    if row.opened_by_id == actor_user_id {
-        return Err(AppError::Authorization(
-            "You cannot review a contestation you opened (separation of duties)".into(),
-        ));
+    let authors = decision_authors(&mut conn, row.session_uuid).await?;
+    if let Some(refusal) = sod_refusal(&row, actor_user_id, "review", &authors) {
+        return Err(refusal);
     }
+    let not_open = || AppError::Validation("Only open contestations can be claimed".into());
     if row.status != STATUS_OPEN {
-        return Err(AppError::Validation(
-            "Only open contestations can be claimed".into(),
-        ));
+        return Err(not_open());
     }
 
+    // Claimed only if still open when the write lands: of two reviewers
+    // racing, one gets it and the other is told it is gone.
     let now = Utc::now();
-    let updated: AccessContestation =
-        diesel::update(access_contestations::table.filter(access_contestations::id.eq(row.id)))
-            .set((
-                access_contestations::status.eq(STATUS_UNDER_REVIEW),
-                access_contestations::claimed_by_id.eq(actor_user_id),
-                access_contestations::claimed_at.eq(now),
-            ))
-            .get_result(&mut conn)
-            .await
-            .map_err(AppError::Database)?;
+    let updated: Option<AccessContestation> = diesel::update(
+        access_contestations::table
+            .filter(access_contestations::id.eq(row.id))
+            .filter(access_contestations::status.eq(STATUS_OPEN)),
+    )
+    .set((
+        access_contestations::status.eq(STATUS_UNDER_REVIEW),
+        access_contestations::claimed_by_id.eq(actor_user_id),
+        access_contestations::claimed_at.eq(now),
+    ))
+    .get_result(&mut conn)
+    .await
+    .optional()
+    .map_err(AppError::Database)?;
 
-    Ok(updated)
+    updated.ok_or_else(not_open)
 }
 
 /// Uphold the original access decision (confirm the cut).
@@ -179,73 +222,148 @@ pub async fn uphold_contestation(
         actor_user_id,
         STATUS_UPHELD,
         note,
-        None,
+        &[],
     )
     .await
 }
 
-/// Overturn: restore the **same** group(s) the drift removed.
-/// `restore_group_id` on the contestation row is the first (UI principal).
+/// What an overturn did: the row as decided, and the groups given back
+/// and not given back (by name).
+#[derive(Debug)]
+pub struct OverturnOutcome {
+    pub row: AccessContestation,
+    pub restored: Vec<String>,
+    pub not_restored: Vec<String>,
+}
+
+/// Overturn: record that the decision was wrong and, when the contested
+/// cut came from a group removal (the groups that cut kept on the visit,
+/// [`resolve_restore_groups_for_session`]), give those groups back. A cut
+/// for any other reason gives no group back: the overturn is recorded,
+/// nothing more. `restore_group_id` on the row is the first group (UI
+/// principal); `restore_applied_at` is set once every group is back.
 pub async fn overturn_contestation(
     state: &AppState,
     contestation_uuid: Uuid,
     actor_user_id: i32,
     note: &str,
-) -> AppResult<AccessContestation> {
+) -> AppResult<OverturnOutcome> {
     let row = get_by_uuid(state, contestation_uuid).await?;
     let session = load_session_by_uuid(state, row.session_uuid).await?;
-    let restore_groups = resolve_restore_groups_for_session(state, &session).await?;
-    let Some(&(restore_group_id, _)) = restore_groups.as_slice().first() else {
-        return Err(AppError::Validation(
-            "Overturn has no group to restore".into(),
-        ));
-    };
-
+    let groups = resolve_restore_groups_for_session(state, &session).await?;
+    let ids: Vec<i32> = groups.iter().map(|g| g.id).collect();
     let updated = resolve(
         state,
         contestation_uuid,
         actor_user_id,
         STATUS_OVERTURNED,
         note,
-        Some(restore_group_id),
+        &ids,
     )
     .await?;
+    if groups.is_empty() {
+        return Ok(OverturnOutcome {
+            row: updated,
+            restored: Vec::new(),
+            not_restored: Vec::new(),
+        });
+    }
+    restore_groups(state, updated, &groups, actor_user_id).await
+}
 
-    // Re-eligibility only — never resurrect the old session ticket.
-    for (gid, _) in &restore_groups {
-        if let Err(e) = state
+/// Give the subject back every group of an overturn, one at a time, each
+/// audited once written (`GroupMemberAdded`, like a membership change on
+/// the groups page); a group whose write fails is not given back and is
+/// named on the page. Re-eligibility only: the old session ticket is
+/// never resurrected.
+async fn restore_groups(
+    state: &AppState,
+    updated: AccessContestation,
+    groups: &[RestoreGroup],
+    actor_user_id: i32,
+) -> AppResult<OverturnOutcome> {
+    let subject_uuid = user_uuids_of(state, &[updated.subject_user_id])
+        .await
+        .pop()
+        .unwrap_or_default();
+    let actor_uuid = user_uuids_of(state, &[actor_user_id])
+        .await
+        .pop()
+        .unwrap_or_default();
+    let mut restored = Vec::new();
+    let mut not_restored = Vec::new();
+    for group in groups {
+        match state
             .access_client
-            .add_group_member(*gid, updated.subject_user_id)
+            .add_group_member(group.id, updated.subject_user_id)
             .await
         {
-            tracing::error!(
-                contestation = %updated.uuid,
-                group_id = gid,
-                user_id = updated.subject_user_id,
-                error = %e,
-                "R1 overturn: AddGroupMember failed after status write"
-            );
-            return Err(AppError::Internal(anyhow::anyhow!(
-                "Contestation marked overturned but group restore failed: {e}"
-            )));
+            Ok(_) => {
+                restored.push(group.name.clone());
+                crate::services::emit_audit(
+                    state,
+                    AuditEvent::new(
+                        AuditEventType::GroupMemberAdded,
+                        restore_audit_details(&updated, group, &subject_uuid).to_string(),
+                    )
+                    .user(actor_uuid.clone())
+                    .session(updated.session_uuid.to_string()),
+                );
+            }
+            Err(e) => {
+                tracing::error!(contestation = %updated.uuid, group_id = group.id, error = %e, "overturn: group restore failed");
+                not_restored.push(group.name.clone());
+            }
         }
     }
-    crate::services::mcp_recheck::notify_policy_changed(state).await;
-
+    if !restored.is_empty() {
+        crate::services::mcp_recheck::notify_policy_changed(state, Some(actor_user_id)).await;
+    }
+    if !not_restored.is_empty() {
+        // Overturned, restore not applied: `restore_applied_at` stays
+        // empty and the page says so.
+        return Ok(OverturnOutcome {
+            row: updated,
+            restored,
+            not_restored,
+        });
+    }
     let mut conn = state
         .db_pool
         .get()
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
-    let now = Utc::now();
     let final_row: AccessContestation =
         diesel::update(access_contestations::table.filter(access_contestations::id.eq(updated.id)))
-            .set(access_contestations::restore_applied_at.eq(now))
+            .set(access_contestations::restore_applied_at.eq(Utc::now()))
             .get_result(&mut conn)
             .await
             .map_err(AppError::Database)?;
+    Ok(OverturnOutcome {
+        row: final_row,
+        restored,
+        not_restored,
+    })
+}
 
-    Ok(final_row)
+/// `action` of the audited restore of one group by an overturn.
+pub const RESTORE_ACTION: &str = "contestation_restore";
+
+/// The audited details of one group an overturn gave back.
+#[must_use]
+pub fn restore_audit_details(
+    row: &AccessContestation,
+    group: &RestoreGroup,
+    subject_uuid: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "action": RESTORE_ACTION,
+        "group": group.uuid.to_string(),
+        "group_id": group.id,
+        "member": subject_uuid,
+        "contestation_id": row.uuid.to_string(),
+        "decision_id": row.decision_id,
+    })
 }
 
 async fn resolve(
@@ -254,8 +372,9 @@ async fn resolve(
     actor_user_id: i32,
     new_status: &str,
     note: &str,
-    restore_group_id: Option<i32>,
+    restore_group_ids: &[i32],
 ) -> AppResult<AccessContestation> {
+    let restore_group_id = restore_group_ids.first().copied();
     let mut conn = state
         .db_pool
         .get()
@@ -271,33 +390,20 @@ async fn resolve(
             other => AppError::Database(other),
         })?;
 
-    if row.opened_by_id == actor_user_id {
-        return Err(AppError::Authorization(
-            "You cannot resolve a contestation you opened (separation of duties)".into(),
-        ));
+    let authors = decision_authors(&mut conn, row.session_uuid).await?;
+    if let Some(refusal) = sod_refusal(&row, actor_user_id, "resolve", &authors) {
+        return Err(refusal);
     }
+    let already = || AppError::Validation("This contestation is already resolved".into());
     if !row.is_open_queue() {
-        return Err(AppError::Validation(
-            "This contestation is already resolved".into(),
+        return Err(already());
+    }
+    if row.claimed_by_id.is_some_and(|c| c != actor_user_id) {
+        return Err(AppError::Authorization(
+            "Only the reviewer who claimed this contestation can resolve it".into(),
         ));
     }
-    if new_status == STATUS_OVERTURNED {
-        let Some(gid) = restore_group_id else {
-            return Err(AppError::Validation(
-                "Overturn requires a group to restore membership into".into(),
-            ));
-        };
-        let group_ok: bool = vauban_groups::table
-            .filter(vauban_groups::id.eq(gid))
-            .select(vauban_groups::id)
-            .first::<i32>(&mut conn)
-            .await
-            .optional()
-            .map_err(AppError::Database)?
-            .is_some();
-        if !group_ok {
-            return Err(AppError::Validation("Restore group not found".into()));
-        }
+    if new_status == STATUS_OVERTURNED && !restore_group_ids.is_empty() {
         let subject_ok: (bool, bool) = users::table
             .filter(users::id.eq(row.subject_user_id))
             .select((users::is_active, users::is_deleted))
@@ -325,20 +431,33 @@ async fn resolve(
     let claimed_by = row.claimed_by_id.or(Some(actor_user_id));
     let claimed_at = row.claimed_at.or(Some(now));
 
-    let updated: AccessContestation =
-        diesel::update(access_contestations::table.filter(access_contestations::id.eq(row.id)))
-            .set((
-                access_contestations::status.eq(new_status),
-                access_contestations::claimed_by_id.eq(claimed_by),
-                access_contestations::claimed_at.eq(claimed_at),
-                access_contestations::resolved_by_id.eq(actor_user_id),
-                access_contestations::resolved_at.eq(now),
-                access_contestations::resolution_note.eq(note_trim),
-                access_contestations::restore_group_id.eq(restore_group_id),
-            ))
-            .get_result(&mut conn)
-            .await
-            .map_err(AppError::Database)?;
+    // Resolved only if, when the write lands, it is still in the queue
+    // and unclaimed or claimed by this reviewer: a concurrent claim or
+    // resolve by someone else wins, and this one changes nothing.
+    let updated: AccessContestation = diesel::update(
+        access_contestations::table
+            .filter(access_contestations::id.eq(row.id))
+            .filter(access_contestations::status.eq_any([STATUS_OPEN, STATUS_UNDER_REVIEW]))
+            .filter(
+                access_contestations::claimed_by_id
+                    .is_null()
+                    .or(access_contestations::claimed_by_id.eq(actor_user_id)),
+            ),
+    )
+    .set((
+        access_contestations::status.eq(new_status),
+        access_contestations::claimed_by_id.eq(claimed_by),
+        access_contestations::claimed_at.eq(claimed_at),
+        access_contestations::resolved_by_id.eq(actor_user_id),
+        access_contestations::resolved_at.eq(now),
+        access_contestations::resolution_note.eq(note_trim),
+        access_contestations::restore_group_id.eq(restore_group_id),
+    ))
+    .get_result(&mut conn)
+    .await
+    .optional()
+    .map_err(AppError::Database)?
+    .ok_or_else(already)?;
 
     drop(conn);
 
@@ -348,6 +467,8 @@ async fn resolve(
         "session_id": updated.session_uuid.to_string(),
         "status": updated.status,
         "restore_group_id": updated.restore_group_id,
+        "restore_group_ids": restore_group_ids,
+        "resolved_by_id": actor_user_id,
     })
     .to_string();
     let _ = emit_audit_critical(
@@ -358,6 +479,222 @@ async fn resolve(
     .await;
 
     Ok(updated)
+}
+
+/// UUIDs of `ids`, each once (a personal signal is a courtesy: empty on
+/// a lookup failure).
+pub async fn user_uuids_of(state: &AppState, ids: &[i32]) -> Vec<String> {
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = users::table
+        .filter(users::id.eq_any(ids))
+        .select(users::uuid)
+        .load::<Uuid>(&mut conn)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| u.to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Who may have made the contested decision, for the page: the users
+/// [`decision_authors`] excludes (empty when unknown).
+pub async fn decision_authors_of(state: &AppState, session_uuid: Uuid) -> Vec<i32> {
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return Vec::new();
+    };
+    decision_authors(&mut conn, session_uuid)
+        .await
+        .unwrap_or_default()
+}
+
+/// Who may have made the contested decision: the user recorded as having
+/// ended the visit (`decision_by_id`: terminated it, revoked its grant,
+/// changed its rule or group, disapproved its tool, deleted its asset),
+/// the user whose group removal took its source away
+/// (`decision_removal_by_id`, even when another change cut it first), AND
+/// the visit's approver (`approved_by_id`). The recorded author can be
+/// wrong (a pass run for one change also cuts a visit that expired; a
+/// decision minted before the column existed has none), so all are
+/// excluded: a misattribution can only exclude one person too many, never
+/// let the real author review. Separation of duties never falls back to
+/// nobody while any is known.
+pub fn authors_of(
+    decision_by_id: Option<i32>,
+    removal_by_id: Option<i32>,
+    approved_by_id: Option<i32>,
+) -> Vec<i32> {
+    let mut out: Vec<i32> = decision_by_id
+        .into_iter()
+        .chain(removal_by_id)
+        .chain(approved_by_id)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+async fn decision_authors(
+    conn: &mut diesel_async::AsyncPgConnection,
+    session_uuid: Uuid,
+) -> AppResult<Vec<i32>> {
+    proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(session_uuid))
+        .select((
+            proxy_sessions::decision_by_id,
+            proxy_sessions::decision_removal_by_id,
+            proxy_sessions::approved_by_id,
+        ))
+        .first::<(Option<i32>, Option<i32>, Option<i32>)>(conn)
+        .await
+        .optional()
+        .map(|row| {
+            row.map(|(author, removal, approver)| authors_of(author, removal, approver))
+                .unwrap_or_default()
+        })
+        .map_err(AppError::Database)
+}
+
+/// Audit a claim that changed hands without a decision, once written
+/// (a refusal is logged: the row as it is now is the truth).
+async fn audit_claim_change(
+    state: &AppState,
+    row: &AccessContestation,
+    change: &str,
+    from: Option<i32>,
+    to: Option<i32>,
+) {
+    let details = serde_json::json!({
+        "contestation_id": row.uuid.to_string(),
+        "decision_id": row.decision_id,
+        "change": change,
+        "from_reviewer_id": from,
+        "to_reviewer_id": to,
+    })
+    .to_string();
+    if let Err(e) = emit_audit_critical(
+        state,
+        AuditEvent::new(AuditEventType::McpContestationClaimChanged, details)
+            .session(row.session_uuid.to_string()),
+    )
+    .await
+    {
+        tracing::error!(contestation = %row.uuid, change, error = %e, "claim change not confirmed by the audit");
+    }
+}
+
+/// Put back in the queue every claim older than [`CLAIM_TIMEOUT_HOURS`]
+/// at `now`, each audited. A claim resolved or taken over meanwhile is
+/// left alone (the write names the claim it releases). Returns the rows
+/// released.
+pub async fn release_expired_claims(
+    state: &AppState,
+    now: chrono::DateTime<Utc>,
+) -> AppResult<Vec<AccessContestation>> {
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let cutoff = now - chrono::Duration::hours(CLAIM_TIMEOUT_HOURS);
+    let stale: Vec<AccessContestation> = access_contestations::table
+        .filter(access_contestations::status.eq(STATUS_UNDER_REVIEW))
+        .filter(access_contestations::claimed_at.lt(cutoff))
+        .load(&mut conn)
+        .await
+        .map_err(AppError::Database)?;
+    let mut released = Vec::new();
+    for row in stale {
+        let back: Option<AccessContestation> = diesel::update(
+            access_contestations::table
+                .filter(access_contestations::id.eq(row.id))
+                .filter(access_contestations::status.eq(STATUS_UNDER_REVIEW))
+                .filter(access_contestations::claimed_by_id.eq(row.claimed_by_id))
+                .filter(access_contestations::claimed_at.eq(row.claimed_at)),
+        )
+        .set((
+            access_contestations::status.eq(STATUS_OPEN),
+            access_contestations::claimed_by_id.eq(None::<i32>),
+            access_contestations::claimed_at.eq(None::<chrono::DateTime<Utc>>),
+        ))
+        .get_result(&mut conn)
+        .await
+        .optional()
+        .map_err(AppError::Database)?;
+        // Decided or taken over meanwhile: nothing was released.
+        if let Some(back) = back {
+            audit_claim_change(state, &row, "expired", row.claimed_by_id, None).await;
+            released.push(back);
+        }
+    }
+    Ok(released)
+}
+
+/// An administrator takes over a claimed contestation (the reviewer is
+/// away), audited once written. The separation of duties applies to the
+/// administrator too.
+pub async fn take_over_contestation(
+    state: &AppState,
+    contestation_uuid: Uuid,
+    admin_user_id: i32,
+) -> AppResult<AccessContestation> {
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let row: AccessContestation = access_contestations::table
+        .filter(access_contestations::uuid.eq(contestation_uuid))
+        .first(&mut conn)
+        .await
+        .map_err(|e| match e {
+            diesel::result::Error::NotFound => AppError::NotFound("Contestation not found".into()),
+            other => AppError::Database(other),
+        })?;
+    let authors = decision_authors(&mut conn, row.session_uuid).await?;
+    if let Some(refusal) = sod_refusal(&row, admin_user_id, "take over", &authors) {
+        return Err(refusal);
+    }
+    let not_claimed = || {
+        AppError::Validation(
+            "Only a contestation another reviewer claimed can be taken over".into(),
+        )
+    };
+    let Some(previous) = row
+        .claimed_by_id
+        .filter(|&c| c != admin_user_id && row.status == STATUS_UNDER_REVIEW)
+    else {
+        return Err(not_claimed());
+    };
+    let taken: Option<AccessContestation> = diesel::update(
+        access_contestations::table
+            .filter(access_contestations::id.eq(row.id))
+            .filter(access_contestations::status.eq(STATUS_UNDER_REVIEW))
+            .filter(access_contestations::claimed_by_id.eq(previous)),
+    )
+    .set((
+        access_contestations::claimed_by_id.eq(admin_user_id),
+        access_contestations::claimed_at.eq(Utc::now()),
+    ))
+    .get_result(&mut conn)
+    .await
+    .optional()
+    .map_err(AppError::Database)?;
+    // The claim changed meanwhile: nothing was taken over.
+    let taken = taken.ok_or_else(not_claimed)?;
+    audit_claim_change(
+        state,
+        &row,
+        "taken_over",
+        Some(previous),
+        Some(admin_user_id),
+    )
+    .await;
+    Ok(taken)
 }
 
 /// Load session by uuid for contest open.
@@ -448,146 +785,52 @@ pub async fn find_open_for_decision(
         .map_err(AppError::Database)
 }
 
-/// Resolve every group the drift removed (JSON array, else the single stamp).
+/// A group an overturn gives back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreGroup {
+    pub id: i32,
+    pub uuid: Uuid,
+    pub name: String,
+}
+
+/// The groups an overturn of this visit's cut gives back: those the cut
+/// kept on the visit (`decision_source_group_ids`, else the single
+/// `decision_source_group_id`), which only a cut of a group removal does
+/// ([`crate::services::access_decision::source_groups_for_cut`]). Never a
+/// guess: a cut that kept no group (a tool disapproval, a termination, a
+/// rule change...) gives none back, and a group deleted since is skipped.
 pub async fn resolve_restore_groups_for_session(
     state: &AppState,
     session: &ProxySession,
-) -> AppResult<Vec<(i32, String)>> {
-    let mut ids: Vec<i32> = session
-        .decision_source_group_ids
-        .as_ref()
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_i64().map(|n| n as i32))
-                .collect()
-        })
-        .unwrap_or_default();
-    if ids.is_empty()
-        && let Some(gid) = session.decision_source_group_id
-    {
-        ids.push(gid);
-    }
+) -> AppResult<Vec<RestoreGroup>> {
+    let ids = crate::services::access_decision::stamped_group_ids(
+        session.decision_source_group_ids.as_ref(),
+        session.decision_source_group_id,
+    );
     if ids.is_empty() {
-        let (gid, name) = resolve_restore_group_for_session(state, session).await?;
-        return Ok(vec![(gid, name)]);
+        return Ok(Vec::new());
     }
     let mut conn = state
         .db_pool
         .get()
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
-    let mut out = Vec::with_capacity(ids.len());
-    for gid in ids {
-        let name: Option<String> = vauban_groups::table
-            .filter(vauban_groups::id.eq(gid))
-            .select(vauban_groups::name)
-            .first::<String>(&mut conn)
-            .await
-            .optional()
-            .map_err(AppError::Database)?;
-        if let Some(name) = name {
-            out.push((gid, name));
-        }
-    }
-    if out.is_empty() {
-        return Err(AppError::Validation(
-            "Overturn is only available when the cut is linked to a removed access group \
-             (IAM suspension). Uphold instead, or re-add the user to a group manually."
-                .into(),
-        ));
-    }
-    Ok(out)
-}
-
-/// Resolve the unique restore group for an IAM-suspension overturn (1:1).
-/// Prefer `decision_source_group_id` (stamped on group remove); else a
-/// single MCP rule group the subject is not in. Ambiguous / missing → err.
-pub async fn resolve_restore_group_for_session(
-    state: &AppState,
-    session: &ProxySession,
-) -> AppResult<(i32, String)> {
-    use crate::schema::{access_rules, asset_asset_groups, user_groups};
-
-    let mut conn = state
-        .db_pool
-        .get()
+    let found: Vec<(i32, Uuid, String)> = vauban_groups::table
+        .filter(vauban_groups::id.eq_any(&ids))
+        .select((vauban_groups::id, vauban_groups::uuid, vauban_groups::name))
+        .load(&mut conn)
         .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
-
-    // First Mission Seal drift only stamps a source group when IAM was
-    // `suspend_group`. Do not invent AddGroupMember for terminate / key /
-    // tombstone via the heuristic.
-    if session.termination_reason.as_deref() == Some("mandate_drift")
-        && session.decision_source_group_id.is_none()
-    {
-        return Err(AppError::Validation(
-            "Overturn is only available when Mission Seal drift used suspend group \
-             (IAM). Uphold instead, or restore access manually."
-                .into(),
-        ));
-    }
-
-    if let Some(gid) = session.decision_source_group_id {
-        let name: Option<String> = vauban_groups::table
-            .filter(vauban_groups::id.eq(gid))
-            .select(vauban_groups::name)
-            .first::<String>(&mut conn)
-            .await
-            .optional()
-            .map_err(AppError::Database)?;
-        if let Some(name) = name {
-            return Ok((gid, name));
-        }
-    }
-
-    let rule_group_ids: Vec<i32> = access_rules::table
-        .inner_join(
-            asset_asset_groups::table
-                .on(asset_asset_groups::asset_group_id.eq(access_rules::asset_group_id)),
-        )
-        .filter(asset_asset_groups::asset_id.eq(session.asset_id))
-        .filter(access_rules::is_active.eq(true))
-        .filter(access_rules::allowed_protocols.contains(vec![Some("mcp".to_string())]))
-        .select(access_rules::user_group_id)
-        .distinct()
-        .load::<i32>(&mut conn)
-        .await
-        .unwrap_or_default();
-
-    let member_of: Vec<i32> = user_groups::table
-        .filter(user_groups::user_id.eq(session.user_id))
-        .select(user_groups::group_id)
-        .load::<i32>(&mut conn)
-        .await
-        .unwrap_or_default();
-
-    let heuristic: Vec<i32> = rule_group_ids
-        .into_iter()
-        .filter(|gid| !member_of.contains(gid))
-        .collect();
-
-    match heuristic.as_slice() {
-        [only] => {
-            let name: String = vauban_groups::table
-                .filter(vauban_groups::id.eq(*only))
-                .select(vauban_groups::name)
-                .first(&mut conn)
-                .await
-                .map_err(AppError::Database)?;
-            Ok((*only, name))
-        }
-        [] => Err(AppError::Validation(
-            "Overturn is only available when the cut is linked to a removed access group \
-             (IAM suspension). Uphold instead, or re-add the user to a group manually."
-                .into(),
-        )),
-        _ => Err(AppError::Validation(
-            "Overturn cannot choose automatically: several access groups could restore this \
-             session. Re-add the subject to the correct group manually, or uphold."
-                .into(),
-        )),
-    }
+        .map_err(AppError::Database)?;
+    // In the stamped order (the first is the UI principal).
+    Ok(ids
+        .iter()
+        .filter_map(|id| found.iter().find(|g| g.0 == *id))
+        .map(|(id, uuid, name)| RestoreGroup {
+            id: *id,
+            uuid: *uuid,
+            name: name.clone(),
+        })
+        .collect())
 }
 
 pub async fn resolve_user_db_id(state: &AppState, user_uuid: &str) -> AppResult<i32> {
@@ -632,5 +875,49 @@ mod tests {
         assert_eq!(STATUS_OVERTURNED, "overturned");
         assert_eq!(OPEN_REASON_MIN, 10);
         assert_eq!(OPEN_REASON_MAX, 1000);
+    }
+
+    fn row(opened_by_id: i32, subject_user_id: i32) -> super::AccessContestation {
+        super::AccessContestation {
+            id: 1,
+            uuid: uuid::Uuid::nil(),
+            decision_id: "D-x".into(),
+            session_uuid: uuid::Uuid::nil(),
+            subject_user_id,
+            status: super::STATUS_OPEN.into(),
+            opened_by_id,
+            opened_at: chrono::Utc::now(),
+            open_reason: "r".into(),
+            claimed_by_id: None,
+            claimed_at: None,
+            resolved_by_id: None,
+            resolved_at: None,
+            resolution_note: None,
+            restore_group_id: None,
+            restore_applied_at: None,
+        }
+    }
+
+    /// The approver is excluded even when another user is recorded as the
+    /// author: a wrong author can only over-exclude.
+    #[test]
+    fn the_approver_is_excluded_even_when_another_user_is_the_author() {
+        use super::{authors_of, sod_refusal};
+        let (author, approver, reviewer) = (10, 20, 30);
+        let authors = authors_of(Some(author), None, Some(approver));
+        let r = row(1, 2);
+        assert!(sod_refusal(&r, author, "review", &authors).is_some());
+        assert!(sod_refusal(&r, approver, "review", &authors).is_some());
+        assert!(sod_refusal(&r, reviewer, "review", &authors).is_none());
+        assert_eq!(authors_of(None, None, Some(approver)), vec![approver]);
+        assert_eq!(authors_of(Some(author), None, None), vec![author]);
+        assert_eq!(authors_of(Some(author), None, Some(author)), vec![author]);
+        assert!(authors_of(None, None, None).is_empty());
+        // The removal author and the cut's author are both excluded.
+        let remover = 40;
+        let both = authors_of(Some(author), Some(remover), Some(approver));
+        assert!(sod_refusal(&r, remover, "review", &both).is_some());
+        assert!(sod_refusal(&r, author, "review", &both).is_some());
+        assert_eq!(authors_of(Some(author), Some(author), None), vec![author]);
     }
 }

@@ -353,7 +353,7 @@ impl ProxyIacsClient {
                 );
             }
 
-            // Status updates from proxy-iacs (Lot 5). Fanned out on
+            // Status updates from proxy-iacs. Fanned out on
             // the per-session `WsChannel::SessionLive(<session_id>)`
             // so the status page flips status pills + byte counters
             // without DB polling. The channel is parametric (one

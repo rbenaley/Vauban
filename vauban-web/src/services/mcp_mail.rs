@@ -390,17 +390,17 @@ pub async fn queue_mandate_drift(
 }
 
 /// Approvers (minus the session owner who triggered the detection) learn
-/// that `tool` on `asset_uuid` went back to pending.
+/// that the `changes` on `asset_uuid` went back to pending. `batch` names
+/// the hourly window (`mcp_drift_mail`): the same window is mailed once.
 pub async fn queue_tool_definition_drift(
     state: &AppState,
     asset_uuid: Uuid,
     asset_name: &str,
-    tool_label: &str,
-    changed_fields: &str,
-    live_fp: &str,
+    changes: &[crate::services::mcp_drift_mail::DriftChange],
+    batch: &str,
     owner_user_id: Option<&str>,
 ) -> Result<(), String> {
-    if !state.mailer.is_enabled() {
+    if !state.mailer.is_enabled() || changes.is_empty() {
         return Ok(());
     }
 
@@ -427,7 +427,7 @@ pub async fn queue_tool_definition_drift(
         "{}/assets/manage/{asset_uuid}/edit",
         state.config.mailer.base_url
     );
-    let business_key = format!("tool_definition_drift:{asset_uuid}:{tool_label}:{live_fp}");
+    let business_key = format!("tool_definition_drift:{asset_uuid}:{batch}");
     let mut queued = 0usize;
     let mut duplicates = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -440,8 +440,7 @@ pub async fn queue_tool_definition_drift(
             event_id,
             recipient,
             asset_name: asset_name.to_string(),
-            tool: tool_label.to_string(),
-            changed_fields: changed_fields.to_string(),
+            changes: changes.to_vec(),
             asset_url: asset_url.clone(),
             base_url: state.config.mailer.base_url.clone(),
             from_brand: state.config.mailer.from_name.clone(),

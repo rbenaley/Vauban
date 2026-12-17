@@ -7,7 +7,7 @@
 //!   waiting_client`, then redirects to the status page so the
 //!   operator can copy the `ssh -L ...` command. The full pipeline
 //!   (SERIALIZABLE quotas, `IacsClientHandshake` intent,
-//!   `tunnel_opened` audit) lands in lot L4 -- the L2 increment
+//!   `tunnel_opened` audit) lands later -- this step
 //!   ships the gating + row creation + redirect so the asset list
 //!   button has somewhere to point.
 //!

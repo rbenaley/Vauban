@@ -10,9 +10,9 @@ use crate::models::asset::{Asset, AssetType};
 use crate::schema::{asset_asset_groups, asset_groups, assets};
 use crate::services::mcp_discover::{
     DiscoveredTool, GroupCatalogTool, ToolCatalogStatus, apply_discovered_catalog,
-    apply_discovered_instructions_at, approval_is_current, approve_pending_catalog,
-    approve_tool_in_catalog, catalog_from_asset, discover_tools_from_upstream,
-    merge_approved_group_catalog,
+    apply_discovered_instructions_at, apply_discovered_server_card, approval_is_current,
+    approve_all_catalog, approve_tool_in_catalog, catalog_from_asset, disapprove_tool_in_catalog,
+    discover_tools_from_upstream, merge_approved_group_catalog,
 };
 use crate::services::mcp_rule_prune::prune_after_asset_change;
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
@@ -114,10 +114,13 @@ pub async fn discover_mcp_tools_web(
     // change stored meanwhile (an approval, a drift notice) is kept.
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let merge = |current: &serde_json::Value| {
-        Some(apply_discovered_instructions_at(
-            apply_discovered_catalog(current.clone(), &tools),
-            discovered.instructions.as_deref(),
-            &now,
+        Some(apply_discovered_server_card(
+            apply_discovered_instructions_at(
+                apply_discovered_catalog(current.clone(), &tools),
+                discovered.instructions.as_deref(),
+                &now,
+            ),
+            discovered.server_card.as_ref(),
         ))
     };
     match crate::models::asset::update_connection_config_with(&mut conn, asset.id, merge).await {
@@ -168,7 +171,7 @@ pub struct ApproveMcpToolsForm {
     pub tool_name: Option<String>,
     /// What the page showed for this approval: the fingerprint of the
     /// tool (or of the instructions), or the pending digest for
-    /// "Approve pending" (`mcp_discover::approval_is_current`).
+    /// "Approve all" (`mcp_discover::approval_is_current`).
     pub shown: Option<String>,
 }
 
@@ -243,6 +246,16 @@ pub async fn approve_mcp_tools_web(
         );
     }
 
+    // Rules first: names left there for a tool not yet approved must be
+    // gone before the approval turns them into grants.
+    if let Err(e) =
+        crate::services::mcp_rule_prune::prune_before_asset_change(&state, &mut conn, asset.id)
+            .await
+    {
+        tracing::error!(asset = %uuid_str, error = %e, "MCP approve refused: rule prune failed");
+        return flash_redirect(flash.error(APPROVAL_PRUNE_FAILED_MESSAGE), &edit_url);
+    }
+
     // Approve in the document as it is now, not in the copy read above.
     let tool_name = form
         .tool_name
@@ -257,7 +270,7 @@ pub async fn approve_mcp_tools_web(
         }
         Some(match tool_name {
             Some(name) => approve_tool_in_catalog(current.clone(), name),
-            None => approve_pending_catalog(current.clone()),
+            None => approve_all_catalog(current.clone()),
         })
     };
     match crate::models::asset::update_connection_config_with(&mut conn, asset.id, approve).await {
@@ -297,6 +310,171 @@ pub async fn approve_mcp_tools_web(
 
     flash_redirect(
         flash.success("MCP tool catalogue updated (approved tools available for sessions)"),
+        &edit_url,
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct DisapproveMcpToolForm {
+    pub csrf_token: String,
+    pub tool_name: String,
+}
+
+/// Shown when the access rules could not be cleaned before an approval.
+pub const APPROVAL_PRUNE_FAILED_MESSAGE: &str =
+    "Nothing was approved: the access rules could not be checked first. Try again.";
+
+/// Shown when the named tool cannot be disapproved (unknown, gone from the
+/// server, or already disapproved).
+pub const DISAPPROVE_NOTHING_MESSAGE: &str =
+    "Nothing was disapproved: the tool is not approved or pending on this asset.";
+
+/// POST `/assets/manage/{uuid}/disapprove-mcp-tool`
+///
+/// No `shown` value: taking a tool away never grants anything, and a
+/// refusal must not fail because a drift notice arrived meanwhile.
+pub async fn disapprove_mcp_tool_web(
+    State(state): State<AppState>,
+    auth_user: WebAuthUser,
+    perms: crate::auth::PermissionContext,
+    incoming_flash: IncomingFlash,
+    jar: CookieJar,
+    axum::extract::Path(uuid_str): axum::extract::Path<String>,
+    Form(form): Form<DisapproveMcpToolForm>,
+) -> Response {
+    let flash = incoming_flash.flash();
+    let edit_url = format!("/assets/manage/{uuid_str}/edit");
+
+    let csrf_cookie = jar.get(crate::middleware::csrf::CSRF_COOKIE_NAME);
+    if !crate::middleware::csrf::validate_double_submit(
+        state.config.secret_key.expose_secret().as_bytes(),
+        csrf_cookie.map(|c| c.value()),
+        &form.csrf_token,
+    ) {
+        return flash_redirect(flash.error("Invalid CSRF token"), &edit_url);
+    }
+
+    if !perms.assets_manage {
+        return flash_redirect(
+            flash.error("Only administrators can disapprove MCP tools"),
+            "/assets/manage",
+        );
+    }
+
+    let asset_uuid = match ::uuid::Uuid::parse_str(&uuid_str) {
+        Ok(u) => u,
+        Err(_) => return flash_redirect(flash.error("Invalid asset identifier"), "/assets/manage"),
+    };
+
+    let mut conn = match state.db_pool.get().await {
+        Ok(c) => c,
+        Err(_) => {
+            return flash_redirect(flash.error("Database connection error"), &edit_url);
+        }
+    };
+
+    let asset: Asset = match assets::table
+        .filter(assets::uuid.eq(asset_uuid))
+        .filter(assets::is_deleted.eq(false))
+        .first(&mut conn)
+        .await
+    {
+        Ok(a) => a,
+        Err(diesel::result::Error::NotFound) => {
+            return flash_redirect(flash.error("Asset not found"), "/assets/manage");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "load asset for MCP disapprove failed");
+            return flash_redirect(flash.error("Database error"), &edit_url);
+        }
+    };
+
+    if asset.asset_type != AssetType::Mcp {
+        return flash_redirect(
+            flash.error("Tool approval is only available for MCP assets"),
+            &edit_url,
+        );
+    }
+
+    let tool_name = form.tool_name.trim();
+    // The visits this takes a grant from, read while the tool still counts.
+    let granted =
+        match crate::services::rule_revoke::visits_granted_tool(&state, &asset, tool_name).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(error = %e, "list visits granted the tool failed");
+                return flash_redirect(flash.error("Database error"), &edit_url);
+            }
+        };
+    let disapprove =
+        |current: &serde_json::Value| disapprove_tool_in_catalog(current.clone(), tool_name);
+    match crate::models::asset::update_connection_config_with(&mut conn, asset.id, disapprove).await
+    {
+        Ok(crate::models::asset::ConfigUpdate::Conflict) => {
+            tracing::warn!(asset = %uuid_str, "MCP catalogue changed concurrently; disapproval not saved");
+            return flash_redirect(
+                flash.error("The asset changed while the disapproval was being saved. Try again."),
+                &edit_url,
+            );
+        }
+        Ok(crate::models::asset::ConfigUpdate::Unchanged) => {
+            return flash_redirect(flash.error(DISAPPROVE_NOTHING_MESSAGE), &edit_url);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "persist MCP tool disapproval failed");
+            return flash_redirect(flash.error("Failed to save the disapproval"), &edit_url);
+        }
+    }
+    prune_after_asset_change(&state, &mut conn, asset.id, "mcp_disapprove").await;
+    drop(conn);
+    // An administrator took a grant away: like an access-rule change, the
+    // visits that held it end, with a sentence that names the tool. A new
+    // visit gets the narrower grant. Visits that never had the tool go on.
+    let ended = crate::services::rule_revoke::revoke_sessions_for_tool_disapproval(
+        &state,
+        &granted,
+        tool_name,
+        &asset.name,
+        crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+    )
+    .await;
+    // Safety net for anything the list above missed (a visit opened in
+    // between): the recheck pushes the narrower allow-list.
+    crate::services::mcp_recheck::notify_policy_changed(
+        &state,
+        crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+    )
+    .await;
+    let owners = crate::services::mcp_tool_drift::owners_of(&state, &ended).await;
+    let html = crate::services::mcp_tool_drift::disapproved_notice_html(&asset.name, tool_name);
+    for owner in &owners {
+        state
+            .user_connections
+            .send_personalized(owner, |_| html.clone())
+            .await;
+    }
+
+    crate::services::emit_audit(
+        &state,
+        crate::ipc::AuditEvent::new(
+            shared::messages::AuditEventType::AssetUpdated,
+            // Built as JSON, not by format: the tool name is form input.
+            serde_json::json!({
+                "asset": uuid_str,
+                "action": "mcp_disapprove_tool",
+                "tool": tool_name,
+            })
+            .to_string(),
+        )
+        .user(auth_user.uuid.clone()),
+    );
+
+    let n = ended.len();
+    flash_redirect(
+        flash.success(format!(
+            "MCP tool disapproved. {n} open session(s) that used it were closed."
+        )),
         &edit_url,
     )
 }

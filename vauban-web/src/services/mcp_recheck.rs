@@ -29,20 +29,43 @@ use crate::services::mcp_session::{
     resolve_rule_require_plan_tools,
 };
 
+tokio::task_local! {
+    /// Author of the change a policy pass is running for (see
+    /// [`notify_policy_changed`]).
+    static DECIDED_BY: Option<i32>;
+}
+
+/// The user whose change the current policy pass runs for; `None` in the
+/// background tick or an automatic pass.
+pub(crate) fn pass_decided_by() -> Option<i32> {
+    DECIDED_BY.try_with(|d| *d).ok().flatten()
+}
+
 /// Background safety-net interval (not the primary revocation path).
 pub const RECHECK_INTERVAL_SECS: u64 = 30;
 
 /// Instant push after an access-rule mutation (preferred UX path).
 ///
-/// 1. Lot 0 / V-8: [`policy_recheck::run_once_shared`] — Access deny / expire /
+/// 1. V-8: [`policy_recheck::run_once_shared`] — Access deny / expire /
 ///    MFA-approval (false→true delta) / duration shrink for
 ///    IACS+SSH+RDP+MCP (immediate, not waiting 30 s).
 /// 2. MCP V-7: tool ∩ shrink via IPC (+ api_key inactive / empty tools).
-pub async fn notify_policy_changed(state: &AppState) {
-    let mut failures = crate::services::policy_recheck::FailureTracker::default();
-    let (cut, filled) =
-        crate::services::policy_recheck::run_once_shared(state, &mut failures).await;
-    let (updated, terminated) = run_once(state).await;
+///
+/// `decided_by` is the user whose change triggers this pass (`None` for
+/// automatic changes): every visit this pass cuts keeps that user as the
+/// author of its decision (`proxy_sessions.decision_by_id`), so the user
+/// can never review a contestation of it. The background tick runs
+/// without an author.
+pub async fn notify_policy_changed(state: &AppState, decided_by: Option<i32>) {
+    let (cut, filled, updated, terminated) = DECIDED_BY
+        .scope(decided_by, async {
+            let mut failures = crate::services::policy_recheck::FailureTracker::default();
+            let (cut, filled) =
+                crate::services::policy_recheck::run_once_shared(state, &mut failures).await;
+            let (updated, terminated) = run_once(state).await;
+            (cut, filled, updated, terminated)
+        })
+        .await;
     if cut > 0 || filled > 0 || updated > 0 || terminated > 0 {
         tracing::info!(
             access_cut = cut,
@@ -386,16 +409,42 @@ pub(crate) async fn terminate_mcp_with_actor(
 
     let now = Utc::now();
     let decision_id = mint_decision_id();
-    let (source_group_id, connected_at): (Option<i32>, Option<chrono::DateTime<Utc>>) =
-        proxy_sessions::table
-            .filter(proxy_sessions::id.eq(session_pk))
-            .select((
-                proxy_sessions::decision_source_group_id,
-                proxy_sessions::connected_at,
-            ))
-            .first::<(Option<i32>, Option<chrono::DateTime<Utc>>)>(conn)
-            .await
-            .unwrap_or((None, None));
+    type Stamp = (
+        i32,
+        Option<i32>,
+        Option<serde_json::Value>,
+        Option<chrono::DateTime<Utc>>,
+    );
+    let (user_id, stamped_first, stamped, connected_at): Stamp = proxy_sessions::table
+        .filter(proxy_sessions::id.eq(session_pk))
+        .select((
+            proxy_sessions::user_id,
+            proxy_sessions::decision_source_group_id,
+            proxy_sessions::decision_source_group_ids,
+            proxy_sessions::connected_at,
+        ))
+        .first::<Stamp>(conn)
+        .await
+        .unwrap_or((0, None, None, None));
+    // The author of the change this pass runs for. The administrator whose
+    // group removal took the visit's source away stays in
+    // `decision_removal_by_id`: both are authors of this decision.
+    let decided_by = pass_decided_by();
+    // The removed groups stay on the visit only when this cut is that
+    // removal's own; any other cut gives no group back on an overturn.
+    let (source_group_id, source_group_ids) =
+        crate::services::access_decision::source_groups_for_cut(
+            user_id,
+            reason,
+            stamped.as_ref(),
+            stamped_first,
+        );
+    // Only a visit still open and not yet decided is cut here: a stale
+    // list never overwrites the decision (and its author) of an earlier cut.
+    let open = proxy_sessions::table
+        .filter(proxy_sessions::id.eq(session_pk))
+        .filter(proxy_sessions::status.eq_any(["connecting", "approved", "active", "suspended"]))
+        .filter(proxy_sessions::decision_id.is_null());
     let mcp_recording = state.config.recording.mcp_recording_enabled();
     let update = if mcp_recording {
         let rec_path = crate::services::recording_hydrator::recording_dir_for_session(
@@ -403,11 +452,14 @@ pub(crate) async fn terminate_mcp_with_actor(
             session_id,
             connected_at.unwrap_or(now),
         );
-        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(session_pk)))
+        diesel::update(open)
             .set((
                 proxy_sessions::status.eq("terminated"),
                 proxy_sessions::disconnected_at.eq(now),
                 proxy_sessions::updated_at.eq(now),
+                proxy_sessions::decision_by_id.eq(decided_by),
+                proxy_sessions::decision_source_group_id.eq(source_group_id),
+                proxy_sessions::decision_source_group_ids.eq(&source_group_ids),
                 proxy_sessions::is_recorded.eq(true),
                 proxy_sessions::recording_path.eq(&rec_path),
                 proxy_sessions::decision_id.eq(&decision_id),
@@ -418,11 +470,14 @@ pub(crate) async fn terminate_mcp_with_actor(
             .execute(conn)
             .await
     } else {
-        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(session_pk)))
+        diesel::update(open)
             .set((
                 proxy_sessions::status.eq("terminated"),
                 proxy_sessions::disconnected_at.eq(now),
                 proxy_sessions::updated_at.eq(now),
+                proxy_sessions::decision_by_id.eq(decided_by),
+                proxy_sessions::decision_source_group_id.eq(source_group_id),
+                proxy_sessions::decision_source_group_ids.eq(&source_group_ids),
                 proxy_sessions::decision_id.eq(&decision_id),
                 proxy_sessions::termination_reason.eq(reason),
                 proxy_sessions::decision_actor.eq(actor),
@@ -431,9 +486,14 @@ pub(crate) async fn terminate_mcp_with_actor(
             .execute(conn)
             .await
     };
-    if let Err(e) = update {
-        tracing::warn!(session_id = %session_id, error = %e, "mcp recheck: DB terminate failed");
-        return false;
+    match update {
+        Err(e) => {
+            tracing::warn!(session_id = %session_id, error = %e, "mcp recheck: DB terminate failed");
+            return false;
+        }
+        // Already ended or decided meanwhile: nothing more to cut.
+        Ok(0) => return false,
+        Ok(_) => {}
     }
 
     crate::services::access_decision::emit_mcp_access_decision_with_group(

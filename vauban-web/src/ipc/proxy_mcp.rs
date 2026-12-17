@@ -1,7 +1,7 @@
 //! IPC client for communication with vauban-proxy-mcp.
 //!
-//! `vauban-proxy-mcp` is the MCP Streamable-HTTP L7 proxy (Lot 1a,
-//! see `docs/specs/vauban-mcp/`). vauban-web is the **control plane**:
+//! `vauban-proxy-mcp` is the MCP Streamable-HTTP L7 proxy
+//! (see `docs/specs/vauban-mcp/`). vauban-web is the **control plane**:
 //! it computes the authorization envelope once (via vauban-access),
 //! mints the SessionToken / `vbw_` bearer, and pushes a frozen copy of
 //! the whitelist / constraints / envelope / **vault ciphertext** to the
@@ -81,6 +81,13 @@ pub struct McpSessionOpenRequest {
     pub transport: String,
     /// When true the leaf refuses a `tools/call` outside a sealed mandate.
     pub require_seal: bool,
+    /// Vauban username of `user_id`, told to an upstream whose asset
+    /// forwards identity.
+    pub user_name: String,
+    /// The asset's identity signing seed, vault ciphertext only; empty
+    /// when the asset does not forward identity. Sent first, as
+    /// `McpSessionSigningKey`.
+    pub identity_signing_key: Vec<u8>,
 }
 
 /// Response from opening an MCP session.
@@ -220,6 +227,17 @@ impl ProxyMcpClient {
             "Opening MCP session"
         );
 
+        let tool_constraints_json =
+            self.send_constraint_parts(&session_id, &request.tool_constraints_json)?;
+        if !request.identity_signing_key.is_empty() {
+            // Same pipe, before the open: the proxy holds it for that open.
+            self.core
+                .send_fire_and_forget(&Message::McpSessionSigningKey {
+                    session_id: session_id.clone(),
+                    key_blob: request.identity_signing_key.clone(),
+                })
+                .map_err(|e| e.into_app_ipc())?;
+        }
         let msg = Message::McpSessionOpen {
             request_id,
             ipc_version: 1,
@@ -230,7 +248,7 @@ impl ProxyMcpClient {
             expires_at: request.expires_at,
             vbw_hash: request.vbw_hash,
             allowed_tools: request.allowed_tools,
-            tool_constraints_json: request.tool_constraints_json,
+            tool_constraints_json,
             envelope_max_calls: request.envelope_max_calls,
             envelope_window_seconds: request.envelope_window_seconds,
             envelope_on_exceed: request.envelope_on_exceed,
@@ -245,6 +263,7 @@ impl ProxyMcpClient {
             recording_open_unix: request.recording_open_unix,
             transport: request.transport,
             require_seal: request.require_seal,
+            user_name: request.user_name,
         };
 
         self.core
@@ -296,12 +315,14 @@ impl ProxyMcpClient {
     /// Fire-and-forget: the proxy applies rule T1 (never widen) and
     /// audits any dropped addition on its own.
     pub fn update_session(&self, request: McpSessionUpdateRequest) -> AppResult<()> {
+        let tool_constraints_json =
+            self.send_constraint_parts(&request.session_id, &request.tool_constraints_json)?;
         let request_id = self.core.alloc_id();
         let msg = Message::McpSessionUpdate {
             request_id,
             session_id: request.session_id,
             allowed_tools: request.allowed_tools,
-            tool_constraints_json: request.tool_constraints_json,
+            tool_constraints_json,
             envelope_max_calls: request.envelope_max_calls,
             envelope_window_seconds: request.envelope_window_seconds,
             envelope_on_exceed: request.envelope_on_exceed,
@@ -310,6 +331,39 @@ impl ProxyMcpClient {
         self.core
             .send_fire_and_forget(&msg)
             .map_err(|e| e.into_app_ipc())
+    }
+
+    /// Web wrote the catalogue change of a drift report: the proxy stops
+    /// resending it.
+    pub fn ack_tool_drift(&self, asset_id: String, tool: String, live_fp: String) -> AppResult<()> {
+        self.core
+            .send_fire_and_forget(&Message::McpToolDefinitionDriftAck {
+                asset_id,
+                tool,
+                live_fp,
+            })
+            .map_err(|e| e.into_app_ipc())
+    }
+
+    /// Constraints too large for one message go first, in
+    /// `McpSessionCards` parts; the open or update then carries only
+    /// their marker (count and digest). Small ones are returned as they are.
+    fn send_constraint_parts(&self, session_id: &str, json: &str) -> AppResult<String> {
+        use shared::mcp_constraint_parts::{INLINE_BYTES, plan};
+        let (parts, inline) = plan(json, INLINE_BYTES);
+        let n = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+        for (i, chunk) in parts.into_iter().enumerate() {
+            let msg = Message::McpSessionCards {
+                session_id: session_id.to_string(),
+                part: u32::try_from(i).unwrap_or(u32::MAX),
+                parts: n,
+                chunk,
+            };
+            self.core
+                .send_fire_and_forget(&msg)
+                .map_err(|e| e.into_app_ipc())?;
+        }
+        Ok(inline)
     }
 
     /// Force-terminate a live MCP session (session close, revocation
@@ -535,19 +589,15 @@ impl ProxyMcpClient {
                     let pid = pending_id;
                     let tool_name = tool;
                     tokio::spawn(async move {
+                        // Supervisors only, and no text from the upstream:
+                        // the HITL list reloads under the viewer's rights.
                         let _ = state
                             .broadcast
                             .send(
-                                &crate::services::broadcast::WsChannel::Notifications,
-                                crate::services::broadcast::WsMessage::new(
+                                &crate::services::broadcast::WsChannel::AdminMcpSupervision,
+                                crate::services::broadcast::WsMessage::signal(
                                     "jit-notification",
-                                    serde_json::json!({
-                                        "type": "mcp_hitl_pending",
-                                        "session_uuid": sid,
-                                        "pending_id": pid,
-                                        "tool": tool_name,
-                                    })
-                                    .to_string(),
+                                    &serde_json::json!({"type": "mcp_hitl_pending"}),
                                 ),
                             )
                             .await;
@@ -676,15 +726,28 @@ impl ProxyMcpClient {
                             live_definition_json,
                         };
                         let (sid, tool) = (report.session_id.clone(), report.tool.clone());
-                        if let Err(e) =
-                            crate::services::mcp_tool_drift::handle_drift(&state, report).await
-                        {
-                            warn!(
+                        let ack = (
+                            report.asset_id.clone(),
+                            report.tool.clone(),
+                            report.live_fp.clone(),
+                        );
+                        match crate::services::mcp_tool_drift::handle_drift(&state, report).await {
+                            // Written (or already there): the proxy stops
+                            // resending it.
+                            Ok(()) => {
+                                if let Some(proxy) = state.proxy_mcp.as_ref()
+                                    && let Err(e) = proxy.ack_tool_drift(ack.0, ack.1, ack.2)
+                                {
+                                    warn!(tool = %tool, error = %e, "MCP drift acknowledgement not sent; the proxy resends");
+                                }
+                            }
+                            // Not acknowledged: the proxy resends it later.
+                            Err(e) => warn!(
                                 session_id = %sid,
                                 tool = %tool,
                                 error = %e,
                                 "failed to apply MCP tool definition drift"
-                            );
+                            ),
                         }
                     });
                 } else {
@@ -692,6 +755,46 @@ impl ProxyMcpClient {
                         session_id = %session_id,
                         "MCP tool drift dropped: runtime AppState not bound yet"
                     );
+                }
+            }
+            Message::McpServerUnverifiable {
+                session_id,
+                asset_id,
+                detail,
+            } => {
+                warn!(session_id = %session_id, asset_id = %asset_id, "MCP server cannot be verified");
+                let runtime = self.runtime.lock().ok().and_then(|g| g.clone());
+                if let Some(state) = runtime {
+                    tokio::spawn(async move {
+                        match crate::services::mcp_tool_drift::handle_unverifiable(
+                            &state,
+                            &session_id,
+                            &asset_id,
+                            &detail,
+                        )
+                        .await
+                        {
+                            // Noted for the mail: the proxy stops resending.
+                            Ok(()) => {
+                                if let Some(proxy) = state.proxy_mcp.as_ref()
+                                    && let Err(e) = proxy.ack_tool_drift(
+                                        asset_id.clone(),
+                                        shared::mcp_tool_fingerprint::SERVER_UNVERIFIABLE_KEY
+                                            .to_string(),
+                                        String::new(),
+                                    )
+                                {
+                                    warn!(asset_id = %asset_id, error = %e, "unverifiable acknowledgement not sent; the proxy resends");
+                                }
+                            }
+                            // Not acknowledged: the proxy resends it later.
+                            Err(e) => {
+                                warn!(asset_id = %asset_id, error = %e, "unverifiable MCP server not recorded");
+                            }
+                        }
+                    });
+                } else {
+                    warn!(asset_id = %asset_id, "MCP unverifiable dropped: runtime AppState not bound yet");
                 }
             }
             Message::McpProxyReady => {
@@ -755,11 +858,86 @@ mod tests {
             recording_open_unix: 1_700_000_000,
             transport: "direct".to_string(),
             require_seal: false,
+            user_name: "alice".to_string(),
+            identity_signing_key: Vec::new(),
         };
         let c = r.clone();
         assert_eq!(c.session_id, r.session_id);
         assert_eq!(c.upstream_port, r.upstream_port);
         assert_eq!(c.allowed_tools, r.allowed_tools);
+    }
+
+    /// Constraints above one message leave as `McpSessionCards` parts
+    /// before the update, which carries only their marker; small ones
+    /// travel inside the update.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn large_constraints_leave_in_parts_before_the_update() {
+        use shared::ipc::IpcChannel;
+        use shared::mcp_constraint_parts::{Assembler, INLINE_BYTES, parse_marker};
+        let (web_side, peer) = IpcChannel::pair().unwrap();
+        let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+        std::mem::forget(web_side);
+        // The proxy reads while web writes: a pipe holds less than a part.
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut updates = 0;
+            while updates < 2 {
+                match peer.try_recv() {
+                    Ok(m) => {
+                        updates += usize::from(matches!(m, Message::McpSessionUpdate { .. }));
+                        got.push(m);
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            }
+            got
+        });
+        let big =
+            serde_json::json!({"echo": {"description": "x".repeat(INLINE_BYTES * 2)}}).to_string();
+        for json in [big.clone(), "{}".to_string()] {
+            client
+                .update_session(McpSessionUpdateRequest {
+                    session_id: "s1".into(),
+                    allowed_tools: None,
+                    tool_constraints_json: json,
+                    envelope_max_calls: 10,
+                    envelope_window_seconds: 60,
+                    envelope_on_exceed: "throttle".into(),
+                    expires_at: None,
+                })
+                .unwrap();
+        }
+        let got = reader.join().unwrap();
+        let mut a = Assembler::default();
+        let mut iter = got.into_iter();
+        let marker = loop {
+            match iter.next().unwrap() {
+                Message::McpSessionCards {
+                    session_id,
+                    part,
+                    parts,
+                    chunk,
+                } => {
+                    assert_eq!(session_id, "s1");
+                    a.add(part, parts, chunk).unwrap();
+                }
+                Message::McpSessionUpdate {
+                    tool_constraints_json,
+                    ..
+                } => break tool_constraints_json,
+                other => panic!("{other:?}"),
+            }
+        };
+        let (n, digest) = parse_marker(&marker).unwrap();
+        assert_eq!(a.finish(n, &digest).unwrap(), big);
+        let Some(Message::McpSessionUpdate {
+            tool_constraints_json,
+            ..
+        }) = iter.next()
+        else {
+            panic!("the small update follows")
+        };
+        assert_eq!(tool_constraints_json, "{}");
     }
 
     /// Phase C: Suspend IPC verb is present (recours with Resume).

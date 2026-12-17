@@ -307,6 +307,19 @@ mod tests {
 
         let result = template.render();
         assert!(result.is_ok(), "ActiveListTemplate should render");
+        // C1: an MCP visit suspended or resumed reloads the list.
+        let html = unwrap_ok!(result);
+        let trigger = html
+            .split("id=\"mcp-session-state-ws-trigger\"")
+            .nth(1)
+            .and_then(|t| t.split("</div>").next())
+            .expect("the suspend/resume trigger");
+        assert!(trigger.contains("mcp_session_suspended"), "{trigger}");
+        assert!(trigger.contains("mcp_session_resumed"), "{trigger}");
+        assert!(
+            trigger.contains("hx-target=\"#ws-sessions-list\""),
+            "{trigger}"
+        );
     }
 
     // Tests for ActiveListContentWidget (WebSocket partial)

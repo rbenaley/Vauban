@@ -1,4 +1,4 @@
-//! IACS tunnel status page (lot L2: UI only, lot L5: live updates).
+//! IACS tunnel status page (UI and live updates).
 //!
 //! Renders a single-page status view for an in-flight IACS tunnel
 //! session. The page is deliberately minimal:

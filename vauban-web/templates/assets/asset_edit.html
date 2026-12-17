@@ -189,6 +189,22 @@
                     </select>
                     <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">Tunnel requires the vauban-mcp stdio shim. Direct accepts Authorization: Bearer.</p>
                 </div>
+                <div x-show="assetType === 'mcp'" x-cloak class="sm:col-span-2">
+                    <label for="mcp_forward_identity" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Forward identity</label>
+                    <select name="mcp_forward_identity" id="mcp_forward_identity"
+                            class="mt-1 block w-full max-w-md rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
+                        <option value="off" {% if !asset.mcp_forward_identity %}selected{% endif %}>Off</option>
+                        <option value="on" {% if asset.mcp_forward_identity %}selected{% endif %}>On</option>
+                    </select>
+                    <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">On tells the upstream server who is behind each visit, on every request: X-Vauban-Identity, a JWT signed with this asset's own key and valid 60 seconds, plus X-Vauban-User-Id, X-Vauban-User-Name and X-Vauban-Session-Id for logs. The server must verify X-Vauban-Identity before trusting who calls; the clear headers never serve an authorization decision. Changing this ends the open visits on this asset.</p>
+                    {% if asset.mcp_forward_identity %}{% if let Some(key) = asset.mcp_identity_public_key %}
+                    <div class="mt-2 max-w-2xl">
+                        <p class="text-sm font-medium text-gray-700 dark:text-gray-300">Identity public key (Ed25519, base64url)</p>
+                        <code id="mcp-identity-public-key" class="mt-1 block break-all rounded bg-gray-100 px-2 py-1 font-mono text-xs text-gray-800 dark:bg-gray-900 dark:text-gray-200">{{ key }}</code>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Give it to the server: it checks the signature (EdDSA), aud = this asset's UUID, iss = vauban and exp.</p>
+                    </div>
+                    {% endif %}{% endif %}
+                </div>
                 <div x-show="assetType === 'ssh'" x-cloak>
                         <label for="ssh_auth_type" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Authentication Type</label>
                         <select name="ssh_auth_type" id="ssh_auth_type" x-model="authType"
@@ -415,6 +431,7 @@
                 <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
                     TOFU catalogue from upstream <code>tools/list</code>. New or changed tools stay <em>pending</em> until approved.
                     Access rules and sessions only use <strong>approved</strong> tools.
+                    A <em>disapproved</em> tool stays refused, even after a new discovery, until you approve it on its row or with <strong>Approve all</strong>.
                 </p>
             </div>
             <div class="flex gap-2 shrink-0">
@@ -425,14 +442,17 @@
                         Discover tools
                     </button>
                 </form>
+                {% if asset.mcp_approve_all_count > 0 %}
                 <form method="post" action="/assets/manage/{{ asset.uuid }}/approve-mcp-tools" x-data="csrf">
                     <input type="hidden" name="csrf_token" x-model="token" />
-                    <input type="hidden" name="shown" value="{{ asset.mcp_pending_digest }}" />
+                    <input type="hidden" name="shown" value="{{ asset.mcp_approve_all_digest }}" />
                     <button type="submit" data-testid="mcp-approve-pending"
+                            title="Approves pending and disapproved tools. They come back Off in access rules."
                             class="inline-flex items-center rounded-md bg-green-700 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-green-600">
-                        Approve pending
+                        Approve all ({{ asset.mcp_approve_all_count }})
                     </button>
                 </form>
+                {% endif %}
             </div>
         </div>
         <div class="px-4 py-5 sm:p-6">
@@ -449,26 +469,71 @@
                             <span class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium
                                 {% if tool.status == "approved" %}bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200
                                 {% elif tool.status == "pending" %}bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200
+                                {% elif tool.status == "disapproved" %}bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200
                                 {% else %}bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300{% endif %}">{{ tool.status }}</span>
+                            {% if let Some(why) = tool.unapprovable %}
+                            <span class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200" data-testid="mcp-tool-unapprovable" title="{{ why }}">not approvable</span>
+                            {% endif %}
+                            {% if let Some(why) = tool.schema_unverifiable %}
+                            <span class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200" data-testid="mcp-tool-schema-unverifiable" title="{{ why }}">schema unverifiable</span>
+                            {% endif %}
+                            {% if tool.format_not_enforced %}
+                            <span class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300" data-testid="mcp-tool-format-not-enforced" title="JSON Schema makes format an annotation: a value in another format is not refused.">format is not enforced by Vauban</span>
+                            {% endif %}
+                            {% if tool.upstream_absent %}
+                            <span class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300" title="The last discovery did not see this tool. Run Discover tools once the server offers it again.">no longer served</span>
+                            {% endif %}
                             {% if tool.hitl %}
                             <span class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200">HITL</span>
+                            {% endif %}
+                            {% if tool.extras_pending %}
+                            <span data-testid="mcp-tool-extras-pending" class="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200" title="The server also describes this tool with a title, annotations or an output schema. Agents do not see them until you approve them.">extras not approved</span>
                             {% endif %}
                             {% if !tool.description.is_empty() %}
                             <span class="text-sm text-gray-500 dark:text-gray-400 truncate">{{ tool.description }}</span>
                             {% endif %}
                         </div>
-                        {% if tool.status == "pending" %}
-                        <form method="post" action="/assets/manage/{{ asset.uuid }}/approve-mcp-tools" x-data="csrf" class="shrink-0">
-                            <input type="hidden" name="csrf_token" x-model="token" />
-                            <input type="hidden" name="tool_name" value="{{ tool.name }}" />
-                            <input type="hidden" name="shown" value="{{ tool.fingerprint }}" />
-                            <button type="submit" class="text-sm text-green-700 hover:text-green-500 dark:text-green-400">Approve</button>
-                        </form>
+                        {% if tool.status == "pending" || tool.status == "approved" || tool.status == "disapproved" %}
+                        <div class="flex shrink-0 gap-3">
+                            {% if tool.approvable %}
+                            <form method="post" action="/assets/manage/{{ asset.uuid }}/approve-mcp-tools" x-data="csrf">
+                                <input type="hidden" name="csrf_token" x-model="token" />
+                                <input type="hidden" name="tool_name" value="{{ tool.name }}" />
+                                <input type="hidden" name="shown" value="{{ tool.fingerprint }}" />
+                                <button type="submit" data-testid="mcp-tool-approve" class="text-sm text-green-700 hover:text-green-500 dark:text-green-400">Approve</button>
+                            </form>
+                            {% endif %}
+                            {% if tool.status == "pending" || tool.status == "approved" %}
+                            <form method="post" action="/assets/manage/{{ asset.uuid }}/disapprove-mcp-tool" x-data="csrf">
+                                <input type="hidden" name="csrf_token" x-model="token" />
+                                <input type="hidden" name="tool_name" value="{{ tool.name }}" />
+                                <button type="submit" data-testid="mcp-tool-disapprove" class="text-sm text-red-700 hover:text-red-500 dark:text-red-400">Disapprove</button>
+                            </form>
+                            {% endif %}
+                        </div>
                         {% endif %}
                     </div>
+                    {% if let Some(why) = tool.unapprovable %}
+                    <p class="mt-1 text-xs text-red-800 dark:text-red-200" data-testid="mcp-tool-unapprovable-reason">This tool cannot be approved. {{ why }} Ask the server owner to rename it.</p>
+                    {% endif %}
+                    {% if let Some(why) = tool.schema_unverifiable %}
+                    <p class="mt-1 text-xs text-red-800 dark:text-red-200" data-testid="mcp-tool-schema-unverifiable-reason">This tool cannot be approved: Vauban cannot check its input schema, because {{ why }}. Its calls are refused. Ask the server owner to use only the JSON Schema keywords Vauban checks.</p>
+                    {% endif %}
                     {% if let Some(msg) = tool.pending_message %}
                     <p class="mt-1 text-xs text-yellow-800 dark:text-yellow-200" data-testid="mcp-tool-pending-reason">{{ msg }}</p>
                     {% endif %}
+                    <details class="mt-2 text-xs" data-testid="mcp-tool-card">
+                        <summary class="cursor-pointer text-vauban-600 dark:text-vauban-400">Full definition</summary>
+                        <p class="mt-2 text-gray-500 dark:text-gray-400">This is what agents read once the tool is approved.</p>
+                        <div class="mt-2 font-semibold text-gray-700 dark:text-gray-300">Description</div>
+                        <pre class="mt-1 whitespace-pre-wrap break-words rounded bg-gray-50 p-2 text-gray-800 dark:bg-gray-900 dark:text-gray-200" data-testid="mcp-tool-card-description">{{ tool.description }}</pre>
+                        <div class="mt-2 font-semibold text-gray-700 dark:text-gray-300">Input schema</div>
+                        <pre class="mt-1 whitespace-pre-wrap break-words rounded bg-gray-50 p-2 text-gray-800 dark:bg-gray-900 dark:text-gray-200">{{ tool.current_schema }}</pre>
+                        {% if !tool.extras.is_empty() %}
+                        <div class="mt-2 font-semibold text-gray-700 dark:text-gray-300">Title, annotations and output schema</div>
+                        <pre class="mt-1 whitespace-pre-wrap break-words rounded bg-gray-50 p-2 text-gray-800 dark:bg-gray-900 dark:text-gray-200" data-testid="mcp-tool-card-extras">{{ tool.extras }}</pre>
+                        {% endif %}
+                    </details>
                     {% if let Some(before) = tool.approved_description %}
                     <details class="mt-2 text-xs" data-testid="mcp-tool-diff">
                         <summary class="cursor-pointer text-vauban-600 dark:text-vauban-400">View change</summary>
@@ -490,6 +555,13 @@
                         </div>
                         {% else %}
                         <p class="mt-2 text-gray-500 dark:text-gray-400">Input schema unchanged.</p>
+                        {% endif %}
+                        {% if tool.extras_changed %}
+                        <p class="mt-2 font-semibold text-yellow-800 dark:text-yellow-200" data-testid="mcp-tool-extras-changed">Title, annotations or output schema changed.</p>
+                        <div class="mt-1 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <pre class="whitespace-pre-wrap break-words rounded bg-gray-50 p-2 text-gray-800 dark:bg-gray-900 dark:text-gray-200" data-testid="mcp-tool-extras-before">{{ tool.approved_extras }}</pre>
+                            <pre class="whitespace-pre-wrap break-words rounded bg-gray-50 p-2 text-gray-800 dark:bg-gray-900 dark:text-gray-200" data-testid="mcp-tool-extras-after">{% if tool.extras.is_empty() %}(none){% else %}{{ tool.extras }}{% endif %}</pre>
+                        </div>
                         {% endif %}
                     </details>
                     {% endif %}

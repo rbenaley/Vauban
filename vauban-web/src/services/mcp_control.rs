@@ -42,7 +42,7 @@ pub async fn suspend_mcp_session(
     let updated = set_status_if_open(state, session.uuid, SessionStatus::Suspended)
         .await?
         .ok_or_else(|| AppError::Validation("session ended while suspending".into()))?;
-    notify_mcp_session_state(state, &sid, "suspended", reason, updated.user_id).await;
+    notify_mcp_session_state(state, "suspended").await;
     Ok(updated)
 }
 
@@ -73,7 +73,7 @@ pub async fn resume_mcp_session(
     let updated = set_status_if_open(state, session.uuid, SessionStatus::Active)
         .await?
         .ok_or_else(|| AppError::Validation("session ended while resuming".into()))?;
-    notify_mcp_session_state(state, &sid, "active", "resume", updated.user_id).await;
+    notify_mcp_session_state(state, "active").await;
     Ok(updated)
 }
 
@@ -131,6 +131,9 @@ pub async fn apply_proxy_state_notify(
 ) -> AppResult<()> {
     let session_uuid = Uuid::parse_str(session_id)
         .map_err(|_| AppError::Validation(format!("invalid session_id: {session_id}")))?;
+    if status == "terminated" {
+        return apply_proxy_termination(state, session_uuid, reason).await;
+    }
     let target = match status {
         "suspended" => SessionStatus::Suspended,
         "active" => SessionStatus::Active,
@@ -157,31 +160,49 @@ pub async fn apply_proxy_state_notify(
         "MCP proxy state notify applied to DB"
     );
     crate::services::session_termination::broadcast_session_list_updates(state).await;
-    notify_mcp_session_state(state, session_id, status, reason, updated.user_id).await;
+    notify_mcp_session_state(state, status).await;
     Ok(())
 }
 
-async fn notify_mcp_session_state(
+/// The proxy ended a visit by itself (an expired visit, a client identity
+/// drift, a foreign `Mcp-Session-Id`): record the end and its reason. A
+/// visit web already ended stays as it is.
+async fn apply_proxy_termination(
     state: &AppState,
-    session_id: &str,
-    status: &str,
+    session_uuid: Uuid,
     reason: &str,
-    user_id: i32,
-) {
-    let Ok(mut conn) = state.db_pool.get().await else {
-        return;
-    };
-    use crate::schema::users;
-    use diesel::prelude::*;
-    use diesel_async::RunQueryDsl;
-    let Ok(user_uuid) = users::table
-        .filter(users::id.eq(user_id))
-        .select(users::uuid)
-        .first::<uuid::Uuid>(&mut conn)
+) -> AppResult<()> {
+    use crate::schema::proxy_sessions::dsl::{disconnected_at, termination_reason};
+    let mut conn = state
+        .db_pool
+        .get()
         .await
-    else {
-        return;
-    };
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let reason: String = reason.chars().take(200).collect();
+    let ended = diesel::update(
+        proxy_sessions
+            .filter(uuid_col.eq(session_uuid))
+            .filter(status_col.eq_any(SessionStatus::OPEN_AS_STR)),
+    )
+    .set((
+        status_col.eq(SessionStatus::Terminated.as_str()),
+        disconnected_at.eq(Some(chrono::Utc::now())),
+        termination_reason.eq(Some(reason.clone())),
+    ))
+    .execute(&mut conn)
+    .await
+    .map_err(AppError::Database)?;
+    drop(conn);
+    if ended > 0 {
+        info!(session_id = %session_uuid, reason = %reason, "MCP visit ended by the proxy");
+        crate::services::session_termination::broadcast_session_list_updates(state).await;
+    }
+    Ok(())
+}
+
+/// Tell supervisors a visit was suspended or resumed. No id, user or
+/// reason travels: their pages reload the rows under their own rights.
+async fn notify_mcp_session_state(state: &AppState, status: &str) {
     let event_type = if status == "suspended" {
         "mcp_session_suspended"
     } else {
@@ -190,16 +211,10 @@ async fn notify_mcp_session_state(
     let _ = state
         .broadcast
         .send(
-            &crate::services::broadcast::WsChannel::Notifications,
-            crate::services::broadcast::WsMessage::new(
+            &crate::services::broadcast::WsChannel::AdminMcpSupervision,
+            crate::services::broadcast::WsMessage::signal(
                 "jit-notification",
-                serde_json::json!({
-                    "type": event_type,
-                    "session_uuid": session_id,
-                    "reason": reason,
-                    "user_uuid": user_uuid,
-                })
-                .to_string(),
+                &serde_json::json!({"type": event_type}),
             ),
         )
         .await;
@@ -207,6 +222,30 @@ async fn notify_mcp_session_state(
 
 #[cfg(test)]
 mod tests {
+    /// Every signal sent to the MCP supervisors' channel has a page that
+    /// listens for it: none is sent for nothing.
+    #[test]
+    fn every_mcp_supervision_signal_has_a_listener() {
+        let pages = [
+            include_str!("../../templates/sessions/active_list.html"),
+            include_str!("../../templates/sessions/mcp_hitl_list.html"),
+            include_str!("../../templates/sessions/contestation_list.html"),
+        ]
+        .concat();
+        for signal in [
+            "mcp_session_suspended",
+            "mcp_session_resumed",
+            "mcp_hitl_pending",
+            "mcp_hitl_decided",
+            "mcp_contestation_",
+        ] {
+            assert!(
+                pages.contains(&format!("indexOf('{signal}')")),
+                "no page listens for {signal}"
+            );
+        }
+    }
+
     #[test]
     fn ensure_mcp_rejects_non_mcp_sessions() {
         let src = include_str!("mcp_control.rs");

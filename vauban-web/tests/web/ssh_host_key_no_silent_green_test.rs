@@ -15,7 +15,7 @@
 //!     downstream session-creation work.
 //!   - `verify_ssh_host_key` MUST read `perms.assets_manage` and
 //!     forward it to `HostKeyFetchIdentity` so admins reach the
-//!     diagnostic-token verb (issue #34 Lot 2).
+//!     diagnostic-token verb (issue #34).
 //!   - `fetch_ssh_host_key` (admin endpoint) MUST do the same.
 
 const SSH_HANDLER: &str = include_str!("../../src/handlers/web/ssh.rs");
@@ -279,7 +279,7 @@ fn host_key_fetch_identity_carries_assets_manage_flag() {
         body.contains("issue_diagnostic_token"),
         "vauban-web/src/ipc/proxy_ssh.rs must call \
          `issue_diagnostic_token` for `caller_has_assets_manage = \
-         true` callers (issue #34 Lot 2)."
+         true` callers (issue #34)."
     );
 }
 
@@ -293,7 +293,7 @@ fn shared_messages_carries_issue_diagnostic_token_variant() {
         body.contains("IssueDiagnosticToken"),
         "shared/src/messages.rs must keep the \
          `AccessRequest::IssueDiagnosticToken` variant (issue #34 \
-         Lot 2). It is wire-compatible with IssueSessionToken and \
+         #34). It is wire-compatible with IssueSessionToken and \
          removing it breaks the host-key verify/fetch path for \
          admins."
     );

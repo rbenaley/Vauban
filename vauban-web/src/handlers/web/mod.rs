@@ -1138,25 +1138,54 @@ pub(crate) fn compute_updated_connection_config(
 
 /// Encrypt credential fields in a connection_config JSON via vault.
 ///
-/// Encrypts "password", "private_key", and "passphrase" fields in-place.
-/// Non-credential fields (username, auth_type, host_key, etc.) are left as-is.
+/// Encrypts the `CREDENTIAL_FIELDS` in-place. Non-credential fields
+/// (username, auth_type, host_key, etc.) are left as-is.
+///
+/// An MCP asset's secrets are sealed for the asset (`asset_uuid`): the
+/// upstream bearer in `mcp_credentials`, the identity signing seed in
+/// `mcp_identity`. The MCP proxy can open only those, for the asset its
+/// session token names, so no SSH / RDP secret (shared `credentials`
+/// domain) or other asset's secret can ever be sent to an MCP upstream.
 pub(crate) async fn encrypt_connection_config(
     vault: &crate::ipc::VaultCryptoClient,
     config: &mut serde_json::Value,
+    asset_type: crate::models::asset::AssetType,
+    asset_uuid: &::uuid::Uuid,
 ) -> crate::error::AppResult<()> {
     let credential_fields = crate::models::asset::CREDENTIAL_FIELDS;
+    let asset_id = asset_uuid.to_string();
     if let Some(obj) = config.as_object_mut() {
         for field in &credential_fields {
             if let Some(serde_json::Value::String(val)) = obj.get(*field)
                 && !val.is_empty()
                 && !is_encrypted(val)
             {
-                let encrypted = vault.encrypt("credentials", val).await?;
+                let encrypted = match mcp_secret_domain(asset_type, field) {
+                    Some(domain) => vault.encrypt_bound(domain, &asset_id, val).await?,
+                    None => vault.encrypt("credentials", val).await?,
+                };
                 obj.insert(field.to_string(), serde_json::Value::String(encrypted));
             }
         }
     }
     Ok(())
+}
+
+/// The domain bound to assets a credential field of an MCP asset is sealed
+/// in, or `None` for the shared `credentials` domain (every other asset).
+pub(crate) fn mcp_secret_domain(
+    asset_type: crate::models::asset::AssetType,
+    field: &str,
+) -> Option<&'static str> {
+    use shared::vault_envelope::{DOMAIN_MCP_CREDENTIALS, DOMAIN_MCP_IDENTITY};
+    match (asset_type, field) {
+        (
+            crate::models::asset::AssetType::Mcp,
+            crate::services::mcp_identity_key::SIGNING_KEY_FIELD,
+        ) => Some(DOMAIN_MCP_IDENTITY),
+        (crate::models::asset::AssetType::Mcp, _) => Some(DOMAIN_MCP_CREDENTIALS),
+        _ => None,
+    }
 }
 
 /// Check whether a value looks like an encrypted ciphertext from vauban-vault.

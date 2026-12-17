@@ -1283,7 +1283,14 @@ pub async fn update_user_web(
             // correctness benefit (the tx already committed when we
             // get here).
             if old_is_active && !is_active {
-                deactivate_user(&state, user_id, &user_uuid, "account_deactivated").await;
+                deactivate_user(
+                    &state,
+                    user_id,
+                    &user_uuid,
+                    "account_deactivated",
+                    crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+                )
+                .await;
             } else if !old_is_active && is_active {
                 reactivate_user(&state, user_id).await;
             }
@@ -1604,7 +1611,14 @@ pub async fn delete_user_web(
 
     match tx_outcome {
         Ok(true) => {
-            deactivate_user(&state, user_id, &user_uuid, "account_deleted").await;
+            deactivate_user(
+                &state,
+                user_id,
+                &user_uuid,
+                "account_deleted",
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+            )
+            .await;
             // Audit: user deletion is destructive -> critical (durable ack).
             if let Err(e) = crate::services::emit_audit_critical(
                 &state,
@@ -2790,11 +2804,14 @@ pub async fn admin_user_sessions(
 /// disables API keys, force-logs out all browser sessions via WebSocket,
 /// and broadcasts updates to session pages.
 // allow-ungated: not a routed handler; internal helper invoked after the users:write gate of update_user_web
+/// `decided_by` is the administrator who deactivated or deleted the
+/// account, `None` when no human did (automatic sanction).
 pub async fn deactivate_user(
     state: &AppState,
     user_id: i32,
     user_uuid: &str,
     reason: &'static str,
+    decided_by: Option<i32>,
 ) {
     use crate::models::session::{ProxySession, SessionStatus};
 
@@ -2825,9 +2842,10 @@ pub async fn deactivate_user(
         .unwrap_or_default();
 
     for session in &active_sessions {
-        if let Err(e) =
-            crate::services::session_termination::terminate_live_session(state, session, reason)
-                .await
+        if let Err(e) = crate::services::session_termination::terminate_live_session(
+            state, session, reason, decided_by,
+        )
+        .await
         {
             tracing::warn!(
                 session_uuid = %session.uuid,

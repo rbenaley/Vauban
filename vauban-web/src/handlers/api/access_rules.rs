@@ -183,10 +183,15 @@ pub async fn create_access_rule(
                 user_group_id: info.user_group_id,
                 asset_group_id: info.asset_group_id,
             }],
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
         )
         .await?;
     } else {
-        crate::services::mcp_recheck::notify_policy_changed(&state).await;
+        crate::services::mcp_recheck::notify_policy_changed(
+            &state,
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
+        )
+        .await;
     }
     Ok(Json(info_to_response(info)))
 }
@@ -263,10 +268,15 @@ pub async fn update_access_rule(
                 user_group_id,
                 asset_group_id,
             }],
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
         )
         .await?;
     } else {
-        crate::services::mcp_recheck::notify_policy_changed(&state).await;
+        crate::services::mcp_recheck::notify_policy_changed(
+            &state,
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
+        )
+        .await;
     }
     Ok(Json(info_to_response(updated)))
 }
@@ -274,7 +284,7 @@ pub async fn update_access_rule(
 /// Delete an access rule.
 pub async fn delete_access_rule(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     perms: PermissionContext,
     Path(rule_uuid_str): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -305,10 +315,15 @@ pub async fn delete_access_rule(
                 user_group_id: previous.user_group_id,
                 asset_group_id: previous.asset_group_id,
             }],
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
         )
         .await?;
     } else {
-        crate::services::mcp_recheck::notify_policy_changed(&state).await;
+        crate::services::mcp_recheck::notify_policy_changed(
+            &state,
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
+        )
+        .await;
     }
     Ok(Json(serde_json::json!({
         "status": "deleted",

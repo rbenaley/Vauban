@@ -1,4 +1,4 @@
-//! MCP asset connect — Lot 1a control plane.
+//! MCP asset connect — control plane.
 //!
 //! Opens a time-boxed MCP session: mints `vbw_`, persists `proxy_sessions`,
 //! registers the session on `vauban-proxy-mcp` (HTTP bridge in local/dev),

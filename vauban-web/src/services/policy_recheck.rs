@@ -1,4 +1,4 @@
-//! Lot 0 policy recheck — mid-session access_rule / expires_at enforcement.
+//! Policy recheck — mid-session access_rule / expires_at enforcement.
 //!
 //! Spec: `docs/specs/vauban-mcp/07-lot0-prerequis.md` (L0-1 … L0-8).
 //! Plan fix 0.1: MFA/approval cut only on **false → true** delta
@@ -37,7 +37,7 @@ fn shared_policy_flags() -> &'static Mutex<PolicyFlagTracker> {
     TRACKER.get_or_init(|| Mutex::new(PolicyFlagTracker::default()))
 }
 
-/// Normative Lot 0 poll interval.
+/// Normative poll interval.
 pub const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Consecutive Access IPC errors before fail-closed terminate.
@@ -106,7 +106,7 @@ impl PolicyFlagTracker {
     }
 }
 
-/// Spawn the Lot 0 policy recheck loop.
+/// Spawn the policy recheck loop.
 pub fn spawn_policy_recheck(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RECHECK_INTERVAL);
@@ -378,7 +378,14 @@ pub(crate) async fn run_once(
 }
 
 async fn terminate(state: &AppState, session: &ProxySession, reason: &str) -> bool {
-    match crate::services::session_termination::terminate_live_session(state, session, reason).await
+    // An automatic check: no human made this decision.
+    match crate::services::session_termination::terminate_live_session(
+        state,
+        session,
+        reason,
+        crate::services::mcp_recheck::pass_decided_by(),
+    )
+    .await
     {
         Ok(_) => {
             tracing::info!(

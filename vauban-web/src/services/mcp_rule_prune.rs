@@ -80,6 +80,31 @@ pub async fn prune_after_asset_change(
     }
 }
 
+/// Prune the rules of `asset_id`'s groups and say whether it worked.
+///
+/// Approve calls it **before** writing: a name a failed prune left on a
+/// rule for a tool that was not approved would otherwise become a live
+/// grant the moment the tool is approved. If the rules cannot be cleaned,
+/// the approval is not saved.
+pub async fn prune_before_asset_change(
+    state: &AppState,
+    conn: &mut AsyncPgConnection,
+    asset_id: i32,
+) -> Result<u32, String> {
+    let groups = asset_group_ids_of(conn, asset_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let scope = scope_with_virtual(groups);
+    if scope.is_empty() {
+        return Ok(0);
+    }
+    state
+        .access_client
+        .prune_mcp_rule_tools(Some(scope))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

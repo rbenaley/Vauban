@@ -1472,6 +1472,10 @@ pub struct McpSettings {
     pub session_ttl_seconds: i64,
     #[serde(default = "McpSettings::default_hitl_pending_ttl_seconds")]
     pub hitl_pending_ttl_seconds: i64,
+    /// A quiet server's first changed tool is mailed this long after it
+    /// is seen, so one comparison's changes share one mail.
+    #[serde(default = "McpSettings::default_drift_mail_grouping_seconds")]
+    pub drift_mail_grouping_seconds: u64,
 }
 
 impl Default for McpSettings {
@@ -1487,6 +1491,7 @@ impl Default for McpSettings {
             max_tunnels_per_ip: Self::default_max_tunnels_per_ip(),
             session_ttl_seconds: Self::default_session_ttl_seconds(),
             hitl_pending_ttl_seconds: Self::default_hitl_pending_ttl_seconds(),
+            drift_mail_grouping_seconds: Self::default_drift_mail_grouping_seconds(),
         }
     }
 }
@@ -1547,6 +1552,15 @@ impl McpSettings {
 
     pub const fn default_hitl_pending_ttl_seconds() -> i64 {
         900
+    }
+
+    pub const fn default_drift_mail_grouping_seconds() -> u64 {
+        crate::services::mcp_drift_mail::GROUPING_DELAY.as_secs()
+    }
+
+    /// [`Self::drift_mail_grouping_seconds`] as a duration.
+    pub fn drift_mail_grouping(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.drift_mail_grouping_seconds)
     }
 
     pub fn session_ttl_clamped(&self) -> i64 {

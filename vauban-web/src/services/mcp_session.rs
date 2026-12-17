@@ -306,15 +306,25 @@ pub fn mcp_upstream_tls_pin(cfg: &serde_json::Value) -> AppResult<String> {
     Ok(pin.to_string())
 }
 
+/// Whether the asset tells its upstream who is behind each visit
+/// (`connection_config.forward_identity_headers`; off unless set).
+pub fn mcp_forward_identity(cfg: &serde_json::Value) -> bool {
+    cfg.get("forward_identity_headers")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// What a live MCP visit froze at open about its upstream: host, port,
-/// transport and TLS pin. The proxy never re-reads the asset, so when any
-/// of these changes the open visits are still talking to the old server.
+/// transport, TLS pin, and whether it is told who calls. The proxy never
+/// re-reads the asset, so when any of these changes the open visits are
+/// still talking to the old server, the old way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpUpstreamIdentity {
     host: String,
     port: i32,
     transport: String,
     pin: Option<String>,
+    forward_identity: bool,
 }
 
 impl McpUpstreamIdentity {
@@ -328,12 +338,14 @@ impl McpUpstreamIdentity {
             port,
             transport: transport.to_string(),
             pin: mcp_upstream_tls_pin(cfg).ok(),
+            forward_identity: mcp_forward_identity(cfg),
         }
     }
 }
 
 /// Whether an edit of `existing` moves the upstream its open MCP visits
-/// froze at open (host, port, transport, pin), or stops it being MCP.
+/// froze at open (host, port, transport, pin, identity forwarding), or
+/// stops it being MCP.
 pub fn mcp_upstream_moved(
     existing: &Asset,
     new_type: AssetType,
@@ -437,6 +449,16 @@ async fn open_via_ipc(
 
     // ADR 010: refuse before brokering an FD that could only carry plaintext.
     let upstream_tls_spki_pin = Some(mcp_upstream_tls_pin(&asset.connection_config)?);
+    // A forwarding asset signs who calls: a key missing since before keys
+    // existed is sealed now; refuse before any FD if it still is not.
+    let config = crate::services::mcp_identity_key::seal_missing_identity_key(
+        state,
+        asset.id,
+        &asset.uuid,
+        &asset.connection_config,
+    )
+    .await?;
+    let identity_signing_key = crate::services::mcp_identity_key::identity_key_blob(&config)?;
 
     // The supervisor brokers the upstream TCP FD to the proxy before
     // McpSessionOpen (same order as SSH/RDP).
@@ -482,11 +504,7 @@ async fn open_via_ipc(
     // Empty password = no upstream Bearer (local-tools / auth none).
     let credential_blob = credential_ciphertext_blob(asset)?;
 
-    let forward_identity_headers = asset
-        .connection_config
-        .get("forward_identity_headers")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let forward_identity_headers = mcp_forward_identity(&asset.connection_config);
 
     if asset
         .hostname
@@ -504,18 +522,18 @@ async fn open_via_ipc(
         ));
     }
 
-    let tool_constraints_json = {
+    let (tool_constraints_json, user_name) = {
         let mut conn = state
             .db_pool
             .get()
             .await
             .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
-        let user_id: i32 = crate::schema::users::table
+        let (user_id, user_name): (i32, String) = crate::schema::users::table
             .filter(
                 crate::schema::users::uuid.eq(Uuid::parse_str(user_uuid)
                     .map_err(|e| AppError::Validation(format!("invalid user uuid: {e}")))?),
             )
-            .select(crate::schema::users::id)
+            .select((crate::schema::users::id, crate::schema::users::username))
             .first(&mut conn)
             .await
             .map_err(|e| AppError::Internal(anyhow::anyhow!("lookup user for HITL union: {e}")))?;
@@ -528,7 +546,17 @@ async fn open_via_ipc(
                 }
             }
         }
-        tool_constraints_json_for_asset(&asset.connection_config, &rule_hitl, &rule_plan)
+        // The granted tools' approved cards travel with the open: the
+        // proxy serves them as tools/list.
+        let granted: std::collections::BTreeSet<String> =
+            allowed_tools.iter().flatten().cloned().collect();
+        let constraints = tool_constraints_json_for_asset(
+            &asset.connection_config,
+            &rule_hitl,
+            &rule_plan,
+            Some(&granted),
+        );
+        (constraints, user_name)
     };
 
     let envelope_on_exceed = asset
@@ -563,6 +591,8 @@ async fn open_via_ipc(
         recording_open_unix: connected_at.timestamp().max(0) as u64,
         transport: mcp_transport(asset),
         require_seal: state.config.mcp.require_seal,
+        user_name,
+        identity_signing_key,
     };
 
     match proxy.open_session(open_req).await {
@@ -713,6 +743,28 @@ mod tests {
         ));
         assert!(moved(AssetType::Mcp, "mcp.example", 443, json!({})));
         assert!(moved(AssetType::Ssh, "mcp.example", 443, cfg));
+    }
+
+    #[test]
+    fn test_mcp_upstream_moved_when_identity_forwarding_changes() {
+        use serde_json::json;
+        let cfg = |forward: serde_json::Value| json!({"mcp_upstream_tls_spki": "SHA256:p=", "forward_identity_headers": forward});
+        let off = json!({"mcp_upstream_tls_spki": "SHA256:p="});
+        for (stored, edited, want) in [
+            (off.clone(), cfg(json!(true)), true),
+            (cfg(json!(true)), off.clone(), true),
+            (cfg(json!(true)), cfg(json!(false)), true),
+            (cfg(json!(true)), cfg(json!(true)), false),
+            (off.clone(), cfg(json!(false)), false),
+            (off.clone(), cfg(json!("true")), false),
+        ] {
+            let asset = mcp_asset("mcp.example", 443, stored.clone());
+            assert_eq!(
+                mcp_upstream_moved(&asset, AssetType::Mcp, "mcp.example", 443, &edited),
+                want,
+                "{stored} -> {edited}"
+            );
+        }
     }
 
     #[test]

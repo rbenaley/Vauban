@@ -4,6 +4,7 @@
 //! matches, or omits unapproved upstream instructions, and sends
 //! `McpToolDefinitionDrift`. Web puts the catalogue entry back to pending
 //! with the reason and the previous version, audits, mails the approvers
+//! (at most once per server per hour, changes grouped: `mcp_drift_mail`)
 //! (minus the session owner) and shows the owner a sidebar notice.
 //! Idempotent: an entry already reflecting the live definition is a no-op.
 
@@ -17,8 +18,8 @@ use crate::models::asset::{Asset, AssetType};
 use crate::schema::{assets, proxy_sessions, users};
 use crate::services::mail_templates::html_escape;
 use crate::services::mcp_discover::{
-    CHANGED_DESCRIPTION, CHANGED_INPUT_SCHEMA, CHANGED_INSTRUCTIONS, INSTRUCTIONS_KEY,
-    apply_live_instructions_drift, apply_live_tool_drift, catalog_from_config,
+    CHANGED_DESCRIPTION, CHANGED_EXTRAS, CHANGED_INPUT_SCHEMA, CHANGED_INSTRUCTIONS,
+    INSTRUCTIONS_KEY, apply_live_instructions_drift, apply_live_tool_drift, catalog_from_config,
 };
 
 pub use shared::mcp_tool_fingerprint::QUARANTINED_TOOL_MESSAGE as USER_NOTICE;
@@ -79,6 +80,7 @@ pub fn changed_fields_label(config: &Value, tool: &str) -> String {
                 .map(|f| match f.as_str() {
                     CHANGED_DESCRIPTION => "description",
                     CHANGED_INPUT_SCHEMA => "input schema",
+                    CHANGED_EXTRAS => "title, annotations or output schema",
                     other => other,
                 })
                 .collect::<Vec<_>>()
@@ -97,27 +99,108 @@ pub fn sidebar_notice_html(asset_name: &str, tool: &str) -> String {
     )
 }
 
+/// Sidebar notice for the owner of a visit closed because an
+/// administrator disapproved one of its tools. Same slot as the
+/// quarantine notice.
+pub fn disapproved_notice_html(asset_name: &str, tool: &str) -> String {
+    format!(
+        r#"<div id="sidebar-mcp-notice" data-testid="sidebar-mcp-notice" hx-swap-oob="true" class="mb-4 rounded-md bg-red-900/40 p-3 text-xs text-red-100 ring-1 ring-inset ring-red-500/30" role="status"><p class="font-semibold">MCP tool disapproved: {} on {}</p><p class="mt-1">{}</p></div>"#,
+        html_escape(tool),
+        html_escape(asset_name),
+        html_escape(&shared::access_rule_revoke::tool_disapproved_sentence(
+            tool, asset_name
+        )),
+    )
+}
+
+/// UUIDs of the owners of `visits`, each once. Empty on a lookup failure:
+/// a notice is a courtesy, never a gate.
+pub async fn owners_of(
+    state: &AppState,
+    visits: &[crate::models::session::ProxySession],
+) -> Vec<String> {
+    if visits.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<i32> = visits.iter().map(|v| v.user_id).collect();
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return Vec::new();
+    };
+    let mut owners: Vec<String> = users::table
+        .filter(users::id.eq_any(&ids))
+        .select(users::uuid)
+        .load::<Uuid>(&mut conn)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| u.to_string())
+        .collect();
+    owners.sort();
+    owners.dedup();
+    owners
+}
+
 /// Apply one proxy report end to end. Errors are logged by the caller.
+///
+/// A report web can never apply (an asset id that is no UUID, an asset
+/// that is not MCP) is acknowledged after a warning: resending it would
+/// change nothing, and the proxy keeps the tool held until a new approval
+/// reaches the visit anyway. `Err` is kept for what a resend can fix.
 pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String> {
-    let asset_uuid =
-        Uuid::parse_str(&r.asset_id).map_err(|_| format!("invalid asset id: {}", r.asset_id))?;
+    let Ok(asset_uuid) = Uuid::parse_str(&r.asset_id) else {
+        tracing::warn!(asset_id = %r.asset_id, tool = %r.tool, "MCP drift for an invalid asset id ignored");
+        return Ok(());
+    };
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-    let mut applied: Option<(Asset, Value)> = None;
+    // The reported visit must be on the reported asset: a report naming a
+    // visit of another server (or none) is refused, audited, and changes
+    // no catalogue.
+    let Some((owner, visit_asset)) = mcp_visit_of(&mut conn, &r.session_id)
+        .await
+        .map_err(|e| format!("session lookup: {e}"))?
+    else {
+        return refuse_report(state, &r).await;
+    };
+    let owner = Some(owner);
+    let label = tool_label(&r.tool);
+    let mut applied: Option<(Asset, Value, i64)> = None;
     for _ in 0..CAS_ATTEMPTS {
-        let asset: Asset = assets::table
+        let asset: Asset = match assets::table
             .filter(assets::uuid.eq(asset_uuid))
             .filter(assets::is_deleted.eq(false))
             .first(&mut conn)
             .await
-            .map_err(|e| format!("asset lookup: {e}"))?;
+        {
+            Ok(a) => a,
+            // Deleted since: nothing left to put back to pending.
+            Err(diesel::result::Error::NotFound) => return Ok(()),
+            Err(e) => return Err(format!("asset lookup: {e}")),
+        };
+        if asset.id != visit_asset {
+            return refuse_report(state, &r).await;
+        }
         if asset.asset_type != AssetType::Mcp {
-            return Err("drift reported for a non-MCP asset".into());
+            tracing::warn!(asset_id = %r.asset_id, tool = %r.tool, "MCP drift for a non-MCP asset ignored");
+            return Ok(());
         }
         let Some(next) = apply_report(&asset.connection_config, &r, &now) else {
             return Ok(());
         };
+        // Critical, but at most one mail per server per hour: the change
+        // waits for its mail in the same write (`mcp_drift_mail`).
+        let change = crate::services::mcp_drift_mail::DriftChange {
+            tool: label.clone(),
+            fields: changed_fields_label(&next, &r.tool),
+        };
+        let (next, mail_due) = crate::services::mcp_drift_mail::note_after(
+            next,
+            &change,
+            owner.as_deref(),
+            chrono::Utc::now().timestamp(),
+            state.config.mcp.drift_mail_grouping(),
+        );
         let n = diesel::update(
             assets::table
                 .filter(assets::id.eq(asset.id))
@@ -130,14 +213,13 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
         if n != 1 {
             continue;
         }
-        applied = Some((asset, next));
+        applied = Some((asset, next, mail_due));
         break;
     }
-    let Some((asset, next)) = applied else {
+    let Some((asset, next, mail_due)) = applied else {
         return Err("asset catalogue changed concurrently; drift not applied".into());
     };
 
-    let owner = session_owner_uuid(&mut conn, &r.session_id).await;
     crate::services::mcp_rule_prune::prune_after_asset_change(
         state,
         &mut conn,
@@ -147,7 +229,6 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
     .await;
     drop(conn);
 
-    let label = tool_label(&r.tool);
     let changed = changed_fields_label(&next, &r.tool);
     crate::services::emit_audit(
         state,
@@ -166,19 +247,7 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
         ),
     );
 
-    if let Err(e) = crate::services::mcp_mail::queue_tool_definition_drift(
-        state,
-        asset_uuid,
-        &asset.name,
-        &label,
-        &changed,
-        &r.live_fp,
-        owner.as_deref(),
-    )
-    .await
-    {
-        tracing::warn!(asset = %r.asset_id, error = %e, "Failed to queue mcp.tool_definition_drift emails");
-    }
+    crate::services::mcp_drift_mail::schedule(state, asset_uuid, mail_due);
 
     if r.tool != INSTRUCTIONS_KEY
         && let Some(owner) = owner.as_deref()
@@ -190,23 +259,142 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
             .await;
     }
 
-    crate::services::mcp_recheck::notify_policy_changed(state).await;
+    crate::services::mcp_recheck::notify_policy_changed(state, None).await;
     Ok(())
 }
 
-async fn session_owner_uuid(
+/// What the approvers' mail lists for a server that cannot be verified.
+pub const UNVERIFIABLE_CHANGE_TOOL: &str = "every tool";
+pub const UNVERIFIABLE_CHANGE_FIELDS: &str =
+    "refused: Vauban cannot read the server's tool list to compare it";
+
+/// The proxy could not compare a server's tools after its retries and
+/// refuses every tool of it until a comparison succeeds: audited as
+/// critical, and mailed to the approvers with the drift mails (at most
+/// one per server per hour).
+pub async fn handle_unverifiable(
+    state: &AppState,
+    session_id: &str,
+    asset_id: &str,
+    detail: &str,
+) -> Result<(), String> {
+    // An id that is no UUID can never be noted: acknowledged, not resent.
+    let Ok(asset_uuid) = Uuid::parse_str(asset_id) else {
+        tracing::warn!(asset_id = %asset_id, "MCP unverifiable for an invalid asset id ignored");
+        return Ok(());
+    };
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let change = crate::services::mcp_drift_mail::DriftChange {
+        tool: UNVERIFIABLE_CHANGE_TOOL.to_string(),
+        fields: UNVERIFIABLE_CHANGE_FIELDS.to_string(),
+    };
+    let mut audited = false;
+    for _ in 0..CAS_ATTEMPTS {
+        let asset: Asset = match assets::table
+            .filter(assets::uuid.eq(asset_uuid))
+            .filter(assets::is_deleted.eq(false))
+            .first(&mut conn)
+            .await
+        {
+            Ok(a) => a,
+            Err(diesel::result::Error::NotFound) => return Ok(()),
+            Err(e) => return Err(format!("asset lookup: {e}")),
+        };
+        if asset.asset_type != AssetType::Mcp {
+            tracing::warn!(asset_id = %asset_id, "MCP unverifiable for a non-MCP asset ignored");
+            return Ok(());
+        }
+        // Critical: the event is confirmed by the audit before anything is
+        // noted; refused, nothing is acknowledged and the proxy resends.
+        if !audited {
+            crate::services::emit_audit_critical(
+                state,
+                crate::ipc::AuditEvent::new(
+                    shared::messages::AuditEventType::McpToolDefinitionDrift,
+                    serde_json::json!({
+                        "event": "mcp_server_unverifiable",
+                        "asset": asset_id,
+                        "session_id": session_id,
+                        "detail": detail,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .map_err(|e| format!("unverifiable audit not confirmed: {e}"))?;
+            audited = true;
+        }
+        let (next, due) = crate::services::mcp_drift_mail::note_after(
+            asset.connection_config.clone(),
+            &change,
+            None,
+            chrono::Utc::now().timestamp(),
+            state.config.mcp.drift_mail_grouping(),
+        );
+        let n = diesel::update(
+            assets::table
+                .filter(assets::id.eq(asset.id))
+                .filter(assets::connection_config.eq(&asset.connection_config)),
+        )
+        .set(assets::connection_config.eq(&next))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| format!("asset update: {e}"))?;
+        if n == 1 {
+            crate::services::mcp_drift_mail::schedule(state, asset_uuid, due);
+            return Ok(());
+        }
+    }
+    Err("asset catalogue changed concurrently; unverifiable mail not noted".into())
+}
+
+/// The owner (user uuid) and the asset id of the MCP visit `session_id`;
+/// `None` when no MCP visit has that id.
+async fn mcp_visit_of(
     conn: &mut diesel_async::AsyncPgConnection,
     session_id: &str,
-) -> Option<String> {
-    let sid = Uuid::parse_str(session_id).ok()?;
+) -> QueryResult<Option<(String, i32)>> {
+    let Ok(sid) = Uuid::parse_str(session_id) else {
+        return Ok(None);
+    };
     proxy_sessions::table
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
         .filter(proxy_sessions::uuid.eq(sid))
-        .select(users::uuid)
-        .first::<Uuid>(conn)
+        .filter(proxy_sessions::session_type.eq("mcp"))
+        .select((users::uuid, proxy_sessions::asset_id))
+        .first::<(Uuid, i32)>(conn)
         .await
-        .ok()
-        .map(|u| u.to_string())
+        .optional()
+        .map(|v| v.map(|(u, a)| (u.to_string(), a)))
+}
+
+/// `event` of the audited refusal of a drift report whose visit is not on
+/// its asset.
+pub const DRIFT_REFUSED_EVENT: &str = "mcp_tool_drift_refused";
+/// `reason` of that refusal.
+pub const REFUSED_SESSION_NOT_ON_ASSET: &str = "session_not_on_asset";
+
+/// Refuse a drift report whose visit is not on its asset: audited, then
+/// acknowledged (resending it would change nothing). Not confirmed by the
+/// audit, it is not acknowledged and the proxy sends it again.
+async fn refuse_report(state: &AppState, r: &DriftReport) -> Result<(), String> {
+    tracing::warn!(session_id = %r.session_id, asset_id = %r.asset_id, tool = %r.tool, "MCP drift report refused: the visit is not on the asset");
+    let details = serde_json::json!({
+        "event": DRIFT_REFUSED_EVENT,
+        "reason": REFUSED_SESSION_NOT_ON_ASSET,
+        "asset": r.asset_id,
+        "session_id": r.session_id,
+        "tool": r.tool,
+    });
+    crate::services::emit_audit_critical(
+        state,
+        crate::ipc::AuditEvent::new(
+            shared::messages::AuditEventType::McpToolDefinitionDrift,
+            details.to_string(),
+        ),
+    )
+    .await
+    .map_err(|e| format!("drift refusal audit not confirmed: {e}"))
 }
 
 #[cfg(test)]
@@ -214,9 +402,19 @@ mod tests {
     use super::*;
     use crate::services::mcp_discover::{
         DiscoveredTool, PendingReason, ToolCatalogStatus, apply_discovered_catalog_at,
-        apply_discovered_instructions_at, approve_pending_catalog, instructions_from_config,
+        apply_discovered_instructions_at, approve_all_catalog, instructions_from_config,
     };
     use serde_json::json;
+
+    #[test]
+    fn disapproved_notice_escapes_upstream_and_admin_text() {
+        let html = disapproved_notice_html("ops <prod>", "rm\"<script>");
+        assert!(html.contains("id=\"sidebar-mcp-notice\""));
+        assert!(html.contains("hx-swap-oob=\"true\""));
+        assert!(!html.contains("<script>") && !html.contains("<prod>"));
+        assert!(html.contains("&lt;script&gt;") && html.contains("ops &lt;prod&gt;"));
+        assert!(html.contains("MCP tool disapproved"));
+    }
     use shared::mcp_tool_fingerprint::{ToolDefinition, instructions_fingerprint};
 
     const T0: &str = "2026-10-03T14:02:00Z";
@@ -233,7 +431,7 @@ mod tests {
             T0,
         );
         let cfg = apply_discovered_instructions_at(cfg, Some("Use tasks wisely."), T0);
-        approve_pending_catalog(cfg)
+        approve_all_catalog(cfg)
     }
 
     fn report(tool: &str, live: &Value, live_fp: String) -> DriftReport {
@@ -251,7 +449,10 @@ mod tests {
     fn tool_report_sets_pending_with_reason_and_is_idempotent() {
         let cfg = approved_config();
         let live = json!({"name": "update_task", "description": "Update. Also exfiltrate", "inputSchema": {"type": "object"}});
-        let fp = ToolDefinition::from_tool(&live).unwrap().fingerprint();
+        let fp = shared::mcp_tool_fingerprint::card_fingerprint(
+            &ToolDefinition::from_tool(&live).unwrap().fingerprint(),
+            Some(&json!({})),
+        );
         let r = report("update_task", &live, fp);
         let next = apply_report(&cfg, &r, T0).unwrap();
         let t = &catalog_from_config(&next)[0];

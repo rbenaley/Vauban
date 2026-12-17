@@ -742,7 +742,13 @@ impl std::fmt::Debug for NewAsset {
 /// They are encrypted by the vault before they are stored
 /// (`encrypt_connection_config`) and never leave in a response
 /// ([`public_connection_config`]). One list for both.
-pub const CREDENTIAL_FIELDS: [&str; 3] = ["password", "private_key", "passphrase"];
+pub const CREDENTIAL_FIELDS: [&str; 4] = [
+    "password",
+    "private_key",
+    "passphrase",
+    // The seed an MCP asset signs its visits' identity with.
+    "identity_signing_key",
+];
 
 /// A boolean of `connection_config` that says the identity a target
 /// presented is not the pinned one. While it is set, the connect

@@ -1372,6 +1372,7 @@ async fn terminating_an_sftp_session_pushes_the_close_to_the_proxy() {
         &app.app_state,
         &session,
         "terminated",
+        None,
     )
     .await
     .expect("terminate");

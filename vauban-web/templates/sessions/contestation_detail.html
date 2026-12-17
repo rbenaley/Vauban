@@ -76,6 +76,11 @@
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Restore applied</dt>
                     <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ c.restore_applied_at.as_ref().unwrap() }}</dd>
                 </div>
+                {% else if c.restore_group_id.is_some() && c.status == "overturned" %}
+                <div>
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Restore applied</dt>
+                    <dd class="mt-1 text-sm text-red-700 dark:text-red-300" data-testid="contestation-restore-not-applied">Not applied — add the subject to the group manually</dd>
+                </div>
                 {% endif %}
             </dl>
         </div>
@@ -95,6 +100,19 @@
                     class="inline-flex items-center rounded-md bg-blue-700 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-600">
                 Claim for review
             </button>
+        </form>
+    </div>
+    {% endif %}
+
+    {% if c.can_take_over %}
+    <div class="bg-white dark:bg-gray-800 shadow rounded-lg p-4 sm:p-6">
+        <form method="post" action="/sessions/mcp/contestations/{{ c.uuid }}/take-over" x-data="csrf" class="flex items-center gap-3">
+            <input type="hidden" name="csrf_token" x-model="token" />
+            <button type="submit" data-testid="contestation-take-over"
+                    class="inline-flex items-center rounded-md bg-amber-700 px-3 py-2 text-sm font-semibold text-white hover:bg-amber-600">
+                Take over the review
+            </button>
+            <span class="text-sm text-gray-500 dark:text-gray-400">The reviewer who claimed it is replaced; this is audited.</span>
         </form>
     </div>
     {% endif %}
@@ -125,11 +143,11 @@
             <div class="px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-gray-700 min-h-[5.5rem]">
                 <h3 class="text-sm font-semibold text-gray-900 dark:text-white">Overturn decision</h3>
                 <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                    {% if c.can_overturn %}
+                    {% if c.restore_group_name.is_some() %}
                     Restore <span class="font-medium text-gray-700 dark:text-gray-200">{{ c.restore_group_name.as_ref().unwrap() }}</span>
-                    (same group removed for IAM suspension). Old session stays dead — subject must Connect again.
+                    (the group removal this cut came from). Old session stays dead — subject must Connect again.
                     {% else %}
-                    Restore membership in the same group that was removed (IAM suspension). The old session ticket stays dead — subject must Connect again.
+                    Record that the decision was wrong. This cut did not come from a group removal: no group is restored. The old session ticket stays dead — subject must Connect again.
                     {% endif %}
                 </p>
             </div>
@@ -144,14 +162,9 @@
                 </div>
                 <button type="submit"
                         class="mt-auto self-start inline-flex items-center rounded-md bg-green-700 px-3 py-2 text-sm font-semibold text-white hover:bg-green-600">
-                    Overturn &amp; restore group
+                    {% if c.restore_group_name.is_some() %}Overturn &amp; restore group{% else %}Overturn{% endif %}
                 </button>
             </form>
-            {% else %}
-            <div class="px-4 py-4 sm:p-6 flex-1 text-sm text-gray-600 dark:text-gray-300">
-                Overturn is not available for this decision: no unique removed access group is linked.
-                Use <span class="font-medium">Uphold</span>, or re-add the subject to a group manually.
-            </div>
             {% endif %}
         </div>
     </div>

@@ -478,3 +478,262 @@ async fn apply_soft_delete_tombs_user_but_skips_last_superuser() {
         .unwrap();
     test_db::cleanup(&mut conn).await;
 }
+
+/// A live visit of the fixture's subject, then the drift notify through
+/// `state` (named for `requester`, the subject's uuid when `None`).
+async fn drift_through(
+    state: &vauban_web::AppState,
+    conn: &mut diesel_async::AsyncPgConnection,
+    fx: &DriftFixture,
+    metadata: serde_json::Value,
+    requester: Option<String>,
+) -> (Uuid, Result<(), String>) {
+    let (_id, session_uuid) =
+        create_test_session_with_uuid(conn, fx.subject.user.id, fx.asset_id, "mcp", "active").await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)))
+        .set(proxy_sessions::metadata.eq(metadata))
+        .execute(conn)
+        .await
+        .unwrap();
+    let got = vauban_web::services::mcp_drift::apply_mandate_drift(
+        state,
+        &session_uuid.to_string(),
+        "purge_tasks",
+        "binding",
+        "M-audit",
+        &requester.unwrap_or_else(|| fx.subject.user.uuid.to_string()),
+    )
+    .await;
+    (session_uuid, got)
+}
+
+/// The audit lines of `kind` a fake audit saw, as JSON.
+fn lines_of(
+    log: &crate::common::AuditLog,
+    kind: shared::messages::AuditEventType,
+) -> Vec<serde_json::Value> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| *t == kind)
+        .map(|(_, d)| serde_json::from_str(d).unwrap())
+        .collect()
+}
+
+/// Attack: a drift notify naming another user than the visit's, a visit
+/// that does not exist, or an id that is no UUID sanctions nobody and cuts
+/// nothing; each refusal is audited (`mcp_mandate_drift_refused`, reason
+/// `user_mismatch` / `unknown_session`, frozen).
+#[tokio::test]
+#[serial]
+async fn attack_a_forged_drift_notify_sanctions_nobody() {
+    use shared::messages::AuditEventType;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "soft_delete_user").await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    let bystander = create_test_user(&mut conn, &app.auth_service, &unique_name("drift_by")).await;
+
+    let (sid, got) = drift_through(
+        &state,
+        &mut conn,
+        &fx,
+        serde_json::json!({}),
+        Some(bystander.user.uuid.to_string()),
+    )
+    .await;
+    assert!(got.is_err());
+    assert_eq!(
+        session_reason(&mut conn, sid).await,
+        ("active".to_string(), None)
+    );
+    assert!(member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+    for (who, id) in [
+        (&fx.subject, fx.subject.user.id),
+        (&bystander, bystander.user.id),
+    ] {
+        let deleted: bool = users::table
+            .filter(users::id.eq(id))
+            .select(users::is_deleted)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert!(!deleted, "{} untouched", who.user.username);
+    }
+    let refused = lines_of(&log, AuditEventType::AccessDenied);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["event"], "mcp_mandate_drift_refused");
+    assert_eq!(refused[0]["reason"], "user_mismatch");
+    assert_eq!(refused[0]["session_id"], sid.to_string());
+    assert_eq!(
+        refused[0]["requester_user_id"],
+        bystander.user.uuid.to_string()
+    );
+
+    for session in [Uuid::new_v4().to_string(), "not-a-uuid".to_string()] {
+        let got = vauban_web::services::mcp_drift::apply_mandate_drift(
+            &state,
+            &session,
+            "purge_tasks",
+            "binding",
+            "M-forged",
+            &fx.subject.user.uuid.to_string(),
+        )
+        .await;
+        assert!(got.is_err());
+        let refused = lines_of(&log, AuditEventType::AccessDenied);
+        let last = refused.last().unwrap();
+        assert_eq!(last["reason"], "unknown_session");
+        assert_eq!(last["session_id"], session);
+    }
+    assert!(lines_of(&log, AuditEventType::UserDeleted).is_empty());
+    assert!(lines_of(&log, AuditEventType::GroupMemberRemoved).is_empty());
+
+    // The audit refusing the refusal changes nothing either.
+    let mut refusing = app.app_state.clone();
+    let _ = crate::common::fake_audit(&mut refusing, false);
+    let (sid, got) = drift_through(
+        &refusing,
+        &mut conn,
+        &fx,
+        serde_json::json!({}),
+        Some(bystander.user.uuid.to_string()),
+    )
+    .await;
+    assert!(got.is_err());
+    assert_eq!(session_reason(&mut conn, sid).await.0, "active");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A vauban-access that answers every request with an error.
+fn failing_access_service() -> std::sync::Arc<vauban_web::ipc::AccessIpcClient> {
+    use shared::messages::{AccessResponse, Message};
+    let (web_side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+    let client =
+        vauban_web::ipc::AccessIpcClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+    std::mem::forget(web_side);
+    let pump = std::sync::Arc::clone(&client);
+    tokio::spawn(async move { pump.process_incoming().await });
+    std::thread::spawn(move || {
+        while let Ok(msg) = peer.recv() {
+            if let Message::AccessRequest { request_id, .. } = msg {
+                let reply = Message::AccessResponse {
+                    request_id,
+                    response: AccessResponse::Error("refused by the test".into()),
+                };
+                if peer.send(&reply).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    client
+}
+
+/// A live MCP visit of the subject, with `metadata`: its row id and uuid.
+async fn drift_visit(
+    conn: &mut diesel_async::AsyncPgConnection,
+    fx: &DriftFixture,
+    status: &str,
+    metadata: serde_json::Value,
+) -> (i32, Uuid) {
+    let (id, uuid) =
+        create_test_session_with_uuid(conn, fx.subject.user.id, fx.asset_id, "mcp", status).await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+        .set(proxy_sessions::metadata.eq(metadata))
+        .execute(conn)
+        .await
+        .unwrap();
+    (id, uuid)
+}
+
+async fn apply_on(
+    state: &vauban_web::AppState,
+    fx: &DriftFixture,
+    visit: Uuid,
+) -> Result<(), String> {
+    vauban_web::services::mcp_drift::apply_mandate_drift(
+        state,
+        &visit.to_string(),
+        "purge_tasks",
+        "binding",
+        "M-audit",
+        &fx.subject.user.uuid.to_string(),
+    )
+    .await
+}
+
+/// A notify for a visit already ended, or already cut for this drift,
+/// sanctions nothing more: no line, no group removed.
+#[tokio::test]
+#[serial]
+async fn a_drift_notify_for_an_ended_or_already_cut_visit_does_nothing_more() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+
+    let (_, ended) = drift_visit(&mut conn, &fx, "terminated", serde_json::json!({})).await;
+    apply_on(&state, &fx, ended).await.unwrap();
+    let (cut_id, cut) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(cut_id)))
+        .set(proxy_sessions::termination_reason.eq("mandate_drift"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    apply_on(&state, &fx, cut).await.unwrap();
+
+    assert!(log.lock().unwrap().is_empty(), "nothing audited");
+    assert!(member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Neither stamp of a suspended group lands (database errors on the
+/// visit row): the group is still removed and the visit cut; no group is
+/// left to give back. A removal vauban-access refuses leaves the member in
+/// the group.
+#[tokio::test]
+#[serial]
+async fn a_drift_whose_stamps_fail_still_removes_and_cuts() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let mut state = app.app_state.clone();
+    let (id, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+
+    let mut hold = crate::common::RowHold::take(app, "proxy_sessions", id).await;
+    let drift = apply_on(&state, &fx, visit);
+    let other = async {
+        // The removal stamp (by user), then the drifting visit's own.
+        hold.cancel_waiter(
+            "UPDATE \"proxy_sessions\" SET \"decision_source_group_id\"%\"user_id\"",
+        )
+        .await;
+        hold.cancel_waiter(
+            "UPDATE \"proxy_sessions\" SET \"decision_source_group_id\"%\"proxy_sessions\".\"id\" = ",
+        )
+        .await;
+        hold.commit().await;
+    };
+    let (got, ()) = tokio::join!(drift, other);
+    got.unwrap();
+    assert!(!member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+    let stamped: Option<i32> = proxy_sessions::table
+        .filter(proxy_sessions::id.eq(id))
+        .select(proxy_sessions::decision_source_group_id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(stamped, None, "no group to give back");
+
+    // A removal vauban-access refuses: the member stays.
+    let fx2 = seed_rule(&mut conn, app, "suspend_group").await;
+    state.access_client = failing_access_service();
+    let (_, visit2) = drift_visit(&mut conn, &fx2, "active", serde_json::json!({})).await;
+    apply_on(&state, &fx2, visit2).await.unwrap();
+    assert!(member_of(&mut conn, fx2.subject.user.id, fx2.ug_id).await);
+    test_db::cleanup(&mut conn).await;
+}

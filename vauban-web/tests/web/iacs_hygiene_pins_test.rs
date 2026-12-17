@@ -1,4 +1,4 @@
-//! Lot G hygiene pins: stale comments and ADR durability.
+//! Hygiene pins: stale comments and ADR durability.
 //!
 //! - `OpenTunnelRequest::industrial_protocol` must not claim
 //!   "forensic only" (it gates the wire-protocol path).

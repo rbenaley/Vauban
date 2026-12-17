@@ -5,7 +5,7 @@
 //! web asks it to (`AccessRequest::PruneMcpRuleTools`). Web must ask after
 //! every write that can shrink an asset group's approved set: deleting an
 //! asset, editing it, taking it out of a group, deleting a group, Discover,
-//! Approve and drift quarantine. A forgotten call once let the modes of a
+//! Approve, Disapprove and drift quarantine. A forgotten call once let the modes of a
 //! deleted asset come back on a new asset with the same tool names.
 
 use std::path::{Path, PathBuf};
@@ -44,6 +44,11 @@ const SHRINKING_WRITES: &[(&str, &str, &str)] = &[
         "handlers/web/mcp_discover.rs",
         "approve_mcp_tools_web",
         "approving tools",
+    ),
+    (
+        "handlers/web/mcp_discover.rs",
+        "disapprove_mcp_tool_web",
+        "disapproving a tool",
     ),
     (
         "services/mcp_tool_drift.rs",
@@ -135,8 +140,9 @@ fn shrinks_approved(body: &str) -> bool {
             || t.starts_with("a::is_deleted.eq(true)")
             || t.starts_with("assets::is_deleted.eq(true)")
             || t.contains("apply_discovered_catalog(")
-            || t.contains("approve_pending_catalog(")
+            || t.contains("approve_all_catalog(")
             || t.contains("approve_tool_in_catalog(")
+            || t.contains("disapprove_tool_in_catalog(")
             || t.contains("apply_report(")
     })
 }
@@ -231,5 +237,28 @@ fn prune_is_owned_by_access_and_never_widens() {
         mcp_access.contains("fn is_tools_refusal")
             && mcp_access.contains("shared::mcp_policy::RULE_TOOLS_NOT_APPROVED"),
         "the rule form shows the access refusal instead of a generic error"
+    );
+}
+
+/// Approve cleans the rules before it writes the approval, and stops if
+/// the clean fails: a leftover name would otherwise turn into a grant.
+#[test]
+fn approve_prunes_before_it_writes_and_stops_on_failure() {
+    let src = read("handlers/web/mcp_discover.rs");
+    let body = fn_body(prod(&src), "approve_mcp_tools_web").expect("approve handler");
+    let before = body
+        .find("mcp_rule_prune::prune_before_asset_change(")
+        .expect("Approve prunes first");
+    let write = body
+        .find("update_connection_config_with(")
+        .expect("Approve writes the catalogue");
+    assert!(
+        before < write,
+        "the prune runs before the approval is written"
+    );
+    let refusal = &body[before..write];
+    assert!(
+        refusal.contains("return flash_redirect(flash.error(APPROVAL_PRUNE_FAILED_MESSAGE)"),
+        "a failed prune saves nothing"
     );
 }

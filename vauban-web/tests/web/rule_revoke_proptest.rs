@@ -172,6 +172,7 @@ async fn run_case(app: &TestApp, state: &vauban_web::AppState, mcp: &IpcChannel,
             user_group_id,
             asset_group_id: asset_group_for_rule,
         }],
+        None,
     )
     .await
     .unwrap();
@@ -220,6 +221,7 @@ async fn run_case(app: &TestApp, state: &vauban_web::AppState, mcp: &IpcChannel,
             user_group_id,
             asset_group_id: asset_group_for_rule,
         }],
+        None,
     )
     .await
     .unwrap();
@@ -243,7 +245,7 @@ async fn an_empty_change_ends_nothing() {
     state.proxy_mcp = Some(Arc::clone(&client));
     client.set_runtime(state.clone());
 
-    let ended = revoke_sessions_for_rule_change(&state, "unused", &[])
+    let ended = revoke_sessions_for_rule_change(&state, "unused", &[], None)
         .await
         .unwrap();
     assert_eq!(ended, 0);

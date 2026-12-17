@@ -24,6 +24,8 @@ pub struct ContestationView {
     pub restore_applied_at: Option<String>,
     pub can_claim: bool,
     pub can_resolve: bool,
+    /// An administrator may take over another reviewer's claim.
+    pub can_take_over: bool,
     pub is_opener: bool,
     /// IAM suspension 1:1 — group that will be restored on overturn.
     pub can_overturn: bool,
@@ -44,4 +46,60 @@ pub struct ContestationDetailTemplate {
     pub c: ContestationView,
     pub mcp_nav: String,
     pub mcp_can_supervise: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(can_take_over: bool) -> String {
+        ContestationDetailTemplate {
+            title: "Contestation".into(),
+            user: None,
+            vauban: VaubanConfig::default(),
+            messages: Vec::new(),
+            language_code: "en".into(),
+            sidebar_content: None,
+            header_user: None,
+            c: ContestationView {
+                uuid: "00000000-0000-0000-0000-0000000000c5".into(),
+                decision_id: "D-1234".into(),
+                session_uuid: "00000000-0000-0000-0000-000000000005".into(),
+                status: "under_review".into(),
+                status_label: "Under review".into(),
+                subject_username: "alice".into(),
+                opened_by_username: "alice".into(),
+                opened_at: "now".into(),
+                open_reason: "needed".into(),
+                claimed_by_username: Some("bob".into()),
+                claimed_at: Some("now".into()),
+                resolved_by_username: None,
+                resolved_at: None,
+                resolution_note: None,
+                restore_group_id: None,
+                restore_applied_at: None,
+                can_claim: false,
+                can_resolve: false,
+                can_take_over,
+                is_opener: false,
+                can_overturn: false,
+                restore_group_name: None,
+            },
+            mcp_nav: "contestations".into(),
+            mcp_can_supervise: true,
+        }
+        .render()
+        .unwrap()
+    }
+
+    /// The take-over form shows only when the viewer may take over.
+    #[test]
+    fn the_take_over_form_shows_only_for_an_administrator() {
+        let shown = page(true);
+        assert!(shown.contains(
+            "action=\"/sessions/mcp/contestations/00000000-0000-0000-0000-0000000000c5/take-over\""
+        ));
+        assert!(shown.contains("this is audited"));
+        assert!(!page(false).contains("take-over"));
+    }
 }

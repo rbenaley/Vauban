@@ -36,6 +36,8 @@ fn sample_open() -> McpSessionOpenRequest {
         transport: "direct".into(),
         require_seal: false,
         recording_open_unix: 1_700_000_000,
+        user_name: "alice".into(),
+        identity_signing_key: Vec::new(),
     }
 }
 
@@ -113,4 +115,73 @@ async fn pump_delivers_mcp_session_opened() {
         .expect("open");
     assert!(opened.success);
     assert_eq!(opened.session_id, "e2e-1");
+}
+
+/// An asset that forwards identity: its sealed signing key leaves first,
+/// on the same pipe, then the open. Without one, no key message leaves.
+#[tokio::test]
+async fn the_signing_key_leaves_before_its_open() {
+    for key in [b"v1:SEALED".to_vec(), Vec::new()] {
+        let (client, peer) = client_and_peer();
+        let pumping = Arc::clone(&client);
+        let ctx = PumpCtx {
+            server_handle: axum_server::Handle::<SocketAddr>::new(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            respawn_requested: Arc::new(AtomicBool::new(false)),
+        };
+        spawn_ipc_pump(
+            "mcp_proxy",
+            async move { pumping.process_incoming().await },
+            ctx,
+        );
+        let seen = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match peer.try_recv() {
+                    Ok(Message::McpSessionOpen {
+                        request_id,
+                        session_id,
+                        ..
+                    }) => {
+                        seen.push("open".to_string());
+                        peer.send(&Message::McpSessionOpened {
+                            request_id,
+                            session_id,
+                            success: true,
+                            error: None,
+                        })
+                        .unwrap();
+                        return seen;
+                    }
+                    Ok(Message::McpSessionSigningKey {
+                        session_id,
+                        key_blob,
+                    }) => {
+                        assert_eq!(session_id, "e2e-1");
+                        seen.push(String::from_utf8(key_blob).unwrap());
+                    }
+                    Ok(_) => {}
+                    Err(shared::ipc::IpcError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "fake leaf timed out");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("recv: {e}"),
+                }
+            }
+        });
+        let mut open = sample_open();
+        open.forward_identity_headers = !key.is_empty();
+        open.identity_signing_key = key.clone();
+        tokio::time::timeout(Duration::from_secs(3), client.open_session(open))
+            .await
+            .unwrap()
+            .unwrap();
+        let seen = seen.join().unwrap();
+        if key.is_empty() {
+            assert_eq!(seen, ["open"]);
+        } else {
+            assert_eq!(seen, ["v1:SEALED", "open"]);
+        }
+    }
 }

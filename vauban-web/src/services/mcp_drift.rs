@@ -16,21 +16,40 @@ use shared::mcp_drift_iam::{McpDriftIam, max_severity};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::ipc::AuditEvent;
 use crate::models::session::{ProxySession, SessionType};
 use crate::schema::{
     access_rules, api_keys, asset_asset_groups, asset_groups, proxy_sessions, user_groups, users,
 };
-use crate::services::access_decision::{ACTOR_MANDATE_DRIFT, stamp_live_mcp_source_groups};
+use crate::services::access_decision::{
+    ACTOR_MANDATE_DRIFT, DRIFT_CUT_REASONS, GroupRemoval, during_group_removal,
+    stamp_live_mcp_source_groups,
+};
 use crate::services::api_key_lifecycle::{ApiKeyLifecycleAction, after_api_key_invalidated};
+use crate::services::audit::emit_audit_critical;
 use crate::services::mcp_recheck::terminate_mcp_with_actor;
 use crate::services::role_invariants::{
     ChangeIntent, CheckError, RoleSnapshot, check_last_active_superuser, run_serializable,
 };
+use shared::messages::AuditEventType;
 
 const LIVE: &[&str] = &["connecting", "active", "suspended", "approved"];
 const VIRTUAL_ALL_ASSETS_UUID: &str = "00000000-0000-0000-0000-000000000a11";
 
+/// `event` of an audited refusal of a drift notify that does not match a
+/// live MCP visit of its user.
+pub const DRIFT_REFUSED_EVENT: &str = "mcp_mandate_drift_refused";
+/// `reason`: no MCP visit has the reported session id.
+pub const REFUSED_UNKNOWN_SESSION: &str = "unknown_session";
+/// `reason`: the visit belongs to another user than the one reported.
+pub const REFUSED_USER_MISMATCH: &str = "user_mismatch";
+
 /// Apply the access-rule IAM knob after a Mission Seal drift notify.
+///
+/// The notify is checked against the visit first: the session must be an
+/// MCP visit of the reported user, else nothing is sanctioned and the
+/// refusal is audited (a forged notify cannot sanction an unrelated
+/// user). The visit is cut in every case.
 pub async fn apply_mandate_drift(
     state: &AppState,
     session_id: &str,
@@ -40,16 +59,49 @@ pub async fn apply_mandate_drift(
     requester_user_id: &str,
 ) -> Result<(), String> {
     let Ok(session_uuid) = Uuid::parse_str(session_id) else {
+        refuse(
+            state,
+            session_id,
+            requester_user_id,
+            REFUSED_UNKNOWN_SESSION,
+        )
+        .await;
         return Err(format!("invalid session id: {session_id}"));
     };
 
     let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-    let session: ProxySession = proxy_sessions::table
+    let session: Option<ProxySession> = proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(session_uuid))
         .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
         .first(&mut conn)
         .await
+        .optional()
         .map_err(|e| format!("session lookup: {e}"))?;
+    let Some(session) = session else {
+        refuse(
+            state,
+            session_id,
+            requester_user_id,
+            REFUSED_UNKNOWN_SESSION,
+        )
+        .await;
+        return Err(format!(
+            "drift notify for an unknown MCP visit: {session_id}"
+        ));
+    };
+    let user_uuid: Uuid = users::table
+        .filter(users::id.eq(session.user_id))
+        .select(users::uuid)
+        .first(&mut conn)
+        .await
+        .map_err(|e| format!("user lookup: {e}"))?;
+    drop(conn);
+    if user_uuid.to_string() != requester_user_id {
+        refuse(state, session_id, requester_user_id, REFUSED_USER_MISMATCH).await;
+        return Err(format!(
+            "drift notify names another user than the visit's: {session_id}"
+        ));
+    }
 
     if !LIVE.contains(&session.status.as_str()) {
         return Ok(());
@@ -58,46 +110,54 @@ pub async fn apply_mandate_drift(
         return Ok(());
     }
 
-    let user_uuid: Uuid = users::table
-        .filter(users::id.eq(session.user_id))
-        .select(users::uuid)
-        .first(&mut conn)
-        .await
-        .map_err(|e| format!("user lookup: {e}"))?;
-    drop(conn);
-
     let (group_ids, iam) = resolve_drift_iam(state, &session, tool).await;
+    let mut removed: Vec<i32> = Vec::new();
     if iam == McpDriftIam::SuspendGroup {
-        stamp_live_mcp_source_groups(state, session.user_id, &group_ids).await;
+        stamp_live_mcp_source_groups(state, session.user_id, &group_ids, None).await;
+        stamp_drift_visit(state, session.id, &group_ids).await;
         for gid in &group_ids {
-            if let Err(e) = state
+            match state
                 .access_client
                 .remove_group_member(*gid, session.user_id)
                 .await
             {
-                tracing::warn!(
-                    session_id,
-                    group_id = gid,
-                    error = %e,
-                    "mandate drift: RemoveGroupMember failed (session still cut)"
-                );
+                Ok(_) => removed.push(*gid),
+                Err(e) => {
+                    tracing::warn!(
+                        session_id,
+                        group_id = gid,
+                        error = %e,
+                        "mandate drift: RemoveGroupMember failed (session still cut)"
+                    );
+                }
             }
         }
     }
 
-    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-    let cut = terminate_mcp_with_actor(
-        state,
-        &mut conn,
-        state.proxy_mcp.as_ref(),
-        session.id,
-        session_id,
-        Some(&user_uuid.to_string()),
-        "mandate_drift",
-        ACTOR_MANDATE_DRIFT,
-    )
-    .await;
-    drop(conn);
+    // The cut and the pass after it are the drift's own: the visits they
+    // cut keep the groups the drift removed, for an overturn.
+    let removal = GroupRemoval {
+        user_id: session.user_id,
+        group_ids: removed.clone(),
+        reasons: DRIFT_CUT_REASONS,
+    };
+    let cut = during_group_removal(removal.clone(), async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        Ok::<bool, String>(
+            terminate_mcp_with_actor(
+                state,
+                &mut conn,
+                state.proxy_mcp.as_ref(),
+                session.id,
+                session_id,
+                Some(&user_uuid.to_string()),
+                "mandate_drift",
+                ACTOR_MANDATE_DRIFT,
+            )
+            .await,
+        )
+    })
+    .await?;
 
     match iam {
         McpDriftIam::RevokeOpenerKey => {
@@ -109,8 +169,12 @@ pub async fn apply_mandate_drift(
         McpDriftIam::Terminate | McpDriftIam::SuspendGroup => {}
     }
 
-    if matches!(iam, McpDriftIam::SuspendGroup) && !group_ids.is_empty() || cut {
-        crate::services::mcp_recheck::notify_policy_changed(state).await;
+    if !removed.is_empty() || cut {
+        during_group_removal(
+            removal,
+            crate::services::mcp_recheck::notify_policy_changed(state, None),
+        )
+        .await;
     }
     if cut
         && let Err(e) = crate::services::mcp_mail::queue_mandate_drift(
@@ -132,6 +196,55 @@ pub async fn apply_mandate_drift(
     }
 
     Ok(())
+}
+
+/// Audit a refused drift notify (best effort: nothing was changed).
+async fn refuse(state: &AppState, session_id: &str, requester_user_id: &str, reason: &str) {
+    tracing::warn!(
+        session_id,
+        requester_user_id,
+        reason,
+        "Mission Seal drift notify refused"
+    );
+    let details = serde_json::json!({
+        "event": DRIFT_REFUSED_EVENT,
+        "session_id": session_id,
+        "requester_user_id": requester_user_id,
+        "reason": reason,
+    });
+    if let Err(e) = emit_audit_critical(
+        state,
+        AuditEvent::new(AuditEventType::AccessDenied, details.to_string()),
+    )
+    .await
+    {
+        tracing::error!(session_id, error = %e, "drift notify refusal not confirmed by the audit");
+    }
+}
+
+/// The drifting visit's own cut is the drift's: it keeps every group the
+/// drift removes, whether or not another group still grants its asset.
+async fn stamp_drift_visit(state: &AppState, session_pk: i32, group_ids: &[i32]) {
+    // No group removed: the visit keeps none (its cut is the drift's).
+    let written = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        diesel::update(
+            proxy_sessions::table
+                .filter(proxy_sessions::id.eq(session_pk))
+                .filter(proxy_sessions::decision_id.is_null()),
+        )
+        .set((
+            proxy_sessions::decision_source_group_id.eq(<[i32]>::first(group_ids).copied()),
+            proxy_sessions::decision_source_group_ids.eq(serde_json::json!(group_ids)),
+        ))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())
+    }
+    .await;
+    if let Err(e) = written {
+        tracing::warn!(session_pk, error = %e, "drift stamp not written");
+    }
 }
 
 async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_uuid: &Uuid) {
@@ -269,6 +382,7 @@ async fn apply_soft_delete_user(state: &AppState, user_id: i32, user_uuid: &Uuid
                 user_id,
                 &parsed.to_string(),
                 "account_deleted",
+                None,
             )
             .await;
         }
@@ -426,6 +540,14 @@ async fn load_matching_rules(
 
 #[cfg(test)]
 mod tests {
+    /// The refusal of a drift notify keeps its wire values.
+    #[test]
+    fn a_drift_refusal_keeps_its_wire_values() {
+        assert_eq!(super::DRIFT_REFUSED_EVENT, "mcp_mandate_drift_refused");
+        assert_eq!(super::REFUSED_UNKNOWN_SESSION, "unknown_session");
+        assert_eq!(super::REFUSED_USER_MISMATCH, "user_mismatch");
+    }
+
     #[test]
     fn apply_always_cuts_and_iam_matches_enum() {
         let src = include_str!("mcp_drift.rs");

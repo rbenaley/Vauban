@@ -739,7 +739,11 @@ pub async fn asset_group_add_asset(
         );
         // Another rule now covers these assets: it can narrow the MCP
         // Allow intersection of visits already open on them.
-        crate::services::mcp_recheck::notify_policy_changed(&state).await;
+        crate::services::mcp_recheck::notify_policy_changed(
+            &state,
+            crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+        )
+        .await;
     }
 
     match added {
@@ -936,7 +940,11 @@ pub async fn asset_group_remove_asset(
                 )
                 .user(auth_user.uuid.clone()),
             );
-            crate::services::mcp_recheck::notify_policy_changed(&state).await;
+            crate::services::mcp_recheck::notify_policy_changed(
+                &state,
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+            )
+            .await;
             crate::services::mcp_rule_prune::prune_after_change(
                 &state,
                 vec![group_pk],
@@ -1501,7 +1509,11 @@ pub async fn delete_asset_group_web(
 
     // The membership rows are gone even if the group delete itself failed:
     // live visits granted through this group must be re-evaluated now.
-    crate::services::mcp_recheck::notify_policy_changed(&state).await;
+    crate::services::mcp_recheck::notify_policy_changed(
+        &state,
+        crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+    )
+    .await;
 
     match result {
         Ok(group_name) => {

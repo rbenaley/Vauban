@@ -1106,17 +1106,28 @@ async fn handle_notifications_socket(
         .broadcast
         .subscribe(&WsChannel::UserSftpMandates(user.uuid.clone()))
         .await;
-    let mut sftp_mandates_all_rx =
-        if crate::auth::check_rbac(&state, &user, "sessions", "supervise").await {
-            Some(
-                state
-                    .broadcast
-                    .subscribe(&WsChannel::AdminSftpMandates)
-                    .await,
-            )
-        } else {
-            None
-        };
+    let supervises = crate::auth::check_rbac(&state, &user, "sessions", "supervise").await;
+    let mut sftp_mandates_all_rx = if supervises {
+        Some(
+            state
+                .broadcast
+                .subscribe(&WsChannel::AdminSftpMandates)
+                .await,
+        )
+    } else {
+        None
+    };
+    // MCP supervision events (HITL, suspend / resume): supervisors only.
+    let mut mcp_supervision_rx = if supervises {
+        Some(
+            state
+                .broadcast
+                .subscribe(&WsChannel::AdminMcpSupervision)
+                .await,
+        )
+    } else {
+        None
+    };
 
     info!(
         channel = %channel,
@@ -1233,6 +1244,21 @@ async fn handle_notifications_socket(
             result = sftp_mandates_rx.recv() => {
                 if let Ok(html) = result {
                     debug!(user = %user.username, "Sending SFTP mandates reload signal");
+                    if sender.send(Message::Text(html.into())).await.is_err() {
+                        should_close = true;
+                    }
+                }
+            }
+
+            // MCP supervision events, for a holder of `sessions:supervise`.
+            result = async {
+                match mcp_supervision_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(html) = result {
+                    debug!(user = %user.username, "Sending MCP supervision reload signal");
                     if sender.send(Message::Text(html.into())).await.is_err() {
                         should_close = true;
                     }
@@ -2240,12 +2266,12 @@ async fn handle_terminal_socket(
                                 .broadcast
                                 .send(
                                     &crate::services::broadcast::WsChannel::Notifications,
-                                    crate::services::broadcast::WsMessage::new(
+                                    crate::services::broadcast::WsMessage::signal(
                                         "jit-notification",
-                                        format!(
-                                            r#"{{"type":"recording_ready","session_uuid":"{}"}}"#,
-                                            session_id
-                                        ),
+                                        &serde_json::json!({
+                                            "type": "recording_ready",
+                                            "session_uuid": session_id.to_string(),
+                                        }),
                                     ),
                                 )
                                 .await;
@@ -2776,12 +2802,12 @@ async fn handle_rdp_socket(
                                 .broadcast
                                 .send(
                                     &crate::services::broadcast::WsChannel::Notifications,
-                                    crate::services::broadcast::WsMessage::new(
+                                    crate::services::broadcast::WsMessage::signal(
                                         "jit-notification",
-                                        format!(
-                                            r#"{{"type":"recording_ready","session_uuid":"{}"}}"#,
-                                            session_id
-                                        ),
+                                        &serde_json::json!({
+                                            "type": "recording_ready",
+                                            "session_uuid": session_id.to_string(),
+                                        }),
                                     ),
                                 )
                                 .await;
@@ -3693,8 +3719,8 @@ mod tests {
             "handle_terminal_socket must broadcast on Notifications channel"
         );
         assert!(
-            terminal_body.contains("WsMessage::new"),
-            "handle_terminal_socket must use WsMessage::new for the broadcast"
+            terminal_body.contains("WsMessage::signal("),
+            "handle_terminal_socket must send an escaped WsMessage::signal"
         );
     }
 
@@ -3716,8 +3742,8 @@ mod tests {
             "handle_rdp_socket must broadcast on Notifications channel"
         );
         assert!(
-            rdp_fn_body.contains("WsMessage::new"),
-            "handle_rdp_socket must use WsMessage::new for the broadcast"
+            rdp_fn_body.contains("WsMessage::signal("),
+            "handle_rdp_socket must send an escaped WsMessage::signal"
         );
     }
 

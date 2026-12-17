@@ -1,4 +1,4 @@
-//! Lot A -- battle-tested suite for the privileged-port unprivilegisation
+//! Battle-tested suite for the privileged-port unprivilegisation
 //! contract.
 //!
 //! Pin tests across the full handler -> template -> rendered HTML
@@ -632,7 +632,7 @@ async fn lot_a_handler_uses_helper_for_every_iacs_asset_type() {
 
 /// Regression pin: the rendered command MUST NOT carry the legacy
 /// `127.0.0.1` hardcoded RHS for an asset whose hostname is NOT
-/// loopback. Without the Lot 3 + Lot A wiring fix, the bastion's
+/// loopback. Without the per-asset target wiring fix, the bastion's
 /// `validate_target` would reject every EWS request in production
 /// (the bastion expects the per-session pinned asset host on the
 /// `direct-tcpip` open).

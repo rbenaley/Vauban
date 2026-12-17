@@ -228,23 +228,42 @@ async fn contestation_detail_inner(
 
     // Review actions stay on the MCP nest. User Zone is status-only,
     // even if the viewer also holds sessions:supervise.
-    let can_review = !user_zone && perms.sessions_supervise && !is_opener && row.is_open_queue();
+    // The author of the contested decision never reviews it.
+    let decided_it = contest_svc::decision_authors_of(&state, row.session_uuid)
+        .await
+        .contains(&viewer_id);
+    let can_review = !user_zone
+        && perms.sessions_supervise
+        && !is_opener
+        && !is_subject
+        && !decided_it
+        && row.is_open_queue();
     let can_claim = can_review && row.status == STATUS_OPEN;
-    let can_resolve =
-        can_review && (row.status == STATUS_OPEN || row.status == STATUS_UNDER_REVIEW);
+    // Only the reviewer who claimed it (or anyone, while unclaimed).
+    let can_resolve = can_review
+        && (row.status == STATUS_OPEN
+            || (row.status == STATUS_UNDER_REVIEW && row.claimed_by_id == Some(viewer_id)));
 
-    let (can_overturn, restore_group_name) = if can_resolve {
+    // An overturn is always possible; it gives groups back only when the
+    // cut came from their removal.
+    let can_overturn = can_resolve;
+    let restore_group_name = if can_resolve {
         match contest_svc::load_session_by_uuid(&state, row.session_uuid).await {
-            Ok(session) => {
-                match contest_svc::resolve_restore_group_for_session(&state, &session).await {
-                    Ok((_, name)) => (true, Some(name)),
-                    Err(_) => (false, None),
-                }
-            }
-            Err(_) => (false, None),
+            Ok(session) => contest_svc::resolve_restore_groups_for_session(&state, &session)
+                .await
+                .ok()
+                .filter(|groups| !groups.is_empty())
+                .map(|groups| {
+                    groups
+                        .into_iter()
+                        .map(|g| g.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }),
+            Err(_) => None,
         }
     } else {
-        (false, None)
+        None
     };
 
     let view = ContestationView {
@@ -278,6 +297,10 @@ async fn contestation_detail_inner(
             .map(|t| crate::utils::format_local(t, browser_tz.0)),
         can_claim,
         can_resolve,
+        can_take_over: can_review
+            && perms.users_manage_admins
+            && row.status == STATUS_UNDER_REVIEW
+            && row.claimed_by_id.is_some_and(|c| c != viewer_id),
         is_opener,
         can_overturn,
         restore_group_name,
@@ -361,14 +384,7 @@ pub async fn contestation_open_web(
 
     match contest_svc::open_contestation(&state, &session, opener_id, &form.open_reason).await {
         Ok(created) => {
-            notify_contestation(
-                &state,
-                "mcp_contestation_opened",
-                &created.uuid.to_string(),
-                &created.decision_id,
-                &created.status,
-            )
-            .await;
+            notify_contestation(&state, "mcp_contestation_opened", &created).await;
             crate::handlers::web::broadcast_contestation_badge(&state).await;
             if let Err(e) = crate::services::mcp_mail::queue_contestation_opened(
                 &state,
@@ -377,10 +393,10 @@ pub async fn contestation_open_web(
             )
             .await
             {
-                tracing::warn!(
+                tracing::error!(
                     contestation = %created.uuid,
                     error = %e,
-                    "Failed to queue mcp.contestation_opened emails"
+                    "Contestation reviewers NOT mailed: failed to queue mcp.contestation_opened emails"
                 );
             }
             flash_redirect(
@@ -425,19 +441,72 @@ pub async fn contestation_claim_web(
     };
     match contest_svc::claim_contestation(&state, cuuid, actor).await {
         Ok(row) => {
-            notify_contestation(
-                &state,
-                "mcp_contestation_claimed",
-                &row.uuid.to_string(),
-                &row.decision_id,
-                &row.status,
-            )
-            .await;
+            notify_contestation(&state, "mcp_contestation_claimed", &row).await;
             crate::handlers::web::broadcast_contestation_badge(&state).await;
             flash_redirect(flash.success("Contestation claimed for review"), &detail)
         }
         Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
     }
+}
+
+/// POST `/sessions/mcp/contestations/{uuid}/take-over`: an administrator
+/// takes over another reviewer's claim (audited once written).
+pub async fn contestation_take_over_web(
+    State(state): State<AppState>,
+    auth_user: WebAuthUser,
+    perms: crate::auth::PermissionContext,
+    incoming_flash: IncomingFlash,
+    jar: CookieJar,
+    axum::extract::Path(uuid_str): axum::extract::Path<String>,
+    Form(form): Form<ContestationClaimForm>,
+) -> Response {
+    let flash = incoming_flash.flash();
+    let detail = format!("/sessions/mcp/contestations/{uuid_str}");
+    // A supervisor who is also an administrator (may manage admins).
+    if !(perms.sessions_supervise && perms.users_manage_admins) {
+        return flash_redirect(
+            flash.error("Only an administrator can take over a contestation"),
+            &detail,
+        );
+    }
+    if !csrf_ok(&state, &jar, &form.csrf_token) {
+        return flash_redirect(flash.error("Invalid CSRF token"), &detail);
+    }
+    let Ok(cuuid) = Uuid::parse_str(&uuid_str) else {
+        return flash_redirect(
+            flash.error("Invalid contestation id"),
+            "/sessions/mcp/contestations",
+        );
+    };
+    let actor = match contest_svc::resolve_user_db_id(&state, &auth_user.uuid).await {
+        Ok(id) => id,
+        Err(_) => return flash_redirect(flash.error("User not found"), &detail),
+    };
+    match contest_svc::take_over_contestation(&state, cuuid, actor).await {
+        Ok(row) => {
+            notify_contestation(&state, "mcp_contestation_claimed", &row).await;
+            flash_redirect(flash.success("You now review this contestation"), &detail)
+        }
+        Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
+    }
+}
+
+/// Cleanup pass: claims left 24 h without a decision go back to the
+/// queue, each release audited and signalled to the people concerned.
+/// Returns how many were released.
+// allow-ungated: called by the cleanup task, never routed
+pub async fn release_expired_contestation_claims(
+    state: &AppState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AppResult<usize> {
+    let rows = contest_svc::release_expired_claims(state, now).await?;
+    for row in &rows {
+        notify_contestation(state, "mcp_contestation_released", row).await;
+    }
+    if !rows.is_empty() {
+        broadcast_contestation_badge(state).await;
+    }
+    Ok(rows.len())
 }
 
 /// POST `/sessions/mcp/contestations/{uuid}/uphold`
@@ -473,14 +542,7 @@ pub async fn contestation_uphold_web(
     };
     match contest_svc::uphold_contestation(&state, cuuid, actor, &form.resolution_note).await {
         Ok(row) => {
-            notify_contestation(
-                &state,
-                "mcp_contestation_resolved",
-                &row.uuid.to_string(),
-                &row.decision_id,
-                &row.status,
-            )
-            .await;
+            notify_contestation(&state, "mcp_contestation_resolved", &row).await;
             crate::handlers::web::broadcast_contestation_badge(&state).await;
             if let Err(e) = crate::services::mcp_mail::queue_contestation_resolved(
                 &state,
@@ -537,19 +599,13 @@ pub async fn contestation_overturn_web(
         Err(_) => return flash_redirect(flash.error("User not found"), &detail),
     };
     match contest_svc::overturn_contestation(&state, cuuid, actor, &form.resolution_note).await {
-        Ok(row) => {
-            notify_contestation(
-                &state,
-                "mcp_contestation_resolved",
-                &row.uuid.to_string(),
-                &row.decision_id,
-                &row.status,
-            )
-            .await;
+        Ok(outcome) => {
+            let row = &outcome.row;
+            notify_contestation(&state, "mcp_contestation_resolved", row).await;
             crate::handlers::web::broadcast_contestation_badge(&state).await;
             if let Err(e) = crate::services::mcp_mail::queue_contestation_resolved(
                 &state,
-                &row,
+                row,
                 &auth_user.username,
                 "overturned",
             )
@@ -561,14 +617,38 @@ pub async fn contestation_overturn_web(
                     "Failed to queue mcp.contestation_resolved email"
                 );
             }
-            flash_redirect(
-                flash.success(
-                    "Decision overturned — group membership restored; subject must Connect again",
-                ),
-                &detail,
-            )
+            flash_redirect(overturn_flash(flash, &outcome), &detail)
         }
         Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
+    }
+}
+
+/// Overturned, every group given back.
+pub const OVERTURN_RESTORED: &str =
+    "Decision overturned — group membership restored; subject must Connect again";
+/// Overturned, nothing to give back: the cut did not come from a group
+/// removal.
+pub const OVERTURN_NOTHING_TO_RESTORE: &str = "Decision overturned — no group to restore: this cut did not come from a group removal. The subject must Connect again";
+
+/// Overturned, but a group was not given back.
+#[must_use]
+pub fn overturn_not_restored_sentence(groups: &[String]) -> String {
+    format!(
+        "Decision overturned, but the subject was not added back to: {}. Add them to the group manually",
+        groups.join(", ")
+    )
+}
+
+fn overturn_flash(
+    flash: crate::middleware::flash::Flash,
+    outcome: &contest_svc::OverturnOutcome,
+) -> crate::middleware::flash::Flash {
+    if !outcome.not_restored.is_empty() {
+        flash.error(overturn_not_restored_sentence(&outcome.not_restored))
+    } else if outcome.restored.is_empty() {
+        flash.success(OVERTURN_NOTHING_TO_RESTORE)
+    } else {
+        flash.success(OVERTURN_RESTORED)
     }
 }
 
@@ -581,25 +661,37 @@ fn csrf_ok(state: &AppState, jar: &CookieJar, token: &str) -> bool {
     )
 }
 
-async fn notify_contestation(
+/// A contestation changed: supervisors learn it on their channel, and
+/// the person who opened it and the person it is about each get a
+/// personal signal. Nobody else does.
+pub(crate) async fn notify_contestation(
     state: &AppState,
     event_type: &str,
-    contestation_id: &str,
-    decision_id: &str,
-    status: &str,
+    row: &crate::models::access_contestation::AccessContestation,
 ) {
+    let signal = crate::services::broadcast::WsMessage::signal(
+        "jit-notification",
+        &serde_json::json!({
+            "type": event_type,
+            "contestation_id": row.uuid.to_string(),
+            "decision_id": row.decision_id,
+            "status": row.status,
+        }),
+    );
+    let html = signal.to_htmx_html();
     let _ = state
         .broadcast
         .send(
-            &crate::services::broadcast::WsChannel::Notifications,
-            crate::services::broadcast::WsMessage::new(
-                "jit-notification",
-                format!(
-                    r#"{{"type":"{event_type}","contestation_id":"{contestation_id}","decision_id":"{decision_id}","status":"{status}"}}"#
-                ),
-            ),
+            &crate::services::broadcast::WsChannel::AdminMcpSupervision,
+            signal,
         )
         .await;
+    for uuid in contest_svc::user_uuids_of(state, &[row.opened_by_id, row.subject_user_id]).await {
+        state
+            .user_connections
+            .send_personalized(&uuid, |_| html.clone())
+            .await;
+    }
 }
 
 fn truncate_reason(s: &str, max: usize) -> String {
@@ -614,6 +706,24 @@ fn truncate_reason(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The sentence an overturn leaves depends on what was given back: a
+    /// group not added back is an error naming it (literal strings).
+    #[test]
+    fn an_overturn_says_what_it_gave_back() {
+        assert_eq!(
+            super::overturn_not_restored_sentence(&["ops".into(), "dev".into()]),
+            "Decision overturned, but the subject was not added back to: ops, dev. Add them to the group manually"
+        );
+        assert_eq!(
+            super::OVERTURN_RESTORED,
+            "Decision overturned — group membership restored; subject must Connect again"
+        );
+        assert_eq!(
+            super::OVERTURN_NOTHING_TO_RESTORE,
+            "Decision overturned — no group to restore: this cut did not come from a group removal. The subject must Connect again"
+        );
+    }
+
     #[test]
     fn contestation_mutations_broadcast_sidebar_badge() {
         let src = include_str!("access_contestation.rs");

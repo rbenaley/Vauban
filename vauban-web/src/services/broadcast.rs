@@ -66,6 +66,9 @@ pub enum WsChannel {
     /// Every SFTP mandate, for holders of `sessions:supervise` on the
     /// same page. Singleton; subscribed only with the permission.
     AdminSftpMandates,
+    /// MCP supervision events (HITL pending and decided, visit suspended
+    /// or resumed). Singleton; subscribed only with `sessions:supervise`.
+    AdminMcpSupervision,
 }
 
 impl WsChannel {
@@ -89,6 +92,7 @@ impl WsChannel {
             WsChannel::McpTunnel(id) => format!("mcp:tunnel:{id}"),
             WsChannel::UserSftpMandates(user_id) => format!("user:{}:sftp-mandates", user_id),
             WsChannel::AdminSftpMandates => "admin:sftp-mandates".to_string(),
+            WsChannel::AdminMcpSupervision => "admin:mcp-supervision".to_string(),
         }
     }
 
@@ -126,6 +130,7 @@ impl WsChannel {
             | WsChannel::SessionsList
             | WsChannel::AdminAuthSessions
             | WsChannel::AdminSftpMandates
+            | WsChannel::AdminMcpSupervision
             | WsChannel::IacsRequests => true,
             // Parametric channels: one instance per session / user.
             // DashboardStatsUser is parametric because we open one
@@ -163,6 +168,7 @@ impl WsChannel {
             "notifications" => Some(WsChannel::Notifications),
             "iacs:requests" => Some(WsChannel::IacsRequests),
             "admin:sftp-mandates" => Some(WsChannel::AdminSftpMandates),
+            "admin:mcp-supervision" => Some(WsChannel::AdminMcpSupervision),
             s if s.starts_with("mcp:tunnel:") => {
                 let id = s.strip_prefix("mcp:tunnel:")?.to_string();
                 if id.is_empty() {
@@ -228,6 +234,17 @@ impl WsMessage {
             html,
             swap_mode: "innerHTML".to_string(),
         }
+    }
+
+    /// A reload signal for `target_id`. The JSON is HTML-escaped, so no
+    /// value in it can become markup in the browser. Carry the event type
+    /// and server-minted ids only: pages reload their rows themselves,
+    /// under the viewer's permissions.
+    pub fn signal(target_id: &str, payload: &serde_json::Value) -> Self {
+        Self::new(
+            target_id,
+            crate::services::mail_templates::html_escape(&payload.to_string()),
+        )
     }
 
     /// Set a custom swap mode.
@@ -1835,6 +1852,47 @@ mod tests {
                 prop_assert_eq!(WsChannel::parse(&s), None);
                 prop_assert!(!WsChannel::is_low_cardinality_str(&s));
             }
+        }
+    }
+
+    /// A reload signal is text, never markup: whatever a value holds (a
+    /// tool name from an upstream, an asset name), the browser receives no
+    /// tag and no attribute it could run.
+    #[test]
+    fn a_signal_escapes_every_value() {
+        let msg = WsMessage::signal(
+            "jit-notification",
+            &serde_json::json!({"type": "x", "v": "<div/x-data/x-init=alert(1)>'\"&"}),
+        )
+        .to_htmx_html();
+        let inner = msg
+            .strip_prefix(r#"<div id="jit-notification" hx-swap-oob="innerHTML">"#)
+            .and_then(|m| m.strip_suffix("</div>"))
+            .expect("one wrapper");
+        assert!(!inner.contains(['<', '>', '"', '\'']), "{inner}");
+        assert!(inner.contains("&lt;div/x-data/x-init=alert(1)&gt;"));
+        assert!(
+            inner.contains("&quot;type&quot;:&quot;x&quot;"),
+            "pages match the type"
+        );
+    }
+
+    #[test]
+    fn mcp_supervision_is_a_named_singleton_channel() {
+        let c = WsChannel::AdminMcpSupervision;
+        assert_eq!(c.as_str(), "admin:mcp-supervision");
+        assert_eq!(WsChannel::parse("admin:mcp-supervision"), Some(c.clone()));
+        assert!(c.is_low_cardinality());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn no_value_becomes_markup(v in ".*", k in "[a-z_]{1,12}") {
+            let msg = WsMessage::signal("jit-notification", &serde_json::json!({k: v}))
+                .to_htmx_html();
+            let inner = &msg[r#"<div id="jit-notification" hx-swap-oob="innerHTML">"#.len()
+                ..msg.len() - "</div>".len()];
+            proptest::prop_assert!(!inner.contains('<') && !inner.contains('>'));
         }
     }
 }
