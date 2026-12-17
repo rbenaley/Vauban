@@ -1,0 +1,6 @@
+.venv/
+.pids/
+.logs/
+__pycache__/
+mcp-ops/data/
+.certs/
