@@ -5,13 +5,14 @@
 //! are unchanged. Access restart reloads the sealed Contract from DB.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use chrono::{DateTime, Utc};
 use diesel::OptionalExtension;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
-use shared::mcp_mandate::{self, CheckStepOutcome, MandateState, is_expired};
+use shared::mcp_mandate::{self, CheckStepOutcome, MandateState, StepOutcome, is_expired};
 use shared::messages::{AccessRequest, AccessResponse};
 
 use crate::db::DbPool;
@@ -35,6 +36,7 @@ pub fn is_mandate_request(request: &AccessRequest) -> bool {
             | AccessRequest::CommitMcpMandateStep { .. }
             | AccessRequest::RollbackMcpMandateStep { .. }
             | AccessRequest::ClearMcpMandate { .. }
+            | AccessRequest::SettleMcpMandateStep { .. }
     )
 }
 
@@ -69,6 +71,12 @@ fn ram_handle(request: AccessRequest) -> AccessResponse {
             lock_store().remove(&session_id);
             AccessResponse::McpMandateAck
         }
+        AccessRequest::SettleMcpMandateStep {
+            session_id,
+            call_digest,
+            outcome,
+            result_json,
+        } => settle(&session_id, &call_digest, &outcome, &result_json),
         _ => AccessResponse::Error("not a mandate request".into()),
     }
 }
@@ -79,7 +87,8 @@ fn session_id_of(request: &AccessRequest) -> Option<&str> {
         | AccessRequest::CheckStepAuthorized { session_id, .. }
         | AccessRequest::CommitMcpMandateStep { session_id, .. }
         | AccessRequest::RollbackMcpMandateStep { session_id }
-        | AccessRequest::ClearMcpMandate { session_id } => Some(session_id.as_str()),
+        | AccessRequest::ClearMcpMandate { session_id }
+        | AccessRequest::SettleMcpMandateStep { session_id, .. } => Some(session_id.as_str()),
         _ => None,
     }
 }
@@ -87,8 +96,14 @@ fn session_id_of(request: &AccessRequest) -> Option<&str> {
 /// Production PDP: RAM + PostgreSQL write-through. `pool = None` is RAM-only.
 pub async fn handle(pool: Option<&DbPool>, request: AccessRequest) -> AccessResponse {
     let sid = session_id_of(&request).map(str::to_string);
-    if let (Some(pool), Some(session_id), AccessRequest::CheckStepAuthorized { .. }) =
-        (pool, &sid, &request)
+    // Every verb that reads or advances a sealed mission finds it in RAM,
+    // even after a restart: a settle on an empty store would otherwise
+    // persist "nothing" and delete the row.
+    let needs_state = !matches!(
+        request,
+        AccessRequest::SealMcpMandate { .. } | AccessRequest::ClearMcpMandate { .. }
+    );
+    if let (Some(pool), Some(session_id), true) = (pool, &sid, needs_state)
         && !lock_store().contains_key(session_id.as_str())
         && let Err(e) = load_into_ram(pool, session_id).await
     {
@@ -124,39 +139,97 @@ fn mandate_expires_at(m: &MandateState) -> DateTime<Utc> {
     DateTime::from_timestamp(m.expires_at as i64, 0).unwrap_or_else(Utc::now)
 }
 
+/// The last version given to a snapshot. Versions grow by one at least
+/// and start from the clock (microseconds), so a restarted access writes
+/// above the versions its previous run left (and above any row it loads,
+/// see [`note_version`]).
+static LAST_VERSION: AtomicI64 = AtomicI64::new(0);
+
+/// The version of the next snapshot: above every earlier one.
+fn next_version() -> i64 {
+    let now = Utc::now().timestamp_micros();
+    let bump = |last: i64| last.saturating_add(1).max(now);
+    match LAST_VERSION.try_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(bump(last))) {
+        Ok(prev) | Err(prev) => bump(prev),
+    }
+}
+
+/// A row read back carries `version`: later snapshots go above it.
+fn note_version(version: i64) {
+    LAST_VERSION.fetch_max(version, Ordering::SeqCst);
+}
+
+/// Turns to persist a mission: the snapshot and its write happen in one
+/// turn, so one visit's writes reach the table in the order of their
+/// snapshots (missions share these turns by hash).
+fn write_turn(session_id: &str) -> &'static tokio::sync::Mutex<()> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    const TURNS: usize = 64;
+    static LOCKS: OnceLock<Vec<tokio::sync::Mutex<()>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| (0..TURNS).map(|_| tokio::sync::Mutex::new(())).collect());
+    let h = BuildHasherDefault::<DefaultHasher>::default().hash_one(session_id);
+    &locks[(h % TURNS as u64) as usize]
+}
+
+/// Persist the mission as it is in memory now. Two requests of one visit
+/// persist at once: each write carries a version taken with its snapshot,
+/// in turn, and the table keeps only a higher version, so an older state
+/// never replaces a newer one (and a restart never reloads a step that is
+/// already done).
 async fn sync_db(pool: &DbPool, session_id: &str) -> Result<(), String> {
-    let snapshot = lock_store().get(session_id).cloned();
+    let _turn = write_turn(session_id).lock().await;
+    let (snapshot, version) = {
+        let store = lock_store();
+        (store.get(session_id).cloned(), next_version())
+    };
     let mut conn = pool.get().await.map_err(|e| format!("db pool: {e}"))?;
+    persist(&mut conn, session_id, snapshot, version).await
+}
+
+/// Write `snapshot` (or its absence) at `version`: a row of the same or a
+/// higher version is left as it is.
+async fn persist(
+    conn: &mut diesel_async::AsyncPgConnection,
+    session_id: &str,
+    snapshot: Option<MandateState>,
+    version: i64,
+) -> Result<(), String> {
+    use diesel::sql_types::{BigInt, Jsonb, Text, Timestamptz};
     match snapshot {
-        Some(m) => {
+        Some(mut m) => {
+            // The step digests are computed at seal time; the stored contract
+            // is for display only, so secrets in its arguments are masked.
+            m.contract_json = redacted_contract(&m.contract_json);
             let state = serde_json::to_value(&m).map_err(|e| format!("mandate serde: {e}"))?;
-            let now = Utc::now();
-            let expires = mandate_expires_at(&m);
-            diesel::insert_into(mcp_mandates::table)
-                .values((
-                    mcp_mandates::session_id.eq(session_id),
-                    mcp_mandates::mandate_id.eq(&m.mandate_id),
-                    mcp_mandates::state.eq(&state),
-                    mcp_mandates::expires_at.eq(expires),
-                    mcp_mandates::updated_at.eq(now),
-                ))
-                .on_conflict(mcp_mandates::session_id)
-                .do_update()
-                .set((
-                    mcp_mandates::mandate_id.eq(&m.mandate_id),
-                    mcp_mandates::state.eq(&state),
-                    mcp_mandates::expires_at.eq(expires),
-                    mcp_mandates::updated_at.eq(now),
-                ))
-                .execute(&mut conn)
-                .await
-                .map_err(|e| format!("upsert mcp_mandates: {e}"))?;
+            diesel::sql_query(
+                "INSERT INTO mcp_mandates \
+                 (session_id, mandate_id, state, expires_at, updated_at, version) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (session_id) DO UPDATE SET \
+                 mandate_id = EXCLUDED.mandate_id, state = EXCLUDED.state, \
+                 expires_at = EXCLUDED.expires_at, updated_at = EXCLUDED.updated_at, \
+                 version = EXCLUDED.version \
+                 WHERE mcp_mandates.version < EXCLUDED.version",
+            )
+            .bind::<Text, _>(session_id)
+            .bind::<Text, _>(&m.mandate_id)
+            .bind::<Jsonb, _>(&state)
+            .bind::<Timestamptz, _>(mandate_expires_at(&m))
+            .bind::<Timestamptz, _>(Utc::now())
+            .bind::<BigInt, _>(version)
+            .execute(conn)
+            .await
+            .map_err(|e| format!("upsert mcp_mandates: {e}"))?;
         }
         None => {
-            diesel::delete(mcp_mandates::table.filter(mcp_mandates::session_id.eq(session_id)))
-                .execute(&mut conn)
-                .await
-                .map_err(|e| format!("delete mcp_mandates: {e}"))?;
+            diesel::delete(
+                mcp_mandates::table
+                    .filter(mcp_mandates::session_id.eq(session_id))
+                    .filter(mcp_mandates::version.lt(version)),
+            )
+            .execute(conn)
+            .await
+            .map_err(|e| format!("delete mcp_mandates: {e}"))?;
         }
     }
     Ok(())
@@ -164,20 +237,71 @@ async fn sync_db(pool: &DbPool, session_id: &str) -> Result<(), String> {
 
 async fn load_into_ram(pool: &DbPool, session_id: &str) -> Result<(), String> {
     let mut conn = pool.get().await.map_err(|e| format!("db pool: {e}"))?;
-    let state: Option<serde_json::Value> = mcp_mandates::table
+    let row: Option<(serde_json::Value, i64)> = mcp_mandates::table
         .filter(mcp_mandates::session_id.eq(session_id))
-        .select(mcp_mandates::state)
-        .first::<serde_json::Value>(&mut conn)
+        .select((mcp_mandates::state, mcp_mandates::version))
+        .first::<(serde_json::Value, i64)>(&mut conn)
         .await
         .optional()
         .map_err(|e| format!("select mcp_mandates: {e}"))?;
-    let Some(state) = state else {
+    let Some((state, version)) = row else {
         return Ok(());
     };
+    note_version(version);
     let m: MandateState =
         serde_json::from_value(state).map_err(|e| format!("mandate decode: {e}"))?;
-    lock_store().insert(session_id.to_string(), m);
+    // An expired row is refused (and deleted) by CheckStep, with the
+    // caller's clock. A concurrent CheckStep may have loaded and advanced it meanwhile: the
+    // state in memory is newer than this row and is never overwritten.
+    lock_store().entry(session_id.to_string()).or_insert(m);
     Ok(())
+}
+
+/// The contract as stored: secrets in step arguments masked.
+fn redacted_contract(contract_json: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(contract_json) {
+        Ok(v) => shared::json_redact::redact_sensitive_json(&v).to_string(),
+        Err(_) => "{}".to_string(),
+    }
+}
+
+/// Every minute: forget expired missions, in memory and in `mcp_mandates`.
+/// A row whose visit ended while the proxy could not send `Clear` goes too.
+pub fn spawn_expiry_sweep(
+    handle: &tokio::runtime::Handle,
+    pool: DbPool,
+) -> tokio::task::JoinHandle<()> {
+    spawn_expiry_sweep_every(handle, pool, std::time::Duration::from_secs(60), Utc::now)
+}
+
+/// [`spawn_expiry_sweep`] every `period`, reading the time from `clock`
+/// (tests pass a fixed clock: the store is shared with the tests running
+/// alongside, which seal at fixed past times).
+fn spawn_expiry_sweep_every(
+    handle: &tokio::runtime::Handle,
+    pool: DbPool,
+    period: std::time::Duration,
+    clock: fn() -> DateTime<Utc>,
+) -> tokio::task::JoinHandle<()> {
+    shared::tasks::spawn_periodic(handle, "mcp_mandate_sweep", period, move || {
+        let pool = pool.clone();
+        async move {
+            if let Err(e) = sweep_expired(&pool, clock()).await {
+                tracing::warn!(error = %e, "mcp mandate sweep failed");
+            }
+        }
+    })
+}
+
+/// Remove missions expired at `now`. Returns the rows deleted.
+pub async fn sweep_expired(pool: &DbPool, now: DateTime<Utc>) -> Result<usize, String> {
+    let unix = now.timestamp() as f64;
+    lock_store().retain(|_, m| !is_expired(m, unix));
+    let mut conn = pool.get().await.map_err(|e| format!("db pool: {e}"))?;
+    diesel::delete(mcp_mandates::table.filter(mcp_mandates::expires_at.lt(now)))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| format!("sweep mcp_mandates: {e}"))
 }
 
 fn seal(
@@ -248,21 +372,32 @@ fn check_step(session_id: &str, tool: &str, arguments_json: &str, now: f64) -> A
     }
 }
 
+/// Legacy verb: the step in flight succeeded.
 fn commit(session_id: &str, result_json: &str) -> AccessResponse {
     let body: serde_json::Value =
         serde_json::from_str(result_json).unwrap_or(serde_json::Value::Null);
-    let mut g = lock_store();
-    if let Some(m) = g.get_mut(session_id)
-        && let Some((step_id, call_digest)) = m.inflight.clone()
-    {
-        mcp_mandate::commit_step_result(m, &step_id, &call_digest, body);
+    if let Some(m) = lock_store().get_mut(session_id) {
+        mcp_mandate::settle_inflight(m, StepOutcome::Committed(body));
     }
     AccessResponse::McpMandateAck
 }
 
+/// Legacy verb: the call of the step in flight never left Vauban.
 fn rollback(session_id: &str) -> AccessResponse {
     if let Some(m) = lock_store().get_mut(session_id) {
-        mcp_mandate::rollback_inflight(m);
+        mcp_mandate::settle_inflight(m, StepOutcome::NotSent);
+    }
+    AccessResponse::McpMandateAck
+}
+
+/// Settle the step named by `call_digest`; an unknown outcome string is
+/// refused and changes nothing.
+fn settle(session_id: &str, call_digest: &str, outcome: &str, result_json: &str) -> AccessResponse {
+    let Some(outcome) = StepOutcome::from_wire(outcome, result_json) else {
+        return AccessResponse::Error(format!("unknown mandate step outcome: {outcome}"));
+    };
+    if let Some(m) = lock_store().get_mut(session_id) {
+        mcp_mandate::settle_step(m, call_digest, outcome);
     }
     AccessResponse::McpMandateAck
 }
@@ -669,6 +804,12 @@ mod tests {
             .unwrap_or_else(|_| "postgresql://vauban_test:vauban_test@localhost/vauban_test".into())
     }
 
+    /// One second past the expiry of a mission sealed at 0.0: missions the
+    /// other tests seal (at 1.0 or later, same TTL) are not expired yet.
+    fn just_past_the_first_expiry() -> DateTime<Utc> {
+        DateTime::from_timestamp(mcp_mandate::MISSION_TTL_DEFAULT_SECS as i64 + 1, 0).unwrap()
+    }
+
     async fn test_pool() -> DbPool {
         crate::db::create_pool_sandboxed(&test_db_url(), 2)
             .expect("Persist tests need PostgreSQL (config/testing.toml vauban_test)")
@@ -907,6 +1048,478 @@ mod tests {
             }
         }
         assert_eq!(allows, 1);
+    }
+
+    /// Contract `1: backup` then `2: drop` with a password in the arguments.
+    fn backup_then_drop_json() -> String {
+        json!({
+            "approval": "mission",
+            "edges": [["1", "2"]],
+            "steps": [
+                {"step_id": "1", "intent": "Back up the lab database now",
+                 "operation": "backup", "mode": "literal",
+                 "arguments": {"db": "lab", "password": "hunter2-secret"}},
+                {"step_id": "2", "intent": "Drop the lab database after it",
+                 "operation": "drop", "mode": "literal", "arguments": {"db": "lab"}}
+            ]
+        })
+        .to_string()
+    }
+
+    fn seal_backup_then_drop(session_id: &str, now: f64) {
+        assert!(matches!(
+            ram_handle(AccessRequest::SealMcpMandate {
+                session_id: session_id.into(),
+                mandate_id: "m-bd".into(),
+                asset_id: "asset-1".into(),
+                contract_json: backup_then_drop_json(),
+                now_unix: now,
+            }),
+            AccessResponse::McpMandateSealed { .. }
+        ));
+    }
+
+    fn check(session_id: &str, tool: &str, args: serde_json::Value, now: f64) -> AccessResponse {
+        ram_handle(AccessRequest::CheckStepAuthorized {
+            session_id: session_id.into(),
+            tool: tool.into(),
+            arguments_json: args.to_string(),
+            now_unix: now,
+        })
+    }
+
+    fn settle_req(session_id: &str, digest: &str, outcome: &str) -> AccessResponse {
+        ram_handle(AccessRequest::SettleMcpMandateStep {
+            session_id: session_id.into(),
+            call_digest: digest.into(),
+            outcome: outcome.into(),
+            result_json: json!({"ok": true}).to_string(),
+        })
+    }
+
+    fn backup_args() -> serde_json::Value {
+        json!({"db": "lab", "password": "hunter2-secret"})
+    }
+
+    /// The settle verb acts on the step it names: a foreign digest or an
+    /// unknown outcome changes nothing; `not_sent` gives the step back;
+    /// `unknown` interrupts the mission.
+    #[test]
+    fn settle_names_its_step_and_its_outcome() {
+        let session_id = sid();
+        seal_backup_then_drop(&session_id, 5_000.0);
+        let AccessResponse::McpCheckStepAllowed { call_digest, .. } =
+            check(&session_id, "backup", backup_args(), 5_001.0)
+        else {
+            panic!("backup allowed");
+        };
+        assert!(matches!(
+            check(&session_id, "drop", json!({"db": "lab"}), 5_001.0),
+            AccessResponse::McpCheckStepDenied { reason } if reason == "step_inflight"
+        ));
+        assert!(matches!(
+            settle_req(&session_id, &call_digest, "maybe"),
+            AccessResponse::Error(_)
+        ));
+        settle_req(&session_id, "another-call", "unknown");
+        assert!(lock_store()[&session_id].interrupted.is_none());
+
+        settle_req(&session_id, &call_digest, "not_sent");
+        let AccessResponse::McpCheckStepAllowed { call_digest, .. } =
+            check(&session_id, "backup", backup_args(), 5_002.0)
+        else {
+            panic!("never sent: backup allowed again");
+        };
+        settle_req(&session_id, &call_digest, "unknown");
+        assert!(lock_store()[&session_id].interrupted.is_some());
+        for (tool, args) in [("backup", backup_args()), ("drop", json!({"db": "lab"}))] {
+            assert!(matches!(
+                check(&session_id, tool, args, 5_003.0),
+                AccessResponse::McpCheckStepDenied { reason } if reason == "mission_interrupted"
+            ));
+        }
+        lock_store().remove(&session_id);
+    }
+
+    /// Backup and drop asked at the same instant from many threads: one
+    /// allow, and it is the backup.
+    #[test]
+    fn battle_backup_and_drop_race_one_allow_in_order() {
+        let session_id = sid();
+        seal_backup_then_drop(&session_id, 6_000.0);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let session_id = session_id.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let (tool, args) = if i % 2 == 0 {
+                    ("backup", backup_args())
+                } else {
+                    ("drop", json!({"db": "lab"}))
+                };
+                check(&session_id, tool, args, 6_001.0)
+            }));
+        }
+        let allowed: Vec<String> = handles
+            .into_iter()
+            .filter_map(|h| match h.join().unwrap() {
+                AccessResponse::McpCheckStepAllowed { step_id, .. } => Some(step_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(allowed, vec!["1".to_string()]);
+        lock_store().remove(&session_id);
+    }
+
+    /// The row a restart reloads never overwrites a state already in
+    /// memory: a concurrent CheckStep may have advanced it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_never_overwrites_the_state_in_memory() {
+        let pool = test_pool().await;
+        let session_id = sid();
+        handle(
+            Some(&pool),
+            AccessRequest::SealMcpMandate {
+                session_id: session_id.clone(),
+                mandate_id: "m-reload".into(),
+                asset_id: "asset-1".into(),
+                contract_json: backup_then_drop_json(),
+                now_unix: 7_000.0,
+            },
+        )
+        .await;
+        // Memory moves on (step 1 in flight); the row still says "sealed".
+        let _ = check(&session_id, "backup", backup_args(), 7_001.0);
+        assert!(lock_store()[&session_id].inflight.is_some());
+        load_into_ram(&pool, &session_id).await.unwrap();
+        assert!(
+            lock_store()[&session_id].inflight.is_some(),
+            "the older row did not replace the newer state"
+        );
+        lock_store().remove(&session_id);
+        delete_mandate_row(&pool, &session_id).await;
+    }
+
+    /// A settle that reaches a restarted access (empty memory) reloads
+    /// the mission first: the step is settled and the row stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_after_a_restart_reloads_the_mission() {
+        let pool = test_pool().await;
+        let session_id = sid();
+        handle(
+            Some(&pool),
+            AccessRequest::SealMcpMandate {
+                session_id: session_id.clone(),
+                mandate_id: "m-restart".into(),
+                asset_id: "asset-1".into(),
+                contract_json: backup_then_drop_json(),
+                now_unix: 7_000.0,
+            },
+        )
+        .await;
+        let allowed = handle(
+            Some(&pool),
+            AccessRequest::CheckStepAuthorized {
+                session_id: session_id.clone(),
+                tool: "backup".into(),
+                arguments_json: backup_args().to_string(),
+                now_unix: 7_001.0,
+            },
+        )
+        .await;
+        assert!(
+            matches!(allowed, AccessResponse::McpCheckStepAllowed { .. }),
+            "{allowed:?}"
+        );
+        let digest = lock_store()[&session_id].inflight.clone().unwrap().1;
+        lock_store().remove(&session_id); // restart
+
+        handle(
+            Some(&pool),
+            AccessRequest::SettleMcpMandateStep {
+                session_id: session_id.clone(),
+                call_digest: digest,
+                outcome: "committed".into(),
+                result_json: json!({"ok": true}).to_string(),
+            },
+        )
+        .await;
+        assert!(
+            mandate_row_exists(&pool, &session_id).await,
+            "the row stays"
+        );
+        let state = lock_store()[&session_id].clone();
+        assert!(state.inflight.is_none(), "the step is settled");
+        assert!(state.steps.iter().any(|s| s.consumed));
+        lock_store().remove(&session_id);
+        delete_mandate_row(&pool, &session_id).await;
+    }
+
+    /// The stored contract is for display: its secrets are masked, while
+    /// the digests that CheckStep compares still bind the real arguments.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stored_contract_hides_secrets() {
+        let pool = test_pool().await;
+        let session_id = sid();
+        handle(
+            Some(&pool),
+            AccessRequest::SealMcpMandate {
+                session_id: session_id.clone(),
+                mandate_id: "m-secret".into(),
+                asset_id: "asset-1".into(),
+                contract_json: backup_then_drop_json(),
+                now_unix: 8_000.0,
+            },
+        )
+        .await;
+        let mut conn = pool.get().await.unwrap();
+        let state: serde_json::Value = mcp_mandates::table
+            .filter(mcp_mandates::session_id.eq(&session_id))
+            .select(mcp_mandates::state)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert!(!state.to_string().contains("hunter2-secret"), "{state}");
+        lock_store().remove(&session_id);
+        load_into_ram(&pool, &session_id).await.unwrap();
+        assert!(
+            matches!(
+                check(&session_id, "backup", backup_args(), 8_001.0),
+                AccessResponse::McpCheckStepAllowed { .. }
+            ),
+            "the reloaded mission still checks the real arguments"
+        );
+        lock_store().remove(&session_id);
+        delete_mandate_row(&pool, &session_id).await;
+    }
+
+    /// The periodic sweep runs by itself once started (boot starts it with
+    /// a one-minute period).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_periodic_sweep_runs_on_its_own() {
+        let pool = test_pool().await;
+        let old = sid();
+        handle(
+            Some(&pool),
+            AccessRequest::SealMcpMandate {
+                session_id: old.clone(),
+                mandate_id: "m-periodic".into(),
+                asset_id: "asset-1".into(),
+                contract_json: contract_json(),
+                // Sealed at 0.0 and swept one second past its expiry (see
+                // `the_sweep_removes_expired_missions_only`).
+                now_unix: 0.0,
+            },
+        )
+        .await;
+        spawn_expiry_sweep(&tokio::runtime::Handle::current(), pool.clone()).abort();
+        let task = spawn_expiry_sweep_every(
+            &tokio::runtime::Handle::current(),
+            pool.clone(),
+            std::time::Duration::from_millis(50),
+            just_past_the_first_expiry,
+        );
+        let mut gone = false;
+        for _ in 0..100 {
+            if !mandate_row_exists(&pool, &old).await {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        task.abort();
+        assert!(gone, "the periodic sweep removed the expired mission");
+        assert!(!lock_store().contains_key(&old));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_of_a_missing_row_loads_nothing() {
+        let pool = test_pool().await;
+        let ghost = sid();
+        load_into_ram(&pool, &ghost).await.unwrap();
+        assert!(!lock_store().contains_key(&ghost));
+    }
+
+    #[test]
+    fn every_mandate_verb_names_its_session() {
+        let s = || "sess-x".to_string();
+        for req in [
+            AccessRequest::CommitMcpMandateStep {
+                session_id: s(),
+                result_json: "{}".into(),
+            },
+            AccessRequest::RollbackMcpMandateStep { session_id: s() },
+            AccessRequest::ClearMcpMandate { session_id: s() },
+            AccessRequest::SettleMcpMandateStep {
+                session_id: s(),
+                call_digest: "d".into(),
+                outcome: "unknown".into(),
+                result_json: String::new(),
+            },
+        ] {
+            assert!(is_mandate_request(&req));
+            assert_eq!(session_id_of(&req), Some("sess-x"));
+        }
+        let other = AccessRequest::PruneMcpRuleTools {
+            asset_group_ids: None,
+        };
+        assert!(!is_mandate_request(&other));
+        assert_eq!(session_id_of(&other), None);
+        assert_eq!(redacted_contract("not json"), "{}");
+    }
+
+    async fn stored_mandate_id(pool: &DbPool, sid: &str) -> Option<String> {
+        let mut conn = pool.get().await.unwrap();
+        mcp_mandates::table
+            .filter(mcp_mandates::session_id.eq(sid))
+            .select(mcp_mandates::mandate_id)
+            .first::<String>(&mut conn)
+            .await
+            .optional()
+            .unwrap()
+    }
+
+    /// Many requests of one visit change the mission and persist it at
+    /// once: the row always ends with the state in memory, never with an
+    /// older snapshot written last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_concurrent_syncs_never_leave_an_older_state() {
+        let pool = crate::db::create_pool_sandboxed(&test_db_url(), 4).expect("pool");
+        for _ in 0..5 {
+            let session_id = sid();
+            seal_backup_then_drop(&session_id, Utc::now().timestamp() as f64);
+            let mut joins = Vec::new();
+            for i in 0..40 {
+                let (pool, session_id) = (pool.clone(), session_id.clone());
+                joins.push(tokio::spawn(async move {
+                    if let Some(m) = lock_store().get_mut(&session_id) {
+                        m.mandate_id = format!("m-{i:03}");
+                    }
+                    tokio::task::yield_now().await;
+                    sync_db(&pool, &session_id).await.unwrap();
+                }));
+            }
+            for j in joins {
+                j.await.unwrap();
+            }
+            let in_memory = lock_store()[&session_id].mandate_id.clone();
+            assert_eq!(
+                stored_mandate_id(&pool, &session_id).await.as_deref(),
+                Some(in_memory.as_str()),
+                "the row holds the latest state"
+            );
+            lock_store().remove(&session_id);
+            delete_mandate_row(&pool, &session_id).await;
+        }
+    }
+
+    async fn stored_version(pool: &DbPool, sid: &str) -> Option<i64> {
+        let mut conn = pool.get().await.unwrap();
+        mcp_mandates::table
+            .filter(mcp_mandates::session_id.eq(sid))
+            .select(mcp_mandates::version)
+            .first::<i64>(&mut conn)
+            .await
+            .optional()
+            .unwrap()
+    }
+
+    /// A write of an older snapshot that reaches the table after a newer
+    /// one changes nothing: S2 then S1 keeps S2; a removal of an older
+    /// version leaves a newer row too. A restart reloads S2, and the next
+    /// version goes above it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_snapshot_written_last_keeps_the_newer_one() {
+        let pool = test_pool().await;
+        let session_id = sid();
+        seal_backup_then_drop(&session_id, Utc::now().timestamp() as f64);
+        let mut s1 = lock_store()[&session_id].clone();
+        s1.mandate_id = "m-s1".into();
+        let mut s2 = s1.clone();
+        s2.mandate_id = "m-s2".into();
+        let (v1, v2) = (next_version(), next_version());
+        assert!(v1 < v2);
+        let mut conn = pool.get().await.unwrap();
+        persist(&mut conn, &session_id, Some(s2), v2).await.unwrap();
+        persist(&mut conn, &session_id, Some(s1.clone()), v1)
+            .await
+            .unwrap();
+        persist(&mut conn, &session_id, None, v1).await.unwrap();
+        drop(conn);
+        assert_eq!(
+            stored_mandate_id(&pool, &session_id).await.as_deref(),
+            Some("m-s2")
+        );
+        assert_eq!(stored_version(&pool, &session_id).await, Some(v2));
+        // The same version again changes nothing either.
+        let mut conn = pool.get().await.unwrap();
+        persist(&mut conn, &session_id, Some(s1), v2).await.unwrap();
+        drop(conn);
+        assert_eq!(
+            stored_mandate_id(&pool, &session_id).await.as_deref(),
+            Some("m-s2")
+        );
+        // Restart: the reload is S2 and later versions are above it.
+        lock_store().remove(&session_id);
+        load_into_ram(&pool, &session_id).await.unwrap();
+        assert_eq!(lock_store()[&session_id].mandate_id, "m-s2");
+        assert!(next_version() > v2);
+        // A removal at a newer version deletes the row.
+        sync_db(&pool, &session_id).await.unwrap();
+        lock_store().remove(&session_id);
+        sync_db(&pool, &session_id).await.unwrap();
+        assert!(!mandate_row_exists(&pool, &session_id).await);
+    }
+
+    #[test]
+    fn versions_only_grow() {
+        let mut last = next_version();
+        for _ in 0..1000 {
+            let v = next_version();
+            assert!(v > last);
+            last = v;
+        }
+        note_version(last + 1_000_000_000);
+        assert!(next_version() > last + 1_000_000_000);
+    }
+
+    /// The sweep removes expired missions from memory and from the table,
+    /// and leaves live ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sweep_removes_expired_missions_only() {
+        let pool = test_pool().await;
+        let (old, live) = (sid(), sid());
+        // The store is shared with the tests running alongside, which seal
+        // at fixed times from 1.0 on. "old" is sealed at 0.0 and swept one
+        // second past its own expiry: no other test's mission (sealed at
+        // 1.0 or later, same TTL) is expired then, so none vanishes.
+        for (session_id, now) in [(&old, 0.0), (&live, Utc::now().timestamp() as f64)] {
+            handle(
+                Some(&pool),
+                AccessRequest::SealMcpMandate {
+                    session_id: session_id.clone(),
+                    mandate_id: format!("m-{session_id}"),
+                    asset_id: "asset-1".into(),
+                    contract_json: contract_json(),
+                    now_unix: now,
+                },
+            )
+            .await;
+        }
+        // The periodic sweep test (and other runs on the same database)
+        // may remove "old" first: what counts is that it is gone.
+        sweep_expired(&pool, just_past_the_first_expiry())
+            .await
+            .unwrap();
+        assert!(!lock_store().contains_key(&old));
+        assert!(!mandate_row_exists(&pool, &old).await);
+        assert!(lock_store().contains_key(&live));
+        assert!(mandate_row_exists(&pool, &live).await);
+        lock_store().remove(&live);
+        delete_mandate_row(&pool, &live).await;
     }
 }
 
