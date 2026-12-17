@@ -11,7 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-shared = { workspace = true, features = ["json-redact", "access-guard", "session-token", "tls-pin"] }
+shared = { workspace = true, features = ["json-redact", "json-schema", "access-guard", "session-token", "tls-pin", "vault-bound"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "io-util", "time"] }
 libc.workspace = true
 hex = "0.4"
@@ -20,6 +20,7 @@ tower = "0.5"
 serde = { workspace = true }
 serde_json = { workspace = true }
 secrecy.workspace = true
+zeroize.workspace = true
 blake3 = { workspace = true }
 uuid = { version = "1.11", features = ["v4"] }
 tracing = { workspace = true }
@@ -28,13 +29,15 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 tokio-rustls = "0.26"
 base64 = "0.22"
+ed25519-dalek = "2.1"
 hyper = { version = "1.8", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "service"] }
 http-body-util = "0.1"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-shared = { workspace = true, features = ["test-seams", "json-redact", "access-guard", "session-token", "tls-pin"] }
+shared = { workspace = true, features = ["test-seams", "json-redact", "json-schema", "access-guard", "session-token", "tls-pin", "vault-bound"] }
 proptest = "1"
 tokio = { workspace = true, features = ["test-util"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

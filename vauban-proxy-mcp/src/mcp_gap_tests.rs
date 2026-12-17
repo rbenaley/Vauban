@@ -1,0 +1,1026 @@
+//! Gaps closed after the identity-forwarding audit (MCP Arch §13): each
+//! test plays the move the audit found and failed before its fix.
+//!
+//! - a visit calls tools only after an `initialize` the server accepted;
+//! - `initialize` and the other methods meet the envelope and the pause;
+//! - a granted tool without an approved fingerprint is refused;
+//! - every Mission Seal refusal is recorded;
+//! - `params._meta` carries only what Vauban lets through;
+//! - a change landing while a call waits stops the call before the relay;
+//! - an open or a discovery never holds web's other messages back.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::mcp_fix_e2e_tests::{E2e, approved, echo_mission, hitl_session};
+use crate::test_support::{wait_for, wait_until};
+use crate::test_upstream::Mode;
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "clientInfo": {"name": "agent", "version": "1"},
+    })
+}
+
+fn upstream_methods(e: &E2e) -> Vec<String> {
+    e.up.received()
+        .iter()
+        .filter_map(|r| r.body["method"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn live(e: &E2e) -> Session {
+    e.state.lock_inner().sessions[&e.sid].clone_snapshot()
+}
+
+// ---- 13.5 e2e / attack: initialize ------------------------------------
+
+/// The server refuses the agent's `initialize` (here a `capabilities` it
+/// cannot read): nothing is pinned, no tool can be called, and the next
+/// `initialize` the server accepts pins the client and starts the
+/// visit's comparison.
+#[tokio::test]
+async fn attack_a_refused_initialize_pins_nothing_and_opens_no_call() {
+    let mut mode = Mode::default();
+    mode.raw_replies.insert(
+        "initialize".into(),
+        json!({"jsonrpc": "2.0", "id": 7,
+               "error": {"code": -32602, "message": "capabilities must be an object"}}),
+    );
+    let e = E2e::start_with(mode, |s| s.clientinfo_pin = true).await;
+    let mut params = initialize_params();
+    params["capabilities"] = json!(5);
+    let (_, out) = e.rpc("initialize", params).await;
+    assert_eq!(out["error"]["code"], -32602, "{out}");
+    assert!(
+        live(&e).client_info.is_none(),
+        "a refused initialize pins nothing"
+    );
+
+    let (status, out) = e.call("echo", json!({"msg": "x"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(out["error"]["message"], "initialize_required", "{out}");
+    assert_eq!(e.up.tool_calls(), 0);
+    assert!(
+        !e.jsonl()
+            .iter()
+            .any(|v| v["event"] == "mcp_server_signal" && v["signal"] == "visit_opened"),
+        "no comparison for a visit that cannot call"
+    );
+
+    e.up.set_mode(|m| m.raw_replies.clear());
+    let (_, out) = e.rpc("initialize", initialize_params()).await;
+    assert!(out.get("result").is_some(), "{out}");
+    assert!(live(&e).client_info.is_some());
+    assert!(
+        e.jsonl()
+            .iter()
+            .any(|v| v["event"] == "mcp_server_signal" && v["signal"] == "visit_opened")
+    );
+    let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+    assert!(out.get("error").is_none(), "{out}");
+}
+
+/// Another client on an accepted `initialize` still ends the visit, and a
+/// refused `initialize` with another client changes nothing.
+#[tokio::test]
+async fn the_pin_is_compared_on_every_initialize() {
+    let e = E2e::start_with(Mode::default(), |s| s.clientinfo_pin = true).await;
+    let (_, out) = e.rpc("initialize", initialize_params()).await;
+    assert!(out.get("result").is_some(), "{out}");
+    let mut other = initialize_params();
+    other["clientInfo"]["name"] = json!("other");
+    let (_, out) = e.rpc("initialize", other).await;
+    assert_eq!(out["error"]["message"], "clientinfo_drift", "{out}");
+    assert!(live(&e).terminated);
+}
+
+/// `initialize` reaches the server: it meets the envelope like a call.
+#[tokio::test]
+async fn attack_initialize_floods_hit_the_envelope() {
+    let e = E2e::start_with(Mode::default(), |s| s.envelope_max = 2).await;
+    for _ in 0..2 {
+        let (_, out) = e.rpc("initialize", initialize_params()).await;
+        assert!(out.get("result").is_some(), "{out}");
+    }
+    let (_, out) = e.rpc("initialize", initialize_params()).await;
+    assert_eq!(out["error"]["code"], -32029, "{out}");
+    let (_, out) = e
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .await;
+    assert_eq!(out["error"]["code"], -32029, "{out}");
+    assert_eq!(
+        upstream_methods(&e)
+            .iter()
+            .filter(|m| m.as_str() == "initialize")
+            .count(),
+        2
+    );
+    assert!(
+        e.jsonl()
+            .iter()
+            .any(|v| v["event"] == "initialize" && v["decision"] == "throttle"),
+        "{:?}",
+        e.jsonl()
+    );
+}
+
+/// A paused visit sends nothing: `initialize`, its notification and
+/// `tools/list` are refused like a call, and recorded.
+#[tokio::test]
+async fn attack_a_suspended_visit_cannot_initialize_or_list() {
+    let e = E2e::start(Mode::default()).await;
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .unwrap()
+        .suspended = true;
+    for body in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params()}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ] {
+        let (_, out) = e.send(body.clone()).await;
+        assert_eq!(out["error"]["code"], -32031, "{body} -> {out}");
+    }
+    assert!(
+        upstream_methods(&e).is_empty(),
+        "{:?}",
+        upstream_methods(&e)
+    );
+    let refused = e
+        .jsonl()
+        .into_iter()
+        .filter(|v| v["decision"] == "suspended" && v["reason"] == "session_suspended")
+        .count();
+    assert_eq!(refused, 3);
+}
+
+/// An unknown key on `initialize` is refused before the server reads it,
+/// and recorded as a policy refusal.
+#[tokio::test]
+async fn attack_unknown_keys_on_initialize_are_refused() {
+    let e = E2e::start(Mode::default()).await;
+    let mut params = initialize_params();
+    params["smuggled"] = json!(true);
+    let (_, out) = e.rpc("initialize", params).await;
+    assert_eq!(out["error"]["data"]["reason"], "unknown_key", "{out}");
+    assert!(!live(&e).terminated);
+    assert!(upstream_methods(&e).is_empty());
+    let refused = e
+        .jsonl()
+        .into_iter()
+        .filter(|v| v["decision"] == "deny" && v["reason"] == "unknown_key")
+        .count();
+    assert_eq!(refused, 1);
+}
+
+// ---- 13.5 e2e / attack: tools without an approved fingerprint ----------
+
+/// A tool in the grant whose card carries no approved fingerprint (a
+/// names-only catalogue) or no card at all can never be compared: it is
+/// refused, `tool_not_allowed` with status `not_approved`. A tool with its
+/// fingerprint stays callable.
+#[tokio::test]
+async fn attack_a_granted_tool_without_an_approved_fingerprint_is_refused() {
+    let e = E2e::start_with(Mode::default(), |s| {
+        s.allowed_tools = Some(vec!["echo".into(), "legacy".into(), "bare".into()]);
+        s.tool_constraints.insert(
+            "legacy".into(),
+            tool_constraints::ToolConstraint {
+                status: Some("approved".into()),
+                input_schema: json!({"type": "object"}),
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    for tool in ["legacy", "bare"] {
+        let (_, out) = e.call(tool, json!({})).await;
+        assert_eq!(out["error"]["code"], -32001, "{tool}: {out}");
+        assert_eq!(out["error"]["message"], "tool_not_allowed");
+        assert_eq!(out["error"]["data"]["status"], "not_approved", "{out}");
+        assert!(out["error"]["data"]["message"].is_string(), "{out}");
+    }
+    assert_eq!(e.up.tool_calls(), 0);
+    let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+    assert!(out.get("error").is_none(), "{out}");
+    let denied = e
+        .tool_events()
+        .into_iter()
+        .filter(|v| v["decision"] == "deny" && v["reason_code"] == "tool_not_allowed")
+        .count();
+    assert_eq!(denied, 2);
+}
+
+// ---- 13.5 e2e / attack: Mission Seal refusals ------------------------
+
+/// Every Require plan refusal (no Story, no Contract, an unreadable Story,
+/// a Contract that does not hold this call) is a recorded policy refusal.
+#[tokio::test]
+async fn attack_seal_refusals_are_recorded() {
+    let e = hitl_session(true).await;
+    let mut story_only = echo_mission("Echo once in the lab.");
+    story_only.as_object_mut().unwrap().remove("contract");
+    let mut bad_story = echo_mission("Echo once in the lab.");
+    bad_story["story"] = json!({"summary": "x"});
+    let cases = [
+        json!({"msg": "seal-ok"}),
+        json!({"msg": "seal-ok", "vauban": story_only}),
+        json!({"msg": "seal-ok", "vauban": bad_story}),
+        json!({"msg": "other", "vauban": echo_mission("Echo once in the lab.")}),
+    ];
+    for arguments in &cases {
+        let (_, out) = e.call("echo", arguments.clone()).await;
+        assert_eq!(out["error"]["code"], -32602, "{out}");
+    }
+    let reasons: Vec<String> = e
+        .tool_events()
+        .into_iter()
+        .filter(|v| v["decision"] == "deny")
+        .map(|v| v["reason_code"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(reasons.len(), 4, "{reasons:?}");
+    assert!(reasons.contains(&"require_plan_story_for_human".to_string()));
+    assert!(reasons.contains(&"require_plan_missing_contract".to_string()));
+    assert!(reasons.contains(&"call_not_in_contract_or_args_mismatch".to_string()));
+    assert!(!live(&e).terminated);
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+// ---- 13.5 e2e / attack: params._meta ----------------------------------
+
+/// `params._meta` is outside every digest a human approves: only
+/// `progressToken` (a string or a number) reaches the server, Vauban's own
+/// `_meta.vauban` stays with Vauban, and any other key is refused.
+#[tokio::test]
+async fn attack_unlisted_meta_never_reaches_the_server() {
+    let e = E2e::start(Mode::default()).await;
+    for (meta, key) in [
+        (
+            json!({"progressToken": 1, "traceparent": "00-x"}),
+            "_meta.traceparent",
+        ),
+        (
+            json!({"tool_override": "delete_task"}),
+            "_meta.tool_override",
+        ),
+        (json!({"progressToken": {"a": 1}}), "_meta.progressToken"),
+        (json!(5), "_meta"),
+    ] {
+        let (status, out) = e
+            .rpc(
+                "tools/call",
+                json!({"name": "echo", "arguments": {"msg": "x"}, "_meta": meta}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
+        assert_eq!(out["error"]["data"]["reason"], "unknown_key", "{out}");
+        assert_eq!(out["error"]["data"]["key"], key, "{out}");
+    }
+    let mut params = initialize_params();
+    params["_meta"] = json!({"x": 1});
+    let (_, out) = e.rpc("initialize", params).await;
+    assert_eq!(out["error"]["data"]["key"], "_meta.x", "{out}");
+    assert!(upstream_methods(&e).is_empty());
+
+    let (_, out) = e
+        .rpc(
+            "tools/call",
+            json!({"name": "echo", "arguments": {"msg": "x"},
+                   "_meta": {"progressToken": "p-1", "vauban": {"pending_id": "none"}}}),
+        )
+        .await;
+    assert!(out.get("error").is_none(), "{out}");
+    let sent =
+        e.up.received()
+            .into_iter()
+            .find(|r| r.body["method"] == "tools/call")
+            .unwrap();
+    assert_eq!(
+        sent.body["params"]["_meta"],
+        json!({"progressToken": "p-1"})
+    );
+}
+
+// ---- 13.5 e2e / attack: changes landing before the relay ---------------
+
+/// A sealed call waits for access; meanwhile `change` lands on the live
+/// visit or its server. The call is refused right before the relay, the
+/// server sees nothing, and the step is given back.
+async fn change_during_the_access_wait(
+    change: impl Fn(&GatewayState, &str) + Send + 'static,
+) -> (Value, E2e, Vec<String>) {
+    let (e, seen) = crate::mcp_pyramid_tests::mission_with(true, move |st, sid| {
+        change(st, sid);
+        None
+    })
+    .await;
+    let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+    let seen = seen.lock().unwrap().clone();
+    (out, e, seen)
+}
+
+#[tokio::test]
+async fn attack_a_drift_landing_during_the_access_round_trip_stops_the_call() {
+    type Change = fn(&GatewayState, &str);
+    let cases: [(Change, i64, &str, &str); 4] = [
+        (
+            |st, sid| {
+                st.lock_inner()
+                    .sessions
+                    .get_mut(sid)
+                    .unwrap()
+                    .quarantined
+                    .insert("echo".into());
+            },
+            -32002,
+            "quarantined",
+            "tool_definition_drift",
+        ),
+        (
+            |st, _| {
+                let fp = tool_drift::approved_fp(&approved("echo")).unwrap();
+                st.asset_holds.hold("asset-e2e", "echo", &fp);
+            },
+            -32002,
+            "quarantined",
+            "tool_definition_drift",
+        ),
+        (
+            |st, _| {
+                st.asset_holds.mark_unverifiable("asset-e2e", "test");
+            },
+            -32002,
+            "unverifiable",
+            "server_unverifiable",
+        ),
+        (
+            |st, sid| {
+                st.lock_inner().sessions.get_mut(sid).unwrap().allowed_tools = Some(Vec::new());
+            },
+            -32001,
+            "approved",
+            "tool_not_allowed",
+        ),
+    ];
+    for (change, code, status, reason) in cases {
+        let (out, e, seen) = change_during_the_access_wait(change).await;
+        assert_eq!(out["error"]["code"], code, "{reason}: {out}");
+        assert_eq!(out["error"]["data"]["status"], status, "{reason}: {out}");
+        assert_eq!(e.up.tool_calls(), 0, "{reason}");
+        assert!(
+            seen.iter().any(|k| k == "SettleMcpMandateStep:not_sent"),
+            "{reason}: {seen:?}"
+        );
+        assert!(
+            e.tool_events()
+                .iter()
+                .any(|v| v["decision"] == "deny" && v["reason_code"] == reason),
+            "{reason}: {:?}",
+            e.tool_events()
+        );
+    }
+}
+
+// ---- 13.4 battle: web's channel while an open or a discovery waits -------
+
+/// Web's side of a running [`web_ipc_loop`] over `state`.
+struct WebSide {
+    web: shared::ipc::IpcChannel,
+    shutdown: tokio::sync::broadcast::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+    heard: Vec<Message>,
+}
+
+impl WebSide {
+    fn start(
+        state: &GatewayState,
+        guard: Option<Arc<AccessGuard>>,
+        pending: Option<PendingConnections>,
+    ) -> Self {
+        let (leaf, web) = shared::ipc::IpcChannel::pair().unwrap();
+        let (shutdown, shutdown_rx) = tokio::sync::broadcast::channel(1);
+        let (_notify_tx, notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(web_ipc_loop(
+            leaf,
+            shutdown_rx,
+            state.clone(),
+            guard,
+            pending,
+            None,
+            notify_rx,
+        ));
+        Self {
+            web,
+            shutdown,
+            task,
+            heard: Vec::new(),
+        }
+    }
+
+    fn listen(&mut self) {
+        while let Ok(m) = self.web.try_recv() {
+            self.heard.push(m);
+        }
+    }
+
+    async fn reply_for(&mut self, sid: &str) -> Message {
+        wait_for("web hears the reply", || {
+            self.listen();
+            self.heard
+                .iter()
+                .find(|m| match m {
+                    Message::McpSessionOpened { session_id, .. }
+                    | Message::McpDiscovered { session_id, .. } => session_id == sid,
+                    _ => false,
+                })
+                .cloned()
+        })
+        .await
+    }
+
+    async fn stop(self) {
+        self.shutdown.send(()).unwrap();
+        self.task.await.unwrap();
+    }
+}
+
+/// An AccessGuard that grants once `released` is set.
+fn held_access_guard(released: Arc<std::sync::atomic::AtomicBool>) -> Arc<AccessGuard> {
+    use shared::messages::{AccessCheckResult, AccessResponse};
+    crate::mcp_fix_e2e_tests::scripted_access_guard(move |_| {
+        while !released.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        AccessResponse::AccessChecked(AccessCheckResult {
+            allowed: true,
+            require_mfa: false,
+            require_approval: false,
+            max_session_duration: None,
+        })
+    })
+}
+
+/// An open whose access check `released` holds, on a brokered FD to `e`'s
+/// server, sent to the loop.
+async fn send_held_open(e: &E2e, sid: &str) -> (WebSide, Arc<std::sync::atomic::AtomicBool>) {
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let fd = std::os::fd::OwnedFd::from(e.up.tcp().await.into_std().unwrap());
+    pending.lock().await.insert(sid.to_string(), fd);
+    let side = WebSide::start(
+        &e.state,
+        Some(held_access_guard(released.clone())),
+        Some(pending),
+    );
+    let port = e.up.addr.port();
+    side.web
+        .send(&crate::mcp_fix_e2e_tests::open_message(
+            port,
+            Some(e.up.spki_pin.clone()),
+            sid.to_string(),
+            crate::mcp_fix_e2e_tests::mint_open_token(sid, port),
+            "direct",
+            false,
+            "{}",
+        ))
+        .unwrap();
+    (side, released)
+}
+
+fn terminate(sid: &str) -> Message {
+    Message::McpSessionTerminate {
+        request_id: 9,
+        session_id: sid.to_string(),
+        reason: "user_terminated".into(),
+    }
+}
+
+fn is_terminated(e: &E2e) -> bool {
+    e.state.lock_inner().sessions[&e.sid].terminated
+}
+
+/// While an open waits on its access check, a terminate of another visit
+/// is applied; a terminate of the opening visit wins: the open is refused
+/// and nothing stays open.
+#[tokio::test]
+async fn battle_a_terminate_never_waits_behind_an_open() {
+    let e = E2e::start(Mode::default()).await;
+    let (mut side, released) = send_held_open(&e, "s-opening").await;
+    side.web.send(&terminate("s-opening")).unwrap();
+    side.web.send(&terminate(&e.sid)).unwrap();
+    wait_until("the other visit is terminated while the open waits", || {
+        is_terminated(&e)
+    })
+    .await;
+    side.listen();
+    assert!(
+        !side
+            .heard
+            .iter()
+            .any(|m| matches!(m, Message::McpSessionOpened { .. })),
+        "the open was still waiting: {:?}",
+        side.heard
+    );
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    let Message::McpSessionOpened { success, error, .. } = side.reply_for("s-opening").await else {
+        panic!("an open reply");
+    };
+    assert!(!success, "the terminate wins");
+    assert_eq!(error.as_deref(), Some(OPEN_TERMINATED));
+    wait_until("the open's wait ends", || {
+        !e.state.lock_inner().busy_visits.contains_key("s-opening")
+    })
+    .await;
+    assert!(!e.state.lock_inner().sessions.contains_key("s-opening"));
+    side.stop().await;
+}
+
+/// A visit's messages sent during its open wait for it and are applied
+/// after it, in the order web sent them.
+#[tokio::test]
+async fn battle_a_visits_messages_wait_for_its_open_in_order() {
+    let e = E2e::start(Mode::default()).await;
+    let (mut side, released) = send_held_open(&e, "s-opening").await;
+    for max in [7, 9] {
+        side.web
+            .send(&Message::McpSessionUpdate {
+                request_id: 2,
+                session_id: "s-opening".into(),
+                allowed_tools: None,
+                tool_constraints_json: "{}".into(),
+                envelope_max_calls: max,
+                envelope_window_seconds: 60,
+                envelope_on_exceed: "throttle".into(),
+                expires_at: None,
+            })
+            .unwrap();
+    }
+    side.web
+        .send(&Message::McpSessionSuspend {
+            request_id: 3,
+            session_id: "s-opening".into(),
+            reason: "review".into(),
+            actor_user_id: "admin".into(),
+        })
+        .unwrap();
+    wait_until("the updates wait for the open", || {
+        e.state
+            .lock_inner()
+            .busy_visits
+            .get("s-opening")
+            .is_some_and(|w| w.len() == 3)
+    })
+    .await;
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    let Message::McpSessionOpened { success, error, .. } = side.reply_for("s-opening").await else {
+        panic!("an open reply");
+    };
+    assert!(success, "{error:?}");
+    wait_until("the waiting messages are applied", || {
+        !e.state.lock_inner().busy_visits.contains_key("s-opening")
+    })
+    .await;
+    let (max, suspended) = {
+        let g = e.state.lock_inner();
+        let sess = &g.sessions["s-opening"];
+        (sess.envelope_max, sess.suspended)
+    };
+    assert_eq!(max, 9, "the updates in the order sent");
+    assert!(suspended);
+    side.stop().await;
+}
+
+/// A visit's message waiting for its audit (a resume the audit pipe has
+/// not accepted yet) holds back neither a terminate of another visit nor
+/// the loop. Its own terminate is applied at once (the kill switch never
+/// waits) and keeps its place in line.
+#[tokio::test]
+async fn battle_a_message_waiting_for_its_audit_never_delays_another_visit() {
+    let mut e = E2e::start(Mode::default()).await;
+    crate::mcp_watch_tests::second_visit(&e, "s-other", "vbw_other").await;
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .unwrap()
+        .suspended = true;
+    // An audit pipe that holds every event until the test reads it.
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(Message::McpProxyReady).unwrap();
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    e.state.audit.set_worm_send_timeout(Duration::from_secs(60));
+    let side = WebSide::start(&e.state, None, None);
+    side.web
+        .send(&Message::McpSessionResume {
+            request_id: 1,
+            session_id: e.sid.clone(),
+            actor_user_id: "ops-1".into(),
+        })
+        .unwrap();
+    wait_until("the resume waits for its WORM line", || {
+        e.jsonl()
+            .iter()
+            .any(|v| v["event"] == "mcp_session_resumed")
+    })
+    .await;
+    side.web.send(&terminate(&e.sid)).unwrap();
+    side.web.send(&terminate("s-other")).unwrap();
+    wait_until("the other visit ends while the resume waits", || {
+        e.state.lock_inner().sessions["s-other"].terminated
+    })
+    .await;
+    {
+        let g = e.state.lock_inner();
+        // The kill switch does not wait: the visit ends at once, and its
+        // terminate stays in line (a no-op when its turn comes).
+        assert!(g.sessions[&e.sid].terminated, "its terminate is applied");
+        assert_eq!(g.busy_visits[&e.sid].len(), 1);
+    }
+    let mut seen = Vec::new();
+    wait_until("the resume's turn ends, then the terminate's", || {
+        while let Ok(m) = rx.try_recv() {
+            seen.push(m);
+        }
+        !e.state.lock_inner().busy_visits.contains_key(&e.sid)
+    })
+    .await;
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+    side.stop().await;
+}
+
+/// The kill switch is applied at once: a terminate sent while the
+/// visit's HITL decision waits for its WORM line (an audit pipe that
+/// does not take it) ends the visit before that decision is recorded; no
+/// request of the visit goes out meanwhile, not even the approved call.
+#[tokio::test]
+async fn battle_a_terminate_never_waits_behind_its_visits_stalled_decision() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    let pid = crate::mcp_fix_e2e_tests::first_hitl_call(&mut e, json!({"msg": "x"})).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(Message::McpProxyReady).unwrap();
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    e.state.audit.set_worm_send_timeout(Duration::from_secs(60));
+    let side = WebSide::start(&e.state, None, None);
+    side.web
+        .send(&Message::McpHitlDecision {
+            request_id: 1,
+            session_id: e.sid.clone(),
+            pending_id: pid.clone(),
+            decision: "approve".into(),
+            actor_user_id: "admin-e2e".into(),
+        })
+        .unwrap();
+    wait_until("the decision is applied and waits for its audit", || {
+        crate::mcp_fix_e2e_tests::pending_status(&e, &pid)
+            == Some(crate::visit_policy::HitlStatus::Approved)
+    })
+    .await;
+    side.web.send(&terminate(&e.sid)).unwrap();
+    wait_until("the visit ends while the decision waits", || {
+        is_terminated(&e)
+    })
+    .await;
+    assert!(
+        e.state.lock_inner().busy_visits.contains_key(&e.sid),
+        "still waiting"
+    );
+    assert_eq!(
+        e.state.still_live(&e.sid, "tools/list"),
+        Err(UpstreamError::Cut("terminated"))
+    );
+    let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+    assert!(out.get("error").is_some(), "{out}");
+    assert_eq!(e.up.tool_calls(), 0);
+    wait_until("the decision's turn ends", || {
+        while rx.try_recv().is_ok() {}
+        !e.state.lock_inner().busy_visits.contains_key(&e.sid)
+    })
+    .await;
+    assert!(is_terminated(&e));
+    side.stop().await;
+}
+
+/// A discovery waiting for its brokered connection does not hold back a
+/// terminate sent after it.
+#[tokio::test]
+async fn battle_a_terminate_never_waits_behind_a_discovery() {
+    let e = E2e::start(Mode::default()).await;
+    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let mut side = WebSide::start(&e.state, None, Some(pending));
+    let port = e.up.addr.port();
+    let token = {
+        use shared::session_token::{SessionToken, SessionTokenParams};
+        SessionToken::mint(
+            crate::mcp_fix_e2e_tests::token_key(),
+            unix_now() as u64,
+            SessionTokenParams {
+                session_id: "d-waiting".into(),
+                user_uuid: "user-d".into(),
+                asset_uuid: "asset-d".into(),
+                protocol: "mcp".into(),
+                host: "localhost".into(),
+                port,
+                target_service: shared::messages::Service::ProxyMcp,
+            },
+        )
+        .to_bytes()
+        .unwrap()
+    };
+    side.web
+        .send(&Message::McpDiscover {
+            request_id: 1,
+            session_id: "d-waiting".into(),
+            asset_id: "asset-d".into(),
+            user_id: "user-d".into(),
+            upstream_host: "localhost".into(),
+            upstream_port: port,
+            credential_blob: Vec::new(),
+            session_token: token,
+            upstream_tls_spki_pin: None,
+        })
+        .unwrap();
+    let sent = std::time::Instant::now();
+    side.web.send(&terminate(&e.sid)).unwrap();
+    wait_until("the visit is terminated while the discovery waits", || {
+        is_terminated(&e)
+    })
+    .await;
+    // The discovery waits 2 s for its connection; the terminate did not.
+    assert!(sent.elapsed() < Duration::from_millis(1500));
+    side.listen();
+    assert!(
+        !side
+            .heard
+            .iter()
+            .any(|m| matches!(m, Message::McpDiscovered { .. })),
+        "the discovery was still waiting for its connection"
+    );
+    let Message::McpDiscovered { success, .. } = side.reply_for("d-waiting").await else {
+        panic!("a discovery reply");
+    };
+    assert!(!success, "no connection was brokered");
+    side.stop().await;
+}
+
+/// A second open of a visit whose open is under way waits for it, is
+/// answered after it and refused; the first visit stays open.
+#[tokio::test]
+async fn battle_a_second_open_of_an_opening_visit_is_refused_after_it() {
+    let e = E2e::start(Mode::default()).await;
+    let (mut side, released) = send_held_open(&e, "s-opening").await;
+    let port = e.up.addr.port();
+    side.web
+        .send(&crate::mcp_fix_e2e_tests::open_message(
+            port,
+            Some(e.up.spki_pin.clone()),
+            "s-opening".into(),
+            crate::mcp_fix_e2e_tests::mint_open_token("s-opening", port),
+            "direct",
+            false,
+            "{}",
+        ))
+        .unwrap();
+    wait_until("the second open waits for the first", || {
+        e.state
+            .lock_inner()
+            .busy_visits
+            .get("s-opening")
+            .is_some_and(|w| w.len() == 1)
+    })
+    .await;
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    let replies = wait_for("both opens answered", || {
+        side.listen();
+        let replies: Vec<(bool, Option<String>)> = side
+            .heard
+            .iter()
+            .filter_map(|m| match m {
+                Message::McpSessionOpened { success, error, .. } => Some((*success, error.clone())),
+                _ => None,
+            })
+            .collect();
+        (replies.len() == 2).then_some(replies)
+    })
+    .await;
+    assert_eq!(replies[0], (true, None), "the first open, first");
+    assert!(!replies[1].0, "the second is refused: {:?}", replies[1]);
+    assert!(!e.state.lock_inner().sessions["s-opening"].terminated);
+    side.stop().await;
+}
+
+// ---- 13.5 e2e / attack: the paths these fixes moved ----------------------
+
+/// Two agents' clients race their `initialize` on one visit, each
+/// compared before the server answers: the first accepted pins its
+/// client, the second accepted is a swapped client and ends the visit.
+#[tokio::test]
+async fn attack_two_clients_racing_initialize_end_the_visit() {
+    let e = E2e::start_with(Mode::default(), |s| s.clientinfo_pin = true).await;
+    let body = |name: &str| {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                          "clientInfo": {"name": name, "version": "1"}}})
+    };
+    let (a, b) = tokio::join!(
+        crate::mcp_fix_e2e_tests::post(e.state.clone(), e.token.clone(), body("agent-a")),
+        crate::mcp_fix_e2e_tests::post(e.state.clone(), e.token.clone(), body("agent-b")),
+    );
+    let drifted: Vec<&Value> = [&a.1, &b.1]
+        .into_iter()
+        .filter(|out| out["error"]["message"] == "clientinfo_drift")
+        .collect();
+    assert_eq!(drifted.len(), 1, "{a:?} {b:?}");
+    assert!(live(&e).terminated, "the swapped client ends the visit");
+}
+
+/// A refusal the recording does not accept is no silent refusal: the
+/// agent reads `recording_sync_failed` (a paused visit's `initialize`, a
+/// Require plan call without its plan).
+#[tokio::test]
+async fn a_refusal_the_recording_refuses_fails_closed() {
+    let mut e = E2e::start(Mode::default()).await;
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .unwrap()
+        .suspended = true;
+    e.state.audit = crate::audit::McpAudit::with_recording(
+        crate::mcp_fix_e2e_tests::refusing_lease_recording_at(e.dir.clone()),
+    );
+    let (_, out) = e.rpc("initialize", initialize_params()).await;
+    assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+
+    let mut e = hitl_session(true).await;
+    e.state.audit = crate::audit::McpAudit::with_recording(
+        crate::mcp_fix_e2e_tests::refusing_lease_recording_at(e.dir.clone()),
+    );
+    let (_, out) = e.call("echo", json!({"msg": "no plan"})).await;
+    assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// A Require plan mission for `msg`.
+fn plan_for(msg: &str) -> Value {
+    let mut m = echo_mission("Echo one message in the lab.");
+    m["contract"]["steps"][0]["arguments"] = json!({ "msg": msg });
+    m
+}
+
+/// Require plan: a contract that cannot be read is refused with its
+/// reason; past HITL_MAX_PENDING_PER_SESSION waiting plans, the next is
+/// refused and no approver is asked.
+#[tokio::test]
+async fn require_plan_refuses_an_unreadable_contract_and_caps_waiting_plans() {
+    let mut e = hitl_session(true).await;
+    let mut unreadable = plan_for("x");
+    unreadable["contract"] = json!({"steps": "not a list"});
+    let (_, out) = e
+        .call("echo", json!({"msg": "x", "vauban": unreadable}))
+        .await;
+    assert_eq!(out["error"]["code"], -32602, "{out}");
+    assert!(out["error"]["data"]["reason"].is_string(), "{out}");
+
+    for i in 0..HITL_MAX_PENDING_PER_SESSION {
+        let msg = format!("m{i}");
+        crate::mcp_fix_e2e_tests::first_hitl_call(
+            &mut e,
+            json!({"msg": msg, "vauban": plan_for(&msg)}),
+        )
+        .await;
+    }
+    let (_, out) = e
+        .call("echo", json!({"msg": "over", "vauban": plan_for("over")}))
+        .await;
+    assert_eq!(out["error"]["code"], -32032, "{out}");
+    assert_eq!(
+        live(&e).hitl_pendings.len(),
+        HITL_MAX_PENDING_PER_SESSION,
+        "the refused plan waits nowhere"
+    );
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// A waiting approval past its end is dropped and recorded at the next
+/// call, before that call is handled; a recording that refuses the line
+/// does not keep it.
+#[tokio::test]
+async fn an_expired_approval_is_recorded_at_the_next_call() {
+    for audit_refuses in [false, true] {
+        let mut e = hitl_session(false).await;
+        let pid = crate::mcp_fix_e2e_tests::first_hitl_call(&mut e, json!({"msg": "old"})).await;
+        e.state
+            .lock_inner()
+            .sessions
+            .get_mut(&e.sid)
+            .unwrap()
+            .hitl_pendings
+            .get_mut(&pid)
+            .unwrap()
+            .expires_at = unix_now() - 1.0;
+        if audit_refuses {
+            e.state.audit = crate::audit::McpAudit::with_recording(
+                crate::mcp_fix_e2e_tests::refusing_lease_recording_at(e.dir.clone()),
+            );
+        }
+        e.call("echo", json!({"msg": "new"})).await;
+        assert!(!live(&e).hitl_pendings.contains_key(&pid), "dropped");
+        if !audit_refuses {
+            assert!(
+                e.jsonl()
+                    .iter()
+                    .any(|v| v["event"] == "mcp_hitl_expired" && v["pending_id"] == pid.as_str())
+            );
+        }
+    }
+}
+
+/// The web channel's handlers given what they do not handle: an open
+/// handler given another message answers nothing; a visit handler given
+/// a message of no visit does nothing.
+#[tokio::test]
+async fn web_handlers_ignore_what_is_not_theirs() {
+    let e = E2e::start(Mode::default()).await;
+    assert!(
+        handle_mcp_session_open(&e.state, None, None, None, Message::McpProxyReady)
+            .await
+            .is_none()
+    );
+    let (replies, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = WebIpc {
+        state: e.state.clone(),
+        access_guard: None,
+        pending: None,
+        vault: None,
+        replies,
+    };
+    apply_visit_message(&ctx, Message::McpProxyReady).await;
+    assert!(rx.try_recv().is_err(), "no reply");
+    assert!(!live(&e).terminated);
+}
+
+/// Web sends an open and closes its end while the open waits: the reply
+/// cannot be written, and the loop goes on until shutdown.
+#[tokio::test]
+async fn the_web_loop_survives_a_reply_web_no_longer_reads() {
+    let e = E2e::start(Mode::default()).await;
+    let (side, released) = send_held_open(&e, "s-gone").await;
+    wait_until("the open is read", || {
+        e.state.lock_inner().busy_visits.contains_key("s-gone")
+    })
+    .await;
+    let WebSide {
+        web,
+        shutdown,
+        task,
+        ..
+    } = side;
+    drop(web);
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    wait_until("the open is answered", || {
+        !e.state.lock_inner().busy_visits.contains_key("s-gone")
+    })
+    .await;
+    wait_until("the reply is written to the closed pipe", || {
+        e.state.lock_inner().web_replies_failed >= 1
+    })
+    .await;
+    assert!(!task.is_finished(), "a failed reply does not stop the loop");
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(crate::test_support::WAIT_LIMIT, task)
+        .await
+        .expect("the loop stops")
+        .unwrap();
+}
+
+/// Web's end of the channel is gone: the loop reads an error, not a
+/// message, and still stops at shutdown.
+#[tokio::test]
+async fn the_web_loop_survives_a_closed_channel_and_stops_at_shutdown() {
+    let e = E2e::start(Mode::default()).await;
+    let (leaf, web) = shared::ipc::IpcChannel::pair().unwrap();
+    drop(web);
+    let (shutdown, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let (_notify_tx, notify_rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(web_ipc_loop(
+        leaf,
+        shutdown_rx,
+        e.state.clone(),
+        None,
+        None,
+        None,
+        notify_rx,
+    ));
+    // On this single-threaded runtime the loop runs its first read now.
+    tokio::task::yield_now().await;
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(crate::test_support::WAIT_LIMIT, task)
+        .await
+        .expect("the loop stops")
+        .unwrap();
+}

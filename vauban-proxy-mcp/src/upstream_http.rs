@@ -14,7 +14,7 @@
 //! hyper HTTP/1.1: Content-Length, chunked and SSE responses, `Mcp-Session-Id`
 //! carried across requests and re-brokered connections, one deadline per request.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -39,6 +39,78 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
 const ACCEPT_MCP: HeaderValue = HeaderValue::from_static("application/json, text/event-stream");
 const JSON: HeaderValue = HeaderValue::from_static("application/json");
+pub(crate) const VAUBAN_USER_ID: HeaderName = HeaderName::from_static("x-vauban-user-id");
+pub(crate) const VAUBAN_USER_NAME: HeaderName = HeaderName::from_static("x-vauban-user-name");
+pub(crate) const VAUBAN_SESSION_ID: HeaderName = HeaderName::from_static("x-vauban-session-id");
+const VAUBAN_IDENTITY: HeaderName = HeaderName::from_static(crate::identity_jwt::IDENTITY_HEADER);
+
+/// Who is behind a visit, told to an upstream whose asset asks for it:
+/// the Vauban user (UUID and username) and the visit UUID. Never the
+/// visit ticket. The clear headers are for logs only; what an upstream
+/// may trust is the signed `X-Vauban-Identity` ([`Self::signed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedIdentity {
+    user_id: HeaderValue,
+    user_name: HeaderValue,
+    session_id: HeaderValue,
+    signer: Option<Arc<crate::identity_jwt::IdentitySigner>>,
+}
+
+impl ForwardedIdentity {
+    /// Refuses a blank value, or a user or session id that is not
+    /// printable ASCII, so the visit is refused at open and no call leaves
+    /// without its caller. The user name is sent encoded
+    /// ([`encode_user_name`]): a directory name with accents still opens.
+    pub fn new(user_id: &str, user_name: &str, session_id: &str) -> Result<Self, String> {
+        let value = |what: &str, raw: &str| {
+            if raw.trim().is_empty() {
+                return Err(format!("{what} is empty"));
+            }
+            match HeaderValue::from_str(raw) {
+                Ok(v) if raw.bytes().all(|b| b.is_ascii_graphic() || b == b' ') => Ok(v),
+                _ => Err(format!("{what} cannot be sent in a header")),
+            }
+        };
+        if user_name.trim().is_empty() {
+            return Err("user name is empty".to_string());
+        }
+        Ok(Self {
+            user_id: value("user id", user_id)?,
+            user_name: value("user name", &encode_user_name(user_name))?,
+            session_id: value("session id", session_id)?,
+            signer: None,
+        })
+    }
+
+    /// Every request also carries `X-Vauban-Identity`, signed by `signer`.
+    pub fn signed(mut self, signer: crate::identity_jwt::IdentitySigner) -> Self {
+        self.signer = Some(Arc::new(signer));
+        self
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `X-Vauban-User-Name` value: the name's UTF-8 bytes, percent-encoded
+/// (RFC 3986) except printable ASCII other than `%`. An ASCII name is sent
+/// unchanged; `josé` is sent `jos%C3%A9`; a CR or LF can never split the
+/// header. The upstream percent-decodes it.
+pub fn encode_user_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if (b.is_ascii_graphic() || b == b' ') && b != b'%' {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
 /// Per-method upstream deadlines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +154,10 @@ pub enum UpstreamError {
     Timeout(Duration),
     #[error("upstream connection closed before the request was sent: {0}")]
     NotSent(String),
+    /// Another request held the connection until the deadline: this one
+    /// was never written.
+    #[error("upstream connection busy for {}s; request not sent", .0.as_secs())]
+    Busy(Duration),
     #[error("upstream connection lost after the request was sent: {0}")]
     Lost(String),
     #[error("upstream HTTP {status} without a JSON-RPC body")]
@@ -90,12 +166,25 @@ pub enum UpstreamError {
     Protocol(String),
     #[error("{0}")]
     Unavailable(String),
+    /// The visit was ended or paused while this request waited for the
+    /// connection: it was never written. Carries `terminated` or `suspended`.
+    #[error("visit {0} before the request was sent")]
+    Cut(&'static str),
 }
 
 impl UpstreamError {
     /// The request never reached the upstream: re-broker and resend is safe.
     pub fn retry_safe(&self) -> bool {
         matches!(self, Self::NotSent(_))
+    }
+
+    /// The request was never written to the upstream. Anything else may
+    /// have reached it: a sealed step is then not run again.
+    pub fn never_sent(&self) -> bool {
+        matches!(
+            self,
+            Self::NotSent(_) | Self::Busy(_) | Self::Unavailable(_) | Self::Cut(_)
+        )
     }
 
     /// The connection is gone; only idempotent methods may be replayed.
@@ -106,9 +195,12 @@ impl UpstreamError {
     pub fn reason_code(&self) -> &'static str {
         match self {
             Self::Timeout(_) => "upstream_timeout",
+            Self::Busy(_) => "upstream_busy",
             Self::NotSent(_) | Self::Lost(_) | Self::Unavailable(_) => "upstream_unavailable",
             Self::Http { .. } => "upstream_http_error",
             Self::Protocol(_) => "upstream_protocol_error",
+            Self::Cut("suspended") => "session_suspended",
+            Self::Cut(_) => "session_terminated",
         }
     }
 }
@@ -130,6 +222,9 @@ pub struct Upstream {
     conn: AsyncMutex<Connection>,
     authority: HeaderValue,
     session_id: Mutex<Option<HeaderValue>>,
+    /// The server announced `notifications/tools/list_changed` in an SSE
+    /// answer: a change signal, taken once by [`Upstream::take_list_changed`].
+    list_changed: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Upstream {
@@ -160,7 +255,14 @@ impl Upstream {
             }),
             authority,
             session_id: Mutex::new(None),
+            list_changed: Default::default(),
         })
+    }
+
+    /// `true` once after the server announced a tool list change.
+    pub fn take_list_changed(&self) -> bool {
+        self.list_changed
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Keep the upstream `Mcp-Session-Id` when a dead connection is replaced.
@@ -187,18 +289,55 @@ impl Upstream {
         body: &Value,
         timeout: Duration,
     ) -> Result<(u16, Value), UpstreamError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut conn = tokio::time::timeout_at(deadline, self.conn.lock())
+        self.post_as(bearer, None, body, timeout).await
+    }
+
+    /// [`Self::post`], telling the upstream who is behind the visit.
+    pub async fn post_as(
+        &self,
+        bearer: Option<&str>,
+        identity: Option<&ForwardedIdentity>,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<(u16, Value), UpstreamError> {
+        self.post_guarded(bearer, identity, body, timeout, timeout, || Ok(()))
             .await
-            .map_err(|_| UpstreamError::Timeout(timeout))?;
+    }
+
+    /// [`Self::post_as`] that asks `still_live` once it holds the
+    /// connection, right before writing: a visit cut while this request
+    /// waited its turn sends nothing. The turn is waited for `turn` at
+    /// most (`Busy` past it), within `timeout`.
+    pub async fn post_guarded(
+        &self,
+        bearer: Option<&str>,
+        identity: Option<&ForwardedIdentity>,
+        body: &Value,
+        turn: Duration,
+        timeout: Duration,
+        still_live: impl FnOnce() -> Result<(), UpstreamError>,
+    ) -> Result<(u16, Value), UpstreamError> {
+        let start = tokio::time::Instant::now();
+        let deadline = start + timeout;
+        let turn = turn.min(timeout);
+        let mut conn = tokio::time::timeout_at(start + turn, self.conn.lock())
+            .await
+            .map_err(|_| UpstreamError::Busy(turn))?;
+        still_live()?;
         if conn.poisoned {
             return Err(UpstreamError::NotSent(
                 "connection poisoned by an earlier timeout".into(),
             ));
         }
-        let req = self.request(bearer, body)?;
-        match tokio::time::timeout_at(deadline, self.exchange(&mut conn, req, body.get("id"))).await
-        {
+        let req = self.request(bearer, identity, body)?;
+        // A notification is answered by a bare status, whatever `id` the
+        // agent put on it; a request must get its own response.
+        let notification = body
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.starts_with("notifications/"));
+        let id = body.get("id").filter(|_| !notification);
+        match tokio::time::timeout_at(deadline, self.exchange(&mut conn, req, id)).await {
             Ok(r) => r,
             Err(_) => {
                 conn.poisoned = true;
@@ -210,6 +349,7 @@ impl Upstream {
     fn request(
         &self,
         bearer: Option<&str>,
+        identity: Option<&ForwardedIdentity>,
         body: &Value,
     ) -> Result<Request<Full<Bytes>>, UpstreamError> {
         let mut req = Request::new(Full::new(Bytes::from(body.to_string())));
@@ -228,6 +368,19 @@ impl Upstream {
             })?;
             v.set_sensitive(true);
             h.insert(AUTHORIZATION, v);
+        }
+        if let Some(who) = identity {
+            h.insert(VAUBAN_USER_ID, who.user_id.clone());
+            h.insert(VAUBAN_USER_NAME, who.user_name.clone());
+            h.insert(VAUBAN_SESSION_ID, who.session_id.clone());
+            if let Some(signer) = &who.signer {
+                // base64url and dots only: always a valid header value.
+                let mut v = HeaderValue::from_str(&signer.token(unix_now())).map_err(|_| {
+                    UpstreamError::Protocol("signed identity is not a header value".into())
+                })?;
+                v.set_sensitive(true);
+                h.insert(VAUBAN_IDENTITY, v);
+            }
         }
         Ok(req)
     }
@@ -266,6 +419,10 @@ impl Upstream {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
         let bytes = read_body(resp.into_body(), is_sse, id).await?;
+        if is_sse && announces_list_changed(&bytes) {
+            self.list_changed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         decode(status, is_sse, &bytes, id)
     }
 }
@@ -278,6 +435,7 @@ async fn read_body(
     id: Option<&Value>,
 ) -> Result<Vec<u8>, UpstreamError> {
     let mut buf = Vec::new();
+    let mut events = SseCursor::default();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| UpstreamError::Lost(e.to_string()))?;
         if let Ok(data) = frame.into_data() {
@@ -287,7 +445,9 @@ async fn read_body(
                 ));
             }
             buf.extend_from_slice(&data);
-            if is_sse && pick_response(sse_messages(&buf, true), id).is_some() {
+            // Each event is parsed once, when its blank line arrives: a
+            // server trickling bytes cannot make Vauban re-read the body.
+            if is_sse && events.advance(&buf).into_iter().any(|m| answers(&m, id)) {
                 break;
             }
         }
@@ -302,32 +462,112 @@ fn decode(
     id: Option<&Value>,
 ) -> Result<(u16, Value), UpstreamError> {
     if is_sse {
-        return pick_response(sse_messages(bytes, false), id)
+        return pick_response(sse_messages(bytes), id)
             .map(|v| (status, v))
             .ok_or_else(|| {
                 UpstreamError::Protocol("SSE stream ended without a JSON-RPC response".into())
             });
     }
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok((status, Value::Null));
+        // A notification is answered by a bare status; a request with an
+        // id must get its response, never an empty success.
+        return match id {
+            None => Ok((status, Value::Null)),
+            Some(_) if !(200..300).contains(&status) => Err(UpstreamError::Http { status }),
+            Some(_) => Err(UpstreamError::Protocol(
+                "upstream answered a request with an empty body".into(),
+            )),
+        };
     }
-    match serde_json::from_slice(bytes) {
+    match serde_json::from_slice::<Value>(bytes) {
+        // A request with an id gets exactly its own response object: an
+        // array, a scalar, or the response to another request is refused,
+        // so no answer bypasses the tools/list and initialize filters.
+        Ok(v) if id.is_some() && !answers(&v, id) => {
+            if !(200..300).contains(&status) {
+                return Err(UpstreamError::Http { status });
+            }
+            Err(UpstreamError::Protocol(
+                "upstream answer is not the JSON-RPC response to this request".into(),
+            ))
+        }
         Ok(v) => Ok((status, v)),
         Err(_) if !(200..300).contains(&status) => Err(UpstreamError::Http { status }),
         Err(e) => Err(UpstreamError::Protocol(format!("upstream JSON body: {e}"))),
     }
 }
 
-/// JSON payloads of the SSE events in `buf`. With `complete_only`, the
-/// trailing event without its blank-line terminator is ignored.
-fn sse_messages(buf: &[u8], complete_only: bool) -> Vec<Value> {
-    let text = String::from_utf8_lossy(buf).replace("\r\n", "\n");
-    let mut events: Vec<&str> = text.split("\n\n").collect();
-    if complete_only {
-        events.pop();
+/// [`decode`] of a plain JSON body, for the pyramid's property tests.
+#[cfg(test)]
+pub(crate) fn decode_for_tests(
+    status: u16,
+    bytes: &[u8],
+    id: Option<&Value>,
+) -> Result<(u16, Value), UpstreamError> {
+    decode(status, false, bytes, id)
+}
+
+/// `m` is the JSON-RPC response object to the request `id`: an object with
+/// that `id` and a `result` or an `error`. Without an id, any value.
+fn answers(m: &Value, id: Option<&Value>) -> bool {
+    match id {
+        Some(id) => {
+            m.is_object()
+                && m.get("id") == Some(id)
+                && (m.get("result").is_some() || m.get("error").is_some())
+        }
+        None => true,
     }
-    events
-        .into_iter()
+}
+
+/// Where the next unparsed SSE event starts in the body read so far.
+#[derive(Default)]
+struct SseCursor {
+    /// Start of the first event not parsed yet.
+    start: usize,
+    /// Bytes before this offset hold no event end (resume the search here).
+    searched: usize,
+}
+
+impl SseCursor {
+    /// JSON payloads of the events completed since the last call.
+    fn advance(&mut self, buf: &[u8]) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut from = self.searched.max(self.start);
+        while let Some((end, sep)) = blank_line(buf, from) {
+            out.extend(sse_messages(&buf[self.start..end]));
+            self.start = end + sep;
+            from = self.start;
+        }
+        // The blank line may straddle the next frame: back up two bytes.
+        self.searched = buf.len().saturating_sub(2).max(self.start);
+        out
+    }
+}
+
+/// First event terminator (`\n\n` or `\n\r\n`) at or after `from`:
+/// `(index of the first newline, length of the terminator after it)`.
+fn blank_line(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i < buf.len() {
+        if buf[i] == b'\n' {
+            if buf.get(i + 1) == Some(&b'\n') {
+                return Some((i, 2));
+            }
+            if buf.get(i + 1) == Some(&b'\r') && buf.get(i + 2) == Some(&b'\n') {
+                return Some((i, 3));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// JSON payloads of the SSE events in `buf` (the trailing one may lack its
+/// blank line: the stream ended).
+fn sse_messages(buf: &[u8]) -> Vec<Value> {
+    let text = String::from_utf8_lossy(buf).replace("\r\n", "\n");
+    text.split("\n\n")
         .filter_map(|event| {
             let data: Vec<&str> = event
                 .lines()
@@ -339,19 +579,32 @@ fn sse_messages(buf: &[u8], complete_only: bool) -> Vec<Value> {
         .collect()
 }
 
+/// An SSE body carries the server's `notifications/tools/list_changed`.
+fn announces_list_changed(buf: &[u8]) -> bool {
+    sse_messages(buf)
+        .iter()
+        .any(|m| m.get("method").and_then(Value::as_str) == Some(LIST_CHANGED))
+}
+
+/// The MCP notification a server sends when its tool list changed.
+pub const LIST_CHANGED: &str = "notifications/tools/list_changed";
+
 fn pick_response(messages: Vec<Value>, id: Option<&Value>) -> Option<Value> {
-    messages.into_iter().find(|m| match id {
-        Some(id) => {
-            m.get("id") == Some(id) && (m.get("result").is_some() || m.get("error").is_some())
-        }
-        None => true,
-    })
+    messages.into_iter().find(|m| answers(m, id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    impl Upstream {
+        /// Hold the connection as a request in flight does: requests
+        /// posted meanwhile wait their turn until the guard is dropped.
+        pub(crate) async fn hold_turn(&self) -> impl Send + '_ {
+            self.conn.lock().await
+        }
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// One-shot plaintext HTTP peer: reads one request, writes `raw`, then
@@ -397,6 +650,7 @@ mod tests {
             UpstreamError::Http { status: 502 },
             UpstreamError::Protocol("x".into()),
             UpstreamError::Unavailable("x".into()),
+            UpstreamError::Busy(Duration::from_secs(60)),
         ];
         let codes: Vec<_> = all.iter().map(UpstreamError::reason_code).collect();
         assert_eq!(
@@ -407,13 +661,24 @@ mod tests {
                 "upstream_unavailable",
                 "upstream_http_error",
                 "upstream_protocol_error",
-                "upstream_unavailable"
+                "upstream_unavailable",
+                "upstream_busy"
             ]
         );
         let safe: Vec<_> = all.iter().map(UpstreamError::retry_safe).collect();
-        assert_eq!(safe, [false, true, false, false, false, false]);
+        assert_eq!(safe, [false, true, false, false, false, false, false]);
         let dead: Vec<_> = all.iter().map(UpstreamError::is_dead).collect();
-        assert_eq!(dead, [false, true, true, false, false, false]);
+        assert_eq!(dead, [false, true, true, false, false, false, false]);
+        let unsent: Vec<_> = all.iter().map(UpstreamError::never_sent).collect();
+        assert_eq!(
+            unsent,
+            [false, true, false, false, false, true, true],
+            "only these may give a sealed step back"
+        );
+        assert_eq!(
+            all[6].to_string(),
+            "upstream connection busy for 60s; request not sent"
+        );
         assert_eq!(all[0].to_string(), "upstream timeout after 60s");
     }
 
@@ -472,11 +737,33 @@ mod tests {
     async fn chunked_trailers_are_skipped() {
         let up = upstream(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: X-T\r\n\r\n\
-             8\r\n{\"id\":1}\r\n0\r\nX-T: 1\r\n\r\n",
+             13\r\n{\"id\":1,\"result\":1}\r\n0\r\nX-T: 1\r\n\r\n",
         )
         .await;
         let (_, v) = up.post(None, &rpc(1), DEFAULT_TIMEOUT).await.unwrap();
         assert_eq!(v["id"], 1);
+    }
+
+    #[tokio::test]
+    async fn an_sse_answer_announcing_a_list_change_raises_the_flag_once() {
+        let tcp = raw_peer(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+              data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n\
+              data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n\n"
+                .to_vec(),
+            Duration::from_millis(200),
+        )
+        .await;
+        let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+        assert!(!up.take_list_changed());
+        up.post(None, &rpc(3), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(up.take_list_changed());
+        assert!(!up.take_list_changed(), "taken once");
+        assert!(!announces_list_changed(
+            b"data: {\"method\":\"notifications/progress\"}\n\n"
+        ));
     }
 
     #[test]
@@ -484,10 +771,18 @@ mod tests {
         let stream = b"event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"n\"}\r\n\r\n\
                        data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":3,\"result\":1}\n\n\
                        data: not-json\n\ndata: {\"id\":4,\"result\":2}";
-        let complete = sse_messages(stream, true);
-        assert_eq!(complete.len(), 2);
+        let complete = SseCursor::default().advance(stream);
+        assert_eq!(
+            complete.len(),
+            2,
+            "the trailing event has no blank line yet"
+        );
         assert_eq!(complete[1]["result"], 1);
-        assert_eq!(sse_messages(stream, false).len(), 3);
+        assert_eq!(
+            sse_messages(stream).len(),
+            3,
+            "at the end of the stream it counts"
+        );
         let id3 = json!(3);
         assert_eq!(
             pick_response(complete.clone(), Some(&id3)).unwrap()["result"],
@@ -500,12 +795,73 @@ mod tests {
         assert!(pick_response(vec![json!({"id": 3})], Some(&id3)).is_none());
     }
 
+    /// Events are parsed once, as their blank line arrives, whatever the
+    /// frame boundaries: byte by byte gives the same events as all at once.
+    #[test]
+    fn sse_events_are_parsed_once_across_frames() {
+        let stream: &[u8] = b"data: {\"id\":1,\"result\":\"a\"}\r\n\r\ndata: {\"id\":2,\"result\":\"b\"}\n\ndata: x";
+        let mut c = SseCursor::default();
+        let mut got = Vec::new();
+        for n in 1..=stream.len() {
+            got.extend(c.advance(&stream[..n]));
+        }
+        assert_eq!(got, SseCursor::default().advance(stream));
+        assert_eq!(got.len(), 2);
+        assert!(c.searched <= stream.len() && c.start <= stream.len());
+    }
+
+    /// A request with an id gets its own response object, or an error.
+    #[test]
+    fn decode_refuses_an_answer_to_another_request() {
+        let id = json!(7);
+        for body in [
+            &br#"[{"jsonrpc":"2.0","id":7,"result":{}}]"#[..],
+            br#""just a string""#,
+            br#"{"jsonrpc":"2.0","id":8,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","id":7}"#,
+        ] {
+            assert!(
+                matches!(
+                    decode(200, false, body, Some(&id)),
+                    Err(UpstreamError::Protocol(_))
+                ),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert!(matches!(
+            decode(500, false, br#"[1]"#, Some(&id)),
+            Err(UpstreamError::Http { status: 500 })
+        ));
+        let ok = decode(
+            200,
+            false,
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":1}}"#,
+            Some(&id),
+        );
+        assert!(ok.is_ok());
+        assert!(
+            decode(200, false, br#"[1]"#, None).is_ok(),
+            "no id, no constraint"
+        );
+    }
+
     #[test]
     fn decode_rules() {
         assert_eq!(
             decode(202, false, b" \n", None).unwrap(),
             (202, Value::Null)
         );
+        // A request with an id gets its response: an empty body is none.
+        assert!(matches!(
+            decode(200, false, b"", Some(&json!(3))).unwrap_err(),
+            UpstreamError::Protocol(m) if m.contains("empty")
+        ));
+        assert_eq!(
+            decode(503, false, b" ", Some(&json!(3))).unwrap_err(),
+            UpstreamError::Http { status: 503 }
+        );
+
         assert_eq!(
             decode(401, false, b"denied", None).unwrap_err(),
             UpstreamError::Http { status: 401 }
@@ -543,7 +899,11 @@ mod tests {
                 } else {
                     ""
                 };
-                let resp = format!("HTTP/1.1 202 Accepted\r\n{sid}Content-Length: 0\r\n\r\n");
+                let body = format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{}}}}"#, i + 1);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n{sid}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
                 s.write_all(resp.as_bytes()).await.unwrap();
             }
         });
@@ -575,6 +935,139 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, UpstreamError::Protocol(m) if m.contains("bearer")));
+    }
+
+    #[tokio::test]
+    async fn forwarded_identity_is_sent_only_when_given() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            for i in 0..2 {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap();
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let body = format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{}}}}"#, i + 1);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+        let who = ForwardedIdentity::new("u-1", "alice", "s-1").unwrap();
+        up.post_as(Some("s3cret"), Some(&who), &rpc(1), DEFAULT_TIMEOUT)
+            .await
+            .unwrap();
+        up.post(Some("s3cret"), &rpc(2), DEFAULT_TIMEOUT)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen[0].contains("x-vauban-user-id: u-1\r\n"), "{}", seen[0]);
+        assert!(seen[0].contains("x-vauban-user-name: alice\r\n"));
+        assert!(seen[0].contains("x-vauban-session-id: s-1\r\n"));
+        assert!(seen[0].contains("authorization: bearer s3cret"));
+        assert!(seen[1].contains("authorization: bearer s3cret"));
+        assert!(!seen[1].contains("x-vauban-"), "{}", seen[1]);
+    }
+
+    #[tokio::test]
+    async fn a_signed_identity_rides_every_request_and_verifies() {
+        use base64::Engine as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            for i in 0..2 {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap();
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{}}}}"#, i + 1);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+        let seed = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        let signer =
+            crate::identity_jwt::IdentitySigner::from_seed_b64(&seed, "u-1", "alice", "s-1", "a-1")
+                .unwrap();
+        let public = signer.public_key();
+        let who = ForwardedIdentity::new("u-1", "alice", "s-1")
+            .unwrap()
+            .signed(signer);
+        for id in 1..=2 {
+            up.post_as(None, Some(&who), &rpc(id), DEFAULT_TIMEOUT)
+                .await
+                .unwrap();
+        }
+        let seen = seen.lock().unwrap().clone();
+        let tokens: Vec<String> = seen
+            .iter()
+            .map(|req| {
+                req.lines()
+                    .find_map(|l| l.strip_prefix("x-vauban-identity: "))
+                    .expect("signed identity on every request")
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        assert_ne!(tokens[0], tokens[1], "a fresh token per request");
+        for token in &tokens {
+            let claims = crate::identity_jwt::verify(token, &public, "a-1", unix_now()).unwrap();
+            assert_eq!((claims.sub.as_str(), claims.sid.as_str()), ("u-1", "s-1"));
+        }
+    }
+
+    #[test]
+    fn forwarded_identity_refuses_blank_and_unprintable_ids() {
+        assert!(ForwardedIdentity::new("u", "first last", "s").is_ok());
+        for (user_id, user_name, session_id, why) in [
+            ("", "alice", "s", "user id is empty"),
+            ("u", "  ", "s", "user name is empty"),
+            ("u", "", "s", "user name is empty"),
+            ("u", "alice", "", "session id is empty"),
+            ("u\t1", "alice", "s", "user id cannot be sent in a header"),
+            (
+                "u",
+                "alice",
+                "s\u{e9}",
+                "session id cannot be sent in a header",
+            ),
+        ] {
+            assert_eq!(
+                ForwardedIdentity::new(user_id, user_name, session_id).unwrap_err(),
+                why
+            );
+        }
+    }
+
+    #[test]
+    fn user_name_is_percent_encoded_and_never_refused_for_its_characters() {
+        assert_eq!(encode_user_name("alice"), "alice");
+        assert_eq!(encode_user_name("first last"), "first last");
+        assert_eq!(encode_user_name("jos\u{e9}"), "jos%C3%A9");
+        assert_eq!(encode_user_name("100%"), "100%25");
+        assert_eq!(encode_user_name("a\r\nX-Evil: 1"), "a%0D%0AX-Evil: 1");
+        let who = ForwardedIdentity::new("u", "jos\u{e9}", "s").unwrap();
+        assert_eq!(who.user_name, "jos%C3%A9");
+        assert!(ForwardedIdentity::new("u", "a\r\nX-Evil: 1", "s").is_ok());
     }
 
     #[tokio::test]
@@ -620,10 +1113,13 @@ mod tests {
             tokio::spawn(async move { busy.post(None, &rpc(1), Duration::from_secs(2)).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
         let t = Duration::from_millis(100);
+        let err = up.post(None, &rpc(2), t).await.unwrap_err();
         assert_eq!(
-            up.post(None, &rpc(2), t).await.unwrap_err(),
-            UpstreamError::Timeout(t)
+            err,
+            UpstreamError::Busy(t),
+            "waiting for the lock is not a send"
         );
+        assert!(err.never_sent() && !err.retry_safe() && !err.is_dead());
         holder.abort();
     }
 

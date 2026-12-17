@@ -72,6 +72,8 @@ pub enum ToolCallOutcome {
     Ok,
     UpstreamError,
     Timeout,
+    /// Refused while it waited for the connection: never sent.
+    Refused,
 }
 
 impl ToolCallOutcome {
@@ -80,6 +82,7 @@ impl ToolCallOutcome {
             Self::Ok => "ok",
             Self::UpstreamError => "upstream_error",
             Self::Timeout => "timeout",
+            Self::Refused => "refused",
         }
     }
 }
@@ -333,7 +336,7 @@ impl McpAudit {
     }
 
     #[cfg(test)]
-    fn set_worm_send_timeout(&self, d: Duration) {
+    pub(crate) fn set_worm_send_timeout(&self, d: Duration) {
         self.inner
             .worm
             .send_timeout_ms
@@ -554,16 +557,20 @@ impl McpAudit {
             "response": response.map(redact_response),
         });
         self.append_jsonl(session_id, event.clone())?;
-        if outcome != ToolCallOutcome::Ok {
-            self.emit_worm(
-                AuditEventType::McpToolCallUpstreamFailed,
-                user_id.map(str::to_string),
-                Some(session_id.to_string()),
-                event,
-            )
-            .await?;
-        }
-        Ok(())
+        let event_type = match outcome {
+            ToolCallOutcome::Ok => return Ok(()),
+            ToolCallOutcome::Refused => AuditEventType::McpToolCallDenied,
+            ToolCallOutcome::UpstreamError | ToolCallOutcome::Timeout => {
+                AuditEventType::McpToolCallUpstreamFailed
+            }
+        };
+        self.emit_worm(
+            event_type,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            event,
+        )
+        .await
     }
 
     /// A live upstream definition no longer matches the approved
@@ -593,6 +600,58 @@ impl McpAudit {
         )
         .await?;
         Ok(())
+    }
+
+    /// A server sent more change signals in a minute than
+    /// `server_watch::NOISY_SIGNALS_PER_MINUTE` (once per hour per server).
+    pub async fn record_server_noisy(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        asset_id: &str,
+        per_minute_above: u32,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_server_noisy",
+            "asset_id": asset_id,
+            "signals_per_minute_above": per_minute_above,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpToolDefinitionDrift,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
+    }
+
+    /// A server whose tools cannot be compared: every tool of it is
+    /// refused until a comparison succeeds. JSONL and WORM.
+    pub async fn record_server_unverifiable(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        asset_id: &str,
+        detail: &str,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_server_unverifiable",
+            "asset_id": asset_id,
+            "detail": detail,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpToolDefinitionDrift,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
     }
 
     pub fn record_method(
@@ -639,6 +698,63 @@ impl McpAudit {
         )
         .await?;
         Ok(())
+    }
+
+    /// An open whose bearer or identity key is not sealed for its asset
+    /// (a shared-domain ciphertext such as an SSH password, another
+    /// asset's secret, plaintext): refused before any decryption. WORM
+    /// only: the visit has no recording.
+    pub async fn record_secret_refused(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        asset_id: &str,
+        refused: &crate::vault::SecretRefused,
+    ) -> std::io::Result<()> {
+        self.emit_secret_refused(session_id, user_id, asset_id, refused, false)
+            .await
+    }
+
+    /// The same refusal on an admin's discovery (`McpDiscover`): the line
+    /// of an open plus `"discovery": true`. Never the ciphertext.
+    pub async fn record_discover_secret_refused(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        asset_id: &str,
+        refused: &crate::vault::SecretRefused,
+    ) -> std::io::Result<()> {
+        self.emit_secret_refused(session_id, user_id, asset_id, refused, true)
+            .await
+    }
+
+    async fn emit_secret_refused(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        asset_id: &str,
+        refused: &crate::vault::SecretRefused,
+        discovery: bool,
+    ) -> std::io::Result<()> {
+        let mut ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_secret_refused",
+            "reason_code": "mcp_secret_not_sealed_for_asset",
+            "asset_id": asset_id,
+            "secret_kind": refused.secret.as_str(),
+            "reason": refused.reason,
+        });
+        if discovery {
+            ev["discovery"] = json!(true);
+        }
+        self.emit_worm(
+            AuditEventType::McpPrivilegeEscalationAttempt,
+            Some(user_id.to_string()),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
     }
 
     /// Envelope `alert` path: WORM `mcp_envelope_threshold` (dedup done by caller).
@@ -746,6 +862,8 @@ impl McpAudit {
         Ok(())
     }
 
+    /// `overridden`: why an approval was recorded as a denial (the plan
+    /// could not be sealed, another mission of the visit is active).
     #[allow(clippy::too_many_arguments)]
     pub async fn record_hitl_decided(
         &self,
@@ -756,8 +874,9 @@ impl McpAudit {
         actor_user_id: &str,
         mandate_id: &str,
         sealed_digest: &str,
+        overridden: Option<&str>,
     ) -> std::io::Result<()> {
-        let ev = json!({
+        let mut ev = json!({
             "ts": Self::rfc3339_now(),
             "session_id": session_id,
             "event": "mcp_hitl_decided",
@@ -767,6 +886,9 @@ impl McpAudit {
             "mandate_id": mandate_id,
             "sealed_digest": sealed_digest,
         });
+        if let Some(why) = overridden {
+            ev["overridden"] = json!(why);
+        }
         self.append_security_event(session_id, ev.clone());
         self.emit_worm(
             AuditEventType::McpHitlDecided,
@@ -1217,7 +1339,7 @@ mod tests {
             .await
             .unwrap();
         audit
-            .record_hitl_decided(sid, None, "p1", "approve", "admin", "m1", "d1")
+            .record_hitl_decided(sid, None, "p1", "approve", "admin", "m1", "d1", None)
             .await
             .unwrap();
         audit
@@ -1624,6 +1746,67 @@ mod tests {
             std::env::remove_var("VAUBAN_AUDIT_IPC_WRITE");
         }
         assert!(open_audit_channel().is_none());
+    }
+
+    /// `park_locked` runs on the fast path, where the queue is empty; its
+    /// own cap still refuses when called on a full queue.
+    #[test]
+    fn worm_park_on_a_full_queue_refuses_without_growing() {
+        let (audit, mut rx) = worm_audit(1);
+        fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(v) => v,
+                std::task::Poll::Pending => panic!("no-runtime path must not wait"),
+            }
+        }
+        block_on(emit(&audit)).unwrap();
+        let msg = rx.try_recv().unwrap();
+        block_on(emit(&audit)).unwrap();
+        for _ in 0..WORM_OVERFLOW_MAX {
+            assert!(block_on(emit(&audit)).is_err());
+        }
+        let before = audit.worm_dropped();
+        let worm = &audit.inner.worm;
+        let mut st = worm.lock();
+        worm.park_locked(&mut st, AuditEventType::McpHitlExpired, msg);
+        assert_eq!(st.queue.len(), WORM_OVERFLOW_MAX);
+        drop(st);
+        assert_eq!(audit.worm_dropped(), before + 1);
+    }
+
+    /// A waiter whose queued event disappears without an answer is
+    /// refused, not left hanging.
+    #[tokio::test]
+    async fn worm_waiter_dropped_by_the_drain_is_refused() {
+        let (audit, _rx) = worm_audit(1);
+        audit.inner.worm.lock().running = true;
+        let waiter = {
+            let audit = audit.clone();
+            tokio::spawn(async move { emit(&audit).await })
+        };
+        until(|| audit.inner.worm.queued_len() == 1).await;
+        audit.inner.worm.lock().queue.clear();
+        let err = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("the waiter must not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("dropped the waiter"), "{err}");
+    }
+
+    /// Finalizing with the Audit pipe gone: the WORM event is refused and
+    /// counted, the recording is still closed.
+    #[tokio::test]
+    async fn finalize_with_audit_gone_is_refused_and_counted() {
+        let (audit, rx, dir) = two_phase_audit("sess-fin-gone").await;
+        drop(rx);
+        let before = audit.worm_dropped();
+        audit.finalize_recording("sess-fin-gone", Some("u1"), "terminate", false);
+        until(|| audit.worm_dropped() > before).await;
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
