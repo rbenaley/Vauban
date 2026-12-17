@@ -117,10 +117,61 @@ pub struct MandateState {
     /// Memorized JSON-RPC bodies for idempotent replay (no second upstream).
     #[serde(with = "mandate_results_serde")]
     pub results: HashMap<(String, String), Value>,
-    /// Step consumed pending upstream success — rolled back on failure.
+    /// The one step allowed and not settled yet: `(step_id, call_digest)`.
+    /// While it is set every other call is refused (`step_inflight`).
     pub inflight: Option<(String, String)>,
     /// Unix seconds; after this the mandate is dead (fail-closed).
     pub expires_at: f64,
+    /// Step whose call reached the upstream without a known result. The
+    /// mission stops there: nothing more runs under this approval, and only
+    /// a new Story + Contract (a new human approval) replaces it.
+    #[serde(default)]
+    pub interrupted: Option<String>,
+}
+
+/// What happened to the call of the step in flight.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepOutcome {
+    /// The upstream answered: the body is kept for an idempotent replay.
+    Committed(Value),
+    /// The call never left Vauban: the step may run again.
+    NotSent,
+    /// The call left Vauban and its result is unknown (timeout after the
+    /// send, connection lost, unreadable answer, result not recorded).
+    Unknown,
+}
+
+pub const OUTCOME_COMMITTED: &str = "committed";
+pub const OUTCOME_NOT_SENT: &str = "not_sent";
+pub const OUTCOME_UNKNOWN: &str = "unknown";
+
+/// `data.reason` an agent gets when its sealed step left Vauban and the
+/// result is unknown: the mission is interrupted.
+pub const REASON_STEP_OUTCOME_UNKNOWN: &str = "step_outcome_unknown";
+/// CheckStep refusal once a mission is interrupted.
+pub const REASON_MISSION_INTERRUPTED: &str = "mission_interrupted";
+
+impl StepOutcome {
+    /// Wire form of the outcome (`SettleMcpMandateStep.outcome`).
+    pub fn wire(&self) -> &'static str {
+        match self {
+            Self::Committed(_) => OUTCOME_COMMITTED,
+            Self::NotSent => OUTCOME_NOT_SENT,
+            Self::Unknown => OUTCOME_UNKNOWN,
+        }
+    }
+
+    /// Read back a wire outcome; `None` for anything else.
+    pub fn from_wire(outcome: &str, result_json: &str) -> Option<Self> {
+        match outcome {
+            OUTCOME_COMMITTED => Some(Self::Committed(
+                serde_json::from_str(result_json).unwrap_or(Value::Null),
+            )),
+            OUTCOME_NOT_SENT => Some(Self::NotSent),
+            OUTCOME_UNKNOWN => Some(Self::Unknown),
+            _ => None,
+        }
+    }
 }
 
 mod mandate_results_serde {
@@ -419,6 +470,7 @@ pub fn seal_mandate(
         results: HashMap::new(),
         inflight: None,
         expires_at: now + MISSION_TTL_DEFAULT_SECS,
+        interrupted: None,
     })
 }
 
@@ -426,8 +478,10 @@ pub fn is_expired(mandate: &MandateState, now: f64) -> bool {
     now > mandate.expires_at
 }
 
+/// The mission is over: every step done, or interrupted.
 pub fn all_steps_done(mandate: &MandateState) -> bool {
-    mandate.steps.iter().all(|s| s.consumed) && mandate.inflight.is_none()
+    mandate.interrupted.is_some()
+        || (mandate.steps.iter().all(|s| s.consumed) && mandate.inflight.is_none())
 }
 
 /// PEP CheckStep applies only while the mission is in progress.
@@ -481,31 +535,66 @@ pub fn pep_treat_as_require_plan(require_plan: bool, mandate: Option<&MandateSta
     require_plan || mandate.is_some_and(pep_mandate_active)
 }
 
-/// Store memorized result after successful upstream; clear mandate when done.
+/// Settle the step in flight. Acts only when `call_digest` names it, so a
+/// late or foreign settle never touches another step. Returns `true` when
+/// the mission is now interrupted.
+pub fn settle_step(mandate: &mut MandateState, call_digest: &str, outcome: StepOutcome) -> bool {
+    let Some((step_id, digest)) = mandate.inflight.clone() else {
+        return false;
+    };
+    if digest != call_digest {
+        return false;
+    }
+    mandate.inflight = None;
+    match outcome {
+        StepOutcome::Committed(body) => {
+            mandate.results.insert((step_id, digest), body);
+            false
+        }
+        StepOutcome::NotSent => {
+            if let Some(s) = mandate.steps.iter_mut().find(|s| s.step_id == step_id) {
+                s.consumed = false;
+            }
+            false
+        }
+        StepOutcome::Unknown => {
+            mandate.interrupted = Some(step_id);
+            true
+        }
+    }
+}
+
+/// The upstream answered the step in flight: keep its body for replay.
+/// No effect unless `(step_id, call_digest)` is the step in flight.
+/// Tests only: production settles through [`settle_step`].
+#[cfg(any(test, feature = "test-seams"))]
 pub fn commit_step_result(
     mandate: &mut MandateState,
     step_id: &str,
     call_digest: &str,
     body: Value,
 ) {
-    mandate
-        .results
-        .insert((step_id.to_string(), call_digest.to_string()), body);
     if mandate
         .inflight
         .as_ref()
         .is_some_and(|(s, d)| s == step_id && d == call_digest)
     {
-        mandate.inflight = None;
+        settle_step(mandate, call_digest, StepOutcome::Committed(body));
     }
 }
 
-/// Upstream failed after Allow — restore step so the agent can retry.
+/// The call of the step in flight never left Vauban: the step may run again.
+/// Tests only: production settles through [`settle_inflight`].
+#[cfg(test)]
 pub fn rollback_inflight(mandate: &mut MandateState) {
-    if let Some((step_id, _)) = mandate.inflight.take()
-        && let Some(s) = mandate.steps.iter_mut().find(|s| s.step_id == step_id)
-    {
-        s.consumed = false;
+    settle_inflight(mandate, StepOutcome::NotSent);
+}
+
+/// Settle whatever step is in flight (legacy `Commit` / `Rollback` verbs).
+pub fn settle_inflight(mandate: &mut MandateState, outcome: StepOutcome) -> bool {
+    match mandate.inflight.clone() {
+        Some((_, digest)) => settle_step(mandate, &digest, outcome),
+        None => false,
     }
 }
 
@@ -515,6 +604,11 @@ pub fn check_step(
     tool: &str,
     args: Option<&Value>,
 ) -> CheckStepOutcome {
+    if mandate.interrupted.is_some() {
+        return CheckStepOutcome::Deny {
+            reason: REASON_MISSION_INTERRUPTED,
+        };
+    }
     let call_digest = digest_call_body(tool, args);
     let args_d = digest_args_raw(args);
 
@@ -533,12 +627,10 @@ pub fn check_step(
         }
     }
 
-    // Same body reserved but upstream not finished yet.
-    if mandate
-        .inflight
-        .as_ref()
-        .is_some_and(|(_, d)| d == &call_digest)
-    {
+    // One step at a time: until the step in flight is settled, a later step
+    // could run before its predecessor succeeded, and a settle could land on
+    // the wrong step. Not a drift: the agent retries.
+    if mandate.inflight.is_some() {
         return CheckStepOutcome::Deny {
             reason: "step_inflight",
         };
@@ -1161,5 +1253,149 @@ mod tests {
             back.results.get(&("1".into(), "deadbeef".into())),
             Some(&json!({"ok": true}))
         );
+    }
+
+    /// Contract `backup` then `drop`, `drop` only after `backup`.
+    fn backup_then_drop() -> MandateState {
+        let c = Contract {
+            approval: ApprovalKind::Mission,
+            edges: vec![["1".into(), "2".into()]],
+            steps: vec![
+                ContractStep {
+                    step_id: "1".into(),
+                    operation: "backup".into(),
+                    intent: "Back up the production database".into(),
+                    mode: BindingMode::Literal,
+                    arguments: json!({"db": "prod"}),
+                    precedes: vec![],
+                },
+                ContractStep {
+                    step_id: "2".into(),
+                    operation: "drop".into(),
+                    intent: "Drop the production database after the backup".into(),
+                    mode: BindingMode::Literal,
+                    arguments: json!({"db": "prod"}),
+                    precedes: vec![],
+                },
+            ],
+        };
+        seal_mandate("m", "s", "a", &c, 1_000.0).unwrap()
+    }
+
+    fn allow(m: &mut MandateState, tool: &str) -> String {
+        match check_step(m, tool, Some(&json!({"db": "prod"}))) {
+            CheckStepOutcome::Allow { call_digest, .. } => call_digest,
+            other => panic!("{tool}: {other:?}"),
+        }
+    }
+
+    fn deny(m: &mut MandateState, tool: &str) -> &'static str {
+        match check_step(m, tool, Some(&json!({"db": "prod"}))) {
+            CheckStepOutcome::Deny { reason } => reason,
+            other => panic!("{tool}: {other:?}"),
+        }
+    }
+
+    /// The reported attack: `backup` and `drop` sent together. `drop` waits
+    /// while `backup` is in flight, and a failed `backup` cannot hand its
+    /// slot to `drop`.
+    #[test]
+    fn a_successor_waits_while_its_predecessor_is_in_flight() {
+        let mut m = backup_then_drop();
+        let backup = allow(&mut m, "backup");
+        assert_eq!(deny(&mut m, "drop"), "step_inflight");
+        assert!(!is_perimeter_drift("step_inflight"));
+        settle_step(&mut m, &backup, StepOutcome::NotSent);
+        assert_eq!(
+            deny(&mut m, "drop"),
+            "args_mismatch_or_precedence",
+            "backup never ran: drop is still out of order"
+        );
+        let backup = allow(&mut m, "backup");
+        settle_step(&mut m, &backup, StepOutcome::Committed(json!({"ok": 1})));
+        let drop = allow(&mut m, "drop");
+        settle_step(&mut m, &drop, StepOutcome::Committed(json!({"ok": 2})));
+        assert!(all_steps_done(&m));
+    }
+
+    /// A call that left Vauban with no known result is never sent again
+    /// under the same approval: the mission is interrupted.
+    #[test]
+    fn an_unknown_outcome_interrupts_the_mission() {
+        let mut m = backup_then_drop();
+        let backup = allow(&mut m, "backup");
+        assert!(settle_step(&mut m, &backup, StepOutcome::Unknown));
+        assert_eq!(m.interrupted.as_deref(), Some("1"));
+        assert!(m.inflight.is_none());
+        assert!(all_steps_done(&m) && !pep_mandate_active(&m));
+        assert_eq!(deny(&mut m, "backup"), REASON_MISSION_INTERRUPTED);
+        assert_eq!(deny(&mut m, "drop"), REASON_MISSION_INTERRUPTED);
+        assert!(!is_perimeter_drift(REASON_MISSION_INTERRUPTED));
+    }
+
+    #[test]
+    fn a_settle_for_another_call_changes_nothing() {
+        let mut m = backup_then_drop();
+        let backup = allow(&mut m, "backup");
+        let before = serde_json::to_value(&m).unwrap();
+        for outcome in [
+            StepOutcome::Committed(json!({})),
+            StepOutcome::NotSent,
+            StepOutcome::Unknown,
+        ] {
+            assert!(!settle_step(&mut m, "not-the-call", outcome));
+        }
+        assert_eq!(serde_json::to_value(&m).unwrap(), before);
+        commit_step_result(&mut m, "2", &backup, json!({}));
+        assert_eq!(serde_json::to_value(&m).unwrap(), before, "wrong step id");
+        settle_step(&mut m, &backup, StepOutcome::Committed(json!({"ok": 1})));
+        assert!(
+            !settle_step(&mut m, &backup, StepOutcome::Unknown),
+            "settled once"
+        );
+        assert!(m.interrupted.is_none());
+    }
+
+    #[test]
+    fn outcomes_round_trip_on_the_wire() {
+        for o in [
+            StepOutcome::Committed(json!({"result": 1})),
+            StepOutcome::NotSent,
+            StepOutcome::Unknown,
+        ] {
+            let body = match &o {
+                StepOutcome::Committed(v) => v.to_string(),
+                _ => String::new(),
+            };
+            assert_eq!(StepOutcome::from_wire(o.wire(), &body), Some(o));
+        }
+        assert_eq!(StepOutcome::from_wire("maybe", ""), None);
+        assert_eq!(OUTCOME_COMMITTED, "committed");
+        assert_eq!(OUTCOME_NOT_SENT, "not_sent");
+        assert_eq!(OUTCOME_UNKNOWN, "unknown");
+    }
+
+    /// Rows written before `interrupted` existed still load.
+    #[test]
+    fn a_mandate_stored_before_interruption_existed_loads() {
+        let m = backup_then_drop();
+        let mut v = serde_json::to_value(&m).unwrap();
+        v.as_object_mut().unwrap().remove("interrupted");
+        let back: MandateState = serde_json::from_value(v).unwrap();
+        assert!(back.interrupted.is_none());
+    }
+
+    #[test]
+    fn legacy_settles_act_on_the_step_in_flight() {
+        let mut m = backup_then_drop();
+        rollback_inflight(&mut m);
+        assert!(
+            !settle_inflight(&mut m, StepOutcome::Unknown),
+            "nothing in flight"
+        );
+        allow(&mut m, "backup");
+        rollback_inflight(&mut m);
+        allow(&mut m, "backup");
+        assert!(settle_inflight(&mut m, StepOutcome::Unknown));
     }
 }

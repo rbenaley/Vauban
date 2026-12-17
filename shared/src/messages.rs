@@ -2324,6 +2324,17 @@ pub enum AccessRequest {
     /// Addresses of the mandates whose opening window is running.
     /// Caller = proxy_ssh only, at boot. Appended at END.
     ListSftpMandateAddresses,
+
+    /// Mission Seal: settle the step in flight named by `call_digest`.
+    /// `outcome` is `committed` (with `result_json`), `not_sent` or
+    /// `unknown` (the call left Vauban, result unknown: the mission is
+    /// interrupted). Caller = proxy_mcp only. Appended at END.
+    SettleMcpMandateStep {
+        session_id: String,
+        call_digest: String,
+        outcome: String,
+        result_json: String,
+    },
 }
 
 /// Access control response from vauban-access.
@@ -2756,7 +2767,7 @@ pub enum AuditEventType {
     /// (possible MITM / IP squatting). Security-critical: emitted via
     /// `emit_audit_critical` and NEVER cached.
     VaultHostIdentityMismatch,
-    // ---- appended for MCP Lot 1a (audit / WORM proofs) ----
+    // ---- appended for MCP v1 (audit / WORM proofs) ----
     // Appended at the end to keep existing wire discriminants stable.
     /// MCP session envelope materialized in the L7 gateway.
     McpSessionOpened,
@@ -2829,11 +2840,17 @@ pub enum AuditEventType {
     /// An SFTP mandate was revoked. Details carry the mandate id, the
     /// author and the reason.
     SftpMandateRevoked,
+    // ---- appended for contestation claims ----
+    /// A contestation's claim changed hands without a decision: released
+    /// after 24 h (`change: "expired"`) or taken over by an administrator
+    /// (`change: "taken_over"`). Details carry the contestation, the
+    /// reviewer before and after.
+    McpContestationClaimChanged,
 }
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 84;
+    pub const COUNT: usize = 85;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -2921,6 +2938,7 @@ impl AuditEventType {
         AuditEventType::RdpAuthFailed,
         AuditEventType::SftpMandateIssued,
         AuditEventType::SftpMandateRevoked,
+        AuditEventType::McpContestationClaimChanged,
     ];
 
     /// Coarse category, for log pivoting and the drift test. EXHAUSTIVE match
@@ -3008,6 +3026,7 @@ impl AuditEventType {
             | AuditEventType::McpAccessDecision
             | AuditEventType::McpContestationOpened
             | AuditEventType::McpContestationResolved
+            | AuditEventType::McpContestationClaimChanged
             | AuditEventType::McpToolCallUpstreamFailed
             | AuditEventType::McpToolDefinitionDrift => "mcp",
             AuditEventType::ApiKeyRevoked | AuditEventType::ApiKeyRotated => "user",
@@ -3642,6 +3661,9 @@ pub enum Message {
         require_seal: bool,
         /// Visit-start unix seconds; proxy YYYY/MM recording dir (not `now()`).
         recording_open_unix: u64,
+        /// Vauban username of `user_id`. Sent upstream with the user and
+        /// visit UUIDs when `forward_identity_headers` is set.
+        user_name: String,
     },
     McpSessionOpened {
         request_id: u64,
@@ -4711,6 +4733,63 @@ pub enum Message {
         partial: bool,
         meta_json_relative_path: String,
     },
+    /// One part of a `tool_constraints_json` too large for one message
+    /// (Web -> ProxyMcp), sent before the `McpSessionOpen` that names it
+    /// under `__vauban_constraints_parts`. The proxy joins the parts,
+    /// checks their digest, and refuses an open whose parts are missing.
+    /// Appended at END.
+    McpSessionCards {
+        session_id: String,
+        part: u32,
+        parts: u32,
+        chunk: String,
+    },
+    /// Web wrote the catalogue change of a `McpToolDefinitionDrift`
+    /// (Web -> ProxyMcp): the proxy stops resending that report.
+    /// Appended at END.
+    McpToolDefinitionDriftAck {
+        asset_id: String,
+        tool: String,
+        live_fp: String,
+    },
+    /// The proxy could not compare a server's tools after its retries
+    /// (ProxyMcp -> Web): every tool of the asset is refused until a
+    /// comparison succeeds. Web audits it and mails the approvers.
+    /// Appended at END.
+    McpServerUnverifiable {
+        session_id: String,
+        asset_id: String,
+        detail: String,
+    },
+    /// The asset's identity signing key for one visit (Web -> Proxy-MCP),
+    /// sent before its `McpSessionOpen` when the asset forwards identity:
+    /// the Ed25519 seed as vault ciphertext only (`credentials` domain),
+    /// never in clear. The proxy decrypts it and signs `X-Vauban-Identity`
+    /// on every upstream request. Appended at END.
+    McpSessionSigningKey {
+        session_id: String,
+        key_blob: Vec<u8>,
+    },
+    /// Encrypt plaintext for one asset in a key domain bound to assets
+    /// (`mcp_credentials`, `mcp_identity`). The asset UUID (canonical form)
+    /// is authenticated with the text: the ciphertext opens only for that
+    /// asset and that domain. Answered by `VaultEncryptResponse`.
+    /// Appended at END.
+    VaultEncryptBound {
+        request_id: u64,
+        domain: String,
+        asset_id: String,
+        plaintext: SensitiveString,
+    },
+    /// Decrypt a ciphertext sealed by `VaultEncryptBound` for `asset_id`.
+    /// A shared-domain ciphertext, or one sealed for another asset, is
+    /// refused. Answered by `VaultDecryptResponse`. Appended at END.
+    VaultDecryptBound {
+        request_id: u64,
+        domain: String,
+        asset_id: String,
+        ciphertext: String,
+    },
 }
 
 /// Largest payload of one [`Message::McpRelayBody`] or [`Message::McpTunnelData`].
@@ -4737,6 +4816,8 @@ impl Message {
             | Message::VaultEncryptResponse { request_id, .. }
             | Message::VaultDecrypt { request_id, .. }
             | Message::VaultDecryptResponse { request_id, .. }
+            | Message::VaultEncryptBound { request_id, .. }
+            | Message::VaultDecryptBound { request_id, .. }
             | Message::VaultMfaGenerate { request_id, .. }
             | Message::VaultMfaGenerateResponse { request_id, .. }
             | Message::VaultMfaVerify { request_id, .. }
@@ -4801,6 +4882,24 @@ impl Message {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bound_vault_verbs_carry_their_request_id() {
+        let seal = Message::VaultEncryptBound {
+            request_id: 9,
+            domain: "mcp_credentials".into(),
+            asset_id: "a".into(),
+            plaintext: super::SensitiveString::new("p".into()),
+        };
+        let open = Message::VaultDecryptBound {
+            request_id: 10,
+            domain: "mcp_identity".into(),
+            asset_id: "a".into(),
+            ciphertext: "v1:x".into(),
+        };
+        assert_eq!(seal.request_id(), Some(9));
+        assert_eq!(open.request_id(), Some(10));
+    }
+
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -5156,7 +5255,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 84);
+        assert_eq!(AuditEventType::COUNT, 85);
     }
 
     #[test]
@@ -6097,6 +6196,7 @@ mod tests {
             recording_open_unix: 1_700_000_000,
             transport: "direct".into(),
             require_seal: true,
+            user_name: "alice".into(),
         };
         assert_eq!(open.request_id(), Some(9));
         let decoded: Message = deserialize(&serialize(&open));
@@ -6915,10 +7015,7 @@ mod tests {
     fn test_sftp_audit_events_are_appended_last() {
         assert_eq!(serialize(&AuditEventType::SftpMandateIssued), vec![82]);
         assert_eq!(serialize(&AuditEventType::SftpMandateRevoked), vec![83]);
-        assert_eq!(
-            AuditEventType::ALL.last(),
-            Some(&AuditEventType::SftpMandateRevoked)
-        );
+        assert_eq!(AuditEventType::ALL[83], AuditEventType::SftpMandateRevoked);
         assert_eq!(AuditEventType::SftpMandateIssued.category(), "session");
         assert_eq!(AuditEventType::SftpMandateRevoked.category(), "session");
     }
@@ -7033,6 +7130,12 @@ mod tests {
                 reason: "user".into(),
             },
             AccessRequest::ListSftpMandateAddresses,
+            AccessRequest::SettleMcpMandateStep {
+                session_id: "s".into(),
+                call_digest: "d".into(),
+                outcome: "not_sent".into(),
+                result_json: String::new(),
+            },
         ];
         for (offset, request) in requests.iter().enumerate() {
             assert_eq!(

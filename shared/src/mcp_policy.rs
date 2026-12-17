@@ -86,6 +86,12 @@ pub fn effective_callable_tools(
     let Some(catalog) = catalog else {
         return BTreeSet::new();
     };
+    // Catalogue names are read like rule names: trimmed, blanks dropped.
+    let catalog: BTreeSet<String> = catalog
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut effective: Option<BTreeSet<String>> = None;
     for (allow, hitl, plan) in rows {
         let set = mcp_rule_callable_tools(allow, hitl, plan).unwrap_or_default();
@@ -146,6 +152,24 @@ pub fn prune_rule_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalogue_and_rule_names_meet_after_trim() {
+        let rows = vec![(
+            Some(vec![Some(" echo ".into()), Some("list".into())]),
+            None,
+            None,
+        )];
+        let catalog: BTreeSet<String> = [" list", "echo\t", "  "]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let got = effective_callable_tools(rows, Some(catalog));
+        assert_eq!(
+            got,
+            ["echo", "list"].iter().map(|s| (*s).to_string()).collect()
+        );
+    }
 
     #[test]
     fn unions_hitl_and_require_plan() {

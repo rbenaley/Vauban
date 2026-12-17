@@ -16,6 +16,14 @@ pub const RESERVED_PREFIX: &str = "__vauban";
 /// instructions fingerprint, and the `tool` value of an instructions drift.
 pub const INSTRUCTIONS_KEY: &str = "__vauban_upstream_instructions";
 
+/// `tool` of the acknowledgement web sends for an unverifiable server
+/// (`McpToolDefinitionDriftAck`, with an empty `live_fp`).
+pub const SERVER_UNVERIFIABLE_KEY: &str = "__vauban_server_unverifiable";
+
+/// Told to the agent (`data.message` of `-32001`) and to the visit owner
+/// (sidebar notice) when an administrator disapproves a tool.
+pub const DISAPPROVED_TOOL_MESSAGE: &str = "This tool was disapproved by an administrator and can no longer be used. Ask an administrator if you need it.";
+
 /// Text shown to the agent (`-32002` `data.message`) and to the session
 /// owner (web sidebar) when an approved tool is quarantined after an
 /// upstream definition change.
@@ -81,6 +89,74 @@ impl ToolDefinition {
     }
 }
 
+/// Fields of a tool, besides `name`, `description` and `inputSchema`, that
+/// an approval covers and Vauban serves once approved. Anything
+/// else a server adds (`_meta`, unknown fields) is never served.
+pub const EXTRA_FIELDS: [&str; 3] = ["title", "annotations", "outputSchema"];
+
+/// Largest tool definition (the fields above, serialised) Vauban approves
+/// and carries to the proxy.
+pub const MAX_CARD_BYTES: usize = 16 * 1024;
+
+/// Reserved key of `tool_constraints_json` carrying the server card kept at
+/// discovery (`{"name", "version", "capabilities"}`).
+pub const SERVER_CARD_KEY: &str = "__vauban_server_card";
+
+/// Reserved key of a `tool_constraints_json` sent in parts
+/// (`{"parts": n, "digest": "<blake3 hex>"}`), see `McpSessionCards`.
+pub const CONSTRAINTS_PARTS_KEY: &str = "__vauban_constraints_parts";
+
+/// The [`EXTRA_FIELDS`] a tool object carries; `None` when it has none.
+pub fn tool_extras(tool: &Value) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    for k in EXTRA_FIELDS {
+        if let Some(v) = tool.get(k).filter(|v| !v.is_null()) {
+            out.insert(k.to_string(), v.clone());
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// Fingerprint of a whole approved card: the definition's
+/// [`schema_fingerprint`] alone when `extras` is `None` (an approval that
+/// saw no extras, or a legacy one), otherwise bound to the extras too.
+/// `Some({})` (approved with none) differs from `None`.
+pub fn card_fingerprint(schema_fp: &str, extras: Option<&Value>) -> String {
+    let Some(extras) = extras else {
+        return schema_fp.to_string();
+    };
+    let mut hasher = blake3::Hasher::new();
+    // The domain string keeps its first spelling on purpose: changing it
+    // would change every stored card fingerprint and unapprove every tool.
+    hasher.update(b"vauban-mcp-fiche\0");
+    hasher.update(schema_fp.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&serde_json::to_vec(extras).unwrap_or_default());
+    hasher.finalize().to_hex().to_string()
+}
+
+/// The server card an `initialize` result shows: name and version from
+/// `serverInfo`, and `capabilities`. Instructions are pinned on their own.
+pub fn server_card(initialize_result: &Value) -> Value {
+    let info = initialize_result.get("serverInfo");
+    serde_json::json!({
+        "name": info.and_then(|i| i.get("name")).cloned().unwrap_or(Value::Null),
+        "version": info.and_then(|i| i.get("version")).cloned().unwrap_or(Value::Null),
+        "capabilities": initialize_result.get("capabilities").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// The part of a server card whose change is a signal: name, version and
+/// the `tools` capability. Other capabilities may follow the protocol
+/// version a client negotiates, so they would signal on every connection.
+pub fn server_card_signal_part(card: &Value) -> Value {
+    serde_json::json!({
+        "name": card.get("name").cloned().unwrap_or(Value::Null),
+        "version": card.get("version").cloned().unwrap_or(Value::Null),
+        "tools": card.pointer("/capabilities/tools").cloned().unwrap_or(Value::Null),
+    })
+}
+
 /// Non-empty `instructions` string of an `initialize` result.
 pub fn upstream_instructions(initialize_result: &Value) -> Option<&str> {
     initialize_result
@@ -93,6 +169,51 @@ pub fn upstream_instructions(initialize_result: &Value) -> Option<&str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn extras_are_the_approved_fields_only() {
+        let t = json!({"name": "t", "title": "T", "annotations": {"readOnlyHint": true},
+                       "outputSchema": {"type": "object"}, "_meta": {"x": 1}, "icon": "i",
+                       "description": "d"});
+        assert_eq!(
+            tool_extras(&t),
+            Some(json!({"title": "T", "annotations": {"readOnlyHint": true},
+                        "outputSchema": {"type": "object"}}))
+        );
+        assert_eq!(tool_extras(&json!({"name": "t", "title": null})), None);
+    }
+
+    #[test]
+    fn card_fingerprint_binds_extras_and_tells_none_from_empty() {
+        let fp = schema_fingerprint("t", "d", None);
+        assert_eq!(card_fingerprint(&fp, None), fp);
+        let empty = card_fingerprint(&fp, Some(&json!({})));
+        assert_ne!(empty, fp);
+        let titled = card_fingerprint(&fp, Some(&json!({"title": "T"})));
+        assert_ne!(titled, empty);
+        assert_eq!(titled, card_fingerprint(&fp, Some(&json!({"title": "T"}))));
+        assert_eq!(titled, {
+            let mut h = blake3::Hasher::new();
+            h.update(b"vauban-mcp-fiche\0");
+            h.update(fp.as_bytes());
+            h.update(b"\0{\"title\":\"T\"}");
+            h.finalize().to_hex().to_string()
+        });
+    }
+
+    #[test]
+    fn server_card_reads_name_version_and_capabilities() {
+        let init = json!({"serverInfo": {"name": "ops", "version": "1"},
+                          "capabilities": {"tools": {"listChanged": true}}, "instructions": "x"});
+        assert_eq!(
+            server_card(&init),
+            json!({"name": "ops", "version": "1", "capabilities": {"tools": {"listChanged": true}}})
+        );
+        assert_eq!(
+            server_card(&json!({})),
+            json!({"name": null, "version": null, "capabilities": null})
+        );
+    }
 
     #[test]
     fn schema_fingerprint_is_stable_and_field_sensitive() {
@@ -172,5 +293,35 @@ mod tests {
         assert_eq!(upstream_instructions(&json!({"instructions": ""})), None);
         assert_eq!(upstream_instructions(&json!({"instructions": 3})), None);
         assert_eq!(upstream_instructions(&json!({})), None);
+    }
+
+    #[test]
+    fn a_server_card_signals_on_name_version_and_tools_only() {
+        let card = |caps: Value, version: &str| {
+            server_card(&serde_json::json!({
+                "serverInfo": {"name": "ops", "version": version},
+                "capabilities": caps
+            }))
+        };
+        let part = |c: &Value| server_card_signal_part(c);
+        let base = card(serde_json::json!({"tools": {}}), "1");
+        assert_eq!(
+            part(&base),
+            part(&card(
+                serde_json::json!({"tools": {}, "completions": {}}),
+                "1"
+            ))
+        );
+        assert_ne!(
+            part(&base),
+            part(&card(serde_json::json!({"tools": {}}), "2"))
+        );
+        assert_ne!(
+            part(&base),
+            part(&card(
+                serde_json::json!({"tools": {"listChanged": true}}),
+                "1"
+            ))
+        );
     }
 }

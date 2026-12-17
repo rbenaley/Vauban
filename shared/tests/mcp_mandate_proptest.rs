@@ -4,11 +4,26 @@
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use shared::mcp_mandate::{
-    ApprovalKind, BindingMode, CheckStepOutcome, Contract, ContractStep, MandateState,
-    all_steps_done, check_step, commit_step_result, parse_contract, parse_story, rollback_inflight,
-    seal_mandate, strip_vauban_from_rpc_body,
+    ApprovalKind, BindingMode, CheckStepOutcome, Contract, ContractStep, MandateState, StepOutcome,
+    all_steps_done, check_step, parse_contract, parse_story, seal_mandate, settle_inflight,
+    settle_step, strip_vauban_from_rpc_body,
 };
 use shared::mcp_tool_fingerprint::schema_fingerprint;
+
+/// The upstream answered the step in flight (as the proxy settles it).
+fn commit_step_result(m: &mut MandateState, step_id: &str, call_digest: &str, body: Value) {
+    if m.inflight
+        .as_ref()
+        .is_some_and(|(s, d)| s == step_id && d == call_digest)
+    {
+        settle_step(m, call_digest, StepOutcome::Committed(body));
+    }
+}
+
+/// The call of the step in flight never left Vauban.
+fn rollback_inflight(m: &mut MandateState) {
+    settle_inflight(m, StepOutcome::NotSent);
+}
 
 const OPS: [&str; 3] = ["echo", "get_time", "read_file"];
 
@@ -233,6 +248,82 @@ proptest! {
         }
         for (k, v) in &meta {
             prop_assert_eq!(body.pointer(&format!("/params/_meta/{k}")), Some(&json!(v)));
+        }
+    }
+}
+
+/// One move of a racing agent: ask for a step, or settle the call in flight.
+#[derive(Debug, Clone)]
+enum Move {
+    Check(prop::sample::Index),
+    Settle(u8),
+}
+
+fn moves() -> impl Strategy<Value = Vec<Move>> {
+    prop::collection::vec(
+        prop_oneof![
+            3 => any::<prop::sample::Index>().prop_map(Move::Check),
+            2 => (0u8..3).prop_map(Move::Settle),
+        ],
+        0..48,
+    )
+}
+
+proptest! {
+    /// Calls arrive in any order and every call ends in any way. A step
+    /// never runs twice, never starts before every predecessor succeeded,
+    /// and nothing starts once a call ended with an unknown result.
+    #[test]
+    fn a_sealed_step_runs_once_and_in_order(c in contract(), ms in moves()) {
+        use shared::mcp_mandate::{StepOutcome, settle_step};
+        use std::collections::{HashMap, HashSet};
+        let mut m = seal(&c);
+        let preds: HashMap<String, Vec<String>> = m
+            .steps
+            .iter()
+            .map(|s| (s.step_id.clone(), s.predecessors.clone()))
+            .collect();
+        let mut in_flight: Option<(String, String)> = None;
+        let mut sent: HashMap<String, u32> = HashMap::new();
+        let mut succeeded: HashSet<String> = HashSet::new();
+        let mut unknown_seen = false;
+        for mv in ms {
+            match mv {
+                Move::Check(i) => {
+                    let s = i.get(&c.steps);
+                    if let CheckStepOutcome::Allow { step_id, call_digest } = call(&mut m, s) {
+                        prop_assert!(in_flight.is_none(), "two steps in flight");
+                        prop_assert!(!unknown_seen, "{step_id} allowed after an unknown outcome");
+                        for p in &preds[&step_id] {
+                            prop_assert!(succeeded.contains(p), "{step_id} before {p} succeeded");
+                        }
+                        in_flight = Some((step_id, call_digest));
+                    }
+                }
+                Move::Settle(k) => {
+                    let Some((step_id, digest)) = in_flight.take() else { continue };
+                    let outcome = match k {
+                        0 => StepOutcome::Committed(json!({ "ok": step_id })),
+                        1 => StepOutcome::NotSent,
+                        _ => StepOutcome::Unknown,
+                    };
+                    match outcome {
+                        StepOutcome::Committed(_) => {
+                            *sent.entry(step_id.clone()).or_default() += 1;
+                            succeeded.insert(step_id.clone());
+                        }
+                        StepOutcome::Unknown => {
+                            *sent.entry(step_id.clone()).or_default() += 1;
+                            unknown_seen = true;
+                        }
+                        StepOutcome::NotSent => {}
+                    }
+                    settle_step(&mut m, &digest, outcome);
+                }
+            }
+            for (step, n) in &sent {
+                prop_assert!(*n <= 1, "{step} reached the upstream {n} times");
+            }
         }
     }
 }
