@@ -88,6 +88,7 @@ fn is_mcp_pep_verb(req: &AccessRequest) -> bool {
             | AccessRequest::CommitMcpMandateStep { .. }
             | AccessRequest::RollbackMcpMandateStep { .. }
             | AccessRequest::ClearMcpMandate { .. }
+            | AccessRequest::SettleMcpMandateStep { .. }
     )
 }
 
@@ -265,6 +266,12 @@ mod tests {
             }),
             req(AccessRequest::ClearMcpMandate {
                 session_id: "s".into(),
+            }),
+            req(AccessRequest::SettleMcpMandateStep {
+                session_id: "s".into(),
+                call_digest: "d".into(),
+                outcome: "committed".into(),
+                result_json: "{}".into(),
             }),
         ]
     }

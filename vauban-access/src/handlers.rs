@@ -580,7 +580,8 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
         | AccessRequest::CheckStepAuthorized { .. }
         | AccessRequest::CommitMcpMandateStep { .. }
         | AccessRequest::RollbackMcpMandateStep { .. }
-        | AccessRequest::ClearMcpMandate { .. } => {
+        | AccessRequest::ClearMcpMandate { .. }
+        | AccessRequest::SettleMcpMandateStep { .. } => {
             crate::mcp_pdp::handle(Some(pool), request).await
         }
 
@@ -4146,6 +4147,36 @@ mod tests {
         ids
     }
 
+    /// Paging with a small and with a large page reads the same rows,
+    /// this test's own among them. Tests running alongside add and delete
+    /// rows of the same table, and offset paging over a table that changes
+    /// may skip or repeat a row: the reads are compared once the table
+    /// held still across them (before, both pagings, after). A paging bug
+    /// differs on every try.
+    async fn assert_paging_complete<K, F, Fut>(collect: F, own: &[K])
+    where
+        K: Ord + std::fmt::Debug,
+        F: Fn(u32) -> Fut,
+        Fut: std::future::Future<Output = Vec<K>>,
+    {
+        let mut last = None;
+        for _ in 0..50 {
+            let before = collect(256).await;
+            let small = collect(50).await;
+            let large = collect(256).await;
+            let after = collect(256).await;
+            if before == after && small == large && large == before {
+                for key in own {
+                    assert!(large.contains(key), "{key:?} missing from the paging");
+                }
+                return;
+            }
+            last = Some((before, small, large, after));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("paging never matched: (before, 50, 256, after) = {last:?}");
+    }
+
     use std::collections::HashSet;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4296,9 +4327,10 @@ mod tests {
     }
 
     async fn insert_test_user(pool: &DbPool, username: &str) -> i32 {
+        use diesel::OptionalExtension;
         let mut conn = pool.get().await.unwrap();
         let email = format!("{username}@test.local");
-        diesel::insert_into(users::table)
+        let inserted = diesel::insert_into(users::table)
             .values((
                 users::username.eq(username),
                 users::email.eq(&email),
@@ -4307,17 +4339,62 @@ mod tests {
                 users::is_staff.eq(false),
                 users::is_active.eq(true),
             ))
-            .on_conflict(users::username)
-            .do_update()
-            .set(users::username.eq(users::username))
+            // No conflict target: every unique index arbitrates, so a
+            // test inserting the same name at the same time (the unique
+            // index is on `lower(username)`) makes this a no-op instead
+            // of a unique violation.
+            .on_conflict_do_nothing()
             .returning(users::id)
             .get_result::<i32>(&mut conn)
             .await
-            .unwrap()
+            .optional()
+            .unwrap();
+        match inserted {
+            Some(id) => id,
+            None => users::table
+                .filter(
+                    diesel::dsl::sql::<diesel::sql_types::Bool>("lower(username) = lower(")
+                        .bind::<diesel::sql_types::Text, _>(username)
+                        .sql(")"),
+                )
+                .select(users::id)
+                .first::<i32>(&mut conn)
+                .await
+                .unwrap(),
+        }
     }
 
     async fn ensure_test_user(pool: &DbPool) -> i32 {
         insert_test_user(pool, "access_test_user").await
+    }
+
+    /// Tests insert the shared user at the same time, in any case: each
+    /// gets the one row, never a unique violation.
+    #[tokio::test]
+    async fn battle_test_users_inserted_at_once_share_one_row() {
+        let pool = test_pool().await;
+        let name = unique_name("u_race");
+        let spellings = [
+            name.clone(),
+            name.to_uppercase(),
+            name.clone(),
+            name.to_uppercase(),
+        ];
+        let mut joins = Vec::new();
+        for _ in 0..4 {
+            for spelling in &spellings {
+                let pool = pool.clone();
+                let spelling = spelling.clone();
+                joins.push(tokio::spawn(async move {
+                    insert_test_user(&pool, &spelling).await
+                }));
+            }
+        }
+        let mut ids = HashSet::new();
+        for j in joins {
+            ids.insert(j.await.expect("no unique violation"));
+        }
+        assert_eq!(ids.len(), 1, "one row for every spelling: {ids:?}");
     }
 
     async fn create_test_vauban_group(pool: &DbPool, name: &str) -> VaubanGroupInfo {
@@ -4493,9 +4570,11 @@ mod tests {
         let pool = test_pool().await;
         let g1 = create_test_vauban_group(&pool, &unique_name("vg_eq_a")).await;
         let g2 = create_test_vauban_group(&pool, &unique_name("vg_eq_b")).await;
-        let ids_1 = collect_vauban_group_ids_paged(&pool, 50).await;
-        let ids_256 = collect_vauban_group_ids_paged(&pool, 256).await;
-        assert_eq!(ids_1, ids_256);
+        assert_paging_complete(
+            |limit| collect_vauban_group_ids_paged(&pool, limit),
+            &[g1.id, g2.id],
+        )
+        .await;
         cleanup_vauban_group(&pool, &g1.uuid).await;
         cleanup_vauban_group(&pool, &g2.uuid).await;
     }
@@ -4769,12 +4848,11 @@ mod tests {
         let pool = test_pool().await;
         let g1 = create_test_asset_group(&pool, &unique_name("ag_page_eq_a")).await;
         let g2 = create_test_asset_group(&pool, &unique_name("ag_page_eq_b")).await;
-        let ids_1 = collect_asset_group_ids_paged(&pool, 50).await;
-        let ids_256 = collect_asset_group_ids_paged(&pool, 256).await;
-        assert_eq!(
-            ids_1, ids_256,
-            "paginating with limit 1 vs 256 should yield the same id set"
-        );
+        assert_paging_complete(
+            |limit| collect_asset_group_ids_paged(&pool, limit),
+            &[g1.id, g2.id],
+        )
+        .await;
         cleanup_asset_group(&pool, &g1.uuid).await;
         cleanup_asset_group(&pool, &g2.uuid).await;
     }
@@ -4997,9 +5075,11 @@ mod tests {
             create_test_rule(&pool, &unique_name("rule_eq_a"), ug.id, ag1.id, vec!["ssh"]).await;
         let r2 =
             create_test_rule(&pool, &unique_name("rule_eq_b"), ug.id, ag2.id, vec!["rdp"]).await;
-        let uuids_1 = collect_access_rule_uuids_paged(&pool, 50).await;
-        let uuids_256 = collect_access_rule_uuids_paged(&pool, 256).await;
-        assert_eq!(uuids_1, uuids_256);
+        assert_paging_complete(
+            |limit| collect_access_rule_uuids_paged(&pool, limit),
+            &[r1.uuid.clone(), r2.uuid.clone()],
+        )
+        .await;
         cleanup_rule(&pool, &r1.uuid).await;
         cleanup_rule(&pool, &r2.uuid).await;
         cleanup_asset_group(&pool, &ag1.uuid).await;
@@ -5107,7 +5187,8 @@ mod tests {
     #[tokio::test]
     async fn test_list_user_groups_pagination_equivalence() {
         let pool = test_pool().await;
-        let user_id = ensure_test_user(&pool).await;
+        // A user of its own: other tests add the shared one to groups.
+        let user_id = insert_test_user(&pool, &unique_name("u_ug_eq")).await;
         let g1 = create_test_vauban_group(&pool, &unique_name("vg_ug_eq_a")).await;
         let g2 = create_test_vauban_group(&pool, &unique_name("vg_ug_eq_b")).await;
         handle_access_request(
@@ -5299,7 +5380,8 @@ mod tests {
     #[tokio::test]
     async fn test_list_accessible_groups_pagination_equivalence() {
         let pool = test_pool().await;
-        let user_id = ensure_test_user(&pool).await;
+        // A user of its own: other tests add the shared one to groups.
+        let user_id = insert_test_user(&pool, &unique_name("u_lag_eq")).await;
         let ug_name = unique_name("ug_lag_eq");
         let ag_name = unique_name("ag_lag_eq");
         let ug = create_test_vauban_group(&pool, &ug_name).await;
@@ -5366,9 +5448,11 @@ mod tests {
     async fn test_list_user_group_options_pagination_equivalence() {
         let pool = test_pool().await;
         let _g = create_test_vauban_group(&pool, &unique_name("vg_opt_eq")).await;
-        let ids_1 = collect_user_group_option_ids_paged(&pool, 50).await;
-        let ids_256 = collect_user_group_option_ids_paged(&pool, 256).await;
-        assert_eq!(ids_1, ids_256);
+        assert_paging_complete(
+            |limit| collect_user_group_option_ids_paged(&pool, limit),
+            &[_g.id],
+        )
+        .await;
         cleanup_vauban_group(&pool, &_g.uuid).await;
     }
 
@@ -5376,9 +5460,11 @@ mod tests {
     async fn test_list_asset_group_options_pagination_equivalence() {
         let pool = test_pool().await;
         let _g = create_test_asset_group(&pool, &unique_name("ag_opt_eq")).await;
-        let ids_1 = collect_asset_group_option_ids_paged(&pool, 50).await;
-        let ids_256 = collect_asset_group_option_ids_paged(&pool, 256).await;
-        assert_eq!(ids_1, ids_256);
+        assert_paging_complete(
+            |limit| collect_asset_group_option_ids_paged(&pool, limit),
+            &[_g.id],
+        )
+        .await;
         cleanup_asset_group(&pool, &_g.uuid).await;
     }
 
@@ -7701,6 +7787,8 @@ mod tests {
     /// the flip, never a torn mix (which would intersect to nothing).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn battle_mcp_effective_tools_vs_rule_mutation_under_contention() {
+        // The flips write tool names on rules: the boot prune runs apart.
+        let _shared = crate::test_isolation::RULE_CATALOGUE.read().await;
         use super::compute_mcp_effective_tools;
         use crate::schema::assets;
         use diesel_async::AsyncConnection;
@@ -7853,6 +7941,8 @@ mod tests {
         use chrono::Utc;
         use shared::mcp_policy::McpRuleToolColumns;
 
+        use crate::test_isolation::RULE_CATALOGUE;
+
         type FormTools = (
             Option<Vec<String>>,
             Option<Vec<String>>,
@@ -7958,6 +8048,7 @@ mod tests {
 
         #[tokio::test]
         async fn mcp_rule_tools_create_and_update_refuse_unapproved_names() {
+            let _shared = RULE_CATALOGUE.read().await;
             let pool = test_pool().await;
             let (ug, ag, asset_id) = mcp_fixture(&pool, "mrt_write", &["echo"]).await;
             let name = unique_name("mrt_write_rule");
@@ -8096,6 +8187,7 @@ mod tests {
 
         #[tokio::test]
         async fn mcp_rule_tools_prune_rewrites_every_rule_of_one_group() {
+            let _shared = RULE_CATALOGUE.read().await;
             let pool = test_pool().await;
             let (ug, ag, asset_id) = mcp_fixture(&pool, "mrt_two", &["echo", "purge"]).await;
             let ug2 = create_test_vauban_group(&pool, &unique_name("mrt_two_ug2")).await;
@@ -8135,6 +8227,7 @@ mod tests {
 
         #[tokio::test]
         async fn mcp_rule_tools_prune_follows_quarantine_regroup_and_delete() {
+            let _shared = RULE_CATALOGUE.read().await;
             let pool = test_pool().await;
             let (ug, ag, asset_id) =
                 mcp_fixture(&pool, "mrt_prune", &["echo", "purge", "read"]).await;
@@ -8270,6 +8363,7 @@ mod tests {
 
         #[tokio::test]
         async fn mcp_rule_tools_boot_prune_clears_a_seeded_leftover() {
+            let _alone = RULE_CATALOGUE.write().await;
             let pool = test_pool().await;
             let (ug, ag, asset_id) = mcp_fixture(&pool, "mrt_boot", &["echo"]).await;
             let rule = create_test_rule(
@@ -8309,6 +8403,7 @@ mod tests {
         /// catalogue cannot land after the prune: at the end no rule names it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn battle_mcp_rule_tools_writes_vs_quarantine_prune() {
+            let _shared = RULE_CATALOGUE.read().await;
             use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
             let pool = test_pool().await;
             let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {

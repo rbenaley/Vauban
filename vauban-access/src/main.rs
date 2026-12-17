@@ -231,6 +231,15 @@ fn run_service() -> Result<()> {
         // `block_on` here -- `tokio::spawn` would panic with
         // "no reactor running".
         admin_count::spawn_periodic(rt.handle(), pool.clone());
+        // Missions are bounded in time: expired ones leave memory and the
+        // `mcp_mandates` table, at boot and every minute.
+        if let Err(e) = rt.block_on(vauban_access::mcp_pdp::sweep_expired(
+            &pool,
+            chrono::Utc::now(),
+        )) {
+            warn!(error = %e, "boot sweep of expired MCP missions failed");
+        }
+        vauban_access::mcp_pdp::spawn_expiry_sweep(rt.handle(), pool.clone());
 
         Some(pool)
     } else {
