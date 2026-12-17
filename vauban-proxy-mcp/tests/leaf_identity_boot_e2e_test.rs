@@ -25,7 +25,19 @@ use shared::ipc::{IpcChannel, IpcError, clear_cloexec, socketpair_for_fd_passing
 use shared::messages::{ControlMessage, Message, SensitiveString, ServiceStats};
 use shared::session_token::TokenKey;
 
-const BOOT: Duration = Duration::from_secs(20);
+/// One step of a running leaf (a Pong, a tunnel close, an exit). Under
+/// a loaded machine a step can take seconds; none takes a minute.
+const BOOT: Duration = Duration::from_secs(60);
+
+/// From `spawn` to the leaf's first log line. On macOS the first exec of
+/// a freshly linked binary waits for the system's code assessment, which
+/// a loaded machine (a parallel build) stretches past 20 s; the leaf has
+/// not run a line of its own by then. Its identity wait (30 s) starts
+/// only once it runs, so this wait is separate and generous.
+const START: Duration = Duration::from_secs(180);
+
+/// The leaf's first log line (`main` before anything else).
+const STARTING: &str = "vauban-proxy-mcp starting";
 
 /// Serializes "create the pipes, fork, exec" across the threads of this
 /// test binary.
@@ -53,7 +65,7 @@ impl LeafHarness {
     fn spawn() -> Self {
         // A panic while holding the lock (a failed spawn) must not turn
         // every other test into a poisoned-lock failure.
-        let _spawn = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let spawn_lock = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         let (sup, sup_leaf) = IpcChannel::pair().unwrap();
         let (data, data_leaf) = IpcChannel::pair().unwrap();
         let (access, access_leaf) = IpcChannel::pair().unwrap();
@@ -109,14 +121,29 @@ impl LeafHarness {
         }
         let child = cmd.spawn().unwrap();
         drop((sup_leaf, data_leaf, access_leaf, fd_socket_leaf));
-        Self {
+        drop(spawn_lock);
+        let mut leaf = Self {
             child,
             sup,
             data,
             _access: access,
             _fd_socket: fd_socket,
             dir,
+        };
+        leaf.wait_started();
+        leaf
+    }
+
+    /// Wait until the leaf has run its first line (or exited).
+    fn wait_started(&mut self) {
+        let deadline = Instant::now() + START;
+        while Instant::now() < deadline {
+            if self.log().contains(STARTING) || self.child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
+        panic!("the leaf did not start within {START:?}\n{}", self.log());
     }
 
     fn log(&self) -> String {

@@ -21,21 +21,40 @@ mod mcp_attack_e2e_tests;
 #[cfg(test)]
 mod mcp_fix_e2e_tests;
 #[cfg(test)]
+mod mcp_gap_tests;
+#[cfg(test)]
 mod mcp_pyramid_tests;
 #[cfg(test)]
+mod mcp_relay_tests;
+#[cfg(test)]
+mod mcp_secret_binding_tests;
+#[cfg(test)]
+mod mcp_visit_tests;
+#[cfg(test)]
+mod mcp_watch_tests;
+#[cfg(test)]
 mod mcp_wire_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod test_upstream;
 
 mod agent_view;
+mod asset_holds;
 mod async_ipc;
 mod audit;
 mod data_pipe;
+mod drift_report;
 mod fd_passing;
+mod identity_jwt;
 mod mandate;
 mod mcp_recording;
-mod phase_c;
+mod relay_recheck;
+mod request_body;
 mod rpc_codes;
+mod sealed_step;
+mod server_compare;
+mod server_watch;
 mod tls_pin;
 mod tool_constraints;
 mod tool_drift;
@@ -43,6 +62,7 @@ mod tunnel;
 mod upstream_http;
 mod upstream_rebroker;
 mod vault;
+mod visit_policy;
 
 use anyhow::Result;
 use audit::{McpAudit, open_audit_channel, spawn_audit_writer};
@@ -59,12 +79,10 @@ use fd_passing::{
     receive_fd_with_retry,
 };
 use mcp_recording::RecordingLeaseReq;
-use phase_c::{
-    ClientInfo, HITL_MAX_PENDING_PER_SESSION, HitlPending, HitlStatus, args_blake3,
-    extract_pending_id, hitl_decision_blocked, hitl_pending_ttl_secs, purge_expired_hitl,
-    retire_spent_plan_tickets, validate_on_exceed,
-};
 use serde_json::{Value, json};
+#[cfg(test)]
+use server_compare::compare_server_cards;
+use server_compare::{raise_signal, report_instructions_drift, watch_periodically};
 use shared::access_guard::{AccessGuard, AccessGuardMetrics, AccessGuardWiring, PROTOCOL_MCP};
 use shared::ipc::IpcChannel;
 use shared::messages::{ControlMessage, Message, ServiceStats};
@@ -78,12 +96,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 use tool_constraints::{
-    ToolConstraint, merge_constraints_tighten, parse_constraints_json, validate_tool_args,
+    ArgsRefusal, ToolConstraint, merge_constraints_tighten, parse_constraints_json,
+    validate_tool_args,
 };
 use tracing::{debug, error, info, warn};
 use upstream_http::UpstreamError;
 use upstream_rebroker::McpUpstreamRebroker;
-use vault::{VaultDecryptClient, materialise_upstream_bearer};
+use vault::{UpstreamBearer, VaultDecryptClient, materialise_upstream_bearer};
+use visit_policy::{
+    ClientInfo, HITL_MAX_PENDING_PER_SESSION, HitlPending, HitlStatus, args_blake3,
+    extract_pending_id, hitl_decision_blocked, hitl_pending_ttl_secs, purge_expired_hitl,
+    retire_spent_plan_tickets, validate_on_exceed,
+};
 
 /// Lightweight AccessGuard metrics for the MCP proxy (Droits / M4).
 struct McpAccessMetrics {
@@ -141,7 +165,7 @@ struct Session {
     /// Sentence shown on the next call when an access rule change closed
     /// this visit. Other cuts leave this empty and answer `session_terminated`.
     close_message: Option<String>,
-    /// Phase C: reversible pause (`tools/call` → `-32031`).
+    /// Reversible pause (`tools/call` → `-32031`).
     suspended: bool,
     justification: String,
     /// Web user UUID when opened via supervisor IPC; empty for local register.
@@ -156,11 +180,11 @@ struct Session {
     /// Upstream bearer materialised via VaultDecrypt at open (never
     /// plaintext from web IPC). Forwarded as `Authorization: Bearer`.
     /// `None` when the asset has no secret. Hop 1 materialises it via Vault.
-    upstream_bearer: Option<String>,
+    upstream_bearer: Option<UpstreamBearer>,
     /// Brokered upstream (SCM_RIGHTS): plaintext HTTP or TLS+SPKI.
     upstream_stream: Option<Arc<upstream_http::Upstream>>,
     /// Hop-1 SessionToken bytes — re-presented on IACS-style re-broker.
-    session_token: Vec<u8>,
+    session_token: zeroize::Zeroizing<Vec<u8>>,
     upstream_host: String,
     upstream_port: u16,
     /// SPKI pin (`SHA256:<b64>`) when TLS is enabled; None for lab HTTP.
@@ -181,20 +205,106 @@ struct Session {
     quarantined: HashSet<String>,
     /// Approved upstream-instructions fingerprint frozen at open.
     approved_instructions_fp: Option<String>,
+    /// Approved upstream-instructions text frozen at open: what the agent
+    /// reads, whatever the server sends now.
+    approved_instructions_text: Option<String>,
+    /// Server card kept at discovery: each agent's `initialize` is
+    /// compared with it (a change is a signal).
+    server_card: Option<Value>,
     /// Instructions drift already reported to web for this visit.
     instructions_drift_notified: bool,
+    /// The first `initialize` of this visit started its comparison.
+    compared_at_open: bool,
     /// `direct` or `tunnel`. Frozen at `McpSessionOpen`.
     transport: String,
     /// Production visits treat every unsealed `tools/call` as Require plan.
     require_seal: bool,
+    /// Who the upstream is told is calling, when the asset asks for it.
+    /// Frozen at `McpSessionOpen`; `None` sends nothing.
+    identity: Option<Arc<upstream_http::ForwardedIdentity>>,
+    /// When the visit ended (unix seconds); the sweep forgets it later.
+    ended_at: Option<f64>,
+    /// Set on a request's copy only: the server cannot be verified, every
+    /// tool is refused (`asset_holds`).
+    server_unverifiable: bool,
 }
 
+/// How long an ended visit's row is kept so its old bearer still reads
+/// `-32004` with its sentence; then it is forgotten (`-32003`).
+const ENDED_VISIT_KEEP_SECS: f64 = 900.0;
+
 impl Session {
-    /// The row stays (old bearer → -32003/-32004); the brokered upstream FD must not.
+    /// A copy of the visit for one request (`Session` holds no handle
+    /// that must stay unique, but is not `Clone` so copies stay explicit).
+    fn clone_snapshot(&self) -> Session {
+        Session {
+            session_id: self.session_id.clone(),
+            vbw_hash: self.vbw_hash.clone(),
+            expires_at: self.expires_at,
+            allowed_tools: self.allowed_tools.clone(),
+            envelope_max: self.envelope_max,
+            envelope_window: self.envelope_window,
+            on_exceed: self.on_exceed.clone(),
+            call_times: self.call_times.clone(),
+            terminated: self.terminated,
+            close_message: self.close_message.clone(),
+            suspended: self.suspended,
+            justification: self.justification.clone(),
+            user_id: self.user_id.clone(),
+            api_key_id: self.api_key_id.clone(),
+            asset_id: self.asset_id.clone(),
+            upstream_url: self.upstream_url.clone(),
+            upstream_bearer: self.upstream_bearer.clone(),
+            upstream_stream: self.upstream_stream.clone(),
+            session_token: self.session_token.clone(),
+            upstream_host: self.upstream_host.clone(),
+            upstream_port: self.upstream_port,
+            upstream_tls_spki_pin: self.upstream_tls_spki_pin.clone(),
+            tool_constraints: self.tool_constraints.clone(),
+            client_info: self.client_info.clone(),
+            clientinfo_pin: self.clientinfo_pin,
+            hitl_pendings: self.hitl_pendings.clone(),
+            mandate: self.mandate.clone(),
+            quarantined: self.quarantined.clone(),
+            approved_instructions_fp: self.approved_instructions_fp.clone(),
+            approved_instructions_text: self.approved_instructions_text.clone(),
+            server_card: self.server_card.clone(),
+            instructions_drift_notified: self.instructions_drift_notified,
+            compared_at_open: self.compared_at_open,
+            transport: self.transport.clone(),
+            require_seal: self.require_seal,
+            identity: self.identity.clone(),
+            ended_at: self.ended_at,
+            server_unverifiable: self.server_unverifiable,
+        }
+    }
+
+    /// The row stays a while (old bearer → -32004 with its sentence);
+    /// what the visit could still act with goes now: the brokered FD,
+    /// the upstream secret, the hop-1 token, the identity it signs with,
+    /// HITL calls, the mission, the per-tool constraints and the
+    /// quarantine list.
     fn mark_terminated(&mut self) {
         self.terminated = true;
+        self.ended_at.get_or_insert_with(unix_now);
         self.upstream_stream = None;
+        self.upstream_bearer = None;
+        self.identity = None;
+        zeroize::Zeroize::zeroize(&mut *self.session_token);
         self.hitl_pendings.clear();
+        self.mandate = None;
+        self.tool_constraints.clear();
+        self.quarantined.clear();
+        self.call_times.clear();
+    }
+
+    /// The sweep may drop this row: ended long enough ago, or expired
+    /// long enough ago without anyone noticing.
+    fn forgettable(&self, now: f64) -> bool {
+        let ended = self
+            .ended_at
+            .is_some_and(|t| now - t > ENDED_VISIT_KEEP_SECS);
+        ended || now - self.expires_at > ENDED_VISIT_KEEP_SECS
     }
 }
 
@@ -211,6 +321,19 @@ struct GatewayState {
     upstream_timeouts: upstream_http::Timeouts,
     /// `VAUBAN_MCP_REQUIRE_SEAL` as read at boot. Web can only add a seal.
     require_seal_policy: bool,
+    /// When each MCP server's cards may next be compared.
+    server_watch: Arc<server_watch::ServerWatch>,
+    /// Stale approvals and unverifiable servers, applied to every visit.
+    asset_holds: Arc<asset_holds::AssetHolds>,
+    /// Drift reports waiting for web's acknowledgement.
+    drift_reports: Arc<drift_report::DriftReports>,
+    /// How often an open server's cards are compared
+    /// ([`server_watch::COMPARE_PERIOD`]; tests shorten it).
+    compare_period: Duration,
+    /// A few comparisons at a time in the whole proxy.
+    compare_gate: Arc<tokio::sync::Semaphore>,
+    /// How long one comparison may read (tests shorten it).
+    compare_deadline: Duration,
 }
 
 /// Leaf seal policy from `VAUBAN_MCP_REQUIRE_SEAL`. Only an explicit
@@ -233,7 +356,24 @@ struct GatewayInner {
     sessions: HashMap<String, Session>,
     by_hash: HashMap<String, String>,
     alert_dedup: HashMap<String, f64>,
+    /// `McpSessionCards` parts waiting for their open or update, by visit,
+    /// with when the first part arrived.
+    constraint_parts: HashMap<String, (shared::mcp_constraint_parts::Assembler, f64)>,
+    /// `McpSessionSigningKey` blobs (vault ciphertext) waiting for their
+    /// open, by visit, with when they arrived.
+    signing_keys: HashMap<String, (Vec<u8>, f64)>,
+    /// Visits with a message of web being applied (an open, an update, a
+    /// HITL decision...), with web's later messages for them in arrival
+    /// order, applied once it is done.
+    busy_visits: HashMap<String, Vec<Message>>,
+    /// Replies to web its channel did not take (logged and counted).
+    web_replies_failed: u64,
 }
+
+/// Most visits with constraint parts waiting at once.
+const MAX_PENDING_PARTS_VISITS: usize = 64;
+/// Parts not claimed by an open or update within this time are dropped.
+const PARTS_KEEP_SECS: f64 = 120.0;
 
 impl GatewayState {
     fn new(audit: McpAudit, web_notify_tx: Option<mpsc::UnboundedSender<Message>>) -> Self {
@@ -245,6 +385,14 @@ impl GatewayState {
             rebroker: Arc::new(OnceLock::new()),
             upstream_timeouts: upstream_http::Timeouts::default(),
             require_seal_policy: false,
+            server_watch: Arc::default(),
+            asset_holds: Arc::default(),
+            drift_reports: Arc::default(),
+            compare_period: server_watch::COMPARE_PERIOD,
+            compare_gate: Arc::new(tokio::sync::Semaphore::new(
+                server_compare::COMPARE_CONCURRENCY,
+            )),
+            compare_deadline: server_compare::COMPARE_DEADLINE,
         }
     }
 
@@ -252,6 +400,114 @@ impl GatewayState {
         let mut g = self.lock_inner();
         if let Some(sess) = g.sessions.remove(session_id) {
             g.by_hash.remove(&sess.vbw_hash);
+        }
+    }
+
+    /// Keep one `McpSessionCards` part. Old or excess waiting visits are
+    /// dropped; a bad part spoils its visit's parts (the open is refused).
+    fn keep_constraint_part(&self, msg: Message, now: f64) {
+        let Message::McpSessionCards {
+            session_id,
+            part,
+            parts,
+            chunk,
+        } = msg
+        else {
+            return;
+        };
+        let mut g = self.lock_inner();
+        g.constraint_parts
+            .retain(|_, (_, at)| now - *at <= PARTS_KEEP_SECS);
+        if !g.constraint_parts.contains_key(&session_id)
+            && g.constraint_parts.len() >= MAX_PENDING_PARTS_VISITS
+        {
+            warn!(session_id = %session_id, "constraint parts dropped: too many visits waiting");
+            return;
+        }
+        let entry = g
+            .constraint_parts
+            .entry(session_id.clone())
+            .or_insert_with(|| (Default::default(), now));
+        if let Err(e) = entry.0.add(part, parts, chunk) {
+            warn!(session_id = %session_id, error = %e, "constraint part refused");
+            // A spoiled set can never finish: its open is refused.
+            entry.0.spoil();
+        }
+    }
+
+    /// Keep the signing key sent for a visit's coming open. Old or excess
+    /// waiting keys are dropped (the open is then refused).
+    fn keep_signing_key(&self, session_id: String, key_blob: Vec<u8>, now: f64) {
+        let mut g = self.lock_inner();
+        g.signing_keys
+            .retain(|_, (_, at)| now - *at <= PARTS_KEEP_SECS);
+        if !g.signing_keys.contains_key(&session_id)
+            && g.signing_keys.len() >= MAX_PENDING_PARTS_VISITS
+        {
+            warn!(session_id = %session_id, "signing key dropped: too many visits waiting");
+            return;
+        }
+        g.signing_keys.insert(session_id, (key_blob, now));
+    }
+
+    /// The signing key sent for this visit, if one came; taken once.
+    fn take_signing_key(&self, session_id: &str) -> Vec<u8> {
+        self.lock_inner()
+            .signing_keys
+            .remove(session_id)
+            .map(|(blob, _)| blob)
+            .unwrap_or_default()
+    }
+
+    /// The constraints an open or update meant: itself, or the parts its
+    /// marker names, whole and matching their digest.
+    fn take_constraints(&self, session_id: &str, raw: String) -> Result<String, String> {
+        let parts = self.lock_inner().constraint_parts.remove(session_id);
+        let Some((n, digest)) = shared::mcp_constraint_parts::parse_marker(&raw) else {
+            return Ok(raw);
+        };
+        let (assembler, _) = parts.ok_or_else(|| format!("0 of {n} constraint parts arrived"))?;
+        assembler.finish(n, &digest)
+    }
+
+    /// Web's message for a visit busy with an earlier one waits for it;
+    /// for a visit with nothing under way, the visit is marked busy and
+    /// the message handed back, to be applied now.
+    fn claim_visit(&self, session_id: &str, msg: Message) -> Option<Message> {
+        let mut g = self.lock_inner();
+        match g.busy_visits.get_mut(session_id) {
+            Some(waiting) => {
+                waiting.push(msg);
+                None
+            }
+            None => {
+                g.busy_visits.insert(session_id.to_string(), Vec::new());
+                Some(msg)
+            }
+        }
+    }
+
+    /// A terminate for this visit arrived while it was opening.
+    fn open_terminated(&self, session_id: &str) -> bool {
+        self.lock_inner()
+            .busy_visits
+            .get(session_id)
+            .is_some_and(|w| {
+                w.iter()
+                    .any(|m| matches!(m, Message::McpSessionTerminate { .. }))
+            })
+    }
+
+    /// The messages that waited for this visit; none left ends its busy
+    /// mark (in the same lock, so no later message is left behind).
+    fn next_waiting(&self, session_id: &str) -> Vec<Message> {
+        let mut g = self.lock_inner();
+        match g.busy_visits.get_mut(session_id) {
+            Some(waiting) if !waiting.is_empty() => std::mem::take(waiting),
+            _ => {
+                g.busy_visits.remove(session_id);
+                Vec::new()
+            }
         }
     }
 
@@ -315,7 +571,9 @@ impl GatewayState {
         if let Some(hdr_sid) = headers.get("Mcp-Session-Id").and_then(|v| v.to_str().ok())
             && hdr_sid != sess.session_id
         {
-            sess.mark_terminated();
+            let sid = sess.session_id.clone();
+            drop(guard);
+            self.terminate_session(&sid, FOREIGN_MCP_SESSION_ID);
             return Err(session_error(
                 rpc_codes::SESSION_TERMINATED,
                 "session_terminated",
@@ -328,10 +586,11 @@ impl GatewayState {
         }
         let now = unix_now();
         if now > sess.expires_at {
-            sess.mark_terminated();
             let sid = sess.session_id.clone();
             drop(guard);
-            self.spawn_clear_mcp_mandate(&sid);
+            // Ended like any other end: mission cleared, recording sealed,
+            // web told.
+            self.terminate_session(&sid, SESSION_EXPIRED);
             return Err(session_error(
                 rpc_codes::SESSION_UNKNOWN,
                 "session_expired_or_unknown",
@@ -339,40 +598,96 @@ impl GatewayState {
             ));
         }
 
-        Ok(Session {
-            session_id: sess.session_id.clone(),
-            vbw_hash: sess.vbw_hash.clone(),
-            expires_at: sess.expires_at,
-            allowed_tools: sess.allowed_tools.clone(),
-            envelope_max: sess.envelope_max,
-            envelope_window: sess.envelope_window,
-            on_exceed: sess.on_exceed.clone(),
-            call_times: sess.call_times.clone(),
-            terminated: sess.terminated,
-            close_message: sess.close_message.clone(),
-            suspended: sess.suspended,
-            justification: sess.justification.clone(),
-            user_id: sess.user_id.clone(),
-            api_key_id: sess.api_key_id.clone(),
-            asset_id: sess.asset_id.clone(),
-            upstream_url: sess.upstream_url.clone(),
-            upstream_bearer: sess.upstream_bearer.clone(),
-            upstream_stream: sess.upstream_stream.clone(),
-            session_token: sess.session_token.clone(),
-            upstream_host: sess.upstream_host.clone(),
-            upstream_port: sess.upstream_port,
-            upstream_tls_spki_pin: sess.upstream_tls_spki_pin.clone(),
-            tool_constraints: sess.tool_constraints.clone(),
-            client_info: sess.client_info.clone(),
-            clientinfo_pin: sess.clientinfo_pin,
-            hitl_pendings: sess.hitl_pendings.clone(),
-            mandate: sess.mandate.clone(),
-            quarantined: sess.quarantined.clone(),
-            approved_instructions_fp: sess.approved_instructions_fp.clone(),
-            instructions_drift_notified: sess.instructions_drift_notified,
-            transport: sess.transport.clone(),
-            require_seal: sess.require_seal,
-        })
+        let mut snap = sess.clone_snapshot();
+        drop(guard);
+        self.apply_asset_holds(&mut snap);
+        Ok(snap)
+    }
+
+    /// What the server of `sess` refuses beyond the visit's own copy: a
+    /// stale approval, or every tool while the server is unverifiable.
+    fn apply_asset_holds(&self, sess: &mut Session) {
+        let Some(asset) = sess.asset_id.as_deref() else {
+            return;
+        };
+        let refused = self.asset_holds.refused(
+            asset,
+            sess.tool_constraints
+                .iter()
+                .map(|(t, c)| (t.as_str(), tool_drift::approved_fp(c))),
+        );
+        sess.quarantined.extend(refused.tools);
+        sess.server_unverifiable = refused.all;
+    }
+
+    /// `Err(Cut)` when the visit can no longer send `method` upstream:
+    /// ended, gone, or paused for a `tools/call`. Asked by the request
+    /// once it holds the upstream connection.
+    fn still_live(&self, session_id: &str, method: &str) -> Result<(), UpstreamError> {
+        match self.visit_live(session_id) {
+            VisitLive::Gone | VisitLive::Ended(_) => Err(UpstreamError::Cut("terminated")),
+            VisitLive::Suspended if method == "tools/call" => Err(UpstreamError::Cut("suspended")),
+            VisitLive::Suspended | VisitLive::Live => Ok(()),
+        }
+    }
+
+    /// The visit's state now, read once under the lock: the one answer
+    /// [`Self::still_live`] and [`live_relay_refusal`] give in their forms.
+    fn visit_live(&self, session_id: &str) -> VisitLive {
+        let guard = self.lock_inner();
+        match guard.sessions.get(session_id) {
+            None => VisitLive::Gone,
+            Some(s) if s.terminated || unix_now() > s.expires_at => {
+                VisitLive::Ended(s.close_message.clone())
+            }
+            Some(s) if s.suspended => VisitLive::Suspended,
+            Some(_) => VisitLive::Live,
+        }
+    }
+
+    /// Forget visits ended or expired more than
+    /// [`ENDED_VISIT_KEEP_SECS`] ago. Returns how many rows went.
+    fn sweep_ended(&self, now: f64) -> usize {
+        // A visit that expired without another request was never ended:
+        // end it now (its secrets go, its recording is sealed), not when
+        // its row is forgotten.
+        let silent: Vec<String> = self
+            .lock_inner()
+            .sessions
+            .iter()
+            .filter(|(_, s)| !s.terminated && now > s.expires_at)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &silent {
+            self.terminate_session(id, SESSION_EXPIRED);
+        }
+        let mut guard = self.lock_inner();
+        let gone: Vec<String> = guard
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.forgettable(now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut assets = HashSet::new();
+        for id in &gone {
+            guard.alert_dedup.remove(id);
+            if let Some(mut s) = guard.sessions.remove(id) {
+                s.mark_terminated();
+                guard.by_hash.remove(&s.vbw_hash);
+                assets.extend(s.asset_id.clone());
+            }
+        }
+        // A server with no visit left needs no comparison timer.
+        for asset in assets {
+            if !guard
+                .sessions
+                .values()
+                .any(|s| s.asset_id.as_deref() == Some(asset.as_str()))
+            {
+                self.server_watch.forget(&asset);
+            }
+        }
+        gone.len()
     }
 
     fn spawn_clear_mcp_mandate(&self, session_id: &str) {
@@ -401,6 +716,19 @@ impl GatewayState {
         self.spawn_clear_mcp_mandate(session_id);
         self.audit
             .finalize_recording(session_id, user_id.as_deref(), reason, false);
+        // A mission drift is ended by web's drift response, which needs the
+        // visit still live to apply its sanction: the drift notice is the
+        // only one sent (the two would race on web).
+        if reason == "mandate_drift" {
+            return;
+        }
+        // Web records the end and its reason (a repeat for a visit web
+        // already ended changes nothing there).
+        self.notify_web(Message::McpSessionStateNotify {
+            session_id: session_id.to_string(),
+            status: "terminated".into(),
+            reason: reason.split('\n').next().unwrap_or(reason).to_string(),
+        });
     }
 
     /// Perimeter CheckStep deny: kill the live ticket immediately, then
@@ -527,10 +855,26 @@ impl GatewayState {
         true
     }
 
-    fn update_call_times(&self, session_id: &str, times: VecDeque<f64>) {
-        if let Some(sess) = self.lock_inner().sessions.get_mut(session_id) {
-            sess.call_times = times;
+    /// Count one call against the visit's envelope, on the live row and
+    /// under one lock: concurrent calls cannot each see the same old count.
+    /// `None` = within the envelope; `Some(n)` = over it, `n` calls in the
+    /// window (a forgotten visit is over, with `0`).
+    fn envelope_admit(&self, session_id: &str, now: f64) -> Option<usize> {
+        let mut g = self.lock_inner();
+        let Some(sess) = g.sessions.get_mut(session_id) else {
+            return Some(0);
+        };
+        let window = f64::from(sess.envelope_window);
+        while sess
+            .call_times
+            .front()
+            .is_some_and(|front| now - front > window)
+        {
+            sess.call_times.pop_front();
         }
+        sess.call_times.push_back(now);
+        let n = sess.call_times.len();
+        (n > sess.envelope_max as usize).then_some(n)
     }
 
     fn record_alert(&self, session_id: &str, now: f64) {
@@ -572,13 +916,19 @@ fn session_error_with(
     )
 }
 
-/// `-32004` with the access-rule sentence, or the bare `session_terminated` token.
+/// Machine code of a closing sentence (`access_rule_changed`,
+/// `tool_disapproved`). Only those sentences are stored as a close message.
+fn close_reason_code(sentence: &str) -> &'static str {
+    shared::access_rule_revoke::reason_code(sentence).unwrap_or(shared::access_rule_revoke::REASON)
+}
+
+/// `-32004` with the closing sentence, or the bare `session_terminated` token.
 fn terminated_http_error(close_message: Option<&str>) -> (StatusCode, Json<Value>) {
     match close_message {
         Some(sentence) => session_error_with(
             rpc_codes::SESSION_TERMINATED,
             sentence,
-            Some(json!({ "reason": shared::access_rule_revoke::REASON })),
+            Some(json!({ "reason": close_reason_code(sentence) })),
             StatusCode::UNAUTHORIZED,
         ),
         None => session_error(
@@ -601,7 +951,7 @@ fn terminated_refusal(close_message: Option<&str>) -> RelayRefusal {
         Some(sentence) => RelayRefusal {
             code: rpc_codes::SESSION_TERMINATED,
             message: sentence.to_string(),
-            data: Some(json!({ "reason": shared::access_rule_revoke::REASON })),
+            data: Some(json!({ "reason": close_reason_code(sentence) })),
         },
         None => RelayRefusal {
             code: rpc_codes::SESSION_TERMINATED,
@@ -609,6 +959,30 @@ fn terminated_refusal(close_message: Option<&str>) -> RelayRefusal {
             data: None,
         },
     }
+}
+
+/// Why the proxy ended a visit on its own clock, or on a request that
+/// named another visit.
+const SESSION_EXPIRED: &str = "session_expired";
+const FOREIGN_MCP_SESSION_ID: &str = "foreign_mcp_session_id";
+
+/// How often ended or expired visits are looked for: an expired visit
+/// keeps its secrets at most this long.
+const SWEEP_PERIOD: Duration = Duration::from_secs(15);
+
+/// Forget ended or long-expired visits every `period`.
+fn spawn_ended_visit_sweep(state: GatewayState, period: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let gone = state.sweep_ended(unix_now());
+            if gone > 0 {
+                debug!(gone, "MCP ended visits forgotten");
+            }
+        }
+    })
 }
 
 fn clientinfo_pin_from_env() -> bool {
@@ -641,35 +1015,50 @@ fn patch_jsonrpc_id(mut body: Value, id: &Value) -> Value {
     body
 }
 
-/// After a Mission Seal tools/call reaches upstream: memorize result or roll back.
+/// Settle the sealed step this call was allowed as (`call_digest`), in
+/// vauban-access and in the local mirror. No effect when the call was not
+/// a sealed step. Returns `true` when the mission is now interrupted.
 async fn finalize_mandate_upstream(
     state: &GatewayState,
     session_id: &str,
-    payload: &Value,
-    transport_ok: bool,
-) {
-    if let Some(guard) = state.access_guard.as_ref() {
-        if transport_ok {
-            guard.commit_mcp_mandate_step(session_id, payload).await;
-        } else {
-            guard.rollback_mcp_mandate_step(session_id).await;
+    call_digest: &str,
+    outcome: mandate::StepOutcome,
+) -> bool {
+    // access never confirmed the settle: its copy may still hold the step
+    // in flight, or may have applied it. The two copies must not part ways
+    // with the local one handing the step back, so the mission ends here
+    // as interrupted: the step is never run again.
+    let outcome = match state.access_guard.as_ref() {
+        Some(guard)
+            if !guard
+                .settle_mcp_mandate_step(session_id, call_digest, &outcome)
+                .await =>
+        {
+            mandate::StepOutcome::Unknown
         }
-    }
+        _ => outcome,
+    };
     let mut g = state.lock_inner();
     let Some(live) = g.sessions.get_mut(session_id) else {
-        return;
+        return false;
     };
     let Some(ref mut m) = live.mandate else {
-        return;
+        return false;
     };
-    if !transport_ok {
-        mandate::rollback_inflight(m);
-        return;
-    }
-    if let Some((step_id, call_digest)) = m.inflight.clone() {
-        mandate::commit_step_result(m, &step_id, &call_digest, payload.clone());
-        // Keep the mandate object after complete so a new Story+Contract
-        // can replace it. PEP CheckStep is inactive once all_steps_done.
+    mandate::settle_step(m, call_digest, outcome)
+}
+
+/// `data` of an upstream failure; names the interruption of the mission
+/// when the failed call was a sealed step that may have run.
+fn upstream_failure_data(detail: &str, interrupted: bool) -> Value {
+    if interrupted {
+        json!({
+            "detail": detail,
+            "reason": mandate::REASON_STEP_OUTCOME_UNKNOWN,
+            "mission": "interrupted",
+        })
+    } else {
+        json!({ "detail": detail })
     }
 }
 
@@ -740,52 +1129,154 @@ fn jsonrpc_err(id: Value, code: i32, message: &str, data: Option<Value>) -> Valu
 /// have outlived a suspend or terminate. Re-read the live state under the
 /// lock right before the relay.
 fn live_relay_refusal(state: &GatewayState, session_id: &str) -> Option<RelayRefusal> {
-    let g = state.lock_inner();
-    match g.sessions.get(session_id) {
-        None => Some(RelayRefusal {
+    match state.visit_live(session_id) {
+        VisitLive::Gone => Some(RelayRefusal {
             code: rpc_codes::SESSION_UNKNOWN,
             message: "session_unknown".into(),
             data: None,
         }),
-        Some(s) if s.terminated => Some(terminated_refusal(s.close_message.as_deref())),
-        Some(s) if s.suspended => Some(RelayRefusal {
+        VisitLive::Ended(close_message) => Some(terminated_refusal(close_message.as_deref())),
+        VisitLive::Suspended => Some(RelayRefusal {
             code: rpc_codes::SESSION_SUSPENDED,
             message: "session_suspended".into(),
             data: None,
         }),
-        Some(_) => None,
+        VisitLive::Live => None,
     }
 }
 
-fn tool_allowed(sess: &Session, name: &str) -> bool {
+/// The same re-read for the tool a `tools/call` names: a quarantine, a
+/// stale approval, an unverifiable server or a narrowed grant that landed
+/// while the request waited stops it too. Returns the refusal and the
+/// reason recorded for it.
+fn live_tool_refusal(
+    state: &GatewayState,
+    session_id: &str,
+    tool: &str,
+) -> Option<(RelayRefusal, String)> {
+    let (asset, quarantined, not_allowed, approved_fp) = {
+        let g = state.lock_inner();
+        let live = g.sessions.get(session_id)?;
+        (
+            live.asset_id.clone(),
+            live.quarantined.contains(tool),
+            (!tool_allowed(live, tool)).then(|| not_allowed_refusal(live, tool)),
+            live.tool_constraints
+                .get(tool)
+                .and_then(tool_drift::approved_fp),
+        )
+    };
+    let held = asset
+        .as_deref()
+        .map_or_else(asset_holds::Refused::default, |a| {
+            state
+                .asset_holds
+                .refused(a, std::iter::once((tool, approved_fp)))
+        });
+    let drift = |status: &str, message: &str| RelayRefusal {
+        code: rpc_codes::TOOL_PENDING_OR_DRIFT,
+        message: "tool_pending_or_drift".into(),
+        data: Some(json!({ "tool": tool, "status": status, "message": message })),
+    };
+    if held.all {
+        return Some((
+            drift("unverifiable", asset_holds::UNVERIFIABLE_MESSAGE),
+            "server_unverifiable".into(),
+        ));
+    }
+    if quarantined || !held.tools.is_empty() {
+        return Some((
+            drift("quarantined", tool_drift::DRIFT_MESSAGE),
+            "tool_definition_drift".into(),
+        ));
+    }
+    not_allowed.map(|r| {
+        let reason = r.message.clone();
+        (r, reason)
+    })
+}
+
+/// The refusal of a tool [`tool_allowed`] refuses: `-32002` while it
+/// waits for approval or is gone, `-32001` otherwise, with its status and
+/// a sentence the agent can relay.
+fn not_allowed_refusal(sess: &Session, name: &str) -> RelayRefusal {
+    let status = refusal_status(sess, name);
+    let (code, reason) = match status {
+        Some("pending") | Some("tombstone") => {
+            (rpc_codes::TOOL_PENDING_OR_DRIFT, "tool_pending_or_drift")
+        }
+        _ => (rpc_codes::TOOL_NOT_ALLOWED, "tool_not_allowed"),
+    };
+    RelayRefusal {
+        code,
+        message: reason.into(),
+        data: Some(json!({
+            "tool": name,
+            "status": status,
+            "schema_fingerprint": sess
+                .tool_constraints
+                .get(name)
+                .and_then(|c| c.schema_fingerprint.as_ref()),
+            // Plain text the agent can relay: why this tool is refused.
+            "message": tool_drift::refusal_message(status),
+        })),
+    }
+}
+
+/// Where a visit stands when a request is about to leave for the server.
+enum VisitLive {
+    Gone,
+    /// Ended or expired, with the sentence it closed on.
+    Ended(Option<String>),
+    Suspended,
+    Live,
+}
+
+fn tool_granted(sess: &Session, name: &str) -> bool {
     // Fail-closed (M4 / Droits): missing whitelist never means allow-all.
-    match &sess.allowed_tools {
-        None => false,
-        Some(tools) => tools.iter().any(|t| t == name),
+    sess.allowed_tools
+        .as_ref()
+        .is_some_and(|tools| tools.iter().any(|t| t == name))
+}
+
+/// Granted, and approved with a pinned fingerprint. A card whose status
+/// says it is not approved (pending, tombstone, disapproved), a card
+/// without a fingerprint (names-only catalogue) or no card at all is
+/// refused even if web left the name in the grant: such a tool is never
+/// compared with the server, so it must not be callable either.
+fn tool_allowed(sess: &Session, name: &str) -> bool {
+    tool_granted(sess, name)
+        && sess
+            .tool_constraints
+            .get(name)
+            .and_then(tool_drift::approved_fp)
+            .is_some()
+}
+
+/// `data.status` of a refused `tools/call`: the catalogue status, or
+/// `not_approved` for a granted tool with no approved fingerprint.
+fn refusal_status<'a>(sess: &'a Session, name: &str) -> Option<&'a str> {
+    let status = sess
+        .tool_constraints
+        .get(name)
+        .and_then(|c| c.status.as_deref());
+    match status {
+        Some(s @ ("pending" | "tombstone" | "disapproved")) => Some(s),
+        _ if tool_granted(sess, name) => Some(tool_drift::NOT_APPROVED),
+        other => other,
     }
 }
 
 async fn check_envelope(state: &GatewayState, sess: &mut Session) -> Option<Value> {
     let now = unix_now();
-    while let Some(front) = sess.call_times.front().copied() {
-        if now - front > sess.envelope_window as f64 {
-            sess.call_times.pop_front();
-        } else {
-            break;
-        }
-    }
-    sess.call_times.push_back(now);
-    if sess.call_times.len() <= sess.envelope_max as usize {
-        state.update_call_times(&sess.session_id, sess.call_times.clone());
-        return None;
-    }
+    let count = state.envelope_admit(&sess.session_id, now)?;
     if sess.on_exceed == "alert" {
         let last = state.last_alert(&sess.session_id);
         if now - last >= 60.0 {
             state.record_alert(&sess.session_id, now);
             warn!(
                 session_id = %sess.session_id,
-                count = sess.call_times.len(),
+                count,
                 "MCP envelope threshold (alert mode)"
             );
             if let Err(e) = state
@@ -793,7 +1284,7 @@ async fn check_envelope(state: &GatewayState, sess: &mut Session) -> Option<Valu
                 .record_envelope_threshold(
                     &sess.session_id,
                     sess.user_id.as_deref(),
-                    sess.call_times.len(),
+                    count,
                     sess.envelope_max,
                     sess.envelope_window,
                 )
@@ -802,11 +1293,9 @@ async fn check_envelope(state: &GatewayState, sess: &mut Session) -> Option<Valu
                 warn!(session_id = %sess.session_id, error = %e, "MCP envelope alert was not accepted by the audit pipe");
             }
         }
-        state.update_call_times(&sess.session_id, sess.call_times.clone());
         return None;
     }
     if sess.on_exceed == "suspend" {
-        state.update_call_times(&sess.session_id, sess.call_times.clone());
         if !state
             .suspend_session(&sess.session_id, "envelope", None)
             .await
@@ -834,93 +1323,34 @@ async fn check_envelope(state: &GatewayState, sess: &mut Session) -> Option<Valu
     ))
 }
 
-/// Quarantine approved tools whose live definition drifted, for
-/// the rest of the visit. New drifts are recorded and reported to web once.
-/// Returns every tool quarantined in this visit.
-async fn quarantine_drifted_tools(
-    state: &GatewayState,
-    sess: &Session,
-    result: &Value,
-) -> HashSet<String> {
-    let drifts = tool_drift::detect(result, &sess.tool_constraints);
-    let mut fresh = Vec::new();
-    let quarantined = {
-        let mut g = state.lock_inner();
-        let Some(live) = g.sessions.get_mut(&sess.session_id) else {
-            return sess.quarantined.clone();
-        };
-        for d in drifts {
-            if live.quarantined.insert(d.tool.clone()) {
-                fresh.push(d);
-            }
-        }
-        live.quarantined.clone()
-    };
-    for d in fresh {
-        warn!(
-            session_id = %sess.session_id,
-            tool = %d.tool,
-            "upstream tool definition drifted since approval; quarantined"
-        );
-        report_definition_drift(state, sess, d).await;
+/// `true` once per visit of a known server: its first `initialize`.
+fn opened_for_comparison(state: &GatewayState, sess: &Session) -> bool {
+    if sess.asset_id.as_deref().is_none_or(str::is_empty) {
+        return false;
     }
-    quarantined
+    state
+        .lock_inner()
+        .sessions
+        .get_mut(&sess.session_id)
+        .is_some_and(|live| !std::mem::replace(&mut live.compared_at_open, true))
 }
 
-/// Unapproved or changed upstream instructions were omitted: report it
-/// once per visit so web sets them back to pending.
-async fn report_instructions_drift(
-    state: &GatewayState,
-    sess: &Session,
-    live_fp: String,
-    text: &str,
-) {
-    {
-        let mut g = state.lock_inner();
-        match g.sessions.get_mut(&sess.session_id) {
-            Some(live) if !live.instructions_drift_notified => {
-                live.instructions_drift_notified = true;
-            }
-            _ => return,
-        }
-    }
-    warn!(session_id = %sess.session_id, "upstream instructions not approved; omitted");
-    report_definition_drift(
-        state,
-        sess,
-        tool_drift::ToolDrift {
-            tool: shared::mcp_tool_fingerprint::INSTRUCTIONS_KEY.to_string(),
-            approved_fp: sess.approved_instructions_fp.clone().unwrap_or_default(),
-            live_fp,
-            live_definition_json: tool_drift::capped_json(&json!({ "instructions": text })),
-        },
-    )
-    .await;
-}
-
-async fn report_definition_drift(state: &GatewayState, sess: &Session, d: tool_drift::ToolDrift) {
-    if let Err(e) = state
-        .audit
-        .record_tool_definition_drift(
-            &sess.session_id,
-            sess.user_id.as_deref(),
-            &d.tool,
-            &d.approved_fp,
-            &d.live_fp,
-        )
-        .await
-    {
-        warn!(session_id = %sess.session_id, error = %e, "MCP tool-definition drift was not accepted by the audit pipe");
-        return;
-    }
-    state.notify_web(Message::McpToolDefinitionDrift {
-        session_id: sess.session_id.clone(),
-        asset_id: sess.asset_id.clone().unwrap_or_default(),
-        tool: d.tool,
-        approved_fp: d.approved_fp,
-        live_fp: d.live_fp,
-        live_definition_json: d.live_definition_json,
-    });
+/// The granted, approved, not quarantined tools, each as its approved
+/// card, in the order of the visit's allow-list.
+fn served_tools_list(sess: &Session) -> Value {
+    let tools: Vec<Value> = sess
+        .allowed_tools
+        .iter()
+        .flatten()
+        .filter(|_| !sess.server_unverifiable)
+        .filter(|n| !sess.quarantined.contains(*n))
+        .filter_map(|n| {
+            sess.tool_constraints
+                .get(n)
+                .and_then(|c| tool_constraints::served_card(n, c))
+        })
+        .collect();
+    filter_tools_list(sess, json!({ "tools": tools }))
 }
 
 fn filter_tools_list(sess: &Session, result: Value) -> Value {
@@ -950,6 +1380,34 @@ enum PdpGate {
 fn clear_local_mandate(live: &mut Session) -> usize {
     live.mandate = None;
     retire_spent_plan_tickets(&mut live.hitl_pendings)
+}
+
+/// Ask access to take the next step, in a task of its own: if this
+/// request is dropped while access answers, an Allow nobody will use
+/// gives the step back (`NotSent`) instead of leaving it in flight.
+async fn check_step_owned(
+    guard: &Arc<AccessGuard>,
+    session_id: &str,
+    tool: &str,
+    args: Value,
+    now: f64,
+) -> mandate::CheckStepOutcome {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let guard = Arc::clone(guard);
+    let sid = session_id.to_string();
+    let tool = tool.to_string();
+    tokio::spawn(async move {
+        let outcome = guard.check_step_authorized(&sid, &tool, &args, now).await;
+        if let Err(mandate::CheckStepOutcome::Allow { call_digest, .. }) = tx.send(outcome) {
+            warn!(session_id = %sid, tool = %tool, "step allowed after its request was dropped: given back");
+            guard
+                .settle_mcp_mandate_step(&sid, &call_digest, &mandate::StepOutcome::NotSent)
+                .await;
+        }
+    });
+    rx.await.unwrap_or(mandate::CheckStepOutcome::Deny {
+        reason: "pdp_unavailable",
+    })
 }
 
 /// Mirror an access PDP Allow onto `Session.mandate` (consumed + inflight).
@@ -1037,10 +1495,7 @@ async fn pdp_check_via_access(
     }
 
     let args_v = args.cloned().unwrap_or(Value::Null);
-    match guard
-        .check_step_authorized(&sess.session_id, name, &args_v, now)
-        .await
-    {
+    match check_step_owned(guard, &sess.session_id, name, args_v, now).await {
         mandate::CheckStepOutcome::Allow { step_id, .. } => {
             info!(
                 session_id = %sess.session_id,
@@ -1190,14 +1645,34 @@ async fn pdp_check_via_access(
     }
 }
 
-/// HITL / Mission Seal for `tools/call`. `None` = proceed to upstream.
+/// What let a gated `tools/call` through to the upstream.
+#[derive(Debug, Clone)]
+pub(crate) enum HitlAllow {
+    /// A step of the active mission (access PDP or local CheckStep, or the
+    /// first step of an approved plan): the step is in flight, and the
+    /// relay settles it.
+    Step,
+    /// A classic approval (one-shot ticket), spent by this call. It names
+    /// no step: the relay must never settle one for it, even one with the
+    /// same digest. Kept so a call not sent can give it back.
+    Ticket(HitlPending),
+}
+
+/// HITL / Mission Seal for `tools/call`. `Ok` = proceed to upstream, with
+/// what allowed it; `Err` = the answer to the agent.
 ///
 /// Classic HITL: one-shot Approve then re-emit (pending_id or tool+digest match).
 /// Mission Seal (`require_plan`): first call seals Contract → -32030; after
 /// Approve, CheckStep enforces literal bindings (-32033 on drift).
 /// A finished mission's Approved ticket is not a deny: the next Story and
 /// Contract opens a new approval.
-#[allow(clippy::too_many_arguments, clippy::let_and_return)]
+// The answer to the agent is the error side: an axum `Response`, as every
+// handler of the relay returns it.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::let_and_return,
+    clippy::result_large_err
+)]
 async fn handle_hitl_tools_call(
     state: &GatewayState,
     sess: &Session,
@@ -1207,15 +1682,15 @@ async fn handle_hitl_tools_call(
     params: &Value,
     pending_id: Option<&str>,
     require_plan: bool,
-) -> Option<Response> {
+) -> Result<HitlAllow, Response> {
     let digest = args_blake3(args);
     let now = unix_now();
 
     if state.access_guard.is_some() {
         match pdp_check_via_access(state, sess, req_id, name, args, params, require_plan, now).await
         {
-            PdpGate::Stop(resp) => return Some(resp),
-            PdpGate::AllowUpstream => return None,
+            PdpGate::Stop(resp) => return Err(resp),
+            PdpGate::AllowUpstream => return Ok(HitlAllow::Step),
             PdpGate::ContinueLocal => {}
         }
     }
@@ -1418,14 +1893,17 @@ async fn handle_hitl_tools_call(
         state.emit_mandate_perimeter_drift(&sid, &tool, &rsn, &mid, &digest, &uid);
     }
     if let Some(resp) = mandate_early {
-        return Some(resp);
+        return Err(resp);
     }
     if mandate_allow {
-        return None;
+        return Ok(HitlAllow::Step);
     }
 
     enum HitlCallOutcome {
-        AllowUpstream,
+        /// A step of the mission (an approved plan's ticket, checked).
+        AllowStep,
+        /// A classic approval, spent by this call.
+        AllowTicket(HitlPending),
         ReplayCached(Value),
         Created(HitlPending),
         StillPending(HitlPending),
@@ -1439,20 +1917,42 @@ async fn handle_hitl_tools_call(
         MandateDeny(String),
     }
 
-    let (outcome, created, expired) = {
+    // Expired pendings are dropped and recorded first: no `.await` may run
+    // between a step put in flight below and the guard the relay arms.
+    let expired = {
+        let mut guard = state.lock_inner();
+        guard
+            .sessions
+            .get_mut(&sess.session_id)
+            .map(|live| purge_expired_hitl(&mut live.hitl_pendings, now))
+            .unwrap_or_default()
+    };
+    for p in &expired {
+        if let Err(e) = state
+            .audit
+            .record_hitl_expired(
+                &sess.session_id,
+                sess.user_id.as_deref(),
+                &p.pending_id,
+                &p.tool,
+            )
+            .await
+        {
+            warn!(session_id = %sess.session_id, error = %e, "MCP HITL expiry was not accepted by the audit pipe");
+        }
+    }
+
+    let (outcome, created) = {
         let mut guard = state.lock_inner();
         let Some(live) = guard.sessions.get_mut(&sess.session_id) else {
-            return Some(
-                Json(jsonrpc_err(
-                    req_id.clone(),
-                    rpc_codes::SESSION_UNKNOWN,
-                    "session_expired_or_unknown",
-                    None,
-                ))
-                .into_response(),
-            );
+            return Err(Json(jsonrpc_err(
+                req_id.clone(),
+                rpc_codes::SESSION_UNKNOWN,
+                "session_expired_or_unknown",
+                None,
+            ))
+            .into_response());
         };
-        let expired = purge_expired_hitl(&mut live.hitl_pendings, now);
 
         // A retry without pending_id reuses the matching pending (Approved
         // first, else still Pending) so agent retries do not flood approvers.
@@ -1499,7 +1999,7 @@ async fn handle_hitl_tools_call(
                         if let Some(ref mut mandate) = live.mandate {
                             match mandate::check_step(mandate, name, args) {
                                 mandate::CheckStepOutcome::Allow { .. } => {
-                                    HitlCallOutcome::AllowUpstream
+                                    HitlCallOutcome::AllowStep
                                 }
                                 mandate::CheckStepOutcome::Replay { cached, .. } => {
                                     HitlCallOutcome::ReplayCached(cached)
@@ -1512,22 +2012,22 @@ async fn handle_hitl_tools_call(
                             HitlCallOutcome::DeniedExhausted
                         }
                     } else {
-                        HitlCallOutcome::AllowUpstream
+                        HitlCallOutcome::AllowTicket(p)
                     }
                 }
                 Some(p) if p.status == HitlStatus::Pending => HitlCallOutcome::StillPending(p),
                 Some(_) => HitlCallOutcome::DeniedExhausted,
             };
-            (outcome, false, expired)
+            (outcome, false)
         } else if require_plan {
             let story = match mandate::extract_story(params) {
-                None => (HitlCallOutcome::MissingStory, false, expired),
+                None => (HitlCallOutcome::MissingStory, false),
                 Some(raw) => match mandate::parse_story(&raw) {
-                    Err(e) => (HitlCallOutcome::BadStory(e), false, expired),
+                    Err(e) => (HitlCallOutcome::BadStory(e), false),
                     Ok(story) => match mandate::extract_contract(params) {
-                        None => (HitlCallOutcome::MissingContract, false, expired),
+                        None => (HitlCallOutcome::MissingContract, false),
                         Some(raw_c) => match mandate::parse_contract(&raw_c) {
-                            Err(e) => (HitlCallOutcome::BadContract(e), false, expired),
+                            Err(e) => (HitlCallOutcome::BadContract(e), false),
                             Ok(contract) => {
                                 let matches_call = contract.steps.iter().any(|s| {
                                     s.operation == name
@@ -1539,7 +2039,6 @@ async fn handle_hitl_tools_call(
                                             "call_not_in_contract_or_args_mismatch".into(),
                                         ),
                                         false,
-                                        expired,
                                     )
                                 } else {
                                     let active = live
@@ -1550,7 +2049,7 @@ async fn handle_hitl_tools_call(
                                         })
                                         .count();
                                     if active >= HITL_MAX_PENDING_PER_SESSION {
-                                        (HitlCallOutcome::QuotaExceeded, false, expired)
+                                        (HitlCallOutcome::QuotaExceeded, false)
                                     } else {
                                         let mandate_id = uuid::Uuid::new_v4().to_string();
                                         let asset_id = GatewayState::mandate_asset_id(sess);
@@ -1561,9 +2060,7 @@ async fn handle_hitl_tools_call(
                                             &contract,
                                             now,
                                         ) {
-                                            Err(e) => {
-                                                (HitlCallOutcome::BadContract(e), false, expired)
-                                            }
+                                            Err(e) => (HitlCallOutcome::BadContract(e), false),
                                             Ok(sealed) => {
                                                 let pending_id = uuid::Uuid::new_v4().to_string();
                                                 let expires_at = now + hitl_pending_ttl_secs();
@@ -1582,7 +2079,7 @@ async fn handle_hitl_tools_call(
                                                 };
                                                 live.hitl_pendings
                                                     .insert(pending_id.clone(), pending.clone());
-                                                (HitlCallOutcome::Created(pending), true, expired)
+                                                (HitlCallOutcome::Created(pending), true)
                                             }
                                         }
                                     }
@@ -1600,7 +2097,7 @@ async fn handle_hitl_tools_call(
                 .filter(|p| p.status == HitlStatus::Pending && p.expires_at >= now)
                 .count();
             if active >= HITL_MAX_PENDING_PER_SESSION {
-                (HitlCallOutcome::QuotaExceeded, false, expired)
+                (HitlCallOutcome::QuotaExceeded, false)
             } else {
                 let pending_id = uuid::Uuid::new_v4().to_string();
                 let expires_at = now + hitl_pending_ttl_secs();
@@ -1617,28 +2114,14 @@ async fn handle_hitl_tools_call(
                 };
                 live.hitl_pendings
                     .insert(pending_id.clone(), pending.clone());
-                (HitlCallOutcome::Created(pending), true, expired)
+                (HitlCallOutcome::Created(pending), true)
             }
         }
     };
 
-    for p in &expired {
-        if let Err(e) = state
-            .audit
-            .record_hitl_expired(
-                &sess.session_id,
-                sess.user_id.as_deref(),
-                &p.pending_id,
-                &p.tool,
-            )
-            .await
-        {
-            warn!(session_id = %sess.session_id, error = %e, "MCP HITL expiry was not accepted by the audit pipe");
-        }
-    }
-
-    match outcome {
-        HitlCallOutcome::AllowUpstream => None,
+    Err(match outcome {
+        HitlCallOutcome::AllowStep => return Ok(HitlAllow::Step),
+        HitlCallOutcome::AllowTicket(p) => return Ok(HitlAllow::Ticket(p)),
         HitlCallOutcome::ReplayCached(cached) => {
             let body = patch_jsonrpc_id(cached, req_id);
             if let Err(e) = state
@@ -1654,9 +2137,9 @@ async fn handle_hitl_tools_call(
                 )
                 .await
             {
-                return Some(jsonl_sync_failed(req_id.clone(), e));
+                return Err(jsonl_sync_failed(req_id.clone(), e));
             }
-            Some(Json(body).into_response())
+            Json(body).into_response()
         }
         HitlCallOutcome::ArgsMismatch => {
             let deny = jsonrpc_err(
@@ -1678,9 +2161,9 @@ async fn handle_hitl_tools_call(
                 )
                 .await
             {
-                return Some(jsonl_sync_failed(req_id.clone(), e));
+                return Err(jsonl_sync_failed(req_id.clone(), e));
             }
-            Some(Json(deny).into_response())
+            Json(deny).into_response()
         }
         HitlCallOutcome::MandateDeny(reason) => {
             let (code, message) = if reason == "step_inflight" {
@@ -1710,7 +2193,7 @@ async fn handle_hitl_tools_call(
                 )
                 .await
             {
-                return Some(jsonl_sync_failed(req_id.clone(), e));
+                return Err(jsonl_sync_failed(req_id.clone(), e));
             }
             if mandate::is_perimeter_drift(&reason) {
                 state.emit_mandate_perimeter_drift(
@@ -1722,41 +2205,25 @@ async fn handle_hitl_tools_call(
                     sess.user_id.as_deref().unwrap_or_default(),
                 );
             }
-            Some(Json(deny).into_response())
+            Json(deny).into_response()
         }
         HitlCallOutcome::MissingContract => {
-            let deny = jsonrpc_err(
-                req_id.clone(),
-                rpc_codes::INVALID_PARAMS,
-                "invalid_params",
-                Some(json!({
-                    "tool": name,
-                    "reason": "require_plan_missing_contract",
-                })),
-            );
-            Some(Json(deny).into_response())
+            let reason = "require_plan_missing_contract";
+            let data = json!({ "tool": name, "reason": reason });
+            refuse_plan(state, sess, req_id, name, args, reason, data).await
         }
         HitlCallOutcome::MissingStory => {
-            let deny = jsonrpc_err(
-                req_id.clone(),
-                rpc_codes::INVALID_PARAMS,
-                "invalid_params",
-                Some(json!({
-                    "tool": name,
-                    "reason": "require_plan_story_for_human",
-                    "detail": "Story is required: a human supervisor will read it before Approve/Deny. Provide arguments.vauban.story (or _meta.vauban.story for curl) with summary, context, objective, risks.",
-                })),
-            );
-            Some(Json(deny).into_response())
+            let reason = "require_plan_story_for_human";
+            let data = json!({
+                "tool": name,
+                "reason": reason,
+                "detail": "Story is required: a human supervisor will read it before Approve/Deny. Provide arguments.vauban.story (or _meta.vauban.story for curl) with summary, context, objective, risks.",
+            });
+            refuse_plan(state, sess, req_id, name, args, reason, data).await
         }
         HitlCallOutcome::BadStory(reason) | HitlCallOutcome::BadContract(reason) => {
-            let deny = jsonrpc_err(
-                req_id.clone(),
-                rpc_codes::INVALID_PARAMS,
-                "invalid_params",
-                Some(json!({ "tool": name, "reason": reason })),
-            );
-            Some(Json(deny).into_response())
+            let data = json!({ "tool": name, "reason": reason });
+            refuse_plan(state, sess, req_id, name, args, &reason, data).await
         }
         HitlCallOutcome::DeniedExhausted | HitlCallOutcome::QuotaExceeded => {
             let deny = jsonrpc_err(
@@ -1778,9 +2245,9 @@ async fn handle_hitl_tools_call(
                 )
                 .await
             {
-                return Some(jsonl_sync_failed(req_id.clone(), e));
+                return Err(jsonl_sync_failed(req_id.clone(), e));
             }
-            Some(Json(deny).into_response())
+            Json(deny).into_response()
         }
         HitlCallOutcome::StillPending(p) | HitlCallOutcome::Created(p) => {
             let mut data = json!({
@@ -1806,7 +2273,7 @@ async fn handle_hitl_tools_call(
                     )
                     .await
                 {
-                    return Some(jsonl_sync_failed(req_id.clone(), e));
+                    return Err(jsonl_sync_failed(req_id.clone(), e));
                 }
                 state.notify_web(Message::McpHitlPendingNotify {
                     session_id: sess.session_id.clone(),
@@ -1841,11 +2308,256 @@ async fn handle_hitl_tools_call(
                 )
                 .await
             {
-                return Some(jsonl_sync_failed(req_id.clone(), e));
+                return Err(jsonl_sync_failed(req_id.clone(), e));
             }
-            Some(Json(err).into_response())
+            Json(err).into_response()
         }
+    })
+}
+
+/// Compare `info` with the visit's pinned client; with `pin`, pin it when
+/// none is. Another client ends the visit (`clientinfo_drift`).
+async fn compare_client_info(
+    state: &GatewayState,
+    sess: &Session,
+    info: &ClientInfo,
+    pin: bool,
+    req_id: &Value,
+) -> Option<Response> {
+    let drift = {
+        let mut guard = state.lock_inner();
+        let live = guard.sessions.get_mut(&sess.session_id)?;
+        match &live.client_info {
+            None => {
+                if pin {
+                    live.client_info = Some(info.clone());
+                }
+                None
+            }
+            Some(pinned) if pinned == info => None,
+            Some(pinned) => Some((pinned.label(), info.label())),
+        }
+    };
+    let (pinned_l, got_l) = drift?;
+    if let Err(e) = state
+        .audit
+        .record_clientinfo_drift(&sess.session_id, sess.user_id.as_deref(), &pinned_l, &got_l)
+        .await
+    {
+        // The visit ends all the same: a lost audit line never keeps a
+        // swapped client running.
+        warn!(session_id = %sess.session_id, error = %e, "MCP clientinfo drift was not accepted by the audit pipe");
     }
+    state.terminate_session(&sess.session_id, "clientinfo_drift");
+    Some(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_err(
+                req_id.clone(),
+                rpc_codes::INVALID_REQUEST,
+                "clientinfo_drift",
+                None,
+            )),
+        )
+            .into_response(),
+    )
+}
+
+/// A request other than `tools/call`: refused while the visit is paused;
+/// `initialize` and its notification, which reach the server, count
+/// against the envelope. Each refusal is recorded.
+async fn gate_other_method(
+    state: &GatewayState,
+    sess: &mut Session,
+    method: &str,
+    req_id: &Value,
+) -> Option<Response> {
+    let refused = if sess.suspended {
+        Some(jsonrpc_err(
+            req_id.clone(),
+            rpc_codes::SESSION_SUSPENDED,
+            "session_suspended",
+            None,
+        ))
+    } else if matches!(method, "initialize" | "notifications/initialized") {
+        check_envelope(state, sess).await.map(|mut err| {
+            err["id"] = req_id.clone();
+            err
+        })
+    } else {
+        None
+    }?;
+    let suspended = refused.pointer("/error/code").and_then(Value::as_i64)
+        == Some(i64::from(rpc_codes::SESSION_SUSPENDED));
+    // Recorded like a `tools/call` meeting the envelope.
+    let (decision, reason) = if suspended {
+        ("suspended", "session_suspended")
+    } else {
+        ("throttle", "rate_limited")
+    };
+    warn!(session_id = %sess.session_id, method, decision, "request refused");
+    if let Err(e) = state.audit.record_method(
+        &sess.session_id,
+        method,
+        json!({ "decision": decision, "reason": reason }),
+    ) {
+        return Some(jsonl_sync_failed(req_id.clone(), e));
+    }
+    Some(Json(refused).into_response())
+}
+
+/// A Require plan call without a whole, matching plan: `-32602` with its
+/// reason, recorded as a policy refusal.
+async fn refuse_plan(
+    state: &GatewayState,
+    sess: &Session,
+    req_id: &Value,
+    name: &str,
+    args: Option<&Value>,
+    reason: &str,
+    data: Value,
+) -> Response {
+    if let Err(e) = state
+        .audit
+        .record_tool_call(
+            &sess.session_id,
+            sess.user_id.as_deref(),
+            name,
+            "deny",
+            reason,
+            args,
+            None,
+        )
+        .await
+    {
+        return jsonl_sync_failed(req_id.clone(), e);
+    }
+    Json(jsonrpc_err(
+        req_id.clone(),
+        rpc_codes::INVALID_PARAMS,
+        "invalid_params",
+        Some(data),
+    ))
+    .into_response()
+}
+
+/// A `tools/call` the gates refuse with `refusal`: one `deny` line
+/// (`reason`), then the refusal.
+async fn refuse_relay(
+    state: &GatewayState,
+    sess: &Session,
+    req_id: Value,
+    name: &str,
+    args: Option<&Value>,
+    refusal: RelayRefusal,
+    reason: &str,
+) -> Response {
+    if let Err(e) = state
+        .audit
+        .record_tool_call(
+            &sess.session_id,
+            sess.user_id.as_deref(),
+            name,
+            "deny",
+            reason,
+            args,
+            None,
+        )
+        .await
+    {
+        return jsonl_sync_failed(req_id, e);
+    }
+    Json(jsonrpc_err(
+        req_id,
+        refusal.code,
+        refusal.message.as_str(),
+        refusal.data,
+    ))
+    .into_response()
+}
+
+/// Arguments outside the approved schema or forbidden keys: `-32602`
+/// with the reason, recorded as a policy refusal.
+async fn refuse_args(
+    state: &GatewayState,
+    sess: &Session,
+    req_id: Value,
+    name: &str,
+    args: Option<&Value>,
+    refusal: &ArgsRefusal,
+) -> Response {
+    let wire = refusal.wire_reason();
+    warn!(
+        session_id = %sess.session_id,
+        tool = %name,
+        reason = %refusal.detail(),
+        wire,
+        "tools/call args rejected"
+    );
+    let data = match refusal {
+        ArgsRefusal::Invalid(detail) => json!({ "tool": name, "reason": detail }),
+        ArgsRefusal::Unsupported(detail) => {
+            json!({ "tool": name, "reason": wire, "message": detail })
+        }
+    };
+    let refusal = RelayRefusal {
+        code: rpc_codes::INVALID_PARAMS,
+        message: wire.to_string(),
+        data: Some(data),
+    };
+    refuse_relay(state, sess, req_id, name, args, refusal, wire).await
+}
+
+/// A request with a key the server could read differently from Vauban:
+/// recorded as refused, answered `-32600 unknown_key`, never relayed.
+async fn refuse_unknown_key(
+    state: &GatewayState,
+    sess: &Session,
+    method: &str,
+    params: &Value,
+    req_id: Value,
+    refused: request_body::KeyRefusal,
+) -> Response {
+    warn!(session_id = %sess.session_id, method, key = %refused.key, "request refused: unknown key");
+    let recorded = if method == "tools/call" {
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let args = params.get("arguments").map(mandate::strip_vauban_args);
+        state
+            .audit
+            .record_tool_call(
+                &sess.session_id,
+                sess.user_id.as_deref(),
+                name,
+                "deny",
+                request_body::UNKNOWN_KEY,
+                args.as_ref(),
+                None,
+            )
+            .await
+    } else {
+        state.audit.record_method(
+            &sess.session_id,
+            method,
+            json!({ "decision": "deny", "reason": request_body::UNKNOWN_KEY }),
+        )
+    };
+    if let Err(e) = recorded {
+        return jsonl_sync_failed(req_id, e);
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(jsonrpc_err(
+            req_id,
+            rpc_codes::INVALID_REQUEST,
+            request_body::UNKNOWN_KEY,
+            Some(json!({
+                "reason": request_body::UNKNOWN_KEY,
+                "key": refused.key,
+                "message": refused.message,
+            })),
+        )),
+    )
+        .into_response()
 }
 
 async fn handle_mcp(
@@ -1898,6 +2610,28 @@ async fn handle_mcp(
         .into_response();
     }
 
+    // Nothing but `initialize` before the client said who it is: the pin
+    // is set by the first `initialize`, so no call runs unpinned.
+    if sess.clientinfo_pin && sess.client_info.is_none() && method != "initialize" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_err(
+                req_id,
+                rpc_codes::INVALID_REQUEST,
+                "initialize_required",
+                None,
+            )),
+        )
+            .into_response();
+    }
+
+    // A key the server could read differently from Vauban never passes:
+    // the request is refused before the visit reads its fields.
+    if let Err(refused) = request_body::check_request_keys(&method, &body) {
+        return refuse_unknown_key(&state, &sess, &method, &params, req_id, refused).await;
+    }
+
+    let mut pin_on_success: Option<ClientInfo> = None;
     if method == "initialize" {
         let version = params
             .get("protocolVersion")
@@ -1933,63 +2667,48 @@ async fn handle_mcp(
                         .into_response();
                 }
                 Some(info) => {
-                    let drift = {
-                        let mut guard = state.lock_inner();
-                        if let Some(live) = guard.sessions.get_mut(&sess.session_id) {
-                            match &live.client_info {
-                                None => {
-                                    live.client_info = Some(info.clone());
-                                    sess.client_info = Some(info);
-                                    None
-                                }
-                                Some(pinned) if pinned == &info => None,
-                                Some(pinned) => Some((pinned.label(), info.label())),
-                            }
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some((pinned_l, got_l)) = drift {
-                        if let Err(e) = state
-                            .audit
-                            .record_clientinfo_drift(
-                                &sess.session_id,
-                                sess.user_id.as_deref(),
-                                &pinned_l,
-                                &got_l,
-                            )
-                            .await
-                        {
-                            warn!(session_id = %sess.session_id, error = %e, "MCP clientinfo drift was not accepted by the audit pipe");
-                            return (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                Json(jsonrpc_err(
-                                    req_id,
-                                    rpc_codes::UPSTREAM_OR_RECORDING,
-                                    "recording_sync_failed",
-                                    None,
-                                )),
-                            )
-                                .into_response();
-                        }
-                        state.terminate_session(&sess.session_id, "clientinfo_drift");
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(jsonrpc_err(
-                                req_id,
-                                rpc_codes::INVALID_REQUEST,
-                                "clientinfo_drift",
-                                None,
-                            )),
-                        )
-                            .into_response();
+                    // Compared now; pinned only once the server accepted
+                    // this initialize (below).
+                    if let Some(resp) =
+                        compare_client_info(&state, &sess, &info, false, &req_id).await
+                    {
+                        return resp;
                     }
+                    pin_on_success = Some(info);
                 }
             }
         }
     }
 
-    let mut hitl_oneshot = false;
+    // A paused visit sends nothing upstream, whatever the method; the
+    // methods that reach the server meet the envelope like a call.
+    if method != "tools/call"
+        && let Some(resp) = gate_other_method(&state, &mut sess, &method, &req_id).await
+    {
+        return resp;
+    }
+
+    // tools/list is answered by Vauban from the approved cards: the agent
+    // reads only what a human approved, and the upstream is never asked
+    // . A change on the server is found by a signal (§5.4).
+    if method == "tools/list" {
+        if let Err(e) = state.audit.record_method(
+            &sess.session_id,
+            "tools/list",
+            json!({ "decision": "allow" }),
+        ) {
+            return jsonl_sync_failed(req_id, e);
+        }
+        return Json(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": served_tools_list(&sess),
+        }))
+        .into_response();
+    }
+
+    // What let a gated call through (HITL, a plan, a mission step).
+    let mut hitl_allow: Option<HitlAllow> = None;
 
     if method == "tools/call" {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -2057,6 +2776,35 @@ async fn handle_mcp(
             }
             return Json(err).into_response();
         }
+        if sess.server_unverifiable {
+            warn!(session_id = %sess.session_id, tool = %name, "tools/call while the server cannot be verified");
+            let deny = jsonrpc_err(
+                req_id.clone(),
+                rpc_codes::TOOL_PENDING_OR_DRIFT,
+                "tool_pending_or_drift",
+                Some(json!({
+                    "tool": name,
+                    "status": "unverifiable",
+                    "message": asset_holds::UNVERIFIABLE_MESSAGE,
+                })),
+            );
+            if let Err(e) = state
+                .audit
+                .record_tool_call(
+                    &sess.session_id,
+                    sess.user_id.as_deref(),
+                    name,
+                    "deny",
+                    "server_unverifiable",
+                    args.as_ref(),
+                    None,
+                )
+                .await
+            {
+                return jsonl_sync_failed(req_id.clone(), e);
+            }
+            return Json(deny).into_response();
+        }
         if sess.quarantined.contains(name) {
             warn!(session_id = %sess.session_id, tool = %name, "tools/call on quarantined tool");
             let deny = jsonrpc_err(
@@ -2087,37 +2835,13 @@ async fn handle_mcp(
             return Json(deny).into_response();
         }
         if !tool_allowed(&sess, name) {
-            let tofu_status = sess
-                .tool_constraints
-                .get(name)
-                .and_then(|c| c.status.as_deref());
-            let (code, reason) = match tofu_status {
-                Some("pending") | Some("tombstone") => {
-                    (rpc_codes::TOOL_PENDING_OR_DRIFT, "tool_pending_or_drift")
-                }
-                _ => (rpc_codes::TOOL_NOT_ALLOWED, "tool_not_allowed"),
-            };
+            let refusal = not_allowed_refusal(&sess, name);
             warn!(
                 session_id = %sess.session_id,
                 tool = %name,
-                reason,
+                reason = %refusal.message,
                 "tools/call denied"
             );
-            let deny = jsonrpc_err(
-                req_id.clone(),
-                code,
-                reason,
-                Some(json!({
-                    "tool": name,
-                    "status": tofu_status,
-                    "schema_fingerprint": sess
-                        .tool_constraints
-                        .get(name)
-                        .and_then(|c| c.schema_fingerprint.as_ref()),
-                    "message": (code == rpc_codes::TOOL_PENDING_OR_DRIFT)
-                        .then(|| tool_drift::status_message(tofu_status)),
-                })),
-            );
             if let Err(e) = state
                 .audit
                 .record_tool_call(
@@ -2125,7 +2849,7 @@ async fn handle_mcp(
                     sess.user_id.as_deref(),
                     name,
                     "deny",
-                    reason,
+                    &refusal.message,
                     args.as_ref(),
                     None,
                 )
@@ -2133,39 +2857,24 @@ async fn handle_mcp(
             {
                 return jsonl_sync_failed(req_id.clone(), e);
             }
-            return Json(deny).into_response();
+            return Json(jsonrpc_err(
+                req_id.clone(),
+                refusal.code,
+                &refusal.message,
+                refusal.data,
+            ))
+            .into_response();
         }
         if let Some(constraint) = sess.tool_constraints.get(name)
-            && let Err(reason) = validate_tool_args(constraint, args.as_ref())
+            && let Some(a) = args.as_ref()
+            && let Err(refused) = request_body::check_declared_spelling(a, &constraint.input_schema)
         {
-            warn!(
-                session_id = %sess.session_id,
-                tool = %name,
-                %reason,
-                "tools/call args rejected (destructive constraints)"
-            );
-            let deny = jsonrpc_err(
-                req_id.clone(),
-                rpc_codes::INVALID_PARAMS,
-                "invalid_params",
-                Some(json!({ "tool": name, "reason": reason })),
-            );
-            if let Err(e) = state
-                .audit
-                .record_tool_call(
-                    &sess.session_id,
-                    sess.user_id.as_deref(),
-                    name,
-                    "deny",
-                    "invalid_params",
-                    args.as_ref(),
-                    None,
-                )
-                .await
-            {
-                return jsonl_sync_failed(req_id.clone(), e);
-            }
-            return Json(deny).into_response();
+            return refuse_unknown_key(&state, &sess, &method, &params, req_id, refused).await;
+        }
+        if let Some(constraint) = sess.tool_constraints.get(name)
+            && let Err(refusal) = validate_tool_args(constraint, args.as_ref())
+        {
+            return refuse_args(&state, &sess, req_id, name, args.as_ref(), &refusal).await;
         }
 
         // HITL / Mission Seal gate: no upstream until approved.
@@ -2175,25 +2884,11 @@ async fn handle_mcp(
                 .get(&sess.session_id)
                 .and_then(|s| s.mandate.clone())
         };
-        let seal_gate = sess.require_seal
-            && !live_mandate
-                .as_ref()
-                .is_some_and(mandate::pep_mandate_active);
-        let needs_hitl = sess
-            .tool_constraints
-            .get(name)
-            .map(|c| c.hitl)
-            .unwrap_or(false)
-            || seal_gate;
-        let require_plan = sess
-            .tool_constraints
-            .get(name)
-            .map(|c| c.require_plan)
-            .unwrap_or(false)
-            || seal_gate;
+        let (needs_hitl, require_plan) =
+            relay_recheck::hitl_gate(&sess, live_mandate.as_ref(), name);
         if mandate::pep_enter_hitl(needs_hitl, live_mandate.as_ref()) {
             let pending_id = extract_pending_id(&params);
-            if let Some(resp) = handle_hitl_tools_call(
+            let gate = handle_hitl_tools_call(
                 &state,
                 &sess,
                 &req_id,
@@ -2203,63 +2898,75 @@ async fn handle_mcp(
                 pending_id.as_deref(),
                 mandate::pep_treat_as_require_plan(require_plan, live_mandate.as_ref()),
             )
-            .await
-            {
-                return resp;
+            .await;
+            match gate {
+                Err(resp) => return resp,
+                // Approved one-shot / CheckStep allow → fall through to upstream.
+                Ok(allow) => hitl_allow = Some(allow),
             }
-            // Approved one-shot / CheckStep allow → fall through to upstream.
-            hitl_oneshot = true;
         }
     }
 
-    let mut upstream_body = body;
-    mandate::strip_vauban_from_rpc_body(&mut upstream_body);
+    // Only what Vauban checked goes to the server.
+    let upstream_body = request_body::upstream_request_body(&method, &body);
 
     let call_tool_name = params
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if method == "tools/call"
-        && let Some(refusal) = live_relay_refusal(&state, &sess.session_id)
-    {
-        warn!(session_id = %sess.session_id, tool = %call_tool_name, reason = %refusal.message, "tools/call stopped before relay");
-        if hitl_oneshot {
-            finalize_mandate_upstream(&state, &sess.session_id, &Value::Null, false).await;
-        }
+    // The digest a sealed step was allowed under: every way this call ends
+    // settles that step, and only that step. A classic approval names no
+    // step: a call it let through never settles one, even one of a mission
+    // with the same digest.
+    let step_call = matches!(hitl_allow, Some(HitlAllow::Step));
+    let sealed_call = (method == "tools/call" && step_call).then(|| {
         let args = params
             .get("arguments")
             .cloned()
             .map(|a| mandate::strip_vauban_args(&a));
-        if let Err(e) = state
-            .audit
-            .record_tool_call(
-                &sess.session_id,
-                sess.user_id.as_deref(),
-                &call_tool_name,
-                "deny",
-                refusal.message.as_str(),
-                args.as_ref(),
-                None,
-            )
-            .await
-        {
-            return jsonl_sync_failed(req_id, e);
-        }
-        return Json(jsonrpc_err(
+        mandate::digest_call_body(&call_tool_name, args.as_ref())
+    });
+    // Settled on every way this call ends, including a dropped request.
+    let mut step = sealed_step::SealedStep::arm(&state, &sess, sealed_call);
+    let stopped = (method == "tools/call")
+        .then(|| {
+            live_relay_refusal(&state, &sess.session_id)
+                .map(|r| {
+                    let reason = r.message.clone();
+                    (r, reason)
+                })
+                .or_else(|| live_tool_refusal(&state, &sess.session_id, &call_tool_name))
+        })
+        .flatten();
+    let call_args = params
+        .get("arguments")
+        .cloned()
+        .map(|a| mandate::strip_vauban_args(&a));
+    if let Some((refusal, reason)) = stopped {
+        warn!(session_id = %sess.session_id, tool = %call_tool_name, reason = %reason, "tools/call stopped before relay");
+        step.settle(mandate::StepOutcome::NotSent).await;
+        return refuse_relay(
+            &state,
+            &sess,
             req_id,
-            refusal.code,
-            refusal.message.as_str(),
-            refusal.data,
-        ))
-        .into_response();
+            &call_tool_name,
+            call_args.as_ref(),
+            refusal,
+            &reason,
+        )
+        .await;
     }
     if method == "tools/call" && sess.upstream_stream.is_some() {
         let args = params
             .get("arguments")
             .cloned()
             .map(|a| mandate::strip_vauban_args(&a));
-        let decision = if hitl_oneshot { "hitl_allow" } else { "allow" };
+        let decision = if hitl_allow.is_some() {
+            "hitl_allow"
+        } else {
+            "allow"
+        };
         if let Err(e) = state
             .audit
             .record_tool_call_intent(
@@ -2272,7 +2979,7 @@ async fn handle_mcp(
             .await
         {
             error!(error = %e, "audit JSONL intent sync failed; tools/call not sent");
-            finalize_mandate_upstream(&state, &sess.session_id, &Value::Null, false).await;
+            step.settle(mandate::StepOutcome::NotSent).await;
             return Json(jsonrpc_err(
                 req_id,
                 rpc_codes::UPSTREAM_OR_RECORDING,
@@ -2283,9 +2990,82 @@ async fn handle_mcp(
         }
     }
 
+    // A call is checked again once it holds the connection.
+    let recheck = (method == "tools/call").then(|| {
+        let ticket = match &hitl_allow {
+            Some(HitlAllow::Ticket(p)) => Some(p.clone()),
+            _ => None,
+        };
+        relay_recheck::CallRecheck::new(&call_tool_name, call_args.as_ref(), hitl_allow.is_some())
+            .with_ticket(ticket)
+    });
     let (status, payload) = if sess.upstream_stream.is_some() {
-        match post_json_on_brokered_fd(&state, &sess, &method, &upstream_body).await {
+        step.sending();
+        let rc = recheck.as_ref();
+        match post_json_on_brokered_fd(&state, &sess, &method, &upstream_body, rc).await {
             Ok(v) => v,
+            Err(UpstreamError::Cut(why)) => {
+                // Ended, paused or refused while waiting its turn: nothing
+                // was sent, the agent gets the answer a later request would
+                // get.
+                info!(session_id = %sess.session_id, method = %method, why, "request cut before the upstream");
+                if method == "tools/call" {
+                    let (outcome, code) = if why == relay_recheck::CUT_REFUSED {
+                        (
+                            audit::ToolCallOutcome::Refused,
+                            relay_recheck::REFUSED_WHILE_WAITING,
+                        )
+                    } else {
+                        (
+                            audit::ToolCallOutcome::UpstreamError,
+                            UpstreamError::Cut(why).reason_code(),
+                        )
+                    };
+                    if let Err(w) = state
+                        .audit
+                        .record_tool_call_result(
+                            &sess.session_id,
+                            sess.user_id.as_deref(),
+                            &call_tool_name,
+                            outcome,
+                            code,
+                            None,
+                        )
+                        .await
+                    {
+                        error!(error = %w, "audit JSONL result sync failed after a cut");
+                    }
+                }
+                step.settle(mandate::StepOutcome::NotSent).await;
+                if let Some(found) = recheck.as_ref().and_then(relay_recheck::CallRecheck::take) {
+                    return relay_recheck::answer(
+                        &state,
+                        &headers,
+                        &sess,
+                        req_id,
+                        &method,
+                        &params,
+                        found,
+                        call_args.as_ref(),
+                    )
+                    .await;
+                }
+                if why == "suspended" {
+                    return Json(jsonrpc_err(
+                        req_id,
+                        rpc_codes::SESSION_SUSPENDED,
+                        "session_suspended",
+                        None,
+                    ))
+                    .into_response();
+                }
+                let close = state
+                    .lock_inner()
+                    .sessions
+                    .get(&sess.session_id)
+                    .and_then(|s| s.close_message.clone());
+                return terminated_http_error(close.as_deref()).into_response();
+            }
             Err(e) => {
                 let detail = e.to_string();
                 warn!(session_id = %sess.session_id, error = %detail, "upstream on brokered FD failed");
@@ -2309,15 +3089,22 @@ async fn handle_mcp(
                     {
                         error!(error = %w, "audit JSONL result sync failed after upstream error");
                     }
-                    finalize_mandate_upstream(&state, &sess.session_id, &Value::Null, false).await;
                 }
+                // Only a call that never left Vauban gives its step back.
+                let interrupted = step
+                    .settle(if e.never_sent() {
+                        mandate::StepOutcome::NotSent
+                    } else {
+                        mandate::StepOutcome::Unknown
+                    })
+                    .await;
                 return (
                     StatusCode::BAD_GATEWAY,
                     Json(jsonrpc_err(
                         req_id,
                         rpc_codes::UPSTREAM_OR_RECORDING,
                         e.reason_code(),
-                        Some(json!({ "detail": detail })),
+                        Some(upstream_failure_data(&detail, interrupted)),
                     )),
                 )
                     .into_response();
@@ -2329,9 +3116,7 @@ async fn handle_mcp(
             method = %method,
             "refusing upstream without brokered FD"
         );
-        if method == "tools/call" {
-            finalize_mandate_upstream(&state, &sess.session_id, &Value::Null, false).await;
-        }
+        step.settle(mandate::StepOutcome::NotSent).await;
         return (
             StatusCode::BAD_GATEWAY,
             Json(jsonrpc_err(
@@ -2347,33 +3132,74 @@ async fn handle_mcp(
     };
 
     let mut out = payload;
-    if method == "tools/list" {
-        if let Some(result) = out.get("result").cloned()
-            && let Value::Object(ref mut map) = out
-        {
-            let quarantined = quarantine_drifted_tools(&state, &sess, &result).await;
-            let result = tool_drift::remove_quarantined(result, &quarantined);
-            map.insert("result".to_string(), filter_tools_list(&sess, result));
-        }
-        if let Err(e) = state.audit.record_method(
-            &sess.session_id,
-            "tools/list",
-            json!({ "decision": "allow" }),
-        ) {
-            return jsonl_sync_failed(req_id, e);
-        }
+    // initialize is rebuilt: an answer that is neither a result object
+    // nor an error is refused, never relayed as is.
+    if method == "initialize"
+        && !out.get("result").is_some_and(Value::is_object)
+        && out.get("error").is_none()
+    {
+        warn!(session_id = %sess.session_id, method = %method, "upstream answer has no result object");
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(jsonrpc_err(
+                req_id,
+                rpc_codes::UPSTREAM_OR_RECORDING,
+                "upstream_protocol_error",
+                Some(json!({ "detail": "upstream answer has no result object" })),
+            )),
+        )
+            .into_response();
     }
-
     if method == "initialize" {
         if let Some(result) = out.get_mut("result") {
+            // The server accepted this initialize: the client is pinned
+            // now, and only now may the visit call tools.
+            if let Some(info) = pin_on_success.take()
+                && let Some(resp) = compare_client_info(&state, &sess, &info, true, &req_id).await
+            {
+                return resp;
+            }
+            // The first initialize of a visit compares the cards, and the
+            // server is then compared periodically while a visit is open:
+            // a server that changes without saying so is caught.
+            let first_open = opened_for_comparison(&state, &sess);
+            // A server card other than the one kept at discovery is a
+            // change signal: the cards are compared.
+            if sess.server_card.as_ref().is_some_and(|kept| {
+                use shared::mcp_tool_fingerprint::{server_card, server_card_signal_part};
+                server_card_signal_part(kept) != server_card_signal_part(&server_card(result))
+            }) {
+                raise_signal(&state, &sess, server_watch::Signal::ServerCardChanged);
+            } else if sess
+                .asset_id
+                .as_deref()
+                .is_some_and(|a| state.server_watch.take_owed(a))
+            {
+                // A comparison no visit could run before: this one does.
+                raise_signal(&state, &sess, server_watch::Signal::Retry);
+            } else if first_open {
+                raise_signal(&state, &sess, server_watch::Signal::VisitOpened);
+            }
+            if first_open && let Some(asset) = sess.asset_id.as_deref() {
+                watch_periodically(&state, asset);
+            }
             let verdict = agent_view::attach_visit_instructions(
                 result,
                 sess.allowed_tools.as_deref(),
                 &sess.tool_constraints,
                 sess.approved_instructions_fp.as_deref(),
+                sess.approved_instructions_text.as_deref(),
             );
+            let instructions = result
+                .get("instructions")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            *result =
+                agent_view::rebuild_initialize(result, instructions, sess.server_card.as_ref());
             if let agent_view::UpstreamInstructions::Omitted { live_fp, text } = verdict {
                 report_instructions_drift(&state, &sess, live_fp, &text).await;
+                raise_signal(&state, &sess, server_watch::Signal::InstructionsChanged);
             }
         }
         if let Err(e) = state.audit.record_method(
@@ -2386,6 +3212,11 @@ async fn handle_mcp(
     }
 
     if method == "tools/call" {
+        // The call matched the approved card, yet the server says the tool
+        // or its arguments are unknown: its card may have changed.
+        if conforming_call_refused(&out) {
+            raise_signal(&state, &sess, server_watch::Signal::ConformingCallRefused);
+        }
         let (outcome, reason_code) = if status >= 400 {
             (audit::ToolCallOutcome::UpstreamError, "upstream_http_error")
         } else {
@@ -2404,16 +3235,19 @@ async fn handle_mcp(
             .await
         {
             error!(error = %e, "audit JSONL sync failed after tools/call");
-            finalize_mandate_upstream(&state, &sess.session_id, &out, false).await;
+            // The upstream ran the call; without its recorded result the step
+            // cannot be replayed honestly nor run again.
+            let interrupted = step.settle(mandate::StepOutcome::Unknown).await;
             return Json(jsonrpc_err(
                 req_id,
                 rpc_codes::UPSTREAM_OR_RECORDING,
                 "recording_sync_failed",
-                Some(json!({ "detail": e.to_string() })),
+                Some(upstream_failure_data(&e.to_string(), interrupted)),
             ))
             .into_response();
         }
-        finalize_mandate_upstream(&state, &sess.session_id, &out, true).await;
+        step.settle(mandate::StepOutcome::Committed(out.clone()))
+            .await;
     }
 
     if method == "notifications/initialized" {
@@ -2435,6 +3269,16 @@ async fn handle_mcp(
     (http_status, Json(out)).into_response()
 }
 
+/// JSON-RPC "method not found" and "invalid params": what a server answers
+/// a call whose tool or arguments it no longer knows.
+fn conforming_call_refused(out: &Value) -> bool {
+    out.pointer("/error/code")
+        .and_then(Value::as_i64)
+        .is_some_and(|c| {
+            c == i64::from(rpc_codes::METHOD_NOT_FOUND) || c == i64::from(rpc_codes::INVALID_PARAMS)
+        })
+}
+
 fn appliance_session_ttl_secs() -> f64 {
     appliance_session_ttl_secs_from(std::env::var("SESSION_TTL_SECONDS").ok().as_deref())
 }
@@ -2446,38 +3290,31 @@ fn appliance_session_ttl_secs_from(raw: Option<&str>) -> f64 {
         .unwrap_or(3600.0)
 }
 
+/// Open refusal when web's `expires_at` is not a strict RFC 3339 time.
+const INVALID_EXPIRES_AT: &str = "Invalid expires_at";
+
 fn clamp_visit_expires_at(raw: f64, now: f64, appliance_ttl: f64) -> f64 {
     let cap = appliance_ttl.clamp(30.0, 28_800.0);
     raw.min(now + cap)
 }
 
-fn parse_rfc3339_approx(s: &str) -> Option<f64> {
-    // Minimal parser for `YYYY-MM-DDTHH:MM:SSZ` produced by our stack.
-    let s = s.trim().trim_end_matches('Z');
-    let (date, time) = s.split_once('T')?;
-    let mut d = date.split('-');
-    let y: i64 = d.next()?.parse().ok()?;
-    let m: i64 = d.next()?.parse().ok()?;
-    let day: i64 = d.next()?.parse().ok()?;
-    let mut t = time.split(':');
-    let hh: i64 = t.next()?.parse().ok()?;
-    let mm: i64 = t.next()?.parse().ok()?;
-    let ss: i64 = t.next()?.parse::<f64>().ok()? as i64;
-    let days = days_from_civil(y, m, day)?;
-    Some((days * 86_400 + hh * 3600 + mm * 60 + ss) as f64)
-}
-
-fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+/// Strict RFC 3339 date-time (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`),
+/// as unix seconds. Anything else, including a day the month does not
+/// have, is `None`: a visit's end is never guessed. chrono reads it;
+/// refused first is what chrono also takes and web never sends: a space
+/// for `T`, a leap second, more than nanosecond precision.
+fn parse_rfc3339_strict(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    let frac_digits = b.iter().skip(20).take_while(|c| c.is_ascii_digit()).count();
+    if b.len() < 20
+        || !matches!(b[10], b'T' | b't')
+        || b[17..19] == *b"60"
+        || (b[19] == b'.' && frac_digits > 9)
+    {
         return None;
     }
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    let t = chrono::DateTime::parse_from_rfc3339(s).ok()?;
+    Some(t.timestamp() as f64 + f64::from(t.timestamp_subsec_nanos()) / 1e9)
 }
 
 const TLS_PIN_REQUIRED: &str =
@@ -2595,10 +3432,16 @@ fn apply_session_update(
             );
         }
     }
-    if let Some(new_expiry) = expires_at.and_then(|s| parse_rfc3339_approx(&s))
-        && new_expiry < sess.expires_at
-    {
-        sess.expires_at = new_expiry;
+    // An end that cannot be read ends the visit now: an update can only
+    // shorten, so the shortest reading wins.
+    if let Some(raw) = expires_at {
+        let new_expiry = parse_rfc3339_strict(&raw).unwrap_or_else(|| {
+            warn!(session_id = %sess.session_id, expires_at = %raw, "McpSessionUpdate: unreadable expires_at; visit expires now");
+            unix_now()
+        });
+        if new_expiry < sess.expires_at {
+            sess.expires_at = new_expiry;
+        }
     }
     widened
 }
@@ -2647,14 +3490,33 @@ async fn post_json_on_brokered_fd(
     sess: &Session,
     method: &str,
     body: &Value,
+    recheck: Option<&relay_recheck::CallRecheck<'_>>,
 ) -> Result<(u16, Value), UpstreamError> {
     let stream = sess
         .upstream_stream
         .as_ref()
         .ok_or_else(|| UpstreamError::Unavailable("no brokered upstream stream".into()))?;
-    let bearer = sess.upstream_bearer.as_deref();
+    let bearer = sess.upstream_bearer.as_deref().map(|b| b.as_str());
+    let identity = sess.identity.as_deref();
     let timeout = state.upstream_timeouts.for_method(method);
-    match stream.post(bearer, body, timeout).await {
+    // Only the comparison posts `tools/list` here: it waits a short turn
+    // behind an agent's call, then reads through another visit or later.
+    let turn = if method == "tools/list" {
+        state.compare_deadline / 4
+    } else {
+        timeout
+    };
+    // Once it holds the connection, a call is checked again against the
+    // visit as it is now (`relay_recheck`).
+    let live = || {
+        state.still_live(&sess.session_id, method)?;
+        recheck.map_or(Ok(()), |c| c.check(state, &sess.session_id))
+    };
+    let mut announced = false;
+    let out = match stream
+        .post_guarded(bearer, identity, body, turn, timeout, live)
+        .await
+    {
         Err(e) if should_rebroker(method, &e) => {
             let detail = e.to_string();
             info!(
@@ -2665,10 +3527,19 @@ async fn post_json_on_brokered_fd(
             let io = replace_brokered_upstream(state, sess, stream.session_id())
                 .await
                 .map_err(|e| UpstreamError::Unavailable(format!("{e:#}")))?;
-            io.post(bearer, body, timeout).await
+            let out = io
+                .post_guarded(bearer, identity, body, turn, timeout, live)
+                .await;
+            announced = io.take_list_changed();
+            out
         }
         other => other,
+    };
+    // The server announced a tool list change in its answer: a signal.
+    if stream.take_list_changed() || announced {
+        raise_signal(state, sess, server_watch::Signal::ListChanged);
     }
+    out
 }
 
 async fn replace_brokered_upstream(
@@ -2676,6 +3547,10 @@ async fn replace_brokered_upstream(
     sess: &Session,
     mcp_session_id: Option<hyper::header::HeaderValue>,
 ) -> anyhow::Result<Arc<upstream_http::Upstream>> {
+    // An ended visit gets no new connection.
+    state
+        .still_live(&sess.session_id, "initialize")
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let rb = state
         .rebroker
         .get()
@@ -2700,13 +3575,59 @@ async fn replace_brokered_upstream(
     .with_session_id(mcp_session_id);
     let arc = Arc::new(io);
     {
-        let mut g = state.lock_inner();
-        if let Some(live) = g.sessions.get_mut(&sess.session_id) {
-            live.upstream_stream = Some(arc.clone());
-        }
+        // Installed only on a visit still running: one ended during the
+        // handshake keeps no connection.
+        install_if_live(&mut state.lock_inner(), &sess.session_id, &arc)?;
     }
     Ok(arc)
 }
+
+/// Give a running visit its new upstream connection; an ended or
+/// forgotten one gets none.
+fn install_if_live(
+    g: &mut GatewayInner,
+    session_id: &str,
+    io: &Arc<upstream_http::Upstream>,
+) -> anyhow::Result<()> {
+    let live = g
+        .sessions
+        .get_mut(session_id)
+        .filter(|s| !s.terminated)
+        .ok_or_else(|| anyhow::anyhow!("visit ended during the re-broker"))?;
+    live.upstream_stream = Some(Arc::clone(io));
+    Ok(())
+}
+
+/// The asset's signing key for this visit: vault ciphertext only, decrypted
+/// here, never kept in clear beyond the signer.
+async fn sign_identity(
+    vault: Option<&Arc<VaultDecryptClient>>,
+    signing_key: Vec<u8>,
+    user_id: &str,
+    user_name: &str,
+    session_id: &str,
+    asset_id: &str,
+) -> Result<identity_jwt::IdentitySigner, String> {
+    let seed = vault::materialise_identity_seed(vault, signing_key, asset_id).await?;
+    identity_jwt::IdentitySigner::from_seed_b64(&seed, user_id, user_name, session_id, asset_id)
+}
+
+/// Why an open refused for an asset that forwards identity: the caller
+/// cannot be named in the headers.
+const IDENTITY_NOT_FORWARDED: &str = "Identity cannot be forwarded";
+/// Same, when the identity cannot be signed with the asset's key.
+const IDENTITY_NOT_SIGNED: &str = "Identity cannot be signed";
+
+/// The sentence web stores for an open refused on the caller's identity.
+fn identity_refusal(why: &str, detail: &impl std::fmt::Display) -> String {
+    format!("{why}: {detail}")
+}
+
+/// Why an open refused on its upstream bearer, before any decryption.
+const CREDENTIAL_REFUSED: &str = "Credential refused";
+
+/// Why an open refused for a visit terminated while it was opening.
+const OPEN_TERMINATED: &str = "Session terminated";
 
 /// Handle `McpSessionOpen` (contract §2, IPC `Web -> ProxyMcp`).
 ///
@@ -2724,6 +3645,45 @@ async fn handle_mcp_session_open(
     pending: Option<PendingConnections>,
     vault: Option<Arc<VaultDecryptClient>>,
     msg: Message,
+) -> Option<Message> {
+    let taken = OpenParts::take(state, &msg);
+    open_with_parts(state, access_guard, pending, vault, msg, taken).await
+}
+
+/// What an open claims from the messages sent before it (its signing key,
+/// its constraint parts): taken when the open is read, so a message sent
+/// after it (an update's parts) is never mixed into it.
+struct OpenParts {
+    signing_key: Vec<u8>,
+    constraints: Result<String, String>,
+}
+
+impl OpenParts {
+    fn take(state: &GatewayState, msg: &Message) -> Self {
+        match msg {
+            Message::McpSessionOpen {
+                session_id,
+                tool_constraints_json,
+                ..
+            } => Self {
+                signing_key: state.take_signing_key(session_id),
+                constraints: state.take_constraints(session_id, tool_constraints_json.clone()),
+            },
+            _ => Self {
+                signing_key: Vec::new(),
+                constraints: Err("not an open".into()),
+            },
+        }
+    }
+}
+
+async fn open_with_parts(
+    state: &GatewayState,
+    access_guard: Option<Arc<shared::access_guard::AccessGuard>>,
+    pending: Option<PendingConnections>,
+    vault: Option<Arc<VaultDecryptClient>>,
+    msg: Message,
+    taken: OpenParts,
 ) -> Option<Message> {
     let Message::McpSessionOpen {
         request_id,
@@ -2744,15 +3704,21 @@ async fn handle_mcp_session_open(
         justification,
         max_body_bytes,
         session_token,
-        tool_constraints_json,
         recording_open_unix,
         transport,
         require_seal: web_require_seal,
+        forward_identity_headers,
+        user_name,
         ..
     } = msg
     else {
         return None;
     };
+    // Taken when the open was read, so a refused open leaves no key behind.
+    let OpenParts {
+        signing_key,
+        constraints,
+    } = taken;
     let require_seal = effective_require_seal(state.require_seal_policy, web_require_seal);
     if require_seal != web_require_seal {
         warn!(
@@ -2802,6 +3768,60 @@ async fn handle_mcp_session_open(
             session_id,
             success: false,
             error: Some("Access denied".to_string()),
+        });
+    }
+
+    // The asset asks who calls it: a caller that cannot be named refuses
+    // the visit, so no call leaves without its identity.
+    let identity = if forward_identity_headers {
+        match upstream_http::ForwardedIdentity::new(&user_id, &user_name, &session_id) {
+            Ok(who) => Some(who),
+            Err(e) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "McpSessionOpen refused: identity cannot be forwarded"
+                );
+                return Some(Message::McpSessionOpened {
+                    request_id,
+                    session_id,
+                    success: false,
+                    error: Some(identity_refusal(IDENTITY_NOT_FORWARDED, &e)),
+                });
+            }
+        }
+    } else {
+        None
+    };
+
+    // Every secret must be sealed for this asset (the one the token names)
+    // before the upstream is touched or the vault asked: an SSH password or
+    // another asset's key swapped into the open goes nowhere. Audited.
+    let identity_key = identity.is_some().then_some(signing_key.as_slice());
+    if let Err(refused) = vault::check_open_secrets(&credential_blob, identity_key, &asset_id) {
+        let kind = refused.secret.as_str();
+        warn!(
+            session_id = %session_id,
+            kind,
+            reason = refused.reason,
+            "McpSessionOpen refused: secret not sealed for this asset"
+        );
+        if let Err(e) = state
+            .audit
+            .record_secret_refused(&session_id, &user_id, &asset_id, &refused)
+            .await
+        {
+            error!(session_id = %session_id, error = %e, "refused secret not audited");
+        }
+        let why = match refused.secret {
+            vault::SecretKind::Bearer => CREDENTIAL_REFUSED,
+            vault::SecretKind::IdentityKey => IDENTITY_NOT_SIGNED,
+        };
+        return Some(Message::McpSessionOpened {
+            request_id,
+            session_id,
+            success: false,
+            error: Some(identity_refusal(why, &refused)),
         });
     }
 
@@ -2890,12 +3910,22 @@ async fn handle_mcp_session_open(
         }
     };
 
-    let expires_at_secs = clamp_visit_expires_at(
-        parse_rfc3339_approx(&expires_at)
-            .unwrap_or_else(|| unix_now() + appliance_session_ttl_secs()),
-        unix_now(),
-        appliance_session_ttl_secs(),
-    );
+    // A visit whose end cannot be read is not opened.
+    let Some(requested_end) = parse_rfc3339_strict(&expires_at) else {
+        warn!(
+            session_id = %session_id,
+            expires_at = %expires_at,
+            "McpSessionOpen refused: unreadable expires_at"
+        );
+        return Some(Message::McpSessionOpened {
+            request_id,
+            session_id,
+            success: false,
+            error: Some(INVALID_EXPIRES_AT.to_string()),
+        });
+    };
+    let expires_at_secs =
+        clamp_visit_expires_at(requested_end, unix_now(), appliance_session_ttl_secs());
     let host_l = upstream_host.trim().to_ascii_lowercase();
     if host_l.starts_with("https://") || host_l.starts_with("http://") {
         warn!(
@@ -2948,7 +3978,8 @@ async fn handle_mcp_session_open(
     };
     let upstream_url = format!("https://{authority}/mcp");
     let upstream_stream = Some(Arc::new(upstream_io));
-    let upstream_bearer = match materialise_upstream_bearer(vault.as_ref(), credential_blob).await {
+    let bearer = materialise_upstream_bearer(vault.as_ref(), credential_blob, &asset_id).await;
+    let upstream_bearer = match bearer {
         Ok(b) => b,
         Err(e) => {
             warn!(
@@ -2964,10 +3995,54 @@ async fn handle_mcp_session_open(
             });
         }
     };
+    // What an upstream may trust is the signed identity: a visit whose
+    // identity cannot be signed with its asset's key is refused.
+    let identity = match identity {
+        Some(who) => {
+            match sign_identity(
+                vault.as_ref(),
+                signing_key,
+                &user_id,
+                &user_name,
+                &session_id,
+                &asset_id,
+            )
+            .await
+            {
+                Ok(signer) => Some(Arc::new(who.signed(signer))),
+                Err(e) => {
+                    warn!(
+                        session_id = %session_id,
+                        error = %e,
+                        "McpSessionOpen refused: identity cannot be signed"
+                    );
+                    return Some(Message::McpSessionOpened {
+                        request_id,
+                        session_id,
+                        success: false,
+                        error: Some(identity_refusal(IDENTITY_NOT_SIGNED, &e)),
+                    });
+                }
+            }
+        }
+        None => None,
+    };
     let api_key_id_opt = if api_key_id.is_empty() {
         None
     } else {
         Some(api_key_id)
+    };
+    let tool_constraints_json = match constraints {
+        Ok(j) => j,
+        Err(e) => {
+            warn!(session_id = %session_id, error = %e, "McpSessionOpen refused: tool constraints incomplete");
+            return Some(Message::McpSessionOpened {
+                request_id,
+                session_id,
+                success: false,
+                error: Some(format!("Tool constraints incomplete: {e}")),
+            });
+        }
     };
     let tool_constraints = match parse_constraints_json(&tool_constraints_json) {
         Ok(c) => c,
@@ -3001,6 +4076,16 @@ async fn handle_mcp_session_open(
         });
     }
 
+    // A terminate that arrived during the open wins: nothing is opened.
+    if state.open_terminated(&session_id) {
+        info!(session_id = %session_id, "McpSessionOpen refused: terminated while opening");
+        return Some(Message::McpSessionOpened {
+            request_id,
+            session_id,
+            success: false,
+            error: Some(OPEN_TERMINATED.to_string()),
+        });
+    }
     let inserted = state.insert_new_session(Session {
         session_id: session_id.clone(),
         vbw_hash: hex::encode(vbw_hash),
@@ -3020,26 +4105,34 @@ async fn handle_mcp_session_open(
         upstream_url: Some(upstream_url.clone()),
         upstream_bearer,
         upstream_stream,
-        session_token,
+        session_token: session_token.into(),
         upstream_host: upstream_host.trim().to_string(),
         upstream_port,
         upstream_tls_spki_pin,
         tool_constraints,
         client_info: None,
         clientinfo_pin: clientinfo_pin_from_env(),
+        ended_at: None,
         hitl_pendings: HashMap::new(),
         mandate: None,
         quarantined: HashSet::new(),
+        server_unverifiable: false,
         approved_instructions_fp: tool_constraints::approved_instructions_fp(
             &tool_constraints_json,
         ),
+        approved_instructions_text: tool_constraints::approved_instructions_text(
+            &tool_constraints_json,
+        ),
+        server_card: tool_constraints::server_card(&tool_constraints_json),
         instructions_drift_notified: false,
+        compared_at_open: false,
         transport: if transport == "tunnel" {
             "tunnel".to_string()
         } else {
             "direct".to_string()
         },
         require_seal,
+        identity,
     });
     if !inserted {
         warn!(
@@ -3119,6 +4212,7 @@ async fn handle_mcp_session_update(state: &GatewayState, msg: Message) {
         return;
     };
 
+    let constraints = state.take_constraints(&session_id, tool_constraints_json);
     let (widened, user_id, attempted) = {
         let resume_ok = state.resume_recours_available();
         let mut guard = state.lock_inner();
@@ -3130,13 +4224,19 @@ async fn handle_mcp_session_update(state: &GatewayState, msg: Message) {
         let widened = apply_session_update(
             sess,
             allowed_tools,
-            Some(tool_constraints_json.as_str()),
+            constraints.as_deref().ok(),
             Some(envelope_max_calls),
             Some(envelope_window_seconds),
             Some(envelope_on_exceed),
             expires_at,
             resume_ok,
         );
+        if let Err(e) = &constraints {
+            // A tightening that did not arrive whole must not leave the
+            // old, looser constraints in force.
+            error!(session_id = %session_id, error = %e, "McpSessionUpdate: constraints incomplete, no tool callable");
+            sess.allowed_tools = Some(Vec::new());
+        }
         (widened, sess.user_id.clone(), attempted)
     };
     if widened
@@ -3224,6 +4324,13 @@ async fn handle_mcp_session_resume(state: &GatewayState, msg: Message) {
     }
 }
 
+/// `overridden` of a plan approval recorded as a denial because another
+/// mission of the visit is active (JSONL, frozen).
+const MISSION_ACTIVE: &str = "mission_active";
+/// `overridden` of an approval whose plan could not be sealed (JSONL,
+/// frozen).
+const SEAL_FAILED: &str = "seal_failed";
+
 async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
     let Message::McpHitlDecision {
         session_id,
@@ -3235,18 +4342,31 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
     else {
         return;
     };
-    let user_id = {
+    if decision != "approve" && decision != "deny" {
+        warn!(decision = %decision, "invalid HITL decision");
+        return;
+    }
+    let (user_id, worm_mid, worm_digest, contract, effective, overridden) = {
         let mut guard = state.lock_inner();
         let Some(sess) = guard.sessions.get_mut(&session_id) else {
             return;
         };
         let seal_asset = GatewayState::mandate_asset_id(sess);
+        // One mission at a time: a plan is not approved over a mission of
+        // the visit still in progress (its mission would be replaced
+        // without a trace, its step in flight settled against the wrong
+        // one).
+        let now = unix_now();
+        let mission_active = sess
+            .mandate
+            .as_ref()
+            .is_some_and(|m| mandate::pep_mandate_active(m) && !mandate::is_expired(m, now));
         let Some(pending) = sess.hitl_pendings.get_mut(&pending_id) else {
             warn!(session_id = %session_id, pending_id = %pending_id, "HITL decision for unknown pending");
             return;
         };
         if let Some(why) = hitl_decision_blocked(
-            unix_now(),
+            now,
             pending.expires_at,
             &pending.status,
             sess.user_id.as_deref(),
@@ -3257,101 +4377,81 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
                 session_id = %session_id,
                 pending_id = %pending_id,
                 reason = why,
-                "HITL decision rejected (fail-closed)"
+                "HITL decision rejected"
             );
             return;
         }
-        match decision.as_str() {
-            "approve" => {
-                // Mission Seal: install mandate before marking Approved.
-                // Fail closed: never leave Approved without an active mandate.
-                if !pending.plan_contract_json.is_empty() {
-                    match serde_json::from_str::<serde_json::Value>(&pending.plan_contract_json)
-                        .map_err(|e| e.to_string())
-                        .and_then(|v| mandate::parse_contract(&v))
-                        .and_then(|c| {
-                            mandate::seal_mandate(
-                                &pending.mandate_id,
-                                &session_id,
-                                &seal_asset,
-                                &c,
-                                unix_now(),
-                            )
-                        }) {
-                        Ok(m) => {
-                            info!(
-                                session_id = %session_id,
-                                mandate_id = %m.mandate_id,
-                                expires_at = m.expires_at,
-                                "Mission Seal mandate activated"
-                            );
-                            sess.mandate = Some(m);
-                            pending.status = HitlStatus::Approved;
-                        }
-                        Err(e) => {
-                            warn!(
-                                session_id = %session_id,
-                                error = %e,
-                                "Mission Seal activate failed; denying pending (fail-closed)"
-                            );
-                            pending.status = HitlStatus::Denied;
-                        }
-                    }
-                } else {
-                    pending.status = HitlStatus::Approved;
-                }
-            }
-            "deny" => pending.status = HitlStatus::Denied,
-            other => {
-                warn!(decision = %other, "invalid HITL decision");
-                return;
-            }
-        }
-        sess.user_id.clone()
-    };
-    if decision == "approve" {
-        let (mid, asset, contract) = {
-            let g = state.lock_inner();
-            g.sessions
-                .get(&session_id)
-                .and_then(|s| {
-                    s.hitl_pendings.get(&pending_id).map(|p| {
-                        (
-                            p.mandate_id.clone(),
-                            GatewayState::mandate_asset_id(s),
-                            p.plan_contract_json.clone(),
-                        )
-                    })
+        // Mission Seal: an approval installs its mandate or is a denial
+        // (fail closed: never Approved without an active mandate).
+        let sealed = (decision == "approve" && !pending.plan_contract_json.is_empty()).then(|| {
+            serde_json::from_str::<serde_json::Value>(&pending.plan_contract_json)
+                .map_err(|e| e.to_string())
+                .and_then(|v| mandate::parse_contract(&v))
+                .and_then(|c| {
+                    mandate::seal_mandate(&pending.mandate_id, &session_id, &seal_asset, &c, now)
                 })
-                .unwrap_or_default()
+        });
+        let (effective, overridden, mandate) = match sealed {
+            Some(Ok(_)) if mission_active => {
+                warn!(session_id = %session_id, pending_id = %pending_id, "plan approval refused: another mission of the visit is active");
+                ("deny", Some(MISSION_ACTIVE), None)
+            }
+            Some(Err(e)) => {
+                warn!(session_id = %session_id, error = %e, "Mission Seal activate failed; denying pending (fail-closed)");
+                ("deny", Some(SEAL_FAILED), None)
+            }
+            Some(Ok(m)) => ("approve", None, Some(m)),
+            None => (decision.as_str(), None, None),
         };
-        if !contract.is_empty() {
-            pdp_mirror_seal(state, &session_id, &mid, &asset, &contract, unix_now()).await;
+        pending.status = if effective == "approve" {
+            HitlStatus::Approved
+        } else {
+            HitlStatus::Denied
+        };
+        let decided = (
+            sess.user_id.clone(),
+            pending.mandate_id.clone(),
+            pending.sealed_digest.clone(),
+            pending.plan_contract_json.clone(),
+            effective,
+            overridden,
+        );
+        if let Some(m) = mandate {
+            info!(
+                session_id = %session_id,
+                mandate_id = %m.mandate_id,
+                expires_at = m.expires_at,
+                "Mission Seal mandate activated"
+            );
+            sess.mandate = Some(m);
         }
-    } else if decision == "deny" {
+        decided
+    };
+    if effective == "approve" {
+        if !contract.is_empty() {
+            let asset = {
+                let g = state.lock_inner();
+                g.sessions
+                    .get(&session_id)
+                    .map(GatewayState::mandate_asset_id)
+                    .unwrap_or_default()
+            };
+            pdp_mirror_seal(state, &session_id, &worm_mid, &asset, &contract, unix_now()).await;
+        }
+    } else {
         state.spawn_clear_mcp_mandate(&session_id);
     }
-    let (worm_mid, worm_digest) = {
-        let g = state.lock_inner();
-        g.sessions
-            .get(&session_id)
-            .and_then(|s| {
-                s.hitl_pendings
-                    .get(&pending_id)
-                    .map(|p| (p.mandate_id.clone(), p.sealed_digest.clone()))
-            })
-            .unwrap_or_default()
-    };
     if let Err(e) = state
         .audit
         .record_hitl_decided(
             &session_id,
             user_id.as_deref(),
             &pending_id,
-            &decision,
+            effective,
             &actor_user_id,
             &worm_mid,
             &worm_digest,
+            overridden,
         )
         .await
     {
@@ -3360,7 +4460,7 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
     info!(
         session_id = %session_id,
         pending_id = %pending_id,
-        decision = %decision,
+        decision = %effective,
         "MCP HITL decision applied"
     );
 }
@@ -3545,10 +4645,12 @@ async fn supervisor_control_loop(
     let _ = shutdown_tx.send(());
 }
 
-/// Admin discover (Phase 2.1): claim brokered FD, VaultDecrypt, run
-/// initialize + tools/list — no durable session, no AccessGuard connect
-/// rule (diagnostic token already gated by assets:manage).
+/// Admin discover (Phase 2.1): check the bearer is sealed for the asset,
+/// claim brokered FD, VaultDecrypt, run initialize + tools/list — no
+/// durable session, no AccessGuard connect rule (diagnostic token already
+/// gated by assets:manage).
 async fn handle_mcp_discover(
+    audit: &McpAudit,
     pending: Option<PendingConnections>,
     vault: Option<Arc<VaultDecryptClient>>,
     msg: Message,
@@ -3586,6 +4688,25 @@ async fn handle_mcp_discover(
         return fail("Access denied".into());
     }
 
+    // The bearer must be sealed for this asset before the upstream is
+    // touched or the vault asked, as on an open: an SSH password or
+    // another asset's secret goes nowhere. Audited; a refusal the audit
+    // cannot record still refuses.
+    if let Err(refused) = vault::check_open_secrets(&credential_blob, None, &asset_id) {
+        warn!(
+            session_id = %session_id,
+            reason = refused.reason,
+            "McpDiscover refused: secret not sealed for this asset"
+        );
+        if let Err(e) = audit
+            .record_discover_secret_refused(&session_id, &user_id, &asset_id, &refused)
+            .await
+        {
+            error!(session_id = %session_id, error = %e, "refused secret not audited");
+        }
+        return fail(identity_refusal(CREDENTIAL_REFUSED, &refused));
+    }
+
     let Some(pending_map) = pending else {
         return fail("FD passing not configured".into());
     };
@@ -3614,10 +4735,12 @@ async fn handle_mcp_discover(
         Err(e) => return fail(e),
     };
 
-    let bearer = match materialise_upstream_bearer(vault.as_ref(), credential_blob).await {
+    let bearer = materialise_upstream_bearer(vault.as_ref(), credential_blob, &asset_id).await;
+    let bearer_secret = match bearer {
         Ok(b) => b,
         Err(e) => return fail(format!("credential decrypt: {e}")),
     };
+    let bearer = bearer_secret.as_deref().map(|b| b.as_str());
 
     let init_body = json!({
         "jsonrpc": "2.0",
@@ -3630,11 +4753,14 @@ async fn handle_mcp_discover(
         }
     });
     let timeout = upstream_http::DEFAULT_TIMEOUT;
-    let instructions = match stream.post(bearer.as_deref(), &init_body, timeout).await {
-        Ok((_, init)) => init
-            .get("result")
-            .and_then(shared::mcp_tool_fingerprint::upstream_instructions)
-            .map(str::to_string),
+    let (instructions, card) = match stream.post(bearer, &init_body, timeout).await {
+        Ok((_, init)) => {
+            let result = init.get("result").cloned().unwrap_or(Value::Null);
+            (
+                shared::mcp_tool_fingerprint::upstream_instructions(&result).map(str::to_string),
+                shared::mcp_tool_fingerprint::server_card(&result),
+            )
+        }
         Err(e) => return fail(format!("initialize: {e}")),
     };
 
@@ -3644,7 +4770,7 @@ async fn handle_mcp_discover(
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = stream.post(bearer.as_deref(), &initialized, timeout).await;
+    let _ = stream.post(bearer, &initialized, timeout).await;
 
     let list_body = json!({
         "jsonrpc": "2.0",
@@ -3652,7 +4778,7 @@ async fn handle_mcp_discover(
         "method": "tools/list",
         "params": {}
     });
-    let (_status, listed) = match stream.post(bearer.as_deref(), &list_body, timeout).await {
+    let (_status, listed) = match stream.post(bearer, &list_body, timeout).await {
         Ok(v) => v,
         Err(e) => return fail(format!("tools/list: {e}")),
     };
@@ -3666,10 +4792,16 @@ async fn handle_mcp_discover(
     }
 
     let mut listed = listed;
-    if let (Some(text), Value::Object(map)) = (instructions, &mut listed) {
+    if let Value::Object(map) = &mut listed {
+        if let Some(text) = instructions {
+            map.insert(
+                shared::mcp_tool_fingerprint::INSTRUCTIONS_KEY.to_string(),
+                Value::String(text),
+            );
+        }
         map.insert(
-            shared::mcp_tool_fingerprint::INSTRUCTIONS_KEY.to_string(),
-            Value::String(text),
+            shared::mcp_tool_fingerprint::SERVER_CARD_KEY.to_string(),
+            card,
         );
     }
     let tools_json = match serde_json::to_string(&listed) {
@@ -3692,11 +4824,163 @@ async fn handle_mcp_discover(
     })
 }
 
+/// What the web channel's handlers need, shared with the opens and
+/// discoveries it runs on their own tasks.
+#[derive(Clone)]
+struct WebIpc {
+    state: GatewayState,
+    access_guard: Option<Arc<AccessGuard>>,
+    pending: Option<PendingConnections>,
+    vault: Option<Arc<VaultDecryptClient>>,
+    /// Replies of those tasks, sent to web by the loop.
+    replies: mpsc::UnboundedSender<Message>,
+}
+
+impl WebIpc {
+    fn reply(&self, reply: Option<Message>) {
+        if let Some(reply) = reply {
+            // The loop only stops at shutdown: a reply then is moot.
+            let _ = self.replies.send(reply);
+        }
+    }
+}
+
+/// The visit a message of web acts on, for those that must keep their
+/// order with the visit's open.
+fn visit_of(msg: &Message) -> Option<&str> {
+    match msg {
+        Message::McpSessionOpen { session_id, .. }
+        | Message::McpSessionUpdate { session_id, .. }
+        | Message::McpSessionTerminate { session_id, .. }
+        | Message::McpSessionSuspend { session_id, .. }
+        | Message::McpSessionResume { session_id, .. }
+        | Message::McpHitlDecision { session_id, .. } => Some(session_id),
+        _ => None,
+    }
+}
+
+/// Handle one message of web. Each visit's messages run on a task of
+/// their own, one after the other in the order web sent them: an open
+/// (vault, access, TLS: seconds) or a decision waiting for its audit
+/// never holds back a terminate of another visit, and a terminate of the
+/// visit itself is applied at once as well. A discovery runs on its own
+/// task too.
+async fn on_web_message(ctx: &WebIpc, msg: Message) {
+    let state = &ctx.state;
+    if let Some(sid) = visit_of(&msg).map(str::to_string) {
+        // The kill switch never waits behind the visit's earlier messages
+        // (a decision or a resume waiting for its WORM line, seconds): it
+        // is applied now, and it also keeps its place in line, where it
+        // refuses an open still under way and is a no-op otherwise
+        // (terminate is idempotent).
+        let kill = matches!(msg, Message::McpSessionTerminate { .. }).then(|| msg.clone());
+        let Some(msg) = state.claim_visit(&sid, msg) else {
+            if let Some(kill) = kill {
+                handle_mcp_session_terminate(state, kill);
+            }
+            return;
+        };
+        // An open's constraint parts and signing key are taken now, in
+        // the order web sent them.
+        let taken =
+            matches!(msg, Message::McpSessionOpen { .. }).then(|| OpenParts::take(state, &msg));
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            match taken {
+                Some(taken) => {
+                    let reply = open_with_parts(
+                        &ctx.state,
+                        ctx.access_guard.clone(),
+                        ctx.pending.clone(),
+                        ctx.vault.clone(),
+                        msg,
+                        taken,
+                    )
+                    .await;
+                    ctx.reply(reply);
+                }
+                None => apply_visit_message(&ctx, msg).await,
+            }
+            loop {
+                let waiting = ctx.state.next_waiting(&sid);
+                if waiting.is_empty() {
+                    break;
+                }
+                for msg in waiting {
+                    apply_visit_message(&ctx, msg).await;
+                }
+            }
+        });
+        return;
+    }
+    match msg {
+        msg @ Message::McpDiscover { .. } => {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let reply = handle_mcp_discover(
+                    &ctx.state.audit,
+                    ctx.pending.clone(),
+                    ctx.vault.clone(),
+                    msg,
+                )
+                .await;
+                ctx.reply(reply);
+            });
+        }
+        msg @ Message::McpSessionCards { .. } => {
+            state.keep_constraint_part(msg, unix_now());
+        }
+        Message::McpSessionSigningKey {
+            session_id,
+            key_blob,
+        } => {
+            state.keep_signing_key(session_id, key_blob, unix_now());
+        }
+        Message::McpToolDefinitionDriftAck {
+            asset_id,
+            tool,
+            live_fp,
+        } => {
+            if !state.drift_reports.ack(&(asset_id, tool.clone(), live_fp)) {
+                debug!(tool = %tool, "drift acknowledgement for no waiting report");
+            }
+        }
+        other => {
+            debug!(?other, "ignored unexpected message on MCP web IPC channel");
+        }
+    }
+}
+
+/// Apply a message of web that acts on one visit (its task's turn).
+async fn apply_visit_message(ctx: &WebIpc, msg: Message) {
+    let state = &ctx.state;
+    match msg {
+        msg @ Message::McpSessionOpen { .. } => {
+            let reply = handle_mcp_session_open(
+                state,
+                ctx.access_guard.clone(),
+                ctx.pending.clone(),
+                ctx.vault.clone(),
+                msg,
+            )
+            .await;
+            ctx.reply(reply);
+        }
+        msg @ Message::McpSessionUpdate { .. } => handle_mcp_session_update(state, msg).await,
+        msg @ Message::McpSessionTerminate { .. } => handle_mcp_session_terminate(state, msg),
+        msg @ Message::McpSessionSuspend { .. } => handle_mcp_session_suspend(state, msg).await,
+        msg @ Message::McpSessionResume { .. } => handle_mcp_session_resume(state, msg).await,
+        msg @ Message::McpHitlDecision { .. } => handle_mcp_hitl_decision(state, msg).await,
+        other => debug!(?other, "not a visit message"),
+    }
+}
+
 /// `Web -> ProxyMcp` pipe (`VAUBAN_WEB_IPC_READ/WRITE`, topology edge
 /// set up by the supervisor): `McpSessionOpen` / `McpSessionUpdate` /
 /// `McpSessionTerminate` (contract §2-3). Separate from the
 /// supervisor's own control channel above -- same split every other
-/// proxy (SSH/RDP/IACS) uses.
+/// proxy (SSH/RDP/IACS) uses. Every message waiting is handled before
+/// the loop sleeps.
 async fn web_ipc_loop(
     channel: IpcChannel,
     mut shutdown_rx: broadcast::Receiver<()>,
@@ -3711,6 +4995,14 @@ async fn web_ipc_loop(
     } else {
         info!("McpProxyReady notified web (reap leftover live MCP rows)");
     }
+    let (replies, mut replies_rx) = mpsc::unbounded_channel::<Message>();
+    let ctx = WebIpc {
+        state,
+        access_guard,
+        pending,
+        vault,
+        replies,
+    };
     loop {
         if shutdown_rx.try_recv().is_ok() {
             break;
@@ -3720,52 +5012,22 @@ async fn web_ipc_loop(
                 warn!(error = %e, "failed to forward MCP web notify");
             }
         }
-        match channel.try_recv() {
-            Ok(msg @ Message::McpSessionOpen { .. }) => {
-                // AccessGuard.authorize / VaultDecrypt are async and must
-                // not block this poll loop longer than necessary — both
-                // run inside the await below.
-                let state_c = state.clone();
-                let guard_c = access_guard.clone();
-                let pending_c = pending.clone();
-                let vault_c = vault.clone();
-                let reply =
-                    handle_mcp_session_open(&state_c, guard_c, pending_c, vault_c, msg).await;
-                if let Some(reply) = reply {
-                    let _ = channel.send(&reply);
+        while let Ok(msg) = replies_rx.try_recv() {
+            if let Err(e) = channel.send(&msg) {
+                warn!(error = %e, "failed to send MCP reply to web");
+                ctx.state.lock_inner().web_replies_failed += 1;
+            }
+        }
+        loop {
+            match channel.try_recv() {
+                Ok(msg) => on_web_message(&ctx, msg).await,
+                Err(shared::ipc::IpcError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    break;
                 }
-            }
-            Ok(msg @ Message::McpDiscover { .. }) => {
-                let pending_c = pending.clone();
-                let vault_c = vault.clone();
-                let reply = handle_mcp_discover(pending_c, vault_c, msg).await;
-                if let Some(reply) = reply {
-                    let _ = channel.send(&reply);
+                Err(e) => {
+                    debug!(error = %e, "IPC try_recv on MCP web channel");
+                    break;
                 }
-            }
-            Ok(msg @ Message::McpSessionUpdate { .. }) => {
-                handle_mcp_session_update(&state, msg).await;
-            }
-            Ok(msg @ Message::McpSessionTerminate { .. }) => {
-                handle_mcp_session_terminate(&state, msg);
-            }
-            Ok(msg @ Message::McpSessionSuspend { .. }) => {
-                handle_mcp_session_suspend(&state, msg).await;
-            }
-            Ok(msg @ Message::McpSessionResume { .. }) => {
-                handle_mcp_session_resume(&state, msg).await;
-            }
-            Ok(msg @ Message::McpHitlDecision { .. }) => {
-                handle_mcp_hitl_decision(&state, msg).await;
-            }
-            Ok(other) => {
-                debug!(?other, "ignored unexpected message on MCP web IPC channel");
-            }
-            Err(shared::ipc::IpcError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // No traffic yet.
-            }
-            Err(e) => {
-                debug!(error = %e, "IPC try_recv on MCP web channel");
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4098,6 +5360,8 @@ async fn main() -> ExitCode {
         drop(tcp_tx);
     }
 
+    spawn_ended_visit_sweep(state.clone(), SWEEP_PERIOD);
+
     if let Some(channel) = supervisor_channel {
         let shutdown_tx_ctrl = shutdown_tx.clone();
         let fd_passing_ctrl = fd_passing.clone();
@@ -4164,9 +5428,9 @@ mod gwt_tests {
 
     use super::*;
     use axum::body::to_bytes;
-    use phase_c::HitlStatus;
     use shared::access_guard::AccessDecision;
     use tool_constraints::ToolConstraint;
+    use visit_policy::HitlStatus;
 
     #[test]
     fn appliance_session_ttl_from_env_and_defaults() {
@@ -4256,7 +5520,7 @@ mod gwt_tests {
     fn gwt_mcp_session_open_reclamps_expires_at() {
         let src = include_str!("main.rs");
         let start = src
-            .find("async fn handle_mcp_session_open(")
+            .find("async fn open_with_parts(")
             .expect("handle_mcp_session_open");
         let body = &src[start..];
         assert!(
@@ -4371,20 +5635,33 @@ mod gwt_tests {
             upstream_url: None,
             upstream_bearer: None,
             upstream_stream: None,
-            session_token: Vec::new(),
+            session_token: Vec::new().into(),
             upstream_host: String::new(),
             upstream_port: 0,
             upstream_tls_spki_pin: None,
-            tool_constraints: HashMap::new(),
-            client_info: None,
+            // Each tool these tests call is approved with its fingerprint.
+            tool_constraints: ["echo", "read_demo_file", "hitl_demo"]
+                .into_iter()
+                .map(|t| (t.to_string(), crate::mcp_fix_e2e_tests::approved(t)))
+                .collect(),
+            // An initialized visit: the client already said who it is.
+            client_info: ClientInfo::from_params(
+                &json!({"clientInfo": {"name": "gwt", "version": "1"}}),
+            ),
             clientinfo_pin: true,
+            ended_at: None,
             hitl_pendings: HashMap::new(),
             mandate: None,
             quarantined: HashSet::new(),
+            server_unverifiable: false,
             approved_instructions_fp: None,
+            approved_instructions_text: None,
+            server_card: None,
             instructions_drift_notified: false,
+            compared_at_open: false,
             transport: "direct".into(),
             require_seal: false,
+            identity: None,
         }
     }
 
@@ -4428,8 +5705,8 @@ mod gwt_tests {
         );
         assert_eq!(
             body.matches("record_tool_call_result(").count(),
-            2,
-            "result line on both upstream error and upstream response"
+            3,
+            "result line on upstream error, on a cut before the send, and on the response"
         );
     }
 
@@ -4439,6 +5716,17 @@ mod gwt_tests {
         let mut sess = base_session("s-v1");
         sess.allowed_tools = Some(vec!["echo".into()]);
         assert!(tool_allowed(&sess, "echo"));
+        for status in ["pending", "tombstone", "disapproved"] {
+            sess.tool_constraints.insert(
+                "echo".into(),
+                ToolConstraint {
+                    status: Some(status.into()),
+                    ..Default::default()
+                },
+            );
+            assert!(!tool_allowed(&sess, "echo"), "{status} is never callable");
+        }
+        sess.tool_constraints.remove("echo");
         assert!(
             !tool_allowed(&sess, "delete_vm"),
             "V-1: tool outside whitelist must be denied"
@@ -4516,12 +5804,15 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "delete_vm".into(),
             ToolConstraint {
+                compiled: Default::default(),
+                description: None,
+                extras: None,
                 input_schema: json!({"type": "object"}),
                 forbidden_keys: vec![],
                 hitl: true,
                 require_plan: false,
                 status: Some("approved".into()),
-                schema_fingerprint: None,
+                schema_fingerprint: Some("fp-test".into()),
             },
         );
         insert_session(&state, sess.clone_snapshot());
@@ -4540,7 +5831,8 @@ mod gwt_tests {
             None,
             false,
         )
-        .await;
+        .await
+        .err();
         assert!(
             resp.is_some(),
             "B-7: HITL must return JSON-RPC error (no upstream fallthrough)"
@@ -4656,46 +5948,6 @@ mod gwt_tests {
         assert_terminate_releases_upstream_fd(true).await;
     }
 
-    /// Helper: Session is not Clone; copy fields for HITL / envelope snapshots.
-    impl Session {
-        pub(crate) fn clone_snapshot(&self) -> Session {
-            Session {
-                session_id: self.session_id.clone(),
-                vbw_hash: self.vbw_hash.clone(),
-                expires_at: self.expires_at,
-                allowed_tools: self.allowed_tools.clone(),
-                envelope_max: self.envelope_max,
-                envelope_window: self.envelope_window,
-                on_exceed: self.on_exceed.clone(),
-                call_times: self.call_times.clone(),
-                terminated: self.terminated,
-                close_message: self.close_message.clone(),
-                suspended: self.suspended,
-                justification: self.justification.clone(),
-                user_id: self.user_id.clone(),
-                api_key_id: self.api_key_id.clone(),
-                asset_id: self.asset_id.clone(),
-                upstream_url: self.upstream_url.clone(),
-                upstream_bearer: self.upstream_bearer.clone(),
-                upstream_stream: self.upstream_stream.clone(),
-                session_token: self.session_token.clone(),
-                upstream_host: self.upstream_host.clone(),
-                upstream_port: self.upstream_port,
-                upstream_tls_spki_pin: self.upstream_tls_spki_pin.clone(),
-                tool_constraints: self.tool_constraints.clone(),
-                client_info: self.client_info.clone(),
-                clientinfo_pin: self.clientinfo_pin,
-                hitl_pendings: self.hitl_pendings.clone(),
-                mandate: self.mandate.clone(),
-                quarantined: self.quarantined.clone(),
-                approved_instructions_fp: self.approved_instructions_fp.clone(),
-                instructions_drift_notified: self.instructions_drift_notified,
-                transport: self.transport.clone(),
-                require_seal: self.require_seal,
-            }
-        }
-    }
-
     #[test]
     fn gwt_tls_pin_required_everywhere() {
         let src = include_str!("main.rs");
@@ -4705,7 +5957,7 @@ mod gwt_tests {
             &rest[..rest.find("\nasync fn ").unwrap_or(rest.len())]
         };
         for sig in [
-            "async fn handle_mcp_session_open(",
+            "async fn open_with_parts(",
             "async fn handle_mcp_discover(",
             "async fn replace_brokered_upstream(",
         ] {
@@ -4840,11 +6092,14 @@ mod gwt_tests {
     }
 
     #[test]
-    fn gwt_phase_c_hitl_merge_on_update() {
+    fn gwt_hitl_merge_on_update() {
         let mut sess = base_session("s-hitl-mid");
         sess.tool_constraints.insert(
             "danger".into(),
             ToolConstraint {
+                compiled: Default::default(),
+                description: None,
+                extras: None,
                 input_schema: serde_json::json!({}),
                 forbidden_keys: vec![],
                 hitl: false,
@@ -4927,7 +6182,8 @@ mod gwt_tests {
             None,
             true,
         )
-        .await;
+        .await
+        .err();
         assert!(resp.is_some());
         let body = to_bytes(resp.unwrap().into_body(), 64 * 1024)
             .await
@@ -4976,7 +6232,8 @@ mod gwt_tests {
             None,
             true,
         )
-        .await;
+        .await
+        .err();
         assert!(resp.is_some());
         let body = to_bytes(resp.unwrap().into_body(), 64 * 1024)
             .await
@@ -5082,7 +6339,7 @@ mod gwt_tests {
         let mut sess = base_session("s-rb-ok");
         sess.upstream_stream = Some(wrap_plain(tcp).await);
         insert_session(&state, sess.clone_snapshot());
-        let (status, v) = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}))
+        let (status, v) = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None)
             .await
             .expect("live FD");
         assert_eq!(status, 200);
@@ -5090,7 +6347,8 @@ mod gwt_tests {
     }
 
     /// Dead hop-1 FD → supervisor TcpConnect → pinned TLS → one POST retry → 200,
-    /// with the upstream `Mcp-Session-Id` carried onto the new connection.
+    /// with the upstream `Mcp-Session-Id` and the forwarded identity carried
+    /// onto the new connection.
     #[tokio::test]
     async fn gwt_mcp_rebroker_e2e_retries_once() {
         use crate::test_upstream::{FakeUpstream, Mode};
@@ -5111,24 +6369,33 @@ mod gwt_tests {
                 .with_session_id(Some(hyper::header::HeaderValue::from_static("sid-1"))),
         );
         sess.upstream_stream = Some(old);
-        sess.session_token = vec![7u8; 16];
+        sess.session_token = vec![7u8; 16].into();
         sess.upstream_host = "localhost".into();
         sess.upstream_port = up.addr.port();
         sess.upstream_tls_spki_pin = Some(up.spki_pin.clone());
+        sess.identity = Some(Arc::new(
+            upstream_http::ForwardedIdentity::new("user-1", "alice", "s-rb-retry").unwrap(),
+        ));
         insert_session(&state, sess.clone_snapshot());
 
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-        let (status, v) = post_json_on_brokered_fd(&state, &sess, "tools/list", &list)
+        let (status, v) = post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None)
             .await
             .expect("rebroker retry");
         assert_eq!(status, 200);
         assert!(v["result"]["tools"].is_array(), "{v}");
+        let resent = &up.received()[0].headers;
         assert_eq!(
-            up.received()[0]
-                .headers
-                .get("mcp-session-id")
-                .map(String::as_str),
+            resent.get("mcp-session-id").map(String::as_str),
             Some("sid-1")
+        );
+        assert_eq!(
+            resent.get("x-vauban-user-name").map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(
+            resent.get("x-vauban-session-id").map(String::as_str),
+            Some("s-rb-retry")
         );
         let g = state.inner.lock().unwrap();
         let live = g.sessions.get("s-rb-retry").unwrap();
@@ -5159,10 +6426,11 @@ mod gwt_tests {
         let state = test_state();
         let mut sess = base_session("s-rb-unwired");
         sess.upstream_stream = Some(wrap_plain(dead).await);
-        sess.session_token = vec![1u8; 8];
+        sess.session_token = vec![1u8; 8].into();
         sess.upstream_host = "127.0.0.1".into();
         sess.upstream_port = 19001;
-        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}))
+        insert_session(&state, sess.clone_snapshot());
+        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("rebroker not wired"), "{err:#}");
@@ -5172,7 +6440,7 @@ mod gwt_tests {
     async fn gwt_mcp_rebroker_e2e_no_stream() {
         let state = test_state();
         let sess = base_session("s-rb-none");
-        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}))
+        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no brokered upstream stream"));
@@ -5184,7 +6452,8 @@ mod gwt_tests {
         let state = test_state();
         let mut sess = base_session("s-rb-json");
         sess.upstream_stream = Some(wrap_plain(tcp).await);
-        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}))
+        insert_session(&state, sess.clone_snapshot());
+        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None)
             .await
             .unwrap_err();
         assert!(
@@ -5206,10 +6475,11 @@ mod gwt_tests {
         let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         wire_rebroker_that_injects(&state, pending, "s-rb-tls", fd);
         let mut sess = base_session("s-rb-tls");
-        sess.session_token = vec![2u8; 8];
+        sess.session_token = vec![2u8; 8].into();
         sess.upstream_host = "127.0.0.1".into();
         sess.upstream_port = 19001;
         sess.upstream_tls_spki_pin = Some("not-a-pin".into());
+        insert_session(&state, sess.clone_snapshot());
         let err = replace_brokered_upstream(&state, &sess, None)
             .await
             .unwrap_err();
@@ -5229,14 +6499,15 @@ mod gwt_tests {
         let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         wire_rebroker_that_injects(&state, pending, "ghost", fd);
         let mut sess = base_session("ghost");
-        sess.session_token = vec![3u8; 8];
+        sess.session_token = vec![3u8; 8].into();
         sess.upstream_host = "localhost".into();
         sess.upstream_port = up.addr.port();
         sess.upstream_tls_spki_pin = Some(up.spki_pin.clone());
-        let io = replace_brokered_upstream(&state, &sess, None)
+        // A visit the proxy no longer holds gets no connection.
+        let err = replace_brokered_upstream(&state, &sess, None)
             .await
-            .expect("FD still returned when session map has no row");
-        assert!(io.session_id().is_none());
+            .unwrap_err();
+        assert!(err.to_string().contains("terminated"), "{err:#}");
     }
 
     #[tokio::test]
@@ -5294,10 +6565,11 @@ mod gwt_tests {
         let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         wire_rebroker_that_injects(&state, pending, "s-rb-nopin", fd);
         let mut sess = base_session("s-rb-nopin");
-        sess.session_token = vec![4u8; 8];
+        sess.session_token = vec![4u8; 8].into();
         sess.upstream_host = "127.0.0.1".into();
         sess.upstream_port = 19001;
         sess.upstream_tls_spki_pin = None;
+        insert_session(&state, sess.clone_snapshot());
         let err = replace_brokered_upstream(&state, &sess, None)
             .await
             .unwrap_err();
@@ -5349,7 +6621,7 @@ mod gwt_tests {
         assert!(
             src.contains("mod agent_view")
                 && src.contains("filter_and_enrich_tools")
-                && src.contains("strip_vauban_from_rpc_body")
+                && src.contains("request_body::upstream_request_body")
                 && src.contains("attach_visit_instructions"),
             "proxy must enrich tools/list and strip arguments.vauban before upstream"
         );
@@ -5375,6 +6647,9 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "read_demo_file".into(),
             ToolConstraint {
+                compiled: Default::default(),
+                description: None,
+                extras: None,
                 input_schema: json!({}),
                 forbidden_keys: vec![],
                 hitl: true,
@@ -5447,6 +6722,88 @@ mod gwt_tests {
         assert!(mandate::all_steps_done(&m));
         assert!(!mandate::pep_mandate_active(&m));
         m
+    }
+
+    /// A sealed call dropped before it could reach the server gives its
+    /// step back; dropped after, it interrupts the mission. Either way the
+    /// step never stays in flight.
+    #[tokio::test]
+    async fn gwt_a_dropped_sealed_call_never_leaves_its_step_in_flight() {
+        let state = test_state();
+        let mut sess = base_session("s-drop");
+        sess.mandate = Some(
+            mandate::seal_mandate(
+                "m-drop",
+                "s-drop",
+                "asset-1",
+                &one_step_read_contract(),
+                unix_now(),
+            )
+            .unwrap(),
+        );
+        insert_session(&state, sess);
+        let args = json!({"name": "hello.txt"});
+        let take = || {
+            sync_local_mandate_after_pdp_allow(&state, "s-drop", "read_demo_file", Some(&args));
+            let g = state.lock_inner();
+            let m = g.sessions["s-drop"].mandate.as_ref().unwrap();
+            m.inflight.clone().unwrap().1
+        };
+        let mandate_of = |state: &GatewayState| {
+            state.lock_inner().sessions["s-drop"]
+                .mandate
+                .clone()
+                .unwrap()
+        };
+        let settled = |state: &GatewayState| mandate_of(state).inflight.is_none();
+
+        drop(sealed_step::SealedStep::arm(
+            &state,
+            &base_session("s-drop"),
+            Some(take()),
+        ));
+        for _ in 0..200 {
+            if settled(&state) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let m = mandate_of(&state);
+        assert!(m.inflight.is_none() && m.interrupted.is_none());
+        assert!(
+            m.steps.iter().all(|s| !s.consumed),
+            "the step is given back"
+        );
+
+        let mut step = sealed_step::SealedStep::arm(&state, &base_session("s-drop"), Some(take()));
+        step.sending();
+        drop(step);
+        for _ in 0..200 {
+            if settled(&state) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            mandate_of(&state).interrupted.is_some(),
+            "the mission is interrupted"
+        );
+
+        // Settled normally, then dropped: nothing more happens.
+        let step = sealed_step::SealedStep::arm(&state, &base_session("s-gone"), None);
+        assert!(!step.settle(mandate::StepOutcome::NotSent).await);
+    }
+
+    /// Dropped outside a runtime (process shutting down) the guard does
+    /// nothing.
+    #[test]
+    fn gwt_a_dropped_call_without_runtime_stays_quiet() {
+        let state = test_state();
+        drop(sealed_step::SealedStep::arm(
+            &state,
+            &base_session("s-quiet"),
+            Some("d".into()),
+        ));
     }
 
     #[test]
@@ -5563,6 +6920,9 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "read_demo_file".into(),
             ToolConstraint {
+                compiled: Default::default(),
+                description: None,
+                extras: None,
                 input_schema: json!({}),
                 forbidden_keys: vec![],
                 hitl: true,
@@ -5603,6 +6963,9 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "echo".into(),
             ToolConstraint {
+                compiled: Default::default(),
+                description: None,
+                extras: None,
                 input_schema: json!({}),
                 forbidden_keys: vec![],
                 hitl: true,
@@ -5652,7 +7015,8 @@ mod gwt_tests {
             None,
             true,
         )
-        .await;
+        .await
+        .err();
         assert!(resp.is_some());
         let body = to_bytes(resp.unwrap().into_body(), 64 * 1024)
             .await
@@ -5694,7 +7058,8 @@ mod gwt_tests {
             None,
             true,
         )
-        .await;
+        .await
+        .err();
         let body = to_bytes(resp.unwrap().into_body(), 64 * 1024)
             .await
             .unwrap();
@@ -5710,6 +7075,9 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "read_demo_file".into(),
             ToolConstraint {
+                compiled: Default::default(),
+                description: None,
+                extras: None,
                 input_schema: json!({}),
                 forbidden_keys: vec![],
                 hitl: true,
@@ -5734,7 +7102,8 @@ mod gwt_tests {
             None,
             true,
         )
-        .await;
+        .await
+        .err();
         let body = to_bytes(resp.unwrap().into_body(), 64 * 1024)
             .await
             .unwrap();
@@ -5761,6 +7130,9 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "read_demo_file".into(),
             ToolConstraint {
+                compiled: Default::default(),
+                description: None,
+                extras: None,
                 input_schema: json!({}),
                 forbidden_keys: vec![],
                 hitl: true,
@@ -5811,7 +7183,8 @@ mod gwt_tests {
             None,
             true,
         )
-        .await;
+        .await
+        .err();
         let body = to_bytes(resp.unwrap().into_body(), 64 * 1024)
             .await
             .unwrap();
@@ -5830,6 +7203,9 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "read_demo_file".into(),
             ToolConstraint {
+                compiled: Default::default(),
+                description: None,
+                extras: None,
                 input_schema: json!({}),
                 forbidden_keys: vec![],
                 hitl: true,
@@ -5880,7 +7256,8 @@ mod gwt_tests {
             None,
             true,
         )
-        .await;
+        .await
+        .err();
         let body = to_bytes(resp.unwrap().into_body(), 64 * 1024)
             .await
             .unwrap();
@@ -6036,12 +7413,15 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "hitl_demo".into(),
             ToolConstraint {
+                compiled: Default::default(),
+                description: None,
+                extras: None,
                 input_schema: json!({}),
                 forbidden_keys: vec![],
                 hitl: true,
                 require_plan: false,
-                status: None,
-                schema_fingerprint: None,
+                status: Some("approved".into()),
+                schema_fingerprint: Some("fp-test".into()),
             },
         );
         sess.mandate = Some(complete_one_step_read("s-http-hitl"));
@@ -6078,61 +7458,185 @@ mod gwt_tests {
         }
     }
 
+    /// With access as the PDP, a visit without a mission (or one already
+    /// gone) has no step to check: the call goes on to the local checks.
     #[tokio::test]
-    async fn gwt_finalize_mandate_commit_and_rollback() {
+    async fn gwt_pdp_check_without_a_mission_is_local() {
+        let mut state = test_state();
+        state.access_guard = Some(granting_access_guard());
+        let sess = base_session("s-pdp-nomission");
+        insert_session(&state, sess.clone_snapshot());
+        let gone = base_session("s-pdp-gone");
+        for s in [&sess, &gone] {
+            let gate = pdp_check_via_access(
+                &state,
+                s,
+                &json!(1),
+                "echo",
+                Some(&json!({})),
+                &json!({}),
+                false,
+                unix_now(),
+            )
+            .await;
+            assert!(
+                matches!(gate, PdpGate::ContinueLocal),
+                "{}: no mission, no step",
+                s.session_id
+            );
+        }
+    }
+
+    /// Each way a sealed call ends settles its own step: a body is kept,
+    /// an unsent call gives the step back, an unknown result interrupts the
+    /// mission. A settle for another call, or without a mandate, does nothing.
+    #[tokio::test]
+    async fn gwt_finalize_mandate_settles_the_named_step_only() {
         let state = test_state();
-        let mut sess = base_session("s-fin");
+        let args = json!({"name": "hello.txt"});
+        let sealed = |sid: &str| {
+            let mut m = mandate::seal_mandate(
+                &format!("m-{sid}"),
+                sid,
+                "asset-1",
+                &one_step_read_contract(),
+                unix_now(),
+            )
+            .unwrap();
+            let mandate::CheckStepOutcome::Allow { call_digest, .. } =
+                mandate::check_step(&mut m, "read_demo_file", Some(&args))
+            else {
+                panic!("allow");
+            };
+            let mut sess = base_session(sid);
+            sess.mandate = Some(m);
+            insert_session(&state, sess);
+            call_digest
+        };
+        let live = |sid: &str| {
+            state.inner.lock().unwrap().sessions[sid]
+                .mandate
+                .clone()
+                .unwrap()
+        };
+
+        let d = sealed("s-fin");
+        let committed = mandate::StepOutcome::Committed(json!({"ok": true}));
+        assert!(!finalize_mandate_upstream(&state, "s-fin", "other-call", committed.clone()).await);
+        assert!(
+            live("s-fin").inflight.is_some(),
+            "another call settles nothing"
+        );
+        assert!(!finalize_mandate_upstream(&state, "s-fin", &d, committed).await);
+        assert!(mandate::all_steps_done(&live("s-fin")));
+        assert_eq!(live("s-fin").results.len(), 1);
+
+        let d = sealed("s-fin2");
+        finalize_mandate_upstream(&state, "s-fin2", &d, mandate::StepOutcome::NotSent).await;
+        assert!(live("s-fin2").inflight.is_none());
+        assert!(
+            !live("s-fin2").steps[0].consumed,
+            "never sent: step given back"
+        );
+
+        let d = sealed("s-fin3");
+        assert!(
+            finalize_mandate_upstream(&state, "s-fin3", &d, mandate::StepOutcome::Unknown).await
+        );
+        assert!(
+            live("s-fin3").steps[0].consumed,
+            "may have run: never again"
+        );
+        assert!(live("s-fin3").interrupted.is_some());
+
+        assert!(
+            !finalize_mandate_upstream(&state, "missing", &d, mandate::StepOutcome::Unknown).await
+        );
+        let mut bare = base_session("s-fin-bare");
+        bare.mandate = None;
+        insert_session(&state, bare);
+        assert!(
+            !finalize_mandate_upstream(&state, "s-fin-bare", &d, mandate::StepOutcome::Unknown)
+                .await
+        );
+    }
+
+    /// access never confirms the settle (it answers an error every time):
+    /// the local copy does not give the step back on its own, the mission
+    /// is interrupted and the step never runs again.
+    #[tokio::test(start_paused = true)]
+    async fn attack_a_settle_access_never_confirms_interrupts_the_mission() {
+        let mut state = test_state();
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&tries);
+        state.access_guard = Some(crate::mcp_fix_e2e_tests::scripted_access_guard(move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            shared::messages::AccessResponse::Error("store down".into())
+        }));
+        let args = json!({"name": "hello.txt"});
         let mut m = mandate::seal_mandate(
-            "m-fin",
-            "s-fin",
+            "m-lost",
+            "s-lost",
             "asset-1",
             &one_step_read_contract(),
             unix_now(),
         )
         .unwrap();
-        let args = json!({"name": "hello.txt"});
-        match mandate::check_step(&mut m, "read_demo_file", Some(&args)) {
-            mandate::CheckStepOutcome::Allow {
-                step_id,
-                call_digest,
-            } => {
-                sess.mandate = Some(m.clone());
-                insert_session(&state, sess);
-                finalize_mandate_upstream(&state, "s-fin", &json!({"ok": true}), true).await;
-                {
-                    let g = state.inner.lock().unwrap();
-                    let live = g.sessions["s-fin"].mandate.as_ref().unwrap();
-                    assert!(
-                        live.results
-                            .contains_key(&(step_id.clone(), call_digest.clone()))
-                    );
-                    assert!(mandate::all_steps_done(live));
-                }
-                let mut m2 = mandate::seal_mandate(
-                    "m-fin2",
-                    "s-fin2",
-                    "asset-1",
-                    &one_step_read_contract(),
-                    unix_now(),
-                )
-                .unwrap();
-                let _ = mandate::check_step(&mut m2, "read_demo_file", Some(&args));
-                let mut sess2 = base_session("s-fin2");
-                sess2.mandate = Some(m2);
-                insert_session(&state, sess2);
-                finalize_mandate_upstream(&state, "s-fin2", &json!({"ok": false}), false).await;
-                let g = state.inner.lock().unwrap();
-                let live = g.sessions["s-fin2"].mandate.as_ref().unwrap();
-                assert!(live.inflight.is_none());
-                assert!(!live.steps[0].consumed);
-            }
-            other => panic!("{other:?}"),
-        }
-        finalize_mandate_upstream(&state, "missing", &json!({}), true).await;
-        let mut bare = base_session("s-fin-bare");
-        bare.mandate = None;
-        insert_session(&state, bare);
-        finalize_mandate_upstream(&state, "s-fin-bare", &json!({}), true).await;
+        let mandate::CheckStepOutcome::Allow { call_digest, .. } =
+            mandate::check_step(&mut m, "read_demo_file", Some(&args))
+        else {
+            panic!("allow");
+        };
+        let mut sess = base_session("s-lost");
+        sess.mandate = Some(m);
+        insert_session(&state, sess);
+        assert!(
+            finalize_mandate_upstream(
+                &state,
+                "s-lost",
+                &call_digest,
+                mandate::StepOutcome::NotSent
+            )
+            .await,
+            "reported as interrupted"
+        );
+        // Asked at least once: under load a try can time out before the
+        // stub reads it, and the retries themselves are pinned in shared
+        // (`a_settle_is_retried_until_access_takes_it`).
+        assert!(
+            tries.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "access was asked"
+        );
+        let live = state.inner.lock().unwrap().sessions["s-lost"]
+            .mandate
+            .clone()
+            .unwrap();
+        assert!(live.inflight.is_none());
+        assert!(live.steps[0].consumed, "never given back");
+        assert!(live.interrupted.is_some());
+    }
+
+    /// A drift on a visit without an asset is not reported under an empty
+    /// asset id: nothing waits for an acknowledgement web can never send.
+    #[tokio::test]
+    async fn a_drift_without_an_asset_names_no_empty_asset() {
+        let state = test_state();
+        let mut sess = base_session("s-no-asset");
+        sess.asset_id = None;
+        let d = tool_drift::ToolDrift {
+            tool: "echo".into(),
+            approved_fp: "a".into(),
+            live_fp: "b".into(),
+            live_definition_json: "{}".into(),
+        };
+        crate::server_compare::report_definition_drift(&state, &sess, d);
+        assert!(
+            state
+                .drift_reports
+                .start(&(String::new(), "echo".into(), "b".into()))
+                .is_some(),
+            "no report waits under an empty asset"
+        );
     }
 
     async fn oneshot_mcp(
@@ -6189,7 +7693,7 @@ mod gwt_tests {
         let prod = src.split("mod gwt_tests").next().unwrap_or(src);
         assert!(prod.contains("std::env::var(\"VAUBAN_MCP_REQUIRE_SEAL\")"));
         let open = prod
-            .find("async fn handle_mcp_session_open(")
+            .find("async fn open_with_parts(")
             .expect("open handler");
         let body = &prod[open..];
         let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
@@ -6385,6 +7889,12 @@ mod gwt_tests {
 
     /// AccessGuard over a pipe pair whose far end grants every check.
     fn granting_access_guard() -> Arc<shared::access_guard::AccessGuard> {
+        access_guard_answering(true)
+    }
+
+    /// AccessGuard over a pipe pair whose far end answers every check with
+    /// `allowed`.
+    fn access_guard_answering(allowed: bool) -> Arc<shared::access_guard::AccessGuard> {
         use shared::messages::{AccessCheckResult, AccessResponse};
         let (stub, guard_end) = IpcChannel::pair().unwrap();
         let wiring = shared::access_guard::AccessGuard::from_fds(
@@ -6402,7 +7912,7 @@ mod gwt_tests {
                     let reply = Message::AccessResponse {
                         request_id,
                         response: AccessResponse::AccessChecked(AccessCheckResult {
-                            allowed: true,
+                            allowed,
                             require_mfa: false,
                             require_approval: false,
                             max_session_duration: None,
@@ -6422,33 +7932,31 @@ mod gwt_tests {
         upstream: crate::test_upstream::FakeUpstream,
     }
 
-    /// One `McpSessionOpen` through the production handler; it must succeed.
-    async fn open_via_ipc(
-        state: &GatewayState,
-        guard: &Arc<shared::access_guard::AccessGuard>,
+    /// A valid `McpSessionOpen` for `upstream`; tests break one field.
+    fn open_msg(
         session_id: &str,
+        upstream: &crate::test_upstream::FakeUpstream,
         require_seal: bool,
-    ) -> IpcOpen {
-        let upstream =
-            crate::test_upstream::FakeUpstream::start(crate::test_upstream::Mode::default()).await;
-        let pending: PendingConnections =
-            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-        let fd: std::os::fd::OwnedFd = upstream.tcp().await.into_std().unwrap().into();
-        pending.lock().await.insert(session_id.to_string(), fd);
+    ) -> Message {
         let port = upstream.addr.port();
         let token = format!("vbw_{session_id}");
         let (user, asset) = ("user-ipc", "asset-ipc");
-        let msg = Message::McpSessionOpen {
+        Message::McpSessionOpen {
             request_id: 1,
             ipc_version: 1,
             session_id: session_id.into(),
             asset_id: asset.into(),
             user_id: user.into(),
             api_key_id: String::new(),
-            expires_at: String::new(),
+            expires_at: rfc3339_from_secs(unix_now() + 3600.0),
             vbw_hash: *blake3::hash(token.as_bytes()).as_bytes(),
             allowed_tools: Some(vec!["echo".into()]),
-            tool_constraints_json: "{}".into(),
+            // `echo` as the fake upstream lists it: comparisons find no change.
+            tool_constraints_json: json!({"echo": {
+                "status": "approved",
+                "schema_fingerprint": crate::mcp_fix_e2e_tests::approved("echo").schema_fingerprint,
+            }})
+            .to_string(),
             envelope_max_calls: 100,
             envelope_window_seconds: 60,
             envelope_on_exceed: "throttle".into(),
@@ -6463,7 +7971,25 @@ mod gwt_tests {
             recording_open_unix: unix_now() as u64,
             transport: "tunnel".into(),
             require_seal,
-        };
+            user_name: String::new(),
+        }
+    }
+
+    /// One `McpSessionOpen` through the production handler; it must succeed.
+    async fn open_via_ipc(
+        state: &GatewayState,
+        guard: &Arc<shared::access_guard::AccessGuard>,
+        session_id: &str,
+        require_seal: bool,
+    ) -> IpcOpen {
+        let upstream =
+            crate::test_upstream::FakeUpstream::start(crate::test_upstream::Mode::default()).await;
+        let pending: PendingConnections =
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let fd: std::os::fd::OwnedFd = upstream.tcp().await.into_std().unwrap().into();
+        pending.lock().await.insert(session_id.to_string(), fd);
+        let token = format!("vbw_{session_id}");
+        let msg = open_msg(session_id, &upstream, require_seal);
         let reply =
             handle_mcp_session_open(state, Some(Arc::clone(guard)), Some(pending), None, msg).await;
         match reply {
@@ -6477,8 +8003,185 @@ mod gwt_tests {
         IpcOpen { token, upstream }
     }
 
-    /// `tools/call echo` on hop 2 as the data pipe delivers it.
-    async fn tunnel_echo(state: &GatewayState, token: &str) -> Value {
+    /// How one refused open is wired.
+    #[derive(Clone, Copy, PartialEq)]
+    enum OpenWiring {
+        Granting,
+        Denying,
+        NoGuard,
+        NoFdPassing,
+        NoFd,
+    }
+
+    /// One `McpSessionOpen` with one field broken (`edit`) through the
+    /// production handler: it must be refused, store nothing, and say why.
+    async fn refused_open(
+        session_id: &str,
+        wiring: OpenWiring,
+        edit: impl FnOnce(&mut Message),
+    ) -> String {
+        let state = test_state();
+        let upstream =
+            crate::test_upstream::FakeUpstream::start(crate::test_upstream::Mode::default()).await;
+        let pending: PendingConnections =
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        if wiring != OpenWiring::NoFd {
+            let fd: std::os::fd::OwnedFd = upstream.tcp().await.into_std().unwrap().into();
+            pending.lock().await.insert(session_id.to_string(), fd);
+        }
+        let mut msg = open_msg(session_id, &upstream, false);
+        edit(&mut msg);
+        let guard = match wiring {
+            OpenWiring::NoGuard => None,
+            OpenWiring::Denying => Some(access_guard_answering(false)),
+            _ => Some(granting_access_guard()),
+        };
+        let pending = (wiring != OpenWiring::NoFdPassing).then_some(pending);
+        let reply = handle_mcp_session_open(&state, guard, pending, None, msg).await;
+        assert!(
+            state.lock_inner().sessions.is_empty(),
+            "{session_id}: a refused open stores no visit"
+        );
+        match reply {
+            Some(Message::McpSessionOpened {
+                success: false,
+                error: Some(e),
+                session_id: sid,
+                ..
+            }) => {
+                assert_eq!(sid, session_id);
+                e
+            }
+            other => panic!("{session_id}: the open must be refused: {other:?}"),
+        }
+    }
+
+    /// Every reason an open is refused, through the real IPC handler: access
+    /// says no, no guard, no tool granted, no user or asset, a forged token,
+    /// a URL as host, an unreadable expiry, a secret that cannot be
+    /// decrypted (never echoed), an unknown overflow policy, unreadable
+    /// constraints, no brokered connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_refused_open_stores_nothing_and_says_why() {
+        fn open_fields(m: &mut Message) -> &mut Message {
+            assert!(matches!(m, Message::McpSessionOpen { .. }));
+            m
+        }
+        let none = |_: &mut Message| {};
+        assert_eq!(
+            refused_open("s-deny", OpenWiring::Denying, none).await,
+            "Access denied"
+        );
+        assert_eq!(
+            refused_open("s-noguard", OpenWiring::NoGuard, none).await,
+            "Access denied"
+        );
+        for (sid, tools) in [("s-none", None), ("s-empty", Some(vec![]))] {
+            let e = refused_open(sid, OpenWiring::Granting, |m| {
+                if let Message::McpSessionOpen { allowed_tools, .. } = open_fields(m) {
+                    *allowed_tools = tools;
+                }
+            })
+            .await;
+            assert_eq!(e, "No MCP tools granted (empty whitelist)");
+        }
+        for (sid, who) in [("s-nouser", "user"), ("s-noasset", "asset")] {
+            let e = refused_open(sid, OpenWiring::Granting, |m| {
+                if let Message::McpSessionOpen {
+                    session_id,
+                    user_id,
+                    asset_id,
+                    upstream_port,
+                    session_token,
+                    ..
+                } = open_fields(m)
+                {
+                    if who == "user" {
+                        user_id.clear();
+                    } else {
+                        asset_id.clear();
+                    }
+                    *session_token = mint_open_token(session_id, user_id, asset_id, *upstream_port);
+                }
+            })
+            .await;
+            assert_eq!(e, "Access denied", "{who}");
+        }
+        let e = refused_open("s-forged", OpenWiring::Granting, |m| {
+            if let Message::McpSessionOpen { session_token, .. } = open_fields(m) {
+                *session_token = vec![1, 2, 3];
+            }
+        })
+        .await;
+        assert_eq!(e, "Access denied");
+        let e = refused_open("s-url", OpenWiring::Granting, |m| {
+            if let Message::McpSessionOpen { upstream_host, .. } = open_fields(m) {
+                *upstream_host = "https://localhost".into();
+            }
+        })
+        .await;
+        assert_eq!(e, "upstream_host must be a bare hostname (no URL scheme)");
+        let e = refused_open("s-expiry", OpenWiring::Granting, |m| {
+            if let Message::McpSessionOpen { expires_at, .. } = open_fields(m) {
+                *expires_at = "tomorrow".into();
+            }
+        })
+        .await;
+        assert_eq!(e, INVALID_EXPIRES_AT);
+        for (sid, blob) in [
+            ("s-sealed", b"v1:CIPHER".to_vec()),
+            ("s-plain", b"Secret-Bearer-9".to_vec()),
+        ] {
+            let e = refused_open(sid, OpenWiring::Granting, |m| {
+                if let Message::McpSessionOpen {
+                    credential_blob, ..
+                } = open_fields(m)
+                {
+                    *credential_blob = blob;
+                }
+            })
+            .await;
+            assert_eq!(
+                e,
+                "Credential refused: credential_blob is not a vault envelope (plaintext refused)"
+            );
+            assert!(
+                !e.contains("Secret-Bearer-9"),
+                "the secret is never echoed: {e}"
+            );
+        }
+        let e = refused_open("s-exceed", OpenWiring::Granting, |m| {
+            if let Message::McpSessionOpen {
+                envelope_on_exceed, ..
+            } = open_fields(m)
+            {
+                *envelope_on_exceed = "explode".into();
+            }
+        })
+        .await;
+        assert_eq!(e, "invalid envelope_on_exceed: explode");
+        let e = refused_open("s-constraints", OpenWiring::Granting, |m| {
+            if let Message::McpSessionOpen {
+                tool_constraints_json,
+                ..
+            } = open_fields(m)
+            {
+                *tool_constraints_json = "{".into();
+            }
+        })
+        .await;
+        assert!(!e.is_empty());
+        for (sid, wiring) in [
+            ("s-nofdpass", OpenWiring::NoFdPassing),
+            ("s-nofd", OpenWiring::NoFd),
+        ] {
+            let e = refused_open(sid, wiring, none).await;
+            assert_eq!(e, "Upstream connection unavailable", "{sid}");
+        }
+    }
+
+    /// One body on hop 2 as the data pipe delivers it.
+    async fn tunnel_post(state: &GatewayState, token: &str, body: Value) -> Value {
         let resp = handle_mcp(
             State(state.clone()),
             bearer_headers(token),
@@ -6486,16 +8189,31 @@ mod gwt_tests {
                 tunnel_id: 1,
                 client_ip: "203.0.113.4".into(),
             })),
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": { "name": "echo", "arguments": { "message": "hi" } }
-            })),
+            Json(body),
         )
         .await;
         let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    /// `initialize`, then `tools/call echo`, on hop 2.
+    async fn tunnel_echo(state: &GatewayState, token: &str) -> Value {
+        let init = tunnel_post(
+            state,
+            token,
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                   "params": {"protocolVersion": "2025-03-26",
+                              "clientInfo": {"name": "gwt", "version": "1"}}}),
+        )
+        .await;
+        assert!(init.get("error").is_none(), "{init}");
+        tunnel_post(
+            state,
+            token,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": { "name": "echo", "arguments": { "message": "hi" } }}),
+        )
+        .await
     }
 
     fn stored_seal(state: &GatewayState, session_id: &str) -> bool {
@@ -6620,7 +8338,7 @@ mod gwt_tests {
         let src = include_str!("main.rs");
         let prod = src.split("mod gwt_tests").next().unwrap_or(src);
         let open = prod
-            .find("async fn handle_mcp_session_open(")
+            .find("async fn open_with_parts(")
             .expect("open handler");
         let body = &prod[open..];
         let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
@@ -6648,8 +8366,10 @@ mod gwt_tests {
         let token = "vbw_e2e_relay";
         let mut sess = session_with_token("s-e2e-relay", token);
         sess.allowed_tools = Some(vec!["echo".into()]);
-        let peer =
-            http_peer(r#"{"jsonrpc":"2.0","id":7,"result":{"tools":[{"name":"echo"}]}}"#).await;
+        let peer = http_peer(
+            r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"echo"}]}}"#,
+        )
+        .await;
         sess.upstream_stream = Some(wrap_plain(peer).await);
         sess.upstream_url = Some("http://127.0.0.1/mcp".into());
         insert_session(&state, sess);
@@ -6665,10 +8385,10 @@ mod gwt_tests {
             oneshot_mcp(&app, "/mcp", Some("vbw_forged"), forged).await;
         assert_eq!(forged_status, 401, "{forged_body}");
 
-        let good = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#;
+        let good = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
         let (ok_status, ok_body) = oneshot_mcp(&app, "/mcp", Some(token), good).await;
         assert_eq!(ok_status, 200, "{ok_body}");
-        assert!(ok_body.contains("echo"), "relayed tools/list: {ok_body}");
+        assert!(ok_body.contains("echo"), "relayed tools/call: {ok_body}");
         assert!(
             !ok_body.contains("-32010"),
             "brokered FD must be used, got {ok_body}"
@@ -6760,11 +8480,17 @@ mod gwt_tests {
                 "initialize",
                 r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"up","version":"1"}}}"#,
             ),
-            ("notifications/initialized", r#"{}"#),
+            (
+                "notifications/initialized",
+                r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+            ),
         ] {
             let state = failing_lease_state().await;
             let token = "vbw_listinit";
             let mut sess = session_with_token("s-list-init", token);
+            sess.client_info = ClientInfo::from_params(
+                &json!({"clientInfo": { "name": "agent", "version": "1" }}),
+            );
             sess.allowed_tools = Some(vec!["echo".into()]);
             sess.upstream_stream = Some(wrap_plain(http_peer(reply).await).await);
             sess.upstream_url = Some("http://127.0.0.1/mcp".into());
@@ -6787,6 +8513,177 @@ mod gwt_tests {
             assert_eq!(v["error"]["code"], -32010, "{method} without JSONL: {v}");
             assert_eq!(v["error"]["message"], "recording_sync_failed", "{method}");
         }
+    }
+
+    #[test]
+    fn strict_rfc3339_reads_what_web_sends_and_nothing_else() {
+        let base = parse_rfc3339_strict("2026-12-12T10:00:00Z").unwrap();
+        assert_eq!(base, 1_797_069_600.0);
+        assert_eq!(parse_rfc3339_strict("2026-12-12t10:00:00z"), Some(base));
+        assert_eq!(
+            parse_rfc3339_strict("2026-12-12T12:30:00+02:30"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_rfc3339_strict("2026-12-12T08:00:00-02:00"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_rfc3339_strict("2026-12-12T10:00:00.25Z"),
+            Some(base + 0.25)
+        );
+        assert!(parse_rfc3339_strict("2024-02-29T00:00:00Z").is_some());
+        for bad in [
+            "",
+            "2026-12-12",
+            "2026-12-12T10:00:00",
+            "2026-12-12 10:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-00-10T00:00:00Z",
+            "2026-12-12T24:00:00Z",
+            "2026-12-12T10:60:00Z",
+            "2026-12-12T10:00:60Z",
+            "2026-12-12T10:00:00.Z",
+            "2026-12-12T10:00:00.1234567891Z",
+            "2026-12-12T10:00:00+24:00",
+            "2026-12-12T10:00:00+0200",
+            "2026-12-12T10:00:00Zjunk",
+            "+026-12-12T10:00:00Z",
+            "2026-1a-12T10:00:00Z",
+            "2026/12/12T10:00:00Z",
+            "2026-12-12T10-00-00Z",
+        ] {
+            assert_eq!(parse_rfc3339_strict(bad), None, "{bad:?}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Every RFC 3339 time chrono writes reads back to the same
+        /// instant. A one-character edit of it is judged on both sides:
+        /// what this parser accepts, chrono accepts as the same instant;
+        /// what chrono accepts in the strict form (`T`, no leap second, at
+        /// most 9 fraction digits), this parser accepts too. The
+        /// space-separated form chrono reads is always refused here.
+        #[test]
+        fn strict_rfc3339_agrees_with_chrono(
+            secs in 0i64..4_102_444_800,
+            nanos in 0u32..1_000_000_000,
+            offset_min in -1439i32..=1439,
+            at in 0usize..40,
+            with in proptest::sample::select(vec![
+                '0', '1', '5', '6', '9', 'T', 't', 'Z', 'z', ':', '+', '-', '.', ' ', 'x',
+            ]),
+        ) {
+            use chrono::{FixedOffset, SecondsFormat, TimeZone};
+            let tz = FixedOffset::east_opt(offset_min * 60).unwrap();
+            let t = tz.timestamp_opt(secs, nanos).unwrap();
+            let chrono_secs = |text: &str| {
+                chrono::DateTime::parse_from_rfc3339(text).ok().map(|w| {
+                    w.timestamp() as f64 + f64::from(w.timestamp_subsec_nanos()) / 1e9
+                })
+            };
+            for fmt in [SecondsFormat::Secs, SecondsFormat::Millis, SecondsFormat::Nanos] {
+                let text = t.to_rfc3339_opts(fmt, offset_min == 0);
+                let want = chrono_secs(&text).unwrap();
+                let got = parse_rfc3339_strict(&text);
+                proptest::prop_assert!(got.is_some_and(|g| (g - want).abs() < 1e-3), "{text}");
+
+                let spaced = text.replacen('T', " ", 1);
+                proptest::prop_assert!(chrono_secs(&spaced).is_some(), "{spaced}");
+                proptest::prop_assert_eq!(parse_rfc3339_strict(&spaced), None, "{}", spaced);
+
+                let mut edited: Vec<char> = text.chars().collect();
+                let i = at % edited.len();
+                edited[i] = with;
+                let edited: String = edited.into_iter().collect();
+                let strict = parse_rfc3339_strict(&edited);
+                let loose = chrono_secs(&edited);
+                if let Some(g) = strict {
+                    proptest::prop_assert!(
+                        loose.is_some_and(|w| (g - w).abs() < 1e-3),
+                        "{edited}"
+                    );
+                }
+                let b = edited.as_bytes();
+                let strict_form = b.len() >= 20
+                    && b[10] == b'T'
+                    && b[17..19] != *b"60"
+                    && b.iter().skip(20).take_while(|c| c.is_ascii_digit()).count() <= 9;
+                if loose.is_some() && strict_form {
+                    proptest::prop_assert!(strict.is_some(), "{edited}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn still_live_names_why_a_request_is_cut() {
+        let state = test_state();
+        assert_eq!(
+            state.still_live("ghost", "tools/list"),
+            Err(UpstreamError::Cut("terminated"))
+        );
+        let mut s = base_session("s-live");
+        s.suspended = true;
+        insert_session(&state, s);
+        assert_eq!(state.still_live("s-live", "tools/list"), Ok(()));
+        assert_eq!(
+            state.still_live("s-live", "tools/call"),
+            Err(UpstreamError::Cut("suspended"))
+        );
+        state
+            .lock_inner()
+            .sessions
+            .get_mut("s-live")
+            .unwrap()
+            .expires_at = 0.0;
+        assert_eq!(
+            state.still_live("s-live", "tools/list"),
+            Err(UpstreamError::Cut("terminated"))
+        );
+        assert_eq!(
+            UpstreamError::Cut("suspended").reason_code(),
+            "session_suspended"
+        );
+        assert_eq!(
+            UpstreamError::Cut("terminated").reason_code(),
+            "session_terminated"
+        );
+        assert!(UpstreamError::Cut("terminated").never_sent());
+        assert!(!UpstreamError::Cut("terminated").retry_safe());
+    }
+
+    /// A visit nobody touched after it expired is forgotten too.
+    #[tokio::test]
+    async fn the_sweep_forgets_long_expired_visits_only() {
+        let state = test_state();
+        let mut old = base_session("s-old");
+        old.vbw_hash = "h-old".into();
+        old.expires_at = 1000.0;
+        insert_session(&state, old);
+        let mut fresh = base_session("s-fresh");
+        fresh.vbw_hash = "h-fresh".into();
+        fresh.expires_at = 1800.0;
+        insert_session(&state, fresh);
+        assert_eq!(state.sweep_ended(1000.0 + ENDED_VISIT_KEEP_SECS + 1.0), 1);
+        let g = state.lock_inner();
+        assert!(g.sessions.contains_key("s-fresh") && !g.sessions.contains_key("s-old"));
+        assert!(!g.by_hash.contains_key("h-old"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_periodic_sweep_runs_on_its_own() {
+        let state = test_state();
+        let mut old = base_session("s-swept");
+        old.expires_at = 0.0;
+        insert_session(&state, old);
+        let task = spawn_ended_visit_sweep(state.clone(), Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        tokio::task::yield_now().await;
+        assert!(state.lock_inner().sessions.is_empty());
+        task.abort();
     }
 
     #[tokio::test]
@@ -6823,12 +8720,15 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "delete_vm".into(),
             ToolConstraint {
+                compiled: Default::default(),
+                description: None,
+                extras: None,
                 input_schema: json!({"type": "object"}),
                 forbidden_keys: vec![],
                 hitl: true,
                 require_plan: false,
                 status: Some("approved".into()),
-                schema_fingerprint: None,
+                schema_fingerprint: Some("fp-test".into()),
             },
         );
         insert_session(&state, sess);
@@ -6838,5 +8738,254 @@ mod gwt_tests {
             "HITL pending without JSONL: {v}"
         );
         assert_eq!(v["error"]["message"], "recording_sync_failed");
+    }
+
+    fn echo_step_contract() -> mandate::Contract {
+        mandate::parse_contract(&json!({
+            "approval": "mission",
+            "edges": [],
+            "steps": [{
+                "step_id": "1",
+                "intent": "Echo the sealed lab message",
+                "operation": "echo",
+                "mode": "literal",
+                "arguments": {"message": "seal-ok"}
+            }]
+        }))
+        .unwrap()
+    }
+
+    /// `sid` holds one pending `p-1` for `echo` with `args`, in `status`;
+    /// a plan pending under `mandate` when one is given.
+    fn session_with_pending(
+        state: &GatewayState,
+        sid: &str,
+        args: &Value,
+        status: HitlStatus,
+        mandate: Option<mandate::MandateState>,
+    ) -> Session {
+        let mut sess = base_session(sid);
+        let plan = mandate.as_ref().map(|m| m.contract_json.clone());
+        sess.mandate = mandate;
+        sess.hitl_pendings.insert(
+            "p-1".into(),
+            HitlPending {
+                pending_id: "p-1".into(),
+                tool: "echo".into(),
+                args_blake3: args_blake3(Some(args)),
+                expires_at: unix_now() + 600.0,
+                status,
+                plan_contract_json: plan.unwrap_or_default(),
+                plan_story_json: String::new(),
+                mandate_id: String::new(),
+                sealed_digest: String::new(),
+            },
+        );
+        insert_session(state, sess.clone_snapshot());
+        sess
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Battle: the call waits on the record of an expired pending (the
+    /// one `.await` between the mission check and the pending lookup);
+    /// meanwhile an approver seals its plan. The approved ticket then runs
+    /// the step of that new mission: the step is in flight, the ticket
+    /// spent. Once that step has answered, the same approved call is
+    /// answered from the cache under the caller's id.
+    #[tokio::test]
+    async fn battle_a_plan_approved_while_the_call_waits_runs_its_step_then_replays_it() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Message::McpProxyReady).unwrap();
+        let audit = McpAudit::from_env(None).with_audit_tx(tx);
+        audit.set_worm_send_timeout(Duration::from_secs(60));
+        let state = GatewayState::new(audit, None);
+        let args = json!({"message": "seal-ok"});
+        let m = mandate::seal_mandate(
+            "m-1",
+            "s-plan",
+            "asset-1",
+            &echo_step_contract(),
+            unix_now(),
+        )
+        .unwrap();
+        let contract_json = m.contract_json.clone();
+        let mut sess = session_with_pending(&state, "s-plan", &args, HitlStatus::Pending, None);
+        let expired = HitlPending {
+            pending_id: "p-old".into(),
+            expires_at: unix_now() - 1.0,
+            ..sess.hitl_pendings["p-1"].clone()
+        };
+        sess.hitl_pendings.insert("p-old".into(), expired.clone());
+        state
+            .lock_inner()
+            .sessions
+            .get_mut("s-plan")
+            .unwrap()
+            .hitl_pendings
+            .insert("p-old".into(), expired);
+        let call = {
+            let (state, args) = (state.clone(), args.clone());
+            tokio::spawn(async move {
+                handle_hitl_tools_call(
+                    &state,
+                    &sess,
+                    &json!(1),
+                    "echo",
+                    Some(&args),
+                    &json!({}),
+                    Some("p-1"),
+                    true,
+                )
+                .await
+            })
+        };
+        // Purged: the call now waits for the expiry record.
+        crate::test_support::wait_until("the call records the expired pending", || {
+            !state.lock_inner().sessions["s-plan"]
+                .hitl_pendings
+                .contains_key("p-old")
+        })
+        .await;
+        {
+            let mut g = state.lock_inner();
+            let live = g.sessions.get_mut("s-plan").unwrap();
+            live.mandate = Some(m);
+            let p = live.hitl_pendings.get_mut("p-1").unwrap();
+            p.status = HitlStatus::Approved;
+            p.plan_contract_json = contract_json;
+        }
+        assert!(!call.is_finished(), "held by its audit");
+        rx.recv().await.unwrap();
+        rx.recv().await.unwrap();
+        let allow = call.await.unwrap().unwrap();
+        assert!(matches!(allow, HitlAllow::Step), "{allow:?}");
+        {
+            let g = state.lock_inner();
+            let live = &g.sessions["s-plan"];
+            assert!(live.hitl_pendings.is_empty(), "the ticket is spent");
+            let inflight = live.mandate.as_ref().unwrap().inflight.clone();
+            assert_eq!(inflight.map(|(step, _)| step).as_deref(), Some("1"));
+        }
+
+        let state = test_state();
+        // The step answered; the same approved call again is a replay.
+        let mut m = mandate::seal_mandate(
+            "m-1",
+            "s-replay",
+            "asset-1",
+            &echo_step_contract(),
+            unix_now(),
+        )
+        .unwrap();
+        let mandate::CheckStepOutcome::Allow {
+            step_id,
+            call_digest,
+        } = mandate::check_step(&mut m, "echo", Some(&args))
+        else {
+            panic!("the step is allowed once");
+        };
+        let cached = json!({"jsonrpc": "2.0", "id": 0, "result": {"text": "seal-ok"}});
+        mandate::commit_step_result(&mut m, &step_id, &call_digest, cached);
+        let sess = session_with_pending(&state, "s-replay", &args, HitlStatus::Approved, Some(m));
+        let resp = handle_hitl_tools_call(
+            &state,
+            &sess,
+            &json!(42),
+            "echo",
+            Some(&args),
+            &json!({}),
+            Some("p-1"),
+            true,
+        )
+        .await
+        .unwrap_err();
+        let v = body_json(resp).await;
+        assert_eq!(v["id"], 42, "{v}");
+        assert_eq!(v["result"]["text"], "seal-ok", "{v}");
+    }
+
+    /// Every refusal and answer of the HITL gate is recorded before it is
+    /// sent: one the record does not take is `recording_sync_failed`,
+    /// never the refusal or the cached answer itself.
+    #[tokio::test]
+    async fn gwt_hitl_answers_the_record_refuses_are_recording_sync_failed() {
+        let args = json!({"message": "seal-ok"});
+        let sealed = || {
+            mandate::seal_mandate("m-1", "s-x", "asset-1", &echo_step_contract(), unix_now())
+                .unwrap()
+        };
+        let replay = {
+            let mut m = sealed();
+            let mandate::CheckStepOutcome::Allow {
+                step_id,
+                call_digest,
+            } = mandate::check_step(&mut m, "echo", Some(&args))
+            else {
+                panic!("the step is allowed once");
+            };
+            mandate::commit_step_result(&mut m, &step_id, &call_digest, json!({"result": {}}));
+            m
+        };
+        let other = json!({"message": "other"});
+        // (case, pending status, mandate, call arguments, pending id named)
+        let cases: Vec<(
+            &str,
+            HitlStatus,
+            Option<mandate::MandateState>,
+            &Value,
+            &str,
+        )> = vec![
+            ("args mismatch", HitlStatus::Pending, None, &other, "p-1"),
+            (
+                "unknown pending",
+                HitlStatus::Pending,
+                None,
+                &args,
+                "p-none",
+            ),
+            ("still pending", HitlStatus::Pending, None, &args, "p-1"),
+            (
+                "mandate deny",
+                HitlStatus::Approved,
+                Some({
+                    let mut m = sealed();
+                    m.interrupted = Some("1".into());
+                    m
+                }),
+                &args,
+                "p-1",
+            ),
+            ("replay", HitlStatus::Approved, Some(replay), &args, "p-1"),
+        ];
+        for (case, status, mandate, call_args, pid) in cases {
+            let state = failing_lease_state().await;
+            let sess = session_with_pending(&state, "s-x", &args, status, mandate);
+            let resp = handle_hitl_tools_call(
+                &state,
+                &sess,
+                &json!(1),
+                "echo",
+                Some(call_args),
+                &json!({}),
+                Some(pid),
+                false,
+            )
+            .await
+            .unwrap_err();
+            let v = body_json(resp).await;
+            assert_eq!(
+                v["error"]["code"],
+                rpc_codes::UPSTREAM_OR_RECORDING,
+                "{case}: {v}"
+            );
+            assert_eq!(
+                v["error"]["message"], "recording_sync_failed",
+                "{case}: {v}"
+            );
+        }
     }
 }

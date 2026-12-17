@@ -10,7 +10,7 @@
     )
 )]
 
-//! Phase C helpers: suspend/resume, HITL pending, clientInfo pin (09).
+//! Visit policy helpers: suspend/resume, HITL pending, clientInfo pin.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -87,11 +87,10 @@ pub fn args_blake3(args: Option<&Value>) -> String {
 }
 
 pub fn extract_pending_id(params: &Value) -> Option<String> {
-    // MCP `_meta.vauban.pending_id` or nested `vauban.pending_id`.
+    // MCP `_meta.vauban.pending_id` only: `params` keys outside the
+    // envelope of `tools/call` are refused before this is read.
     params
         .pointer("/_meta/vauban/pending_id")
-        .or_else(|| params.pointer("/vauban/pending_id"))
-        .or_else(|| params.pointer("/meta/vauban/pending_id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -164,6 +163,14 @@ pub fn purge_expired_hitl(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_blank_client_name_is_no_client_info() {
+        assert_eq!(
+            ClientInfo::from_params(&json!({"clientInfo": {"name": "  ", "version": "1"}})),
+            None
+        );
+    }
 
     #[test]
     fn args_hash_stable() {

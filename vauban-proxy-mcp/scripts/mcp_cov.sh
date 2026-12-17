@@ -24,17 +24,25 @@ MCP_FILES=(
   shared/src/mcp_drift_iam.rs
   shared/src/mcp_tool_fingerprint.rs
   shared/src/json_redact.rs
+  shared/src/json_schema.rs
+  shared/src/mcp_constraint_parts.rs
   shared/src/session_token/replay_cache.rs
   vauban-access/src/mcp_pdp.rs
   vauban-access/src/mcp_rule_tools.rs
   vauban-proxy-mcp/src/agent_view.rs
+  vauban-proxy-mcp/src/asset_holds.rs
   vauban-proxy-mcp/src/async_ipc.rs
   vauban-proxy-mcp/src/audit.rs
+  vauban-proxy-mcp/src/drift_report.rs
   vauban-proxy-mcp/src/fd_passing.rs
   vauban-proxy-mcp/src/main.rs
   vauban-proxy-mcp/src/mandate.rs
   vauban-proxy-mcp/src/mcp_recording.rs
-  vauban-proxy-mcp/src/phase_c.rs
+  vauban-proxy-mcp/src/visit_policy.rs
+  vauban-proxy-mcp/src/request_body.rs
+  vauban-proxy-mcp/src/sealed_step.rs
+  vauban-proxy-mcp/src/server_compare.rs
+  vauban-proxy-mcp/src/server_watch.rs
   vauban-proxy-mcp/src/tls_pin.rs
   vauban-proxy-mcp/src/tool_constraints.rs
   vauban-proxy-mcp/src/tool_drift.rs
@@ -49,6 +57,7 @@ MCP_FILES=(
   vauban-web/src/services/mcp_recheck.rs
   vauban-web/src/services/mcp_drift.rs
   vauban-web/src/services/mcp_tool_drift.rs
+  vauban-web/src/services/mcp_drift_mail.rs
   vauban-web/src/services/mcp_rule_prune.rs
   vauban-web/src/services/session_termination.rs
   vauban-web/src/services/policy_recheck.rs
@@ -70,7 +79,7 @@ export DATABASE_URL="${DATABASE_URL:-postgresql://vauban_test:vauban_test@localh
 if [[ "${MCP_COV_SKIP_RUN:-0}" != "1" ]]; then
   cargo llvm-cov clean --workspace
   # Single-threaded like `just test`: the DB-backed suites share one schema.
-  cargo llvm-cov --no-report -p shared --features json-redact,mcp-mandate,session-token,access-guard -- --test-threads=1
+  cargo llvm-cov --no-report -p shared --features json-redact,json-schema,mcp-mandate,session-token,access-guard -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-access -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-proxy-mcp -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-web --lib -- --test-threads=1
@@ -80,7 +89,7 @@ if [[ "${MCP_COV_SKIP_RUN:-0}" != "1" ]]; then
 fi
 
 python3 - "$lcov" "$baseline" "$exceptions" "${MCP_COV_WRITE_BASELINE:-0}" "${MCP_FILES[@]}" <<'PY'
-import os, sys
+import os, re, sys
 
 lcov_path, baseline_path, exc_path, write = sys.argv[1:5]
 files = sys.argv[5:]
@@ -114,7 +123,7 @@ def test_cutoff(lines):
             while j < len(lines) and lines[j].strip().startswith("#["):
                 j += 1
             nxt = lines[j].strip() if j < len(lines) else ""
-            if (nxt.startswith("mod ") or nxt.startswith("pub mod ")) and nxt.endswith("{"):
+            if re.match(r"(pub(\(\w+\))? )?mod ", nxt) and nxt.endswith("{"):
                 return i + 1
     return len(lines) + 1
 
