@@ -5,13 +5,17 @@
 //! `decision_by_id`), nor the person who approved the visit
 //! (`approved_by_id`) can claim or resolve it; only the reviewer who claimed it resolves it. A
 //! claim left without a decision for [`CLAIM_TIMEOUT_HOURS`] goes back to
-//! the queue, and an administrator may take a claim over; both are audited
-//! (`McpContestationClaimChanged`).
+//! the queue, and an administrator may take a claim over; every change of
+//! claim (a first claim too) is audited (`McpContestationClaimChanged`).
+//! Opening, claiming, deciding, taking over and releasing are each
+//! confirmed by the audit before they are written: refused, nothing
+//! changes. A step whose write does not land after its line is corrected
+//! (`applied: false`, or a `*_not_applied` change).
 //! Every status change is one conditional UPDATE, so two reviewers
 //! racing on one contestation cannot both win.
 //! Overturn: `AddGroupMember` only, and only for a cut that came from a
 //! group removal (the groups it kept on the visit) — never resurrect old
-//! `vbw_`. Every group given back is audited.
+//! `vbw_`. Every group given back is audited first.
 
 use crate::AppState;
 use crate::error::{AppError, AppResult};
@@ -127,9 +131,21 @@ pub async fn open_contestation(
         open_reason: reason.to_string(),
     };
 
-    let created: AccessContestation = diesel::insert_into(access_contestations::table)
+    // Audited before the write: if the audit refuses, nothing is opened.
+    let event = |applied: bool| {
+        AuditEvent::new(
+            AuditEventType::McpContestationOpened,
+            opened_audit_details(&row, applied).to_string(),
+        )
+        .session(row.session_uuid.to_string())
+    };
+    emit_audit_critical(state, event(true))
+        .await
+        .map_err(audit_refused)?;
+
+    let created = diesel::insert_into(access_contestations::table)
         .values(&row)
-        .get_result(&mut conn)
+        .get_result::<AccessContestation>(&mut conn)
         .await
         .map_err(|e| match e {
             diesel::result::Error::DatabaseError(
@@ -137,25 +153,37 @@ pub async fn open_contestation(
                 _,
             ) => already_contested(STATUS_OPEN),
             e => AppError::Database(e),
-        })?;
+        });
+    if created.is_err() {
+        // Announced but not written: the audit says so.
+        confirm_correction(state, event(false)).await;
+    }
+    created
+}
 
-    drop(conn);
+/// What a contestation step tells the person when the audit service did
+/// not confirm its line: nothing was changed.
+pub const CONTESTATION_AUDIT_REFUSED: &str =
+    "Nothing was changed: the audit log did not confirm this action. Try again.";
 
-    let details = serde_json::json!({
-        "contestation_id": created.uuid.to_string(),
-        "decision_id": created.decision_id,
-        "session_id": created.session_uuid.to_string(),
-        "status": created.status,
+/// The error of a step whose audit line was not confirmed (nothing is
+/// written).
+fn audit_refused(e: String) -> AppError {
+    tracing::error!(error = %e, "contestation step not applied: the audit did not confirm it");
+    AppError::Validation(CONTESTATION_AUDIT_REFUSED.into())
+}
+
+/// The audited details of an opening (`applied: false` on the line
+/// correcting one that was not written).
+#[must_use]
+pub fn opened_audit_details(row: &NewAccessContestation, applied: bool) -> serde_json::Value {
+    serde_json::json!({
+        "contestation_id": row.uuid.to_string(),
+        "decision_id": row.decision_id,
+        "session_id": row.session_uuid.to_string(),
+        "status": row.status,
+        "applied": applied,
     })
-    .to_string();
-    let _ = emit_audit_critical(
-        state,
-        AuditEvent::new(AuditEventType::McpContestationOpened, details)
-            .session(created.session_uuid.to_string()),
-    )
-    .await;
-
-    Ok(created)
 }
 
 /// Claim an open contestation for review (SoD).
@@ -188,10 +216,15 @@ pub async fn claim_contestation(
         return Err(not_open());
     }
 
+    // Audited before the write, like every change of claim: if the audit
+    // refuses, the contestation stays open.
+    audit_claim_change(state, &row, "claimed", None, Some(actor_user_id)).await?;
+
     // Claimed only if still open when the write lands: of two reviewers
-    // racing, one gets it and the other is told it is gone.
+    // racing, one gets it and the other is told it is gone (and the
+    // announced claim is corrected).
     let now = Utc::now();
-    let updated: Option<AccessContestation> = diesel::update(
+    let updated: Result<Option<AccessContestation>, _> = diesel::update(
         access_contestations::table
             .filter(access_contestations::id.eq(row.id))
             .filter(access_contestations::status.eq(STATUS_OPEN)),
@@ -203,10 +236,22 @@ pub async fn claim_contestation(
     ))
     .get_result(&mut conn)
     .await
-    .optional()
-    .map_err(AppError::Database)?;
-
-    updated.ok_or_else(not_open)
+    .optional();
+    match updated {
+        Ok(Some(claimed)) => Ok(claimed),
+        other => {
+            let _ = audit_claim_change(
+                state,
+                &row,
+                "claimed_not_applied",
+                Some(actor_user_id),
+                None,
+            )
+            .await;
+            other.map_err(AppError::Database)?;
+            Err(not_open())
+        }
+    }
 }
 
 /// Uphold the original access decision (confirm the cut).
@@ -272,10 +317,11 @@ pub async fn overturn_contestation(
 }
 
 /// Give the subject back every group of an overturn, one at a time, each
-/// audited once written (`GroupMemberAdded`, like a membership change on
-/// the groups page); a group whose write fails is not given back and is
-/// named on the page. Re-eligibility only: the old session ticket is
-/// never resurrected.
+/// audited before it is written (`GroupMemberAdded`, like a membership
+/// change on the groups page); a group the audit refuses is not given
+/// back, and one whose write fails gets a correcting line
+/// (`contestation_restore_not_applied`); both are named on the page.
+/// Re-eligibility only: the old session ticket is never resurrected.
 async fn restore_groups(
     state: &AppState,
     updated: AccessContestation,
@@ -293,25 +339,28 @@ async fn restore_groups(
     let mut restored = Vec::new();
     let mut not_restored = Vec::new();
     for group in groups {
+        let event = |applied: bool| {
+            AuditEvent::new(
+                AuditEventType::GroupMemberAdded,
+                restore_audit_details(&updated, group, &subject_uuid, applied).to_string(),
+            )
+            .user(actor_uuid.clone())
+            .session(updated.session_uuid.to_string())
+        };
+        if let Err(e) = emit_audit_critical(state, event(true)).await {
+            tracing::error!(contestation = %updated.uuid, group_id = group.id, error = %e, "overturn: group not restored, the audit refused it");
+            not_restored.push(group.name.clone());
+            continue;
+        }
         match state
             .access_client
             .add_group_member(group.id, updated.subject_user_id)
             .await
         {
-            Ok(_) => {
-                restored.push(group.name.clone());
-                crate::services::emit_audit(
-                    state,
-                    AuditEvent::new(
-                        AuditEventType::GroupMemberAdded,
-                        restore_audit_details(&updated, group, &subject_uuid).to_string(),
-                    )
-                    .user(actor_uuid.clone())
-                    .session(updated.session_uuid.to_string()),
-                );
-            }
+            Ok(_) => restored.push(group.name.clone()),
             Err(e) => {
-                tracing::error!(contestation = %updated.uuid, group_id = group.id, error = %e, "overturn: group restore failed");
+                tracing::error!(contestation = %updated.uuid, group_id = group.id, error = %e, "overturn: group restore failed after its audit");
+                confirm_correction(state, event(false)).await;
                 not_restored.push(group.name.clone());
             }
         }
@@ -349,20 +398,28 @@ async fn restore_groups(
 /// `action` of the audited restore of one group by an overturn.
 pub const RESTORE_ACTION: &str = "contestation_restore";
 
-/// The audited details of one group an overturn gave back.
+/// The audited details of one group an overturn gives back (`applied:
+/// false` and `action` suffixed `_not_applied` when it was not written).
 #[must_use]
 pub fn restore_audit_details(
     row: &AccessContestation,
     group: &RestoreGroup,
     subject_uuid: &str,
+    applied: bool,
 ) -> serde_json::Value {
+    let action = if applied {
+        RESTORE_ACTION.to_string()
+    } else {
+        format!("{RESTORE_ACTION}_not_applied")
+    };
     serde_json::json!({
-        "action": RESTORE_ACTION,
+        "action": action,
         "group": group.uuid.to_string(),
         "group_id": group.id,
         "member": subject_uuid,
         "contestation_id": row.uuid.to_string(),
         "decision_id": row.decision_id,
+        "applied": applied,
     })
 }
 
@@ -431,10 +488,25 @@ async fn resolve(
     let claimed_by = row.claimed_by_id.or(Some(actor_user_id));
     let claimed_at = row.claimed_at.or(Some(now));
 
+    // Audited before the write: if the audit refuses, the contestation
+    // stays in the queue and no decision lands unlogged.
+    let resolved_event = |applied: bool| {
+        AuditEvent::new(
+            AuditEventType::McpContestationResolved,
+            resolved_audit_details(&row, new_status, restore_group_ids, actor_user_id, applied)
+                .to_string(),
+        )
+        .session(row.session_uuid.to_string())
+    };
+    emit_audit_critical(state, resolved_event(true))
+        .await
+        .map_err(audit_refused)?;
+
     // Resolved only if, when the write lands, it is still in the queue
     // and unclaimed or claimed by this reviewer: a concurrent claim or
-    // resolve by someone else wins, and this one changes nothing.
-    let updated: AccessContestation = diesel::update(
+    // resolve by someone else wins, and this one changes nothing (its
+    // announced decision is corrected).
+    let updated: Result<Option<AccessContestation>, _> = diesel::update(
         access_contestations::table
             .filter(access_contestations::id.eq(row.id))
             .filter(access_contestations::status.eq_any([STATUS_OPEN, STATUS_UNDER_REVIEW]))
@@ -455,30 +527,37 @@ async fn resolve(
     ))
     .get_result(&mut conn)
     .await
-    .optional()
-    .map_err(AppError::Database)?
-    .ok_or_else(already)?;
+    .optional();
+    match updated {
+        Ok(Some(updated)) => Ok(updated),
+        other => {
+            confirm_correction(state, resolved_event(false)).await;
+            other.map_err(AppError::Database)?;
+            Err(already())
+        }
+    }
+}
 
-    drop(conn);
-
-    let details = serde_json::json!({
-        "contestation_id": updated.uuid.to_string(),
-        "decision_id": updated.decision_id,
-        "session_id": updated.session_uuid.to_string(),
-        "status": updated.status,
-        "restore_group_id": updated.restore_group_id,
+/// The audited details of a decision on a contestation (`applied: false`
+/// on the line correcting one that was not written).
+#[must_use]
+pub fn resolved_audit_details(
+    row: &AccessContestation,
+    new_status: &str,
+    restore_group_ids: &[i32],
+    actor_user_id: i32,
+    applied: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "contestation_id": row.uuid.to_string(),
+        "decision_id": row.decision_id,
+        "session_id": row.session_uuid.to_string(),
+        "status": new_status,
+        "restore_group_id": restore_group_ids.first(),
         "restore_group_ids": restore_group_ids,
         "resolved_by_id": actor_user_id,
+        "applied": applied,
     })
-    .to_string();
-    let _ = emit_audit_critical(
-        state,
-        AuditEvent::new(AuditEventType::McpContestationResolved, details)
-            .session(updated.session_uuid.to_string()),
-    )
-    .await;
-
-    Ok(updated)
 }
 
 /// UUIDs of `ids`, each once (a personal signal is a courtesy: empty on
@@ -559,31 +638,56 @@ async fn decision_authors(
         .map_err(AppError::Database)
 }
 
-/// Audit a claim that changed hands without a decision, once written
-/// (a refusal is logged: the row as it is now is the truth).
-async fn audit_claim_change(
-    state: &AppState,
+/// The audited details of a change of claim.
+#[must_use]
+pub fn claim_change_details(
     row: &AccessContestation,
     change: &str,
     from: Option<i32>,
     to: Option<i32>,
-) {
-    let details = serde_json::json!({
+) -> serde_json::Value {
+    serde_json::json!({
         "contestation_id": row.uuid.to_string(),
         "decision_id": row.decision_id,
         "change": change,
         "from_reviewer_id": from,
         "to_reviewer_id": to,
     })
-    .to_string();
-    if let Err(e) = emit_audit_critical(
+}
+
+/// Audit a change of claim through the confirmed path, before it is
+/// written; `Err` (nothing to write) when the audit refuses it. A
+/// correcting line (`*_not_applied`) goes the same way; its refusal is
+/// logged by the caller's choice to ignore it: the row as it is now is
+/// the truth.
+async fn audit_claim_change(
+    state: &AppState,
+    row: &AccessContestation,
+    change: &str,
+    from: Option<i32>,
+    to: Option<i32>,
+) -> AppResult<()> {
+    emit_audit_critical(
         state,
-        AuditEvent::new(AuditEventType::McpContestationClaimChanged, details)
-            .session(row.session_uuid.to_string()),
+        AuditEvent::new(
+            AuditEventType::McpContestationClaimChanged,
+            claim_change_details(row, change, from, to).to_string(),
+        )
+        .session(row.session_uuid.to_string()),
     )
     .await
-    {
+    .map_err(|e| {
         tracing::error!(contestation = %row.uuid, change, error = %e, "claim change not confirmed by the audit");
+        AppError::Validation(CONTESTATION_AUDIT_REFUSED.into())
+    })
+}
+
+/// Send a correcting line (an announced step that did not land) through
+/// the confirmed audit path; a refusal is logged, the row as it is now
+/// stays the truth.
+async fn confirm_correction(state: &AppState, event: AuditEvent) {
+    if let Err(e) = emit_audit_critical(state, event).await {
+        tracing::error!(error = %e, "contestation correction not confirmed by the audit");
     }
 }
 
@@ -609,7 +713,15 @@ pub async fn release_expired_claims(
         .map_err(AppError::Database)?;
     let mut released = Vec::new();
     for row in stale {
-        let back: Option<AccessContestation> = diesel::update(
+        // Audited before the write, like every change of claim: if the
+        // audit refuses, the claim stays and the next pass tries again.
+        if audit_claim_change(state, &row, "expired", row.claimed_by_id, None)
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let back: Result<Option<AccessContestation>, _> = diesel::update(
             access_contestations::table
                 .filter(access_contestations::id.eq(row.id))
                 .filter(access_contestations::status.eq(STATUS_UNDER_REVIEW))
@@ -623,20 +735,26 @@ pub async fn release_expired_claims(
         ))
         .get_result(&mut conn)
         .await
-        .optional()
-        .map_err(AppError::Database)?;
-        // Decided or taken over meanwhile: nothing was released.
-        if let Some(back) = back {
-            audit_claim_change(state, &row, "expired", row.claimed_by_id, None).await;
-            released.push(back);
+        .optional();
+        match back {
+            Ok(Some(back)) => released.push(back),
+            other => {
+                // Decided or taken over while the audit answered (or the
+                // write failed): the log must not keep a release that did
+                // not happen.
+                let _ =
+                    audit_claim_change(state, &row, "expired_not_applied", None, row.claimed_by_id)
+                        .await;
+                other.map_err(AppError::Database)?;
+            }
         }
     }
     Ok(released)
 }
 
 /// An administrator takes over a claimed contestation (the reviewer is
-/// away), audited once written. The separation of duties applies to the
-/// administrator too.
+/// away). Audited before the write: if the audit refuses, nothing changes.
+/// The separation of duties applies to the administrator too.
 pub async fn take_over_contestation(
     state: &AppState,
     contestation_uuid: Uuid,
@@ -670,7 +788,15 @@ pub async fn take_over_contestation(
     else {
         return Err(not_claimed());
     };
-    let taken: Option<AccessContestation> = diesel::update(
+    audit_claim_change(
+        state,
+        &row,
+        "taken_over",
+        Some(previous),
+        Some(admin_user_id),
+    )
+    .await?;
+    let taken: Result<Option<AccessContestation>, _> = diesel::update(
         access_contestations::table
             .filter(access_contestations::id.eq(row.id))
             .filter(access_contestations::status.eq(STATUS_UNDER_REVIEW))
@@ -682,19 +808,25 @@ pub async fn take_over_contestation(
     ))
     .get_result(&mut conn)
     .await
-    .optional()
-    .map_err(AppError::Database)?;
-    // The claim changed meanwhile: nothing was taken over.
-    let taken = taken.ok_or_else(not_claimed)?;
-    audit_claim_change(
-        state,
-        &row,
-        "taken_over",
-        Some(previous),
-        Some(admin_user_id),
-    )
-    .await;
-    Ok(taken)
+    .optional();
+    match taken {
+        Ok(Some(taken)) => Ok(taken),
+        other => {
+            // The claim changed while the line above waited for the audit
+            // (or the write failed): the log must not keep a change of
+            // claim that did not happen.
+            let _ = audit_claim_change(
+                state,
+                &row,
+                "take_over_not_applied",
+                Some(admin_user_id),
+                Some(previous),
+            )
+            .await;
+            other.map_err(AppError::Database)?;
+            Err(not_claimed())
+        }
+    }
 }
 
 /// Load session by uuid for contest open.
@@ -919,5 +1051,63 @@ mod tests {
         assert!(sod_refusal(&r, remover, "review", &both).is_some());
         assert!(sod_refusal(&r, author, "review", &both).is_some());
         assert_eq!(authors_of(Some(author), Some(author), None), vec![author]);
+    }
+
+    /// Wire: every line of a contestation step (and its correction), as
+    /// an auditor reads it; literals frozen.
+    #[test]
+    fn contestation_audit_lines_keep_their_wire_shape() {
+        use super::*;
+        let r = row(1, 2);
+        let new_row = NewAccessContestation {
+            uuid: uuid::Uuid::nil(),
+            decision_id: "D-x".into(),
+            session_uuid: uuid::Uuid::nil(),
+            subject_user_id: 2,
+            status: STATUS_OPEN.into(),
+            opened_by_id: 1,
+            open_reason: "r".into(),
+        };
+        let nil = uuid::Uuid::nil().to_string();
+        assert_eq!(
+            opened_audit_details(&new_row, false),
+            serde_json::json!({"contestation_id": nil, "decision_id": "D-x",
+                "session_id": nil, "status": "open", "applied": false})
+        );
+        assert_eq!(
+            resolved_audit_details(&r, STATUS_OVERTURNED, &[7, 8], 30, true),
+            serde_json::json!({"contestation_id": nil, "decision_id": "D-x",
+                "session_id": nil, "status": "overturned", "restore_group_id": 7,
+                "restore_group_ids": [7, 8], "resolved_by_id": 30, "applied": true})
+        );
+        assert_eq!(
+            resolved_audit_details(&r, STATUS_UPHELD, &[], 30, false)["restore_group_id"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            claim_change_details(&r, "claimed_not_applied", Some(3), None),
+            serde_json::json!({"contestation_id": nil, "decision_id": "D-x",
+                "change": "claimed_not_applied", "from_reviewer_id": 3,
+                "to_reviewer_id": null})
+        );
+        let group = RestoreGroup {
+            id: 7,
+            uuid: uuid::Uuid::nil(),
+            name: "g".into(),
+        };
+        assert_eq!(
+            restore_audit_details(&r, &group, "m", false),
+            serde_json::json!({"action": "contestation_restore_not_applied",
+                "group": nil, "group_id": 7, "member": "m",
+                "contestation_id": nil, "decision_id": "D-x", "applied": false})
+        );
+        assert_eq!(
+            restore_audit_details(&r, &group, "m", true)["action"],
+            "contestation_restore"
+        );
+        assert_eq!(
+            CONTESTATION_AUDIT_REFUSED,
+            "Nothing was changed: the audit log did not confirm this action. Try again."
+        );
     }
 }

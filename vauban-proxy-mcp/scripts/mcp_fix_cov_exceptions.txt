@@ -66,9 +66,11 @@ vauban-access/src/mcp_rule_tools.rs:219
 # MCP access recheck: a terminate IPC that fails needs a proxy-mcp link whose
 # send errors after the database cut; the no-link branch and the cut itself
 # are tested (gwt_lost_access_recheck_terminate_is_resent). The recheck loop
-# body runs only from web `fn main`; run_once is driven directly by tests.
+# body runs only from web `fn main`; run_once and decide_undecided_cuts
+# are driven directly by tests.
 vauban-web/src/services/mcp_recheck.rs:~Some(Err(e)) => tracing::warn!(
 vauban-web/src/services/mcp_recheck.rs:~run_once(&state).await;
+vauban-web/src/services/mcp_recheck.rs:~decide_undecided_cuts(&state).await;
 
 # Binary-only wiring: web `fn main` (proxy-mcp pump reap and the production
 # router; tests/common mirrors the matrix route and drives the handler), the

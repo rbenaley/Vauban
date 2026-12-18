@@ -165,7 +165,10 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
     };
     let owner = Some(owner);
     let label = tool_label(&r.tool);
-    let mut applied: Option<(Asset, Value, i64)> = None;
+    // The details of the audited quarantine, once the audit confirmed it:
+    // from then on every way out that does not write it corrects it.
+    let mut announced: Option<Value> = None;
+    let mut applied: Option<(Asset, i64)> = None;
     for _ in 0..CAS_ATTEMPTS {
         let asset: Asset = match assets::table
             .filter(assets::uuid.eq(asset_uuid))
@@ -175,9 +178,17 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
         {
             Ok(a) => a,
             // Deleted since: nothing left to put back to pending.
-            Err(diesel::result::Error::NotFound) => return Ok(()),
-            Err(e) => return Err(format!("asset lookup: {e}")),
+            Err(diesel::result::Error::NotFound) => {
+                correct_quarantine(state, announced.as_ref(), NOT_APPLIED_ASSET_DELETED).await;
+                return Ok(());
+            }
+            Err(e) => {
+                correct_quarantine(state, announced.as_ref(), NOT_APPLIED_DATABASE).await;
+                return Err(format!("asset lookup: {e}"));
+            }
         };
+        // The asset's id and type never change: checked on the first read,
+        // before anything is announced.
         if asset.id != visit_asset {
             return refuse_report(state, &r).await;
         }
@@ -185,9 +196,27 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
             tracing::warn!(asset_id = %r.asset_id, tool = %r.tool, "MCP drift for a non-MCP asset ignored");
             return Ok(());
         }
+        // Already reflecting the live definition (another report of the
+        // same drift landed meanwhile): the quarantine announced stands.
         let Some(next) = apply_report(&asset.connection_config, &r, &now) else {
             return Ok(());
         };
+        // Critical and first: the quarantine is confirmed by the audit
+        // before it is written; refused, nothing is written and nothing is
+        // acknowledged, so the proxy sends the report again.
+        if announced.is_none() {
+            let details = quarantine_audit_details(&r, &changed_fields_label(&next, &r.tool));
+            crate::services::emit_audit_critical(
+                state,
+                crate::ipc::AuditEvent::new(
+                    shared::messages::AuditEventType::McpToolDefinitionDrift,
+                    details.to_string(),
+                ),
+            )
+            .await
+            .map_err(|e| format!("drift audit not confirmed: {e}"))?;
+            announced = Some(details);
+        }
         // Critical, but at most one mail per server per hour: the change
         // waits for its mail in the same write (`mcp_drift_mail`).
         let change = crate::services::mcp_drift_mail::DriftChange {
@@ -201,7 +230,7 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
             chrono::Utc::now().timestamp(),
             state.config.mcp.drift_mail_grouping(),
         );
-        let n = diesel::update(
+        let n = match diesel::update(
             assets::table
                 .filter(assets::id.eq(asset.id))
                 .filter(assets::connection_config.eq(&asset.connection_config)),
@@ -209,14 +238,21 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
         .set(assets::connection_config.eq(&next))
         .execute(&mut conn)
         .await
-        .map_err(|e| format!("asset update: {e}"))?;
+        {
+            Ok(n) => n,
+            Err(e) => {
+                correct_quarantine(state, announced.as_ref(), NOT_APPLIED_DATABASE).await;
+                return Err(format!("asset update: {e}"));
+            }
+        };
         if n != 1 {
             continue;
         }
-        applied = Some((asset, next, mail_due));
+        applied = Some((asset, mail_due));
         break;
     }
-    let Some((asset, next, mail_due)) = applied else {
+    let Some((asset, mail_due)) = applied else {
+        correct_quarantine(state, announced.as_ref(), NOT_APPLIED_CONFLICT).await;
         return Err("asset catalogue changed concurrently; drift not applied".into());
     };
 
@@ -228,24 +264,6 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
     )
     .await;
     drop(conn);
-
-    let changed = changed_fields_label(&next, &r.tool);
-    crate::services::emit_audit(
-        state,
-        crate::ipc::AuditEvent::new(
-            shared::messages::AuditEventType::McpToolDefinitionDrift,
-            serde_json::json!({
-                "asset": r.asset_id,
-                "session_id": r.session_id,
-                "tool": r.tool,
-                "approved_fp": r.approved_fp,
-                "live_fp": r.live_fp,
-                "changed_fields": changed,
-                "status": "pending",
-            })
-            .to_string(),
-        ),
-    );
 
     crate::services::mcp_drift_mail::schedule(state, asset_uuid, mail_due);
 
@@ -261,6 +279,63 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
 
     crate::services::mcp_recheck::notify_policy_changed(state, None).await;
     Ok(())
+}
+
+/// `event` of the audited quarantine of a drifted tool.
+pub const QUARANTINE_EVENT: &str = "mcp_tool_quarantined";
+/// `event` of the line correcting a quarantine that was not written.
+pub const QUARANTINE_NOT_APPLIED_EVENT: &str = "mcp_tool_quarantined_not_applied";
+/// `reason` of a correction: the asset was removed before the write.
+pub const NOT_APPLIED_ASSET_DELETED: &str = "asset_deleted";
+/// `reason` of a correction: the database refused the read or the write.
+pub const NOT_APPLIED_DATABASE: &str = "database_error";
+/// `reason` of a correction: the write lost every compare-and-swap.
+pub const NOT_APPLIED_CONFLICT: &str = "conflict";
+
+/// The audited details of a quarantine (never the live definition: the
+/// fingerprints and the changed fields name it).
+pub fn quarantine_audit_details(r: &DriftReport, changed: &str) -> Value {
+    serde_json::json!({
+        "event": QUARANTINE_EVENT,
+        "asset": r.asset_id,
+        "session_id": r.session_id,
+        "tool": r.tool,
+        "approved_fp": r.approved_fp,
+        "live_fp": r.live_fp,
+        "changed_fields": changed,
+        "status": "pending",
+    })
+}
+
+/// The line correcting an announced quarantine that was not written: the
+/// same details, `event` [`QUARANTINE_NOT_APPLIED_EVENT`] and the
+/// `reason`.
+pub fn quarantine_not_applied_details(details: &Value, reason: &str) -> Value {
+    let mut details = details.clone();
+    details["event"] = QUARANTINE_NOT_APPLIED_EVENT.into();
+    details["reason"] = reason.into();
+    details
+}
+
+/// Correct an announced quarantine (`announced`, its details) that was
+/// not written, through the confirmed audit path. Nothing to correct when
+/// nothing was announced. A refusal is logged: the row as it is now stays
+/// the truth.
+async fn correct_quarantine(state: &AppState, announced: Option<&Value>, reason: &str) {
+    let Some(details) = announced else {
+        return;
+    };
+    if let Err(e) = crate::services::emit_audit_critical(
+        state,
+        crate::ipc::AuditEvent::new(
+            shared::messages::AuditEventType::McpToolDefinitionDrift,
+            quarantine_not_applied_details(details, reason).to_string(),
+        ),
+    )
+    .await
+    {
+        tracing::error!(error = %e, reason, "MCP drift correction not confirmed by the audit");
+    }
 }
 
 /// What the approvers' mail lists for a server that cannot be verified.
@@ -510,5 +585,71 @@ mod tests {
         assert!(html.contains("a&amp;b"));
         assert!(html.contains("hx-swap-oob=\"true\""));
         assert!(html.contains("re-approve it."));
+    }
+}
+
+#[cfg(test)]
+mod quarantine_audit_tests {
+    use super::*;
+
+    fn report() -> DriftReport {
+        DriftReport {
+            session_id: "s-1".into(),
+            asset_id: "a-1".into(),
+            tool: "t".into(),
+            approved_fp: "old".into(),
+            live_fp: "new".into(),
+            live_definition_json: "{\"secret\": 1}".into(),
+        }
+    }
+
+    /// Wire: the audited quarantine and its correction, as an auditor
+    /// reads them; literals frozen.
+    #[test]
+    fn quarantine_lines_keep_their_wire_shape() {
+        let d = quarantine_audit_details(&report(), "description");
+        assert_eq!(
+            d.to_string(),
+            r#"{"approved_fp":"old","asset":"a-1","changed_fields":"description","event":"mcp_tool_quarantined","live_fp":"new","session_id":"s-1","status":"pending","tool":"t"}"#
+        );
+        assert_eq!(
+            quarantine_not_applied_details(&d, NOT_APPLIED_CONFLICT).to_string(),
+            r#"{"approved_fp":"old","asset":"a-1","changed_fields":"description","event":"mcp_tool_quarantined_not_applied","live_fp":"new","reason":"conflict","session_id":"s-1","status":"pending","tool":"t"}"#
+        );
+        assert!(
+            !d.to_string().contains("secret"),
+            "never the live definition"
+        );
+        assert_eq!(NOT_APPLIED_ASSET_DELETED, "asset_deleted");
+        assert_eq!(NOT_APPLIED_DATABASE, "database_error");
+    }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// A correction keeps every announced field, names itself
+            /// `_not_applied` and adds only its reason.
+            #[test]
+            fn a_correction_only_renames_and_adds_its_reason(
+                tool in "[a-z_]{1,12}", fp in "[0-9a-f]{0,16}", reason in "[a-z_]{1,16}"
+            ) {
+                let mut r = report();
+                r.tool = tool;
+                r.live_fp = fp;
+                let d = quarantine_audit_details(&r, "x");
+                let c = quarantine_not_applied_details(&d, &reason);
+                let (d, c) = (d.as_object().unwrap(), c.as_object().unwrap());
+                prop_assert_eq!(c.len(), d.len() + 1);
+                for (k, v) in d {
+                    if k != "event" {
+                        prop_assert_eq!(&c[k], v);
+                    }
+                }
+                prop_assert_eq!(&c["event"], QUARANTINE_NOT_APPLIED_EVENT);
+                prop_assert_eq!(c["reason"].as_str().unwrap(), reason.as_str());
+            }
+        }
     }
 }

@@ -289,6 +289,25 @@ async fn decide_web(
         );
     }
 
+    // Audited first: a decision the audit log does not confirm is never
+    // sent, and the pending goes back to the queue.
+    let details = |not_applied: Option<&str>| {
+        crate::services::mcp_control::hitl_decision_audit_details(
+            &session_id,
+            &pending_id,
+            &pending.tool,
+            decision,
+            &auth_user.uuid,
+            not_applied,
+        )
+    };
+    if let Err(e) = crate::services::mcp_control::audit_hitl_decision(&state, &details(None)).await
+    {
+        proxy.restore_hitl_pending(pending);
+        tracing::error!(session_id = %session_id, error = %e, "MCP HITL decision not sent: the audit did not confirm it");
+        return flash_redirect(flash.error(AUDIT_REFUSED_MESSAGE), list_url);
+    }
+
     if let Err(e) = crate::services::mcp_control::hitl_decide(
         proxy,
         &session_id,
@@ -296,8 +315,13 @@ async fn decide_web(
         decision,
         &auth_user.uuid,
     ) {
+        let correction = details(Some("proxy_unreachable"));
         proxy.restore_hitl_pending(pending);
         tracing::warn!(session_id = %session_id, error = %e, "MCP HITL decision not sent");
+        if let Err(e) = crate::services::mcp_control::audit_hitl_decision(&state, &correction).await
+        {
+            tracing::error!(session_id = %session_id, error = %e, "MCP HITL decision correction not confirmed by the audit");
+        }
         return flash_redirect(
             flash.error("The decision could not be sent to vauban-proxy-mcp. It is still pending."),
             list_url,

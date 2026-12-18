@@ -212,18 +212,310 @@ fn justification_bounds_have_one_seam() {
     );
 }
 
-/// IAM suspension after a perimeter drift removes group membership; it
-/// never deactivates the account (that is the revocation knob).
+/// A drift sanction is announced to the audit and stops when the audit
+/// refuses it: `if !announce(state, AuditEventType::<event>, &details).await
+/// { <stop> }` with only `stop` in the block, and `apply` (the write) only
+/// after it, on the path that follows the gate: in the same block as the
+/// gate (not inside a branch, closure, comment or string, not after that
+/// block closed) and with no unconditional `return` between them. A
+/// discarded announce, a refusal that falls through, a write before the
+/// gate or a write the path after the gate may not reach are each an error.
+fn audited_first(src: &str, event: &str, stop: &str, apply: &str) -> Result<(), String> {
+    let gate = format!("if !announce(state, AuditEventType::{event}, &details).await {{");
+    let at = src
+        .find(&gate)
+        .ok_or_else(|| format!("{event}: no `{gate}` gate"))?;
+    let after = &src[at + gate.len()..];
+    let end = after
+        .find('}')
+        .ok_or_else(|| format!("{event}: gate block not closed"))?;
+    let block = after[..end].trim();
+    if block != stop {
+        return Err(format!(
+            "{event}: a refused announce must `{stop}`, found `{block}`"
+        ));
+    }
+    if src[..at].contains(apply) {
+        return Err(format!("{event}: `{apply}` before the announce"));
+    }
+    match first_on_path(&after[end + 1..], apply) {
+        Path::Reached => Ok(()),
+        Path::Left => Err(format!(
+            "{event}: the path after the announce returns before `{apply}`"
+        )),
+        Path::Missing => Err(format!(
+            "{event}: `{apply}` not on the path after the announce (same block)"
+        )),
+    }
+}
+
+/// What the path after a gate meets first.
+enum Path {
+    /// `apply`, at the gate's own block depth.
+    Reached,
+    /// An unconditional `return` at that depth.
+    Left,
+    /// The block closed (or the source ended) first.
+    Missing,
+}
+
+/// Where the comment, string, raw string or char literal that starts at
+/// `i` ends, `None` when none starts there.
+fn skip_literal(rest: &str, i: usize) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let tail = rest.get(i..)?;
+    let ident_before = rest[..i]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+    // A char literal such as '{' or '"' (or an escaped one, '\'').
+    if bytes[i] == b'\'' {
+        if bytes.get(i + 2) == Some(&b'\'') {
+            return Some(i + 3);
+        }
+        if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'') {
+            return Some(i + 4);
+        }
+        return None;
+    }
+    if tail.starts_with("//") {
+        return Some(i + tail.find('\n').unwrap_or(tail.len()));
+    }
+    if tail.starts_with("/*") {
+        return Some(i + tail.find("*/").map_or(tail.len(), |n| n + 2));
+    }
+    // A raw string: r"..", r#".."#, br#".."# (no escapes inside).
+    let raw = tail.strip_prefix("br").or_else(|| tail.strip_prefix('r'));
+    if let Some(after_r) = raw.filter(|_| !ident_before) {
+        let hashes = after_r.len() - after_r.trim_start_matches('#').len();
+        if after_r[hashes..].starts_with('"') {
+            let open = tail.len() - after_r.len() + hashes + 1;
+            let close = format!("\"{}", "#".repeat(hashes));
+            return Some(
+                tail[open..]
+                    .find(&close)
+                    .map_or(rest.len(), |n| i + open + n + close.len()),
+            );
+        }
+    }
+    if bytes[i] == b'"' {
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j] != b'"' {
+            j += if bytes[j] == b'\\' { 2 } else { 1 };
+        }
+        return Some(j + 1);
+    }
+    None
+}
+
+/// The index just past the `}` closing the block opened at `open`.
+fn block_end(rest: &str, open: usize) -> usize {
+    let bytes = rest.as_bytes();
+    let (mut depth, mut i) = (0usize, open);
+    while i < bytes.len() {
+        if let Some(next) = skip_literal(rest, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// The statement around `i` at its own depth, from its start to `i`.
+fn statement_head(rest: &str, i: usize) -> &str {
+    let start = rest[..i].rfind([';', '{', '}']).map_or(0, |n| n + 1);
+    &rest[start..i]
+}
+
+/// Walk `rest` (the code right after the gate's block) at the depth of the
+/// gate's block: nested blocks, comments and string literals (raw ones
+/// too) are skipped, the walk stops when that block closes. A block that
+/// always runs where it stands (`async { .. }.await`, a bare `{ .. }`
+/// statement or `= { .. }` expression) is part of the path; a branch,
+/// loop or closure body, an async block that is not awaited where it
+/// stands (kept for later, spawned) is not. A write in a brace-less
+/// closure (`|| x.apply(..)`) or after `||` is not on the path either, and
+/// a `return` anywhere on the path leaves it.
+fn first_on_path(rest: &str, apply: &str) -> Path {
+    let bytes = rest.as_bytes();
+    // One entry per open block: whether it is part of the path.
+    let mut frames: Vec<bool> = Vec::new();
+    let on_path = |frames: &[bool]| frames.iter().all(|f| *f);
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(tail) = rest.get(i..) else {
+            i += 1;
+            continue;
+        };
+        if let Some(next) = skip_literal(rest, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => {
+                let before = rest[..i].trim_end();
+                let is_async = before.ends_with("async") || before.ends_with("async move");
+                let awaited_here = || {
+                    rest[block_end(rest, i)..]
+                        .trim_start()
+                        .starts_with(".await")
+                };
+                frames.push(if is_async {
+                    awaited_here()
+                } else {
+                    before.is_empty() || before.ends_with(['=', ';', '{', '}'])
+                });
+            }
+            b'}' => {
+                if frames.pop().is_none() {
+                    return Path::Missing;
+                }
+            }
+            _ if on_path(&frames) && tail.starts_with(apply) => {
+                // Inside a closure without braces, or behind `||`: may never run.
+                return if statement_head(rest, i).contains('|') {
+                    Path::Missing
+                } else {
+                    Path::Reached
+                };
+            }
+            _ if on_path(&frames)
+                && tail.starts_with("return")
+                && !rest[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && !tail[6..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_') =>
+            {
+                return Path::Left;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Path::Missing
+}
+
+/// The checker refuses each regressed form.
+#[test]
+fn audited_first_refuses_the_regressed_forms() {
+    let event = "GroupMemberRemoved";
+    let apply = ".remove_group_member(gid, session.user_id)";
+    let good = "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    x.remove_group_member(gid, session.user_id)";
+    assert_eq!(audited_first(good, event, "return false;", apply), Ok(()));
+    // A conditional return or a nested block before the write is still a path to it.
+    let branchy = "fn f() {\n    if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    if skip { return true; }\n    let s = \"}\"; // }\n    match x.remove_group_member(gid, session.user_id).await {\n        Ok(_) => {}\n    }\n}";
+    assert_eq!(
+        audited_first(branchy, event, "return false;", apply),
+        Ok(())
+    );
+    // A block awaited where it stands runs on the path.
+    let awaited = "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    let done = async {\n        x.remove_group_member(gid, session.user_id)\n    }\n    .await;";
+    assert_eq!(
+        audited_first(awaited, event, "return false;", apply),
+        Ok(())
+    );
+    for bad in [
+        // The verdict discarded.
+        "announce(state, AuditEventType::GroupMemberRemoved, &details).await;\n    x.remove_group_member(gid, session.user_id)",
+        "let _ = announce(state, AuditEventType::GroupMemberRemoved, &details).await;\n    x.remove_group_member(gid, session.user_id)",
+        // A refusal that only logs, then writes.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        tracing::warn!(\"refused\");\n    }\n    x.remove_group_member(gid, session.user_id)",
+        // Written before the gate.
+        "x.remove_group_member(gid, session.user_id);\n    if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    x.remove_group_member(gid, session.user_id)",
+        // Gated, but the write is gone.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }",
+        // The write only on one branch after the gate.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    if rare {\n        x.remove_group_member(gid, session.user_id)\n    }",
+        // The write only inside a closure that may never run.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    let later = || { x.remove_group_member(gid, session.user_id) };",
+        // The write only in a comment.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    // x.remove_group_member(gid, session.user_id)",
+        // The write only in a string.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    let s = \"x.remove_group_member(gid, session.user_id)\";",
+        // The write after the block that holds the gate has closed.
+        "{\n    if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n}\nfn other() {\n    x.remove_group_member(gid, session.user_id)\n}",
+        // The path leaves before the write.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    return true;\n    x.remove_group_member(gid, session.user_id)",
+        // An async block kept for later, never awaited where it stands.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    let later = async { x.remove_group_member(gid, session.user_id) };",
+        // A closure without braces that may never run.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    let later = || x.remove_group_member(gid, session.user_id);",
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    let later = move |g| x.remove_group_member(gid, session.user_id);",
+        // Spawned: it runs on its own, maybe never before the caller returns.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    tokio::spawn(async move { x.remove_group_member(gid, session.user_id) });",
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    tokio::spawn(async move { x.remove_group_member(gid, session.user_id) }).await;",
+        // A return inside a block on the path leaves it before the write.
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    {\n        return true;\n    }\n    x.remove_group_member(gid, session.user_id)",
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    let done = async {\n        return;\n        x.remove_group_member(gid, session.user_id)\n    }\n    .await;",
+        // The write only in a raw string (its quotes are not the end).
+        "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    let s = r#\"\" x.remove_group_member(gid, session.user_id) \"\"#;",
+    ] {
+        assert!(
+            audited_first(bad, event, "return false;", apply).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+/// IAM suspension after a perimeter drift removes group membership, each
+/// removal announced to the audit first and refused when the audit refuses;
+/// it never deactivates the account (that is the revocation knob).
 #[test]
 fn drift_suspension_removes_group_membership() {
     let src = prod(WEB_DRIFT);
     let suspend = body(src, "if iam == McpDriftIam::SuspendGroup {", "let mut conn");
-    assert!(suspend.contains(".remove_group_member(*gid, session.user_id)"));
+    assert!(suspend.contains("remove_group_audited(state, &session, &user_uuid, *gid)"));
     assert!(!suspend.contains("is_active") && !suspend.contains("is_deleted"));
+    let removal = body(
+        src,
+        "async fn remove_group_audited(",
+        "async fn apply_revoke_opener_key(",
+    );
+    audited_first(
+        removal,
+        "GroupMemberRemoved",
+        "return false;",
+        ".remove_group_member(gid, session.user_id)",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!removal.contains("is_active") && !removal.contains("is_deleted"));
 }
 
-/// Revocation is a soft delete (tombstone + purge memberships); users are
-/// never hard-deleted.
+/// The opener key is revoked only after the audit accepted the revocation.
+#[test]
+fn drift_key_revoke_is_audited_first() {
+    let src = prod(WEB_DRIFT);
+    let revoke = body(
+        src,
+        "async fn apply_revoke_opener_key(",
+        "\nasync fn apply_soft_delete_user(",
+    );
+    audited_first(
+        revoke,
+        "ApiKeyRevoked",
+        "return;",
+        ".set(api_keys::is_active.eq(false))",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Revocation is a soft delete (tombstone + purge memberships), applied
+/// only after the audit accepted it; users are never hard-deleted.
 #[test]
 fn drift_revocation_soft_deletes_the_user() {
     let src = prod(WEB_DRIFT);
@@ -232,6 +524,13 @@ fn drift_revocation_soft_deletes_the_user() {
         "async fn apply_soft_delete_user(",
         "\nasync fn resolve_drift_iam(",
     );
+    audited_first(
+        revoke,
+        "UserDeleted",
+        "return;",
+        "run_serializable::<bool, _>(",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     assert!(revoke.contains("users::is_deleted.eq(true)"));
     assert!(revoke.contains("diesel::delete(user_groups::table"));
     assert!(revoke.contains("check_last_active_superuser("));
@@ -372,4 +671,122 @@ fn sealed_steps_are_settled_by_the_digest_they_were_allowed_under() {
             "access {verb} must go through the settle engine"
         );
     }
+}
+
+const WEB_TOOL_DRIFT: &str = include_str!("../../vauban-web/src/services/mcp_tool_drift.rs");
+const WEB_CONTEST: &str = include_str!("../../vauban-web/src/services/access_contestation.rs");
+const WEB_RECHECK: &str = include_str!("../../vauban-web/src/services/mcp_recheck.rs");
+const WEB_IDENTITY_KEY: &str = include_str!("../../vauban-web/src/services/mcp_identity_key.rs");
+const WEB_HITL: &str = include_str!("../../vauban-web/src/handlers/web/mcp_hitl.rs");
+
+/// `first` appears in `src`, and before `then` (which appears too).
+fn comes_before(name: &str, src: &str, first: &str, then: &str) {
+    let a = src
+        .find(first)
+        .unwrap_or_else(|| panic!("{name}: no `{first}`"));
+    let b = src
+        .find(then)
+        .unwrap_or_else(|| panic!("{name}: no `{then}`"));
+    assert!(a < b, "{name}: `{first}` must come before `{then}`");
+}
+
+/// An MCP action is audited through the confirmed path before it is
+/// written (MCP Arch §13, "audited first"): the drift quarantine, every
+/// contestation step, a recheck cut's decision, a legacy key's sealing,
+/// a supervisor's HITL decision (web, then proxy) and a resume. None of
+/// them uses the fire-and-forget emit, and none discards the verdict.
+#[test]
+fn mcp_actions_are_audited_before_they_are_written() {
+    let drift = body(
+        prod(WEB_TOOL_DRIFT),
+        "pub async fn handle_drift(",
+        "\npub const UNVERIFIABLE_CHANGE_TOOL",
+    );
+    comes_before("drift", drift, "emit_audit_critical(", "diesel::update(");
+    assert!(!drift.contains("emit_audit("), "drift: fire-and-forget");
+
+    let contest = prod(WEB_CONTEST);
+    assert!(!contest.contains("let _ = emit_audit_critical"));
+    assert!(!contest.contains("services::emit_audit("));
+    for (name, start, end, gate, write) in [
+        (
+            "open",
+            "pub async fn open_contestation(",
+            "\npub const CONTESTATION_AUDIT_REFUSED",
+            "emit_audit_critical(state, event(true))",
+            "diesel::insert_into(",
+        ),
+        (
+            "claim",
+            "pub async fn claim_contestation(",
+            "\npub async fn uphold_contestation(",
+            "audit_claim_change(state, &row, \"claimed\"",
+            "diesel::update(",
+        ),
+        (
+            "decide",
+            "\nasync fn resolve(",
+            "\npub fn resolved_audit_details(",
+            "emit_audit_critical(state, resolved_event(true))",
+            "diesel::update(",
+        ),
+        (
+            "release",
+            "pub async fn release_expired_claims(",
+            "\npub async fn take_over_contestation(",
+            "audit_claim_change(state, &row, \"expired\"",
+            "diesel::update(",
+        ),
+        (
+            "take over",
+            "pub async fn take_over_contestation(",
+            "\npub async fn load_session_by_uuid(",
+            "\"taken_over\"",
+            "diesel::update(",
+        ),
+        (
+            "restore",
+            "\nasync fn restore_groups(",
+            "\npub const RESTORE_ACTION",
+            "emit_audit_critical(state, event(true))",
+            ".add_group_member(",
+        ),
+    ] {
+        comes_before(name, body(contest, start, end), gate, write);
+    }
+
+    let cut = body(
+        prod(WEB_RECHECK),
+        "pub(crate) async fn terminate_mcp_with_actor(",
+        "\npub const UNDECIDED_CUT_ACTORS",
+    );
+    comes_before("cut", cut, "announce_cut_decision(", "diesel::update(open)");
+    assert!(!cut.contains("emit_mcp_access_decision"));
+    let deferred = body(
+        prod(WEB_RECHECK),
+        "pub async fn decide_undecided_cuts(",
+        "\npub fn spawn_recheck(",
+    );
+    comes_before(
+        "deferred",
+        deferred,
+        "announce_cut_decision(",
+        "diesel::update(",
+    );
+
+    let seal = body(
+        prod(WEB_IDENTITY_KEY),
+        "pub async fn seal_missing_identity_key(",
+        "\npub const SEAL_ACTION",
+    );
+    comes_before("seal", seal, "emit_audit_critical(", "diesel::update(");
+    assert!(!seal.contains("services::emit_audit("));
+
+    let web_hitl = body(
+        prod(WEB_HITL),
+        "async fn decide_web(",
+        "\nfn sanitize_story_field(",
+    );
+    comes_before("hitl web", web_hitl, "audit_hitl_decision(", "hitl_decide(");
+
 }

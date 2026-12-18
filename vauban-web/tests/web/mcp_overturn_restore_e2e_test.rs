@@ -565,7 +565,8 @@ async fn removal_races_a_tool_cut(app: &TestApp, removal_first: bool) {
 }
 
 /// The restore of a group fails (a database error on the membership
-/// write): nothing is audited for it, the contestation stays overturned
+/// write): its line, sent first, is corrected
+/// (`contestation_restore_not_applied`), the contestation stays overturned
 /// with `restore_applied_at` empty, the outcome names the group, and the
 /// page marks the restore as not applied.
 #[tokio::test]
@@ -615,12 +616,27 @@ async fn an_overturn_whose_group_restore_fails_is_marked() {
         .expect("the decision is audited");
     assert_eq!(decided["status"], "overturned");
     assert_eq!(decided["restore_group_ids"], serde_json::json!([group_id]));
-    assert!(
-        !lines
-            .iter()
-            .any(|(t, _)| *t == AuditEventType::GroupMemberAdded),
-        "no restore line for a group not given back"
+    let restore: Vec<serde_json::Value> = lines
+        .iter()
+        .filter(|(t, _)| *t == AuditEventType::GroupMemberAdded)
+        .map(|(_, d)| serde_json::from_str(d).unwrap())
+        .collect();
+    assert_eq!(restore.len(), 2, "announced, then corrected: {restore:?}");
+    assert_eq!(
+        (restore[0]["action"].clone(), restore[0]["applied"].clone()),
+        (
+            serde_json::json!("contestation_restore"),
+            serde_json::json!(true)
+        )
     );
+    assert_eq!(
+        (restore[1]["action"].clone(), restore[1]["applied"].clone()),
+        (
+            serde_json::json!("contestation_restore_not_applied"),
+            serde_json::json!(false)
+        )
+    );
+    assert_eq!(restore[1]["group_id"], group_id);
     assert!(outcome.restored.is_empty());
     assert_eq!(outcome.not_restored.len(), 1);
     assert!(!member_of(app, subject, group_id).await);
@@ -883,5 +899,61 @@ async fn an_overturn_whose_restore_fails_names_the_group_in_its_flash() {
         .await
         .unwrap();
     assert_eq!(status, "overturned");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A group the audit refuses to log as given back is not given back: no
+/// membership write is attempted, the outcome names it, and the overturn
+/// itself (confirmed) stands with `restore_applied_at` empty.
+#[tokio::test]
+#[serial]
+async fn attack_a_group_restore_the_audit_refuses_is_not_given_back() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let mut state = app.app_state.clone();
+    let audit = fake_audit_deciding(&mut state, |t, _| *t != AuditEventType::GroupMemberAdded);
+    let author = create_admin_user(&mut conn, &app.auth_service, &unique_name("ovr_ref_a")).await;
+    let (c, subject) =
+        crate::web::mcp_contestation_claims_e2e_test::contested(app, &mut conn, author.user.id)
+            .await;
+    let group =
+        crate::fixtures::create_test_vauban_group(&mut conn, &unique_name("ovr-ref-g")).await;
+    let group_id: i32 = vauban_groups::table
+        .filter(vauban_groups::uuid.eq(group))
+        .select(vauban_groups::id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(c.session_uuid)))
+        .set((
+            proxy_sessions::decision_source_group_id.eq(Some(group_id)),
+            proxy_sessions::decision_source_group_ids.eq(Some(serde_json::json!([group_id]))),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let reviewer = create_admin_user(&mut conn, &app.auth_service, &unique_name("ovr_ref_r")).await;
+    let outcome = svc::overturn_contestation(&state, c.uuid, reviewer.user.id, "justified")
+        .await
+        .unwrap();
+    assert!(outcome.restored.is_empty());
+    assert_eq!(outcome.not_restored.len(), 1);
+    assert!(!member_of(app, subject, group_id).await, "nothing written");
+    let restore: Vec<String> = audit
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| *t == AuditEventType::GroupMemberAdded)
+        .map(|(_, d)| d.clone())
+        .collect();
+    assert_eq!(restore.len(), 1, "asked once, refused: {restore:?}");
+    assert!(restore[0].contains("\"applied\":true"));
+    let applied: Option<chrono::DateTime<chrono::Utc>> = access_contestations::table
+        .filter(access_contestations::id.eq(c.id))
+        .select(access_contestations::restore_applied_at)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(applied.is_none());
     test_db::cleanup(&mut conn).await;
 }

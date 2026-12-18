@@ -77,6 +77,63 @@ pub async fn resume_mcp_session(
     Ok(updated)
 }
 
+/// `event` of the supervisor's HITL decision, audited by web before it is
+/// sent to the proxy (which applies it and records `mcp_hitl_decided`).
+pub const HITL_DECISION_REQUESTED_EVENT: &str = "mcp_hitl_decision_requested";
+/// `event` of the line correcting a decision audited but never sent.
+pub const HITL_DECISION_NOT_APPLIED_EVENT: &str = "mcp_hitl_decision_requested_not_applied";
+
+/// The audited details of a supervisor's HITL decision (`reason` on the
+/// correcting line of one that was not sent).
+#[must_use]
+pub fn hitl_decision_audit_details(
+    session_id: &str,
+    pending_id: &str,
+    tool: &str,
+    decision: &str,
+    actor_user_id: &str,
+    not_applied: Option<&str>,
+) -> serde_json::Value {
+    let mut details = serde_json::json!({
+        "event": HITL_DECISION_REQUESTED_EVENT,
+        "session_id": session_id,
+        "pending_id": pending_id,
+        "tool": tool,
+        "decision": decision,
+        "actor_user_id": actor_user_id,
+    });
+    if let Some(reason) = not_applied {
+        details["event"] = HITL_DECISION_NOT_APPLIED_EVENT.into();
+        details["reason"] = reason.into();
+    }
+    details
+}
+
+/// Send a supervisor's HITL decision line through the confirmed audit
+/// path; `Err` when the audit did not confirm it.
+pub async fn audit_hitl_decision(
+    state: &AppState,
+    details: &serde_json::Value,
+) -> Result<(), String> {
+    let event = crate::ipc::AuditEvent::new(
+        shared::messages::AuditEventType::McpHitlDecided,
+        details.to_string(),
+    )
+    .user(
+        details["actor_user_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    )
+    .session(
+        details["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    );
+    crate::services::emit_audit_critical(state, event).await
+}
+
 /// Forward HITL approve|deny to the proxy.
 pub fn hitl_decide(
     proxy: &Arc<ProxyMcpClient>,
@@ -222,6 +279,24 @@ async fn notify_mcp_session_state(state: &AppState, status: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// Wire: a supervisor's HITL decision line and its correction, as an
+    /// auditor reads them; literals frozen.
+    #[test]
+    fn hitl_decision_lines_keep_their_wire_shape() {
+        use super::hitl_decision_audit_details as d;
+        assert_eq!(
+            d("s", "p", "t", "approve", "u", None),
+            serde_json::json!({"event": "mcp_hitl_decision_requested", "session_id": "s",
+                "pending_id": "p", "tool": "t", "decision": "approve", "actor_user_id": "u"})
+        );
+        assert_eq!(
+            d("s", "p", "t", "deny", "u", Some("proxy_unreachable")),
+            serde_json::json!({"event": "mcp_hitl_decision_requested_not_applied",
+                "session_id": "s", "pending_id": "p", "tool": "t", "decision": "deny",
+                "actor_user_id": "u", "reason": "proxy_unreachable"})
+        );
+    }
+
     /// Every signal sent to the MCP supervisors' channel has a page that
     /// listens for it: none is sent for nothing.
     #[test]

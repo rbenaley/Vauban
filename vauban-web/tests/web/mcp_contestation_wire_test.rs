@@ -14,7 +14,14 @@ use crate::fixtures::{create_admin_user, unique_name};
 use crate::web::mcp_contestation_claims_e2e_test::contested;
 
 /// Every `change` value the service sends, frozen.
-const FROZEN: [&str; 2] = ["taken_over", "expired"];
+const FROZEN: [&str; 6] = [
+    "claimed",
+    "claimed_not_applied",
+    "taken_over",
+    "take_over_not_applied",
+    "expired",
+    "expired_not_applied",
+];
 
 /// The `change` literals passed to the claim-change audit helper in the
 /// service source.
@@ -59,8 +66,8 @@ fn changes(log: &crate::common::AuditLog) -> Vec<String> {
         .collect()
 }
 
-/// As the audit service receives them: a take-over is `taken_over`, a
-/// claim released after 24 h `expired` (a first claim changes no hands).
+/// As the audit service receives them: a first claim is `claimed`, a
+/// take-over `taken_over`, a claim released after 24 h `expired`.
 #[tokio::test]
 #[serial]
 async fn claim_take_over_and_expiry_send_their_frozen_change() {
@@ -76,14 +83,14 @@ async fn claim_take_over_and_expiry_send_their_frozen_change() {
     svc::claim_contestation(&state, row.uuid, reviewer.user.id)
         .await
         .unwrap();
-    assert!(changes(&log).is_empty());
+    assert_eq!(changes(&log), vec!["claimed"]);
     svc::take_over_contestation(&state, row.uuid, admin.user.id)
         .await
         .unwrap();
-    assert_eq!(changes(&log), vec!["taken_over"]);
+    assert_eq!(changes(&log), vec!["claimed", "taken_over"]);
     let later = chrono::Utc::now() + chrono::Duration::hours(svc::CLAIM_TIMEOUT_HOURS + 1);
     let released = svc::release_expired_claims(&state, later).await.unwrap();
     assert!(released.iter().any(|r| r.uuid == row.uuid));
-    assert_eq!(changes(&log), vec!["taken_over", "expired"]);
+    assert_eq!(changes(&log), vec!["claimed", "taken_over", "expired"]);
     test_db::cleanup(&mut conn).await;
 }
