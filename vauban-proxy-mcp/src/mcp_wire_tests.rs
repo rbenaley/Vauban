@@ -221,8 +221,10 @@ async fn session_jsonl_and_meta_fields_are_frozen() {
             "total_events",
             "duration_ms",
             "partial",
+            "refused_events",
         ])
     );
+    assert_eq!(meta["refused_events"], 0);
     assert_eq!(meta["equivalence_verified"], true);
 }
 
@@ -258,6 +260,68 @@ async fn closing_reasons_and_sentences_are_frozen() {
         assert_eq!(out["error"]["message"], sentence, "{out}");
         assert_eq!(out["error"]["data"]["reason"], code, "{out}");
     }
+}
+
+/// What an agent reads when its visit's recording reached the cap, the
+/// reason web stores, and the fields the end line, `meta.json` and the
+/// WORM seal carry for auditors.
+#[tokio::test]
+async fn recording_limit_reason_and_fields_are_frozen() {
+    assert_eq!(
+        crate::mcp_recording::DEFAULT_MAX_RECORDING_BYTES,
+        268_435_456
+    );
+    let mut e = E2e::start_capped(Mode::default(), |_| {}, 2048).await;
+    let mut calls = 0;
+    let out = loop {
+        let (status, out) = e.call("echo", json!({"msg": "z".repeat(512)})).await;
+        if status == axum::http::StatusCode::UNAUTHORIZED {
+            break out;
+        }
+        calls += 1;
+        assert!(calls < 32, "the cap never ended the visit");
+    };
+    let sentence = "Session closed because its recording reached the size limit. Open a new session to continue.";
+    for out in [out, e.call("echo", json!({"msg": "z"})).await.1] {
+        assert_eq!(out["error"]["code"], -32004, "{out}");
+        assert_eq!(out["error"]["data"]["reason"], "recording_limit", "{out}");
+        assert_eq!(out["error"]["message"], sentence, "{out}");
+    }
+    let mut reason = None;
+    while let Ok(m) = e.web_rx.try_recv() {
+        if let Message::McpSessionStateNotify {
+            status, reason: r, ..
+        } = m
+        {
+            assert_eq!(status, "terminated");
+            reason = Some(r);
+        }
+    }
+    assert_eq!(reason.as_deref(), Some("recording_limit"));
+    let rel = crate::mcp_recording::compute_meta_relative_path(&e.sid, e.open_unix);
+    let mut meta = Value::Null;
+    for _ in 0..500 {
+        if let Ok(raw) = std::fs::read(e.dir.join(&rel)) {
+            meta = serde_json::from_slice(&raw).unwrap();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(meta["partial"], true, "{meta}");
+    assert!(meta["refused_events"].as_u64().unwrap() >= 1, "{meta}");
+    let end = e.jsonl().pop().unwrap();
+    assert_eq!(
+        keys(&end),
+        set(&[
+            "ts",
+            "session_id",
+            "event",
+            "reason",
+            "partial",
+            "refused_events"
+        ])
+    );
+    assert_eq!(end["reason"], "recording_limit");
 }
 
 /// What an agent reads before `initialize`, what web reads when it sent an
