@@ -38,6 +38,10 @@ stays false.
 3. Pass: the JSON contains `session_id`, `url`, and a `bearer` that starts with `vbw_`. `POST /api/v1/sessions` with the same asset does not return a `vbw_`.
 4. `POST /mcp` on the proxy with `Authorization: Bearer <vbw_>` and a JSON-RPC `initialize`. Pass: the proxy answers, and a call outside the frozen allow-list is refused before the upstream (`-32001` or `-32033`).
 5. `POST /health` and `POST /session` on the proxy are 404.
+6. The ticket is never cached. Repeat step 2 with `curl -i`. Pass: the
+   answer has `Cache-Control: no-store`. In a browser, Connect to the
+   asset with the developer tools open (Network). Pass: the response
+   that shows the `vbw_` ticket has `Cache-Control: no-store`.
 
 ## B -- HITL by a second human
 

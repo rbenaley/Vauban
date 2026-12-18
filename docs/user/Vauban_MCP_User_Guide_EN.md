@@ -56,6 +56,7 @@ sequenceDiagram
 
 - `vbn_` never talks to the proxy.
 - `vbw_` is accepted on `/mcp` only; it cannot open a hop 1.
+- The page that shows the `vbw_` ticket after Connect, and the hop 1 answer that carries it, are sent with `Cache-Control: no-store`: no browser or proxy keeps a copy.
 - A fake key or fake ticket is refused. Nothing opens upstream.
 - The visit (`vbw_`) is not one network connection. If the MCP server closes the connection (long HITL wait, MCP server restart), Vauban opens a **new connection** for the same ticket and retries **once**. That is not a new Connect. You only need a new hop 1 if the session itself is dead (`-32003` / `-32004`) or recording cannot be written.
 
