@@ -7595,7 +7595,9 @@ mod gwt_tests {
     /// access never confirms the settle (it answers an error every time):
     /// the local copy does not give the step back on its own, the mission
     /// is interrupted and the step never runs again.
-    #[tokio::test(start_paused = true)]
+    // Real time: with a paused clock the runtime, idle while the stub
+    // thread reads, could time every try out before the stub saw it.
+    #[tokio::test]
     async fn attack_a_settle_access_never_confirms_interrupts_the_mission() {
         let mut state = test_state();
         let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -7631,12 +7633,11 @@ mod gwt_tests {
             .await,
             "reported as interrupted"
         );
-        // Asked at least once: under load a try can time out before the
-        // stub reads it, and the retries themselves are pinned in shared
-        // (`a_settle_is_retried_until_access_takes_it`).
-        assert!(
-            tries.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-            "access was asked"
+        // Asked three times (`SETTLE_ATTEMPTS`), then given up.
+        assert_eq!(
+            tries.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "access was asked every time"
         );
         let live = state.inner.lock().unwrap().sessions["s-lost"]
             .mandate
