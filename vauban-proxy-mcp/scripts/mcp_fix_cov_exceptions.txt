@@ -185,7 +185,7 @@ vauban-proxy-mcp/src/main.rs:~reason = %refusal.detail(),
 # battle_a_cut_whose_result_the_audit_refuses_still_ends_the_call (its
 # error! line is hit), but llvm-cov counts the closing brace of the
 # `if method == "tools/call"` after that error! macro as never hit.
-vauban-proxy-mcp/src/main.rs:3075
+vauban-proxy-mcp/src/main.rs:3080
 
 # Per-caller lists: llvm-cov marks the closing brace of the
 # `if fresh` around an info! whose fields are evaluated only when INFO is
@@ -279,7 +279,24 @@ vauban-supervisor/src/admin.rs:590  # closing brace of cmd_migrate_mcp_secrets (
 vauban-proxy-mcp/src/main.rs:~crate::fd_passing::stash_pending(
 vauban-proxy-mcp/src/main.rs:~&fp.pending,
 vauban-proxy-mcp/src/main.rs:~crate::fd_passing::PENDING_FD_TTL,
-vauban-proxy-mcp/src/main.rs:4613  # `session_id,` argument of stash_pending (same reason)
-vauban-proxy-mcp/src/main.rs:4614  # `fd,` argument of stash_pending (same reason)
-vauban-proxy-mcp/src/main.rs:4616  # `)` closing the stash_pending call (same reason)
-vauban-proxy-mcp/src/main.rs:4617  # `.await;` of the stash_pending call (same reason)
+vauban-proxy-mcp/src/main.rs:4618  # `session_id,` argument of stash_pending (same reason)
+vauban-proxy-mcp/src/main.rs:4619  # `fd,` argument of stash_pending (same reason)
+vauban-proxy-mcp/src/main.rs:4621  # `)` closing the stash_pending call (same reason)
+vauban-proxy-mcp/src/main.rs:4622  # `.await;` of the stash_pending call (same reason)
+
+# MCP tunnel socket: a send that fails or exceeds 10 s needs a client
+# whose TCP window stays at zero; the clean path is tested
+# (e2e_mcp_tunnel_bytes_from_the_leaf_reach_the_client) and so is the
+# web-side back-pressure (a_full_queue_closes_the_tunnel).
+vauban-web/src/handlers/websocket.rs:2972
+vauban-web/src/handlers/websocket.rs:2973
+vauban-web/src/handlers/websocket.rs:2977
+vauban-web/src/handlers/websocket.rs:2978
+# The tunnel socket's ping arm (now bounded by the same 10 s deadline)
+# loses the select race to the socket and the leaf in short tests; a
+# failed ping needs the same zero-window client as above.
+vauban-web/src/handlers/websocket.rs:2989
+# The pipe closing between try_send (full) and the first poll of the
+# queued send: a race no test can time; the closed write and flush are
+# tested (a_pipe_closed_with_a_chunk_waiting_fails_cleanly).
+vauban-proxy-mcp/src/tunnel.rs:~Poll::Ready(false) => Poll::Ready(Err(broken())),

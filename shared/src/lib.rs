@@ -18,6 +18,7 @@
 )]
 
 pub mod config_dir;
+pub mod ip_bucket;
 pub mod ipc;
 /// Recursive JSON redaction for MCP audit / session recordings.
 #[cfg(feature = "json-redact")]

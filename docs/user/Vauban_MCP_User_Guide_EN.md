@@ -270,6 +270,8 @@ Point the assistant at that command as a stdio MCP server. The first connection 
 
 `--url` must be `https://`. The pin is stored per origin (host and port, case-insensitive); a hop-1 answer that names another host or port is refused. A pin store from an older shim (one line per bare host) is migrated on first use: the same pin moves to `host:port` and the shim logs `migrated legacy MCP tunnel pin`; a different pin is refused and the old line is kept.
 
+A tunnel stays open while the agent sends requests with a valid ticket. It closes after 5 minutes without one, after three requests in a row answered without a valid ticket (a wrong or expired ticket, a body that is not JSON, a request whose body does not arrive within 10 seconds), and at the latest when the visit could end. A client that stops reading its socket loses the tunnel. The shim opens a new tunnel when it needs one. A browser cannot open a tunnel (403).
+
 A bastion whose certificate comes from a private CA needs that CA: add `--ca-file <ca.pem>`. With Claude Code, register the shim once (the key stays in its file):
 
 ```text

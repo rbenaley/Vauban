@@ -555,16 +555,19 @@ async fn attack_idle_tunnels_do_not_exhaust_slots() {
     let mut streams = Vec::new();
     for _ in 0..4 {
         let id = data.reserve_tunnel_id();
-        streams.push(
+        streams.push((
+            id,
             data.open_tunnel(id, "198.51.100.30".into(), limits)
                 .unwrap(),
-        );
+        ));
     }
-    for mut rx in streams {
+    for (id, mut rx) in streams {
         let end = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("leaf close reaches web");
         assert!(end.is_none());
+        // What the socket task does when its stream ends.
+        data.close_tunnel(id, "server_close");
     }
     assert_eq!(data.tunnel_count(), 0);
     let router = mcp_bare_router(&state).with_state(state);
@@ -862,4 +865,96 @@ async fn battle_oversize_frames_and_relays_share_the_pipe() {
     for pusher in pushers {
         drop(pusher.await.unwrap());
     }
+}
+
+/// A browser always sends `Origin` on a WebSocket upgrade; the shim never
+/// does. An upgrade carrying it is refused before any tunnel opens, so a
+/// web page cannot drive a tunnel from a victim's browser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attack_mcp_tunnel_upgrade_from_a_browser_is_refused() {
+    use std::net::SocketAddr;
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    let leaf = attach_leaf(&mut state);
+    let opens = Arc::clone(&leaf.tunnel_opens);
+    spawn_leaf(leaf);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = mcp_bare_router(&state)
+        .with_state(state)
+        .into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, service).await;
+    });
+    let mut req = format!("ws://{addr}/mcp/tunnel")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    match tokio_tungstenite::connect_async(req).await {
+        Err(WsError::Http(resp)) => assert_eq!(resp.status().as_u16(), 403),
+        Err(other) => panic!("unexpected error {other}"),
+        Ok(_) => panic!("a browser upgrade must be refused"),
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*opens.lock().unwrap(), 0, "no tunnel reached the leaf");
+
+    let (_ws, resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/mcp/tunnel"))
+        .await
+        .expect("the shim (no Origin) still connects");
+    assert_eq!(resp.status().as_u16(), 101);
+}
+
+/// Bytes the leaf sends for a tunnel reach the client over a real socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_mcp_tunnel_bytes_from_the_leaf_reach_the_client() {
+    use futures_util::StreamExt;
+    use std::net::SocketAddr;
+
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    let leaf = attach_leaf(&mut state);
+    let peer = leaf.peer;
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match peer.try_recv() {
+                Ok(Message::McpTunnelOpen { tunnel_id, .. }) => {
+                    let _ = peer.send(&Message::McpTunnelData {
+                        tunnel_id,
+                        data: b"hello from the leaf".to_vec(),
+                    });
+                }
+                Ok(_) => {}
+                Err(e) if would_block(&e) => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => break,
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = mcp_bare_router(&state)
+        .with_state(state)
+        .into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, service).await;
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/mcp/tunnel"))
+        .await
+        .unwrap();
+    // The socket pings first; the leaf's bytes come as a binary frame.
+    let got = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let m = ws.next().await.unwrap().unwrap();
+            if m.is_binary() {
+                return m;
+            }
+        }
+    })
+    .await
+    .expect("bytes arrive");
+    assert_eq!(got.into_data().as_ref(), b"hello from the leaf");
 }

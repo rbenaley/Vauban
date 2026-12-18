@@ -2869,6 +2869,13 @@ pub async fn mcp_tunnel_ws(
     headers: axum::http::HeaderMap,
     client_addr: crate::middleware::client_addr::ClientAddr,
 ) -> Response {
+    // A browser always sends `Origin` on a WebSocket upgrade; the
+    // `vauban-mcp` shim never does. A web page cannot drive a tunnel from a
+    // victim's browser (behind the IP allow-list).
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        warn!("MCP tunnel upgrade refused: browser Origin header");
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(data) = state.proxy_mcp.as_ref().and_then(|proxy| proxy.data()) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -2886,6 +2893,9 @@ pub async fn mcp_tunnel_ws(
         .max_frame_size(chunk)
         .on_upgrade(move |socket| handle_mcp_tunnel_socket(socket, tunnel, channel))
 }
+
+/// Longest wait for the client to take one frame of a tunnel.
+const MCP_TUNNEL_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct McpTunnelCtx {
     data: Arc<crate::ipc::proxy_mcp_data::ProxyMcpDataClient>,
@@ -2949,9 +2959,24 @@ async fn handle_mcp_tunnel_socket(socket: WebSocket, tunnel: McpTunnelCtx, chann
             chunk = inbound.recv() => {
                 match chunk {
                     Some(bytes) => {
-                        if sender.send(Message::Binary(bytes.into())).await.is_err() {
-                            close_cause = "send_fail";
-                            break;
+                        // A client that stops reading (zero TCP window) is
+                        // dropped instead of blocking this task forever.
+                        match tokio::time::timeout(
+                            MCP_TUNNEL_SEND_TIMEOUT,
+                            sender.send(Message::Binary(bytes.into())),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                close_cause = "send_fail";
+                                break;
+                            }
+                            Err(_) => {
+                                // A client that stops reading counts as a failed send.
+                                close_cause = "send_fail";
+                                break;
+                            }
                         }
                     }
                     None => {
@@ -2961,7 +2986,14 @@ async fn handle_mcp_tunnel_socket(socket: WebSocket, tunnel: McpTunnelCtx, chann
                 }
             }
             _ = ping_interval.tick() => {
-                if sender.send(Message::Ping(vec![].into())).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(
+                        MCP_TUNNEL_SEND_TIMEOUT,
+                        sender.send(Message::Ping(vec![].into())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     warn!(channel = %channel_label, "Ping send failed");
                     close_cause = "ping_fail";
                     break;

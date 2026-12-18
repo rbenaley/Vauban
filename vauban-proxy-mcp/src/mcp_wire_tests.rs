@@ -1451,3 +1451,30 @@ async fn the_coalesced_poll_and_replay_counts_are_frozen() {
         )]
     );
 }
+
+/// Why a tunnel closed, as `McpTunnelClose.reason` carries it to web
+/// (which discards it) and the leaf's log reads it; how many refusals in
+/// a row close it; and the bounds an operator reads in the limits table.
+#[test]
+fn tunnel_close_reasons_and_bounds_are_frozen() {
+    use std::time::Duration;
+    assert_eq!(crate::tunnel::TUNNEL_CLOSED_UNAUTHORIZED, "unauthorized");
+    assert_eq!(crate::tunnel::TUNNEL_CLOSED_DONE, "done");
+    assert_eq!(crate::tunnel::TUNNEL_CLOSED_IDLE, "idle");
+    assert_eq!(crate::tunnel::TUNNEL_CLOSED_MAX_LIFE, "max_life");
+    assert_eq!(crate::tunnel::TUNNEL_UNAUTHORIZED_LIMIT, 3);
+    assert_eq!(
+        crate::tunnel::TUNNEL_HEADER_READ_TIMEOUT,
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        crate::tunnel::TUNNEL_BODY_READ_TIMEOUT,
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        crate::tunnel::DEFAULT_TUNNEL_MAX_LIFE,
+        Duration::from_secs(28_800)
+    );
+    assert_eq!(crate::tunnel::TUNNEL_OUTBOUND_QUEUE, 32);
+    assert_eq!(crate::data_pipe::TUNNEL_OUTBOUND_CREDIT_BYTES, 524_288);
+}
