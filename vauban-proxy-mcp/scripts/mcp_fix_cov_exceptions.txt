@@ -191,7 +191,7 @@ vauban-proxy-mcp/src/main.rs:3044
 # `if fresh` around an info! whose fields are evaluated only when INFO is
 # enabled for the proxy, which `cargo test` does not install. The path is
 # tested (a_tool_one_caller_cannot_see_stays_with_the_others).
-vauban-proxy-mcp/src/server_compare.rs:467
+vauban-proxy-mcp/src/server_compare.rs:480
 
 # Production main starts the drift mail sweep; tests start it themselves
 # (the_sweep_sends_a_mail_left_due_at_start).
@@ -279,7 +279,7 @@ vauban-supervisor/src/admin.rs:590  # closing brace of cmd_migrate_mcp_secrets (
 vauban-proxy-mcp/src/main.rs:~crate::fd_passing::stash_pending(
 vauban-proxy-mcp/src/main.rs:~&fp.pending,
 vauban-proxy-mcp/src/main.rs:~crate::fd_passing::PENDING_FD_TTL,
-vauban-proxy-mcp/src/main.rs:4585  # `session_id,` argument of stash_pending (same reason)
-vauban-proxy-mcp/src/main.rs:4586  # `fd,` argument of stash_pending (same reason)
-vauban-proxy-mcp/src/main.rs:4588  # `)` closing the stash_pending call (same reason)
-vauban-proxy-mcp/src/main.rs:4589  # `.await;` of the stash_pending call (same reason)
+vauban-proxy-mcp/src/main.rs:4583  # `session_id,` argument of stash_pending (same reason)
+vauban-proxy-mcp/src/main.rs:4584  # `fd,` argument of stash_pending (same reason)
+vauban-proxy-mcp/src/main.rs:4586  # `)` closing the stash_pending call (same reason)
+vauban-proxy-mcp/src/main.rs:4587  # `.await;` of the stash_pending call (same reason)

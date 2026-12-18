@@ -3008,7 +3008,7 @@ async fn handle_mcp(
     let (status, payload) = if sess.upstream_stream.is_some() {
         step.sending();
         let rc = recheck.as_ref();
-        match post_json_on_brokered_fd(&state, &sess, &method, &upstream_body, rc).await {
+        match post_json_on_brokered_fd(&state, &sess, &method, &upstream_body, rc, None).await {
             Ok(v) => v,
             Err(UpstreamError::Cut(why)) => {
                 // Ended, paused or refused while waiting its turn: nothing
@@ -3516,6 +3516,7 @@ async fn post_json_on_brokered_fd(
     method: &str,
     body: &Value,
     recheck: Option<&relay_recheck::CallRecheck<'_>>,
+    turn: Option<Duration>,
 ) -> Result<(u16, Value), UpstreamError> {
     let stream = sess
         .upstream_stream
@@ -3524,13 +3525,10 @@ async fn post_json_on_brokered_fd(
     let bearer = sess.upstream_bearer.as_deref().map(|b| b.as_str());
     let identity = sess.identity.as_deref();
     let timeout = state.upstream_timeouts.for_method(method);
-    // Only the comparison posts `tools/list` here: it waits a short turn
-    // behind an agent's call, then reads through another visit or later.
-    let turn = if method == "tools/list" {
-        state.compare_deadline / 4
-    } else {
-        timeout
-    };
+    // The comparison waits a short turn behind an agent's call, then reads
+    // through another visit or later (`UpstreamError::Busy`); an agent's
+    // request waits as long as it may run.
+    let turn = turn.unwrap_or(timeout);
     // Once it holds the connection, a call is checked again against the
     // visit as it is now (`relay_recheck`).
     let live = || {
@@ -6370,7 +6368,7 @@ mod gwt_tests {
         let mut sess = base_session("s-rb-ok");
         sess.upstream_stream = Some(wrap_plain(tcp).await);
         insert_session(&state, sess.clone_snapshot());
-        let (status, v) = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None)
+        let (status, v) = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None, None)
             .await
             .expect("live FD");
         assert_eq!(status, 200);
@@ -6410,7 +6408,7 @@ mod gwt_tests {
         insert_session(&state, sess.clone_snapshot());
 
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-        let (status, v) = post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None)
+        let (status, v) = post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None, None)
             .await
             .expect("rebroker retry");
         assert_eq!(status, 200);
@@ -6461,7 +6459,7 @@ mod gwt_tests {
         sess.upstream_host = "127.0.0.1".into();
         sess.upstream_port = 19001;
         insert_session(&state, sess.clone_snapshot());
-        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None)
+        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("rebroker not wired"), "{err:#}");
@@ -6471,7 +6469,7 @@ mod gwt_tests {
     async fn gwt_mcp_rebroker_e2e_no_stream() {
         let state = test_state();
         let sess = base_session("s-rb-none");
-        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None)
+        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no brokered upstream stream"));
@@ -6484,7 +6482,7 @@ mod gwt_tests {
         let mut sess = base_session("s-rb-json");
         sess.upstream_stream = Some(wrap_plain(tcp).await);
         insert_session(&state, sess.clone_snapshot());
-        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None)
+        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None, None)
             .await
             .unwrap_err();
         assert!(
