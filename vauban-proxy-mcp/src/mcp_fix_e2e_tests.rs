@@ -828,6 +828,37 @@ async fn e2e_identity_not_forwarded_by_default() {
     }
 }
 
+/// The asset's upstream secret (set on the asset form, opened from the
+/// vault at open) goes upstream on every request of a visit, without
+/// identity forwarding too: the initialize, the tools/call and the
+/// comparison's tools/list. (The Discover's own tools/list:
+/// `e2e_a_discovery_with_a_bearer_sealed_for_the_asset_lists_the_tools`.)
+#[tokio::test]
+async fn e2e_upstream_secret_reaches_every_request_of_a_visit() {
+    let e = E2e::start(Mode::default()).await;
+    e.rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    let (st, out) = e.call("echo", json!({"msg": "hi"})).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    compare_now(&e).await;
+    let rx = e.up.received();
+    let methods: Vec<&str> = rx
+        .iter()
+        .filter_map(|r| r.body["method"].as_str())
+        .collect();
+    for want in ["initialize", "tools/call", "tools/list"] {
+        assert!(methods.contains(&want), "{want} not sent: {methods:?}");
+    }
+    for r in &rx {
+        assert_eq!(
+            r.headers.get("authorization").map(String::as_str),
+            Some("Bearer upstream-secret"),
+            "{}",
+            r.body
+        );
+    }
+}
+
 /// An agent cannot name itself: identity headers on its own request never
 /// reach the upstream, which sees the visit's caller or nothing.
 #[tokio::test]
