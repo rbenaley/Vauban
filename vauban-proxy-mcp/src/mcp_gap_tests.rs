@@ -471,7 +471,7 @@ async fn send_held_open(e: &E2e, sid: &str) -> (WebSide, Arc<std::sync::atomic::
     let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let fd = std::os::fd::OwnedFd::from(e.up.tcp().await.into_std().unwrap());
-    pending.lock().await.insert(sid.to_string(), fd);
+    pending.lock().await.insert(sid.to_string(), fd.into());
     let side = WebSide::start(
         &e.state,
         Some(held_access_guard(released.clone())),

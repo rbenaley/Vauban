@@ -117,7 +117,7 @@ async fn deliver(
     let sid = session_id.clone();
     let fd = std::os::fd::OwnedFd::from(up.tcp().await.into_std().unwrap());
     let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    pending.lock().await.insert(sid.clone(), fd);
+    pending.lock().await.insert(sid.clone(), fd.into());
     let reply = handle_mcp_session_open(
         state,
         Some(granting_access_guard()),
@@ -309,7 +309,7 @@ async fn battle_opens_racing_the_reseal_fail_closed_until_it_lands() {
         let (state, vault, barrier) = (state.clone(), Arc::clone(&vault), Arc::clone(&barrier));
         tasks.push(tokio::spawn(async move {
             let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-            pending.lock().await.insert(sid.clone(), fd);
+            pending.lock().await.insert(sid.clone(), fd.into());
             barrier.wait().await;
             let reply = handle_mcp_session_open(
                 &state,
@@ -432,7 +432,7 @@ async fn discover_through_web(
     let port = up.addr.port();
     let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let fd = std::os::fd::OwnedFd::from(up.tcp().await.into_std().unwrap());
-    pending.lock().await.insert(sid.into(), fd);
+    pending.lock().await.insert(sid.into(), fd.into());
     let (replies, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let ctx = WebIpc {
         state: state.clone(),

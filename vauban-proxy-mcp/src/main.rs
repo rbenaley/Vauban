@@ -4580,7 +4580,13 @@ async fn supervisor_control_loop(
                                     session_id = %session_id,
                                     "Received MCP upstream TCP FD from supervisor"
                                 );
-                                fp.pending.lock().await.insert(session_id, fd);
+                                crate::fd_passing::stash_pending(
+                                    &fp.pending,
+                                    session_id,
+                                    fd,
+                                    crate::fd_passing::PENDING_FD_TTL,
+                                )
+                                .await;
                             }
                             Err(e) => {
                                 error!(
@@ -6349,7 +6355,7 @@ mod gwt_tests {
             pending_inject
                 .lock()
                 .await
-                .insert(session_id.to_string(), fd);
+                .insert(session_id.to_string(), fd.into());
         });
         let _ = state
             .rebroker
@@ -8012,7 +8018,10 @@ mod gwt_tests {
         let pending: PendingConnections =
             Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
         let fd: std::os::fd::OwnedFd = upstream.tcp().await.into_std().unwrap().into();
-        pending.lock().await.insert(session_id.to_string(), fd);
+        pending
+            .lock()
+            .await
+            .insert(session_id.to_string(), fd.into());
         let token = format!("vbw_{session_id}");
         let msg = open_msg(session_id, &upstream, require_seal);
         let reply =
@@ -8052,7 +8061,10 @@ mod gwt_tests {
             Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
         if wiring != OpenWiring::NoFd {
             let fd: std::os::fd::OwnedFd = upstream.tcp().await.into_std().unwrap().into();
-            pending.lock().await.insert(session_id.to_string(), fd);
+            pending
+                .lock()
+                .await
+                .insert(session_id.to_string(), fd.into());
         }
         let mut msg = open_msg(session_id, &upstream, false);
         edit(&mut msg);

@@ -406,7 +406,7 @@ async fn discover(up: &FakeUpstream, pin: Option<String>) -> Message {
     .unwrap();
     let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let fd = OwnedFd::from(up.tcp().await.into_std().unwrap());
-    pending.lock().await.insert(sid.clone(), fd);
+    pending.lock().await.insert(sid.clone(), fd.into());
     handle_mcp_discover(
         &crate::audit::McpAudit::with_recording_dir(std::env::temp_dir().join("mcp-discover-e2e")),
         Some(pending),
@@ -724,7 +724,7 @@ pub(crate) async fn deliver_open_with_vault(
         panic!("expected McpSessionOpen");
     };
     let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    pending.lock().await.insert(session_id.clone(), fd);
+    pending.lock().await.insert(session_id.clone(), fd.into());
     handle_mcp_session_open(state, Some(guard), Some(pending), vault, msg)
         .await
         .unwrap()
