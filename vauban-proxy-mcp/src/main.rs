@@ -4690,6 +4690,10 @@ async fn supervisor_control_loop(
             }
         }
 
+        // A message was read: read the next one at once. Under load the pipe
+        // holds many broker replies, and a Ping behind them must be answered
+        // before the supervisor's heartbeat wait ends.
+        let mut idle = false;
         match channel.try_recv() {
             Ok(Message::Control(ctrl)) => {
                 if let Some(reply) = handle_control(ctrl, &mut st) {
@@ -4787,6 +4791,7 @@ async fn supervisor_control_loop(
             }
             Err(shared::ipc::IpcError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 // No control traffic yet.
+                idle = true;
             }
             Err(shared::ipc::IpcError::ConnectionClosed) => {
                 info!("Supervisor connection closed, exiting");
@@ -4801,7 +4806,11 @@ async fn supervisor_control_loop(
             info!("Shutdown flag set, exiting main loop to run destructors");
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if idle {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        } else {
+            tokio::task::yield_now().await;
+        }
     }
     let _ = shutdown_tx.send(());
 }

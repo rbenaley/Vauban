@@ -281,10 +281,10 @@ vauban-supervisor/src/admin.rs:590  # closing brace of cmd_migrate_mcp_secrets (
 vauban-proxy-mcp/src/main.rs:~crate::fd_passing::stash_pending(
 vauban-proxy-mcp/src/main.rs:~&fp.pending,
 vauban-proxy-mcp/src/main.rs:~crate::fd_passing::PENDING_FD_TTL,
-vauban-proxy-mcp/src/main.rs:4715  # `session_id,` argument of stash_pending (same reason)
-vauban-proxy-mcp/src/main.rs:4716  # `fd,` argument of stash_pending (same reason)
-vauban-proxy-mcp/src/main.rs:4718  # `)` closing the stash_pending call (same reason)
-vauban-proxy-mcp/src/main.rs:4719  # `.await;` of the stash_pending call (same reason)
+vauban-proxy-mcp/src/main.rs:4719  # `session_id,` argument of stash_pending (same reason)
+vauban-proxy-mcp/src/main.rs:4720  # `fd,` argument of stash_pending (same reason)
+vauban-proxy-mcp/src/main.rs:4722  # `)` closing the stash_pending call (same reason)
+vauban-proxy-mcp/src/main.rs:4723  # `.await;` of the stash_pending call (same reason)
 
 # MCP tunnel socket: a send that fails or exceeds 10 s needs a client
 # whose TCP window stays at zero; the clean path is tested
