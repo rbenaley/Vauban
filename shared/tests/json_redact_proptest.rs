@@ -150,7 +150,8 @@ proptest! {
     #[test]
     fn url_passwords_and_secret_parameters_never_survive(
         scheme in "(https|postgres|redis)",
-        user in "[a-z]{1,8}",
+        // A user named like a secret (`pwd`, `key`) is masked itself: keep names neutral.
+        user in prop::sample::select(vec!["app", "alice", "svc", "deploy", "ops", "reader", "u", "backend"]),
         pass in "[A-Za-z0-9]{4,20}",
         host in "[a-z]{1,10}\\.example",
         param in prop::sample::select(vec!["token", "access_token", "api-key", "password", "sig", "key"]),
@@ -235,7 +236,8 @@ proptest! {
     #[test]
     fn url_passwords_with_reserved_characters_never_survive(
         scheme in "(postgres|redis|https)",
-        user in "[a-z]{1,8}",
+        // A user named like a secret (`pwd`, `key`) is masked itself: keep names neutral.
+        user in prop::sample::select(vec!["app", "alice", "svc", "deploy", "ops", "reader", "u", "backend"]),
         // Digits then `/` read as a port (`host:8080/@me`): kept apart.
         pass in "([A-Za-z0-9]{0,7}[A-Za-z][#/?]|[0-9]{1,8}[#?]|[0-9]{6,8}/)[A-Za-z0-9#/?]{1,12}",
         host in "[a-z]{1,10}(\\.example)?",
