@@ -113,6 +113,10 @@ fn operator_message(err: &AppError) -> String {
     }
 }
 
+/// Every response that shows or carries a `vbw_` ticket is sent with this
+/// `Cache-Control`: no browser or proxy may keep the ticket.
+pub const TICKET_CACHE_CONTROL: &str = "no-store";
+
 /// POST `/assets/{uuid}/connect-mcp`
 #[allow(clippy::too_many_arguments)] // axum extractors, not a data clump
 pub async fn connect_mcp(
@@ -386,12 +390,13 @@ pub async fn connect_mcp(
                         ("HX-Retarget", "body"),
                         ("HX-Reswap", "innerHTML"),
                         ("Content-Type", "text/html; charset=utf-8"),
+                        ("Cache-Control", TICKET_CACHE_CONTROL),
                     ],
                     html,
                 )
                     .into_response();
             }
-            Html(html).into_response()
+            ([("Cache-Control", TICKET_CACHE_CONTROL)], Html(html)).into_response()
         }
         Err(e) => {
             tracing::error!(error = %e, "render mcp_session.html");
@@ -446,6 +451,28 @@ mod tests {
         let msg = operator_message(&err);
         assert!(msg.starts_with("Connection to 127.0.0.1:19001"));
         assert!(!msg.contains("Internal server error"));
+    }
+
+    /// The literal a browser or proxy reads, frozen; and both ticket-page
+    /// responses of Connect (full page and HTMX) carry it.
+    #[test]
+    fn the_ticket_page_is_sent_no_store() {
+        assert_eq!(TICKET_CACHE_CONTROL, "no-store");
+        let src = include_str!("mcp.rs");
+        let start = src.find("match tmpl.render()").expect("render");
+        let rest = &src[start..];
+        let body = &rest[..rest.find("Err(e) =>").expect("render error arm")];
+        assert_eq!(
+            body.matches(r#"("Cache-Control", TICKET_CACHE_CONTROL)"#)
+                .count(),
+            2,
+            "full page and HTMX ticket responses are no-store"
+        );
+        let api = include_str!("../api/mcp_sessions.rs");
+        assert!(
+            api.contains("[(header::CACHE_CONTROL, ticket_cache)]"),
+            "hop 1 returns the bearer no-store by itself"
+        );
     }
 
     #[test]

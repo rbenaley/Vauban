@@ -1693,6 +1693,81 @@ async fn connect_mcp_failed_open_leaves_no_row() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// The `Cache-Control` a response carries.
+fn cache_control(resp: &TestResponse) -> Option<String> {
+    resp.headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// Given a granted Connect, when the page shows the `vbw_` ticket (full
+/// page and HTMX), then no browser or proxy may keep it: `no-store`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn connect_mcp_ticket_page_is_never_stored() {
+    let app = TestApp::spawn().await;
+    let (user, asset) = granted_connect(app, "gap_c_store").await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+
+    for htmx in [false, true] {
+        let csrf = app.generate_csrf_token();
+        let mut req = server
+            .post(&format!("/assets/{}/connect-mcp", asset.uuid))
+            .add_header(COOKIE, cookie(&user, &csrf));
+        if htmx {
+            req = req.add_header("HX-Request", "true");
+        }
+        let resp = req
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("justification", GOOD_JUSTIFICATION),
+            ])
+            .await;
+        assert_eq!(resp.status_code().as_u16(), 200, "htmx={htmx}");
+        assert!(
+            resp.text().contains("vbw_"),
+            "htmx={htmx}: the ticket page is shown"
+        );
+        assert_eq!(
+            cache_control(&resp).as_deref(),
+            Some("no-store"),
+            "htmx={htmx}: the ticket page is never stored"
+        );
+    }
+
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Given a granted hop 1, when the JSON carries the `vbw_` bearer, then it
+/// is `no-store` by the handler itself, not only by the API middleware.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn hop1_ticket_response_is_never_stored() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gap_h_store")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+
+    let resp = hop1(
+        &server,
+        app,
+        &user,
+        json!({"asset_id": asset.uuid, "justification": GOOD_JUSTIFICATION}),
+    )
+    .await;
+    assert_eq!(resp.status_code().as_u16(), 200, "{}", resp.text());
+    assert!(resp.text().contains("vbw_"));
+    assert_eq!(cache_control(&resp).as_deref(), Some("no-store"));
+
+    test_db::cleanup(&mut conn).await;
+}
+
 // ================================================================= recheck
 
 /// Two users on one asset, each with a live visit and an MCP rule

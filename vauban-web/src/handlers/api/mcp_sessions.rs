@@ -6,7 +6,8 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, header};
+use axum::response::{IntoResponse, Response};
 use chrono::{Duration, Utc};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -58,7 +59,7 @@ pub async fn open_mcp_session(
     headers: HeaderMap,
     client_addr: crate::middleware::ClientAddr,
     Json(request): Json<OpenMcpSessionRequest>,
-) -> AppResult<Json<OpenMcpSessionResponse>> {
+) -> AppResult<Response> {
     if !perms.assets_connect_mcp {
         return Err(AppError::forbidden("assets:connect_mcp"));
     }
@@ -219,15 +220,22 @@ pub async fn open_mcp_session(
     let url = state.config.public_mcp_url();
     let transport = crate::services::mcp_session::mcp_transport(&asset);
     let tunnel_spki = state.supervisor.as_ref().and_then(|s| s.tunnel_spki());
-    Ok(Json(OpenMcpSessionResponse {
-        session_id: session_uuid.to_string(),
-        url,
-        bearer,
-        expires_at: expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        mcp_protocol_versions: MCP_PROTOCOL_VERSIONS.to_vec(),
-        transport,
-        tunnel_spki,
-    }))
+    // The body carries the `vbw_` bearer: never stored, whatever surface
+    // the route sits on.
+    let ticket_cache = crate::handlers::web::TICKET_CACHE_CONTROL;
+    Ok((
+        [(header::CACHE_CONTROL, ticket_cache)],
+        Json(OpenMcpSessionResponse {
+            session_id: session_uuid.to_string(),
+            url,
+            bearer,
+            expires_at: expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            mcp_protocol_versions: MCP_PROTOCOL_VERSIONS.to_vec(),
+            transport,
+            tunnel_spki,
+        }),
+    )
+        .into_response())
 }
 
 /// `proxy_sessions.metadata` for a hop-1 visit. `api_key_id` is read back by
