@@ -910,7 +910,13 @@ last live visit. The comparison's own `tools/list` waits at most a
 quarter of the comparison deadline for a connection an agent's call
 holds, then reads through another visit or is planned again; a
 comparison that finds every connection busy (an agent holding them with
-long calls) is never counted as a server failure. An agent's
+long calls) is never counted as a server failure. Each visit read gets
+an equal share of the time left before the deadline: a visit whose
+connection never answers (an agent gone without ending its visit, a
+server that dropped the idle connection) fails its share and the next
+visit is read, so one silent visit never makes the server unverifiable.
+A read that fails is logged with its cause (`MCP comparison read
+failed`). An agent's
 `tools/list` never reaches the server (Vauban answers it).
 
 The proxy reports a change with `McpToolDefinitionDrift { session_id,
@@ -1547,7 +1553,13 @@ Like IACS, MCP is a **multi-use channel**: the supervisor's replay cache
 is bypassed for `ProxyIacs` and `ProxyMcp` so a visit can re-broker
 after a dead connection. The compensating controls are the
 cryptographic binding of `(host, port, target_service, session_id)`,
-the anti-SSRF rules, the visit watchdog, and the ticket TTL.
+the anti-SSRF rules, the visit watchdog, and the ticket TTL. The proxy
+re-brokers one at a time per visit, at most five a minute, waiting 2,
+4, 8 … up to 30 s after failures; a re-broker dropped mid-way (agent
+gone, comparison past its share) frees its slot. A brokered FD that no
+open claims within 60 s is closed, and a re-broker first closes any FD
+still waiting for its visit (left by a re-broker given up): it is never
+handed an old connection the server may have closed.
 
 With hop 2 served through the data pipe (§4.5), the leaf's sandbox
 contains pipes, the FD-passing socket and brokered connections, and
@@ -1785,6 +1797,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Upstream re-broker: one at a time per visit, back-off, five a minute; an unclaimed FD expires; a stale FD left by a re-broker given up is closed, never reused | `vauban-proxy-mcp/src/upstream_rebroker_tests.rs` (`rebroker_budget_spaces_and_caps_attempts`, `an_unclaimed_brokered_fd_expires`, `a_stale_brokered_fd_is_never_reused`) |
 | Protocol version: a version Vauban speaks is kept, another dated one gets `2025-03-26`, what is no version is refused; the agent is told the server's version only when Vauban speaks it | `vauban-proxy-mcp/src/protocol_version.rs` tests |
 | Shim stdout: a notification writes nothing, an answer is one compact JSON line, an empty or non-JSON answer to a request is `-32603` (`vauban_empty_answer`, `vauban_answer_not_json`); property: stdout gets one JSON line or nothing | `vauban-mcp/src/lib.rs` (`stdout_frame` tests, `stdout_gets_one_json_line_or_nothing`) |
 | Proxy PEP, HITL, Seal, envelope, drift, recording | inline `#[cfg(test)]` in `vauban-proxy-mcp/src/*.rs` (`gwt_*`) |
@@ -1877,6 +1890,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| 32 re-brokers of one visit dropped at random moments: the slot is never left taken | `vauban-proxy-mcp/src/upstream_rebroker_tests.rs` (`battle_racing_dropped_rebrokers_never_keep_the_slot`, `a_dropped_rebroker_releases_its_slot`) |
 | Protocol version: not applicable, the negotiation writes no shared row (one visit, one `initialize`) | — |
 | Concurrent CheckStep allows one | `shared/tests/mcp_mandate_battle.rs` |
 | Backup and drop asked at once from eight threads: one allow, the backup | `vauban-access/src/mcp_pdp.rs` (`battle_backup_and_drop_race_one_allow_in_order`) |
@@ -1903,6 +1917,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| A visit whose connection never answers does not fail the comparison: the next visit is read, the server is compared, nothing is retried | `vauban-proxy-mcp/src/mcp_watch_tests.rs` (`a_visit_that_never_answers_does_not_fail_the_comparison`) |
 | Protocol version: an agent asking `2025-06-18` or `1999-01-01` is offered `2025-03-26` and the visit calls tools; a version Vauban speaks reaches the server unchanged; what is no version closes the visit before the server hears anything; a server answering another version closes the visit; a server naming none is taken at what Vauban asked | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` (`an_agent_asking_another_protocol_version_is_offered_the_latest`, `a_protocol_version_vauban_speaks_reaches_the_server_unchanged`, `attack_a_protocol_version_that_is_no_version_ends_the_session`, `attack_a_server_answering_another_protocol_version_ends_the_visit`, `a_server_naming_no_version_is_taken_at_what_vauban_asked`) |
 | Security fixes, HITL decide, Seal | `vauban-proxy-mcp/src/mcp_fix_e2e_tests.rs` |
 | Schemas: an unverifiable schema is flagged on the asset page with its reason and never approved, by name or by Approve all; a trapped schema (exponential `anyOf` through `$ref`) is refused fast and nothing reaches the upstream; a 10 KB schema running 30 patterns over a 1 MiB argument is refused fast as too much work, nothing sent; a server slower than the comparison deadline frees its turn at 30 s and is retried (`a_slow_server_holds_the_gate_no_longer_than_the_deadline`); a lost unverifiable alert is resent until web acknowledges it (`attack_a_lost_unverifiable_alert_is_resent_until_acknowledged`); Vauban's fields outside `_meta.vauban` are refused with where they go; web acknowledges a drift or unverifiable report it can never apply and changes nothing (`drift_for_unknown_or_non_mcp_asset_is_acked_and_changes_nothing`, `ipc_drift_message_reaches_the_catalogue`); a second send carrying one change more is mailed (`a_second_send_carrying_a_change_more_is_mailed`) | `vauban-web/tests/web/mcp_schema_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` (`attack_a_trapped_schema_is_refused_fast`) |

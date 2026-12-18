@@ -2355,3 +2355,81 @@ async fn battle_sixteen_callers_one_list_at_a_time() {
     let g = e.state.lock_inner();
     assert!(g.sessions.values().all(|s| s.quarantined.contains("echo")));
 }
+
+/// A visit whose connection never answers (an agent gone without ending
+/// it, a server that dropped the idle connection) does not take the whole
+/// comparison: the next visit of the server is read, and the server is
+/// compared, not tried again nor made unverifiable.
+#[tokio::test]
+async fn a_visit_that_never_answers_does_not_fail_the_comparison() {
+    let mut e = approved_session(Mode::default(), None).await;
+    e.state.compare_deadline = Duration::from_millis(600);
+    // Read first (ids are read in order): its server accepts and is silent.
+    second_visit(&e, "0-silent", "vbw_silent").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); // allow-post-sandbox: test fake upstream
+    let addr = listener.local_addr().unwrap();
+    let silent = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop(s);
+    });
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap(); // allow-post-sandbox: test fake upstream
+    let io = upstream_http::Upstream::handshake(tcp, "127.0.0.1:19001")
+        .await
+        .unwrap();
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut("0-silent")
+        .unwrap()
+        .upstream_stream = Some(Arc::new(io));
+
+    let started = Instant::now();
+    compare_now(&e).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(upstream_lists(&e), 1, "read through the visit that answers");
+    let events = e.jsonl();
+    assert!(
+        events.iter().any(|v| v["event"] == "mcp_server_compared"),
+        "{events:?}"
+    );
+    assert!(
+        !signals_of(&e, &e.sid).iter().any(|s| s == "retry"),
+        "a comparison that read the server is not tried again"
+    );
+    silent.abort();
+}
+
+/// A server whose list answer carries no `tools` array is not compared:
+/// the comparison failed and is tried again; nothing is quarantined.
+#[tokio::test]
+async fn a_list_answer_without_a_tools_array_fails_the_comparison() {
+    let mut mode = Mode::default();
+    mode.raw_replies.insert(
+        "tools/list".into(),
+        json!({"jsonrpc": "2.0", "id": "vauban-compare-0", "result": {"tools": 5}}),
+    );
+    let e = approved_session(mode, None).await;
+    compare_now(&e).await;
+    assert_eq!(upstream_lists(&e), 1);
+    assert!(
+        !e.jsonl()
+            .iter()
+            .any(|v| v["event"] == "mcp_server_compared"),
+        "not compared"
+    );
+    crate::test_support::wait_until("the comparison is planned again", || {
+        signals_of(&e, &e.sid).iter().any(|s| s == "retry")
+    })
+    .await;
+    assert!(
+        !e.jsonl()
+            .iter()
+            .any(|v| v["event"] == "mcp_tool_definition_drift"),
+        "nothing quarantined"
+    );
+}

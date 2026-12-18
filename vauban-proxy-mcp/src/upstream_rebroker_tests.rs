@@ -150,12 +150,231 @@ fn rebroker_open_claims_supervisor_fd() {
             pending_inject
                 .lock()
                 .await
-                .insert("sess-rebroker".into(), fd);
+                .insert("sess-rebroker".into(), fd.into());
         });
         let stream = rb
             .open("sess-rebroker", "127.0.0.1", 19001, &token)
             .await
             .expect("brokered FD");
         let _ = stream;
+    });
+}
+
+/// A dead upstream cannot make one visit storm the supervisor: one
+/// re-broker at a time, a growing wait after each failure, at most five a
+/// minute; a success resets the wait; other visits are not affected.
+#[test]
+fn rebroker_budget_spaces_and_caps_attempts() {
+    let (rb, _rx) = rb();
+    let t0 = Instant::now();
+    rb.take_budget("v1", t0).unwrap();
+    assert!(
+        rb.take_budget("v1", t0)
+            .unwrap_err()
+            .to_string()
+            .contains("in progress")
+    );
+    rb.take_budget("v2", t0).expect("another visit");
+    rb.settle_budget("v2", true, t0);
+    rb.settle_budget("v1", false, t0);
+    assert!(
+        rb.take_budget("v1", t0)
+            .unwrap_err()
+            .to_string()
+            .contains("backing off")
+    );
+    // After the wait, four quick successes fill the minute (five in all).
+    let mut now = t0 + Duration::from_secs(2);
+    for _ in 0..4 {
+        rb.take_budget("v1", now).unwrap();
+        rb.settle_budget("v1", true, now);
+        now += Duration::from_millis(1);
+    }
+    assert!(
+        rb.take_budget("v1", now)
+            .unwrap_err()
+            .to_string()
+            .contains("budget exhausted"),
+        "five in the last minute"
+    );
+    // The first attempt leaves the window after a minute.
+    let later = t0 + Duration::from_secs(63);
+    rb.take_budget("v1", later).unwrap();
+    rb.settle_budget("v1", false, later);
+    rb.settle_budget("unknown", false, later);
+    let gone = later + Duration::from_secs(600);
+    rb.take_budget("v3", gone).unwrap();
+    assert_eq!(
+        rb.budgets.lock().unwrap().len(),
+        1,
+        "visits with nothing recent are forgotten"
+    );
+    let failures = (0..10u32)
+        .map(|f| Duration::from_secs(1u64 << f.min(5)).min(REBROKER_MAX_BACKOFF))
+        .max()
+        .unwrap();
+    assert_eq!(
+        failures, REBROKER_MAX_BACKOFF,
+        "the wait never exceeds the cap"
+    );
+}
+
+/// An FD brokered for a visit whose open failed is closed after the TTL;
+/// a newer FD for the same visit stays, even one the OS gave the old
+/// FD's number. The clock is tokio's paused clock: each TTL elapses
+/// exactly, with no real wait.
+#[test]
+fn an_unclaimed_brokered_fd_expires() {
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let a = OwnedFd::from(std::net::TcpStream::connect(addr).unwrap());
+    let b = OwnedFd::from(std::net::TcpStream::connect(addr).unwrap());
+    let b_raw = b.as_raw_fd();
+    let pending: PendingConnections =
+        Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let ttl = Duration::from_millis(50);
+    let past_ttl = ttl * 2;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        crate::fd_passing::stash_pending(&pending, "v".into(), a, ttl).await;
+        tokio::time::sleep(past_ttl).await;
+        assert!(pending.lock().await.is_empty(), "the stranded FD is closed");
+
+        crate::fd_passing::stash_pending(&pending, "w".into(), b, ttl).await;
+        let fresh = OwnedFd::from(std::net::TcpStream::connect(addr).unwrap());
+        let fresh_raw = fresh.as_raw_fd();
+        pending.lock().await.insert("w".into(), fresh.into());
+        tokio::time::sleep(past_ttl).await;
+        let map = pending.lock().await;
+        assert_eq!(map.get("w").map(|p| p.as_raw_fd()), Some(fresh_raw));
+        assert_ne!(fresh_raw, b_raw);
+        drop(map);
+
+        // A newer FD that has the old FD's number is not taken by the old
+        // timer. The number is reused on purpose, not by luck.
+        let old = OwnedFd::from(std::net::TcpStream::connect(addr).unwrap());
+        let old_raw = old.as_raw_fd();
+        crate::fd_passing::stash_pending(&pending, "x".into(), old, ttl).await;
+        let claimed = crate::fd_passing::claim_pending(&pending, "x")
+            .await
+            .unwrap()
+            .into_raw_fd();
+        assert_eq!(claimed, old_raw);
+        let next = std::net::TcpStream::connect(addr).unwrap();
+        // SAFETY: `claimed` is owned here; dup2 atomically closes it and
+        // makes it a copy of `next`, so no other thread can take the number.
+        assert_eq!(unsafe { libc::dup2(next.as_raw_fd(), claimed) }, claimed);
+        drop(next);
+        // SAFETY: `claimed` is a valid descriptor owned by nothing else.
+        let reused = unsafe { OwnedFd::from_raw_fd(claimed) };
+        assert_eq!(reused.as_raw_fd(), old_raw, "the old number, reused");
+        pending.lock().await.insert("x".into(), reused.into());
+        tokio::time::sleep(past_ttl).await;
+        assert_eq!(
+            pending.lock().await.get("x").map(|p| p.as_raw_fd()),
+            Some(old_raw),
+            "the old timer left the newer FD alone"
+        );
+    });
+}
+
+/// A re-broker dropped while it waits (the agent left, the relay timed
+/// out) gives its slot back: the next one is not refused "already in
+/// progress", it only waits the failure back-off.
+#[test]
+fn a_dropped_rebroker_releases_its_slot() {
+    let (mut rb, _rx) = rb();
+    rb.fd_wait = Duration::from_secs(60);
+    block_on(async {
+        let open = rb.open("sid", "127.0.0.1", 19001, &[1u8; 8]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), open)
+                .await
+                .is_err(),
+            "the open is still waiting when dropped"
+        );
+    });
+    let err = rb.take_budget("sid", Instant::now()).unwrap_err();
+    assert!(err.to_string().contains("backing off"), "{err}");
+    rb.take_budget("sid", Instant::now() + REBROKER_MAX_BACKOFF)
+        .unwrap();
+}
+
+/// 32 re-brokers of one visit started together and dropped at random
+/// moments: the slot is never left taken, only the back-off remains.
+#[test]
+fn battle_racing_dropped_rebrokers_never_keep_the_slot() {
+    let (mut rb, _rx) = rb();
+    rb.fd_wait = Duration::from_secs(60);
+    let rb = Arc::new(rb);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut tasks = Vec::new();
+            for i in 0..32u64 {
+                let rb = Arc::clone(&rb);
+                tasks.push(tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(i % 7),
+                        rb.open("sid", "127.0.0.1", 19001, &[1u8; 8]),
+                    )
+                    .await;
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+        });
+    let later = Instant::now() + REBROKER_MAX_BACKOFF + Duration::from_secs(61);
+    rb.take_budget("sid", later).unwrap();
+}
+
+/// A connection left waiting by a re-broker that was given up is never
+/// handed to the next one: the next re-broker gets the connection it
+/// asked for.
+#[test]
+fn a_stale_brokered_fd_is_never_reused() {
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _old_client = std::net::TcpStream::connect(addr).unwrap();
+    let (old, _) = listener.accept().unwrap();
+    let _new_client = std::net::TcpStream::connect(addr).unwrap();
+    let (new, _) = listener.accept().unwrap();
+    let new_port = new.local_addr().unwrap().port();
+    let new_peer = new.peer_addr().unwrap();
+
+    let pending: PendingConnections =
+        Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut rb = McpUpstreamRebroker::new(tx, Arc::clone(&pending));
+    rb.fd_wait = Duration::from_secs(2);
+    let inject = Arc::clone(&pending);
+    block_on(async move {
+        // The connection of a re-broker given up earlier, still waiting.
+        pending
+            .lock()
+            .await
+            .insert("v".into(), OwnedFd::from(old).into());
+        tokio::spawn(async move {
+            let _ = rx.recv().await.expect("TcpConnectRequest");
+            inject
+                .lock()
+                .await
+                .insert("v".into(), OwnedFd::from(new).into());
+        });
+        let got = rb.open("v", "127.0.0.1", 19001, &[1u8; 8]).await.unwrap();
+        assert_eq!(got.local_addr().unwrap().port(), new_port);
+        assert_eq!(got.peer_addr().unwrap(), new_peer);
+        assert!(got.as_raw_fd() >= 0);
     });
 }

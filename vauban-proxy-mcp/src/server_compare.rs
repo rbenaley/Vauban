@@ -205,13 +205,19 @@ pub(crate) async fn read_server_tools(
         {
             Ok(v) => v,
             Err(UpstreamError::Busy(_)) => return Err(ReadFail::Busy),
-            Err(_) => return Err(ReadFail::Failed),
+            Err(e) => {
+                warn!(session_id = %sess.session_id, error = %e, "MCP comparison read failed");
+                return Err(ReadFail::Failed);
+            }
         };
         let page_tools = out
             .get("result")
             .and_then(|r| r.get("tools"))
             .and_then(Value::as_array)
-            .ok_or(ReadFail::Failed)?;
+            .ok_or_else(|| {
+                warn!(session_id = %sess.session_id, "MCP comparison read failed: the answer has no tools array");
+                ReadFail::Failed
+            })?;
         bytes = bytes.saturating_add(json_bytes(&out["result"]["tools"]));
         let count = tools.len() + page_tools.len();
         if bytes > MAX_COMPARE_BYTES || count > MAX_COMPARE_TOOLS {
@@ -253,22 +259,30 @@ pub(crate) fn reader_groups(visits: &[Session]) -> Vec<Vec<&Session>> {
 }
 
 /// Read the list through one visit of `group`, trying the next one when a
-/// read fails or the connection is busy. `Busy` only when every visit
-/// with a connection was busy.
+/// read fails, the connection is busy, or the visit does not answer in its
+/// share of the time left: a visit whose connection is silent (an agent
+/// gone without ending it) never takes the whole deadline from the others.
+/// `Busy` only when every visit with a connection was busy.
 async fn read_through<'a>(
     state: &GatewayState,
     group: &[&'a Session],
     deadline: tokio::time::Instant,
 ) -> Result<(Vec<Value>, &'a Session), ReadFail> {
     let (mut busy, mut failed) = (false, false);
-    for v in group.iter().filter(|v| v.upstream_stream.is_some()) {
-        match tokio::time::timeout_at(deadline, read_server_tools(state, v)).await {
+    let readers: Vec<&&Session> = group
+        .iter()
+        .filter(|v| v.upstream_stream.is_some())
+        .collect();
+    for (i, v) in readers.iter().enumerate() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let share = left / u32::try_from(readers.len() - i).unwrap_or(u32::MAX);
+        match tokio::time::timeout(share, read_server_tools(state, v)).await {
             Ok(Ok(tools)) => return Ok((tools, v)),
             Ok(Err(ReadFail::Busy)) => busy = true,
             Ok(Err(ReadFail::Failed)) => failed = true,
             Err(_elapsed) => {
+                warn!(session_id = %v.session_id, "MCP comparison read failed: no answer in its share of the deadline");
                 failed = true;
-                break;
             }
         }
     }
