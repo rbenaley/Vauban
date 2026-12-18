@@ -1865,6 +1865,14 @@ impl SupervisorConfig {
                 ));
             }
             "proxy_mcp" => {
+                // The root the recording leases resolve under, the same
+                // value audit receives. The leaf opens nothing there: it
+                // only names this root in its logs, instead of the
+                // relative default "recordings".
+                vars.push((
+                    "VAUBAN_RECORDING_STORAGE_PATH".to_string(),
+                    self.recording.storage_path.clone(),
+                ));
                 vars.push((
                     "VAUBAN_MCP_REQUIRE_SEAL".to_string(),
                     self.mcp.require_seal.to_string(),
@@ -3116,6 +3124,23 @@ mod tests {
         assert_eq!(vars[2].0, "VAUBAN_DATABASE_URL");
         assert_eq!(vars[3].0, "MCP_SESSION_TTL_SECONDS");
         assert_eq!(vars[3].1, "3600");
+    }
+
+    /// The leaf is told the recording root audit is told, so that its
+    /// logs name the real directory.
+    #[test]
+    fn test_service_env_vars_proxy_mcp_carries_the_recording_root() {
+        let mut config = test_config();
+        config.recording.storage_path = "/var/vauban/recordings".to_string();
+        let of = |service: &str| {
+            config
+                .service_env_vars(service)
+                .into_iter()
+                .find(|(k, _)| k == "VAUBAN_RECORDING_STORAGE_PATH")
+                .map(|(_, v)| v)
+        };
+        assert_eq!(of("proxy_mcp").as_deref(), Some("/var/vauban/recordings"));
+        assert_eq!(of("proxy_mcp"), of("audit"));
     }
 
     #[test]
