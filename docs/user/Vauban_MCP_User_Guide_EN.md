@@ -85,6 +85,8 @@ On a packaged FreeBSD install, MCP is **off by default**. Set `[mcp].enabled = t
 
 Asset page → **Edit** → **Discovered tools** panel. Run **Discover tools**. New or changed tools appear as **pending**. Approve the ones you accept. An unapproved tool can never be called, whatever the access rules say.
 
+Some MCP servers answer in an event stream (SSE) that they keep open for later notifications. Vauban reads the answer, drops that connection and opens a new one to the same server for the next request, once per request, with the same diagnostic token and the same pin check. Discover works against such a server; you have nothing to configure.
+
 Discover fails, and keeps the current catalogue, if the server offers a tool name that is not printable ASCII (spaces, accents, look-alike letters from other alphabets) or two names that differ only by case (`Read_File` and `read_file`). The error names the tools. Ask the server owner to rename them.
 
 Each pending tool says why, next to the badge:

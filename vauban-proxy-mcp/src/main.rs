@@ -3545,10 +3545,77 @@ async fn supervisor_control_loop(
     let _ = shutdown_tx.send(());
 }
 
+/// What a discovery needs to ask the supervisor for another connection
+/// to the same upstream: the fields of its `McpDiscover`, nothing more.
+struct DiscoverTarget<'a> {
+    session_id: &'a str,
+    host: &'a str,
+    port: u16,
+    session_token: &'a [u8],
+    tls_spki_pin: Option<&'a str>,
+}
+
+/// One POST of a discovery.
+///
+/// When the connection is dead (`NotSent` or `Lost`), ask the
+/// supervisor once for a new one, with the same session identifier,
+/// host, port and diagnostic token, redo the pinned TLS handshake, carry
+/// the upstream `Mcp-Session-Id` over and send the same body once more.
+/// `stream` then holds the new connection for the posts that follow.
+///
+/// A discovery has no row in the session table, so this does not go
+/// through `replace_brokered_upstream`, which updates that row. It uses
+/// the same re-broker and the same `upstream_over_tls`: no `connect()`
+/// here. The three methods of a discovery (`initialize`,
+/// `notifications/initialized`, `tools/list`) are safe to send twice.
+///
+/// Without a re-broker wired, the failure is returned as it is.
+async fn discover_post(
+    state: &GatewayState,
+    target: &DiscoverTarget<'_>,
+    stream: &mut upstream_http::Upstream,
+    bearer: Option<&str>,
+    body: &Value,
+    timeout: Duration,
+) -> Result<(u16, Value), UpstreamError> {
+    let dead = match stream.post(bearer, body, timeout).await {
+        Err(e) if e.is_dead() => e,
+        other => return other,
+    };
+    let Some(rebroker) = state.rebroker.get() else {
+        return Err(dead);
+    };
+    info!(
+        session_id = %target.session_id,
+        error = %dead,
+        "mcp discover: upstream connection dead; supervisor TcpConnect retry"
+    );
+    let tcp = rebroker
+        .open(
+            target.session_id,
+            target.host,
+            target.port,
+            target.session_token,
+        )
+        .await
+        .map_err(|e| UpstreamError::Unavailable(format!("rebroker open: {e}")))?;
+    let fresh = upstream_over_tls(tcp, target.host, target.port, target.tls_spki_pin)
+        .await
+        .map_err(UpstreamError::Unavailable)?
+        .with_session_id(stream.session_id());
+    *stream = fresh;
+    stream.post(bearer, body, timeout).await
+}
+
 /// Admin discover (Phase 2.1): claim brokered FD, VaultDecrypt, run
 /// initialize + tools/list — no durable session, no AccessGuard connect
 /// rule (diagnostic token already gated by assets:manage).
+///
+/// An upstream may answer in an SSE stream it keeps open. The answer is
+/// read and that connection is then unusable; each of the three posts
+/// re-brokers once when it finds the connection dead (`discover_post`).
 async fn handle_mcp_discover(
+    state: &GatewayState,
     pending: Option<PendingConnections>,
     vault: Option<Arc<VaultDecryptClient>>,
     msg: Message,
@@ -3602,7 +3669,7 @@ async fn handle_mcp_discover(
         return fail("upstream_host must be a bare hostname (no URL scheme)".into());
     }
 
-    let stream = match upstream_over_tls(
+    let mut stream = match upstream_over_tls(
         tcp,
         &upstream_host,
         upstream_port,
@@ -3612,6 +3679,13 @@ async fn handle_mcp_discover(
     {
         Ok(s) => s,
         Err(e) => return fail(e),
+    };
+    let target = DiscoverTarget {
+        session_id: &session_id,
+        host: &upstream_host,
+        port: upstream_port,
+        session_token: &session_token,
+        tls_spki_pin: upstream_tls_spki_pin.as_deref(),
     };
 
     let bearer = match materialise_upstream_bearer(vault.as_ref(), credential_blob).await {
@@ -3630,7 +3704,16 @@ async fn handle_mcp_discover(
         }
     });
     let timeout = upstream_http::DEFAULT_TIMEOUT;
-    let instructions = match stream.post(bearer.as_deref(), &init_body, timeout).await {
+    let instructions = match discover_post(
+        state,
+        &target,
+        &mut stream,
+        bearer.as_deref(),
+        &init_body,
+        timeout,
+    )
+    .await
+    {
         Ok((_, init)) => init
             .get("result")
             .and_then(shared::mcp_tool_fingerprint::upstream_instructions)
@@ -3638,13 +3721,24 @@ async fn handle_mcp_discover(
         Err(e) => return fail(format!("initialize: {e}")),
     };
 
-    // Best-effort notifications/initialized (ignore errors).
+    // Best-effort notifications/initialized: its failure does not stop
+    // the discovery, but it gets the same single re-broker first, so
+    // that a connection left dead by `initialize` is replaced here and
+    // not found dead again by `tools/list`.
     let initialized = json!({
         "jsonrpc": "2.0",
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = stream.post(bearer.as_deref(), &initialized, timeout).await;
+    let _ = discover_post(
+        state,
+        &target,
+        &mut stream,
+        bearer.as_deref(),
+        &initialized,
+        timeout,
+    )
+    .await;
 
     let list_body = json!({
         "jsonrpc": "2.0",
@@ -3652,7 +3746,16 @@ async fn handle_mcp_discover(
         "method": "tools/list",
         "params": {}
     });
-    let (_status, listed) = match stream.post(bearer.as_deref(), &list_body, timeout).await {
+    let (_status, listed) = match discover_post(
+        state,
+        &target,
+        &mut stream,
+        bearer.as_deref(),
+        &list_body,
+        timeout,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(e) => return fail(format!("tools/list: {e}")),
     };
@@ -3738,7 +3841,7 @@ async fn web_ipc_loop(
             Ok(msg @ Message::McpDiscover { .. }) => {
                 let pending_c = pending.clone();
                 let vault_c = vault.clone();
-                let reply = handle_mcp_discover(pending_c, vault_c, msg).await;
+                let reply = handle_mcp_discover(&state, pending_c, vault_c, msg).await;
                 if let Some(reply) = reply {
                     let _ = channel.send(&reply);
                 }
@@ -4692,6 +4795,43 @@ mod gwt_tests {
                 instructions_drift_notified: self.instructions_drift_notified,
                 transport: self.transport.clone(),
                 require_seal: self.require_seal,
+            }
+        }
+    }
+
+    /// A discovery whose connection is dead asks the supervisor for
+    /// another one. It never opens a socket itself, and each post
+    /// re-brokers at most once.
+    #[test]
+    fn discover_rebrokers_through_the_supervisor_and_never_connects() {
+        // The definitions come before this test in the file: the first
+        // match of a signature is the function itself.
+        let src = include_str!("main.rs");
+        let body_of = |sig: &str| {
+            let start = src.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
+            let rest = &src[start + sig.len()..];
+            &rest[..rest.find("\nasync fn ").unwrap_or(rest.len())]
+        };
+        let post = body_of("async fn discover_post(");
+        assert!(post.contains("state.rebroker.get()"));
+        assert!(post.contains("upstream_over_tls("));
+        assert!(post.contains(".with_session_id(stream.session_id())"));
+        assert_eq!(
+            post.matches("rebroker\n        .open(").count()
+                + post.matches("rebroker.open(").count(),
+            1,
+            "one re-broker per post"
+        );
+        assert!(!post.contains("loop") && !post.contains("while "));
+        let discover = body_of("async fn handle_mcp_discover(");
+        assert_eq!(discover.matches("discover_post(").count(), 3);
+        assert!(
+            !discover.contains("stream.post("),
+            "every post of a discovery goes through discover_post"
+        );
+        for body in [post, discover] {
+            for forbidden in ["TcpStream::connect", "TcpSocket", "connect_pinned("] {
+                assert!(!body.contains(forbidden), "`{forbidden}` in a discovery");
             }
         }
     }

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
 use hyper::client::conn::http1;
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
@@ -119,6 +119,19 @@ struct Connection {
     poisoned: bool,
 }
 
+impl Connection {
+    /// The connection must not carry another request. The driver is
+    /// stopped, which closes the stream: nothing more is written to it.
+    fn poison(&mut self) {
+        self.poisoned = true;
+        self.driver.abort();
+    }
+}
+
+/// Said by every request refused on a poisoned connection, whatever
+/// poisoned it (a deadline, or an SSE body left open).
+const POISONED: &str = "connection poisoned; a new upstream connection is required";
+
 impl Drop for Connection {
     fn drop(&mut self) {
         self.driver.abort();
@@ -181,6 +194,12 @@ impl Upstream {
 
     /// POST `/mcp`. `timeout` covers the wait for the connection and the full
     /// response; on expiry the connection is poisoned so the next call re-brokers.
+    ///
+    /// The connection is also poisoned when the answer was found in an
+    /// SSE body the upstream has not ended. The rest of that body is
+    /// abandoned, so the stream still belongs to the first exchange: a
+    /// second request must not be written into it. The next call gets
+    /// `NotSent` without touching the wire.
     pub async fn post(
         &self,
         bearer: Option<&str>,
@@ -192,16 +211,14 @@ impl Upstream {
             .await
             .map_err(|_| UpstreamError::Timeout(timeout))?;
         if conn.poisoned {
-            return Err(UpstreamError::NotSent(
-                "connection poisoned by an earlier timeout".into(),
-            ));
+            return Err(UpstreamError::NotSent(POISONED.into()));
         }
         let req = self.request(bearer, body)?;
         match tokio::time::timeout_at(deadline, self.exchange(&mut conn, req, body.get("id"))).await
         {
             Ok(r) => r,
             Err(_) => {
-                conn.poisoned = true;
+                conn.poison();
                 Err(UpstreamError::Timeout(timeout))
             }
         }
@@ -265,19 +282,28 @@ impl Upstream {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
-        let bytes = read_body(resp.into_body(), is_sse, id).await?;
+        let (bytes, left_open) = read_body(resp.into_body(), is_sse, id).await?;
+        if left_open {
+            conn.poison();
+        }
         decode(status, is_sse, &bytes, id)
     }
 }
 
 /// Reads at most [`MAX_UPSTREAM_BODY_BYTES`]; an SSE stream stops at the
 /// JSON-RPC response matching `id` (the server may keep the stream open).
+///
+/// The flag is `true` when reading stopped at the response while the
+/// body was not over: the caller must not reuse the connection. It is
+/// `false` when the body ended, whether by its length, by its final
+/// chunk, or by the peer closing.
 async fn read_body(
     mut body: Incoming,
     is_sse: bool,
     id: Option<&Value>,
-) -> Result<Vec<u8>, UpstreamError> {
+) -> Result<(Vec<u8>, bool), UpstreamError> {
     let mut buf = Vec::new();
+    let mut left_open = false;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| UpstreamError::Lost(e.to_string()))?;
         if let Ok(data) = frame.into_data() {
@@ -288,11 +314,34 @@ async fn read_body(
             }
             buf.extend_from_slice(&data);
             if is_sse && pick_response(sse_messages(&buf, true), id).is_some() {
+                left_open = !body_is_over(&mut body).await;
                 break;
             }
         }
     }
-    Ok(buf)
+    Ok((buf, left_open))
+}
+
+/// Whether `body` has nothing more to give, without waiting for the
+/// peer: a sized body read to its last byte, or a chunked one whose
+/// final chunk is already in the read buffer.
+async fn body_is_over(body: &mut Incoming) -> bool {
+    loop {
+        if body.is_end_stream() {
+            return true;
+        }
+        // Polled once: `timeout` polls the inner future before its
+        // timer, so a frame that is already decodable is returned and
+        // anything that would wait is reported as elapsed.
+        match tokio::time::timeout(Duration::ZERO, body.frame()).await {
+            // The body ended.
+            Ok(None) => return true,
+            // Trailers: the end follows, look again.
+            Ok(Some(Ok(frame))) if !frame.is_data() => {}
+            // More data, an error, or nothing yet: not over.
+            Ok(Some(_)) | Err(_) => return false,
+        }
+    }
 }
 
 fn decode(
@@ -636,6 +685,294 @@ mod tests {
         assert!(err.is_dead(), "{err}");
         let again = up.post(None, &rpc(2), DEFAULT_TIMEOUT).await.unwrap_err();
         assert!(again.retry_safe(), "{again}");
+    }
+
+    /// A plaintext peer that answers the first request with `raw` and
+    /// then keeps reading: it counts every request that reaches it.
+    async fn counting_peer(
+        raw: Vec<u8>,
+    ) -> (
+        tokio::net::TcpStream,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut answered = false;
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                let n = match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let requests = buf[..n]
+                    .windows(b"POST /mcp".len())
+                    .filter(|w| *w == b"POST /mcp")
+                    .count();
+                counter.fetch_add(requests, Ordering::SeqCst);
+                if !answered {
+                    answered = true;
+                    let _ = s.write_all(&raw).await;
+                }
+            }
+        });
+        (tokio::net::TcpStream::connect(addr).await.unwrap(), seen)
+    }
+
+    /// One chunk of a chunked body.
+    fn chunk(data: &str) -> String {
+        format!("{:x}\r\n{data}\r\n", data.len())
+    }
+
+    const SSE_CHUNKED_HEAD: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    fn sse_event(id: u64) -> String {
+        format!("data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"x\":{id}}}}}\n\n")
+    }
+
+    /// The upstream answers in a chunked SSE stream and never ends it.
+    /// The answer is returned, and the connection is not used again: a
+    /// second request written into a stream that is still open would be
+    /// read by the peer as part of it, or answered out of turn.
+    #[tokio::test]
+    async fn open_sse_reuse_is_rejected() {
+        let raw = format!("{SSE_CHUNKED_HEAD}{}", chunk(&sse_event(1)));
+        let (tcp, seen) = counting_peer(raw.into_bytes()).await;
+        let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+        let (status, v) = up.post(None, &rpc(1), DEFAULT_TIMEOUT).await.unwrap();
+        assert_eq!((status, &v["result"]["x"]), (200, &json!(1)));
+
+        let err = up.post(None, &rpc(2), DEFAULT_TIMEOUT).await.unwrap_err();
+        assert!(matches!(err, UpstreamError::NotSent(_)), "{err}");
+        assert!(err.retry_safe());
+        assert!(
+            err.to_string()
+                .contains("a new upstream connection is required"),
+            "{err}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the second request never reached the open stream"
+        );
+    }
+
+    /// Battle: several requests after an open SSE stream are all refused
+    /// before anything is written.
+    #[tokio::test]
+    async fn battle_posts_after_open_sse_are_all_not_sent() {
+        let raw = format!("{SSE_CHUNKED_HEAD}{}", chunk(&sse_event(1)));
+        let (tcp, seen) = counting_peer(raw.into_bytes()).await;
+        let up = std::sync::Arc::new(Upstream::handshake(tcp, "h:1").await.unwrap());
+        up.post(None, &rpc(1), DEFAULT_TIMEOUT).await.unwrap();
+
+        let mut tasks = Vec::new();
+        for n in 0..16u64 {
+            let up = up.clone();
+            tasks.push(tokio::spawn(async move {
+                up.post(None, &rpc(10 + n), DEFAULT_TIMEOUT).await
+            }));
+        }
+        for task in tasks {
+            let err = task.await.unwrap().unwrap_err();
+            assert!(matches!(err, UpstreamError::NotSent(_)), "{err}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// An SSE body that ends (final chunk) leaves the connection usable.
+    #[tokio::test]
+    async fn ended_sse_keeps_the_connection() {
+        let first = format!("{SSE_CHUNKED_HEAD}{}0\r\n\r\n", chunk(&sse_event(1)));
+        let second = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}";
+        assert_eq!(second.split("\r\n\r\n").nth(1).unwrap().len(), 36);
+        let (tcp, seen) = two_answer_peer(first.into_bytes(), second.as_bytes().to_vec()).await;
+        let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+        up.post(None, &rpc(1), DEFAULT_TIMEOUT).await.unwrap();
+        let (status, v) = up.post(None, &rpc(2), DEFAULT_TIMEOUT).await.unwrap();
+        assert_eq!((status, v["id"].clone()), (200, json!(2)));
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// An SSE body with a Content-Length, read to its last byte, leaves
+    /// the connection usable too.
+    #[tokio::test]
+    async fn sized_sse_read_to_the_end_keeps_the_connection() {
+        let event = sse_event(1);
+        let first = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{event}",
+            event.len()
+        );
+        let second = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}";
+        let (tcp, seen) = two_answer_peer(first.into_bytes(), second.as_bytes().to_vec()).await;
+        let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+        up.post(None, &rpc(1), DEFAULT_TIMEOUT).await.unwrap();
+        up.post(None, &rpc(2), DEFAULT_TIMEOUT).await.unwrap();
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A bounded JSON body leaves the connection usable, as before.
+    #[tokio::test]
+    async fn bounded_json_keeps_the_connection() {
+        let answer = |id: u64| {
+            let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}");
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let (tcp, seen) = two_answer_peer(answer(1).into_bytes(), answer(2).into_bytes()).await;
+        let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+        up.post(None, &rpc(1), DEFAULT_TIMEOUT).await.unwrap();
+        up.post(None, &rpc(2), DEFAULT_TIMEOUT).await.unwrap();
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A peer that answers the first request with `first` and the second
+    /// with `second`, and counts the requests it reads.
+    async fn two_answer_peer(
+        first: Vec<u8>,
+        second: Vec<u8>,
+    ) -> (
+        tokio::net::TcpStream,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut answers = vec![second, first];
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                let n = match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                if buf[..n].windows(9).any(|w| w == b"POST /mcp") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if let Some(answer) = answers.pop() {
+                        let _ = s.write_all(&answer).await;
+                    }
+                }
+            }
+        });
+        (tokio::net::TcpStream::connect(addr).await.unwrap(), seen)
+    }
+
+    /// A peer that writes `raw` in pieces cut at `cuts`, then keeps the
+    /// socket open, and counts the requests it reads.
+    async fn sliced_peer(
+        raw: Vec<u8>,
+        cuts: Vec<usize>,
+    ) -> (
+        tokio::net::TcpStream,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut answered = false;
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                let n = match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                if buf[..n].windows(9).any(|w| w == b"POST /mcp") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                if !answered {
+                    answered = true;
+                    let mut from = 0;
+                    for cut in cuts.iter().copied().chain([raw.len()]) {
+                        let to = cut.clamp(from, raw.len());
+                        if to > from {
+                            let _ = s.write_all(&raw[from..to]).await;
+                            let _ = s.flush().await;
+                            tokio::task::yield_now().await;
+                            from = to;
+                        }
+                    }
+                }
+            }
+        });
+        (tokio::net::TcpStream::connect(addr).await.unwrap(), seen)
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        /// However the bytes of an open chunked SSE stream are cut on
+        /// the wire, and whatever precedes the answer in it, the post
+        /// returns the answer and the connection is never used again.
+        #[test]
+        fn open_sse_in_any_slicing_is_answered_then_poisoned(
+            cuts in proptest::collection::vec(0usize..400, 0..12),
+            noise in 0usize..4,
+            two_chunks in proptest::prelude::any::<bool>(),
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let mut events = String::new();
+                for n in 0..noise {
+                    events.push_str(&format!(
+                        "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"n\":{n}}}}}\n\n"
+                    ));
+                }
+                events.push_str(&sse_event(7));
+                let body = if two_chunks {
+                    let mid = events.len() / 2;
+                    format!("{}{}", chunk(&events[..mid]), chunk(&events[mid..]))
+                } else {
+                    chunk(&events)
+                };
+                let raw = format!("{SSE_CHUNKED_HEAD}{body}").into_bytes();
+                let mut cuts = cuts;
+                cuts.sort_unstable();
+                let (tcp, seen) = sliced_peer(raw, cuts).await;
+                let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+                let (status, v) = up.post(None, &rpc(7), DEFAULT_TIMEOUT).await.unwrap();
+                assert_eq!((status, &v["result"]["x"]), (200, &json!(7)));
+                let err = up.post(None, &rpc(8), DEFAULT_TIMEOUT).await.unwrap_err();
+                assert!(matches!(err, UpstreamError::NotSent(_)), "{err}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+            });
+        }
+    }
+
+    /// The message of a poisoned connection names no cause that is not
+    /// the cause: a timeout and an open SSE stream read the same.
+    #[tokio::test]
+    async fn timeout_and_open_sse_share_the_poisoned_message() {
+        let tcp = raw_peer(Vec::new(), Duration::from_secs(30)).await;
+        let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+        let t = Duration::from_millis(100);
+        let _ = up.post(None, &rpc(1), t).await;
+        let err = up.post(None, &rpc(2), t).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("a new upstream connection is required"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("earlier timeout"), "{err}");
     }
 
     #[tokio::test]

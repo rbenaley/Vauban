@@ -12,7 +12,8 @@ Related:
 
 - [MCP Architecture 1.0](../technical/Vauban_MCP_Architecture_EN(1.0).md) §4
 - [ADR 009](../adr/009-mcp-no-oauth-for-now.md)
-- [MCP staging acceptance](mcp_staging_gwt_acceptance.md)
+- [MCP staging acceptance](mcp_staging_gwt_acceptance.md) (section A2:
+  Discover against a server that keeps its SSE stream open)
 - Lint: `vauban-proxy-mcp/scripts/check_mcp_no_lab_escape.sh`
 
 ## Automated prerequisites
