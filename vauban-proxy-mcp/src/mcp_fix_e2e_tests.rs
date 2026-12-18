@@ -1652,6 +1652,120 @@ async fn e2e_recording_masks_credential_values() {
     assert_cast_mirrors_jsonl(&e);
 }
 
+/// Every file under `dir`, read as text.
+pub(crate) fn all_recording_text(dir: &std::path::Path) -> String {
+    let mut out = String::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push_str(&String::from_utf8_lossy(&std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+/// H4: the secret shapes the mask once missed never reach the recording
+/// (JSONL nor cast), under normalised keys, in named header pairs, in
+/// URLs and as Vauban tickets; the agent still gets its reply.
+#[tokio::test]
+async fn e2e_recording_masks_every_added_secret_shape() {
+    let e = E2e::start(Mode::default()).await;
+    let vbw = format!("vbw_{}", "AbCd0123_-".repeat(4));
+    let vbn = format!("vbn_{}", "0123456789abcdef".repeat(4));
+    let secrets = [
+        "dXNlcjpwYXNzLXNlY3JldA==",
+        "Url-Pass-7781",
+        "QueryTok-5521",
+        "KeyedApiKey-9931",
+        "PairBearer-4471",
+        "Passwd-3391",
+        vbw.as_str(),
+        vbn.as_str(),
+    ];
+    let args = json!({
+        "auth_header": "Basic dXNlcjpwYXNzLXNlY3JldA==",
+        "dsn": "postgres://app:Url-Pass-7781@db.example/x",
+        "link": "https://h.example/cb?access_token=QueryTok-5521&page=2",
+        "X-Api-Key": "KeyedApiKey-9931",
+        "headers": [{ "name": "Authorization", "value": "PairBearer-4471" }],
+        "db-passwd": "Passwd-3391",
+        "note": format!("ticket {vbw} and key {vbn}"),
+    });
+    let (st, out) = e.call("echo", args).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert!(
+        out.to_string().contains("QueryTok-5521"),
+        "agent reply is not redacted"
+    );
+
+    let ev = e.tool_events();
+    assert_eq!(ev[0]["args"]["auth_header"], "Basic ***");
+    assert_eq!(ev[0]["args"]["dsn"], "postgres://app:***@db.example/x");
+    assert_eq!(
+        ev[0]["args"]["link"],
+        "https://h.example/cb?access_token=***&page=2"
+    );
+    assert_eq!(ev[0]["args"]["X-Api-Key"], "***");
+    assert_eq!(ev[0]["args"]["headers"][0]["value"], "***");
+    assert_eq!(ev[0]["args"]["db-passwd"], "***");
+    assert_eq!(ev[0]["args"]["note"], "ticket *** and key ***");
+    let raw = all_recording_text(&e.dir);
+    for s in secrets {
+        assert!(!raw.contains(s), "{s} leaked into the recording");
+    }
+    assert_cast_mirrors_jsonl(&e);
+}
+
+/// Attack: a tool argument that is a JSON text giving a key twice
+/// (`{"password":"…","password":"***"}`) kept its first secret in clear
+/// (the parse kept the last value, clean, and the bytes were returned
+/// as sent). Now no value of the text reaches the recording, and only
+/// the masked spans change. Key material names (`signing_key`, `seed`)
+/// are masked.
+#[tokio::test]
+async fn attack_a_json_text_giving_a_key_twice_never_records_its_secret() {
+    let e = E2e::start(Mode::default()).await;
+    let ghp = format!("ghp_{}", "Zx9Yw8Vu7Ts6Rq5Po4Nm");
+    let doc = format!(
+        "{{\"password\":\"Dup-Pass-6621\",\"password\":\"***\",\"note\":\"{ghp}\",\"note\":\"x\",\"n\":123456789012345678901}}"
+    );
+    let args = json!({
+        "doc": doc,
+        "signing_key": "SignKey-3371",
+        "wallet": {"seed": "Seed-5519", "mnemonic": "Mnemo-8812"},
+    });
+    let (st, out) = e.call("echo", args).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert!(
+        out.to_string().contains("Dup-Pass-6621"),
+        "agent reply is not redacted"
+    );
+    let ev = e.tool_events();
+    assert_eq!(
+        ev[0]["args"]["doc"],
+        "{\"password\":\"***\",\"password\":\"***\",\"note\":\"***\",\"note\":\"x\",\"n\":123456789012345678901}"
+    );
+    assert_eq!(ev[0]["args"]["signing_key"], "***");
+    assert_eq!(ev[0]["args"]["wallet"]["seed"], "***");
+    assert_eq!(ev[0]["args"]["wallet"]["mnemonic"], "***");
+    let raw = all_recording_text(&e.dir);
+    for s in [
+        "Dup-Pass-6621",
+        ghp.as_str(),
+        "SignKey-3371",
+        "Seed-5519",
+        "Mnemo-8812",
+    ] {
+        assert!(!raw.contains(s), "{s} leaked into the recording");
+    }
+    assert_cast_mirrors_jsonl(&e);
+}
+
 /// If the intent line cannot be synced, nothing reaches the
 /// upstream.
 pub(crate) fn refusing_lease_recording_at(

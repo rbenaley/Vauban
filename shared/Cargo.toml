@@ -107,7 +107,7 @@ client-acl = ["dep:ipnetwork"]
 # Enables shared::sftp_mandate (secret shape, SHA3-256 hash, canonical
 # address, bounds of the SFTP listener). Tokio-free pure functions.
 sftp-mandate = ["dep:sha3", "dep:subtle"]
-json-redact = ["dep:serde_json"]
+json-redact = ["dep:serde_json", "dep:base64"]
 # shared::vault_envelope bound form (MCP secrets sealed for one asset):
 # vauban-vault seals and opens it, proxy-mcp checks the asset before
 # asking the vault, the supervisor migration re-seals legacy rows.

@@ -87,6 +87,18 @@ impl ToolCallOutcome {
     }
 }
 
+/// Decisions of a refused `tools/call`: its arguments are kept as a digest.
+pub const REFUSED_DECISIONS: [&str; 4] = ["deny", "hitl_deny", "suspended", "throttle"];
+
+/// Size and BLAKE3 of the arguments a refused call sent.
+pub fn args_digest(args: &Value) -> Value {
+    let s = args.to_string();
+    json!({
+        "bytes": s.len(),
+        "blake3": blake3::hash(s.as_bytes()).to_hex().to_string(),
+    })
+}
+
 /// Objects/arrays are redacted in place; scalars are replaced by a digest.
 fn redact_response(r: &Value) -> Value {
     match r {
@@ -835,7 +847,14 @@ impl McpAudit {
         args: Option<&Value>,
         response: Option<&Value>,
     ) -> std::io::Result<()> {
-        let args_r = args.map(redact_sensitive_json);
+        // A refused call keeps only the size and digest of what was sent:
+        // a secret tried on a refused tool is never recorded, and a flood
+        // of refused calls cannot fill the record with payloads.
+        let args_r = match args {
+            Some(a) if REFUSED_DECISIONS.contains(&decision) => Some(args_digest(a)),
+            Some(a) => Some(redact_sensitive_json(a)),
+            None => None,
+        };
         let resp_r = response.map(redact_response);
         let event = json!({
             "ts": Self::rfc3339_now(),

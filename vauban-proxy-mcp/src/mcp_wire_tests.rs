@@ -262,6 +262,41 @@ async fn closing_reasons_and_sentences_are_frozen() {
     }
 }
 
+/// What an auditor reads in place of a secret: `***`, the name or scheme
+/// kept before it (`Basic ***`, `PGPASSWORD=***`, a URL's user), and the
+/// `{bytes, blake3}` digest a refused call keeps of its arguments.
+#[tokio::test]
+async fn redaction_mask_and_refused_digest_are_frozen() {
+    let e = E2e::start(Mode::default()).await;
+    e.call(
+        "echo",
+        json!({
+            "credentials": "c",
+            "hdr": "Basic dXNlcjpwYXNzLXNlY3JldA==",
+            "env": "PGPASSWORD=hunter2-wire",
+            "dsn": "postgres://app:Url-Pass-7781@db.example/x",
+            "jwt": "see eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl here",
+        }),
+    )
+    .await;
+    let args = &e.tool_events()[0]["args"];
+    assert_eq!(args["credentials"], "***");
+    assert_eq!(args["hdr"], "Basic ***");
+    assert_eq!(args["env"], "PGPASSWORD=***");
+    assert_eq!(args["dsn"], "postgres://app:***@db.example/x");
+    assert_eq!(args["jwt"], "see *** here");
+
+    e.call("not_allowed", json!({"k": 1})).await;
+    let deny = e.tool_events().pop().unwrap();
+    assert_eq!(deny["decision"], "deny");
+    assert_eq!(keys(&deny["args"]), set(&["bytes", "blake3"]));
+    assert_eq!(deny["args"]["bytes"], 7);
+    assert_eq!(
+        deny["args"]["blake3"],
+        blake3::hash(br#"{"k":1}"#).to_hex().to_string()
+    );
+}
+
 /// What an agent reads when its visit's recording reached the cap, the
 /// reason web stores, and the fields the end line, `meta.json` and the
 /// WORM seal carry for auditors.
