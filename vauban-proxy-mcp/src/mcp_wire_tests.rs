@@ -1129,3 +1129,51 @@ async fn the_secret_refused_worm_lines_are_frozen() {
     }
     assert_eq!(lines[1]["discovery"], true);
 }
+
+/// What an agent reads of the version negotiation: the versions Vauban
+/// speaks, the one it offers, and the two refusals.
+#[tokio::test]
+async fn protocol_version_negotiation_is_frozen() {
+    assert_eq!(
+        crate::protocol_version::PROTOCOL_VERSIONS,
+        &["2024-11-05", "2025-03-26"]
+    );
+    let e = crate::mcp_fix_e2e_tests::approved_session(Mode::default(), None).await;
+    let (_, out) = e
+        .rpc(
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
+        )
+        .await;
+    assert_eq!(out["result"]["protocolVersion"], "2025-03-26", "{out}");
+
+    let e = E2e::start(Mode::default()).await;
+    let (_, out) = e
+        .rpc(
+            "initialize",
+            json!({"protocolVersion": "latest", "capabilities": {}}),
+        )
+        .await;
+    assert_eq!(out["error"]["code"], -32600, "{out}");
+    assert_eq!(out["error"]["message"], "unsupported_protocol_version");
+
+    let mut mode = Mode::default();
+    mode.raw_replies.insert(
+        "initialize".into(),
+        json!({"jsonrpc": "2.0", "id": 7,
+               "result": {"protocolVersion": "2025-06-18", "capabilities": {}}}),
+    );
+    let e = crate::mcp_fix_e2e_tests::approved_session(mode, None).await;
+    let (_, out) = e
+        .rpc(
+            "initialize",
+            json!({"protocolVersion": "2025-03-26", "capabilities": {}}),
+        )
+        .await;
+    assert_eq!(out["error"]["code"], -32010, "{out}");
+    assert_eq!(out["error"]["message"], "upstream_protocol_error");
+    assert_eq!(
+        out["error"]["data"]["detail"],
+        "upstream answered a protocol version Vauban does not speak"
+    );
+}
