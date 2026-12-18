@@ -168,6 +168,10 @@ pub struct CreateAssetWebForm {
     /// `on` tells the MCP upstream who is behind each visit; stored as
     /// `connection_config.forward_identity_headers`. Ignored for non-MCP assets.
     pub mcp_forward_identity: Option<String>,
+    /// The secret an MCP upstream wants in `Authorization: Bearer`, stored
+    /// as `connection_config.password`, sealed for the asset. Ignored for
+    /// non-MCP assets (see `form_password`).
+    pub mcp_upstream_secret: Option<String>,
 }
 
 /// `on` turns identity forwarding on and any other answer turns it off.
@@ -320,6 +324,23 @@ pub async fn create_asset_web(
         return flash_redirect(flash.error(msg), "/assets/manage/new");
     }
 
+    let password = match super::form_password(
+        parsed_asset_type,
+        form.ssh_password.as_deref(),
+        form.mcp_upstream_secret.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(msg) => return flash_redirect(flash.error(msg), &create_form_draft_path(&form)),
+    };
+    // An upstream secret never rests in clear: without a vault to seal it
+    // for the asset, it is refused (SSH / RDP keep their own posture).
+    if parsed_asset_type == AssetType::Mcp && password.is_some() && state.vault_client.is_none() {
+        return flash_redirect(
+            flash.error(super::MCP_UPSTREAM_SECRET_NEEDS_VAULT),
+            &create_form_draft_path(&form),
+        );
+    }
+
     // Kerberos RDP requires an FQDN target (SPN TERMSRV/<fqdn>) and a
     // DNS-form domain (the realm): reject an IP-literal hostname, a missing
     // domain or a NetBIOS short name fail-closed, before persisting anything.
@@ -431,7 +452,7 @@ pub async fn create_asset_web(
         parsed_asset_type,
         form.ssh_username.as_deref(),
         form.ssh_auth_type.as_deref(),
-        form.ssh_password.as_deref(),
+        password,
         eff_private_key.as_deref(),
         form.ssh_passphrase.as_deref(),
         form.rdp_domain.as_deref(),
@@ -1533,6 +1554,12 @@ pub struct UpdateAssetForm {
     /// MCP upstream SPKI pin (see `CreateAssetWebForm::mcp_tls_spki`).
     /// Blank keeps the stored pin.
     pub mcp_tls_spki: Option<String>,
+    /// See `CreateAssetWebForm::mcp_upstream_secret`. Blank keeps the
+    /// stored secret.
+    #[serde(alias = "vbn_upstream_secret")]
+    pub mcp_upstream_secret: Option<String>,
+    /// `on` removes the stored upstream secret (MCP only).
+    pub mcp_upstream_secret_remove: Option<String>,
 }
 
 /// Form data for deleting an asset (admin web form).
@@ -1862,12 +1889,35 @@ pub async fn update_asset_web(
         );
     }
 
+    let password = match super::form_password(
+        effective_asset_type,
+        form.ssh_password.as_deref(),
+        form.mcp_upstream_secret.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error(msg),
+                &format!("/assets/manage/{asset_uuid}/edit"),
+            );
+        }
+    };
+    if effective_asset_type == AssetType::Mcp && password.is_some() && state.vault_client.is_none()
+    {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(super::MCP_UPSTREAM_SECRET_NEEDS_VAULT),
+            &format!("/assets/manage/{asset_uuid}/edit"),
+        );
+    }
+
     let mut connection_config = compute_updated_connection_config(
         &existing.connection_config,
         effective_asset_type,
         form.ssh_username.as_deref(),
         form.ssh_auth_type.as_deref(),
-        form.ssh_password.as_deref(),
+        password,
         eff_update_private_key.as_deref(),
         form.ssh_passphrase.as_deref(),
         form.rdp_domain.as_deref(),
@@ -1875,6 +1925,18 @@ pub async fn update_asset_web(
         eff_update_public_key.as_deref(),
         form.rdp_auth_mode.as_deref(),
     );
+    if let Err(msg) = super::apply_mcp_upstream_secret_removal(
+        &mut connection_config,
+        effective_asset_type,
+        form.mcp_upstream_secret_remove.as_deref(),
+        password,
+    ) {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(msg),
+            &format!("/assets/manage/{asset_uuid}/edit"),
+        );
+    }
     if effective_asset_type == crate::models::asset::AssetType::Mcp
         && let Err(msg) =
             super::apply_mcp_tls_spki(&mut connection_config, form.mcp_tls_spki.as_deref())

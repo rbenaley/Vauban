@@ -1896,3 +1896,188 @@ async fn saved_secrets_are_sealed_in_the_domain_of_their_asset_type() {
         ]
     );
 }
+
+// ============================================================================
+// An MCP asset's upstream secret (`connection_config.password`).
+// ============================================================================
+
+/// `build_connection_config` for MCP keeps a non-empty upstream secret as
+/// `password` (sealed downstream) and nothing of the SSH / RDP fields.
+#[test]
+fn build_connection_config_mcp_keeps_the_upstream_secret_only() {
+    let cfg = build_connection_config(
+        AssetType::Mcp,
+        None,
+        Some("ssh_key"),
+        Some("sk-crm-upstream"),
+        Some("-----BEGIN OPENSSH PRIVATE KEY-----"),
+        Some("phrase"),
+        Some("CORP"),
+        Some("generated"),
+        Some("ssh-ed25519 AAAA"),
+        Some("kerberos"),
+    );
+    assert_eq!(cfg["password"], "sk-crm-upstream");
+    assert_eq!(cfg["auth_type"], "none");
+    assert_eq!(cfg["allowed_tools"], serde_json::json!([]));
+    for key in [
+        "private_key",
+        "passphrase",
+        "domain",
+        "ssh_key_source",
+        "ssh_public_key",
+        "rdp_auth_mode",
+    ] {
+        assert!(cfg.get(key).is_none(), "{key} on an MCP row: {cfg}");
+    }
+    for blank in [None, Some("")] {
+        let cfg = build_connection_config(
+            AssetType::Mcp,
+            None,
+            None,
+            blank,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(cfg.get("password").is_none(), "{blank:?}: {cfg}");
+    }
+}
+
+/// `compute_updated_connection_config` for MCP: blank keeps the stored
+/// secret (ciphertext untouched), a new value replaces it, and the other
+/// credential fields are never added.
+#[test]
+fn compute_updated_connection_config_mcp_blank_keeps_new_replaces() {
+    let existing = serde_json::json!({
+        "password": "v1:STORED",
+        "mcp_upstream_tls_spki": "SHA256:pin",
+        "allowed_tools": ["echo"],
+    });
+    for blank in [None, Some("")] {
+        let cfg = compute_updated_connection_config(
+            &existing,
+            AssetType::Mcp,
+            None,
+            None,
+            blank,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(cfg, existing, "{blank:?} keeps the row as it was");
+    }
+    let cfg = compute_updated_connection_config(
+        &existing,
+        AssetType::Mcp,
+        None,
+        Some("password"),
+        Some("sk-rotated"),
+        Some("KEY"),
+        Some("phrase"),
+        Some("CORP"),
+        Some("generated"),
+        Some("ssh-ed25519 AAAA"),
+        Some("kerberos"),
+    );
+    assert_eq!(cfg["password"], "sk-rotated");
+    assert_eq!(cfg["mcp_upstream_tls_spki"], "SHA256:pin");
+    for key in [
+        "auth_type",
+        "private_key",
+        "passphrase",
+        "domain",
+        "ssh_key_source",
+        "ssh_public_key",
+        "rdp_auth_mode",
+    ] {
+        assert!(cfg.get(key).is_none(), "{key} on an MCP row: {cfg}");
+    }
+}
+
+/// The builders' `password` for an MCP asset comes from the upstream
+/// secret field only; SSH / RDP keep the Secret field and ignore it.
+#[test]
+fn form_password_takes_the_field_of_the_asset_type() {
+    assert_eq!(
+        form_password(AssetType::Mcp, Some("ssh-pw"), Some("sk-up")),
+        Ok(Some("sk-up"))
+    );
+    for blank in [None, Some(""), Some("   ")] {
+        assert_eq!(
+            form_password(AssetType::Mcp, Some("ssh-pw"), blank),
+            Ok(None),
+            "{blank:?}: the generic Secret never becomes a bearer"
+        );
+    }
+    assert_eq!(
+        form_password(AssetType::Mcp, None, Some("with\ttab")),
+        Ok(Some("with\ttab"))
+    );
+    for bad in ["line\nbreak", "cr\rhere", "nul\0", "del\u{7f}"] {
+        assert_eq!(
+            form_password(AssetType::Mcp, None, Some(bad)),
+            Err(MCP_UPSTREAM_SECRET_CONTROL_CHARS.to_string()),
+            "{bad:?}"
+        );
+    }
+    for ty in [AssetType::Ssh, AssetType::Rdp, AssetType::IacsModbus] {
+        assert_eq!(
+            form_password(ty, Some("ssh-pw"), Some("sk-up")),
+            Ok(Some("ssh-pw"))
+        );
+        assert_eq!(form_password(ty, None, Some("sk-up")), Ok(None));
+    }
+}
+
+/// The remove box drops the stored secret of an MCP asset, refuses to be
+/// ticked with a new secret, and does nothing elsewhere.
+#[test]
+fn apply_mcp_upstream_secret_removal_rules() {
+    let stored = serde_json::json!({"password": "v1:STORED", "allowed_tools": []});
+
+    let mut cfg = stored.clone();
+    apply_mcp_upstream_secret_removal(&mut cfg, AssetType::Mcp, Some("on"), None).unwrap();
+    assert!(cfg.get("password").is_none());
+    assert_eq!(cfg["allowed_tools"], serde_json::json!([]));
+
+    for remove in [None, Some(""), Some("off")] {
+        let mut cfg = stored.clone();
+        apply_mcp_upstream_secret_removal(&mut cfg, AssetType::Mcp, remove, None).unwrap();
+        assert_eq!(cfg, stored, "{remove:?}");
+    }
+
+    let mut cfg = stored.clone();
+    assert_eq!(
+        apply_mcp_upstream_secret_removal(&mut cfg, AssetType::Mcp, Some("on"), Some("new")),
+        Err(MCP_UPSTREAM_SECRET_REMOVE_AND_SET.to_string())
+    );
+    assert_eq!(cfg, stored);
+
+    let mut cfg = stored.clone();
+    apply_mcp_upstream_secret_removal(&mut cfg, AssetType::Ssh, Some("on"), None).unwrap();
+    assert_eq!(cfg, stored, "an SSH password is not removed by this box");
+}
+
+/// The refusal sentences an administrator reads.
+#[test]
+fn mcp_upstream_secret_sentences() {
+    assert_eq!(
+        MCP_UPSTREAM_SECRET_CONTROL_CHARS,
+        "The upstream secret cannot contain line breaks or other control characters."
+    );
+    assert_eq!(
+        MCP_UPSTREAM_SECRET_NEEDS_VAULT,
+        "The upstream secret cannot be saved: the vault is not available to seal it."
+    );
+    assert_eq!(
+        MCP_UPSTREAM_SECRET_REMOVE_AND_SET,
+        "Type a new upstream secret or remove the current one, not both."
+    );
+}

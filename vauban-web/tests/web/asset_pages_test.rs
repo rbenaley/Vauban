@@ -1513,6 +1513,12 @@ async fn test_asset_create_form_uses_credential_neutral_inputs() {
         ("vbn_account", "ssh_username", "Account Name"),
         ("vbn_secret", "ssh_password", "Secret"),
         ("vbn_secret_phrase", "ssh_passphrase", "Key Passphrase"),
+        // An MCP asset's upstream secret (shown for MCP only).
+        (
+            "vbn_upstream_secret",
+            "mcp_upstream_secret",
+            "Upstream secret",
+        ),
     ] {
         assert_secret_input_contract(
             &body,
@@ -1568,6 +1574,56 @@ async fn test_asset_edit_form_uses_credential_neutral_inputs() {
             false,
         );
     }
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// An MCP asset's edit form: the upstream secret field keeps the same
+/// contract, and neither the stored ciphertext nor any `password` value
+/// reaches the page.
+#[tokio::test]
+#[serial]
+async fn test_mcp_asset_edit_form_uses_credential_neutral_upstream_secret() {
+    use diesel_async::RunQueryDsl;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(
+        &mut conn,
+        &app.auth_service,
+        &unique_name("mcp_edit_neutral"),
+    )
+    .await;
+    let asset = create_test_ssh_asset(&mut conn, &unique_name("mcp-edit-neutral")).await;
+    diesel::sql_query(
+        "UPDATE assets SET asset_type = 'mcp', connection_config = \
+         '{\"password\": \"v1:STORED-CIPHERTEXT\", \"allowed_tools\": []}' WHERE uuid = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(asset.asset.uuid)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let response = app
+        .server
+        .get(&format!("/assets/manage/{}/edit", asset.asset.uuid))
+        .add_header(header::AUTHORIZATION, app.auth_header(&admin.token))
+        .await;
+    assert_status(&response, 200);
+    let body = response.text();
+    assert_secret_input_contract(
+        &body,
+        "vbn_upstream_secret",
+        "mcp_upstream_secret",
+        "Upstream secret",
+        "MCP asset edit form (Upstream secret)",
+        false,
+    );
+    assert!(body.contains("Leave blank to keep current secret"));
+    assert!(body.contains("Remove upstream secret"));
+    assert!(
+        !body.contains("STORED-CIPHERTEXT"),
+        "the stored secret never reaches the page"
+    );
 
     test_db::cleanup(&mut conn).await;
 }
@@ -1644,6 +1700,12 @@ fn test_secret_input_visual_mask_is_wired() {
         "vauban.css must apply `text-security-disc` to the Secret input \
          (create: data-real-name=\"ssh_password\"; edit: #vbn_secret) \
          (ASSET-SECRET-VISUAL-MASK-20260420)."
+    );
+    assert!(
+        css.contains("input[data-real-name=\"mcp_upstream_secret\"]")
+            && css.contains("#vbn_upstream_secret"),
+        "vauban.css must mask an MCP asset's upstream secret too \
+         (create: data-real-name=\"mcp_upstream_secret\"; edit: #vbn_upstream_secret)."
     );
 }
 
