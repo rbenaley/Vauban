@@ -1295,6 +1295,56 @@ async fn control_loop_survives_a_bad_identity_and_stops_on_shutdown() {
     .expect("control loop exits on Shutdown after a rejected identity");
 }
 
+/// Under load the supervisor pipe carries many broker replies at once. The
+/// Ping behind them must still be answered before the supervisor's 2 s
+/// heartbeat wait ends, or the supervisor restarts the whole proxy group.
+#[tokio::test]
+async fn battle_a_ping_behind_a_burst_of_broker_replies_is_answered_in_time() {
+    let (leaf, sup) = shared::ipc::IpcChannel::pair().unwrap();
+    let (shutdown_tx, _shutdown_rx) = broadcast::channel(1);
+    let (_lease_tx, lease_rx) = tokio::sync::mpsc::channel(1);
+    let (_tcp_tx, tcp_rx) = mpsc::unbounded_channel();
+    for request_id in 0..60 {
+        sup.send(&Message::RecordingFileResponse {
+            request_id,
+            session_id: format!("visit-{request_id}"),
+            success: false,
+            error: Some("refused".into()),
+        })
+        .unwrap();
+    }
+    sup.send(&Message::Control(ControlMessage::Ping { seq: 9 }))
+        .unwrap();
+    let control = tokio::spawn(supervisor_control_loop(
+        leaf,
+        shutdown_tx,
+        None,
+        lease_rx,
+        tcp_rx,
+    ));
+    let started = Instant::now();
+    let pong = loop {
+        match sup.try_recv() {
+            Ok(Message::Control(ControlMessage::Pong { seq, .. })) => break seq,
+            Ok(_) => {}
+            Err(_) => {
+                assert!(
+                    started.elapsed() < Duration::from_millis(1000),
+                    "no Pong within 1 s behind 60 broker replies"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    assert_eq!(pong, 9);
+    sup.send(&Message::Control(ControlMessage::Shutdown))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), control)
+        .await
+        .expect("control loop stops on Shutdown")
+        .unwrap();
+}
+
 fn identity(matching: bool) -> (Vec<u8>, String) {
     let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     let key = rcgen::KeyPair::generate().expect("key");

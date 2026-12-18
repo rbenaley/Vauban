@@ -1715,6 +1715,13 @@ anti-SSRF rules before handing back a connected socket:
   Web refuses an asset without a pin before asking for an FD, and the
   proxy refuses again at open, discover and re-broker.
 
+The connected socket, recording file leases and the supervisor's
+heartbeat Pings all come back on one supervisor pipe. The leaf's control
+loop reads every waiting message before it sleeps, so a burst of visit
+openings never delays a Pong past the supervisor's heartbeat wait (a
+missed heartbeat restarts the whole proxy group, SSH, RDP and web
+included).
+
 Hop 3 is hyper HTTP/1.1 over the pinned stream (`upstream_http.rs`). It
 decodes `Content-Length`, chunked and SSE responses, sends `Accept:
 application/json, text/event-stream`, carries the upstream
@@ -2118,6 +2125,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Redaction: not applicable, it is a pure function of one value and writes no shared row; the recording writer it feeds has its own battle (`battle_calls_racing_the_cap_never_run_unrecorded`) | — |
 | Forty-eight calls racing the recording cap on one visit: every intent has its result, every call the server ran is on record, the visit ends on `recording_limit` (`battle_calls_racing_the_cap_never_run_unrecorded`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | 32 writers of retried lines racing the visit's end: a late line goes to the WORM log and opens no window (`battle_a_refused_line_racing_the_end_opens_no_window`) | `vauban-proxy-mcp/src/audit.rs` |
+| A Ping queued behind sixty broker replies on the supervisor pipe is answered well inside the supervisor's 2 s heartbeat wait: the control loop reads every waiting message before it sleeps (`battle_a_ping_behind_a_burst_of_broker_replies_is_answered_in_time`). Before, it read one message per 50 ms, so a burst of visit openings made the supervisor restart the proxy group | `vauban-proxy-mcp/src/mcp_pyramid_tests.rs` |
 | 32 re-brokers of one visit dropped at random moments: the slot is never left taken | `vauban-proxy-mcp/src/upstream_rebroker_tests.rs` (`battle_racing_dropped_rebrokers_never_keep_the_slot`, `a_dropped_rebroker_releases_its_slot`) |
 | Protocol version: not applicable, the negotiation writes no shared row (one visit, one `initialize`) | — |
 | Concurrent CheckStep allows one | `shared/tests/mcp_mandate_battle.rs` |
