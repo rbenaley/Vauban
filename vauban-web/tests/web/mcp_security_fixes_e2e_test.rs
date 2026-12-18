@@ -1537,7 +1537,7 @@ async fn unverifiable_server_is_noted_only_once_the_audit_confirms() {
 
 /// A quarantine lost: the asset is removed while the write waits for its
 /// row. Nothing is left to quarantine, the report is acknowledged, and
-/// nothing is audited.
+/// the quarantine, audited first, is corrected (`asset_deleted`).
 #[tokio::test]
 #[serial]
 async fn battle_a_drift_that_loses_its_asset_is_acknowledged() {
@@ -1563,7 +1563,7 @@ async fn battle_a_drift_that_loses_its_asset_is_acknowledged() {
     };
     let (got, ()) = tokio::join!(report, other);
     got.expect("nothing left to quarantine: acknowledged");
-    assert!(audit.lock().unwrap().is_empty(), "nothing audited");
+    assert_announced_then_corrected(&audit, "asset_deleted");
     test_db::cleanup(&mut conn).await;
 }
 
@@ -1677,8 +1677,9 @@ fn audit_lines(log: &crate::common::AuditLog) -> Vec<serde_json::Value> {
 
 /// Battle: a drift report whose catalogue write loses every
 /// compare-and-swap (another writer changes the row each time the write
-/// waits for it). Nothing is quarantined or audited, and the report is not
-/// acknowledged (the proxy sends it again).
+/// waits for it). Nothing is quarantined, the quarantine audited first is
+/// corrected (`conflict`), and the report is not acknowledged (the proxy
+/// sends it again).
 #[tokio::test]
 #[serial]
 async fn battle_a_drift_that_keeps_losing_its_write_is_not_acknowledged() {
@@ -1705,12 +1706,82 @@ async fn battle_a_drift_that_keeps_losing_its_write_is_not_acknowledged() {
         Some(ToolCatalogStatus::Approved),
         "nothing quarantined"
     );
-    assert!(audit_lines(&audit).is_empty(), "nothing audited");
+    assert_announced_then_corrected(&audit, "conflict");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The lines of a quarantine audited first and then not written: the
+/// announcement, then its correction with `reason`.
+fn assert_announced_then_corrected(log: &crate::common::AuditLog, reason: &str) {
+    let lines = audit_lines(log);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["event"], "mcp_tool_quarantined");
+    assert_eq!(lines[1]["event"], "mcp_tool_quarantined_not_applied");
+    assert_eq!(lines[1]["reason"], reason);
+    assert_eq!(lines[1]["tool"], lines[0]["tool"]);
+    assert_eq!(lines[1]["live_fp"], lines[0]["live_fp"]);
+}
+
+/// A drift quarantine is audited before it is written: refused by the
+/// audit, the tool stays approved and the report is not acknowledged (the
+/// proxy sends it again); confirmed, one line names the fingerprints.
+#[tokio::test]
+#[serial]
+async fn attack_a_drift_the_audit_refuses_is_neither_written_nor_acknowledged() {
+    use vauban_web::services::mcp_tool_drift::QUARANTINE_EVENT;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("drift_aud")).await;
+    let asset = seed_asset(&mut conn, admin.user.id).await;
+    let visit = visit_on(app, &asset).await;
+
+    let mut refusing = app.app_state.clone();
+    let refused = crate::common::fake_audit(&mut refusing, false);
+    let err = handle_drift(&refusing, tool_report(visit, &asset))
+        .await
+        .expect_err("not acknowledged: the proxy resends");
+    assert!(err.contains("drift audit not confirmed"), "{err}");
+    assert_eq!(
+        catalog_from_config(&config_of(&mut conn, asset.id).await)[0].status,
+        Some(ToolCatalogStatus::Approved),
+        "nothing written"
+    );
+    assert_eq!(refused.lock().unwrap().len(), 1);
+
+    let mut accepting = app.app_state.clone();
+    let confirmed = crate::common::fake_audit(&mut accepting, true);
+    let report = tool_report(visit, &asset);
+    handle_drift(&accepting, report.clone()).await.unwrap();
+    assert_eq!(
+        catalog_from_config(&config_of(&mut conn, asset.id).await)[0].status,
+        Some(ToolCatalogStatus::Pending)
+    );
+    // The cut of the visit the quarantine took is the cut's own line.
+    let drift_lines = || -> Vec<String> {
+        confirmed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| *t == shared::messages::AuditEventType::McpToolDefinitionDrift)
+            .map(|(_, d)| d.clone())
+            .collect()
+    };
+    let lines = drift_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let d: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(d["event"], QUARANTINE_EVENT);
+    assert_eq!(d["live_fp"], report.live_fp.as_str());
+    assert_eq!(d["approved_fp"], report.approved_fp.as_str());
+    assert_eq!(d["status"], "pending");
+    // Resent once landed: no new line, nothing changes.
+    handle_drift(&accepting, report).await.unwrap();
+    assert_eq!(drift_lines().len(), 1);
     test_db::cleanup(&mut conn).await;
 }
 
 /// A drift report whose catalogue write fails on a database error: not
-/// acknowledged, nothing quarantined or audited.
+/// acknowledged, nothing quarantined, the quarantine audited first is
+/// corrected (`database_error`).
 #[tokio::test]
 #[serial]
 async fn a_drift_whose_write_fails_is_not_acknowledged() {
@@ -1719,7 +1790,8 @@ async fn a_drift_whose_write_fails_is_not_acknowledged() {
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("drift_dbw")).await;
     let asset = seed_asset(&mut conn, admin.user.id).await;
     let mut state = app.app_state.clone();
-    let audit = crate::common::fake_audit(&mut state, true);
+    // The correction itself is refused too: logged, the row stays the truth.
+    let audit = crate::common::fake_audit_deciding(&mut state, |_, d| !d.contains("_not_applied"));
     // The visit first: its row names the asset, which the lock holds.
     let visit = visit_on(app, &asset).await;
     let mut hold = crate::common::RowHold::take(app, "assets", asset.id).await;
@@ -1736,7 +1808,7 @@ async fn a_drift_whose_write_fails_is_not_acknowledged() {
         Some(ToolCatalogStatus::Approved),
         "nothing quarantined"
     );
-    assert!(audit_lines(&audit).is_empty(), "nothing audited");
+    assert_announced_then_corrected(&audit, "database_error");
     test_db::cleanup(&mut conn).await;
 }
 

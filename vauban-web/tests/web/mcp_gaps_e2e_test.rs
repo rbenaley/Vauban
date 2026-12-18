@@ -884,8 +884,8 @@ fn recording_fake_vault() -> (Arc<VaultCryptoClient>, SealRequests) {
     (client, seen)
 }
 
-/// The audit lines of `action`, once at least `want` arrived (the seal is
-/// audited after its write, fire-and-forget), or what arrived in 5 s.
+/// The audit lines of `action`, once at least `want` arrived, or what
+/// arrived in 5 s.
 async fn audited(
     audit: &crate::common::AuditLog,
     action: &str,
@@ -990,6 +990,73 @@ async fn hop1_seals_a_key_missing_since_before_keys_existed() {
         );
     }
 
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Sealing a legacy key is audited first: refused by the audit, nothing
+/// is stored and the visit is refused (no key to sign with); confirmed,
+/// the key is stored and its line names the public key, never the seed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn attack_a_legacy_key_seal_the_audit_refuses_is_not_stored() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gap_sealref")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let mut cfg = asset.connection_config.clone();
+    cfg["forward_identity_headers"] = json!(true);
+    diesel::update(assets::table.filter(assets::id.eq(asset.id)))
+        .set(assets::connection_config.eq(&cfg))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let body = json!({"asset_id": asset.uuid, "justification": GOOD_JUSTIFICATION});
+
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    state.vault_client = Some(fake_vault());
+    let refused = crate::common::fake_audit_deciding(&mut state, |_, d| {
+        !d.contains("mcp_identity_key_sealed")
+    });
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let resp = hop1(&server, app, &user, body.clone()).await;
+    assert!(resp.status_code().is_client_error(), "{}", resp.text());
+    assert!(
+        resp.text()
+            .contains(vauban_web::services::mcp_identity_key::NO_SEALED_KEY),
+        "{}",
+        resp.text()
+    );
+    assert_eq!(stored_identity_key(&mut conn, asset.id).await, (None, None));
+    assert_eq!(
+        audited(&refused, "mcp_identity_key_sealed", 1).await.len(),
+        1
+    );
+    assert!(
+        !proxy
+            .received()
+            .await
+            .iter()
+            .any(|m| matches!(m, Message::McpSessionOpen { .. })),
+        "no visit opened"
+    );
+
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    state.vault_client = Some(fake_vault());
+    let audit = crate::common::fake_audit(&mut state, true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let resp = hop1(&server, app, &user, body).await;
+    assert_eq!(resp.status_code().as_u16(), 200, "{}", resp.text());
+    let (stored, public) = stored_identity_key(&mut conn, asset.id).await;
+    let line = audited(&audit, "mcp_identity_key_sealed", 1)
+        .await
+        .pop()
+        .unwrap();
+    let line: Value = serde_json::from_str(&line.1).unwrap();
+    assert_eq!(line["identity_public_key"], json!(public));
+    assert!(!line.to_string().contains(stored.unwrap().as_str()));
     test_db::cleanup(&mut conn).await;
 }
 
@@ -1291,10 +1358,14 @@ async fn battle_two_first_visits_seal_one_key() {
         release
     );
     assert_eq!(
-        audited(&audit, "mcp_identity_key_sealed", 1).await.len(),
-        1,
-        "only the seal that landed is audited"
+        audited(&audit, "mcp_identity_key_sealed", 2).await.len(),
+        2,
+        "both seals are audited before their write"
     );
+    let lost = audited(&audit, "mcp_identity_key_sealed_not_applied", 1).await;
+    assert_eq!(lost.len(), 1, "the seal that lost is corrected");
+    let lost: Value = serde_json::from_str(&lost[0].1).unwrap();
+    assert_eq!(lost["reason"], "asset_changed");
     assert_eq!(ra.status_code().as_u16(), 200, "{}", ra.text());
     assert_eq!(rb.status_code().as_u16(), 200, "{}", rb.text());
     let (stored, _) = stored_identity_key(&mut conn, asset.id).await;
@@ -1313,6 +1384,46 @@ async fn battle_two_first_visits_seal_one_key() {
         shipped.iter().all(|k| k == stored.as_bytes()),
         "both visits ship the one stored key"
     );
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A legacy key seal whose write fails (a database error) after its line
+/// was confirmed: nothing stored, the visit refused, and the line
+/// corrected (`mcp_identity_key_sealed_not_applied`, `database_error`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_legacy_key_seal_whose_write_fails_is_corrected() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gap_sealdb")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let mut cfg = asset.connection_config.clone();
+    cfg["forward_identity_headers"] = json!(true);
+    diesel::update(assets::table.filter(assets::id.eq(asset.id)))
+        .set(assets::connection_config.eq(&cfg))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    state.vault_client = Some(fake_vault());
+    // The correction itself is refused: it is only logged.
+    let audit = crate::common::fake_audit_deciding(&mut state, |_, d| !d.contains("_not_applied"));
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let body = json!({"asset_id": asset.uuid, "justification": GOOD_JUSTIFICATION});
+    let mut hold = crate::common::RowHold::take(app, "assets", asset.id).await;
+    let fail = async {
+        hold.cancel_waiter("UPDATE \"assets\"").await;
+        hold.commit().await;
+    };
+    let (resp, ()) = tokio::join!(hop1(&server, app, &user, body), fail);
+    assert!(!resp.status_code().is_success(), "{}", resp.text());
+    assert_eq!(stored_identity_key(&mut conn, asset.id).await, (None, None));
+    let fixed = audited(&audit, "mcp_identity_key_sealed_not_applied", 1).await;
+    assert_eq!(fixed.len(), 1);
+    let fixed: Value = serde_json::from_str(&fixed[0].1).unwrap();
+    assert_eq!(fixed["reason"], "database_error");
     test_db::cleanup(&mut conn).await;
 }
 

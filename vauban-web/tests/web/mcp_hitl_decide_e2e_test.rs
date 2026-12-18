@@ -14,25 +14,33 @@ use std::time::Duration;
 use uuid::Uuid;
 use vauban_web::ipc::ProxyMcpClient;
 
+type AuditDecide = fn(&shared::messages::AuditEventType, &str) -> bool;
+
 struct Harness {
     server: TestServer,
     router: axum::Router,
     client: Arc<ProxyMcpClient>,
     peer: IpcChannel,
     session_id: String,
+    audit: Option<crate::common::AuditLog>,
 }
 
 impl Harness {
     async fn new(app: &TestApp) -> Self {
-        Self::build(app, false).await
+        Self::build(app, false, None).await
     }
 
     /// Mailer on and the client bound to the state, as in production.
     async fn with_mailer(app: &TestApp) -> Self {
-        Self::build(app, true).await
+        Self::build(app, true, None).await
     }
 
-    async fn build(app: &TestApp, mailer: bool) -> Self {
+    /// An audit service that confirms the lines `decide` accepts.
+    async fn with_audit(app: &TestApp, decide: AuditDecide) -> Self {
+        Self::build(app, false, Some(decide)).await
+    }
+
+    async fn build(app: &TestApp, mailer: bool, audit: Option<AuditDecide>) -> Self {
         let (web_side, peer) = IpcChannel::pair().unwrap();
         let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
         std::mem::forget(web_side);
@@ -40,6 +48,7 @@ impl Harness {
         tokio::spawn(async move { pump.process_incoming().await });
         let mut state = app.app_state.clone();
         state.proxy_mcp = Some(Arc::clone(&client));
+        let audit = audit.map(|decide| crate::common::fake_audit_deciding(&mut state, decide));
         if mailer {
             state.mailer = vauban_web::services::mailer::Mailer::new(
                 Arc::new(tokio::sync::Notify::new()),
@@ -55,7 +64,21 @@ impl Harness {
             client,
             peer,
             session_id: Uuid::new_v4().to_string(),
+            audit,
         }
+    }
+
+    /// The HITL decision lines web asked the audit for, as JSON.
+    fn decision_lines(&self) -> Vec<serde_json::Value> {
+        self.audit
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| *t == shared::messages::AuditEventType::McpHitlDecided)
+            .map(|(_, d)| serde_json::from_str(d).unwrap())
+            .collect()
     }
 
     /// The proxy announces a pending opened by `requester`.
@@ -475,4 +498,104 @@ async fn mcp_hitl_mails_go_to_approvers_then_to_the_requester_once() {
         mails(app, "mcp.hitl_decided", &approver.user.email).await,
         0
     );
+}
+
+/// Attack: a supervisor's decision the audit refuses is never sent to the
+/// proxy; the pending stays in the queue and the supervisor reads that
+/// nothing was saved. Confirmed, it is sent and its line names the
+/// decision, the pending and the supervisor.
+#[tokio::test]
+#[serial]
+async fn attack_a_hitl_decision_the_audit_refuses_is_not_sent() {
+    let app = TestApp::spawn().await;
+    let (approver, requester) = users(app).await;
+    let csrf = app.generate_csrf_token();
+
+    let h = Harness::with_audit(app, |_, _| false).await;
+    let pid = h.pending(&requester).await;
+    let resp = h
+        .decide(&pid, "approve", &approver.token, &csrf, &csrf)
+        .await;
+    assert_status(&resp, 303);
+    let flash = extract_flash_cookie(&resp).expect("a refusal sets a flash");
+    let page = h
+        .server
+        .get("/sessions/mcp")
+        .add_header(COOKIE, format!("access_token={}; {flash}", approver.token))
+        .await;
+    assert!(
+        page.text()
+            .contains(vauban_web::handlers::web::AUDIT_REFUSED_MESSAGE),
+        "the supervisor is told nothing was saved"
+    );
+    assert!(h.forwarded().await.is_empty(), "nothing sent to the proxy");
+    assert!(h.client.get_hitl_pending(&pid).is_some(), "still pending");
+    assert_eq!(h.decision_lines().len(), 1, "the audit was asked");
+
+    let h = Harness::with_audit(app, |_, _| true).await;
+    let pid = h.pending(&requester).await;
+    h.decide(&pid, "deny", &approver.token, &csrf, &csrf).await;
+    let uuid = approver.user.uuid.to_string();
+    assert_eq!(
+        h.forwarded().await,
+        vec![(pid.clone(), "deny".into(), uuid.clone())]
+    );
+    let lines = h.decision_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        lines[0],
+        serde_json::json!({
+            "event": "mcp_hitl_decision_requested",
+            "session_id": h.session_id,
+            "pending_id": pid,
+            "tool": "delete_task",
+            "decision": "deny",
+            "actor_user_id": uuid,
+        })
+    );
+}
+
+/// A decision audited but never delivered (the proxy is gone): the
+/// pending goes back to the queue and the line is corrected
+/// (`mcp_hitl_decision_requested_not_applied`, `proxy_unreachable`); a
+/// correction the audit refuses is logged.
+#[tokio::test]
+#[serial]
+async fn a_hitl_decision_audited_but_not_sent_is_corrected() {
+    let app = TestApp::spawn().await;
+    let (approver, requester) = users(app).await;
+    let csrf = app.generate_csrf_token();
+    let h = Harness::with_audit(app, |_, d| !d.contains("_not_applied")).await;
+    let pid = h.pending(&requester).await;
+    let url = h.url(&pid, "approve");
+    let lines = {
+        let Harness {
+            server,
+            client,
+            peer,
+            audit,
+            ..
+        } = h;
+        drop(peer);
+        let resp = server
+            .post(&url)
+            .add_header(
+                COOKIE,
+                format!("access_token={}; __vauban_csrf={csrf}", approver.token),
+            )
+            .form(&[("csrf_token", csrf.as_str())])
+            .await;
+        assert_status(&resp, 303);
+        assert!(client.get_hitl_pending(&pid).is_some());
+        audit.unwrap().lock().unwrap().clone()
+    };
+    let lines: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|(_, d)| serde_json::from_str(d).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["event"], "mcp_hitl_decision_requested");
+    assert_eq!(lines[1]["event"], "mcp_hitl_decision_requested_not_applied");
+    assert_eq!(lines[1]["reason"], "proxy_unreachable");
+    assert_eq!(lines[1]["pending_id"], pid);
 }

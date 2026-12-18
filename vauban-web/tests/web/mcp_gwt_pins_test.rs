@@ -143,8 +143,10 @@ fn gwt_r0_mcp_terminate_records_decision_id_and_worm() {
     assert!(
         mcp.contains("mint_decision_id")
             && mcp.contains("decision_id")
-            && mcp.contains("emit_mcp_access_decision"),
-        "R0: mcp_recheck terminate_mcp must mint decision_id and emit WORM"
+            && mcp.contains("AuditEventType::McpAccessDecision")
+            && mcp.contains("emit_audit_critical")
+            && mcp.contains("announce_cut_decision("),
+        "R0: mcp_recheck terminate_mcp must mint decision_id and announce a critical McpAccessDecision"
     );
     assert!(
         mcp.contains("ACTOR_MCP_RECHECK"),

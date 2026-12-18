@@ -88,10 +88,12 @@ pub fn identity_key_blob(config: &serde_json::Value) -> AppResult<Vec<u8>> {
 
 /// An asset saved before signing keys existed (or holding its key in
 /// clear) forwards identity without a sealed key. Its next visit makes and
-/// seals the key, when the vault is there, written only if nobody changed
-/// the row meanwhile, then audited. Returns the config the visit uses;
+/// seals the key, when the vault is there: audited first through the
+/// confirmed path (no key appears unlogged), then written only if nobody
+/// changed the row meanwhile; a write that does not land is corrected
+/// ([`SEAL_NOT_APPLIED_ACTION`]). Returns the config the visit uses;
 /// [`identity_key_blob`] still refuses when nothing could be sealed (no
-/// vault).
+/// vault, or the audit refused the line).
 pub async fn seal_missing_identity_key(
     state: &crate::AppState,
     asset_id: i32,
@@ -123,7 +125,12 @@ pub async fn seal_missing_identity_key(
         .get()
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
-    let written = diesel::update(
+    let details = seal_audit_details(asset_id, &sealed);
+    if let Err(e) = crate::services::emit_audit_critical(state, seal_event(&details)).await {
+        tracing::error!(asset_id, error = %e, "MCP identity key not sealed: the audit did not confirm it");
+        return Ok(config.clone());
+    }
+    let written = match diesel::update(
         assets::table
             .filter(assets::id.eq(asset_id))
             .filter(assets::connection_config.eq(config)),
@@ -134,30 +141,68 @@ pub async fn seal_missing_identity_key(
     ))
     .execute(&mut conn)
     .await
-    .map_err(|e| AppError::Internal(anyhow::anyhow!("seal identity key: {e}")))?;
+    {
+        Ok(n) => n,
+        Err(e) => {
+            correct_seal(state, &details, "database_error").await;
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "seal identity key: {e}"
+            )));
+        }
+    };
     if written == 1 {
-        crate::services::emit_audit(
-            state,
-            crate::ipc::AuditEvent::new(
-                shared::messages::AuditEventType::AssetUpdated,
-                serde_json::json!({
-                    "action": "mcp_identity_key_sealed",
-                    "asset_id": asset_id,
-                    PUBLIC_KEY_FIELD: identity_public_key(&sealed),
-                })
-                .to_string(),
-            ),
-        );
         return Ok(sealed);
     }
     // Changed meanwhile (another visit sealed it, or an admin saved the
-    // asset): the row as it is now decides.
+    // asset): the row as it is now decides, and the line announcing the
+    // pair that was not kept is corrected.
+    correct_seal(state, &details, "asset_changed").await;
     assets::table
         .filter(assets::id.eq(asset_id))
         .select(assets::connection_config)
         .first(&mut conn)
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("reload asset config: {e}")))
+}
+
+/// `action` of the audited sealing of a legacy asset's identity key.
+pub const SEAL_ACTION: &str = "mcp_identity_key_sealed";
+/// `action` of the line correcting a sealing that was not written.
+pub const SEAL_NOT_APPLIED_ACTION: &str = "mcp_identity_key_sealed_not_applied";
+
+/// The audited details of sealing `sealed`'s identity key on asset
+/// `asset_id`: its public key, never the seed.
+pub fn seal_audit_details(asset_id: i32, sealed: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "action": SEAL_ACTION,
+        "asset_id": asset_id,
+        PUBLIC_KEY_FIELD: identity_public_key(sealed),
+    })
+}
+
+/// The line correcting an announced sealing that was not written.
+pub fn seal_not_applied_details(details: &serde_json::Value, reason: &str) -> serde_json::Value {
+    let mut details = details.clone();
+    details["action"] = SEAL_NOT_APPLIED_ACTION.into();
+    details["reason"] = reason.into();
+    details
+}
+
+fn seal_event(details: &serde_json::Value) -> crate::ipc::AuditEvent {
+    crate::ipc::AuditEvent::new(
+        shared::messages::AuditEventType::AssetUpdated,
+        details.to_string(),
+    )
+}
+
+/// Correct an announced sealing whose write did not land, through the
+/// confirmed path; a refusal is logged (the row as it is now is the
+/// truth).
+async fn correct_seal(state: &crate::AppState, details: &serde_json::Value, reason: &str) {
+    let event = seal_event(&seal_not_applied_details(details, reason));
+    if let Err(e) = crate::services::emit_audit_critical(state, event).await {
+        tracing::error!(error = %e, reason, "identity key seal correction not confirmed by the audit");
+    }
 }
 
 /// `action` of the audited change of an asset's identity forwarding.
@@ -300,6 +345,28 @@ mod tests {
             let err = identity_key_blob(&cfg).unwrap_err().to_string();
             assert!(err.contains(NO_SEALED_KEY), "{err}");
         }
+    }
+
+    /// Wire: the sealing of a legacy key and its correction carry the
+    /// public key, never the seed; literals frozen.
+    #[test]
+    fn seal_lines_keep_their_wire_shape() {
+        let mut sealed = json!({"forward_identity_headers": true});
+        assert!(ensure_identity_key(&mut sealed));
+        let seed = sealed[SIGNING_KEY_FIELD].as_str().unwrap().to_string();
+        let d = seal_audit_details(7, &sealed);
+        assert_eq!(
+            d,
+            json!({"action": "mcp_identity_key_sealed", "asset_id": 7,
+                   "identity_public_key": identity_public_key(&sealed)})
+        );
+        assert!(!d.to_string().contains(&seed));
+        assert_eq!(
+            seal_not_applied_details(&d, "asset_changed"),
+            json!({"action": "mcp_identity_key_sealed_not_applied", "asset_id": 7,
+                   "identity_public_key": identity_public_key(&sealed),
+                   "reason": "asset_changed"})
+        );
     }
 
     #[test]

@@ -737,3 +737,264 @@ async fn a_drift_whose_stamps_fail_still_removes_and_cuts() {
     assert!(member_of(&mut conn, fx2.subject.user.id, fx2.ug_id).await);
     test_db::cleanup(&mut conn).await;
 }
+
+/// Each sanction is audited before it is written (frozen `action`,
+/// `cause`, `applied`): the group removal, the opener key's revocation,
+/// the account's soft delete. Refused by the audit, the sanction is not
+/// applied; the visit is cut all the same.
+#[tokio::test]
+#[serial]
+async fn every_drift_sanction_is_audited_first_and_refused_ones_are_not_applied() {
+    use shared::messages::AuditEventType;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+
+    // Group removal, confirmed then refused.
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    let (sid, got) = drift_through(&state, &mut conn, &fx, serde_json::json!({}), None).await;
+    got.unwrap();
+    assert!(!member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+    let removed = lines_of(&log, AuditEventType::GroupMemberRemoved);
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!(removed[0]["action"], "mandate_drift_group_removal");
+    assert_eq!(removed[0]["cause"], "mandate_drift");
+    assert_eq!(removed[0]["group_id"], fx.ug_id);
+    assert_eq!(removed[0]["member"], fx.subject.user.uuid.to_string());
+    assert_eq!(removed[0]["session_id"], sid.to_string());
+    assert_eq!(removed[0]["applied"], true);
+
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let mut refusing = app.app_state.clone();
+    let _ = crate::common::fake_audit_deciding(&mut refusing, |t, _| {
+        *t != AuditEventType::GroupMemberRemoved
+    });
+    let (sid, got) = drift_through(&refusing, &mut conn, &fx, serde_json::json!({}), None).await;
+    got.unwrap();
+    assert!(
+        member_of(&mut conn, fx.subject.user.id, fx.ug_id).await,
+        "a removal the audit refused is not applied"
+    );
+    assert_eq!(
+        session_reason(&mut conn, sid).await,
+        ("terminated".to_string(), Some("mandate_drift".to_string())),
+        "the visit is cut all the same"
+    );
+
+    // Key revocation, confirmed then refused.
+    let fx = seed_rule(&mut conn, app, "revoke_opener_key").await;
+    let (key, _) =
+        create_real_api_key(&mut conn, fx.subject.user.id, &[ApiKeyScope::Write], None).await;
+    let meta = serde_json::json!({ "api_key_id": key.to_string() });
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    drift_through(&state, &mut conn, &fx, meta.clone(), None)
+        .await
+        .1
+        .unwrap();
+    let revoked: Vec<serde_json::Value> = lines_of(&log, AuditEventType::ApiKeyRevoked)
+        .into_iter()
+        .filter(|d| d.get("cause").is_some())
+        .collect();
+    assert_eq!(revoked.len(), 1, "{revoked:?}");
+    assert_eq!(revoked[0]["action"], "mandate_drift_key_revoke");
+    assert_eq!(revoked[0]["api_key_id"], key.to_string());
+    assert_eq!(revoked[0]["applied"], true);
+    let active: bool = api_keys::table
+        .filter(api_keys::uuid.eq(key))
+        .select(api_keys::is_active)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(!active);
+    let (key2, _) =
+        create_real_api_key(&mut conn, fx.subject.user.id, &[ApiKeyScope::Write], None).await;
+    let mut refusing = app.app_state.clone();
+    let _ = crate::common::fake_audit_deciding(&mut refusing, |t, _| {
+        *t != AuditEventType::ApiKeyRevoked
+    });
+    drift_through(
+        &refusing,
+        &mut conn,
+        &fx,
+        serde_json::json!({ "api_key_id": key2.to_string() }),
+        None,
+    )
+    .await
+    .1
+    .unwrap();
+    let active: bool = api_keys::table
+        .filter(api_keys::uuid.eq(key2))
+        .select(api_keys::is_active)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(active, "a revocation the audit refused is not applied");
+
+    // Soft delete, refused then confirmed.
+    let fx = seed_rule(&mut conn, app, "soft_delete_user").await;
+    let mut refusing = app.app_state.clone();
+    let _ =
+        crate::common::fake_audit_deciding(&mut refusing, |t, _| *t != AuditEventType::UserDeleted);
+    drift_through(&refusing, &mut conn, &fx, serde_json::json!({}), None)
+        .await
+        .1
+        .unwrap();
+    let deleted = |conn: &mut diesel_async::AsyncPgConnection, id: i32| {
+        users::table
+            .filter(users::id.eq(id))
+            .select(users::is_deleted)
+            .first::<bool>(conn)
+    };
+    assert!(!deleted(&mut conn, fx.subject.user.id).await.unwrap());
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    drift_through(&state, &mut conn, &fx, serde_json::json!({}), None)
+        .await
+        .1
+        .unwrap();
+    assert!(deleted(&mut conn, fx.subject.user.id).await.unwrap());
+    let tomb = lines_of(&log, AuditEventType::UserDeleted);
+    let tomb: Vec<_> = tomb.iter().filter(|d| d.get("cause").is_some()).collect();
+    assert_eq!(tomb.len(), 1, "{tomb:?}");
+    assert_eq!(tomb[0]["action"], "mandate_drift_soft_delete");
+    assert_eq!(tomb[0]["member"], fx.subject.user.uuid.to_string());
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A sanction announced but not written gets its correction (frozen
+/// `*_not_applied` and `reason`): the opener key already inactive
+/// (`already_inactive`), the group removal failing in vauban-access
+/// (`access_error`).
+#[tokio::test]
+#[serial]
+async fn a_drift_sanction_that_does_not_land_is_corrected() {
+    use shared::messages::AuditEventType;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+
+    let fx = seed_rule(&mut conn, app, "revoke_opener_key").await;
+    let (key, _) =
+        create_real_api_key(&mut conn, fx.subject.user.id, &[ApiKeyScope::Write], None).await;
+    diesel::update(api_keys::table.filter(api_keys::uuid.eq(key)))
+        .set(api_keys::is_active.eq(false))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    drift_through(
+        &state,
+        &mut conn,
+        &fx,
+        serde_json::json!({ "api_key_id": key.to_string() }),
+        None,
+    )
+    .await
+    .1
+    .unwrap();
+    let lines = lines_of(&log, AuditEventType::ApiKeyRevoked);
+    let correction = lines.last().expect("a correcting line");
+    assert_eq!(correction["action"], "mandate_drift_key_revoke_not_applied");
+    assert_eq!(correction["applied"], false);
+    assert_eq!(correction["reason"], "already_inactive");
+
+    // The removal fails in vauban-access (it answers every request with
+    // an error).
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    state.access_client = failing_access_service();
+    let (sid, got) = drift_through(&state, &mut conn, &fx, serde_json::json!({}), None).await;
+    got.unwrap();
+    assert!(member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+    let lines = lines_of(&log, AuditEventType::GroupMemberRemoved);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(
+        lines[1]["action"],
+        "mandate_drift_group_removal_not_applied"
+    );
+    assert_eq!(lines[1]["reason"], "access_error");
+    assert_eq!(lines[1]["applied"], false);
+    assert_eq!(session_reason(&mut conn, sid).await.0, "terminated");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The opener key cannot be deactivated, the account cannot be deleted
+/// (database errors): each announced sanction is corrected with the
+/// reason `database_error`, and the visit is cut.
+#[tokio::test]
+#[serial]
+async fn a_drift_sanction_the_database_refuses_is_corrected() {
+    use shared::messages::AuditEventType;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+
+    let fx = seed_rule(&mut conn, app, "revoke_opener_key").await;
+    let (key, _) =
+        create_real_api_key(&mut conn, fx.subject.user.id, &[ApiKeyScope::Write], None).await;
+    let key_id: i32 = api_keys::table
+        .filter(api_keys::uuid.eq(key))
+        .select(api_keys::id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let mut state = app.app_state.clone();
+    // The corrections themselves are refused: they are only logged.
+    let log = crate::common::fake_audit_deciding(&mut state, |_, d| !d.contains("_not_applied"));
+    let (_, visit) = drift_visit(
+        &mut conn,
+        &fx,
+        "active",
+        serde_json::json!({ "api_key_id": key.to_string() }),
+    )
+    .await;
+    let mut hold = crate::common::RowHold::take(app, "api_keys", key_id).await;
+    let drift = apply_on(&state, &fx, visit);
+    let other = async {
+        hold.cancel_waiter("UPDATE \"api_keys\"").await;
+        hold.commit().await;
+    };
+    let (got, ()) = tokio::join!(drift, other);
+    got.unwrap();
+    let lines = lines_of(&log, AuditEventType::ApiKeyRevoked);
+    let correction = lines.last().expect("a correcting line");
+    assert_eq!(correction["action"], "mandate_drift_key_revoke_not_applied");
+    assert_eq!(correction["reason"], "database_error");
+    let active: bool = api_keys::table
+        .filter(api_keys::id.eq(key_id))
+        .select(api_keys::is_active)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(active, "the key was not deactivated");
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+
+    let fx = seed_rule(&mut conn, app, "soft_delete_user").await;
+    let (_, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    let mut hold = crate::common::RowHold::take(app, "users", fx.subject.user.id).await;
+    let drift = apply_on(&state, &fx, visit);
+    let other = async {
+        hold.cancel_waiter("").await;
+        hold.commit().await;
+    };
+    let (got, ()) = tokio::join!(drift, other);
+    got.unwrap();
+    let lines = lines_of(&log, AuditEventType::UserDeleted);
+    let correction = lines.last().expect("a correcting line");
+    assert_eq!(
+        correction["action"],
+        "mandate_drift_soft_delete_not_applied"
+    );
+    assert_eq!(correction["reason"], "database_error");
+    let deleted: bool = users::table
+        .filter(users::id.eq(fx.subject.user.id))
+        .select(users::is_deleted)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(!deleted);
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+    test_db::cleanup(&mut conn).await;
+}

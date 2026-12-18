@@ -44,12 +44,21 @@ pub const REFUSED_UNKNOWN_SESSION: &str = "unknown_session";
 /// `reason`: the visit belongs to another user than the one reported.
 pub const REFUSED_USER_MISMATCH: &str = "user_mismatch";
 
+/// `action` of each audited sanction (suffixed `_not_applied` on the
+/// correcting line of one that was not written).
+pub const SANCTION_GROUP_REMOVAL: &str = "mandate_drift_group_removal";
+pub const SANCTION_KEY_REVOKE: &str = "mandate_drift_key_revoke";
+pub const SANCTION_SOFT_DELETE: &str = "mandate_drift_soft_delete";
+
 /// Apply the access-rule IAM knob after a Mission Seal drift notify.
 ///
 /// The notify is checked against the visit first: the session must be an
 /// MCP visit of the reported user, else nothing is sanctioned and the
 /// refusal is audited (a forged notify cannot sanction an unrelated
-/// user). The visit is cut in every case.
+/// user). Each sanction (a group removal, the opener key's revocation,
+/// the account's soft delete) is audited before it is written and
+/// corrected (`*_not_applied`) when it does not land; one the audit
+/// refuses is not applied. The visit is cut in every case.
 pub async fn apply_mandate_drift(
     state: &AppState,
     session_id: &str,
@@ -116,20 +125,8 @@ pub async fn apply_mandate_drift(
         stamp_live_mcp_source_groups(state, session.user_id, &group_ids, None).await;
         stamp_drift_visit(state, session.id, &group_ids).await;
         for gid in &group_ids {
-            match state
-                .access_client
-                .remove_group_member(*gid, session.user_id)
-                .await
-            {
-                Ok(_) => removed.push(*gid),
-                Err(e) => {
-                    tracing::warn!(
-                        session_id,
-                        group_id = gid,
-                        error = %e,
-                        "mandate drift: RemoveGroupMember failed (session still cut)"
-                    );
-                }
+            if remove_group_audited(state, &session, &user_uuid, *gid).await {
+                removed.push(*gid);
             }
         }
     }
@@ -164,7 +161,7 @@ pub async fn apply_mandate_drift(
             apply_revoke_opener_key(state, &session, &user_uuid).await;
         }
         McpDriftIam::SoftDeleteUser => {
-            apply_soft_delete_user(state, session.user_id, &user_uuid).await;
+            apply_soft_delete_user(state, &session, &user_uuid).await;
         }
         McpDriftIam::Terminate | McpDriftIam::SuspendGroup => {}
     }
@@ -247,6 +244,112 @@ async fn stamp_drift_visit(state: &AppState, session_pk: i32, group_ids: &[i32])
     }
 }
 
+/// The audited details of one sanction (`applied: false`, `action`
+/// suffixed `_not_applied` and the `reason` on its correction).
+#[must_use]
+pub fn sanction_details(
+    action: &str,
+    session_id: &str,
+    user_uuid: &str,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let mut details = serde_json::json!({
+        "action": action,
+        "cause": "mandate_drift",
+        "session_id": session_id,
+        "member": user_uuid,
+        "applied": true,
+    });
+    if let (Some(obj), serde_json::Value::Object(more)) = (details.as_object_mut(), extra) {
+        obj.extend(more);
+    }
+    details
+}
+
+/// The correcting line of an announced sanction that did not land.
+#[must_use]
+pub fn not_applied(details: &serde_json::Value, reason: &str) -> serde_json::Value {
+    let mut out = details.clone();
+    let action = out
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    out["action"] = format!("{action}_not_applied").into();
+    out["applied"] = false.into();
+    out["reason"] = reason.into();
+    out
+}
+
+/// Announce a sanction through the confirmed audit path; `false` when the
+/// audit refuses it (the sanction is then not applied).
+async fn announce(
+    state: &AppState,
+    event_type: AuditEventType,
+    details: &serde_json::Value,
+) -> bool {
+    match emit_audit_critical(state, AuditEvent::new(event_type, details.to_string())).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(error = %e, details = %details, "mandate drift sanction not applied: the audit refused it");
+            false
+        }
+    }
+}
+
+/// Correct an announced sanction that did not land (a refusal is logged).
+async fn correct(
+    state: &AppState,
+    event_type: AuditEventType,
+    details: &serde_json::Value,
+    reason: &str,
+) {
+    if let Err(e) = emit_audit_critical(
+        state,
+        AuditEvent::new(event_type, not_applied(details, reason).to_string()),
+    )
+    .await
+    {
+        tracing::error!(error = %e, reason, "mandate drift correction not confirmed by the audit");
+    }
+}
+
+/// Remove the user from one group, audited first; `true` when removed.
+async fn remove_group_audited(
+    state: &AppState,
+    session: &ProxySession,
+    user_uuid: &Uuid,
+    gid: i32,
+) -> bool {
+    let details = sanction_details(
+        SANCTION_GROUP_REMOVAL,
+        &session.uuid.to_string(),
+        &user_uuid.to_string(),
+        serde_json::json!({ "group_id": gid }),
+    );
+    if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {
+        return false;
+    }
+    match state
+        .access_client
+        .remove_group_member(gid, session.user_id)
+        .await
+    {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(session_id = %session.uuid, group_id = gid, error = %e, "mandate drift: RemoveGroupMember failed (session still cut)");
+            correct(
+                state,
+                AuditEventType::GroupMemberRemoved,
+                &details,
+                "access_error",
+            )
+            .await;
+            false
+        }
+    }
+}
+
 async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_uuid: &Uuid) {
     let Some(key_str) = session
         .metadata
@@ -270,22 +373,28 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
         return;
     };
 
-    let mut conn = match state.db_pool.get().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "mandate drift: revoke_opener_key: no DB conn");
-            return;
-        }
-    };
-    let updated = diesel::update(
-        api_keys::table
-            .filter(api_keys::uuid.eq(key_uuid))
-            .filter(api_keys::is_active.eq(true)),
-    )
-    .set(api_keys::is_active.eq(false))
-    .execute(&mut conn)
+    let details = sanction_details(
+        SANCTION_KEY_REVOKE,
+        &session.uuid.to_string(),
+        &user_uuid.to_string(),
+        serde_json::json!({ "api_key_id": key_uuid.to_string() }),
+    );
+    if !announce(state, AuditEventType::ApiKeyRevoked, &details).await {
+        return;
+    }
+    let updated = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        diesel::update(
+            api_keys::table
+                .filter(api_keys::uuid.eq(key_uuid))
+                .filter(api_keys::is_active.eq(true)),
+        )
+        .set(api_keys::is_active.eq(false))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())
+    }
     .await;
-    drop(conn);
     match updated {
         Ok(0) => {
             tracing::warn!(
@@ -293,6 +402,13 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
                 api_key_id = %key_uuid,
                 "mandate drift: opener key already inactive or missing"
             );
+            correct(
+                state,
+                AuditEventType::ApiKeyRevoked,
+                &details,
+                "already_inactive",
+            )
+            .await;
         }
         Ok(_) => {
             after_api_key_invalidated(
@@ -310,6 +426,13 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
                 error = %e,
                 "mandate drift: failed to deactivate opener key (session still cut)"
             );
+            correct(
+                state,
+                AuditEventType::ApiKeyRevoked,
+                &details,
+                "database_error",
+            )
+            .await;
         }
     }
 }
@@ -317,8 +440,18 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
 /// Tombstone like admin delete (purge memberships + deactivate), without
 /// treating `is_staff` / `is_superuser` as authorization. Last active
 /// superuser: skip tombstone; caller still cuts the visit.
-async fn apply_soft_delete_user(state: &AppState, user_id: i32, user_uuid: &Uuid) {
+async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_uuid: &Uuid) {
+    let user_id = session.user_id;
     let parsed = *user_uuid;
+    let details = sanction_details(
+        SANCTION_SOFT_DELETE,
+        &session.uuid.to_string(),
+        &parsed.to_string(),
+        serde_json::json!({}),
+    );
+    if !announce(state, AuditEventType::UserDeleted, &details).await {
+        return;
+    }
     let pool_ref = &state.db_pool;
     let tx_outcome = run_serializable::<bool, _>(pool_ref, move |c| {
         Box::pin(async move {
@@ -392,6 +525,13 @@ async fn apply_soft_delete_user(state: &AppState, user_id: i32, user_uuid: &Uuid
                 user_uuid = %parsed,
                 "mandate drift: soft_delete_user skipped (last active superuser or already deleted)"
             );
+            correct(
+                state,
+                AuditEventType::UserDeleted,
+                &details,
+                "not_deletable",
+            )
+            .await;
         }
         Err(e) => {
             tracing::warn!(
@@ -399,6 +539,13 @@ async fn apply_soft_delete_user(state: &AppState, user_id: i32, user_uuid: &Uuid
                 error = ?e,
                 "mandate drift: soft_delete_user failed (session still cut)"
             );
+            correct(
+                state,
+                AuditEventType::UserDeleted,
+                &details,
+                "database_error",
+            )
+            .await;
         }
     }
 }
@@ -540,9 +687,37 @@ async fn load_matching_rules(
 
 #[cfg(test)]
 mod tests {
-    /// The refusal of a drift notify keeps its wire values.
+    /// The audited sanction line and its correction, as a reader of the
+    /// trail sees them (literal strings: the wire is frozen).
     #[test]
-    fn a_drift_refusal_keeps_its_wire_values() {
+    fn a_sanction_line_and_its_correction_keep_their_wire_shape() {
+        let line = super::sanction_details(
+            super::SANCTION_GROUP_REMOVAL,
+            "sid",
+            "member-uuid",
+            serde_json::json!({"group_id": 7}),
+        );
+        assert_eq!(
+            line,
+            serde_json::json!({
+                "action": "mandate_drift_group_removal",
+                "cause": "mandate_drift",
+                "session_id": "sid",
+                "member": "member-uuid",
+                "applied": true,
+                "group_id": 7,
+            })
+        );
+        let corrected = super::not_applied(&line, "access_error");
+        assert_eq!(
+            corrected["action"],
+            "mandate_drift_group_removal_not_applied"
+        );
+        assert_eq!(corrected["applied"], false);
+        assert_eq!(corrected["reason"], "access_error");
+        assert_eq!(corrected["group_id"], 7, "the rest of the line is kept");
+        assert_eq!(super::SANCTION_KEY_REVOKE, "mandate_drift_key_revoke");
+        assert_eq!(super::SANCTION_SOFT_DELETE, "mandate_drift_soft_delete");
         assert_eq!(super::DRIFT_REFUSED_EVENT, "mcp_mandate_drift_refused");
         assert_eq!(super::REFUSED_UNKNOWN_SESSION, "unknown_session");
         assert_eq!(super::REFUSED_USER_MISMATCH, "user_mismatch");

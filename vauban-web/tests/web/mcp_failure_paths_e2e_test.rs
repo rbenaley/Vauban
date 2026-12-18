@@ -307,8 +307,9 @@ async fn mcp_a_due_drift_mail_the_sweep_cannot_queue_stays_due() {
 }
 
 /// The proxy-restart reap cannot cut one visit (the database fails its
-/// conditional cut): that visit stays live with no decision, no decision is
-/// announced for it, and the reap goes on to cut the next one.
+/// conditional cut): that visit stays live with no decision, the decision
+/// announced for it first is corrected (`mcp_access_decision_not_applied`,
+/// `database_error`), and the reap goes on to cut the next one.
 #[tokio::test]
 #[serial]
 async fn mcp_a_reap_cut_the_database_fails_leaves_the_visit_undecided() {
@@ -366,10 +367,230 @@ async fn mcp_a_reap_cut_the_database_fails_leaves_the_visit_undecided() {
         decided.iter().any(|d| d.contains(&cut.to_string())),
         "{decided:?}"
     );
-    assert!(
-        !decided.iter().any(|d| d.contains(&stuck.to_string())),
-        "no decision announced for the visit not cut: {decided:?}"
+    let stuck_lines: Vec<serde_json::Value> = decided
+        .iter()
+        .filter(|d| d.contains(&stuck.to_string()))
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    assert_eq!(
+        stuck_lines.len(),
+        2,
+        "announced, then corrected: {stuck_lines:?}"
     );
+    assert_eq!(stuck_lines[1]["event"], "mcp_access_decision_not_applied");
+    assert_eq!(stuck_lines[1]["not_applied"], "database_error");
+    assert_eq!(stuck_lines[1]["applied"], false);
+    assert_eq!(stuck_lines[1]["decision_id"], stuck_lines[0]["decision_id"]);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The decision line of an MCP visit's row as stored now: (status,
+/// decision_id, decision_actor, termination_reason).
+async fn cut_of(
+    conn: &mut AsyncPgConnection,
+    uuid: uuid::Uuid,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    use vauban_web::schema::proxy_sessions;
+    proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(uuid))
+        .select((
+            proxy_sessions::status,
+            proxy_sessions::decision_id,
+            proxy_sessions::decision_actor,
+            proxy_sessions::termination_reason,
+        ))
+        .first(conn)
+        .await
+        .unwrap()
+}
+
+/// The `McpAccessDecision` lines the audit was asked for, as JSON.
+fn decision_lines(log: &crate::common::AuditLog) -> Vec<serde_json::Value> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| *t == shared::messages::AuditEventType::McpAccessDecision)
+        .map(|(_, d)| serde_json::from_str(d).unwrap())
+        .collect()
+}
+
+/// Attack: an MCP cut whose decision line the audit refuses still cuts
+/// the visit (the access is gone) but writes no decision: the visit is
+/// undecided, its actor and reason kept, and cannot be contested yet. The
+/// deferred pass decides it once the audit confirms (one line, the
+/// decision written with it), and a second pass has nothing left.
+#[tokio::test]
+#[serial]
+async fn attack_an_mcp_cut_the_audit_refuses_is_cut_undecided_then_decided() {
+    use vauban_web::services::mcp_recheck::{
+        decide_undecided_cuts, terminate_live_mcp_on_proxy_restart,
+    };
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_admin_user(&mut conn, &app.auth_service, &unique_name("cut_undec")).await;
+    let asset = mcp_asset(
+        app,
+        fixture(app, "cut_undec_f").await.ag_id,
+        catalogue(&["echo"], true),
+    )
+    .await;
+    let (_, visit) =
+        create_test_session_with_uuid(&mut conn, user.user.id, asset.id, "mcp", "active").await;
+
+    let mut refusing = app.app_state.clone();
+    let refused = crate::common::fake_audit_deciding(&mut refusing, |t, _| {
+        *t != shared::messages::AuditEventType::McpAccessDecision
+    });
+    terminate_live_mcp_on_proxy_restart(&refusing).await;
+    assert_eq!(
+        cut_of(&mut conn, visit).await,
+        (
+            "terminated".to_string(),
+            None,
+            Some("system:mcp_proxy_restart".to_string()),
+            Some("mcp_proxy_restart".to_string())
+        ),
+        "cut, undecided"
+    );
+    assert_eq!(
+        decision_lines(&refused).len(),
+        1,
+        "the decision was asked for"
+    );
+    // Still refused: nothing decided, the pass stops.
+    assert_eq!(decide_undecided_cuts(&refusing).await, 0);
+    assert!(cut_of(&mut conn, visit).await.1.is_none());
+
+    let mut accepting = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut accepting, true);
+    assert_eq!(decide_undecided_cuts(&accepting).await, 1);
+    let (_, decision, _, _) = cut_of(&mut conn, visit).await;
+    let decision = decision.expect("decided once the audit confirmed");
+    let lines = decision_lines(&log);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["decision_id"], decision);
+    assert_eq!(lines[0]["session_id"], visit.to_string());
+    assert_eq!(lines[0]["actor"], "system:mcp_proxy_restart");
+    assert_eq!(lines[0]["reason"], "mcp_proxy_restart");
+    assert_eq!(decide_undecided_cuts(&accepting).await, 0, "nothing left");
+    // Without a database the pass decides nothing and waits for the next.
+    assert_eq!(decide_undecided_cuts(&dead_pool(app)).await, 0);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Battle: a visit decided by another cut while this cut's decision line
+/// waits for its row. The first decision stays; the one announced here is
+/// corrected (`already_decided`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn battle_an_mcp_cut_overtaken_after_its_line_is_corrected() {
+    use vauban_web::schema::proxy_sessions;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    let user = create_admin_user(&mut conn, &app.auth_service, &unique_name("cut_race")).await;
+    let asset = mcp_asset(
+        app,
+        fixture(app, "cut_race_f").await.ag_id,
+        catalogue(&["echo"], true),
+    )
+    .await;
+    let (id, visit) =
+        create_test_session_with_uuid(&mut conn, user.user.id, asset.id, "mcp", "active").await;
+    let mut hold = RowHold::take(app, "proxy_sessions", id).await;
+    let reap = vauban_web::services::mcp_recheck::terminate_live_mcp_on_proxy_restart(&state);
+    let other = async {
+        hold.wait_for_waiter("UPDATE \"proxy_sessions\"").await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+            .set((
+                proxy_sessions::status.eq("terminated"),
+                proxy_sessions::decision_id.eq(Some("D-first")),
+            ))
+            .execute(hold.conn())
+            .await
+            .unwrap();
+        hold.commit().await;
+    };
+    tokio::join!(reap, other);
+    assert_eq!(cut_of(&mut conn, visit).await.1.as_deref(), Some("D-first"));
+    let lines = decision_lines(&log);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1]["event"], "mcp_access_decision_not_applied");
+    assert_eq!(lines[1]["not_applied"], "already_decided");
+    assert_eq!(lines[1]["decision_id"], lines[0]["decision_id"]);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The deferred decision of an undecided cut that does not land: decided
+/// meanwhile (`already_decided`), or a database error (`database_error`);
+/// each announced line is corrected, the correction refused only logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_deferred_cut_decision_that_does_not_land_is_corrected() {
+    use vauban_web::schema::proxy_sessions;
+    use vauban_web::services::mcp_recheck::decide_undecided_cuts;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_admin_user(&mut conn, &app.auth_service, &unique_name("cut_def")).await;
+    let asset = mcp_asset(
+        app,
+        fixture(app, "cut_def_f").await.ag_id,
+        catalogue(&["echo"], true),
+    )
+    .await;
+    for (tag, race) in [("decided", true), ("db", false)] {
+        let (id, visit) =
+            create_test_session_with_uuid(&mut conn, user.user.id, asset.id, "mcp", "active").await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+            .set((
+                proxy_sessions::status.eq("terminated"),
+                proxy_sessions::decision_id.eq(None::<String>),
+                proxy_sessions::decision_actor.eq(Some("system:mcp_recheck")),
+                proxy_sessions::termination_reason.eq(Some("access_revoked")),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let mut state = app.app_state.clone();
+        let log = crate::common::fake_audit_deciding(&mut state, |_, d| {
+            !d.contains("\"not_applied\":\"database_error\"")
+        });
+        let mut hold = RowHold::take(app, "proxy_sessions", id).await;
+        let pass = decide_undecided_cuts(&state);
+        let other = async {
+            if race {
+                hold.wait_for_waiter("UPDATE \"proxy_sessions\"").await;
+                diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+                    .set(proxy_sessions::decision_id.eq(Some("D-other")))
+                    .execute(hold.conn())
+                    .await
+                    .unwrap();
+            } else {
+                hold.cancel_waiter("UPDATE \"proxy_sessions\"").await;
+            }
+            hold.commit().await;
+        };
+        let (decided, ()) = tokio::join!(pass, other);
+        assert_eq!(decided, 0, "{tag}");
+        let lines = decision_lines(&log);
+        assert_eq!(lines.len(), 2, "{tag}: {lines:?}");
+        assert_eq!(lines[1]["event"], "mcp_access_decision_not_applied");
+        let why = if race {
+            "already_decided"
+        } else {
+            "database_error"
+        };
+        assert_eq!(lines[1]["not_applied"], why, "{tag}");
+        let stored = cut_of(&mut conn, visit).await.1;
+        assert_eq!(stored.as_deref(), race.then_some("D-other"), "{tag}");
+        // Leave nothing undecided for the next round.
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+            .set(proxy_sessions::decision_id.eq(Some("D-done")))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
     test_db::cleanup(&mut conn).await;
 }
 
