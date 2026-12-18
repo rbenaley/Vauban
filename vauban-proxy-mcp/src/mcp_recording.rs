@@ -507,13 +507,26 @@ impl McpRecording {
             "partial": partial,
         });
 
+        // The end line is written before the lock is let go: a late append
+        // then finds no recording and never writes between the last event
+        // and the end (where the end, written at its own offset, would
+        // overwrite it and break a JSONL line).
         let extracted = {
             let mut guard = self
                 .inner
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.remove(session_id)
+            guard.remove(session_id).map(|mut rec| {
+                let end_payload = redact_sensitive_json(&end).to_string();
+                let mut end_line = end_payload.clone();
+                end_line.push('\n');
+                if let Err(e) = Self::append_to_active(&mut rec, &end_payload, end_line.as_bytes())
+                {
+                    error!(session_id = %session_id, error = %e, "JSONL session_end write failed");
+                }
+                rec
+            })
         };
 
         let Some(mut rec) = extracted else {
@@ -526,13 +539,6 @@ impl McpRecording {
             }
             return self.finalize_from_disk(session_id, partial).await;
         };
-
-        let end_payload = redact_sensitive_json(&end).to_string();
-        let mut end_line = end_payload.clone();
-        end_line.push('\n');
-        if let Err(e) = Self::append_to_active(&mut rec, &end_payload, end_line.as_bytes()) {
-            error!(session_id = %session_id, error = %e, "JSONL session_end write failed");
-        }
 
         let _ = rec.jsonl.sync_all();
         let _ = rec.cast.sync_all();
@@ -912,6 +918,80 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// The end line cannot be written (a read-only handle): the recording
+    /// is still sealed, never reported as checked, and nothing panics.
+    #[tokio::test]
+    async fn finalize_seals_when_the_end_line_cannot_be_written() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vauban-mcp-rec-no-end-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let rec = McpRecording::with_storage_base(dir.clone());
+        let sid = "efefefef-abab-0101-cdcd-454545454545";
+        rec.open_session(sid).await.unwrap();
+        rec.append_jsonl(sid, json!({"event": "initialize"}))
+            .unwrap();
+        {
+            let mut guard = rec.inner.sessions.lock().unwrap();
+            let active = guard.get_mut(sid).unwrap();
+            let ro = dir.join("read-only");
+            fs::write(&ro, b"").unwrap();
+            active.jsonl = fs::OpenOptions::new().read(true).open(&ro).unwrap();
+        }
+        let stats = rec.finalize(sid, "test", false).await.unwrap();
+        assert!(stats.partial || !stats.equivalence_verified);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Battle: events appended while the recording is finalized never
+    /// break a line: the end line is written before a late append can
+    /// reach the file, so every line of the JSONL stays whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_appends_racing_the_end_never_break_a_line() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vauban-mcp-rec-race-{stamp}"));
+        let rec = McpRecording::with_storage_base(dir.clone());
+        for round in 0..8 {
+            let sid = format!("11111111-2222-3333-4444-{round:012}");
+            rec.open_session(&sid).await.unwrap();
+            let writers: Vec<_> = (0..4)
+                .map(|w| {
+                    let (rec, sid) = (rec.clone(), sid.clone());
+                    tokio::spawn(async move {
+                        for i in 0..12 {
+                            let _ = rec.append_jsonl(
+                                &sid,
+                                json!({"event": "tools/call", "writer": w, "i": i,
+                                       "pad": "x".repeat(200)}),
+                            );
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                })
+                .collect();
+            tokio::task::yield_now().await;
+            let _ = rec.finalize(&sid, "test", false).await;
+            for w in writers {
+                w.await.unwrap();
+            }
+            let rel = compute_jsonl_relative_path(&sid, unix_now_secs());
+            let text = fs::read_to_string(dir.join(rel)).unwrap();
+            for line in text.lines() {
+                assert!(
+                    serde_json::from_str::<Value>(line).is_ok(),
+                    "round {round}: broken line {line:?}"
+                );
+            }
+            assert!(text.contains("\"session_end\""));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn layout_contains_session_and_filenames() {
