@@ -4829,8 +4829,12 @@ mod gwt_tests {
             !discover.contains("stream.post("),
             "every post of a discovery goes through discover_post"
         );
+        // The first needle is built in two parts: written whole, this
+        // line would itself be a direct connect in the eyes of the
+        // sandbox invariant of `shared`, which reads this file.
+        let direct_connect = concat!("TcpStream", "::connect");
         for body in [post, discover] {
-            for forbidden in ["TcpStream::connect", "TcpSocket", "connect_pinned("] {
+            for forbidden in [direct_connect, "TcpSocket", "connect_pinned("] {
                 assert!(!body.contains(forbidden), "`{forbidden}` in a discovery");
             }
         }
