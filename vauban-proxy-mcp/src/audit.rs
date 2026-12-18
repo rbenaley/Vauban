@@ -1238,6 +1238,30 @@ impl McpAudit {
         Ok(())
     }
 
+    /// Corrects a resume recorded before it applied whose visit ended (or
+    /// was resumed) meanwhile: nothing was resumed.
+    pub async fn record_session_resume_not_applied(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        actor_user_id: &str,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_session_resume_not_applied",
+            "actor_user_id": actor_user_id,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpSessionResumed,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
+    }
+
     pub async fn record_hitl_pending(
         &self,
         session_id: &str,
@@ -1303,6 +1327,35 @@ impl McpAudit {
         )
         .await?;
         Ok(())
+    }
+
+    /// Corrects a HITL decision recorded before it applied whose call
+    /// stopped waiting meanwhile (the visit ended, the call expired):
+    /// nothing was decided.
+    pub async fn record_hitl_decided_not_applied(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        pending_id: &str,
+        decision: &str,
+        actor_user_id: &str,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_hitl_decided_not_applied",
+            "pending_id": pending_id,
+            "decision": decision,
+            "actor_user_id": actor_user_id,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpHitlDecided,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
     }
 
     pub async fn record_hitl_expired(
@@ -2412,6 +2465,47 @@ mod tests {
         ] {
             assert!(types.contains(&want), "{want:?}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Wire: the corrections of a resume and of a HITL decision recorded
+    /// but not applied, as an auditor reads them in the JSONL and the
+    /// WORM log (literals frozen).
+    #[tokio::test]
+    async fn not_applied_corrections_keep_their_wire_shape() {
+        let (audit, mut rx, dir) = two_phase_audit("sess-fix").await;
+        let sid = "sess-fix";
+        audit
+            .record_session_resume_not_applied(sid, Some("u1"), "ops-1")
+            .await
+            .unwrap();
+        audit
+            .record_hitl_decided_not_applied(sid, None, "p1", "deny", "admin")
+            .await
+            .unwrap();
+        let lines = jsonl_lines(&dir);
+        let find = |name: &str| {
+            let mut v = lines
+                .iter()
+                .find(|l| l["event"] == name)
+                .unwrap_or_else(|| panic!("no {name}"))
+                .clone();
+            v.as_object_mut().unwrap().remove("ts");
+            v
+        };
+        assert_eq!(
+            find("mcp_session_resume_not_applied"),
+            json!({"session_id": "sess-fix", "event": "mcp_session_resume_not_applied",
+                   "actor_user_id": "ops-1"})
+        );
+        assert_eq!(
+            find("mcp_hitl_decided_not_applied"),
+            json!({"session_id": "sess-fix", "event": "mcp_hitl_decided_not_applied",
+                   "pending_id": "p1", "decision": "deny", "actor_user_id": "admin"})
+        );
+        let types = worm_types(&mut rx);
+        assert!(types.contains(&AuditEventType::McpSessionResumed));
+        assert!(types.contains(&AuditEventType::McpHitlDecided));
         let _ = fs::remove_dir_all(&dir);
     }
 
