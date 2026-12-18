@@ -539,6 +539,27 @@ proxy shares.
    the WORM log holds all twenty `McpToolCallDenied` lines (a rule's
    refusal is never coalesced).
 
+## H -- a visit's recording is bounded
+
+One visit may write at most 256 MiB to its recording; past that the
+visit ends, and nothing it did is lost silently.
+
+1. Open a visit and send `tools/call` of a granted tool in a loop, each
+   with a 900 KiB string argument (under the 1 MiB request cap). Pass:
+   after about 290 requests (throttled ones are recorded too) the agent
+   gets `-32004` with `data.reason` `recording_limit` and the message
+   "Session closed because its recording reached the size limit. Open a
+   new session to continue."; the next request gets the same answer;
+   `/sessions/mcp` shows the visit terminated.
+2. Read the visit's `session.mcp.jsonl`. Pass: it ends with
+   `session_end`, `reason` `recording_limit`, `partial` `true` and
+   `refused_events` at least `1`; every `phase` `intent` line has its
+   `phase` `result` line. `meta.json` says `partial` `true`; the WORM
+   `McpRecordingFinalized` line has `partial` `true`, `refused_events`
+   and `reason` `recording_limit`.
+3. Open a new visit and call once. Pass: it is served (the cap is per
+   visit).
+
 ## V -- a newer MCP client connects
 
 Claude Code (and other recent clients) ask for MCP `2025-06-18`; Vauban

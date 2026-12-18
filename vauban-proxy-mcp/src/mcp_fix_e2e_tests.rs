@@ -110,11 +110,26 @@ impl E2e {
     }
 
     pub async fn start_with(mode: Mode, tweak: impl FnOnce(&mut Session)) -> Self {
+        Self::start_capped(
+            mode,
+            tweak,
+            crate::mcp_recording::DEFAULT_MAX_RECORDING_BYTES,
+        )
+        .await
+    }
+
+    /// A visit whose recording may hold at most `max_bytes`.
+    pub async fn start_capped(
+        mode: Mode,
+        tweak: impl FnOnce(&mut Session),
+        max_bytes: u64,
+    ) -> Self {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let up = FakeUpstream::start(mode).await;
         let dir = std::env::temp_dir().join(format!("mcp-fix-e2e-{}-{n}", std::process::id()));
-        let rec = crate::mcp_recording::McpRecording::with_storage_base(dir.clone());
+        let rec = crate::mcp_recording::McpRecording::with_storage_base(dir.clone())
+            .with_max_bytes(max_bytes);
         let (tx, web_rx) = mpsc::unbounded_channel();
         let state = GatewayState::new(McpAudit::with_recording(rec).attach_blackhole(), Some(tx));
         let sid = format!("s-e2e-{n}");

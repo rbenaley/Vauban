@@ -586,6 +586,12 @@ impl GatewayState {
             let close = sess.close_message.clone();
             return Err(terminated_http_error(close.as_deref()));
         }
+        // The recording lock never waits on this one: taken under it.
+        if self.audit.recording_full(&sess.session_id) {
+            let sid = sess.session_id.clone();
+            drop(guard);
+            return Err(self.end_on_recording_limit(&sid));
+        }
         let now = unix_now();
         if now > sess.expires_at {
             let sid = sess.session_id.clone();
@@ -707,8 +713,7 @@ impl GatewayState {
             let mut guard = self.lock_inner();
             match guard.sessions.get_mut(session_id) {
                 Some(sess) if !sess.terminated => {
-                    sess.close_message =
-                        shared::access_rule_revoke::client_message(reason).map(str::to_string);
+                    sess.close_message = closing_message(reason).map(str::to_string);
                     sess.mark_terminated();
                     sess.user_id.clone()
                 }
@@ -731,6 +736,14 @@ impl GatewayState {
             status: "terminated".into(),
             reason: reason.split('\n').next().unwrap_or(reason).to_string(),
         });
+    }
+
+    /// The visit's recording is full: nothing more can be traced, so the
+    /// visit ends (never a call without a record). The answer, and every
+    /// later one, says why.
+    fn end_on_recording_limit(&self, session_id: &str) -> (StatusCode, Json<Value>) {
+        self.terminate_session(session_id, mcp_recording::RECORDING_LIMIT);
+        terminated_http_error(Some(mcp_recording::RECORDING_LIMIT_SENTENCE))
     }
 
     /// Perimeter CheckStep deny: kill the live ticket immediately, then
@@ -918,9 +931,22 @@ fn session_error_with(
     )
 }
 
+/// The sentence a visit ended for `reason` tells the agent: an
+/// administrator's cut (`access_rule_revoke`) or the recording cap.
+fn closing_message(reason: &str) -> Option<&str> {
+    if reason == mcp_recording::RECORDING_LIMIT {
+        return Some(mcp_recording::RECORDING_LIMIT_SENTENCE);
+    }
+    shared::access_rule_revoke::client_message(reason)
+}
+
 /// Machine code of a closing sentence (`access_rule_changed`,
-/// `tool_disapproved`). Only those sentences are stored as a close message.
+/// `tool_disapproved`, `recording_limit`). Only those sentences are
+/// stored as a close message.
 fn close_reason_code(sentence: &str) -> &'static str {
+    if sentence == mcp_recording::RECORDING_LIMIT_SENTENCE {
+        return mcp_recording::RECORDING_LIMIT;
+    }
     shared::access_rule_revoke::reason_code(sentence).unwrap_or(shared::access_rule_revoke::REASON)
 }
 
@@ -2986,6 +3012,11 @@ async fn handle_mcp(
         {
             error!(error = %e, "audit JSONL intent sync failed; tools/call not sent");
             step.settle(mandate::StepOutcome::NotSent).await;
+            if state.audit.recording_full(&sess.session_id) {
+                return state
+                    .end_on_recording_limit(&sess.session_id)
+                    .into_response();
+            }
             return Json(jsonrpc_err(
                 req_id,
                 rpc_codes::UPSTREAM_OR_RECORDING,
@@ -4291,8 +4322,7 @@ fn handle_mcp_session_terminate(state: &GatewayState, msg: Message) {
         let mut guard = state.lock_inner();
         match guard.sessions.get_mut(&session_id) {
             Some(sess) if !sess.terminated => {
-                sess.close_message =
-                    shared::access_rule_revoke::client_message(&reason).map(str::to_string);
+                sess.close_message = closing_message(&reason).map(str::to_string);
                 sess.mark_terminated();
                 info!(session_id = %session_id, reason = %reason, "MCP session terminated via supervisor IPC");
                 sess.user_id.clone()

@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 use shared::json_redact::redact_sensitive_json;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -207,7 +207,124 @@ pub fn cast_mirrors_jsonl(jsonl_bytes: &[u8], cast_bytes: &[u8]) -> Result<bool,
     Ok(jsonl_bytes_from_payloads(&payloads) == jsonl_bytes)
 }
 
+/// What a line-by-line pass over a finished recording found.
+pub struct StreamCheck {
+    pub digest: String,
+    pub cast_digest: String,
+    pub bytes: u64,
+    pub events: u64,
+    /// The cast's `o` payloads rebuild the JSONL exactly; `Err` when the
+    /// cast does not parse.
+    pub mirrors: Result<bool, String>,
+}
+
+/// The `o` payload of one cast event line.
+fn cast_payload(line: &[u8], idx: usize) -> Result<String, String> {
+    let v: Value =
+        serde_json::from_slice(line).map_err(|e| format!("cast event {idx} json: {e}"))?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("cast event {idx}: not an array"))?;
+    match (
+        arr.get(1).and_then(Value::as_str),
+        arr.get(2).and_then(Value::as_str),
+    ) {
+        (Some("o"), Some(p)) => Ok(p.to_string()),
+        _ => Err(format!("cast event {idx}: not an o frame")),
+    }
+}
+
+/// Hash both files and check that the cast mirrors the JSONL, reading one
+/// line at a time from the start of each: a large recording is never held
+/// in memory.
+pub fn verify_streaming(jsonl: &mut File, cast: &mut File) -> io::Result<StreamCheck> {
+    jsonl.seek(SeekFrom::Start(0))?;
+    cast.seek(SeekFrom::Start(0))?;
+    let mut jr = io::BufReader::new(&*jsonl);
+    let mut cr = io::BufReader::new(&*cast);
+    let (mut jh, mut ch) = (blake3::Hasher::new(), blake3::Hasher::new());
+    let (mut bytes, mut events) = (0u64, 0u64);
+    let mut header = Vec::new();
+    cr.read_until(b'\n', &mut header)?;
+    ch.update(&header);
+    let mut mirrors: Result<bool, String> = match serde_json::from_slice::<Value>(&header) {
+        Ok(h) if h.get("version").and_then(Value::as_u64) == Some(2) => Ok(true),
+        Ok(_) => Err("cast header: not asciicast v2".into()),
+        Err(e) => Err(format!("cast header json: {e}")),
+    };
+    let (mut jline, mut cline) = (Vec::new(), Vec::new());
+    let mut idx = 0usize;
+    loop {
+        jline.clear();
+        let jn = jr.read_until(b'\n', &mut jline)?;
+        if jn > 0 {
+            jh.update(&jline);
+            bytes += jn as u64;
+            events += u64::from(jline.ends_with(b"\n"));
+        }
+        let payload = loop {
+            cline.clear();
+            let cn = cr.read_until(b'\n', &mut cline)?;
+            if cn == 0 {
+                break None;
+            }
+            ch.update(&cline);
+            if cline.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            idx += 1;
+            break Some(cast_payload(&cline, idx));
+        };
+        match (jn, payload) {
+            (0, None) => break,
+            (_, Some(Err(e))) => {
+                if mirrors.is_ok() {
+                    mirrors = Err(e);
+                }
+            }
+            (0, Some(Ok(_))) | (_, None) => {
+                if mirrors == Ok(true) {
+                    mirrors = Ok(false);
+                }
+            }
+            (_, Some(Ok(p))) => {
+                let mut expect = p.into_bytes();
+                expect.push(b'\n');
+                if mirrors == Ok(true) && expect != jline {
+                    mirrors = Ok(false);
+                }
+            }
+        }
+    }
+    Ok(StreamCheck {
+        digest: jh.finalize().to_hex().to_string(),
+        cast_digest: ch.finalize().to_hex().to_string(),
+        bytes,
+        events,
+        mirrors,
+    })
+}
+
+/// Cap on one visit's recorded JSONL bytes (the cast mirrors the same
+/// lines): 256 MiB. Not configurable yet: the supervisor emits no setting
+/// for it.
+pub const DEFAULT_MAX_RECORDING_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Why a visit ends when its recording reached its cap (`data.reason`,
+/// web's stored reason, the `session_end` reason).
+pub const RECORDING_LIMIT: &str = "recording_limit";
+
+/// What the agent reads when its visit ended on the recording cap.
+pub const RECORDING_LIMIT_SENTENCE: &str =
+    "Session closed because its recording reached the size limit. Open a new session to continue.";
+
 struct ActiveRecording {
+    /// The cap was reached: no new event is written; only the results of
+    /// calls already announced and the end line still are.
+    full: bool,
+    /// Events refused once the recording was full: the end line says how
+    /// many, so the cut is never silent.
+    refused_events: u64,
     jsonl: File,
     cast: File,
     hasher: blake3::Hasher,
@@ -232,6 +349,9 @@ pub struct McpRecording {
 
 struct McpRecordingInner {
     storage_base: PathBuf,
+    /// Most JSONL bytes one visit may write (results owed and the end
+    /// line excepted).
+    max_bytes: u64,
     lease_tx: Option<RecordingLeaseTx>,
     sessions: Mutex<HashMap<String, ActiveRecording>>,
 }
@@ -245,6 +365,25 @@ impl McpRecording {
         Self::with_storage(storage_base, lease_tx)
     }
 
+    /// Test helper: the same fresh hub with a cap of `max_bytes` per visit.
+    #[cfg(test)]
+    pub(crate) fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.max_bytes = max_bytes;
+        }
+        self
+    }
+
+    /// The visit's recording reached its cap: the visit must end.
+    pub fn is_full(&self, session_id: &str) -> bool {
+        self.inner
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .is_some_and(|r| r.full)
+    }
+
     pub(crate) fn with_storage(storage_base: PathBuf, lease_tx: Option<RecordingLeaseTx>) -> Self {
         if let Err(e) = fs::create_dir_all(&storage_base) {
             warn!(
@@ -256,6 +395,7 @@ impl McpRecording {
         Self {
             inner: Arc::new(McpRecordingInner {
                 storage_base,
+                max_bytes: DEFAULT_MAX_RECORDING_BYTES,
                 lease_tx,
                 sessions: Mutex::new(HashMap::new()),
             }),
@@ -317,6 +457,8 @@ impl McpRecording {
         cast_hasher.update(header_bytes);
 
         let rec = ActiveRecording {
+            full: false,
+            refused_events: 0,
             jsonl,
             cast,
             hasher: blake3::Hasher::new(),
@@ -402,7 +544,19 @@ impl McpRecording {
     }
 
     /// Append one redacted event to JSONL + cast (same payload). Maps to `-32010` on failure.
+    /// Past the visit's cap nothing more is written: `Err(recording_limit)`.
     pub fn append_jsonl(&self, session_id: &str, event: Value) -> io::Result<()> {
+        self.append(session_id, event, true)
+    }
+
+    /// Append an event the recording owes whatever its size: the result of
+    /// a call whose intent it already holds. Bounded, since no new intent
+    /// is written once the recording is full.
+    pub fn append_owed(&self, session_id: &str, event: Value) -> io::Result<()> {
+        self.append(session_id, event, false)
+    }
+
+    fn append(&self, session_id: &str, event: Value, capped: bool) -> io::Result<()> {
         let redacted = redact_sensitive_json(&event);
         let payload = redacted.to_string();
         let mut jsonl_line = payload.clone();
@@ -424,6 +578,15 @@ impl McpRecording {
             }
             return self.append_fallback(session_id, &payload, &jsonl_bytes);
         };
+        if capped && (rec.full || rec.total_bytes + jsonl_bytes.len() as u64 > self.inner.max_bytes)
+        {
+            if !rec.full {
+                warn!(session_id, "MCP recording reached its cap; the visit ends");
+            }
+            rec.full = true;
+            rec.refused_events += 1;
+            return Err(io::Error::other(RECORDING_LIMIT));
+        }
         Self::append_to_active(rec, &payload, &jsonl_bytes)
     }
 
@@ -518,6 +681,13 @@ impl McpRecording {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             guard.remove(session_id).map(|mut rec| {
+                let mut end = end.clone();
+                if rec.full {
+                    // A recording that hit its cap misses the visit's last
+                    // events: the end says so, and how many were refused.
+                    end["partial"] = json!(true);
+                    end["refused_events"] = json!(rec.refused_events);
+                }
                 let end_payload = redact_sensitive_json(&end).to_string();
                 let mut end_line = end_payload.clone();
                 end_line.push('\n');
@@ -542,82 +712,52 @@ impl McpRecording {
 
         let _ = rec.jsonl.sync_all();
         let _ = rec.cast.sync_all();
+        let partial = partial || rec.full;
+        let refused_events = rec.refused_events;
 
-        let mut jsonl_bytes = Vec::new();
-        let mut cast_bytes = Vec::new();
-        if let Err(e) = rec.jsonl.seek(SeekFrom::Start(0)).and_then(|_| {
-            rec.jsonl.read_to_end(&mut jsonl_bytes)?;
-            Ok(())
-        }) {
-            error!(session_id = %session_id, error = %e, "JSONL re-read failed at finalize");
-            return self
-                .seal_after_read(
-                    session_id,
-                    &rec.relative_jsonl,
-                    &rec.relative_cast,
-                    &rec.relative_meta,
-                    rec.abs_dir.as_deref(),
-                    &[],
-                    &[],
-                    rec.hasher.finalize().to_hex().to_string(),
-                    rec.cast_hasher.finalize().to_hex().to_string(),
-                    rec.total_bytes,
-                    rec.total_events,
-                    rec.started.elapsed().as_millis() as u64,
-                    true,
-                    false,
-                )
-                .await;
-        }
-        if let Err(e) = rec.cast.seek(SeekFrom::Start(0)).and_then(|_| {
-            rec.cast.read_to_end(&mut cast_bytes)?;
-            Ok(())
-        }) {
-            error!(session_id = %session_id, error = %e, "cast re-read failed at finalize");
-            return self
-                .seal_after_read(
-                    session_id,
-                    &rec.relative_jsonl,
-                    &rec.relative_cast,
-                    &rec.relative_meta,
-                    rec.abs_dir.as_deref(),
-                    &jsonl_bytes,
-                    &[],
-                    blake3::hash(&jsonl_bytes).to_hex().to_string(),
-                    String::new(),
-                    jsonl_bytes.len() as u64,
-                    jsonl_bytes.iter().filter(|&&b| b == b'\n').count() as u64,
-                    rec.started.elapsed().as_millis() as u64,
-                    true,
-                    false,
-                )
-                .await;
-        }
-
-        let digest = blake3::hash(&jsonl_bytes).to_hex().to_string();
-        let cast_digest = blake3::hash(&cast_bytes).to_hex().to_string();
-        let total_events = jsonl_bytes.iter().filter(|&&b| b == b'\n').count() as u64;
         let duration_ms = rec.started.elapsed().as_millis() as u64;
-
-        let (equivalence_verified, forced_partial) =
-            match cast_mirrors_jsonl(&jsonl_bytes, &cast_bytes) {
-                Ok(true) => (true, partial),
-                Ok(false) => {
-                    error!(
-                        session_id = %session_id,
-                        "MCP cast≢jsonl at finalize — sealing as partial"
-                    );
-                    (false, true)
-                }
-                Err(e) => {
-                    error!(
-                        session_id = %session_id,
-                        error = %e,
-                        "MCP cast parse failed at finalize — sealing as partial"
-                    );
-                    (false, true)
-                }
-            };
+        // One line at a time: a large recording is never held in memory.
+        let check = match verify_streaming(&mut rec.jsonl, &mut rec.cast) {
+            Ok(check) => check,
+            Err(e) => {
+                error!(session_id = %session_id, error = %e, "recording re-read failed at finalize");
+                return self
+                    .seal_after_read(
+                        session_id,
+                        &rec.relative_jsonl,
+                        &rec.relative_cast,
+                        &rec.relative_meta,
+                        rec.abs_dir.as_deref(),
+                        rec.hasher.finalize().to_hex().to_string(),
+                        rec.cast_hasher.finalize().to_hex().to_string(),
+                        rec.total_bytes,
+                        rec.total_events,
+                        duration_ms,
+                        true,
+                        false,
+                        refused_events,
+                    )
+                    .await;
+            }
+        };
+        let (equivalence_verified, forced_partial) = match check.mirrors {
+            Ok(true) => (true, partial),
+            Ok(false) => {
+                error!(
+                    session_id = %session_id,
+                    "MCP cast≢jsonl at finalize — sealing as partial"
+                );
+                (false, true)
+            }
+            Err(e) => {
+                error!(
+                    session_id = %session_id,
+                    error = %e,
+                    "MCP cast parse failed at finalize — sealing as partial"
+                );
+                (false, true)
+            }
+        };
 
         self.seal_after_read(
             session_id,
@@ -625,15 +765,14 @@ impl McpRecording {
             &rec.relative_cast,
             &rec.relative_meta,
             rec.abs_dir.as_deref(),
-            &jsonl_bytes,
-            &cast_bytes,
-            digest,
-            cast_digest,
-            jsonl_bytes.len() as u64,
-            total_events,
+            check.digest,
+            check.cast_digest,
+            check.bytes,
+            check.events,
             duration_ms,
             forced_partial,
             equivalence_verified,
+            refused_events,
         )
         .await
     }
@@ -646,8 +785,6 @@ impl McpRecording {
         relative_cast: &str,
         relative_meta: &str,
         abs_dir: Option<&Path>,
-        _jsonl_bytes: &[u8],
-        _cast_bytes: &[u8],
         digest: String,
         cast_digest: String,
         total_bytes: u64,
@@ -655,6 +792,7 @@ impl McpRecording {
         duration_ms: u64,
         partial: bool,
         equivalence_verified: bool,
+        refused_events: u64,
     ) -> Option<FinalizeStats> {
         let meta = json!({
             "format": FORMAT_MCP_JSONL_V1,
@@ -668,6 +806,7 @@ impl McpRecording {
             "total_events": total_events,
             "duration_ms": duration_ms,
             "partial": partial,
+            "refused_events": refused_events,
         });
         if let Err(e) = self
             .write_meta(session_id, relative_meta, abs_dir, &meta)
@@ -695,6 +834,7 @@ impl McpRecording {
             total_events,
             partial,
             equivalence_verified,
+            refused_events,
         })
     }
 
@@ -744,8 +884,6 @@ impl McpRecording {
             &relative_cast,
             &relative_meta,
             abs_dir.as_deref(),
-            &jsonl_bytes,
-            &cast_bytes,
             digest,
             cast_digest,
             jsonl_bytes.len() as u64,
@@ -753,6 +891,7 @@ impl McpRecording {
             0,
             forced_partial,
             equivalence_verified,
+            0,
         )
         .await
     }
@@ -884,6 +1023,8 @@ pub struct FinalizeStats {
     pub total_events: u64,
     pub partial: bool,
     pub equivalence_verified: bool,
+    /// Events refused once the recording reached its cap.
+    pub refused_events: u64,
 }
 
 fn rfc3339_now() -> String {
@@ -1217,6 +1358,286 @@ mod tests {
         drop(rec);
         lease_task.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cap_is_256_mib() {
+        assert_eq!(DEFAULT_MAX_RECORDING_BYTES, 268_435_456);
+        let rec = McpRecording::with_storage_base(std::env::temp_dir());
+        assert_eq!(rec.inner.max_bytes, DEFAULT_MAX_RECORDING_BYTES);
+    }
+
+    fn cap_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vauban-mcp-rec-{tag}-{stamp}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Past the cap nothing new is written; the end line still is, says
+    /// the recording is partial and how many events were refused, and the
+    /// seal hashes what is on disk.
+    #[tokio::test]
+    async fn the_cap_stops_writing_and_the_seal_says_partial() {
+        let dir = cap_dir("cap");
+        let rec = McpRecording::with_storage_base(dir.clone()).with_max_bytes(400);
+        let sid = "12121212-3434-5656-7878-909090909090";
+        rec.open_session(sid).await.unwrap();
+        assert!(!rec.is_full(sid));
+        let mut written = 0;
+        let err = loop {
+            match rec.append_jsonl(sid, json!({"event":"tools/call","pad":"x".repeat(60)})) {
+                Ok(()) => written += 1,
+                Err(e) => break e,
+            }
+            assert!(written < 100, "the cap never bit");
+        };
+        assert_eq!(err.to_string(), RECORDING_LIMIT);
+        assert!(rec.is_full(sid));
+        // Once full, even a small event is refused, and counted.
+        assert!(rec.append_jsonl(sid, json!({"e":1})).is_err());
+        let stats = rec.finalize(sid, RECORDING_LIMIT, false).await.unwrap();
+        assert!(stats.partial, "a capped recording is partial");
+        assert!(stats.equivalence_verified);
+        assert_eq!(stats.refused_events, 2);
+        let jsonl = fs::read_to_string(dir.join(&stats.relative_jsonl)).unwrap();
+        assert_eq!(jsonl.lines().count(), written + 1, "session_end sealed");
+        let last: Value = serde_json::from_str(jsonl.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"], "session_end");
+        assert_eq!(last["reason"], RECORDING_LIMIT);
+        assert_eq!(last["partial"], true);
+        assert_eq!(last["refused_events"], 2);
+        let meta: Value =
+            serde_json::from_slice(&fs::read(dir.join(&stats.relative_meta)).unwrap()).unwrap();
+        assert_eq!(meta["partial"], true);
+        assert_eq!(meta["refused_events"], 2);
+        let cast = fs::read(dir.join(&stats.relative_cast)).unwrap();
+        assert_eq!(
+            blake3::hash(&cast).to_hex().to_string(),
+            stats.cast_blake3_hex
+        );
+        assert_eq!(
+            blake3::hash(jsonl.as_bytes()).to_hex().to_string(),
+            stats.blake3_hex
+        );
+        assert_eq!(stats.total_bytes, jsonl.len() as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The result of a call already announced is written past the cap:
+    /// a call that ran is never left without its result.
+    #[tokio::test]
+    async fn an_owed_result_is_written_past_the_cap() {
+        let dir = cap_dir("owed");
+        let rec = McpRecording::with_storage_base(dir.clone()).with_max_bytes(200);
+        let sid = "13131313-3434-5656-7878-909090909090";
+        rec.open_session(sid).await.unwrap();
+        rec.append_jsonl(sid, json!({"phase":"intent","pad":"i".repeat(100)}))
+            .unwrap();
+        rec.append_owed(sid, json!({"phase":"result","pad":"r".repeat(300)}))
+            .unwrap();
+        assert!(!rec.is_full(sid), "an owed line fills nothing by itself");
+        assert!(rec.append_jsonl(sid, json!({"phase":"intent"})).is_err());
+        assert!(rec.is_full(sid));
+        rec.append_owed(sid, json!({"phase":"result","late":true}))
+            .unwrap();
+        let stats = rec.finalize(sid, "test", false).await.unwrap();
+        let jsonl = fs::read_to_string(dir.join(&stats.relative_jsonl)).unwrap();
+        let phases: Vec<Value> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["phase"].clone())
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                json!("intent"),
+                json!("result"),
+                json!("result"),
+                Value::Null
+            ]
+        );
+        assert_eq!(stats.refused_events, 1);
+        assert!(stats.partial);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A visit under its cap is sealed as before: not partial, nothing refused.
+    #[tokio::test]
+    async fn a_recording_under_its_cap_is_whole() {
+        let dir = cap_dir("whole");
+        let rec = McpRecording::with_storage_base(dir.clone()).with_max_bytes(10_000);
+        let sid = "14141414-3434-5656-7878-909090909090";
+        rec.open_session(sid).await.unwrap();
+        rec.append_jsonl(sid, json!({"event":"initialize"}))
+            .unwrap();
+        let stats = rec.finalize(sid, "agent_closed", false).await.unwrap();
+        assert!(!stats.partial && stats.equivalence_verified);
+        assert_eq!(stats.refused_events, 0);
+        let jsonl = fs::read_to_string(dir.join(&stats.relative_jsonl)).unwrap();
+        let last: Value = serde_json::from_str(jsonl.lines().last().unwrap()).unwrap();
+        assert!(last.get("refused_events").is_none(), "{last}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn files_with(dir: &Path, jsonl: &[u8], cast: &[u8]) -> (File, File) {
+        let (j, c) = (dir.join("j"), dir.join("c"));
+        fs::write(&j, jsonl).unwrap();
+        fs::write(&c, cast).unwrap();
+        (File::open(j).unwrap(), File::open(c).unwrap())
+    }
+
+    #[test]
+    fn streaming_check_reports_a_bad_cast() {
+        let dir = cap_dir("stream-bad");
+        let jsonl = b"{\"a\":1}\n";
+        for (cast, want) in [
+            (b"not json\n".to_vec(), "header"),
+            (b"{\"version\":3}\n".to_vec(), "asciicast v2"),
+            (
+                [cast_header_line("s").as_bytes(), b"[0.0,\"i\",\"x\"]\n"].concat(),
+                "not an o frame",
+            ),
+            (
+                [cast_header_line("s").as_bytes(), b"{\"o\":1}\n"].concat(),
+                "not an array",
+            ),
+            (
+                [cast_header_line("s").as_bytes(), b"[0.0,\n"].concat(),
+                "json",
+            ),
+        ] {
+            let (mut j, mut c) = files_with(&dir, jsonl, &cast);
+            let got = verify_streaming(&mut j, &mut c).unwrap();
+            assert!(got.mirrors.unwrap_err().contains(want), "{want}");
+            assert_eq!(got.bytes, jsonl.len() as u64);
+        }
+        // One frame too many, one too few, a blank line, another payload.
+        let good = rebuild_cast_from_jsonl("s", jsonl).unwrap();
+        let mut extra = good.clone();
+        extra.extend_from_slice(cast_frame_line(9.0, "extra").unwrap().as_bytes());
+        let mut blank = good.clone();
+        blank.extend_from_slice(b"\n");
+        let other = rebuild_cast_from_jsonl("s", b"{\"a\":2}\n").unwrap();
+        let header_only = cast_header_line("s").into_bytes();
+        for (cast, want) in [
+            (extra, Ok(false)),
+            (header_only, Ok(false)),
+            (other, Ok(false)),
+            (blank, Ok(true)),
+        ] {
+            let (mut j, mut c) = files_with(&dir, jsonl, &cast);
+            assert_eq!(verify_streaming(&mut j, &mut c).unwrap().mirrors, want);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A recording file that cannot be read back at finalize is sealed
+    /// partial with the running hashes, never reported as checked.
+    #[tokio::test]
+    async fn finalize_seals_partial_when_the_files_cannot_be_read_back() {
+        let dir = cap_dir("no-read");
+        let rec = McpRecording::with_storage_base(dir.clone());
+        let sid = "15151515-3434-5656-7878-909090909090";
+        rec.open_session(sid).await.unwrap();
+        rec.append_jsonl(sid, json!({"event":"initialize"}))
+            .unwrap();
+        {
+            let mut guard = rec.inner.sessions.lock().unwrap();
+            let active = guard.get_mut(sid).unwrap();
+            let wo = dir.join("write-only");
+            active.jsonl = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&wo)
+                .unwrap();
+        }
+        let stats = rec.finalize(sid, "test", false).await.unwrap();
+        assert!(stats.partial && !stats.equivalence_verified);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// The line-by-line pass decides exactly what the whole-file
+        /// check decides, and hashes what is on disk.
+        #[test]
+        fn streaming_check_equals_the_full_read(
+            lines in proptest::collection::vec("[ -~\\u{80}-\\u{a0}]{0,30}", 0..12),
+            tamper in proptest::option::of((0usize..400, 1u8..=255)),
+        ) {
+            let dir = cap_dir("stream-prop");
+            let jsonl: Vec<u8> = lines
+                .iter()
+                .flat_map(|l| {
+                    let mut b = serde_json::to_string(l).unwrap().into_bytes();
+                    b.push(b'\n');
+                    b
+                })
+                .collect();
+            let mut cast = rebuild_cast_from_jsonl("s", &jsonl).unwrap();
+            if let Some((at, bit)) = tamper {
+                let at = at % cast.len();
+                cast[at] ^= bit;
+            }
+            let (mut j, mut c) = files_with(&dir, &jsonl, &cast);
+            let got = verify_streaming(&mut j, &mut c).unwrap();
+            proptest::prop_assert_eq!(&got.digest, &blake3::hash(&jsonl).to_hex().to_string());
+            proptest::prop_assert_eq!(&got.cast_digest, &blake3::hash(&cast).to_hex().to_string());
+            proptest::prop_assert_eq!(got.bytes, jsonl.len() as u64);
+            proptest::prop_assert_eq!(got.events, lines.len() as u64);
+            let full = cast_mirrors_jsonl(&jsonl, &cast);
+            match (&got.mirrors, &full) {
+                (Ok(a), Ok(b)) => proptest::prop_assert_eq!(a, b),
+                // The whole-file reader stops at invalid UTF-8 or bad JSON;
+                // the stream pass must not call such a cast a mirror.
+                (s, _) => proptest::prop_assert!(s != &Ok(true), "{:?} vs {:?}", s, full),
+            }
+            if tamper.is_none() {
+                proptest::prop_assert_eq!(&got.mirrors, &Ok(true));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        /// Invariant: whatever the sizes, the capped lines never exceed the
+        /// cap, every refused one is counted, and owed lines are all kept.
+        #[test]
+        fn capped_lines_never_pass_the_cap(
+            ops in proptest::collection::vec((proptest::bool::ANY, 0usize..300), 1..30),
+            cap in 200u64..2000,
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let dir = cap_dir("cap-prop");
+            let rec = McpRecording::with_storage_base(dir.clone()).with_max_bytes(cap);
+            let sid = "16161616-3434-5656-7878-909090909090";
+            rt.block_on(rec.open_session(sid)).unwrap();
+            let (mut capped_bytes, mut refused, mut owed) = (0u64, 0u64, 0usize);
+            for (is_owed, n) in &ops {
+                let ev = json!({"pad": "p".repeat(*n), "owed": is_owed});
+                let len = ev.to_string().len() as u64 + 1;
+                if *is_owed {
+                    rec.append_owed(sid, ev).unwrap();
+                    owed += 1;
+                } else if rec.append_jsonl(sid, ev).is_ok() {
+                    capped_bytes += len;
+                } else {
+                    refused += 1;
+                }
+            }
+            let stats = rt.block_on(rec.finalize(sid, "test", false)).unwrap();
+            proptest::prop_assert!(capped_bytes <= cap);
+            proptest::prop_assert_eq!(stats.refused_events, refused);
+            proptest::prop_assert_eq!(stats.partial, refused > 0);
+            let jsonl = fs::read_to_string(dir.join(&stats.relative_jsonl)).unwrap();
+            let kept_owed = jsonl.lines().filter(|l| l.contains("\"owed\":true")).count();
+            proptest::prop_assert_eq!(kept_owed, owed);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     fn walkdir_shallow(root: &Path) -> Vec<PathBuf> {

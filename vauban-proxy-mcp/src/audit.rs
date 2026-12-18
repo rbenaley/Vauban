@@ -597,6 +597,11 @@ impl McpAudit {
         }
     }
 
+    /// The visit's recording reached its cap.
+    pub fn recording_full(&self, session_id: &str) -> bool {
+        self.inner.recording.is_full(session_id)
+    }
+
     #[cfg(test)]
     pub(crate) fn worm_dropped(&self) -> u64 {
         self.inner.worm.dropped.load(Ordering::Relaxed)
@@ -913,14 +918,38 @@ impl McpAudit {
             "reason_code": reason_code,
             "response": response.map(redact_response),
         });
-        self.append_jsonl(session_id, event.clone())?;
         let event_type = match outcome {
-            ToolCallOutcome::Ok => return Ok(()),
+            ToolCallOutcome::Ok => AuditEventType::McpToolCallAllowed,
             ToolCallOutcome::Refused => AuditEventType::McpToolCallDenied,
             ToolCallOutcome::UpstreamError | ToolCallOutcome::Timeout => {
                 AuditEventType::McpToolCallUpstreamFailed
             }
         };
+        // Owed whatever the cap: the intent is on record, so is its result.
+        if let Err(e) = self.inner.recording.append_owed(session_id, event.clone()) {
+            // The recording was sealed while the call ran (the visit ended,
+            // its recording full): the result still reaches the WORM log,
+            // saying why it is missing from the visit's JSONL.
+            JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            error!(session_id, error = %e, "tool call result not appended to the visit JSONL");
+            let mut kept = event;
+            kept["jsonl_error"] = json!(e.to_string());
+            if let Err(w) = self
+                .emit_worm(
+                    event_type,
+                    user_id.map(str::to_string),
+                    Some(session_id.to_string()),
+                    kept,
+                )
+                .await
+            {
+                error!(session_id, error = %w, "tool call result refused by the WORM log too");
+            }
+            return Err(e);
+        }
+        if matches!(outcome, ToolCallOutcome::Ok) {
+            return Ok(());
+        }
         self.emit_worm(
             event_type,
             user_id.map(str::to_string),
@@ -1342,6 +1371,7 @@ impl McpAudit {
                 total_events,
                 partial,
                 equivalence_verified,
+                refused_events,
             }) = stats
             else {
                 debug!(session_id = %sid, "MCP finalize produced no stats (already finalized)");
@@ -1358,6 +1388,7 @@ impl McpAudit {
                 "total_bytes": total_bytes,
                 "total_events": total_events,
                 "partial": partial,
+                "refused_events": refused_events,
                 "reason": reason,
             });
             if let Err(e) = this
@@ -1915,6 +1946,39 @@ mod tests {
         assert!(!body.contains("self.emit_worm("), "{body}");
     }
 
+    /// Invariant: only the result of a call already announced writes past
+    /// the recording's cap, and every visit's request is checked against
+    /// the cap before it is served.
+    #[test]
+    fn only_an_announced_result_writes_past_the_cap() {
+        let src = include_str!("audit.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(prod.matches(".append_owed(").count(), 1);
+        let body = prod
+            .split("pub async fn record_tool_call_result(")
+            .nth(1)
+            .and_then(|b| b.split("pub async fn record_tool_definition_drift(").next())
+            .unwrap();
+        assert!(body.contains(".append_owed("), "{body}");
+        let main = include_str!("main.rs");
+        let prod_main = main.split("mod gwt_tests {").next().unwrap();
+        assert_eq!(prod_main.matches(".append_owed(").count(), 0);
+        let resolve = prod_main
+            .split("fn resolve_session(")
+            .nth(1)
+            .and_then(|b| b.split("\n    }\n").next())
+            .unwrap();
+        assert!(resolve.contains("self.audit.recording_full("), "{resolve}");
+        let rec = include_str!("mcp_recording.rs");
+        let prod_rec = rec.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(
+            prod_rec
+                .matches("self.append(session_id, event, false)")
+                .count(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn append_redacts_token_before_disk() {
         let dir =
@@ -1985,6 +2049,46 @@ mod tests {
         McpAudit::with_recording(rec)
     }
 
+    /// A call that ran while its visit's recording was sealed (the visit
+    /// ended, its recording full) keeps its result in the WORM log, with
+    /// why the JSONL misses it; the caller still learns the line failed.
+    #[tokio::test]
+    async fn a_result_after_the_seal_still_reaches_the_worm() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let audit = refusing_lease_audit().await.with_audit_tx(tx);
+        let err = audit
+            .record_tool_call_result(
+                "sess-sealed",
+                Some("u1"),
+                "echo",
+                ToolCallOutcome::Ok,
+                "ok",
+                Some(&json!({"content": []})),
+            )
+            .await
+            .expect_err("no recording is open");
+        let mut got = None;
+        while let Ok(Message::AuditEvent {
+            event_type,
+            details,
+            ..
+        }) = rx.try_recv()
+        {
+            got = Some((event_type, serde_json::from_str::<Value>(&details).unwrap()));
+        }
+        let (event_type, details) = got.expect("the result reaches the WORM log");
+        assert_eq!(event_type, AuditEventType::McpToolCallAllowed);
+        assert_eq!(details["phase"], "result", "{details}");
+        assert_eq!(details["outcome"], "ok", "{details}");
+        assert_eq!(details["jsonl_error"], err.to_string(), "{details}");
+        // The lease stub ends once the recording that held its channel goes.
+        drop(audit);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(walkdir_jsonl(Path::new("/nonexistent/vauban-mcp-none")).is_empty());
+    }
+
     #[tokio::test]
     async fn record_session_opened_fails_when_lease_refused() {
         let audit = refusing_lease_audit().await;
@@ -2045,6 +2149,73 @@ mod tests {
             .await
             .unwrap();
         (audit, rx, dir)
+    }
+
+    /// The WORM seal of a capped recording tells auditors it is partial,
+    /// why it ended, and how many events were refused; the result of a
+    /// call already announced is written past the cap (the visit's own
+    /// line and its WORM line).
+    #[tokio::test]
+    async fn a_capped_recording_is_sealed_partial_in_the_worm() {
+        let sid = "17171717-3434-5656-7878-909090909090";
+        let dir = temp_dir("capped-seal");
+        let (tx, mut rx) = mpsc::channel(16);
+        let audit = McpAudit::with_recording(
+            crate::mcp_recording::McpRecording::with_storage_base(dir.clone()).with_max_bytes(600),
+        )
+        .with_audit_tx(tx);
+        audit
+            .record_session_opened(sid, Some("u1"), json!({}), 1_767_139_200)
+            .await
+            .unwrap();
+        let args = json!({"msg": "a".repeat(200)});
+        audit
+            .record_tool_call_intent(sid, Some("u1"), "echo", "allow", Some(&args))
+            .await
+            .unwrap();
+        audit
+            .record_tool_call_result(
+                sid,
+                Some("u1"),
+                "echo",
+                ToolCallOutcome::UpstreamError,
+                "upstream_http_error",
+                Some(&json!({"error": "b".repeat(800)})),
+            )
+            .await
+            .expect("an owed result is written past the cap");
+        let refused = audit
+            .record_tool_call_intent(sid, Some("u1"), "echo", "allow", Some(&args))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), "recording_limit");
+        assert!(audit.recording_full(sid));
+        let _ = sent_details(&mut rx);
+        audit.finalize_recording(sid, Some("u1"), "recording_limit", false);
+        let mut seal = None;
+        for _ in 0..500 {
+            if let Ok(Message::AuditEvent {
+                event_type: AuditEventType::McpRecordingFinalized,
+                details,
+                ..
+            }) = rx.try_recv()
+            {
+                seal = Some(serde_json::from_str::<Value>(&details).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let seal = seal.expect("the seal reaches the WORM log");
+        assert_eq!(seal["partial"], true, "{seal}");
+        assert_eq!(seal["reason"], "recording_limit", "{seal}");
+        assert_eq!(seal["refused_events"], 1, "{seal}");
+        let lines = jsonl_lines(&dir);
+        assert_eq!(
+            lines.iter().filter(|v| v["phase"] == "result").count(),
+            1,
+            "{lines:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn worm_types(rx: &mut mpsc::Receiver<Message>) -> Vec<AuditEventType> {

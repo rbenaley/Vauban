@@ -2275,3 +2275,143 @@ async fn attack_an_empty_answer_to_a_call_is_a_protocol_error() {
     let result = e.tool_events().pop().unwrap();
     assert_eq!(result["reason_code"], "upstream_protocol_error", "{result}");
 }
+
+// ---- H9: a visit's recording is bounded ------------------------------------
+
+/// An agent that floods its own recording (large arguments in a loop)
+/// cannot run calls without a trace: once the cap is reached the visit
+/// ends with `recording_limit`, every call that ran has its intent and its
+/// result on record, web is told, and the seal says partial and how many
+/// events were refused.
+#[tokio::test]
+async fn attack_a_visit_that_fills_its_recording_is_terminated() {
+    let mut e = E2e::start_capped(Mode::default(), |_| {}, 8 * 1024).await;
+    let big = "x".repeat(1024);
+    let mut answered = 0;
+    let out = loop {
+        let (status, out) = e.call("echo", json!({"msg": big})).await;
+        if status == StatusCode::UNAUTHORIZED {
+            break out;
+        }
+        assert!(out.get("error").is_none(), "{out}");
+        answered += 1;
+        assert!(answered < 64, "the cap never ended the visit: {out}");
+    };
+    assert_eq!(out["error"]["code"], rpc_codes::SESSION_TERMINATED, "{out}");
+    assert_eq!(out["error"]["data"]["reason"], "recording_limit", "{out}");
+    assert_eq!(
+        out["error"]["message"],
+        crate::mcp_recording::RECORDING_LIMIT_SENTENCE
+    );
+    let upstream_calls = e.up.tool_calls();
+    assert_eq!(upstream_calls as usize, answered, "the cut call never ran");
+
+    // The visit stays ended, every later request says why, and nothing
+    // more reaches the upstream.
+    let (status, later) = e.call("echo", json!({"msg": "small"})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        later["error"]["data"]["reason"], "recording_limit",
+        "{later}"
+    );
+    assert_eq!(later["error"]["message"], out["error"]["message"]);
+    let (status, _) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(e.up.tool_calls(), upstream_calls);
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+
+    let mut told = Vec::new();
+    while let Ok(m) = e.web_rx.try_recv() {
+        if let Message::McpSessionStateNotify { status, reason, .. } = m {
+            told.push((status, reason));
+        }
+    }
+    assert_eq!(
+        told,
+        vec![("terminated".to_string(), "recording_limit".to_string())],
+        "web learns once why the visit ended"
+    );
+
+    let meta = sealed_meta(&e).await;
+    assert_eq!(meta["partial"], true, "{meta}");
+    assert_eq!(meta["refused_events"], 1, "{meta}");
+    let lines = e.jsonl();
+    let intents = lines.iter().filter(|v| v["phase"] == "intent").count();
+    let results = lines.iter().filter(|v| v["phase"] == "result").count();
+    assert_eq!(intents, answered, "every call that ran is announced");
+    assert_eq!(results, answered, "and its result is kept");
+    let last = lines.last().unwrap();
+    assert_eq!(last["event"], "session_end");
+    assert_eq!(last["reason"], "recording_limit");
+    assert_eq!(last["partial"], true);
+    assert_eq!(last["refused_events"], 1);
+}
+
+/// A server whose answers are larger than the room left cannot make the
+/// proxy drop the result of a call that ran: the result is written past
+/// the cap, then the visit ends at its next request.
+#[tokio::test]
+async fn attack_a_large_answer_past_the_cap_is_still_recorded() {
+    let e = E2e::start_capped(Mode::default(), |_| {}, 4 * 1024).await;
+    let (status, out) = e.call("echo", json!({"msg": "y".repeat(3000)})).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(out.get("error").is_none(), "{out}");
+    let result = e
+        .tool_events()
+        .into_iter()
+        .find(|v| v["phase"] == "result")
+        .expect("the result of a call that ran is on record");
+    assert_eq!(result["outcome"], "ok");
+    assert!(result.to_string().contains(&"y".repeat(3000)));
+    let (status, out) = e.call("echo", json!({"msg": "y".repeat(3000)})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{out}");
+    assert_eq!(out["error"]["data"]["reason"], "recording_limit", "{out}");
+    assert_eq!(e.up.tool_calls(), 1);
+}
+
+/// Battle: many calls racing the cap on one visit. Whatever the order,
+/// every call the upstream ran has its intent and result on record, and
+/// the visit ends on `recording_limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_calls_racing_the_cap_never_run_unrecorded() {
+    let e = E2e::start_capped(Mode::default(), |_| {}, 16 * 1024).await;
+    let mut joins = Vec::new();
+    for i in 0..48 {
+        let (state, token) = (e.state.clone(), e.token.clone());
+        joins.push(tokio::spawn(async move {
+            post(
+                state,
+                token,
+                json!({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                       "params": {"name": "echo", "arguments": {"msg": "z".repeat(700)}}}),
+            )
+            .await
+        }));
+    }
+    let mut cut = 0;
+    for j in joins {
+        let (status, out) = j.await.unwrap();
+        if status == StatusCode::UNAUTHORIZED {
+            assert_eq!(out["error"]["data"]["reason"], "recording_limit", "{out}");
+            cut += 1;
+        }
+    }
+    assert!(cut > 0, "the cap ended the visit");
+    let meta = sealed_meta(&e).await;
+    assert_eq!(meta["partial"], true);
+    let lines = e.jsonl();
+    let intents = lines.iter().filter(|v| v["phase"] == "intent").count();
+    let results: Vec<&Value> = lines.iter().filter(|v| v["phase"] == "result").collect();
+    assert_eq!(results.len(), intents, "every intent has its result");
+    let ran = results.iter().filter(|v| v["outcome"] == "ok").count();
+    assert_eq!(
+        e.up.tool_calls() as usize,
+        ran,
+        "every call that ran is on record"
+    );
+    // A call still running when the cap ended the visit answers after the
+    // seal: in this lab layout its result is appended after the end line;
+    // under the FD lease it goes to the WORM log
+    // (`a_result_after_the_seal_still_reaches_the_worm`).
+    assert!(lines.iter().any(|v| v["event"] == "session_end"));
+}
