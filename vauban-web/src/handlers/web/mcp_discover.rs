@@ -10,9 +10,9 @@ use crate::models::asset::{Asset, AssetType};
 use crate::schema::{asset_asset_groups, asset_groups, assets};
 use crate::services::mcp_discover::{
     DiscoveredTool, GroupCatalogTool, ToolCatalogStatus, apply_discovered_catalog,
-    apply_discovered_instructions_at, apply_discovered_server_card, approval_is_current,
-    approve_all_catalog, approve_tool_in_catalog, catalog_from_asset, disapprove_tool_in_catalog,
-    discover_tools_from_upstream, merge_approved_group_catalog,
+    apply_discovered_instructions_at, apply_discovered_server_card, approval_audit_details,
+    approval_is_current, approve_all_catalog, approve_tool_in_catalog, catalog_from_asset,
+    disapprove_tool_in_catalog, discover_tools_from_upstream, merge_approved_group_catalog,
 };
 use crate::services::mcp_rule_prune::prune_after_asset_change;
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
@@ -109,6 +109,16 @@ pub async fn discover_mcp_tools_web(
         );
     }
 
+    // Audited before anything is written: refused, the catalogue stays.
+    let details = serde_json::json!({
+        "asset": uuid_str,
+        "action": "mcp_discover",
+        "tools": tools.len(),
+    });
+    if !audited_first(&state, &auth_user.uuid, &details).await {
+        return flash_redirect(flash.error(AUDIT_REFUSED_MESSAGE), &edit_url);
+    }
+
     // The catalogue is merged into the document as it is NOW, not into
     // the copy read before the round trip to the upstream server: a
     // change stored meanwhile (an approval, a drift notice) is kept.
@@ -126,6 +136,7 @@ pub async fn discover_mcp_tools_web(
     match crate::models::asset::update_connection_config_with(&mut conn, asset.id, merge).await {
         Ok(crate::models::asset::ConfigUpdate::Conflict) => {
             tracing::warn!(asset = %uuid_str, "MCP catalogue changed concurrently; not saved");
+            not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_CONFLICT).await;
             return flash_redirect(
                 flash.error("The asset changed while tools were being discovered. Try again."),
                 &edit_url,
@@ -134,24 +145,11 @@ pub async fn discover_mcp_tools_web(
         Ok(_) => {}
         Err(e) => {
             tracing::error!(error = %e, "persist MCP catalogue failed");
+            not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_DATABASE).await;
             return flash_redirect(flash.error("Failed to save discovered tools"), &edit_url);
         }
     }
     prune_after_asset_change(&state, &mut conn, asset.id, "mcp_discover").await;
-
-    crate::services::emit_audit(
-        &state,
-        crate::ipc::AuditEvent::new(
-            shared::messages::AuditEventType::AssetUpdated,
-            serde_json::json!({
-                "asset": uuid_str,
-                "action": "mcp_discover",
-                "tools": tools.len(),
-            })
-            .to_string(),
-        )
-        .user(auth_user.uuid.clone()),
-    );
 
     // The names are upstream text and there can be hundreds: the flash
     // is a cookie. The panel below lists them.
@@ -178,6 +176,64 @@ pub struct ApproveMcpToolsForm {
 /// Shown when a discovery fails, whatever the cause.
 pub const DISCOVERY_FAILED_MESSAGE: &str =
     "Tool discovery failed. The cause is in the vauban-web log.";
+
+/// Shown when the audit service did not confirm a catalogue action:
+/// nothing is written until it is audited.
+pub const AUDIT_REFUSED_MESSAGE: &str =
+    "Nothing was saved: the audit log did not confirm this action. Try again.";
+
+/// `reason` of a correction: the catalogue kept changing under the write.
+pub const NOT_APPLIED_CONFLICT: &str = "conflict";
+/// `reason` of a correction: the catalogue no longer matched what was
+/// approved (or held nothing left to disapprove) when the write came.
+pub const NOT_APPLIED_STALE: &str = "stale";
+/// `reason` of a correction: the database failed a read or the write.
+pub const NOT_APPLIED_DATABASE: &str = "database_error";
+/// `reason` of a correction: the access rules could not be pruned first.
+pub const NOT_APPLIED_PRUNE_FAILED: &str = "rule_prune_failed";
+
+/// Send the critical audit event of an administrator's catalogue action
+/// before it is written. `false`: the audit service did not confirm it,
+/// and the caller writes nothing.
+async fn audited_first(state: &AppState, user: &str, details: &serde_json::Value) -> bool {
+    let event = crate::ipc::AuditEvent::new(
+        shared::messages::AuditEventType::AssetUpdated,
+        details.to_string(),
+    )
+    .user(user.to_string());
+    match crate::services::emit_audit_critical(state, event).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(error = %e, "MCP catalogue action refused: audit not confirmed");
+            false
+        }
+    }
+}
+
+/// Correct an audited catalogue action whose write did not land: the same
+/// details, `action` suffixed `_not_applied` and the `reason`, through the
+/// confirmed path, so the log never keeps an approval, a disapproval or a
+/// discovery that did not happen. A refusal is logged: the catalogue as
+/// it is now stays the truth.
+async fn not_applied(state: &AppState, user: &str, details: &serde_json::Value, reason: &str) {
+    let event = crate::ipc::AuditEvent::new(
+        shared::messages::AuditEventType::AssetUpdated,
+        not_applied_details(details, reason).to_string(),
+    )
+    .user(user.to_string());
+    if let Err(e) = crate::services::emit_audit_critical(state, event).await {
+        tracing::error!(error = %e, reason, "MCP catalogue correction not confirmed by the audit");
+    }
+}
+
+/// The details of the correcting line for `details`.
+pub fn not_applied_details(details: &serde_json::Value, reason: &str) -> serde_json::Value {
+    let mut out = details.clone();
+    let action = details["action"].as_str().unwrap_or("mcp_catalogue");
+    out["action"] = format!("{action}_not_applied").into();
+    out["reason"] = reason.into();
+    out
+}
 
 /// Shown when an approval no longer matches the catalogue.
 pub const APPROVAL_STALE_MESSAGE: &str = "The catalogue changed since this page was shown. Nothing was approved: review it and approve again.";
@@ -246,6 +302,22 @@ pub async fn approve_mcp_tools_web(
         );
     }
 
+    let tool_name = form
+        .tool_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let shown = form.shown.as_deref().unwrap_or_default();
+    // A page that no longer matches is refused before anything is
+    // recorded; the write below checks again against the catalogue then.
+    if !approval_is_current(&asset.connection_config, tool_name, shown) {
+        return flash_redirect(flash.error(APPROVAL_STALE_MESSAGE), &edit_url);
+    }
+    let details = approval_audit_details(&uuid_str, tool_name, &asset.connection_config);
+    if !audited_first(&state, &auth_user.uuid, &details).await {
+        return flash_redirect(flash.error(AUDIT_REFUSED_MESSAGE), &edit_url);
+    }
+
     // Rules first: names left there for a tool not yet approved must be
     // gone before the approval turns them into grants.
     if let Err(e) =
@@ -253,16 +325,11 @@ pub async fn approve_mcp_tools_web(
             .await
     {
         tracing::error!(asset = %uuid_str, error = %e, "MCP approve refused: rule prune failed");
+        not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_PRUNE_FAILED).await;
         return flash_redirect(flash.error(APPROVAL_PRUNE_FAILED_MESSAGE), &edit_url);
     }
 
     // Approve in the document as it is now, not in the copy read above.
-    let tool_name = form
-        .tool_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let shown = form.shown.as_deref().unwrap_or_default();
     let approve = |current: &serde_json::Value| {
         // An approval counts only for what the page showed.
         if !approval_is_current(current, tool_name, shown) {
@@ -276,6 +343,7 @@ pub async fn approve_mcp_tools_web(
     match crate::models::asset::update_connection_config_with(&mut conn, asset.id, approve).await {
         Ok(crate::models::asset::ConfigUpdate::Conflict) => {
             tracing::warn!(asset = %uuid_str, "MCP catalogue changed concurrently; approval not saved");
+            not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_CONFLICT).await;
             return flash_redirect(
                 flash.error("The asset changed while the approval was being saved. Try again."),
                 &edit_url,
@@ -283,30 +351,17 @@ pub async fn approve_mcp_tools_web(
         }
         Ok(crate::models::asset::ConfigUpdate::Unchanged) => {
             tracing::warn!(asset = %uuid_str, "MCP approval does not match the catalogue; not saved");
+            not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_STALE).await;
             return flash_redirect(flash.error(APPROVAL_STALE_MESSAGE), &edit_url);
         }
         Ok(_) => {}
         Err(e) => {
             tracing::error!(error = %e, "persist MCP tool approval failed");
+            not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_DATABASE).await;
             return flash_redirect(flash.error("Failed to save approvals"), &edit_url);
         }
     }
     prune_after_asset_change(&state, &mut conn, asset.id, "mcp_approve").await;
-
-    crate::services::emit_audit(
-        &state,
-        crate::ipc::AuditEvent::new(
-            shared::messages::AuditEventType::AssetUpdated,
-            // Built as JSON, not by format: the tool name is form input.
-            serde_json::json!({
-                "asset": uuid_str,
-                "action": "mcp_approve_tools",
-                "tool": tool_name.unwrap_or("*"),
-            })
-            .to_string(),
-        )
-        .user(auth_user.uuid.clone()),
-    );
 
     flash_redirect(
         flash.success("MCP tool catalogue updated (approved tools available for sessions)"),
@@ -397,12 +452,26 @@ pub async fn disapprove_mcp_tool_web(
     }
 
     let tool_name = form.tool_name.trim();
+    // Nothing to take away: refused before anything is recorded.
+    if disapprove_tool_in_catalog(asset.connection_config.clone(), tool_name).is_none() {
+        return flash_redirect(flash.error(DISAPPROVE_NOTHING_MESSAGE), &edit_url);
+    }
+    // Built as JSON, not by format: the tool name is form input.
+    let details = serde_json::json!({
+        "asset": uuid_str,
+        "action": "mcp_disapprove_tool",
+        "tool": tool_name,
+    });
+    if !audited_first(&state, &auth_user.uuid, &details).await {
+        return flash_redirect(flash.error(AUDIT_REFUSED_MESSAGE), &edit_url);
+    }
     // The visits this takes a grant from, read while the tool still counts.
     let granted =
         match crate::services::rule_revoke::visits_granted_tool(&state, &asset, tool_name).await {
             Ok(v) => v,
             Err(e) => {
                 tracing::error!(error = %e, "list visits granted the tool failed");
+                not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_DATABASE).await;
                 return flash_redirect(flash.error("Database error"), &edit_url);
             }
         };
@@ -412,17 +481,20 @@ pub async fn disapprove_mcp_tool_web(
     {
         Ok(crate::models::asset::ConfigUpdate::Conflict) => {
             tracing::warn!(asset = %uuid_str, "MCP catalogue changed concurrently; disapproval not saved");
+            not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_CONFLICT).await;
             return flash_redirect(
                 flash.error("The asset changed while the disapproval was being saved. Try again."),
                 &edit_url,
             );
         }
         Ok(crate::models::asset::ConfigUpdate::Unchanged) => {
+            not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_STALE).await;
             return flash_redirect(flash.error(DISAPPROVE_NOTHING_MESSAGE), &edit_url);
         }
         Ok(_) => {}
         Err(e) => {
             tracing::error!(error = %e, "persist MCP tool disapproval failed");
+            not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_DATABASE).await;
             return flash_redirect(flash.error("Failed to save the disapproval"), &edit_url);
         }
     }
@@ -454,21 +526,6 @@ pub async fn disapprove_mcp_tool_web(
             .send_personalized(owner, |_| html.clone())
             .await;
     }
-
-    crate::services::emit_audit(
-        &state,
-        crate::ipc::AuditEvent::new(
-            shared::messages::AuditEventType::AssetUpdated,
-            // Built as JSON, not by format: the tool name is form input.
-            serde_json::json!({
-                "asset": uuid_str,
-                "action": "mcp_disapprove_tool",
-                "tool": tool_name,
-            })
-            .to_string(),
-        )
-        .user(auth_user.uuid.clone()),
-    );
 
     let n = ended.len();
     flash_redirect(
@@ -545,4 +602,70 @@ pub async fn load_mcp_tools_for_asset_group(
             ..Default::default()
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every handler here that writes the catalogue sends its critical
+    /// audit event first, never falls back to the fire-and-forget audit,
+    /// and corrects the audited line on every way out that leaves the
+    /// catalogue unwritten.
+    #[test]
+    fn every_catalogue_write_is_audited_first() {
+        let src = include_str!("mcp_discover.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let handlers: Vec<&str> = prod.split("\npub async fn ").skip(1).collect();
+        let mut writers = 0;
+        for body in handlers {
+            let name = body.split('(').next().unwrap();
+            let Some(write) = body.find("update_connection_config_with(") else {
+                continue;
+            };
+            writers += 1;
+            let audit = body.find("audited_first(&state").unwrap_or(usize::MAX);
+            assert!(audit < write, "{name} writes before its audit");
+            assert!(
+                !body.contains("crate::services::emit_audit("),
+                "{name} audits after the write"
+            );
+            let after_audit = &body[audit..];
+            let refused = after_audit
+                .find("AUDIT_REFUSED_MESSAGE")
+                .expect("the audit refusal returns");
+            let after_refusal = &after_audit[refused..];
+            let after_refusal = &after_refusal[after_refusal.find('}').unwrap()..];
+            let exits: Vec<&str> = after_refusal.split("return flash_redirect(").collect();
+            assert!(exits.len() > 1, "{name} has lost-write exits");
+            for (i, before) in exits[..exits.len() - 1].iter().enumerate() {
+                assert!(
+                    before.contains("not_applied(&state"),
+                    "{name}: exit {i} after the audit leaves the audited line uncorrected"
+                );
+            }
+        }
+        assert_eq!(writers, 3, "discover, approve, disapprove");
+    }
+
+    /// Wire: an auditor reads these; they are frozen literally.
+    #[test]
+    fn a_correction_names_the_action_and_the_reason() {
+        let details = serde_json::json!({"asset": "a", "action": "mcp_approve_tools", "tool": "t"});
+        assert_eq!(
+            super::not_applied_details(&details, super::NOT_APPLIED_STALE).to_string(),
+            r#"{"action":"mcp_approve_tools_not_applied","asset":"a","reason":"stale","tool":"t"}"#
+        );
+        assert_eq!(
+            [
+                super::NOT_APPLIED_CONFLICT,
+                super::NOT_APPLIED_STALE,
+                super::NOT_APPLIED_DATABASE,
+                super::NOT_APPLIED_PRUNE_FAILED,
+            ],
+            ["conflict", "stale", "database_error", "rule_prune_failed"]
+        );
+        assert_eq!(
+            super::AUDIT_REFUSED_MESSAGE,
+            "Nothing was saved: the audit log did not confirm this action. Try again."
+        );
+    }
 }
