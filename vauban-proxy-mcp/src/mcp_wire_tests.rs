@@ -51,6 +51,23 @@ async fn asset_cut_reasons_reach_the_recording_verbatim() {
     }
 }
 
+/// An MCP server that wants a shared secret reads it in this exact form:
+/// header `Authorization`, value `Bearer ` then the secret, nothing else.
+#[tokio::test]
+async fn upstream_secret_header_form_is_frozen() {
+    let e = E2e::start(Mode::default()).await;
+    e.rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    let rx = e.up.received();
+    let auth: Vec<(&String, &String)> = rx[0]
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .collect();
+    assert_eq!(auth.len(), 1, "one Authorization header");
+    assert_eq!(auth[0].1, "Bearer upstream-secret");
+}
+
 fn keys(v: &Value) -> BTreeSet<String> {
     v.as_object()
         .map(|m| m.keys().cloned().collect())
