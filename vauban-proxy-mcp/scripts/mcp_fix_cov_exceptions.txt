@@ -185,7 +185,7 @@ vauban-proxy-mcp/src/main.rs:~reason = %refusal.detail(),
 # battle_a_cut_whose_result_the_audit_refuses_still_ends_the_call (its
 # error! line is hit), but llvm-cov counts the closing brace of the
 # `if method == "tools/call"` after that error! macro as never hit.
-vauban-proxy-mcp/src/main.rs:3038
+vauban-proxy-mcp/src/main.rs:3044
 
 # Per-caller lists: llvm-cov marks the closing brace of the
 # `if fresh` around an info! whose fields are evaluated only when INFO is

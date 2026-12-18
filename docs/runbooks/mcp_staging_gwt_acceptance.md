@@ -519,6 +519,26 @@ it can only be reached through Vauban. The lab server does the same with
    refused upstream as in step 1, `"bearer_ok": false`. Type
    `lab-up-secret` again and save; then reset the lab mode.
 
+## V -- a newer MCP client connects
+
+Claude Code (and other recent clients) ask for MCP `2025-06-18`; Vauban
+speaks `2024-11-05` and `2025-03-26`. Through `vauban-mcp` with the
+lab's API key and CA, on the "mcp ops" asset:
+
+1. Register the shim in Claude Code (`claude mcp add --scope local
+   vauban-lab -- vauban-mcp --url https://localhost:8443 --asset <uuid>
+   --justification "..." --api-key-file <key file> --ca-file <lab CA>`),
+   then `claude mcp list`. Pass: `vauban-lab ... Connected`, not
+   `-32600: unsupported_protocol_version`.
+2. In the session, list the tools and call `list_tasks`. Pass: the
+   granted tools are listed and the call answers; the visit JSONL shows
+   `initialize` with `decision` `allow`, and the lab's `/lab/seen` shows
+   the `initialize` sent with `protocolVersion` `2025-03-26`.
+3. Send `initialize` with `protocolVersion` `latest` (any client, e.g.
+   `curl` through the shim). Pass: `-32600`
+   `unsupported_protocol_version`, the visit closes and the server saw
+   nothing of it.
+
 ## Y -- drift notices are checked against the visit
 
 1. On an access rule whose mission-drift action is `suspend_group`, run

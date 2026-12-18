@@ -524,16 +524,112 @@ fn initialize(client: Option<(&str, &str)>, version: &str) -> Value {
     params
 }
 
+/// What is not a protocol version at all closes the visit before the
+/// server hears anything.
 #[tokio::test]
-async fn attack_unsupported_protocol_version_ends_the_session() {
-    let e = E2e::start(Mode::default()).await;
-    let (st, out) = e
-        .rpc("initialize", initialize(Some(("agent", "1")), "1999-01-01"))
+async fn attack_a_protocol_version_that_is_no_version_ends_the_session() {
+    for bad in [json!("latest"), json!(20250618), json!(null)] {
+        let e = E2e::start(Mode::default()).await;
+        let mut params = initialize(Some(("agent", "1")), "x");
+        params["protocolVersion"] = bad.clone();
+        let (st, out) = e.rpc("initialize", params).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(out["error"]["code"], rpc_codes::INVALID_REQUEST, "{out}");
+        assert_eq!(out["error"]["message"], "unsupported_protocol_version");
+        assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+        assert!(e.up.received().is_empty());
+    }
+}
+
+/// An agent speaking a newer (or older) MCP than Vauban is offered the
+/// latest version Vauban speaks: the server is asked for that one, the
+/// agent is told that one, and the visit goes on.
+#[tokio::test]
+async fn an_agent_asking_another_protocol_version_is_offered_the_latest() {
+    for asked in ["2025-06-18", "1999-01-01"] {
+        let e = approved_session(Mode::default(), None).await;
+        let (st, out) = e
+            .rpc("initialize", initialize(Some(("claude-code", "2")), asked))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{asked}: {out}");
+        assert_eq!(out["result"]["protocolVersion"], "2025-03-26", "{out}");
+        let sent: Vec<Value> =
+            e.up.received()
+                .into_iter()
+                .filter(|r| r.body["method"] == "initialize")
+                .map(|r| r.body)
+                .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["params"]["protocolVersion"], "2025-03-26");
+        assert!(!e.state.lock_inner().sessions[&e.sid].terminated);
+        let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert!(out.get("error").is_none(), "{asked}: {out}");
+    }
+}
+
+/// A version Vauban speaks goes to the server as the agent asked.
+#[tokio::test]
+async fn a_protocol_version_vauban_speaks_reaches_the_server_unchanged() {
+    for asked in PROTOCOL_VERSIONS {
+        let mut mode = Mode::default();
+        mode.raw_replies.insert(
+            "initialize".into(),
+            json!({"jsonrpc": "2.0", "id": 7,
+                   "result": {"protocolVersion": asked, "capabilities": {"tools": {}}}}),
+        );
+        let e = approved_session(mode, None).await;
+        let (_, out) = e
+            .rpc("initialize", initialize(Some(("agent", "1")), asked))
+            .await;
+        assert_eq!(out["result"]["protocolVersion"], *asked, "{out}");
+        let up = e.up.received();
+        let init = up
+            .iter()
+            .find(|r| r.body["method"] == "initialize")
+            .unwrap();
+        assert_eq!(init.body["params"]["protocolVersion"], *asked);
+    }
+}
+
+/// A server answering a version Vauban does not speak ends the visit: the
+/// agent is never told a dialect Vauban does not check.
+#[tokio::test]
+async fn attack_a_server_answering_another_protocol_version_ends_the_visit() {
+    for told in [json!("2025-06-18"), json!(7)] {
+        let mut mode = Mode::default();
+        mode.raw_replies.insert(
+            "initialize".into(),
+            json!({"jsonrpc": "2.0", "id": 7,
+                   "result": {"protocolVersion": told, "capabilities": {"tools": {}}}}),
+        );
+        let e = approved_session(mode, None).await;
+        let (st, out) = e
+            .rpc("initialize", initialize(Some(("agent", "1")), "2025-06-18"))
+            .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY, "{out}");
+        assert_eq!(out["error"]["message"], "upstream_protocol_error", "{out}");
+        assert!(out.to_string().contains("protocol version"), "{out}");
+        assert!(!out.to_string().contains("2025-06-18"), "{out}");
+        assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+        let (_, out) = e.call("echo", json!({})).await;
+        assert_eq!(out["error"]["code"], rpc_codes::SESSION_TERMINATED, "{out}");
+        assert_eq!(e.up.tool_calls(), 0);
+    }
+}
+
+/// A server naming no version is taken at the version Vauban asked for.
+#[tokio::test]
+async fn a_server_naming_no_version_is_taken_at_what_vauban_asked() {
+    let mut mode = Mode::default();
+    mode.raw_replies.insert(
+        "initialize".into(),
+        json!({"jsonrpc": "2.0", "id": 7, "result": {"capabilities": {"tools": {}}}}),
+    );
+    let e = approved_session(mode, None).await;
+    let (_, out) = e
+        .rpc("initialize", initialize(Some(("agent", "1")), "2024-11-05"))
         .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert_eq!(out["error"]["code"], rpc_codes::INVALID_REQUEST, "{out}");
-    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
-    assert!(e.up.received().is_empty());
+    assert_eq!(out["result"]["protocolVersion"], "2024-11-05", "{out}");
 }
 
 #[tokio::test]

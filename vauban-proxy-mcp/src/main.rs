@@ -49,6 +49,7 @@ mod fd_passing;
 mod identity_jwt;
 mod mandate;
 mod mcp_recording;
+mod protocol_version;
 mod relay_recheck;
 mod request_body;
 mod rpc_codes;
@@ -143,7 +144,8 @@ impl AccessGuardMetrics for McpAccessMetrics {
     }
 }
 
-const PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26"];
+#[cfg(test)]
+use protocol_version::PROTOCOL_VERSIONS;
 const SUPPORTED_METHODS: &[&str] = &[
     "initialize",
     "notifications/initialized",
@@ -2632,13 +2634,14 @@ async fn handle_mcp(
     }
 
     let mut pin_on_success: Option<ClientInfo> = None;
+    // The version the server is asked for: one Vauban speaks, the latest
+    // when the agent asked for another (MCP lifecycle, version
+    // negotiation). What is not a version at all closes the visit.
+    let mut asked_version: Option<&'static str> = None;
     if method == "initialize" {
-        let version = params
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .unwrap_or(PROTOCOL_VERSIONS.last().copied().unwrap_or("2025-03-26"));
-        if !PROTOCOL_VERSIONS.contains(&version) {
-            // 04 §8 / V-10: unsupported version → -32600 then close session.
+        if let Ok(version) = protocol_version::negotiate(params.get("protocolVersion")) {
+            asked_version = Some(version);
+        } else {
             state.terminate_session(&sess.session_id, "unsupported_protocol_version");
             return (
                 StatusCode::BAD_REQUEST,
@@ -2908,7 +2911,10 @@ async fn handle_mcp(
     }
 
     // Only what Vauban checked goes to the server.
-    let upstream_body = request_body::upstream_request_body(&method, &body);
+    let mut upstream_body = request_body::upstream_request_body(&method, &body);
+    if let Some(version) = asked_version {
+        upstream_body["params"]["protocolVersion"] = json!(version);
+    }
 
     let call_tool_name = params
         .get("name")
@@ -3152,6 +3158,24 @@ async fn handle_mcp(
     }
     if method == "initialize" {
         if let Some(result) = out.get_mut("result") {
+            // The agent is told a version Vauban speaks, never another.
+            let sent = asked_version.unwrap_or(protocol_version::LATEST);
+            let Ok(told) = protocol_version::answered(result.get("protocolVersion"), sent) else {
+                warn!(session_id = %sess.session_id, "upstream answered a protocol version Vauban does not speak");
+                state.terminate_session(&sess.session_id, "upstream_protocol_version");
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(jsonrpc_err(
+                        req_id,
+                        rpc_codes::UPSTREAM_OR_RECORDING,
+                        "upstream_protocol_error",
+                        Some(json!({
+                            "detail": "upstream answered a protocol version Vauban does not speak"
+                        })),
+                    )),
+                )
+                    .into_response();
+            };
             // The server accepted this initialize: the client is pinned
             // now, and only now may the visit call tools.
             if let Some(info) = pin_on_success.take()
@@ -3197,6 +3221,7 @@ async fn handle_mcp(
                 .to_string();
             *result =
                 agent_view::rebuild_initialize(result, instructions, sess.server_card.as_ref());
+            result["protocolVersion"] = json!(told);
             if let agent_view::UpstreamInstructions::Omitted { live_fp, text } = verdict {
                 report_instructions_drift(&state, &sess, live_fp, &text).await;
                 raise_signal(&state, &sess, server_watch::Signal::InstructionsChanged);
@@ -8478,7 +8503,7 @@ mod gwt_tests {
             ),
             (
                 "initialize",
-                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"up","version":"1"}}}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"up","version":"1"}}}"#,
             ),
             (
                 "notifications/initialized",

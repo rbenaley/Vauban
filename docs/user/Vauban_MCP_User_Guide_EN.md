@@ -270,6 +270,17 @@ Point the assistant at that command as a stdio MCP server. The first connection 
 
 `--url` must be `https://`. The pin is stored per origin (host and port, case-insensitive); a hop-1 answer that names another host or port is refused. A pin store from an older shim (one line per bare host) is migrated on first use: the same pin moves to `host:port` and the shim logs `migrated legacy MCP tunnel pin`; a different pin is refused and the old line is kept.
 
+A bastion whose certificate comes from a private CA needs that CA: add `--ca-file <ca.pem>`. With Claude Code, register the shim once (the key stays in its file):
+
+```text
+claude mcp add --scope local vauban -- vauban-mcp \
+  --url https://bastion.example --asset <asset-uuid> \
+  --justification "read the ticket queue for the morning review" \
+  --api-key-file ~/.config/vauban/claude-code.vbn --ca-file <ca.pem>
+```
+
+`claude mcp list` then shows it `Connected`. Recent clients ask for MCP `2025-06-18`; Vauban speaks `2024-11-05` and `2025-03-26` and answers with `2025-03-26`, which these clients accept. A `protocolVersion` that is not a date (`YYYY-MM-DD`) closes the visit (`-32600`, `unsupported_protocol_version`).
+
 Hosted connectors that require MCP OAuth are not supported.
 
 DTO and sequence: [`Vauban_MCP_Architecture_EN(1.0).md`, §7 The Agent View](../technical/Vauban_MCP_Architecture_EN(1.0).md#7-the-agent-view).

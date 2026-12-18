@@ -1675,7 +1675,15 @@ removed entirely by tunnel mode.
 ### 12.4 Not in v1
 
 - **Protocol:** `initialize`, `notifications/initialized`, `tools/list`
-  and `tools/call` only; versions `2024-11-05` and `2025-03-26`. No
+  and `tools/call` only; versions `2024-11-05` and `2025-03-26`. An
+  agent asking for another well-formed version (`YYYY-MM-DD`, e.g.
+  `2025-06-18`) is offered `2025-03-26`, as the MCP lifecycle asks of a
+  server: the server is asked for that version and the agent told it
+  (`protocol_version.rs`). A `protocolVersion` that is no version closes
+  the visit (`-32600`, `unsupported_protocol_version`); a server
+  answering a version Vauban does not speak closes it too (`-32010`,
+  `upstream_protocol_error`, *upstream answered a protocol version
+  Vauban does not speak*). No
   resources, prompts, sampling, elicitation, cancellation or batches.
   No list cursors toward the agent: Vauban answers `tools/list` itself
   in one page (every approved, granted, not quarantined card); a
@@ -1777,6 +1785,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Protocol version: a version Vauban speaks is kept, another dated one gets `2025-03-26`, what is no version is refused; the agent is told the server's version only when Vauban speaks it | `vauban-proxy-mcp/src/protocol_version.rs` tests |
 | Proxy PEP, HITL, Seal, envelope, drift, recording | inline `#[cfg(test)]` in `vauban-proxy-mcp/src/*.rs` (`gwt_*`) |
 | PDP | `vauban-access/src/mcp_pdp.rs` tests |
 | Rule tools approved-only: refusal names every unapproved tool, approved set read from the asset's allowed tools; create/update refused and row unchanged, prune after quarantine, regroup and delete, boot prune | `vauban-access/src/mcp_rule_tools.rs`, `vauban-access/src/handlers.rs` tests |
@@ -1804,6 +1813,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| The latest offered version is the last one Vauban speaks, the list is ordered | `vauban-proxy-mcp/src/protocol_version.rs` (`the_latest_is_the_last_version_vauban_speaks`) |
 | Shared sources build no query or template from input | `shared/tests/mcp_source_invariants.rs` |
 | A sealed step is settled by the digest it was allowed under; only a call that never left gives it back | `shared/tests/mcp_source_invariants.rs` (`sealed_steps_are_settled_by_the_digest_they_were_allowed_under`) |
 | Packaging | `vauban-web/tests/web/mcp_pkg_packaging_invariants_test.rs` |
@@ -1835,6 +1845,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Any requested version leads to a version Vauban speaks or a refusal; any dated one is never refused; the agent is never told another version | `vauban-proxy-mcp/src/protocol_version.rs` (`negotiation_never_leaves_what_vauban_speaks`, `a_dated_version_is_never_refused`, `the_agent_is_never_told_another_version`) |
 | Allow intersection, HITL union; effective tools (approved AND granted, NULL rule or no catalogue = deny); drift IAM severity; rule prune keeps approved names only, never adds, is idempotent, keeps a NULL allow-list NULL and leaves effective tools unchanged | `shared/tests/mcp_policy_proptest.rs` |
 | Session token | `shared/tests/session_token_proptest.rs` |
 | Any schema is checked or refused with a reason, never ignored; a keyword not checked is refused at any depth; fitting arguments pass and one wrong type fails; **the official JSON Schema test suite** (2020-12 and draft-07, tag 1.041): every case Vauban accepts gives the suite's answer, every case it refuses is listed with its reason in `refused.txt` and the reasons name only unverifiable features | `shared/tests/json_schema_proptest.rs`, `shared/tests/json_schema_suite_test.rs`, `shared/tests/data/json_schema_suite/` |
@@ -1865,6 +1876,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Protocol version: not applicable, the negotiation writes no shared row (one visit, one `initialize`) | — |
 | Concurrent CheckStep allows one | `shared/tests/mcp_mandate_battle.rs` |
 | Backup and drop asked at once from eight threads: one allow, the backup | `vauban-access/src/mcp_pdp.rs` (`battle_backup_and_drop_race_one_allow_in_order`) |
 | Replay cache, same token from N threads | `shared/tests/mcp_replay_battle_test.rs` |
@@ -1890,6 +1902,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Protocol version: an agent asking `2025-06-18` or `1999-01-01` is offered `2025-03-26` and the visit calls tools; a version Vauban speaks reaches the server unchanged; what is no version closes the visit before the server hears anything; a server answering another version closes the visit; a server naming none is taken at what Vauban asked | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` (`an_agent_asking_another_protocol_version_is_offered_the_latest`, `a_protocol_version_vauban_speaks_reaches_the_server_unchanged`, `attack_a_protocol_version_that_is_no_version_ends_the_session`, `attack_a_server_answering_another_protocol_version_ends_the_visit`, `a_server_naming_no_version_is_taken_at_what_vauban_asked`) |
 | Security fixes, HITL decide, Seal | `vauban-proxy-mcp/src/mcp_fix_e2e_tests.rs` |
 | Schemas: an unverifiable schema is flagged on the asset page with its reason and never approved, by name or by Approve all; a trapped schema (exponential `anyOf` through `$ref`) is refused fast and nothing reaches the upstream; a 10 KB schema running 30 patterns over a 1 MiB argument is refused fast as too much work, nothing sent; a server slower than the comparison deadline frees its turn at 30 s and is retried (`a_slow_server_holds_the_gate_no_longer_than_the_deadline`); a lost unverifiable alert is resent until web acknowledges it (`attack_a_lost_unverifiable_alert_is_resent_until_acknowledged`); Vauban's fields outside `_meta.vauban` are refused with where they go; web acknowledges a drift or unverifiable report it can never apply and changes nothing (`drift_for_unknown_or_non_mcp_asset_is_acked_and_changes_nothing`, `ipc_drift_message_reaches_the_catalogue`); a second send carrying one change more is mailed (`a_second_send_carrying_a_change_more_is_mailed`) | `vauban-web/tests/web/mcp_schema_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` (`attack_a_trapped_schema_is_refused_fast`) |
 | Sealed mission: a drop sent with its backup waits (a step in flight, no drift); a step that timed out after the send, lost its connection or got an answer above 1 MiB never runs again, the retry is refused as an interrupted mission without sanction, a new plan opens a new approval | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
@@ -1935,6 +1948,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Versions spoken, the offered `2025-03-26`, `-32600` `unsupported_protocol_version`, `-32010` `upstream_protocol_error` *upstream answered a protocol version Vauban does not speak* | `vauban-proxy-mcp/src/mcp_wire_tests.rs` (`protocol_version_negotiation_is_frozen`) |
 | `Message` / `AccessRequest` / `AccessResponse` MCP indices and golden bytes (relay and tunnel 111..119, `McpProxyReady` 120, `McpToolDefinitionDrift` 121, `McpSessionCards` 134, `McpToolDefinitionDriftAck` 135, `McpServerUnverifiable` 136, `McpSessionSigningKey` 137, `VaultEncryptBound` 138, `VaultDecryptBound` 139, `AccessRequest::SettleMcpMandateStep`, `PruneMcpRuleTools` 57, `McpRuleToolsPruned` 42), `AuditEventType` MCP indices, `ServiceStats` layout, `Service::ProxyMcp` = 10 | `shared/tests/mcp_wire_frozen_test.rs` |
 | JSON-RPC codes, `arguments.vauban` schema on Require plan tools only, JSONL and `meta.json` field names; the asset-deleted and asset-reconfigured reasons reach the recording's session end line unchanged; the closing sentences and `data.reason` (access rule changed, tool disapproved) of `-32004`; the catalogue statuses `pending`, `tombstone`, `disapproved` with the code, token and `data.message` each one gets; the percent-encoding of `X-Vauban-User-Name`; the signed identity (header `x-vauban-identity`, JOSE header, claim names, 60 s, issuer `vauban`, 64-byte signature); the initialize-required refusal, `Invalid expires_at` and the cut reasons (session terminated, session suspended); `-32600 unknown_key` with `data.key` and both sentences | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | `-32602` for an unsupported schema with its `data.message`, and for invalid params with the place and rule in `data.reason` | `vauban-proxy-mcp/src/mcp_wire_tests.rs` (`schema_refusals_are_frozen`) |
@@ -1952,6 +1966,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Protocol version: a client speaking `2025-06-18` (Claude Code through `vauban-mcp`) connects and lists its tools | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section V) |
 | Lab | `tools/mcp-lab/` (test MCP server `mcp-ops`, the agent client and the smoke scripts in `tools/mcp-lab/smoke/`; not packaged): `smoke_common.py` (shared helpers), `smoke_refusals.py`, `smoke_server_cards.py`, `smoke_recording_identity.py` and `smoke_hop2_edges.py`, each naming the runbook steps it covers. Each check proves what Vauban did: its error shape plus the lab server's counters before and after, and an absent tool only on a `tools/list` Vauban answered. Prerequisites: the asset in tunnel mode with Forward identity on, every lab tool approved, the lab tools create_task, list_tasks and slow_echo granted. `tools/mcp-lab/run_smoke.sh` runs the scripts with one command against the lab (`VAUBAN_VBN_KEY` set); see `tools/mcp-lab/README.md` |
 | Hop-2 relay | [`mcp_hop2_relay_smoke_test.md`](../runbooks/mcp_hop2_relay_smoke_test.md) |
 | FreeBSD appliance | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md): pyramid gates on the release commit, privsep and Capsicum of `vauban-proxy-mcp`, mandatory TLS, WORM, attack replays, taking access away ends open visits within a second (section D); a sealed step runs once and in order (E), no markup from an upstream reaches a browser (F), the agent reads only what was approved (G), contestation separation of duties and overturns that give back only a removal's group (I), a cut visit relays nothing (J), ends are sealed (N), arguments verified or refused (O), approved cards (P), the server gets only what Vauban checked (Q), a verdict never lost (R), silent changes caught (S), signed identity (T), one caller's tool list says nothing about the others (U, manual, two users), an empty answer is not a result (V), secrets sealed for their asset and their migration, a legacy shared-domain secret re-sealed only with `--accept-shared` (X, manual), drift notices checked against the visit (Y, manual); lab triggers on `tools/mcp-lab/mcp-ops` (`/lab/mode`) and the smoke scripts above |

@@ -71,7 +71,8 @@ The question is whether Vauban should implement MCP OAuth at hop 2 now.
      identity is pinned.
    - The authorization chapter of the specification changed materially
      between the two protocol versions Vauban pins (`2024-11-05`,
-     `2025-03-26`) and the next one (`2025-06-18`, refused today).
+     `2025-03-26`) and the next one (`2025-06-18`: an agent asking for it is offered
+     `2025-03-26` today).
      Implementing a moving target before the pinned versions move is
      premature.
 
