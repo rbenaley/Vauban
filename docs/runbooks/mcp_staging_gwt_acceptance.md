@@ -560,6 +560,28 @@ visit ends, and nothing it did is lost silently.
 3. Open a new visit and call once. Pass: it is served (the cap is per
    visit).
 
+## K -- secrets never reach a recording
+
+The agent and the server exchange secrets as they are; the visit's
+recording (JSONL, cast, `meta.json`) holds `***` in their place.
+
+1. From an agent, call `create_task` with
+   `{"title": "k", "description": "db postgres://app:Pw-K-1@db.example/x, header Basic dXNlcjpwYXNzLWs=, link https://h.example/cb?access_token=Tok-K-2, ticket vbw_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"}`.
+   Pass: the agent's answer shows the text as sent; in the visit's JSONL
+   and on the player, `Pw-K-1`, `dXNlcjpwYXNzLWs=`, `Tok-K-2` and the
+   `vbw_` ticket are each replaced by `***` (`postgres://app:***@…`,
+   `Basic ***`, `access_token=***`). The words "Basic settings" in a
+   description stay as written.
+2. The same call with `{"title": "k3", "description": "PGPASSWORD=Pw-K-3 psql; GITHUB_TOKEN=\"Tok-K-4\"; sk_live_ExampleNotARealKey00; jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl; xoxb-1234567890-abcdefghij; AKIAIOSFODNN7EXAMPLE"}`.
+   Pass: in the JSONL and on the player, `PGPASSWORD=***`,
+   `GITHUB_TOKEN=***`, and `***` in place of the `sk_live_` key, the
+   JWT, the Slack token and the AWS key; none of `Pw-K-3`, `Tok-K-4`
+   appears.
+3. Call a tool that is not granted with `{"note": "Refused-K-5"}`.
+   Pass: the agent gets its refusal; the visit's `tools/call` line with
+   `decision` `deny` has `args` `{"bytes": 22, "blake3": "…"}` and
+   `Refused-K-5` appears nowhere in the recording.
+
 ## V -- a newer MCP client connects
 
 Claude Code (and other recent clients) ask for MCP `2025-06-18`; Vauban

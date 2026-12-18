@@ -2415,3 +2415,138 @@ async fn battle_calls_racing_the_cap_never_run_unrecorded() {
     // (`a_result_after_the_seal_still_reaches_the_worm`).
     assert!(lines.iter().any(|v| v["event"] == "session_end"));
 }
+
+// ---- H4: secrets never reach the recording in clear ------------------------
+
+/// An agent sends, and the server echoes, a text carrying each secret
+/// form the mask once missed: the agent reads its answer as sent, and no
+/// file of the recording (JSONL, cast, meta) holds any of the secrets,
+/// neither in the arguments nor in the result.
+#[tokio::test]
+async fn attack_no_added_secret_form_reaches_the_recording() {
+    let e = E2e::start(Mode::default()).await;
+    let secrets = [
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
+        "sk_live_ExampleNotARealKey00",
+        "sk_test_ExampleNotARealKey00",
+        "github_pat_11ABCDEFG0123456789_abcdefghij",
+        "ghp_ABCDEFGHIJKLMNOPQRSTuvwx1234",
+        "ghs_ABCDEFGHIJKLMNOPQRSTuvwx1234",
+        "xoxb-1234567890-abcdefghij",
+        "xoxp-1234567890-abcdefghij",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ASIAIOSFODNN7EXAMPLE",
+        "Pg-Pw-B3",
+        "Gh-Tok-B3",
+    ];
+    let note = format!(
+        "jwt {} stripe {} test {} pat {} gh {} app {} slack {} {} aws {} {} PGPASSWORD={} GITHUB_TOKEN=\"{}\"",
+        secrets[0],
+        secrets[1],
+        secrets[2],
+        secrets[3],
+        secrets[4],
+        secrets[5],
+        secrets[6],
+        secrets[7],
+        secrets[8],
+        secrets[9],
+        secrets[10],
+        secrets[11]
+    );
+    let keyed = [
+        "Aws-Key-B3",
+        "Secret-Access-B3",
+        "Private-Key-B3",
+        "Creds-B3",
+        "Cred-B3",
+    ];
+    let (_, out) = e
+        .call(
+            "echo",
+            json!({
+                "msg": note,
+                "aws_secret_access_key": keyed[0],
+                "SecretAccessKey": keyed[1],
+                "privateKey": keyed[2],
+                "credentials": keyed[3],
+                "Credential": keyed[4],
+            }),
+        )
+        .await;
+    assert!(
+        out.to_string().contains(secrets[1]),
+        "the agent reads its answer as sent"
+    );
+    let _ = e.rpc("tools/list", json!({})).await;
+    let all = crate::mcp_fix_e2e_tests::all_recording_text(&e.dir);
+    assert!(!all.is_empty());
+    for s in secrets.iter().chain(&keyed) {
+        assert!(!all.contains(s), "{s} reached the recording");
+    }
+    assert!(all.contains("PGPASSWORD=***"), "the name stays readable");
+    crate::mcp_fix_e2e_tests::assert_cast_mirrors_jsonl(&e);
+}
+
+/// A hostile text built to make the mask quadratic (`eyJ-` repeated)
+/// is recorded at once: the call answers well under a second.
+#[tokio::test]
+async fn attack_a_hostile_text_does_not_stall_the_recording() {
+    let e = E2e::start(Mode::default()).await;
+    let hostile = "eyJ-".repeat(64 * 1024);
+    let t0 = std::time::Instant::now();
+    let (_, out) = e.call("echo", json!({ "msg": hostile })).await;
+    assert!(out["result"].is_object(), "{out}");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "masking took {:?}",
+        t0.elapsed()
+    );
+}
+
+/// A refused call keeps only the size and hash of its arguments: a
+/// secret an agent tries on a tool it may not call is never recorded,
+/// and refused calls cannot fill the recording with payloads.
+#[tokio::test]
+async fn attack_refused_arguments_are_recorded_as_a_digest() {
+    let e = E2e::start(Mode::default()).await;
+    let payload = json!({"blob": "y".repeat(4096), "note": "Refused-Secret-4410"});
+    let (_, out) = e.call("not_granted_tool", payload.clone()).await;
+    assert!(out.get("error").is_some(), "{out}");
+    let ev = e
+        .tool_events()
+        .into_iter()
+        .find(|ev| ev["tool_name"] == "not_granted_tool")
+        .expect("refusal recorded");
+    assert_eq!(ev["decision"], "deny", "{ev}");
+    let s = payload.to_string();
+    assert_eq!(
+        ev["args"],
+        json!({"bytes": s.len(), "blake3": blake3::hash(s.as_bytes()).to_hex().to_string()})
+    );
+    let all = crate::mcp_fix_e2e_tests::all_recording_text(&e.dir);
+    assert!(!all.contains("Refused-Secret-4410"));
+    assert!(!all.contains(&"y".repeat(64)));
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// A refused call keeps its tool name in clear: a refusal whose line no
+/// longer fits fills the recording without running anything, and the
+/// next request ends the visit with `recording_limit`.
+#[tokio::test]
+async fn attack_a_refusal_that_fills_the_recording_ends_the_visit_at_the_next_request() {
+    let e = E2e::start_capped(Mode::default(), |_| {}, 2048).await;
+    let long_name = "n".repeat(3000);
+    let (_, first) = e.call(&long_name, json!({"k": 1})).await;
+    assert!(first.get("error").is_some(), "{first}");
+    assert!(e.state.audit.recording_full(&e.sid));
+    assert!(
+        !e.state.lock_inner().sessions[&e.sid].terminated,
+        "the refusal itself does not end the visit"
+    );
+    let (status, out) = e.call("echo", json!({"msg": "small"})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{out}");
+    assert_eq!(out["error"]["data"]["reason"], "recording_limit", "{out}");
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+    assert_eq!(e.up.tool_calls(), 0);
+}

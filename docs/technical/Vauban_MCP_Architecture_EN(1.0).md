@@ -1430,11 +1430,85 @@ running when the visit ended) reaches the WORM log with `jsonl_error`
 saying why the visit's JSONL misses it.
 
 Redaction (`shared::json_redact`, fixed list, not configurable) masks
-values under sensitive keys (`password`, `token`, `authorization`, …)
-and also credential shapes inside any string value: `sk-…`, `ghp_…`,
-`gho_…`, `xoxa-`/`xoxb-`/`xoxp-…`, `AKIA…`, PEM private keys,
-`Bearer …` and whole-string JWTs. Only the matched span becomes `***`,
-and a match must start at a word boundary.
+values under sensitive keys (`password`, `passwd`, `pwd`, `passphrase`,
+`token`, `api_key`, `authorization`, `cookie`, `credentials`,
+`private_key`/`privateKey`, `secret_key`, `secret_access_key`/
+`SecretAccessKey`, …). Keys are compared
+lowercased with `-` and spaces read as `_`: `X-Api-Key`, `api-key` and
+`api_key` are one key. A name is also split at its camelCase humps
+before the key rules run (`dataKey` reads as `data_key`), and either
+form being sensitive is enough: `dataKey`, `wrappingKey`, `rootKey`,
+`deviceKey` and `walletSeed` are masked. A `{"name"|"key"|"header"|"field": <sensitive>,
+"value": …}` pair hides its `value`. Inside any string value it masks
+credential shapes: `sk-…`, `sk_live_…`, `sk_test_…`, `rk_live_…`,
+`ghp_…`, `gho_…`, `ghu_…`, `ghs_…`, `ghr_…`, `github_pat_…`,
+`xoxa-`/`xoxb-`/`xoxp-…`, `AKIA…` and `ASIA…`, Vauban tickets and keys
+(`vbw_…`, `vbn_…`), PEM private keys, `Bearer …`, `Basic …` when it is
+base64 of `user:password` (so "Basic settings" stays readable), a JWT
+(`eyJ….….…`) anywhere in a text, `NAME=value` when the name is sensitive
+(`PGPASSWORD=***`, `GITHUB_TOKEN=***`, a quoted value masked to its
+closing quote; inside a URL query the parameter rule applies), the password of a URL
+(`scheme://user:***@host`, or `scheme://***@host` for a long token used
+as user) and the value of a sensitive URL parameter (`?access_token=***`,
+`&sig=***`, `&code=***`). Only the matched span becomes `***`, and a
+match must start at a word boundary. A string that is itself a JSON
+object or array (a tool answering with its data serialised in
+`content[].text`) is masked by key the same way; one with nothing to
+hide keeps its exact bytes. Such a JSON text is read member by member,
+a key given twice included (every value under it is masked, not only
+the last one a parser would keep), and only the masked spans are
+rewritten: numbers, key order, spacing and escapes elsewhere keep their
+bytes.
+
+A text that starts like JSON (`{` or `[` after blanks or a BOM) but
+that the parser refuses (`NaN`, `Infinity`, `1e400`, a raw control
+character, a lone surrogate, a trailing comma) is read loosely: every
+quoted key followed by `:`, of any characters and with its escapes
+decoded (surrogate pairs included), hides its value when its name is
+sensitive. A string value keeps its quotes and its body becomes `***`;
+an object or array is masked to its matching close; any other value
+up to the next `,`, `}`, `]`, newline or quote. A value never closed is
+masked to the end of the text. Only those spans change; a log line that
+merely starts with `[` keeps its bytes. The loose reader also follows
+escaped JSON (`\"`) inside a string of the broken text, a text inside
+that one included, up to three nested texts (`MAX_LOOSE_NESTING`); the
+next one is masked whole, so the work stays linear. A named pair
+(`name`, `key`, `header` or `field` naming a sensitive key, with a
+`value`) hides its `value`, the name before or after it. A key may be
+single-quoted (`{'db/password': …}`, any characters), read only where a
+key can stand (after `{` or `,`): an apostrophe in prose is left alone.
+Comments (`/* … */`, `// …`) between a sensitive key and its value are
+skipped; a comment never closed masks the rest of the text.
+
+Key spellings include plurals (`passwords`, `secrets`, `tokens`) and `.`
+as a separator (`api.key`, `client.secret`); a number under a `…tokens`
+name (`max_tokens`) stays readable as a token count. Any name ending in
+`_key` is key material (`signing_key`, `encryption_key`, `master_key`,
+`hmac_key`, `session_key`, `data_key`) unless it names a lookup
+(`primary_key`, `foreign_key`, `sort_key`, `partition_key`,
+`cache_key`, `idempotency_key`, `public_key`, …). A lookup name counts
+only whole or after a `_` (`ssh_public_key` is kept, `escrow_key` is
+masked although it ends in `row_key`), and `message_key` and
+`group_key` are masked (both name a key in end-to-end messaging); `seed` (as a whole
+word), `seed_phrase`, `mnemonic`, `signature`, `client_assertion` and
+`saml_assertion` are sensitive too, and so are their joined camelCase
+forms (`signingKey`, `seedPhrase`, `clientAssertion`). A Name/Value pair
+is read whatever the case of its field names (`{"Name": "DB_PASSWORD",
+"Value": …}`). An object key that is itself a secret is masked too
+(`***`, `***~2`, … to keep keys unique). Texts also lose PGP and any
+`-----BEGIN …PRIVATE KEY…-----` block, `NAME = value` and YAML
+`name: value` for sensitive names, `"key": value` pairs inside prose,
+and URL passwords containing `#`, `/` or `?` (the first `@` followed by a
+host within 512 bytes; a password ending in `host:` and 1 to 5 digits
+then `/` reads as a port and is the one shape kept). A value nested
+deeper than 128 levels is masked whole. The scan is linear in the text
+(at most 32 reads per byte; an escaped text inside a broken one is read again at each of its levels): a hostile mebibyte is masked in
+milliseconds.
+
+A refused `tools/call` (`deny`, `hitl_deny`, `suspended`, `throttle`)
+keeps only `{"bytes": n, "blake3": "<hex>"}` of the arguments it sent:
+a secret tried on a tool the agent may not call never reaches the
+recording, and refused calls cannot fill it with payloads.
 
 The MCP server's secret, decrypted by the vault at the open, lives in
 one buffer that is wiped on drop (`zeroize`) and shared by every copy
@@ -1841,6 +1915,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Redaction of everything a recording writes: key spellings (`api-key`, `X-Api-Key`, `passwd`, `credentials`, `privateKey`, `SecretAccessKey`, plurals, camelCase), named pairs, prefixed tokens (`sk_live_`, `sk_test_`, `github_pat_`, `ghp_`, `xoxb-`, `AKIA`/`ASIA`…), a JWT anywhere in a text, `NAME=value`, URL passwords and parameters, PEM and PGP blocks, a JSON text giving a key twice, broken JSON texts, depth limits, lookalikes kept, linear work on hostile inputs (`redacts_the_added_forms`, `the_new_sensitive_keys_are_masked`, `a_key_given_twice_in_a_json_text_hides_every_value`, `an_unparsable_json_text_hides_any_quoted_sensitive_key`, `leaves_the_added_lookalikes_in_clear`, `hostile_inputs_cost_linear_work`, and the 41 other tests of the module) | `shared/src/json_redact.rs` |
 | Recording cap: 256 MiB per visit (`the_cap_is_256_mib`); past the cap nothing new is written, the end line and the seal say partial and count the refused events, the seal hashes what is on disk (`the_cap_stops_writing_and_the_seal_says_partial`); the result of an announced call is written past the cap (`an_owed_result_is_written_past_the_cap`); a visit under its cap is sealed whole (`a_recording_under_its_cap_is_whole`); the line-by-line check reports every bad cast (`streaming_check_reports_a_bad_cast`) and a file that cannot be read back seals partial (`finalize_seals_partial_when_the_files_cannot_be_read_back`); a capped recording is sealed partial in the WORM (`a_capped_recording_is_sealed_partial_in_the_worm`) and a result after the seal reaches the WORM (`a_result_after_the_seal_still_reaches_the_worm`) | `vauban-proxy-mcp/src/mcp_recording.rs`, `audit.rs` |
 | WORM share of retried lines: ten retryable lines per visit and minute reach the WORM log whatever their kind, the rest are counted by decision and reason, the next window's first line brings the count, another visit has its own share; only retryable refusals are coalesced; a lost count goes back to its window, a queued one is delivered once; the sweep forgets finished visits and idle windows (`retryable_worm_lines_are_coalesced_per_visit_and_window`, `only_retryable_refusals_are_coalesced`, `the_coalesced_line_counts_each_decision_and_reason`, `a_new_refusal_window_sends_the_last_ones_count_first`, `a_lost_summary_keeps_its_count_for_the_next_window`, `a_queued_summary_is_delivered_once`, `the_sweep_forgets_finished_visits_and_idle_windows`) | `vauban-proxy-mcp/src/audit.rs` |
 | Upstream re-broker: one at a time per visit, back-off, five a minute; an unclaimed FD expires; a stale FD left by a re-broker given up is closed, never reused | `vauban-proxy-mcp/src/upstream_rebroker_tests.rs` (`rebroker_budget_spaces_and_caps_attempts`, `an_unclaimed_brokered_fd_expires`, `a_stale_brokered_fd_is_never_reused`) |
@@ -1914,7 +1989,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Session token | `shared/tests/session_token_proptest.rs` |
 | Any schema is checked or refused with a reason, never ignored; a keyword not checked is refused at any depth; fitting arguments pass and one wrong type fails; **the official JSON Schema test suite** (2020-12 and draft-07, tag 1.041): every case Vauban accepts gives the suite's answer, every case it refuses is listed with its reason in `refused.txt` and the reasons name only unverifiable features | `shared/tests/json_schema_proptest.rs`, `shared/tests/json_schema_suite_test.rs`, `shared/tests/data/json_schema_suite/` |
 | Mission Seal: order, off-contract, wrong arguments, precedence, replay, reload, rollback, digest, bounds in characters; fingerprint key order and `vauban` strip; calls in any order ending in any way: a step reaches the upstream once at most, never before every predecessor succeeded, nothing after an unknown result | `shared/tests/mcp_mandate_proptest.rs` |
-| Redaction never leaks: values under sensitive keys and the listed credential shapes never survive; redaction is idempotent | `shared/tests/json_redact_proptest.rs` |
+| Redaction never leaks: values under sensitive keys (every spelling) and the listed credential shapes never survive, in free text, assignments, URLs, named pairs, JSON texts (a key given twice, broken, escaped, nested) and any form; a clean text keeps every byte; redaction is idempotent; a hostile mebibyte per rule is masked fast (`credential_keys_never_survive`, `sensitive_assignments_never_survive`, `secrets_in_the_audited_forms_never_survive`, `a_key_given_twice_never_leaks_its_first_value`, `a_broken_text_in_any_form_never_keeps_a_secret`, `a_hostile_mebibyte_per_rule_redacts_fast`) | `shared/tests/json_redact_proptest.rs` |
 | The visit end parser: every RFC 3339 time chrono writes reads back to the same instant, and whatever it accepts chrono accepts as the same instant | `vauban-proxy-mcp/src/main.rs` (`strict_rfc3339_agrees_with_chrono`) |
 | Dispatcher (unknown methods never reach upstream), constraints fail closed, merge only tightens, JSON-RPC frames, JSONL lines | `vauban-proxy-mcp/src/mcp_pyramid_tests.rs` |
 | Attribute diff (NULL ≠ `[]`) | `vauban-web/src/services/mcp_attribute_diff.rs` |
@@ -1940,6 +2015,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Redaction: not applicable, it is a pure function of one value and writes no shared row; the recording writer it feeds has its own battle (`battle_calls_racing_the_cap_never_run_unrecorded`) | — |
 | Forty-eight calls racing the recording cap on one visit: every intent has its result, every call the server ran is on record, the visit ends on `recording_limit` (`battle_calls_racing_the_cap_never_run_unrecorded`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | 32 writers of retried lines racing the visit's end: a late line goes to the WORM log and opens no window (`battle_a_refused_line_racing_the_end_opens_no_window`) | `vauban-proxy-mcp/src/audit.rs` |
 | 32 re-brokers of one visit dropped at random moments: the slot is never left taken | `vauban-proxy-mcp/src/upstream_rebroker_tests.rs` (`battle_racing_dropped_rebrokers_never_keep_the_slot`, `a_dropped_rebroker_releases_its_slot`) |
@@ -1969,6 +2045,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Secrets never reach a recording in clear: every added secret form sent by the agent and echoed by the server is `***` in the JSONL, the cast and `meta.json`, while the agent reads its answer as sent (`attack_no_added_secret_form_reaches_the_recording`, `e2e_recording_masks_every_added_secret_shape`); a JSON text giving a key twice records no value of it (`attack_a_json_text_giving_a_key_twice_never_records_its_secret`); a hostile `eyJ-` text does not stall the call (`attack_a_hostile_text_does_not_stall_the_recording`); a refused call keeps only `{bytes, blake3}` of its arguments (`attack_refused_arguments_are_recorded_as_a_digest`); a refusal whose line fills the recording (its tool name is kept) ends the visit with `recording_limit` at the next request (`attack_a_refusal_that_fills_the_recording_ends_the_visit_at_the_next_request`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `mcp_fix_e2e_tests.rs` |
 | A visit's recording is bounded: an agent that floods its recording is ended with `recording_limit` (this request and every later one), the server ran only recorded calls, web is told once, the seal says partial and counts the refused event (`attack_a_visit_that_fills_its_recording_is_terminated`); a large answer past the cap is still recorded, then the visit ends (`attack_a_large_answer_past_the_cap_is_still_recorded`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | A retry loop cannot fill the shared WORM queue: a throttle loop, a quarantined tool and a paused visit retried, a poll of a pending call, a replay of a done step each keep every JSONL line, send ten WORM lines a minute and one coalesced line at the end; another visit's line still reaches the queue; a policy refusal is never coalesced (`attack_a_throttle_loop_reaches_the_worm_coalesced`, `attack_a_refusal_loop_keeps_a_bystanders_worm_share`, `attack_polling_a_pending_call_reaches_the_worm_coalesced`, `attack_a_replay_loop_reaches_the_worm_coalesced`, `attack_policy_refusals_all_reach_the_worm`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs` |
 | Every visit of the server records its comparison: a visit opened while another (read first) is open shows `retry` and `mcp_server_compared` in its own JSONL | `vauban-proxy-mcp/src/mcp_watch_tests.rs` (`every_compared_visit_records_the_comparison`) |
@@ -2020,6 +2097,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| What an auditor reads in place of a secret: `***`, `Basic ***`, `PGPASSWORD=***`, `scheme://user:***@host`, a JWT inside a text; a refused call's `args` is exactly `{bytes, blake3}` (`redaction_mask_and_refused_digest_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | Recording cap: `-32004`, `data.reason` `recording_limit`, the sentence, web's reason, the `session_end` fields (`refused_events`), `meta.json` `refused_events`, the 256 MiB default (`recording_limit_reason_and_fields_are_frozen`, `session_jsonl_and_meta_fields_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | Coalesced WORM lines, whole, `ts` aside: `mcp_throttle_coalesced` (`McpToolCallThrottled`, `suppressed`, `window_seconds` 60) and `mcp_refusals_coalesced` (`McpToolCallDenied`, a `counts` list of `decision`, `reason`, `suppressed`), ten a window (`the_coalesced_refusal_lines_are_frozen`, `the_coalesced_poll_and_replay_counts_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | Versions spoken, the offered `2025-03-26`, `-32600` `unsupported_protocol_version`, `-32010` `upstream_protocol_error` *upstream answered a protocol version Vauban does not speak* | `vauban-proxy-mcp/src/mcp_wire_tests.rs` (`protocol_version_negotiation_is_frozen`) |
@@ -2040,6 +2118,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Secrets never reach a recording: a visit's JSONL and player show `***` in place of each secret, a refused call shows only its digest | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section K) |
 | A visit that fills its recording ends with `recording_limit` | `docs/runbooks/mcp_staging_gwt_acceptance.md` section H |
 | A retry loop: forty throttled calls leave forty JSONL lines, ten WORM lines and one `mcp_throttle_coalesced` line at the end | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section W) |
 | Protocol version: a client speaking `2025-06-18` (Claude Code through `vauban-mcp`) connects and lists its tools | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section V) |
