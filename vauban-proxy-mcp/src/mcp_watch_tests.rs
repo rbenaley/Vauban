@@ -1487,7 +1487,16 @@ async fn battle_a_hundred_visits_opened_together_share_one_comparison() {
     for j in joins {
         assert_eq!(j.await.unwrap(), StatusCode::OK);
     }
-    assert_eq!(wait_lists(&e, 1).await, 1);
+    // The comparison may pass over busy visits until its own deadline: a
+    // loaded machine (coverage) needs more than a fixed few seconds.
+    let deadline = Instant::now() + 2 * crate::server_compare::COMPARE_DEADLINE;
+    while upstream_lists(&e) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the comparison never read the list"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(upstream_lists(&e), 1, "one comparison for the minute");
     assert!(e.state.server_watch.periodic("asset-e2e"));
