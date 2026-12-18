@@ -481,3 +481,238 @@ async fn attack_queued_calls_outliving_their_grant_are_all_refused() {
     let (_, out) = bystander.call("echo", json!({"msg": "mine"})).await;
     assert!(out.get("result").is_some(), "{out}");
 }
+
+/// Every WORM event the proxy writes from now on goes to the returned
+/// receiver (the test reads the shared Audit queue).
+fn worm_tap(e: &mut E2e) -> mpsc::Receiver<Message> {
+    let (tx, rx) = mpsc::channel(1024);
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    rx
+}
+
+fn worm_events(rx: &mut mpsc::Receiver<Message>) -> Vec<(shared::messages::AuditEventType, Value)> {
+    let mut out = Vec::new();
+    while let Ok(Message::AuditEvent {
+        event_type,
+        details,
+        ..
+    }) = rx.try_recv()
+    {
+        out.push((event_type, serde_json::from_str(&details).unwrap()));
+    }
+    out
+}
+
+/// The visit's coalesced WORM line, written when the visit ends; `ts`
+/// checked then removed.
+async fn coalesced_at_end(
+    e: &E2e,
+    rx: &mut mpsc::Receiver<Message>,
+) -> (shared::messages::AuditEventType, Value) {
+    e.state.terminate_session(&e.sid, "user_terminated");
+    let (kind, mut d) = wait_for("the coalesced count", || {
+        worm_events(rx).into_iter().find(|(_, d)| {
+            d["event"]
+                .as_str()
+                .is_some_and(|ev| ev.ends_with("_coalesced"))
+        })
+    })
+    .await;
+    assert!(d["ts"].is_string(), "{d}");
+    d.as_object_mut().unwrap().remove("ts");
+    (kind, d)
+}
+
+/// Attack: an agent retries a throttled call in a tight loop. Every
+/// request keeps its JSONL line, but only the first ten of the minute
+/// reach the WORM queue every proxy shares; the rest are counted in one
+/// `mcp_throttle_coalesced` line written when the visit ends.
+#[tokio::test]
+async fn attack_a_throttle_loop_reaches_the_worm_coalesced() {
+    let mut e = E2e::start_with(Mode::default(), |s| s.envelope_max = 1).await;
+    e.state.audit.clock().freeze(1_000_000.0);
+    let mut rx = worm_tap(&mut e);
+    let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+    assert!(out.get("result").is_some(), "{out}");
+    const N: usize = 40;
+    for i in 0..N {
+        let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert_eq!(out["error"]["message"], "rate_limited", "{i}: {out}");
+    }
+    let throttled = |v: &Value| v["event"] == "tools/call" && v["decision"] == "throttle";
+    assert_eq!(
+        e.tool_events().iter().filter(|v| throttled(v)).count(),
+        N,
+        "the visit's record keeps every request"
+    );
+    let sent = worm_events(&mut rx)
+        .into_iter()
+        .filter(|(_, d)| throttled(d))
+        .count();
+    assert_eq!(sent, 10, "the visit's share of the WORM queue");
+    assert_eq!(e.up.tool_calls(), 1);
+    let (kind, d) = coalesced_at_end(&e, &mut rx).await;
+    assert_eq!(kind, shared::messages::AuditEventType::McpToolCallThrottled);
+    assert_eq!(
+        d,
+        json!({"session_id": e.sid, "event": "mcp_throttle_coalesced",
+               "suppressed": N - 10, "window_seconds": 60})
+    );
+}
+
+/// Attack: an agent retries a quarantined tool and a paused visit in a
+/// loop, while another visit on the same proxy is refused once. The
+/// looping visit's lines past its share are counted per decision and
+/// reason; the other visit's line reaches the WORM queue, its share
+/// untouched.
+#[tokio::test]
+async fn attack_a_refusal_loop_keeps_a_bystanders_worm_share() {
+    let mut e = E2e::start(Mode::default()).await;
+    e.state.audit.clock().freeze(1_000_000.0);
+    let mut rx = worm_tap(&mut e);
+    let (by_sid, by_token) = ("s-bystander".to_string(), "vbw_bystander".to_string());
+    {
+        let mut g = e.state.lock_inner();
+        let mut other = g.sessions[&e.sid].clone_snapshot();
+        other.session_id = by_sid.clone();
+        other.vbw_hash = GatewayState::vbw_hash(&by_token);
+        other.suspended = true;
+        g.by_hash.insert(other.vbw_hash.clone(), by_sid.clone());
+        g.sessions.insert(by_sid.clone(), other);
+    }
+    live(&e, |s| {
+        s.quarantined.insert("delete_task".into());
+    });
+    for i in 0..20 {
+        let (_, out) = e.call("delete_task", json!({"id": "1"})).await;
+        assert_eq!(out["error"]["data"]["status"], "quarantined", "{i}: {out}");
+    }
+    live(&e, |s| s.suspended = true);
+    for i in 0..20 {
+        let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert_eq!(out["error"]["message"], "session_suspended", "{i}: {out}");
+    }
+    assert_eq!(e.tool_events().len(), 40, "the record keeps every request");
+    let (_, out) = post(
+        e.state.clone(),
+        by_token,
+        call_body(9, "echo", json!({"msg": "x"})),
+    )
+    .await;
+    assert_eq!(out["error"]["message"], "session_suspended", "{out}");
+    let worm = worm_events(&mut rx);
+    let lines_of = |sid: &str| {
+        worm.iter()
+            .filter(|(_, d)| d["event"] == "tools/call" && d["session_id"] == sid)
+            .count()
+    };
+    assert_eq!(lines_of(&by_sid), 1, "{worm:?}");
+    assert_eq!(lines_of(&e.sid), 10);
+    let (kind, d) = coalesced_at_end(&e, &mut rx).await;
+    assert_eq!(kind, shared::messages::AuditEventType::McpToolCallDenied);
+    assert_eq!(
+        d,
+        json!({"session_id": e.sid, "event": "mcp_refusals_coalesced",
+        "suppressed": 30, "window_seconds": 60,
+        "counts": [
+            {"decision": "deny", "reason": "tool_definition_drift", "suppressed": 10},
+            {"decision": "suspended", "reason": "session_suspended", "suppressed": 20}
+        ]})
+    );
+}
+
+/// Attack: an agent polls a call that waits for approval in a tight
+/// loop. Every poll keeps its JSONL line, only the window's share reaches
+/// the WORM queue, and the rest are counted when the visit ends.
+#[tokio::test]
+async fn attack_polling_a_pending_call_reaches_the_worm_coalesced() {
+    let mut e = E2e::start_with(Mode::default(), |s| {
+        s.api_key_id = Some("key-e2e".into());
+        s.envelope_max = 100_000;
+        s.tool_constraints.insert(
+            "echo".into(),
+            crate::mcp_fix_e2e_tests::hitl_constraint(false),
+        );
+    })
+    .await;
+    e.state.audit.clock().freeze(1_000_000.0);
+    let mut rx = worm_tap(&mut e);
+    const N: usize = 40;
+    let pid = crate::mcp_fix_e2e_tests::first_hitl_call(&mut e, json!({"msg": "x"})).await;
+    for i in 1..N {
+        let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert_eq!(out["error"]["message"], "tool_approval_required", "{i}");
+        assert_eq!(out["error"]["data"]["pending_id"], pid.as_str());
+    }
+    let polls = |v: &Value| v["event"] == "tools/call" && v["decision"] == "hitl_pending";
+    assert_eq!(e.tool_events().iter().filter(|v| polls(v)).count(), N);
+    let sent = worm_events(&mut rx)
+        .into_iter()
+        .filter(|(_, d)| polls(d))
+        .count();
+    assert_eq!(sent, 10);
+    assert_eq!(e.up.tool_calls(), 0);
+    let (kind, d) = coalesced_at_end(&e, &mut rx).await;
+    assert_eq!(kind, shared::messages::AuditEventType::McpToolCallDenied);
+    assert_eq!(
+        d,
+        json!({"session_id": e.sid, "event": "mcp_refusals_coalesced",
+               "suppressed": N - 10, "window_seconds": 60,
+               "counts": [{"decision": "hitl_pending", "reason": "tool_approval_required",
+                           "suppressed": N - 10}]})
+    );
+}
+
+/// Attack: an agent replays a done step in a loop. Each replay is
+/// answered from the cache and keeps its JSONL line; only the window's
+/// share reaches the WORM queue, the rest are counted when the visit ends.
+#[tokio::test]
+async fn attack_a_replay_loop_reaches_the_worm_coalesced() {
+    let cached = json!({"jsonrpc": "2.0", "id": 0, "result": {}}).to_string();
+    let (mut e, _) = crate::mcp_pyramid_tests::mission_with(false, move |_, _| {
+        Some(shared::messages::AccessResponse::McpCheckStepReplay {
+            step_id: "1".into(),
+            cached_json: cached.clone(),
+        })
+    })
+    .await;
+    live(&e, |s| s.envelope_max = 100_000);
+    e.state.audit.clock().freeze(1_000_000.0);
+    let mut rx = worm_tap(&mut e);
+    const N: usize = 40;
+    for i in 0..N {
+        let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert!(out.get("result").is_some(), "{i}: {out}");
+    }
+    let replays = |v: &Value| v["event"] == "tools/call" && v["decision"] == "mandate_replay";
+    assert_eq!(e.tool_events().iter().filter(|v| replays(v)).count(), N);
+    let sent = worm_events(&mut rx)
+        .into_iter()
+        .filter(|(_, d)| replays(d))
+        .count();
+    assert_eq!(sent, 10);
+    assert_eq!(e.up.tool_calls(), 0);
+    let (_, d) = coalesced_at_end(&e, &mut rx).await;
+    assert_eq!(
+        d["counts"],
+        json!([{"decision": "mandate_replay", "reason": "ok", "suppressed": N - 10}])
+    );
+}
+
+/// Attack: a policy refusal is never coalesced: an agent probing a tool
+/// it was not granted leaves every refusal in the WORM log.
+#[tokio::test]
+async fn attack_policy_refusals_all_reach_the_worm() {
+    let mut e = E2e::start(Mode::default()).await;
+    e.state.audit.clock().freeze(1_000_000.0);
+    let mut rx = worm_tap(&mut e);
+    for i in 0..20 {
+        let (_, out) = e.call("not_granted", json!({})).await;
+        assert!(out.get("error").is_some(), "{i}: {out}");
+    }
+    let sent = worm_events(&mut rx)
+        .into_iter()
+        .filter(|(_, d)| d["event"] == "tools/call" && d["decision"] == "deny")
+        .count();
+    assert_eq!(sent, 20);
+}

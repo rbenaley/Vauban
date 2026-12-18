@@ -1177,3 +1177,178 @@ async fn protocol_version_negotiation_is_frozen() {
         "upstream answered a protocol version Vauban does not speak"
     );
 }
+
+/// The coalesced WORM lines an auditor reads when an agent retries in a
+/// loop: the throttle-only line, and the line that counts every
+/// retryable refusal by decision and reason. The whole line, `ts` aside,
+/// with its event type, the share and the window.
+#[tokio::test]
+async fn the_coalesced_refusal_lines_are_frozen() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let audit = crate::audit::McpAudit::with_recording_dir(
+        std::env::temp_dir().join(format!("mcp-wire-coalesced-{}", std::process::id())),
+    )
+    .with_audit_tx(tx);
+    audit.clock().freeze(1_000_000.0);
+    for (sid, decision, reason) in [
+        ("s-throttle", "throttle", "rate_limited"),
+        ("s-mixed", "suspended", "session_suspended"),
+    ] {
+        for _ in 0..12 {
+            audit
+                .record_tool_call(sid, Some("u-1"), "echo", decision, reason, None, None)
+                .await
+                .unwrap();
+        }
+    }
+    audit
+        .record_tool_call(
+            "s-mixed",
+            Some("u-1"),
+            "echo",
+            "deny",
+            "step_inflight",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    audit.clock().advance(60.0);
+    for sid in ["s-throttle", "s-mixed"] {
+        audit
+            .record_tool_call(
+                sid,
+                Some("u-1"),
+                "echo",
+                "throttle",
+                "rate_limited",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let mut summaries = Vec::new();
+    while let Ok(Message::AuditEvent {
+        event_type,
+        details,
+        ..
+    }) = rx.try_recv()
+    {
+        let mut d: Value = serde_json::from_str(&details).unwrap();
+        if d["event"]
+            .as_str()
+            .is_some_and(|e| e.ends_with("_coalesced"))
+        {
+            assert!(d["ts"].is_string());
+            d.as_object_mut().unwrap().remove("ts");
+            summaries.push((event_type, d));
+        }
+    }
+    assert_eq!(
+        summaries,
+        vec![
+            (
+                shared::messages::AuditEventType::McpToolCallThrottled,
+                json!({"session_id": "s-throttle", "event": "mcp_throttle_coalesced",
+                       "suppressed": 2, "window_seconds": 60})
+            ),
+            (
+                shared::messages::AuditEventType::McpToolCallDenied,
+                json!({"session_id": "s-mixed", "event": "mcp_refusals_coalesced",
+                "suppressed": 3, "window_seconds": 60,
+                "counts": [
+                    {"decision": "deny", "reason": "step_inflight", "suppressed": 1},
+                    {"decision": "suspended", "reason": "session_suspended",
+                     "suppressed": 2}
+                ]})
+            ),
+        ]
+    );
+}
+
+/// The coalesced WORM line of an agent polling a pending call and
+/// replaying a done step in a loop: each counted by its decision and
+/// reason (`hitl_pending` / `tool_approval_required`, `mandate_replay` /
+/// `ok`). The whole line, `ts` aside, with its event type.
+#[tokio::test]
+async fn the_coalesced_poll_and_replay_counts_are_frozen() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let audit = crate::audit::McpAudit::with_recording_dir(
+        std::env::temp_dir().join(format!("mcp-wire-poll-coalesced-{}", std::process::id())),
+    )
+    .with_audit_tx(tx);
+    audit.clock().freeze(1_000_000.0);
+    for _ in 0..12 {
+        audit
+            .record_tool_call(
+                "s-poll",
+                Some("u-1"),
+                "echo",
+                "hitl_pending",
+                "tool_approval_required",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    for _ in 0..3 {
+        audit
+            .record_tool_call(
+                "s-poll",
+                Some("u-1"),
+                "echo",
+                "mandate_replay",
+                "ok",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    audit.clock().advance(60.0);
+    audit
+        .record_tool_call(
+            "s-poll",
+            Some("u-1"),
+            "echo",
+            "mandate_replay",
+            "ok",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut summaries = Vec::new();
+    let mut sent = 0;
+    while let Ok(Message::AuditEvent {
+        event_type,
+        details,
+        ..
+    }) = rx.try_recv()
+    {
+        let mut d: Value = serde_json::from_str(&details).unwrap();
+        if d["event"] == "mcp_refusals_coalesced" {
+            assert!(d["ts"].is_string());
+            d.as_object_mut().unwrap().remove("ts");
+            summaries.push((event_type, d));
+        } else {
+            sent += 1;
+        }
+    }
+    assert_eq!(sent, 11, "ten in the first window, one in the next");
+    assert_eq!(
+        summaries,
+        vec![(
+            shared::messages::AuditEventType::McpToolCallDenied,
+            json!({"session_id": "s-poll", "event": "mcp_refusals_coalesced",
+            "suppressed": 5, "window_seconds": 60,
+            "counts": [
+                {"decision": "hitl_pending", "reason": "tool_approval_required",
+                 "suppressed": 2},
+                {"decision": "mandate_replay", "reason": "ok", "suppressed": 3}
+            ]})
+        )]
+    );
+}

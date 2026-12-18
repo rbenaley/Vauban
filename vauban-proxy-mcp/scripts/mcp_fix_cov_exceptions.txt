@@ -132,8 +132,8 @@ vauban-proxy-mcp/src/audit.rs:~std::env::remove_var("VAUBAN_AUDIT_IPC_READ")
 vauban-proxy-mcp/src/audit.rs:~std::env::remove_var("VAUBAN_AUDIT_IPC_WRITE")
 vauban-proxy-mcp/src/audit.rs:~info!("Audit IPC channel attached (MCP WORM events)");
 vauban-proxy-mcp/src/audit.rs:~Some(ch)
-vauban-proxy-mcp/src/audit.rs:1040  # `unsafe {` around the two remove_var calls (same reason)
-vauban-proxy-mcp/src/audit.rs:1043  # `}` closing that block (same reason)
+vauban-proxy-mcp/src/audit.rs:1408  # `unsafe {` around the two remove_var calls (same reason)
+vauban-proxy-mcp/src/audit.rs:1411  # `}` closing that block (same reason)
 
 # Boot sweep of expired MCP missions: runs once in the access binary before
 # capsicum, with the real pool. sweep_expired and the periodic task are
