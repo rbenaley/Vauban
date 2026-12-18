@@ -5688,18 +5688,25 @@ fn test_crypto_has_no_pqcrypto_or_unsafe_zeroize() {
 fn test_hybrid_secret_keys_derive_zeroize_on_drop() {
     let source = include_str!("../../src/crypto.rs");
     hybrid_secret_struct_derives_zeroize_on_drop(source, "HybridKemSecretKey");
-    hybrid_secret_struct_derives_zeroize_on_drop(source, "HybridSigSecretKey");
+    // The signing key lives in shared, with the session token.
+    let shared_sig = include_str!("../../../shared/src/hybrid_sig.rs");
+    hybrid_secret_struct_derives_zeroize_on_drop(shared_sig, "HybridSigningKey");
     assert!(
         !source.contains("impl Drop for HybridKemSecretKey"),
         "HybridKemSecretKey must not hand-roll Drop; use ZeroizeOnDrop"
     );
     assert!(
-        !source.contains("impl Drop for HybridSigSecretKey"),
-        "HybridSigSecretKey must not hand-roll Drop; use ZeroizeOnDrop"
+        !shared_sig.contains("impl Drop for HybridSigningKey"),
+        "HybridSigningKey must not hand-roll Drop; use ZeroizeOnDrop"
+    );
+    assert!(
+        !source.contains("HybridSig"),
+        "the web crate keeps no copy of the hybrid signature"
     );
 }
 
-/// Web crate must depend on RustCrypto ml-kem / ml-dsa, not pqcrypto.
+/// Web crate must depend on RustCrypto ml-kem, not pqcrypto. ML-DSA is
+/// a dependency of shared alone, pinned to an exact version.
 #[test]
 fn test_web_cargo_toml_uses_rustcrypto_pqc() {
     let toml = include_str!("../../Cargo.toml");
@@ -5712,9 +5719,15 @@ fn test_web_cargo_toml_uses_rustcrypto_pqc() {
         "vauban-web/Cargo.toml must depend on ml-kem"
     );
     assert!(
-        toml.contains("ml-dsa"),
-        "vauban-web/Cargo.toml must depend on ml-dsa"
+        !toml.contains("ml-dsa =") && !toml.contains("ed25519-dalek ="),
+        "the hybrid signature crates are dependencies of shared, not of vauban-web"
     );
+    let shared_toml = include_str!("../../../shared/Cargo.toml");
+    assert!(
+        shared_toml.contains(r#"ml-dsa = { version = "=0.1.3""#),
+        "shared pins ml-dsa to an exact version"
+    );
+    assert!(!shared_toml.contains("pqcrypto"));
 }
 
 /// deny.toml must not keep the retired PQClean / paste ignores.

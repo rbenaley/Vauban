@@ -70,6 +70,11 @@ pub mod mcp_drift_iam;
 /// Sentence shown when an MCP visit is revoked because its access rule changed.
 pub mod access_rule_revoke;
 
+// Hybrid signature (Ed25519 + ML-DSA-65) with domain separation and
+// fixed-length encodings.
+#[cfg(feature = "hybrid-sig")]
+pub mod hybrid_sig;
+
 // Cryptographic session-token gate (BLAKE3-keyed MAC binding every
 // session-open to a fresh access decision). Pulled in by vauban-access
 // (mints), vauban-supervisor and the protocol proxies (verify).

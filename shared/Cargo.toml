@@ -43,6 +43,13 @@ x509-cert = { version = "0.2", default-features = false, features = ["std"], opt
 rand = { version = "0.8", optional = true }
 subtle = { version = "2.5", optional = true }
 
+# Hybrid signature (Ed25519 + ML-DSA-65), behind the `hybrid-sig`
+# feature. ml-dsa is a 0.1 crate: it is pinned to an exact version,
+# and any change of version goes through the property tests of
+# shared::hybrid_sig again.
+ed25519-dalek = { version = "3.0", optional = true }
+ml-dsa = { version = "=0.1.3", features = ["zeroize"], optional = true }
+
 # IACS sshd host key prep (load or generate Ed25519, persist 0600).
 # Behind the `iacs-host-key` feature so tokio-free crates (vault, audit,
 # auth) keep their dep tree minimal. Activated by vauban-supervisor (pre-
@@ -80,6 +87,9 @@ tasks = ["dep:tokio", "tokio/time", "tokio/rt"]
 # decision). Activate this feature in vauban-access (mints), vauban-
 # supervisor and every protocol proxy (verify). vauban-web does NOT
 # need this feature -- it only transports an opaque byte vector.
+# Ed25519 + ML-DSA-65 signature with domain separation and byte
+# encodings (shared::hybrid_sig).
+hybrid-sig = ["dep:ed25519-dalek", "dep:ml-dsa", "dep:getrandom"]
 session-token = ["dep:blake3", "dep:secrecy", "dep:base64", "dep:rand", "dep:subtle"]
 # Enables shared::iacs_host_key (load_or_generate_host_key,
 # prepare_host_key_fd, read_host_key_from_fd). Pulled in by vauban-
@@ -141,6 +151,9 @@ base64 = { workspace = true }
 secrecy = { workspace = true }
 rand = "0.8"
 subtle = "2.5"
+ed25519-dalek = "3.0"
+ml-dsa = { version = "=0.1.3", features = ["zeroize"] }
+getrandom = { workspace = true }
 serde_json = { workspace = true }
 
 [[test]]
@@ -154,6 +167,10 @@ required-features = ["iacs-protocol"]
 [[test]]
 name = "session_token_proptest"
 required-features = ["session-token"]
+
+[[test]]
+name = "hybrid_sig_proptest"
+required-features = ["hybrid-sig"]
 
 [[test]]
 name = "client_acl_proptest"

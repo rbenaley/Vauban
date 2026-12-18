@@ -1,4 +1,5 @@
-//! E2E: hybrid KEM + signature via the public `vauban_web::crypto` API only.
+//! E2E: hybrid KEM via the public `vauban_web::crypto` API only. The
+//! hybrid signature is tested in `shared` (`hybrid_sig`), where it lives.
 //!
 //! This is the product seam for Lot A: no second encode/decode path, no
 //! pqcrypto types, no private helpers.
@@ -6,9 +7,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use vauban_web::crypto::{
-    HybridKemSecretKey, HybridSigSecretKey, ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES,
-    ML_KEM_768_CIPHERTEXT_BYTES, ML_KEM_768_PUBLIC_KEY_BYTES, ML_KEM_768_SEED_BYTES,
-    combine_shared_secrets, constant_time_compare, constant_time_compare_str,
+    HybridKemSecretKey, ML_KEM_768_CIPHERTEXT_BYTES, ML_KEM_768_PUBLIC_KEY_BYTES,
+    ML_KEM_768_SEED_BYTES, combine_shared_secrets, constant_time_compare,
+    constant_time_compare_str,
 };
 
 #[test]
@@ -22,16 +23,6 @@ fn e2e_hybrid_kem_round_trip_via_public_api() {
     let recv = sk.decapsulate(&ct).expect("decapsulate");
     assert_eq!(send, recv);
     assert!(!constant_time_compare(&send, &[0u8; 32]));
-}
-
-#[test]
-fn e2e_hybrid_signature_round_trip_via_public_api() {
-    let (pk, sk) = HybridSigSecretKey::generate();
-    let message = b"vauban hybrid pqc e2e";
-    let sig = sk.sign(message);
-    assert_eq!(pk.pq_public_key_len(), ML_DSA_65_PUBLIC_KEY_BYTES);
-    assert_eq!(sig.pq_signature_len(), ML_DSA_65_SIGNATURE_BYTES);
-    pk.verify(message, &sig).expect("verify");
 }
 
 #[test]

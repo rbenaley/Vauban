@@ -1,24 +1,15 @@
 /// VAUBAN Web - Post-Quantum Cryptography (PQC) module.
 ///
-/// Implements hybrid cryptographic schemes combining classical algorithms
-/// (X25519, Ed25519) with post-quantum resistant algorithms (ML-KEM, ML-DSA)
-/// via the RustCrypto `ml-kem` / `ml-dsa` crates.
-use ed25519_dalek::{
-    Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey,
-    Verifier as Ed25519Verifier, VerifyingKey,
-};
+/// Implements the hybrid key encapsulation (X25519 + ML-KEM-768) via the
+/// RustCrypto `ml-kem` crate. The hybrid signature (Ed25519 + ML-DSA-65)
+/// lives in `shared::hybrid_sig`, next to the session token that uses it.
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use hkdf::Hkdf;
-use ml_dsa::{
-    Generate as MlDsaGenerate, KeyExport as MlDsaKeyExport, Keypair as MlDsaKeypair, MlDsa65,
-    Signature as MlDsaSignature, SignatureEncoding, Signer as MlDsaSigner,
-    SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
-};
 use ml_kem::kem::Kem;
 use ml_kem::{
     Ciphertext as MlKemCiphertext, Decapsulate, DecapsulationKey768, Encapsulate,
-    EncapsulationKey768, MlKem768,
+    EncapsulationKey768, KeyExport as _, MlKem768,
 };
 use sha3::Sha3_256;
 use subtle::ConstantTimeEq;
@@ -40,14 +31,6 @@ pub const ML_KEM_768_SECRET_KEY_BYTES: usize = 2400;
 pub const ML_KEM_768_SEED_BYTES: usize = 64;
 /// FIPS 203 ML-KEM-768 ciphertext size (bytes).
 pub const ML_KEM_768_CIPHERTEXT_BYTES: usize = 1088;
-/// FIPS 204 ML-DSA-65 public-key size (bytes).
-pub const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
-/// FIPS 204 ML-DSA-65 expanded secret-key size (bytes).
-pub const ML_DSA_65_SECRET_KEY_BYTES: usize = 4032;
-/// FIPS 204 ML-DSA-65 seed size (preferred secret serialization).
-pub const ML_DSA_65_SEED_BYTES: usize = 32;
-/// FIPS 204 ML-DSA-65 signature size (bytes).
-pub const ML_DSA_65_SIGNATURE_BYTES: usize = 3309;
 
 #[derive(Error, Debug)]
 pub enum CryptoError {
@@ -197,92 +180,6 @@ pub fn constant_time_compare_str(a: &str, b: &str) -> bool {
     constant_time_compare(a.as_bytes(), b.as_bytes())
 }
 
-// ==================== Hybrid Signature (Ed25519 + ML-DSA-65) ====================
-
-/// Hybrid signature public key.
-pub struct HybridSigPublicKey {
-    pub classical: VerifyingKey,
-    pub post_quantum: MlDsaVerifyingKey<MlDsa65>,
-}
-
-/// Hybrid signature secret key.
-#[derive(ZeroizeOnDrop)]
-pub struct HybridSigSecretKey {
-    pub classical: SigningKey,
-    pub post_quantum: MlDsaSigningKey<MlDsa65>,
-}
-
-/// Combined hybrid signature.
-pub struct HybridSignature {
-    pub classical: Ed25519Signature,
-    pub post_quantum: MlDsaSignature<MlDsa65>,
-}
-
-impl HybridSigSecretKey {
-    /// Generate a new hybrid signature keypair.
-    pub fn generate() -> (HybridSigPublicKey, Self) {
-        let mut rng = dalek_csprng();
-        let classical_secret = SigningKey::generate(&mut rng);
-        let classical_public = classical_secret.verifying_key();
-
-        let pq_secret = MlDsaSigningKey::<MlDsa65>::generate();
-
-        (
-            HybridSigPublicKey {
-                classical: classical_public,
-                post_quantum: pq_secret.verifying_key().clone(),
-            },
-            Self {
-                classical: classical_secret,
-                post_quantum: pq_secret,
-            },
-        )
-    }
-
-    /// Encoded ML-DSA-65 signing-key length (seed or expanded, via `KeyExport`).
-    pub fn pq_secret_key_len(&self) -> usize {
-        self.post_quantum.to_bytes().len()
-    }
-
-    /// Sign a message using both algorithms.
-    pub fn sign(&self, message: &[u8]) -> HybridSignature {
-        let classical_sig = Ed25519Signer::sign(&self.classical, message);
-        let pq_sig = MlDsaSigner::sign(&self.post_quantum, message);
-
-        HybridSignature {
-            classical: classical_sig,
-            post_quantum: pq_sig,
-        }
-    }
-}
-
-impl HybridSigPublicKey {
-    /// Encoded ML-DSA-65 verifying-key length (FIPS 204).
-    pub fn pq_public_key_len(&self) -> usize {
-        self.post_quantum.to_bytes().len()
-    }
-
-    /// Verify a hybrid signature. Both halves must succeed.
-    pub fn verify(&self, message: &[u8], signature: &HybridSignature) -> CryptoResult<()> {
-        self.classical
-            .verify(message, &signature.classical)
-            .map_err(|_| CryptoError::SignatureVerificationFailed)?;
-
-        self.post_quantum
-            .verify(message, &signature.post_quantum)
-            .map_err(|_| CryptoError::SignatureVerificationFailed)?;
-
-        Ok(())
-    }
-}
-
-impl HybridSignature {
-    /// Encoded ML-DSA-65 signature length (FIPS 204).
-    pub fn pq_signature_len(&self) -> usize {
-        self.post_quantum.to_bytes().len()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,71 +247,12 @@ mod tests {
     }
 
     #[test]
-    fn test_hybrid_signature_flow() {
-        let (pk, sk) = HybridSigSecretKey::generate();
-        let message = b"Hello, Vauban Secure World!";
-
-        let sig = sk.sign(message);
-        assert!(pk.verify(message, &sig).is_ok());
-        assert_eq!(pk.pq_public_key_len(), ML_DSA_65_PUBLIC_KEY_BYTES);
-        assert_eq!(sig.pq_signature_len(), ML_DSA_65_SIGNATURE_BYTES);
-        let sk_len = sk.pq_secret_key_len();
-        assert!(
-            sk_len == ML_DSA_65_SECRET_KEY_BYTES || sk_len == ML_DSA_65_SEED_BYTES,
-            "ML-DSA-65 secret encoding must be FIPS expanded ({ML_DSA_65_SECRET_KEY_BYTES}) or seed ({ML_DSA_65_SEED_BYTES}), got {sk_len}"
-        );
-    }
-
-    #[test]
-    fn forged_hybrid_signature_is_rejected() {
-        let (_pk_a, sk_a) = HybridSigSecretKey::generate();
-        let (pk_b, _sk_b) = HybridSigSecretKey::generate();
-        let sig = sk_a.sign(b"payload");
-        assert!(pk_b.verify(b"payload", &sig).is_err());
-    }
-
-    #[test]
-    fn forged_hybrid_signature_wrong_message_is_rejected() {
-        let (pk, sk) = HybridSigSecretKey::generate();
-        let sig = sk.sign(b"Hello, Vauban Secure World!");
-        assert!(pk.verify(b"Something else", &sig).is_err());
-    }
-
-    #[test]
-    fn forged_hybrid_signature_tampered_classical_is_rejected() {
-        let (pk, sk) = HybridSigSecretKey::generate();
-        let mut sig = sk.sign(b"payload");
-        let mut bytes = sig.classical.to_bytes();
-        bytes[0] ^= 0xff;
-        sig.classical = Ed25519Signature::from_bytes(&bytes);
-        assert!(pk.verify(b"payload", &sig).is_err());
-    }
-
-    #[test]
-    fn forged_hybrid_signature_tampered_post_quantum_is_rejected() {
-        let (pk, sk) = HybridSigSecretKey::generate();
-        let mut sig = sk.sign(b"payload");
-        let mut bytes = sig.post_quantum.to_bytes();
-        bytes[0] ^= 0xff;
-        sig.post_quantum = unwrap_ok!(MlDsaSignature::<MlDsa65>::try_from(bytes.as_slice()));
-        assert!(pk.verify(b"payload", &sig).is_err());
-    }
-
-    #[test]
     fn test_kem_still_works_with_zeroize_on_drop() {
         let (pk, sk) = HybridKemSecretKey::generate();
         let (send, ct) = unwrap_ok!(pk.encapsulate());
         let recv = unwrap_ok!(sk.decapsulate(&ct));
         assert_eq!(send, recv);
         assert_eq!(sk.pq_secret_key_len(), ML_KEM_768_SEED_BYTES);
-    }
-
-    #[test]
-    fn test_sig_still_works_with_zeroize_on_drop() {
-        let (pk, sk) = HybridSigSecretKey::generate();
-        let message = b"test zeroize doesn't break signing";
-        let sig = sk.sign(message);
-        assert!(pk.verify(message, &sig).is_ok());
     }
 
     #[test]
