@@ -8,6 +8,12 @@
 //! the client and selects one mandate row, which names the target. It
 //! carries neither the target nor any credential of the target.
 //!
+//! What every mandate family shares (the shape of a secret behind its
+//! prefix, its hash, the canonical client address, the reasons a
+//! mandate ends) lives in [`crate::mandate`] and is re-exported here.
+//! This module keeps what is SFTP's own: its prefix, its limits and
+//! its configuration section.
+//!
 //! This module is pure: no I/O, no clock, no allocation beyond the
 //! values it returns. Three services use it:
 //!
@@ -21,28 +27,23 @@
 //! API keys. The secret is 256 bits of randomness, so the hash needs no
 //! salt and no slow function.
 
-use std::net::IpAddr;
-
-use sha3::{Digest, Sha3_256};
-use subtle::ConstantTimeEq;
-
-/// SSH user name every SFTP client presents. It is not an account: the
-/// session is attributed to the owner of the mandate.
-pub const SSH_USERNAME: &str = "vauban";
+use crate::mandate::SecretFormat;
+pub use crate::mandate::{
+    DISPLAY_PREFIX_LEN, REVOKE_REASON_OWNER, REVOKE_REASON_POLICY, REVOKE_REASON_SUPERSEDED,
+    REVOKE_REASON_SUPERVISOR, SECRET_HEX_LEN, SSH_USERNAME, SecretHash, canonical_ip,
+    is_requestable_revoke_reason, is_valid_advertised_host, parse_canonical_ip, same_address,
+};
 
 /// Prefix of a mandate secret. Distinct from the API key prefix (`vbn_`)
 /// and from the MCP ticket prefix (`vbw_`): a credential of another kind
 /// pasted into an SFTP client has the wrong shape and reaches no row.
 pub const SECRET_PREFIX: &str = "vbs_";
 
-/// Number of hexadecimal digits after the prefix (32 random bytes).
-pub const SECRET_HEX_LEN: usize = 64;
+/// The shape of an SFTP mandate secret.
+pub const SECRET_FORMAT: SecretFormat = SecretFormat::new(SECRET_PREFIX);
 
 /// Total length of a secret.
-pub const SECRET_LEN: usize = SECRET_PREFIX.len() + SECRET_HEX_LEN;
-
-/// Number of leading characters kept for display in the mandate list.
-pub const DISPLAY_PREFIX_LEN: usize = 8;
+pub const SECRET_LEN: usize = SECRET_FORMAT.secret_len();
 
 /// Name of the journal file of an SFTP session, under
 /// `YYYY/MM/<session>/`.
@@ -75,28 +76,6 @@ pub const MAX_MANDATE_MINUTES_CEILING: u32 = 24 * 60;
 pub const DEFAULT_MAX_CONNECTIONS_PER_MANDATE: u32 = 2;
 /// Largest `[ssh.sftp].max_connections_per_mandate`.
 pub const MAX_CONNECTIONS_PER_MANDATE_CEILING: u32 = 16;
-
-/// `sftp_mandates.revoke_reason`: the owner revoked the mandate.
-pub const REVOKE_REASON_OWNER: &str = "owner";
-/// `sftp_mandates.revoke_reason`: a holder of `sessions:supervise` did.
-pub const REVOKE_REASON_SUPERVISOR: &str = "supervisor";
-/// `sftp_mandates.revoke_reason`: a newer mandate for the same user and
-/// asset replaced it. Written by vauban-access only, never requested.
-pub const REVOKE_REASON_SUPERSEDED: &str = "superseded";
-
-/// `sftp_mandates.revoke_reason`: what the mandate rested on was
-/// withdrawn (account disabled, asset deleted, access revoked).
-pub const REVOKE_REASON_POLICY: &str = "policy";
-
-/// The reasons a caller may give when it revokes a mandate.
-///
-/// `superseded` is absent on purpose: vauban-access writes it itself
-/// when a new mandate replaces the previous one.
-pub fn is_requestable_revoke_reason(reason: &str) -> bool {
-    reason == REVOKE_REASON_OWNER
-        || reason == REVOKE_REASON_SUPERVISOR
-        || reason == REVOKE_REASON_POLICY
-}
 
 /// Bounds of the listener and of the SFTP decoder.
 ///
@@ -134,80 +113,11 @@ pub mod limits {
     pub const MAX_PATH_BYTES: usize = 4096;
 }
 
-/// SHA3-256 of a mandate secret.
-///
-/// Compared in constant time. `Debug` prints nothing of it: a hash that
-/// reaches a log lets its reader ask vauban-access for the target.
-#[derive(Clone, Copy)]
-pub struct SecretHash([u8; 32]);
-
-impl SecretHash {
-    /// Wrap 32 bytes received over a pipe or read from the database.
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    /// The 32 bytes, for a pipe message.
-    pub const fn to_bytes(self) -> [u8; 32] {
-        self.0
-    }
-
-    /// Lowercase hexadecimal form, for the `secret_hash` column.
-    pub fn to_hex(self) -> String {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(64);
-        for byte in self.0 {
-            out.push(char::from(DIGITS[usize::from(byte >> 4)]));
-            out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-        }
-        out
-    }
-
-    /// Read the hexadecimal form. Exactly 64 lowercase digits.
-    pub fn from_hex(hex: &str) -> Option<Self> {
-        let digits = hex.as_bytes();
-        if digits.len() != 64 {
-            return None;
-        }
-        let mut out = [0u8; 32];
-        for (slot, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
-            let hi = lower_hex_value(pair[0])?;
-            let lo = lower_hex_value(pair[1])?;
-            *slot = (hi << 4) | lo;
-        }
-        Some(Self(out))
-    }
-
-    /// Constant-time equality.
-    pub fn matches(&self, other: &SecretHash) -> bool {
-        bool::from(self.0.ct_eq(&other.0))
-    }
-}
-
-impl std::fmt::Debug for SecretHash {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SecretHash([REDACTED])")
-    }
-}
-
-fn lower_hex_value(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        _ => None,
-    }
-}
-
 /// True when `candidate` has the exact shape of a mandate secret:
 /// [`SECRET_PREFIX`] followed by [`SECRET_HEX_LEN`] lowercase
 /// hexadecimal digits, and nothing else.
 pub fn is_well_formed_secret(candidate: &str) -> bool {
-    let bytes = candidate.as_bytes();
-    bytes.len() == SECRET_LEN
-        && bytes.starts_with(SECRET_PREFIX.as_bytes())
-        && bytes[SECRET_PREFIX.len()..]
-            .iter()
-            .all(|b| lower_hex_value(*b).is_some())
+    SECRET_FORMAT.is_well_formed(candidate)
 }
 
 /// Hash what a client presented as its password.
@@ -217,13 +127,7 @@ pub fn is_well_formed_secret(candidate: &str) -> bool {
 /// ticket or an account password typed into an SFTP client never leaves
 /// the proxy, not even as a hash.
 pub fn hash_secret(candidate: &str) -> Option<SecretHash> {
-    if !is_well_formed_secret(candidate) {
-        return None;
-    }
-    let digest = Sha3_256::digest(candidate.as_bytes());
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    Some(SecretHash(out))
+    SECRET_FORMAT.hash(candidate)
 }
 
 /// Build the secret from 32 random bytes drawn by the caller.
@@ -232,63 +136,13 @@ pub fn hash_secret(candidate: &str) -> Option<SecretHash> {
 /// function only fixes the shape, so that every producer and every
 /// parser agree on it.
 pub fn format_secret(random: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(SECRET_LEN);
-    out.push_str(SECRET_PREFIX);
-    out.push_str(&SecretHash(*random).to_hex());
-    out
+    SECRET_FORMAT.format(random)
 }
 
 /// Leading characters of a secret, kept for display. Empty for a value
 /// that is not a secret.
 pub fn display_prefix(secret: &str) -> &str {
-    if is_well_formed_secret(secret) {
-        &secret[..DISPLAY_PREFIX_LEN]
-    } else {
-        ""
-    }
-}
-
-/// Canonical form of a peer address.
-///
-/// An IPv4 address seen through a dual-stack socket arrives as an
-/// IPv4-mapped IPv6 address (`::ffff:192.0.2.10`). The web interface and
-/// the SFTP listener may each see either form of the same client; both
-/// sides compare canonical forms.
-pub fn canonical_ip(ip: IpAddr) -> IpAddr {
-    ip.to_canonical()
-}
-
-/// Parse an address received as text and return its canonical form.
-/// `None` for anything that is not an address: no host name, no port,
-/// no zone, no surrounding space.
-pub fn parse_canonical_ip(text: &str) -> Option<IpAddr> {
-    text.parse::<IpAddr>().ok().map(canonical_ip)
-}
-
-/// True when two addresses, each in any accepted form, are the same
-/// client address.
-pub fn same_address(a: IpAddr, b: IpAddr) -> bool {
-    canonical_ip(a) == canonical_ip(b)
-}
-
-/// True when `host` may be shown to a user as the server to connect to:
-/// an IP literal, or a DNS name made of labels of letters, digits and
-/// hyphens. No scheme, no port, no path, no space.
-pub fn is_valid_advertised_host(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 {
-        return false;
-    }
-    if host.parse::<IpAddr>().is_ok() {
-        return true;
-    }
-    host.split('.').all(|label| {
-        (1..=63).contains(&label.len())
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    SECRET_FORMAT.display_prefix(secret)
 }
 
 /// The keys of `[ssh.sftp]`, as read from the configuration file.
@@ -309,36 +163,25 @@ impl ListenerSettings<'_> {
     /// Check the settings of an **enabled** listener and return the
     /// address to bind. The error names the key at fault.
     pub fn validate(&self) -> Result<std::net::SocketAddr, String> {
-        let addr: std::net::SocketAddr = self.bind_addr.parse().map_err(|_| {
-            format!(
-                "[ssh.sftp] bind_addr = {:?} is not an address of the form ip:port",
-                self.bind_addr
-            )
-        })?;
-        if addr.port() == 0 {
-            return Err("[ssh.sftp] bind_addr must name a port other than 0".to_string());
-        }
-        if !is_valid_advertised_host(self.advertised_host) {
-            return Err(format!(
-                "[ssh.sftp] advertised_host = {:?} must be a host name or an IP address",
-                self.advertised_host
-            ));
-        }
-        if self.host_key_path.trim().is_empty() {
-            return Err("[ssh.sftp] host_key_path must not be empty".to_string());
-        }
-        if !(1..=MAX_MANDATE_MINUTES_CEILING).contains(&self.max_mandate_minutes) {
-            return Err(format!(
-                "[ssh.sftp] max_mandate_minutes = {} must be between 1 and {}",
-                self.max_mandate_minutes, MAX_MANDATE_MINUTES_CEILING
-            ));
-        }
-        if !(1..=MAX_CONNECTIONS_PER_MANDATE_CEILING).contains(&self.max_connections_per_mandate) {
-            return Err(format!(
-                "[ssh.sftp] max_connections_per_mandate = {} must be between 1 and {}",
-                self.max_connections_per_mandate, MAX_CONNECTIONS_PER_MANDATE_CEILING
-            ));
-        }
+        const SECTION: &str = "[ssh.sftp]";
+        let addr = crate::mandate::validate_listener(
+            SECTION,
+            self.bind_addr,
+            self.advertised_host,
+            self.host_key_path,
+        )?;
+        crate::mandate::check_bound(
+            SECTION,
+            "max_mandate_minutes",
+            self.max_mandate_minutes,
+            MAX_MANDATE_MINUTES_CEILING,
+        )?;
+        crate::mandate::check_bound(
+            SECTION,
+            "max_connections_per_mandate",
+            self.max_connections_per_mandate,
+            MAX_CONNECTIONS_PER_MANDATE_CEILING,
+        )?;
         Ok(addr)
     }
 }
@@ -346,6 +189,8 @@ impl ListenerSettings<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha3::{Digest, Sha3_256};
+    use std::net::IpAddr;
 
     fn settings() -> ListenerSettings<'static> {
         ListenerSettings {

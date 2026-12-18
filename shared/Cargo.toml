@@ -111,7 +111,14 @@ iacs-protocol = []
 client-acl = ["dep:ipnetwork"]
 # Enables shared::sftp_mandate (secret shape, SHA3-256 hash, canonical
 # address, bounds of the SFTP listener). Tokio-free pure functions.
-sftp-mandate = ["dep:sha3", "dep:subtle"]
+# Mandate primitives shared by the mandate families (shared::mandate):
+# secret shape behind a prefix, SHA3-256 hash, canonical client
+# address, end reasons, listener checks.
+mandate = ["dep:sha3", "dep:subtle"]
+sftp-mandate = ["mandate"]
+# Enables shared::db_mandate (SQL mandate: `vbd_` secret, bounds and
+# validation of `[ssh.database]`).
+db-mandate = ["mandate"]
 json-redact = ["dep:serde_json"]
 mcp-mandate = ["dep:blake3", "dep:serde_json"]
 # SPKI fingerprint and pin compare for MCP upstream and the hop-2 tunnel.

@@ -105,12 +105,22 @@ pub mod iacs_host_key;
 #[cfg(feature = "iacs-host-key")]
 pub mod sshd_host_key;
 
-// SFTP mandate: secret shape, hash, canonical address, bounds. Pure
-// functions, no I/O. Pulled in by vauban-web (issues), vauban-access
-// (stores and resolves) and vauban-proxy-ssh (hashes what a client
-// presents).
+// Mandate primitives common to the mandate families: secret shape
+// behind a prefix, hash, canonical address, end reasons, listener
+// checks. Pure functions, no I/O.
+#[cfg(feature = "mandate")]
+pub mod mandate;
+
+// SFTP mandate: its prefix, its bounds, its configuration section.
+// Pulled in by vauban-web (issues), vauban-access (stores and
+// resolves) and vauban-proxy-ssh (hashes what a client presents).
 #[cfg(feature = "sftp-mandate")]
 pub mod sftp_mandate;
+
+// SQL mandate (`vbd_` secret, bounds and validation of
+// `[ssh.database]`). Pulled in by the services of the SQL listener.
+#[cfg(feature = "db-mandate")]
+pub mod db_mandate;
 
 // Ed25519 SSH key-pair generation for the asset key-based auth flow
 // (generate_ed25519_keypair). Pulled in by vauban-web only (the sole

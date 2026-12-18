@@ -23,12 +23,11 @@
 //! either clock: it is evaluated at every resolution and by the periodic
 //! recheck of the proxy, through `CheckAccessByUuid`.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use diesel::OptionalExtension;
 use diesel::prelude::*;
 use diesel_async::AsyncConnection;
@@ -42,8 +41,7 @@ use shared::messages::{
 };
 use shared::session_token::{SessionToken, SessionTokenParams, TokenIssuerKey};
 use shared::sftp_mandate::{
-    DISPLAY_PREFIX_LEN, REVOKE_REASON_SUPERSEDED, SECRET_PREFIX, SecretHash,
-    is_requestable_revoke_reason, parse_canonical_ip,
+    REVOKE_REASON_SUPERSEDED, SecretHash, is_requestable_revoke_reason, parse_canonical_ip,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -64,12 +62,9 @@ pub const DEFAULT_MAX_MANDATE_MINUTES: i64 =
 pub const MAX_MANDATE_MINUTES_CEILING: i64 =
     shared::sftp_mandate::MAX_MANDATE_MINUTES_CEILING as i64;
 
-/// Resolutions accepted per mandate and per minute. A proxy that asks in
-/// a loop is slowed down; a client reconnecting by hand never gets near.
-pub const MAX_RESOLUTIONS_PER_MINUTE: u32 = 20;
-
-/// Mandates the resolution counter remembers at once.
-pub const RESOLUTION_COUNTER_CAPACITY: usize = 4096;
+pub use crate::mandate::{
+    MAX_RESOLUTIONS_PER_MINUTE, RESOLUTION_COUNTER_CAPACITY, ResolutionCounter, connection_deadline,
+};
 
 /// Largest answer to `ListSftpMandateAddresses`.
 pub const MAX_LISTED_ADDRESSES: i64 = 10_000;
@@ -86,9 +81,11 @@ pub fn max_mandate_minutes() -> i64 {
 /// between one minute and one day gives the default: the supervisor has
 /// already refused such a value, this is the second line.
 pub fn max_mandate_minutes_from(raw: Option<&str>) -> i64 {
-    raw.and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|m| (1..=MAX_MANDATE_MINUTES_CEILING).contains(m))
-        .unwrap_or(DEFAULT_MAX_MANDATE_MINUTES)
+    crate::mandate::minutes_from(
+        raw,
+        DEFAULT_MAX_MANDATE_MINUTES,
+        MAX_MANDATE_MINUTES_CEILING,
+    )
 }
 
 /// End of the opening window.
@@ -100,31 +97,12 @@ pub fn opening_window_end(
     max_minutes: i64,
     approval_expires_at: Option<DateTime<Utc>>,
 ) -> Option<DateTime<Utc>> {
-    let minutes = max_minutes.clamp(1, MAX_MANDATE_MINUTES_CEILING);
-    let by_config = issued_at.checked_add_signed(Duration::minutes(minutes))?;
-    let end = match approval_expires_at {
-        Some(expiry) => by_config.min(expiry),
-        None => by_config,
-    };
-    (end > issued_at).then_some(end)
-}
-
-/// Deadline of a connection opened at `opened_at`.
-///
-/// `min(opened + max session duration, approval expiry)`; absent when
-/// neither term exists, as for a terminal under a rule without duration.
-pub fn connection_deadline(
-    opened_at: DateTime<Utc>,
-    max_session_duration: Option<i32>,
-    approval_expires_at: Option<DateTime<Utc>>,
-) -> Option<DateTime<Utc>> {
-    let by_duration = max_session_duration
-        .filter(|d| *d > 0)
-        .and_then(|d| opened_at.checked_add_signed(Duration::seconds(i64::from(d))));
-    match (by_duration, approval_expires_at) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+    crate::mandate::opening_window_end(
+        issued_at,
+        max_minutes,
+        MAX_MANDATE_MINUTES_CEILING,
+        approval_expires_at,
+    )
 }
 
 /// A valid approval of the protocol `sftp`.
@@ -310,11 +288,7 @@ fn denied(reason: SftpMandateDenial) -> AccessResponse {
 /// The display prefix is the head of a secret: `vbs_` then hexadecimal.
 /// Anything else is refused so that the column never holds free text.
 fn is_valid_display_prefix(prefix: &str) -> bool {
-    prefix.len() == DISPLAY_PREFIX_LEN
-        && prefix.starts_with(SECRET_PREFIX)
-        && prefix[SECRET_PREFIX.len()..]
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    shared::sftp_mandate::SECRET_FORMAT.is_valid_display_prefix(prefix)
 }
 
 async fn active_user_id(conn: &mut DbConnection, user_uuid: Uuid) -> Option<i32> {
@@ -466,52 +440,8 @@ pub async fn handle_issue(
 // Resolution counter
 // ---------------------------------------------------------------------
 
-/// Per-mandate count of resolutions in the current minute.
-#[derive(Debug, Default)]
-pub struct ResolutionCounter {
-    /// mandate id -> (minute, count)
-    entries: HashMap<i32, (i64, u32)>,
-}
-
-impl ResolutionCounter {
-    /// Count one resolution of `mandate_id` at `now_unix`. `false` when
-    /// the mandate has used its allowance for this minute, or when the
-    /// table is full of mandates active in this very minute.
-    pub fn admit(&mut self, mandate_id: i32, now_unix: i64) -> bool {
-        let minute = now_unix.div_euclid(60);
-        if let Some((seen_minute, count)) = self.entries.get_mut(&mandate_id) {
-            if *seen_minute != minute {
-                *seen_minute = minute;
-                *count = 1;
-                return true;
-            }
-            if *count >= MAX_RESOLUTIONS_PER_MINUTE {
-                return false;
-            }
-            *count += 1;
-            return true;
-        }
-        if self.entries.len() >= RESOLUTION_COUNTER_CAPACITY {
-            self.entries.retain(|_, (m, _)| *m == minute);
-            if self.entries.len() >= RESOLUTION_COUNTER_CAPACITY {
-                return false;
-            }
-        }
-        self.entries.insert(mandate_id, (minute, 1));
-        true
-    }
-
-    /// Number of mandates remembered.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// True when nothing is remembered.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
-
+/// The counter of this family: mandate ids are those of
+/// `sftp_mandates`.
 static COUNTER: OnceLock<Mutex<ResolutionCounter>> = OnceLock::new();
 
 fn admit_resolution(mandate_id: i32, now_unix: i64) -> bool {
@@ -782,11 +712,11 @@ pub async fn handle_revoke(
     // A person who revokes must be an active account. A revocation by
     // policy (account disabled, asset deleted) is the appliance acting:
     // the account it is attributed to may be the one just disabled.
-    let actor_id = match active_user_id(conn, actor_uuid).await {
-        Some(id) => Some(id),
-        None if reason == shared::sftp_mandate::REVOKE_REASON_POLICY => None,
-        None => return not_revoked,
+    let active_actor = active_user_id(conn, actor_uuid).await;
+    let Some(actor) = crate::mandate::revoke_actor(reason, active_actor) else {
+        return not_revoked;
     };
+    let actor_id = actor.user_id();
     let updated = diesel::update(
         sftp_mandates::table
             .filter(sftp_mandates::uuid.eq(mandate_uuid))
