@@ -14,7 +14,7 @@
 
 Related:
 
-- [SFTP Architecture 1.0](../technical/Vauban_SFTP_Architecture_EN(1.0).md)
+- [SFTP Architecture 1.1](../technical/Vauban_SFTP_Architecture_EN(1.1).md)
 - [ADR 011](../adr/011-sftp-mandate.md)
 - [ADR 001](../adr/001-recording-durability-per-protocol.md) (amended)
 - [SFTP User Guide](../user/Vauban_SFTP_User_Guide_EN.md)

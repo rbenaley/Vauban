@@ -5,7 +5,7 @@
 **Crate:** 0.9.65  
 **Related:**
 [ADR 011](011-sftp-mandate.md),
-[SFTP Architecture 1.0](../technical/Vauban_SFTP_Architecture_EN(1.0).md),
+[SFTP Architecture 1.1](../technical/Vauban_SFTP_Architecture_EN(1.1).md),
 [ADR 001](001-recording-durability-per-protocol.md)
 
 ## Context
@@ -51,7 +51,8 @@ plaintext TCP path to the engine.
 
 6. **Session tokens are signed first.** `vauban-proxy-db` is born a
    verifier: it never holds what issues a token. The signed-token work
-   ships before this proxy, in the same release.
+   ships before this proxy, in the same release
+   ([ADR 013](013-signed-session-tokens.md)).
 
 ## Libraries
 

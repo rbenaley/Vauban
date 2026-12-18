@@ -1,5 +1,9 @@
 # Vauban Privilege Separation Architecture
 
+> **Superseded.** This document is retained for archaeology. The current
+> revision is
+> [Vauban_Privsep_Architecture_EN(1.5).md](Vauban_Privsep_Architecture_EN(1.5).md).
+
 **Version:** 1.4  
 **Date:** 29 November 2026  
 **Author:** Richard Ben Aleya

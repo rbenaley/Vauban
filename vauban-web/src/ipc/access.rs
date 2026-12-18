@@ -217,7 +217,7 @@ impl AccessIpcClient {
     /// pending session-open. Used by the SSH/RDP/TCP-broker flows so
     /// that vauban-supervisor and the proxies can re-verify the
     /// authorization decision without having to trust vauban-web's
-    /// in-memory state. See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+    /// in-memory state. See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
     ///
     /// On success the reply also carries MFA / JIT / max-duration
     /// constraints from the mint-time `CheckAccessByUuid`, so connect

@@ -2015,7 +2015,7 @@ pub enum AccessRequest {
     ///   Pre-issue #34 the host-key verify/fetch path used the
     ///   session-token verb, which silently denied admins that did
     ///   not happen to have an explicit access rule for the asset.
-    ///   See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md`
+    ///   See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md`
     ///   §3 for the contract.
     ///
     /// Wire compatibility: appended after `VerifySessionAccess`. New
@@ -3367,7 +3367,7 @@ pub enum Message {
         /// (user_uuid, asset_uuid, protocol = "ssh", session_id) before
         /// invoking `AccessGuard::authorize`. Empty vector or any
         /// verification failure MUST collapse to a fail-closed denial.
-        /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+        /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
         session_token: Vec<u8>,
     },
 
@@ -3460,7 +3460,7 @@ pub enum Message {
         /// (user_uuid, asset_uuid, protocol = "rdp", session_id) before
         /// invoking `AccessGuard::authorize`. Empty vector or any
         /// verification failure MUST collapse to a fail-closed denial.
-        /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+        /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
         session_token: Vec<u8>,
         /// NLA authentication mode for the CredSSP leg (fail-closed: in
         /// `KerberosRestrictedAdmin` mode the proxy NEVER falls back to
@@ -4135,7 +4135,7 @@ pub enum Message {
         /// session_id) before performing DNS resolution and `connect()`. An
         /// empty vector or any verification failure MUST collapse to a
         /// fail-closed denial in `handle_tcp_connect_request`. See
-        /// `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+        /// `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
         session_token: Vec<u8>,
     },
 

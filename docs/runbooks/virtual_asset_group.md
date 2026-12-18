@@ -128,7 +128,7 @@ INFO Virtual 'All assets' group resolved at boot virtual_group_id=N uuid=0000000
 
 ## Related documentation
 
-- [`docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md`](../technical/Vauban_AccessGuard_Architecture_EN(1.0).md)
+- [`docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md`](../technical/Vauban_AccessGuard_Architecture_EN(1.1).md)
   — RBAC re-check semantics and the OR-aggregation rule.
 - [`docs/technical/Vauban_IAM_Architecture_EN(1.1).md`](../technical/Vauban_IAM_Architecture_EN(1.1).md)
   — IAM model, asset groups, and the virtual-group sub-section.

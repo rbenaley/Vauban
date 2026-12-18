@@ -11,7 +11,7 @@
 > gain the permission `assets:connect_sftp`, approvals are valid for
 > one protocol, and `vauban-access` issues, resolves and revokes SFTP
 > mandates. See §6.7 and
-> [Vauban_SFTP_Architecture_EN(1.0).md](Vauban_SFTP_Architecture_EN(1.0).md).
+> [Vauban_SFTP_Architecture_EN(1.1).md](Vauban_SFTP_Architecture_EN(1.1).md).
 >
 > **1.1 factual repayment (architecture scorecard §9.2 / §10.15):** Casbin
 > enforcer absent is **fail-closed** in all builds (no debug allow-all stub);
@@ -80,7 +80,7 @@ The migration was driven by three goals:
 - [Vauban_Privsep_Architecture_EN(1.3).md](Vauban_Privsep_Architecture_EN(1.3).md) -- Pipe topology, Capsicum sandboxing, supervisor architecture
 - [Vauban_Vault_Architecture_EN(1.2).md](Vauban_Vault_Architecture_EN(1.2).md) -- Secrets management (MFA secrets, credential encryption)
 - [Vauban_RDP_Architecture_EN(1.0).md](Vauban_RDP_Architecture_EN(1.0).md) -- RDP proxy implementation
-- [Vauban_AccessGuard_Architecture_EN(1.0).md](Vauban_AccessGuard_Architecture_EN(1.0).md) -- Defense-in-depth RBAC re-check (`shared::access_guard`) shared by every proxy
+- [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md) -- Defense-in-depth RBAC re-check (`shared::access_guard`) shared by every proxy
 - [Vauban_LDAPS_Auth_Architecture_EN(1.1).md](Vauban_LDAPS_Auth_Architecture_EN(1.1).md) -- Directory bind, JIT provision, User Group aggregation
 - [docs/runbooks/ipc_topology_debugging.md](../runbooks/ipc_topology_debugging.md) -- Operational runbook for the proxy <-> access pipe / RBAC re-check failure mode
 
@@ -156,8 +156,8 @@ Both services participate in the supervisor's pipe topology:
 | `web` <-> `auth` | Bidirectional | Implemented | Password verify/hash requests |
 | `web` <-> `access` | Bidirectional | Implemented | RBAC checks + access rule CRUD + access evaluation + cryptographic session-token mint (`IssueSessionToken`) |
 | `auth` <-> `access` | Bidirectional | Future | Role verification during authentication |
-| `proxy-ssh` <-> `access` | Bidirectional | **Implemented** (defense-in-depth re-check) | Session authorization re-check before SSH connect — see [Vauban_AccessGuard_Architecture_EN(1.0).md](Vauban_AccessGuard_Architecture_EN(1.0).md) |
-| `proxy-rdp` <-> `access` | Bidirectional | **Implemented** (defense-in-depth re-check) | Session authorization re-check before RDP connect — see [Vauban_AccessGuard_Architecture_EN(1.0).md](Vauban_AccessGuard_Architecture_EN(1.0).md) |
+| `proxy-ssh` <-> `access` | Bidirectional | **Implemented** (defense-in-depth re-check) | Session authorization re-check before SSH connect — see [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md) |
+| `proxy-rdp` <-> `access` | Bidirectional | **Implemented** (defense-in-depth re-check) | Session authorization re-check before RDP connect — see [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md) |
 | `proxy-iacs` <-> `access` | Bidirectional | **Implemented** (defense-in-depth re-check) | Session authorization re-check before IACS tunnel open — same AccessGuard path |
 | `proxy-mcp` <-> `access` | Bidirectional | **Implemented** (Mission Seal PDP) | CheckStep and mandate seal for MCP tool calls |
 
@@ -175,9 +175,9 @@ Both services participate in the supervisor's pipe topology:
 > `vauban-web` therefore cannot grant sessions that the authoritative
 > `vauban-access` would deny. The complete API, threat model, RAII
 > pending-map fix, type-system invariants, and 30+ test inventory are
-> documented in [Vauban_AccessGuard_Architecture_EN(1.0).md](Vauban_AccessGuard_Architecture_EN(1.0).md).
+> documented in [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md).
 >
-> **Cryptographic session-token gate.** A complementary cryptographic layer closes the residual gaps that pure RBAC re-checks cannot close on their own (UUID swap from a compromised web tier, supervisor TCP broker used as an unauthenticated network probe). `vauban-access` is the sole minter of short-lived, BLAKE3-keyed session tokens (`AccessRequest::IssueSessionToken`); `vauban-supervisor` verifies them before any DNS / `connect(2)`; both proxies verify them before `AccessGuard.authorize()`. Format, mint / verify flow, key dissemination, anti-replay, and a detailed threat-model argumentation live in [Vauban_AccessGuard_Architecture_EN(1.0).md §6](Vauban_AccessGuard_Architecture_EN(1.0).md#6-cryptographic-session-token-gate).
+> **Cryptographic session-token gate.** A complementary cryptographic layer closes the residual gaps that pure RBAC re-checks cannot close on their own (UUID swap from a compromised web tier, supervisor TCP broker used as an unauthenticated network probe). `vauban-access` is the sole issuer of short-lived session tokens (`AccessRequest::IssueSessionToken`), which it signs with a hybrid key since crates 0.9.65 (Ed25519 and ML-DSA-65); `vauban-supervisor` verifies them before any DNS / `connect(2)`; the proxies verify them before `AccessGuard.authorize()`, with a key that signs nothing. Format, flow, keys, anti-replay, and a detailed threat-model argumentation live in [Vauban_AccessGuard_Architecture_EN(1.1).md §6](Vauban_AccessGuard_Architecture_EN(1.1).md#6-cryptographic-session-token-gate).
 
 ---
 
@@ -709,7 +709,7 @@ This enables the web UI to filter the asset list, showing only assets the user c
 
 Since crates 0.9.64 an SSH asset can be reached by a native SFTP
 client. The feature is described in
-[Vauban_SFTP_Architecture_EN(1.0).md](Vauban_SFTP_Architecture_EN(1.0).md);
+[Vauban_SFTP_Architecture_EN(1.1).md](Vauban_SFTP_Architecture_EN(1.1).md);
 this section covers what it adds to authorization.
 
 **A protocol of its own.** `sftp` is a value of the protocol list of
@@ -2355,7 +2355,7 @@ Authorization is enforced at multiple layers:
 
 1. **Web middleware**: RBAC check via `AccessIpcClient::check_permission()` before handler execution
 2. **Web handler**: Instance-level access check via `AccessIpcClient::check_access()` before session creation
-3. **Proxy service**: Independent re-check via the shared `shared::access_guard` module — `AccessGuard::authorize()` issues `AccessRequest::CheckAccessByUuid` directly to `vauban-access` from inside a `tokio::spawn` body with a 10-second hard timeout, fails closed on every non-Granted variant (Denied / Timeout / BackendError), and runs in **every** proxy (`vauban-proxy-ssh`, `vauban-proxy-rdp`, `vauban-proxy-iacs`, future VNC). A compromised `vauban-web` therefore cannot grant sessions that the authoritative `vauban-access` would deny. Full module documentation: [Vauban_AccessGuard_Architecture_EN(1.0).md](Vauban_AccessGuard_Architecture_EN(1.0).md).
+3. **Proxy service**: Independent re-check via the shared `shared::access_guard` module — `AccessGuard::authorize()` issues `AccessRequest::CheckAccessByUuid` directly to `vauban-access` from inside a `tokio::spawn` body with a 10-second hard timeout, fails closed on every non-Granted variant (Denied / Timeout / BackendError), and runs in **every** proxy (`vauban-proxy-ssh`, `vauban-proxy-rdp`, `vauban-proxy-iacs`, future VNC). A compromised `vauban-web` therefore cannot grant sessions that the authoritative `vauban-access` would deny. Full module documentation: [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md).
 4. **Database**: Row-level constraints (UNIQUE, FK, NOT NULL) prevent invalid data, plus issue-specific structural invariants such as `auth_sessions` per-device uniqueness (§7.6) and the asset irreversible-delete contract — partial unique index, CHECK constraint, BEFORE UPDATE trigger (§7.7)
 
 ### 12.3 Fail-Closed Behavior
@@ -2678,7 +2678,7 @@ The threat catalog drives the design. Each threat is mapped to the layer that ca
 | T6 | A rejection is "silent" — no audit footprint, leaving operators unable to count or grep rejections. | Reject decisions go through the same code path and write the same shape of row, with `decision='reject'` and an optional `decision_reason`. |
 | T7 | After a rejection, the session is silently transitioned back to `approved` by an attacker. | The handler refuses any `RecordApprovalDecision` whose target session is not `pending`; the response is `ApprovalDenied{SessionNotPending}`. |
 | T8 | A user is hard-deleted to erase their audit footprint. | `users.id` references in `approval_audit_log` use `ON DELETE SET NULL`, but the append-only trigger blocks the cascaded `UPDATE`. The hard delete therefore fails as long as any audit row references the user. Soft-delete is the supported path; the snapshot username keeps the row readable. |
-| T9 | An API-key-only path bypasses the human approval flow. | The session-token gate (see [AccessGuard](Vauban_AccessGuard_Architecture_EN(1.0).md)) requires a fresh token signed by `vauban-access`; only the IPC code path that runs `evaluate_eligibility` can issue it. |
+| T9 | An API-key-only path bypasses the human approval flow. | The session-token gate (see [AccessGuard](Vauban_AccessGuard_Architecture_EN(1.1).md)) requires a fresh token signed by `vauban-access`; only the IPC code path that runs `evaluate_eligibility` can issue it. |
 
 #### 15.9.2 Schema
 
@@ -2952,7 +2952,7 @@ column is canonicalised.
 This flow now includes the **defense-in-depth RBAC re-check** performed
 by `vauban-proxy-ssh` against `vauban-access` via the shared
 `shared::access_guard` module (see
-[Vauban_AccessGuard_Architecture_EN(1.0).md](Vauban_AccessGuard_Architecture_EN(1.0).md)
+[Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md)
 for the API, threat model, and tests). The re-check is independent of
 the UI-side gate — a verdict from `vauban-web` is necessary but not
 sufficient for the proxy to open the upstream session.
@@ -3018,7 +3018,7 @@ sequenceDiagram
 > `SshSessionOpened` -> `RdpSessionOpened`, and `protocol = "ssh"` ->
 > `protocol = "rdp"`. The `shared::access_guard` module is
 > protocol-agnostic by design — see
-> [Vauban_AccessGuard_Architecture_EN(1.0).md §9](Vauban_AccessGuard_Architecture_EN(1.0).md)
+> [Vauban_AccessGuard_Architecture_EN(1.1).md §9](Vauban_AccessGuard_Architecture_EN(1.1).md)
 > for the cookbook to wire any future proxy (VNC, Modbus, OPC-UA, ...).
 
 ---

@@ -212,7 +212,7 @@ broker_timeout_secs = 30
 # SFTP listener for native clients. On in development, so that the
 # SFTP protocol of access rules, the SFTP buttons and the listener can
 # be tried locally.
-# Architecture: docs/technical/Vauban_SFTP_Architecture_EN(1.0).md
+# Architecture: docs/technical/Vauban_SFTP_Architecture_EN(1.1).md
 [ssh.sftp]
 enabled = true
 # Address the listener binds, "ip:port". Bound by the supervisor before

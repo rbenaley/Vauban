@@ -18,7 +18,7 @@
 //! proves that the decision was taken, for this exact request.
 //!
 //! Who holds what (see
-//! `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md`):
+//! `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md`):
 //!
 //! - The supervisor draws one hybrid key pair at start (Ed25519 and
 //!   ML-DSA-65, [`crate::hybrid_sig`]) and keeps it in memory.

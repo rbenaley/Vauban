@@ -801,7 +801,7 @@ fn run_supervisor() -> Result<()> {
     // gets the verifying key, with which nothing can be signed; the
     // supervisor verifies with it before it resolves or connects.
     // Neither is ever set in the supervisor's own environment. See
-    // `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+    // `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
     SESSION_TOKEN_KEYS
         .set(
             SessionTokenKeys::generate()

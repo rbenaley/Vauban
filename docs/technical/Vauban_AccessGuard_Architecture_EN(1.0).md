@@ -1,5 +1,9 @@
 # Vauban AccessGuard Architecture
 
+> **Superseded.** This document is retained for archaeology. The current
+> revision is
+> [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md).
+
 **Version:** 1.0  
 **Date:** 21 April 2026  
 **Author:** Richard Ben Aleya

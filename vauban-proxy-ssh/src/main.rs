@@ -1053,7 +1053,7 @@ async fn handle_web_message(
             // vauban-web cannot piggy-back another user's session here
             // because the (user, asset) tuple inside the MAC won't match
             // the SshSessionOpen fields. Fail-closed deny on any error.
-            // See docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md §3.
+            // See docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md §3.
             if !session_token_gate::verify_proxy(
                 &session_token,
                 &user_id,

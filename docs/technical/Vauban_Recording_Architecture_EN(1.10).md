@@ -14,7 +14,7 @@ descriptor, with a BLAKE3 content hash of each file transferred in
 one contiguous pass. `vauban-audit` writes the seal from
 `SftpRecordingEnd`. A journal that cannot be written stops the
 transfer. Crate version **0.9.64**. See §4.5, §6 and
-[Vauban_SFTP_Architecture_EN(1.0).md](Vauban_SFTP_Architecture_EN(1.0).md).
+[Vauban_SFTP_Architecture_EN(1.1).md](Vauban_SFTP_Architecture_EN(1.1).md).
 
 **Changes in 1.9 (since 1.8):** SSH/RDP recording media is **proxy-owned** via
 supervisor `RecordingFileRequest` SCM_RIGHTS FDs (`shared::recording_fd`).
@@ -478,7 +478,7 @@ under a burst. IACS is unchanged: it keeps its stronger per-batch
 ### 4.5 SFTP Journal (`sftp-jsonl-v1`)
 
 An SFTP session of a native client (see
-[Vauban_SFTP_Architecture_EN(1.0).md](Vauban_SFTP_Architecture_EN(1.0).md))
+[Vauban_SFTP_Architecture_EN(1.1).md](Vauban_SFTP_Architecture_EN(1.1).md))
 has no terminal to replay. Its recording is a journal:
 `{storage_path}/YYYY/MM/{session_uuid}/session.sftp.jsonl`.
 

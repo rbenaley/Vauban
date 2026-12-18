@@ -66,7 +66,7 @@ pub struct SshSessionOpenRequest {
     /// `AccessGuard::authorize`. The token binds
     /// `(user_uuid, asset_uuid, "ssh", session_id)` so a compromised
     /// vauban-web cannot piggy-back another user's session here.
-    /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+    /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
     pub session_token: Vec<u8>,
 }
 

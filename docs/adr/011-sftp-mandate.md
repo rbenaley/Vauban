@@ -1,10 +1,10 @@
 # ADR 011: SFTP access is carried by a short-lived bearer mandate
 
-**Status:** Accepted  
+**Status:** Accepted (amended 2026-12-18)  
 **Date:** 2026-11-29  
 **Crate:** 0.9.64  
 **Related:**
-[SFTP Architecture 1.0](../technical/Vauban_SFTP_Architecture_EN(1.0).md),
+[SFTP Architecture 1.1](../technical/Vauban_SFTP_Architecture_EN(1.1).md),
 [IAM Architecture 1.2](../technical/Vauban_IAM_Architecture_EN(1.2).md),
 [ADR 001](001-recording-durability-per-protocol.md)
 
@@ -72,9 +72,13 @@ credential and without storing a Vauban password in it.
 
 A compromised `vauban-proxy-ssh` is outside this table. It sees the
 secrets presented to it and the credentials of the assets reached
-through it, and it holds the symmetric key of the session token
-it presents to the broker, so it could fabricate one. This residue predates SFTP and applies to terminal
-sessions as well. Signed session tokens are a separate piece of work.
+through it.
+
+**Amended 2026-12-18 (crates 0.9.65).** As accepted, this ADR also
+said that the proxy held the symmetric key of the session token it
+presents to the broker, and could fabricate one. That is no longer
+true: the token is signed by `vauban-access` and the proxy holds a
+verifying key only. See [ADR 013](013-signed-session-tokens.md).
 
 ## Consequences
 

@@ -220,7 +220,7 @@ max_connections_per_user = 30
 # asset and every request is written to the session journal.
 #
 # Off by default: nothing is bound and no host key is created.
-# Architecture: docs/technical/Vauban_SFTP_Architecture_EN(1.0).md
+# Architecture: docs/technical/Vauban_SFTP_Architecture_EN(1.1).md
 
 [ssh.sftp]
 enabled = false

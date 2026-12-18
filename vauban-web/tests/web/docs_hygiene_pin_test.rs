@@ -65,6 +65,15 @@ fn superseded_banners_on_archaeology_docs() {
             "1.4",
         ),
         (
+            "docs/technical/Vauban_Privsep_Architecture_EN(1.4).md",
+            "1.5",
+        ),
+        (
+            "docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md",
+            "1.1",
+        ),
+        ("docs/technical/Vauban_SFTP_Architecture_EN(1.0).md", "1.1"),
+        (
             "docs/technical/Vauban_Recording_Architecture_EN(1.9).md",
             "1.10",
         ),
@@ -127,25 +136,31 @@ fn readme_technical_links_resolve() {
     assert!(
         links
             .iter()
-            .any(|l| l == "docs/technical/Vauban_SFTP_Architecture_EN(1.0).md"),
+            .any(|l| l == "docs/technical/Vauban_SFTP_Architecture_EN(1.1).md"),
         "README lists the SFTP architecture document"
     );
 }
 
 /// The README points at the current revision of the documents that
-/// were bumped for SFTP, not at a superseded one.
+/// were bumped for SFTP and for signed session tokens, not at a
+/// superseded one.
 #[test]
 fn readme_links_current_revisions_of_bumped_documents() {
     let readme = std::fs::read_to_string(workspace_root().join("README.md")).expect("README");
     for current in [
-        "Vauban_Privsep_Architecture_EN(1.4).md",
+        "Vauban_Privsep_Architecture_EN(1.5).md",
         "Vauban_Recording_Architecture_EN(1.10).md",
         "Vauban_IAM_Architecture_EN(1.2).md",
+        "Vauban_AccessGuard_Architecture_EN(1.1).md",
+        "Vauban_SFTP_Architecture_EN(1.1).md",
     ] {
         assert!(readme.contains(current), "README must link {current}");
     }
     for superseded in [
         "Vauban_Privsep_Architecture_EN(1.3).md",
+        "Vauban_Privsep_Architecture_EN(1.4).md",
+        "Vauban_AccessGuard_Architecture_EN(1.0).md",
+        "Vauban_SFTP_Architecture_EN(1.0).md",
         "Vauban_Recording_Architecture_EN(1.9).md",
         "Vauban_IAM_Architecture_EN(1.1).md",
     ] {
@@ -161,12 +176,12 @@ fn readme_links_current_revisions_of_bumped_documents() {
 #[test]
 fn sftp_documents_are_linked_together() {
     let root = workspace_root();
-    let architecture = "Vauban_SFTP_Architecture_EN(1.0).md";
+    let architecture = "Vauban_SFTP_Architecture_EN(1.1).md";
     for rel in [
         "docs/runbooks/sftp_mandate_smoke_test.md",
         "docs/adr/011-sftp-mandate.md",
         "docs/user/Vauban_SFTP_User_Guide_EN.md",
-        "docs/technical/Vauban_Privsep_Architecture_EN(1.4).md",
+        "docs/technical/Vauban_Privsep_Architecture_EN(1.5).md",
         "docs/technical/Vauban_Recording_Architecture_EN(1.10).md",
         "docs/technical/Vauban_IAM_Architecture_EN(1.2).md",
         "config/vauban.conf",
@@ -182,10 +197,10 @@ fn sftp_documents_are_linked_together() {
     let dir = root.join("docs/technical");
     let body = std::fs::read_to_string(dir.join(architecture)).expect("architecture");
     for target in [
-        "Vauban_Privsep_Architecture_EN(1.4).md",
+        "Vauban_Privsep_Architecture_EN(1.5).md",
         "Vauban_Recording_Architecture_EN(1.10).md",
         "Vauban_IAM_Architecture_EN(1.2).md",
-        "Vauban_AccessGuard_Architecture_EN(1.0).md",
+        "Vauban_AccessGuard_Architecture_EN(1.1).md",
         "../adr/011-sftp-mandate.md",
         "../runbooks/sftp_mandate_smoke_test.md",
         "../user/Vauban_SFTP_User_Guide_EN.md",
@@ -232,7 +247,7 @@ fn sftp_architecture_names_only_existing_tests() {
     }
     let mut checked = 0;
     for rel in [
-        "docs/technical/Vauban_SFTP_Architecture_EN(1.0).md",
+        "docs/technical/Vauban_SFTP_Architecture_EN(1.1).md",
         "docs/adr/011-sftp-mandate.md",
     ] {
         let body = std::fs::read_to_string(root.join(rel)).expect("document");

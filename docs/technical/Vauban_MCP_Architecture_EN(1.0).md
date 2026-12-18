@@ -82,7 +82,7 @@ enforcement point. It:
 
 - [Vauban_Privsep_Architecture_EN(1.3).md](Vauban_Privsep_Architecture_EN(1.3).md) -- processes, pipes, sandbox, brokered TCP
 - [Vauban_Recording_Architecture_EN(1.9).md](Vauban_Recording_Architecture_EN(1.9).md) -- recording FD lease, durability, MCP JSONL (§13)
-- [Vauban_AccessGuard_Architecture_EN(1.0).md](Vauban_AccessGuard_Architecture_EN(1.0).md) -- the proxy-side RBAC re-check and anti-replay
+- [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md) -- the proxy-side RBAC re-check and anti-replay
 - [Vauban_IAM_Architecture_EN(1.1).md](Vauban_IAM_Architecture_EN(1.1).md) -- Casbin, access rules, API keys
 - [Vauban_ACME_TLS_Architecture_EN(1.0).md](Vauban_ACME_TLS_Architecture_EN(1.0).md) -- the single public certificate hop 2 rides on
 - [ADR 009 -- No MCP OAuth for now](../adr/009-mcp-no-oauth-for-now.md)

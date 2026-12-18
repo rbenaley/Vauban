@@ -22,7 +22,7 @@
 //!    BEFORE the existing `AccessGuard::authorize` round-trip; failure
 //!    collapses to a fail-closed deny.
 //!
-//! See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §6.
+//! See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §6.
 
 use super::replay_cache::ReplayCache;
 use super::{SessionToken, TokenVerifyingKey, Verifier};
