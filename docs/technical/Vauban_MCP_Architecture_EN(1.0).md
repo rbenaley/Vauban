@@ -892,7 +892,11 @@ then acknowledged (if the audit does not confirm it, it is not
 acknowledged and the proxy sends it again). The first comparison that succeeds
 serves the tools again (`mcp_server_verified`). JSONL records
 `mcp_server_signal` (when a signal starts or plans a comparison) and
-`mcp_server_compared`.
+`mcp_server_compared`. A comparison's outcome (`mcp_server_compared`,
+`mcp_server_verified`, and the `retry` signal when it is planned again)
+is written to the JSONL of every visit it compared, not only the visit
+it read through: each visit's recording shows when its server was
+checked.
 
 With identity forwarding a server may list tools per caller, so a
 comparison reads one list per caller (one at a time, under the same
@@ -1917,6 +1921,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Every visit of the server records its comparison: a visit opened while another (read first) is open shows `retry` and `mcp_server_compared` in its own JSONL | `vauban-proxy-mcp/src/mcp_watch_tests.rs` (`every_compared_visit_records_the_comparison`) |
 | A visit whose connection never answers does not fail the comparison: the next visit is read, the server is compared, nothing is retried | `vauban-proxy-mcp/src/mcp_watch_tests.rs` (`a_visit_that_never_answers_does_not_fail_the_comparison`) |
 | Protocol version: an agent asking `2025-06-18` or `1999-01-01` is offered `2025-03-26` and the visit calls tools; a version Vauban speaks reaches the server unchanged; what is no version closes the visit before the server hears anything; a server answering another version closes the visit; a server naming none is taken at what Vauban asked | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` (`an_agent_asking_another_protocol_version_is_offered_the_latest`, `a_protocol_version_vauban_speaks_reaches_the_server_unchanged`, `attack_a_protocol_version_that_is_no_version_ends_the_session`, `attack_a_server_answering_another_protocol_version_ends_the_visit`, `a_server_naming_no_version_is_taken_at_what_vauban_asked`) |
 | Security fixes, HITL decide, Seal | `vauban-proxy-mcp/src/mcp_fix_e2e_tests.rs` |

@@ -2433,3 +2433,41 @@ async fn a_list_answer_without_a_tools_array_fails_the_comparison() {
         "nothing quarantined"
     );
 }
+
+/// Every visit of the server records its comparison, not only the visit
+/// read through: a visit opened while another (read first) is open still
+/// shows its server compared, and a comparison planned again shows `retry`
+/// in each.
+#[tokio::test]
+async fn every_compared_visit_records_the_comparison() {
+    let mut mode = Mode::default();
+    mode.raw_replies.insert(
+        "tools/list".into(),
+        json!({"jsonrpc": "2.0", "id": "vauban-compare-0", "result": {"tools": 5}}),
+    );
+    let e = approved_session(mode, None).await;
+    // Read first (ids are read in order).
+    second_visit(&e, "0-read-first", "vbw_first").await;
+    compare_now(&e).await;
+    for sid in ["0-read-first", e.sid.as_str()] {
+        crate::test_support::wait_until("retry in each visit", || {
+            jsonl_of(&e, sid)
+                .iter()
+                .any(|v| v["event"] == "mcp_server_signal" && v["signal"] == "retry")
+        })
+        .await;
+    }
+    e.up.set_mode(|m| m.raw_replies.clear());
+    compare_now(&e).await;
+    for sid in ["0-read-first", e.sid.as_str()] {
+        let events = jsonl_of(&e, sid);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|v| v["event"] == "mcp_server_compared")
+                .count(),
+            1,
+            "{sid}: {events:?}"
+        );
+    }
+}
