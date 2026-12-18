@@ -250,6 +250,47 @@ mod tests {
         );
     }
 
+    /// The MCP block offers an optional upstream secret with the opaque
+    /// name the @submit handler swaps, the hint, and never a value (a draft
+    /// re-render carries no secret).
+    #[test]
+    fn create_form_offers_the_mcp_upstream_secret() {
+        let mut form = create_test_form();
+        form.asset_type = "mcp".to_string();
+        form.ssh_password = Some("DRAFT-SECRET".to_string());
+        let html = AssetCreateTemplate {
+            title: "New Asset".to_string(),
+            user: None,
+            vauban: create_test_vauban_config(),
+            messages: Vec::new(),
+            language_code: "en".to_string(),
+            sidebar_content: None,
+            header_user: None,
+            form,
+            csrf_token: "test".to_string(),
+            asset_types: vec![("mcp".to_string(), "MCP".to_string())],
+            ntlm_denied: false,
+            remote_guard_outbound_identity_allowed: false,
+        }
+        .render()
+        .expect("render should succeed");
+        assert!(html.contains(
+            r#"<input type="text" name="vbn_upstream_secret" id="vbn_upstream_secret"
+                       data-real-name="mcp_upstream_secret"
+                       data-mcp-only"#
+        ));
+        let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "Optional. Sent to the MCP server as <code>Authorization: Bearer &hellip;</code> \
+             on every call, tool discovery included. Stored sealed for this asset; never shown again."
+        ));
+        assert!(
+            html.contains("$el.querySelectorAll('[data-mcp-only]')"),
+            "a non-MCP submit disables the field"
+        );
+        assert!(!html.contains("DRAFT-SECRET"), "never a value");
+    }
+
     #[test]
     fn test_asset_create_default_port_is_ssh() {
         let form = create_test_form();

@@ -2280,3 +2280,586 @@ async fn discover_without_proxy_shows_the_constant_message() {
 
     test_db::cleanup(&mut conn).await;
 }
+
+// ======================================================= upstream secret
+//
+// An MCP server that refuses any call without a shared secret in
+// `Authorization` is given that secret on the asset forms ("Upstream
+// secret"). It is stored as `connection_config.password`, sealed for the
+// asset in `mcp_credentials`, never shown again, and shipped to the proxy
+// only as that ciphertext (`credential_blob`) on every open and discovery.
+
+/// The envelope [`fake_vault`] answers for `plaintext`.
+fn fake_envelope(plaintext: &str) -> String {
+    format!("v1:{}", blake3::hash(plaintext.as_bytes()).to_hex())
+}
+
+/// The `(verb, domain, asset)` seals asked for `mcp_credentials`.
+fn credential_seals(seen: &SealRequests) -> Vec<(&'static str, String, String)> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, domain, _)| domain == "mcp_credentials")
+        .cloned()
+        .collect()
+}
+
+/// POST the create form for an MCP asset with `extra` fields; returns the
+/// response and the hostname used.
+async fn post_mcp_create(
+    server: &TestServer,
+    app: &TestApp,
+    user: &TestUser,
+    extra: &[(&str, &str)],
+) -> (TestResponse, String) {
+    let csrf = app.generate_csrf_token();
+    let hostname = format!("{}.mcp.test", unique_name("secret"));
+    let name = unique_name("mcp-secret");
+    let mut form = vec![
+        ("csrf_token", csrf.as_str()),
+        ("name", name.as_str()),
+        ("hostname", hostname.as_str()),
+        ("port", "19003"),
+        ("asset_type", "mcp"),
+        ("status", "online"),
+        ("mcp_tls_spki", PIN),
+    ];
+    form.extend_from_slice(extra);
+    let resp = server
+        .post("/assets/manage/new")
+        .add_header(COOKIE, cookie(user, &csrf))
+        .form(&form)
+        .await;
+    (resp, hostname)
+}
+
+/// The created asset `(id, uuid, name)` of `hostname`.
+async fn created(
+    conn: &mut diesel_async::AsyncPgConnection,
+    hostname: &str,
+) -> (i32, Uuid, String) {
+    assets::table
+        .filter(assets::hostname.eq(hostname))
+        .select((assets::id, assets::uuid, assets::name))
+        .first(conn)
+        .await
+        .unwrap()
+}
+
+/// POST the edit form of an MCP asset with `extra` fields, the CSRF pair
+/// given by `csrf_cookie` / `csrf_form`.
+#[allow(clippy::too_many_arguments)]
+async fn post_mcp_edit(
+    server: &TestServer,
+    user: &TestUser,
+    uuid: Uuid,
+    name: &str,
+    hostname: &str,
+    csrf_cookie: &str,
+    csrf_form: &str,
+    extra: &[(&str, &str)],
+) -> TestResponse {
+    let mut form = vec![
+        ("csrf_token", csrf_form),
+        ("name", name),
+        ("hostname", hostname),
+        ("port", "19003"),
+        ("status", "online"),
+    ];
+    form.extend_from_slice(extra);
+    server
+        .post(&format!("/assets/manage/{uuid}/edit"))
+        .add_header(COOKIE, cookie(user, csrf_cookie))
+        .form(&form)
+        .await
+}
+
+/// Given an admin and a vault, when an MCP asset is created with an
+/// upstream secret, then its `password` is the envelope sealed for that
+/// asset in `mcp_credentials` (the generic Secret field is ignored), and
+/// neither the secret nor its ciphertext reaches a page or the API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn an_upstream_secret_set_on_create_is_sealed_for_the_asset_and_never_shown() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("sec_create")).await;
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    let (vault, seen) = recording_fake_vault();
+    state.vault_client = Some(vault);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+
+    let (resp, hostname) = post_mcp_create(
+        &server,
+        app,
+        &admin,
+        &[
+            ("mcp_upstream_secret", "sk-crm-create"),
+            ("ssh_password", "typed-in-the-ssh-field"),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(resp.status_code().as_u16(), 302 | 303),
+        "{}",
+        crate::common::flash_of(&resp)
+    );
+    let (id, uuid, _) = created(&mut conn, &hostname).await;
+    assert_eq!(
+        credential_seals(&seen),
+        vec![(
+            "VaultEncryptBound",
+            "mcp_credentials".to_string(),
+            uuid.to_string()
+        )],
+        "one seal, bound to this asset"
+    );
+    let cfg = stored_config(&mut conn, id).await;
+    let sealed = fake_envelope("sk-crm-create");
+    assert_eq!(cfg["password"].as_str(), Some(sealed.as_str()));
+    assert!(shared::vault_envelope::is_vault_envelope(&sealed));
+    let raw = cfg.to_string();
+    assert!(!raw.contains("sk-crm-create"), "never in clear: {raw}");
+    assert!(!raw.contains("typed-in-the-ssh-field"), "{raw}");
+
+    for page in [
+        format!("/assets/manage/{uuid}/edit"),
+        format!("/assets/manage/{uuid}"),
+        "/assets/manage".to_string(),
+    ] {
+        let body = server
+            .get(&page)
+            .add_header(COOKIE, format!("access_token={}", admin.token))
+            .await
+            .text();
+        assert!(!body.contains("sk-crm-create"), "{page} shows the secret");
+        assert!(!body.contains(&sealed), "{page} shows the ciphertext");
+    }
+    let edit = server
+        .get(&format!("/assets/manage/{uuid}/edit"))
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await
+        .text();
+    assert!(edit.contains("Leave blank to keep current secret"));
+    let api = server
+        .get("/api/v1/assets")
+        .add_header(AUTHORIZATION, app.auth_header(&admin.token))
+        .await
+        .text();
+    assert!(!api.contains(&sealed), "the API shows the ciphertext");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Given an asset with an upstream secret, when the edit form is saved
+/// with the field blank the secret is kept (nothing re-sealed); with a new
+/// value it is replaced, sealed for the asset; ticking "Remove upstream
+/// secret" with a new value is refused; ticking it alone removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn an_upstream_secret_edit_blank_keeps_new_replaces_remove_drops() {
+    use vauban_web::handlers::web::MCP_UPSTREAM_SECRET_REMOVE_AND_SET;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("sec_edit")).await;
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    let (vault, seen) = recording_fake_vault();
+    state.vault_client = Some(vault);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let (_, hostname) =
+        post_mcp_create(&server, app, &admin, &[("mcp_upstream_secret", "sk-first")]).await;
+    let (id, uuid, name) = created(&mut conn, &hostname).await;
+    let password = |cfg: &Value| cfg["password"].as_str().map(str::to_string);
+
+    // Blank (absent, empty, spaces): kept, nothing sealed again.
+    seen.lock().unwrap().clear();
+    for extra in [
+        vec![],
+        vec![("vbn_upstream_secret", "")],
+        vec![("vbn_upstream_secret", "   ")],
+    ] {
+        let csrf = app.generate_csrf_token();
+        let resp = post_mcp_edit(
+            &server, &admin, uuid, &name, &hostname, &csrf, &csrf, &extra,
+        )
+        .await;
+        assert!(matches!(resp.status_code().as_u16(), 302 | 303));
+        assert_eq!(
+            password(&stored_config(&mut conn, id).await),
+            Some(fake_envelope("sk-first")),
+            "{extra:?}"
+        );
+    }
+    assert!(
+        credential_seals(&seen).is_empty(),
+        "a blank field seals nothing"
+    );
+
+    // A new value replaces it, sealed for this asset.
+    let csrf = app.generate_csrf_token();
+    post_mcp_edit(
+        &server,
+        &admin,
+        uuid,
+        &name,
+        &hostname,
+        &csrf,
+        &csrf,
+        &[("vbn_upstream_secret", "sk-rotated")],
+    )
+    .await;
+    assert_eq!(
+        password(&stored_config(&mut conn, id).await),
+        Some(fake_envelope("sk-rotated"))
+    );
+    assert_eq!(
+        credential_seals(&seen),
+        vec![(
+            "VaultEncryptBound",
+            "mcp_credentials".to_string(),
+            uuid.to_string()
+        )]
+    );
+
+    // Remove ticked with a new value: refused, nothing changes.
+    let csrf = app.generate_csrf_token();
+    let resp = post_mcp_edit(
+        &server,
+        &admin,
+        uuid,
+        &name,
+        &hostname,
+        &csrf,
+        &csrf,
+        &[
+            ("vbn_upstream_secret", "sk-third"),
+            ("mcp_upstream_secret_remove", "on"),
+        ],
+    )
+    .await;
+    assert!(
+        crate::common::flash_of(&resp).contains(MCP_UPSTREAM_SECRET_REMOVE_AND_SET),
+        "{}",
+        crate::common::flash_of(&resp)
+    );
+    assert_eq!(
+        password(&stored_config(&mut conn, id).await),
+        Some(fake_envelope("sk-rotated"))
+    );
+
+    // Remove alone: gone, the rest of the row kept.
+    let csrf = app.generate_csrf_token();
+    post_mcp_edit(
+        &server,
+        &admin,
+        uuid,
+        &name,
+        &hostname,
+        &csrf,
+        &csrf,
+        &[("mcp_upstream_secret_remove", "on")],
+    )
+    .await;
+    let cfg = stored_config(&mut conn, id).await;
+    assert!(cfg.get("password").is_none(), "{cfg}");
+    assert_eq!(cfg["mcp_upstream_tls_spki"], PIN);
+    let edit = server
+        .get(&format!("/assets/manage/{uuid}/edit"))
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await
+        .text();
+    assert!(!edit.contains("Remove upstream secret"));
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Given an asset whose upstream secret was set on the form, a Discover
+/// and a visit open both hand the proxy the stored ciphertext as
+/// `credential_blob`, byte for byte (the proxy opens it for this asset and
+/// sends `Authorization: Bearer <secret>` upstream).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn discovery_and_a_visit_open_send_the_sealed_upstream_secret() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("sec_ship")).await;
+    let listing = json!({"result": {"tools": [
+        {"name": "echo", "description": "a tool", "inputSchema": {"type": "object"}}
+    ]}})
+    .to_string();
+    let proxy = MockProxy::spawn_listing(&listing);
+
+    // The admin forms and Discover.
+    let mut admin_state = proxy.state(app);
+    admin_state.vault_client = Some(fake_vault());
+    admin_state.supervisor = Some(supervisor_that_connects());
+    admin_state.access_client =
+        access_with_diagnostic_token(app.config.database.url.expose_secret());
+    let admin_server = TestServer::new(build_test_router(admin_state)).unwrap();
+    let (_, hostname) = post_mcp_create(
+        &admin_server,
+        app,
+        &admin,
+        &[("mcp_upstream_secret", "sk-crm-ship")],
+    )
+    .await;
+    let (id, uuid, _) = created(&mut conn, &hostname).await;
+    let sealed = fake_envelope("sk-crm-ship");
+    let csrf = app.generate_csrf_token();
+    let resp = admin_server
+        .post(&format!("/assets/manage/{uuid}/discover-mcp-tools"))
+        .add_header(COOKIE, cookie(&admin, &csrf))
+        .form(&[("csrf_token", csrf.as_str())])
+        .await;
+    assert!(
+        crate::common::flash_of(&resp).contains("Discovery found 1 tool(s)"),
+        "{}",
+        crate::common::flash_of(&resp)
+    );
+    let discovered: Vec<Vec<u8>> = proxy
+        .received()
+        .await
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::McpDiscover {
+                credential_blob, ..
+            } => Some(credential_blob),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(discovered, vec![sealed.as_bytes().to_vec()]);
+
+    // A visit: approve the tool and grant it, then open.
+    let mut cfg = stored_config(&mut conn, id).await;
+    let approved = catalogue(&["echo"]);
+    cfg["allowed_tools"] = approved["allowed_tools"].clone();
+    cfg["mcp_tool_catalog"] = approved["mcp_tool_catalog"].clone();
+    diesel::update(assets::table.filter(assets::id.eq(id)))
+        .set(assets::connection_config.eq(&cfg))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let asset: Asset = assets::table
+        .filter(assets::id.eq(id))
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("sec_visit")).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let resp = hop1(
+        &server,
+        app,
+        &user,
+        json!({"asset_id": uuid, "justification": GOOD_JUSTIFICATION}),
+    )
+    .await;
+    assert_eq!(resp.status_code().as_u16(), 200, "{}", resp.text());
+    let opened: Vec<Vec<u8>> = proxy
+        .received()
+        .await
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::McpSessionOpen {
+                credential_blob, ..
+            } => Some(credential_blob),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened, vec![sealed.as_bytes().to_vec()]);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: a user without asset management, or a post without a valid
+/// CSRF token, cannot set or replace an upstream secret; a secret that
+/// would inject a header line is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_non_admin_or_csrf_less_post_cannot_set_the_upstream_secret() {
+    use vauban_web::handlers::web::MCP_UPSTREAM_SECRET_CONTROL_CHARS;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("sec_atk_a")).await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("sec_atk_u")).await;
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    let (vault, seen) = recording_fake_vault();
+    state.vault_client = Some(vault);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let (_, hostname) =
+        post_mcp_create(&server, app, &admin, &[("mcp_upstream_secret", "sk-admin")]).await;
+    let (id, uuid, name) = created(&mut conn, &hostname).await;
+    seen.lock().unwrap().clear();
+
+    // A non-admin cannot create an asset carrying a secret ...
+    let (_, other_host) = post_mcp_create(
+        &server,
+        app,
+        &user,
+        &[("mcp_upstream_secret", "sk-attacker")],
+    )
+    .await;
+    let n: i64 = assets::table
+        .filter(assets::hostname.eq(&other_host))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a non-admin creates nothing");
+
+    // ... nor replace one, and neither can a CSRF-less admin post.
+    let good = app.generate_csrf_token();
+    let other = app.generate_csrf_token();
+    for (who, cookie_csrf, form_csrf) in [
+        (&user, good.as_str(), good.as_str()),
+        (&admin, good.as_str(), other.as_str()),
+        (&admin, good.as_str(), ""),
+    ] {
+        post_mcp_edit(
+            &server,
+            who,
+            uuid,
+            &name,
+            &hostname,
+            cookie_csrf,
+            form_csrf,
+            &[("vbn_upstream_secret", "sk-attacker")],
+        )
+        .await;
+        assert_eq!(
+            stored_config(&mut conn, id).await["password"].as_str(),
+            Some(fake_envelope("sk-admin").as_str())
+        );
+    }
+    assert!(credential_seals(&seen).is_empty(), "nothing was sealed");
+
+    // A line break would smuggle a header upstream: refused, on both forms.
+    let injected = "sk\r\nX-Evil: 1";
+    let csrf = app.generate_csrf_token();
+    let resp = post_mcp_edit(
+        &server,
+        &admin,
+        uuid,
+        &name,
+        &hostname,
+        &csrf,
+        &csrf,
+        &[("vbn_upstream_secret", injected)],
+    )
+    .await;
+    assert!(crate::common::flash_of(&resp).contains(MCP_UPSTREAM_SECRET_CONTROL_CHARS));
+    let (resp, host) =
+        post_mcp_create(&server, app, &admin, &[("mcp_upstream_secret", injected)]).await;
+    assert!(crate::common::flash_of(&resp).contains(MCP_UPSTREAM_SECRET_CONTROL_CHARS));
+    let n: i64 = assets::table
+        .filter(assets::hostname.eq(&host))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(
+        stored_config(&mut conn, id).await["password"].as_str(),
+        Some(fake_envelope("sk-admin").as_str())
+    );
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: a plaintext upstream secret never goes out on IPC. Without a
+/// vault the forms refuse to store one; a secret put in clear by another
+/// path (lab, SQL) stops the open and the Discover before the proxy is
+/// sent anything carrying it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_plaintext_upstream_secret_is_never_shipped_on_ipc() {
+    use vauban_web::handlers::web::MCP_UPSTREAM_SECRET_NEEDS_VAULT;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("sec_clear")).await;
+    let proxy = MockProxy::spawn_listing(r#"{"result":{"tools":[]}}"#);
+
+    // No vault: the create and the edit refuse the secret.
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let (resp, host) =
+        post_mcp_create(&server, app, &admin, &[("mcp_upstream_secret", "sk-clear")]).await;
+    assert!(
+        crate::common::flash_of(&resp).contains(MCP_UPSTREAM_SECRET_NEEDS_VAULT),
+        "{}",
+        crate::common::flash_of(&resp)
+    );
+    let n: i64 = assets::table
+        .filter(assets::hostname.eq(&host))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    let (_, host) = post_mcp_create(&server, app, &admin, &[]).await;
+    let (id, uuid, name) = created(&mut conn, &host).await;
+    let csrf = app.generate_csrf_token();
+    let resp = post_mcp_edit(
+        &server,
+        &admin,
+        uuid,
+        &name,
+        &host,
+        &csrf,
+        &csrf,
+        &[("vbn_upstream_secret", "sk-clear")],
+    )
+    .await;
+    assert!(crate::common::flash_of(&resp).contains(MCP_UPSTREAM_SECRET_NEEDS_VAULT));
+    assert!(stored_config(&mut conn, id).await.get("password").is_none());
+
+    // A secret in clear on the row: the open and the Discover stop first.
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    let mut cfg = asset.connection_config.clone();
+    cfg["password"] = json!("sk-clear");
+    diesel::update(assets::table.filter(assets::id.eq(asset.id)))
+        .set(assets::connection_config.eq(&cfg))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("sec_clear_u")).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let resp = hop1(
+        &server,
+        app,
+        &user,
+        json!({"asset_id": asset.uuid, "justification": GOOD_JUSTIFICATION}),
+    )
+    .await;
+    assert_ne!(resp.status_code().as_u16(), 200, "{}", resp.text());
+    assert!(
+        error_of(&resp).contains("must be vault-encrypted"),
+        "{}",
+        resp.text()
+    );
+    let mut admin_state = proxy.state(app);
+    admin_state.supervisor = Some(supervisor_that_connects());
+    admin_state.access_client =
+        access_with_diagnostic_token(app.config.database.url.expose_secret());
+    let admin_server = TestServer::new(build_test_router(admin_state)).unwrap();
+    let csrf = app.generate_csrf_token();
+    let r = admin_server
+        .post(&format!("/assets/manage/{}/discover-mcp-tools", asset.uuid))
+        .add_header(COOKIE, cookie(&admin, &csrf))
+        .form(&[("csrf_token", csrf.as_str())])
+        .await;
+    assert!(
+        crate::common::flash_of(&r).contains(vauban_web::handlers::web::DISCOVERY_FAILED_MESSAGE)
+    );
+    let sent = proxy.received().await;
+    assert!(
+        !sent.iter().any(|m| matches!(
+            m,
+            Message::McpSessionOpen { .. } | Message::McpDiscover { .. }
+        )),
+        "{sent:?}"
+    );
+    assert!(
+        !format!("{sent:?}").contains("sk-clear"),
+        "the plaintext reached the proxy"
+    );
+    test_db::cleanup(&mut conn).await;
+}

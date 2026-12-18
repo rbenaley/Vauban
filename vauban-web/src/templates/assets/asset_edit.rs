@@ -430,6 +430,76 @@ mod tests {
         }
     }
 
+    fn render_edit(asset: AssetEdit) -> String {
+        use askama::Template;
+        AssetEditTemplate {
+            title: "Edit Asset".to_string(),
+            user: None,
+            vauban: create_test_vauban_config(),
+            messages: Vec::new(),
+            language_code: "en".to_string(),
+            sidebar_content: None,
+            header_user: None,
+            asset,
+            iacs_asset_types: AssetType::iacs_select_options(),
+            ntlm_denied: false,
+            remote_guard_outbound_identity_allowed: false,
+        }
+        .render()
+        .unwrap()
+    }
+
+    /// An MCP asset's edit form has the upstream secret field, says
+    /// whether one is stored (the value itself is not in `AssetEdit`), and
+    /// offers to remove it only when there is one.
+    #[test]
+    fn edit_form_offers_the_mcp_upstream_secret() {
+        for stored in [true, false] {
+            let mut asset = create_test_asset_edit();
+            asset.asset_type = "mcp".to_string();
+            asset.has_password = stored;
+            let html = render_edit(asset);
+            assert!(html.contains(r#"name="vbn_upstream_secret""#));
+            assert!(html.contains("Authorization: Bearer &hellip;"));
+            assert!(html.contains("Stored sealed for this asset; never shown again."));
+            assert_eq!(
+                html.contains(
+                    r#"name="vbn_upstream_secret" id="vbn_upstream_secret"
+                       class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm"
+                       autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+                       placeholder="Leave blank to keep current secret""#
+                ),
+                stored,
+                "{stored}: placeholder"
+            );
+            assert_eq!(
+                html.contains(r#"name="mcp_upstream_secret_remove""#),
+                stored
+            );
+            assert_eq!(html.contains("Remove upstream secret"), stored);
+            assert!(
+                !html.contains(r#"name="vbn_upstream_secret" value="#),
+                "never a value"
+            );
+        }
+        // Other asset types have no such field.
+        let html = render_edit(create_test_asset_edit());
+        assert!(!html.contains("vbn_upstream_secret"));
+        assert!(!html.contains("mcp_upstream_secret_remove"));
+    }
+
+    /// The generic Secret field is hidden for MCP: an upstream secret goes
+    /// through its own field only.
+    #[test]
+    fn edit_form_hides_the_generic_secret_for_mcp() {
+        let mut asset = create_test_asset_edit();
+        asset.asset_type = "mcp".to_string();
+        let html = render_edit(asset);
+        assert!(html.contains(
+            r#"x-show="assetType !== 'mcp' && (assetType === 'rdp' || authType === 'password')""#
+        ));
+    }
+
     #[test]
     fn edit_form_keeps_the_stored_identity_forwarding() {
         use askama::Template;

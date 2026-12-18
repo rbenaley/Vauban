@@ -865,10 +865,80 @@ pub(crate) fn build_connection_config(
                 "allowed_tools".to_string(),
                 serde_json::Value::Array(Vec::new()),
             );
+            // The upstream secret (sent as `Authorization: Bearer`), in
+            // clear here and sealed for the asset in `mcp_credentials` by
+            // `encrypt_connection_config`. Key material and a domain are
+            // never kept on an MCP row.
+            if let Some(p) = password.filter(|s| !s.is_empty()) {
+                config.insert(
+                    "password".to_string(),
+                    serde_json::Value::String(p.to_string()),
+                );
+            }
         }
     }
 
     serde_json::Value::Object(config)
+}
+
+/// The `password` the connection-config builders get from an asset form.
+///
+/// An MCP asset's comes only from its own "Upstream secret" field
+/// (`mcp_upstream_secret`); the generic Secret field (`ssh_password`) is
+/// ignored, so a value typed for SSH or RDP never becomes an upstream
+/// bearer. Every other asset type ignores `mcp_upstream_secret`. Blank or
+/// spaces only is no value (on edit: keep the stored one). A control
+/// character (a line break, for example) cannot travel in an HTTP header
+/// and is refused.
+pub(crate) fn form_password<'a>(
+    asset_type: crate::models::asset::AssetType,
+    ssh_password: Option<&'a str>,
+    mcp_upstream_secret: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    if asset_type != crate::models::asset::AssetType::Mcp {
+        return Ok(ssh_password);
+    }
+    let Some(secret) = mcp_upstream_secret.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if secret.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(MCP_UPSTREAM_SECRET_CONTROL_CHARS.to_string());
+    }
+    Ok(Some(secret))
+}
+
+/// Refusal of an upstream secret that cannot be sent in a header.
+pub const MCP_UPSTREAM_SECRET_CONTROL_CHARS: &str =
+    "The upstream secret cannot contain line breaks or other control characters.";
+
+/// Refusal of an upstream secret when no vault can seal it.
+pub const MCP_UPSTREAM_SECRET_NEEDS_VAULT: &str =
+    "The upstream secret cannot be saved: the vault is not available to seal it.";
+
+/// Refusal of an edit that both types a new upstream secret and removes it.
+pub const MCP_UPSTREAM_SECRET_REMOVE_AND_SET: &str =
+    "Type a new upstream secret or remove the current one, not both.";
+
+/// The "Remove upstream secret" box of the MCP edit form (`on` when
+/// ticked): drops `password` from an MCP asset's `connection_config`.
+/// Ticked together with a new secret, the edit is refused. Ignored for
+/// every other asset type.
+pub(crate) fn apply_mcp_upstream_secret_removal(
+    config: &mut serde_json::Value,
+    asset_type: crate::models::asset::AssetType,
+    remove: Option<&str>,
+    new_secret: Option<&str>,
+) -> Result<(), String> {
+    if asset_type != crate::models::asset::AssetType::Mcp || remove.map(str::trim) != Some("on") {
+        return Ok(());
+    }
+    if new_secret.is_some() {
+        return Err(MCP_UPSTREAM_SECRET_REMOVE_AND_SET.to_string());
+    }
+    if let Some(obj) = config.as_object_mut() {
+        obj.remove("password");
+    }
+    Ok(())
 }
 
 /// Compute the new `connection_config` for an asset UPDATE, starting
@@ -1130,6 +1200,16 @@ pub(crate) fn compute_updated_connection_config(
             obj.remove("ssh_public_key");
             obj.remove("ssh_key_source");
             obj.remove("ssh_pubkey_pushed");
+
+            // The upstream secret: option A (blank keeps the stored one).
+            // A new value goes in clear and is sealed for the asset by
+            // `encrypt_connection_config`.
+            if let Some(p) = password.filter(|s| !s.is_empty()) {
+                obj.insert(
+                    "password".to_string(),
+                    serde_json::Value::String(p.to_string()),
+                );
+            }
         }
     }
 

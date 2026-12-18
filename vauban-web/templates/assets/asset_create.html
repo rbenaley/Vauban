@@ -84,6 +84,12 @@
                       el.disabled = true;
                   });
               }
+              if (!isMcp) {
+                  /* The upstream secret belongs to MCP assets only. */
+                  $el.querySelectorAll('[data-mcp-only]').forEach(function (el) {
+                      el.disabled = true;
+                  });
+              }
               $el.querySelectorAll('[data-real-name]').forEach(function (el) {
                   if (!el.disabled) { el.name = el.dataset.realName; }
               });
@@ -202,6 +208,27 @@
                        maxlength="64" placeholder="SHA256:base64-of-the-SPKI-digest">
                 <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
                     <code>SHA256:</code> + base64 of the SHA-256 of the MCP server's SubjectPublicKeyInfo. Vauban connects to the upstream in HTTPS only; sessions and tool discovery are refused until a pin is set.
+                </p>
+            </div>
+        </div>
+
+        {# Same anti-password-manager pattern as the Secret field below:
+           opaque name/id (vbn_upstream_secret), type="text" masked by
+           the text-security font, real name restored by @submit. #}
+        <div x-show="isMcp" x-cloak class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
+            <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">
+                <h3 class="text-lg font-medium leading-6 text-gray-900 dark:text-white">Upstream secret</h3>
+            </div>
+            <div class="px-4 py-5 sm:p-6">
+                <label for="vbn_upstream_secret" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Upstream secret</label>
+                <input type="text" name="vbn_upstream_secret" id="vbn_upstream_secret"
+                       data-real-name="mcp_upstream_secret"
+                       data-mcp-only
+                       class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm"
+                       autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+                       placeholder="Optional">
+                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    Optional. Sent to the MCP server as <code>Authorization: Bearer &hellip;</code> on every call, tool discovery included. Stored sealed for this asset; never shown again.
                 </p>
             </div>
         </div>
