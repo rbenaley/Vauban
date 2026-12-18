@@ -2592,6 +2592,7 @@ async fn handle_mcp(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     ingress: Option<Extension<McpIngress>>,
+    verified: Option<Extension<tunnel::TicketVerified>>,
     Json(body): Json<Value>,
 ) -> Response {
     let Some(Extension(ingress)) = ingress else {
@@ -2607,6 +2608,10 @@ async fn handle_mcp(
         Ok(s) => s,
         Err(resp) => return resp.into_response(),
     };
+    // The ticket verified: this request may renew its tunnel's activity.
+    if let Some(Extension(verified)) = &verified {
+        verified.mark();
+    }
     if sess.transport == "tunnel" && matches!(ingress, McpIngress::Direct { .. }) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -7377,6 +7382,7 @@ mod gwt_tests {
             State(state.clone()),
             bearer_headers(token),
             Some(direct_ingress()),
+            None,
             Json(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -8255,6 +8261,7 @@ mod gwt_tests {
                 tunnel_id: 1,
                 client_ip: "203.0.113.4".into(),
             })),
+            None,
             Json(body),
         )
         .await;
@@ -8565,6 +8572,7 @@ mod gwt_tests {
                 State(state.clone()),
                 bearer_headers(token),
                 Some(direct_ingress()),
+                None,
                 Json(json!({
                     "jsonrpc": "2.0",
                     "id": 1,

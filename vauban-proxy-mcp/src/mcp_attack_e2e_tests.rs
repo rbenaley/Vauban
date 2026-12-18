@@ -395,7 +395,7 @@ async fn attack_direct_post_on_tunnel_visit_or_without_ingress_is_rejected() {
     let send = |ingress: Option<Extension<crate::data_pipe::McpIngress>>| {
         let (state, headers, call) = (e.state.clone(), headers.clone(), call.clone());
         async move {
-            let resp = handle_mcp(State(state), headers, ingress, Json(call)).await;
+            let resp = handle_mcp(State(state), headers, ingress, None, Json(call)).await;
             let status = resp.status();
             let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
                 .await
@@ -429,6 +429,48 @@ async fn attack_direct_post_on_tunnel_visit_or_without_ingress_is_rejected() {
     assert_eq!(e.up.tool_calls(), 1);
 }
 
+/// Through the real `/mcp` handler on a tunnel: only a request whose
+/// ticket verified marks itself as activity; a forged or unknown ticket
+/// leaves the mark unset, so it neither renews the tunnel nor resets its
+/// refusal count.
+#[tokio::test]
+async fn attack_only_a_verified_ticket_renews_a_tunnel() {
+    let e = E2e::start_with(Mode::default(), |s| s.transport = "tunnel".into()).await;
+    let call = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}});
+    let tunnel = || {
+        Some(Extension(crate::data_pipe::McpIngress::Tunnel {
+            tunnel_id: 1,
+            client_ip: "203.0.113.4".into(),
+        }))
+    };
+    let send = |bearer: String| {
+        let (state, call) = (e.state.clone(), call.clone());
+        let verified = crate::tunnel::TicketVerified::default();
+        let mark = verified.clone();
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, bearer.parse().unwrap());
+            let resp = handle_mcp(
+                State(state),
+                headers,
+                tunnel(),
+                Some(Extension(mark)),
+                Json(call),
+            )
+            .await;
+            (resp.status(), verified.is_set())
+        }
+    };
+    for bad in ["Bearer vbw_forged", "Bearer not_a_ticket", "Basic abc"] {
+        let (st, marked) = send(bad.to_string()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{bad}");
+        assert!(!marked, "{bad}: a refused ticket is no activity");
+    }
+    let (st, marked) = send(format!("Bearer {}", e.token)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(marked, "a verified ticket is activity");
+}
+
 /// `handle_mcp` with caller-chosen headers.
 async fn post_headers(
     state: GatewayState,
@@ -446,6 +488,7 @@ async fn post_headers(
         State(state),
         map,
         Some(crate::mcp_fix_e2e_tests::direct_ingress()),
+        None,
         Json(body),
     )
     .await;

@@ -93,7 +93,14 @@ pub(crate) async fn post(state: GatewayState, token: String, body: Value) -> (St
         header::AUTHORIZATION,
         format!("Bearer {}", token).parse().unwrap(),
     );
-    let resp = handle_mcp(State(state), headers, Some(direct_ingress()), Json(body)).await;
+    let resp = handle_mcp(
+        State(state),
+        headers,
+        Some(direct_ingress()),
+        None,
+        Json(body),
+    )
+    .await;
     let status = resp.status();
     let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
     let v = if body.is_empty() {
@@ -902,6 +909,7 @@ async fn e2e_agent_cannot_forge_forwarded_identity() {
             State(e.state.clone()),
             headers,
             Some(direct_ingress()),
+            None,
             Json(call),
         )
         .await;

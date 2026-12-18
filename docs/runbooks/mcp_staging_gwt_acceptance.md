@@ -519,6 +519,39 @@ it can only be reached through Vauban. The lab server does the same with
    refused upstream as in step 1, `"bearer_ok": false`. Type
    `lab-up-secret` again and save; then reset the lab mode.
 
+## J2 -- a tunnel without a valid ticket does not stay open
+
+A client that reaches `/mcp/tunnel` without a valid `vbw_` ticket, or that
+stops reading, holds a bounded share of web and of the leaf and loses
+its tunnel quickly. Run with `RUST_LOG=debug` on `vauban-proxy-mcp`.
+
+1. Open a tunnel to a visit, then send three requests with a wrong
+   ticket (`Authorization: Bearer wrong`) on it. Pass: each gets HTTP
+   401; after the third the tunnel closes; the proxy log shows "MCP
+   tunnel ended on the leaf" with reason `unauthorized`.
+2. Open a tunnel and send one wrong-ticket request every 4 minutes.
+   Pass: the tunnel closes as `idle` 5 minutes after it opened; the
+   refused requests did not keep it open.
+3. On a fresh tunnel, send three requests with a body that is not JSON
+   (`{not json`) and a valid ticket. Pass: each gets HTTP 400 (refused
+   before the ticket is read); after the third the tunnel closes with
+   reason `unauthorized`, like three wrong tickets.
+4. On a tunnel, send headers with `content-length: 100` and one byte of
+   body, then nothing. Pass: HTTP 408 about 10 seconds later and the
+   tunnel closes; it is not held until its maximum life. A body over
+   1 MiB gets HTTP 413.
+5. On a tunnel, send one byte of a request line every 5 s. Pass: the
+   leaf closes the tunnel within the header deadline (about 10 s).
+6. Open a tunnel, send requests, then stop reading the socket while the
+   agent keeps calling. Pass: web closes it (`send_fail` or
+   `backpressure` in the web log); web and proxy memory stay flat.
+7. Open a tunnel from a browser page (`new WebSocket("wss://…/mcp/tunnel")`
+   in the developer console). Pass: the upgrade is refused with 403 and
+   no tunnel reaches the leaf.
+8. With `max_tunnels_per_ip` at 2, open tunnels from two IPv6 addresses
+   of one /64, then a third from a third address of that /64. Pass: the
+   third is refused; an address of another /64 still opens.
+
 ## W -- a retry loop cannot fill the shared WORM queue
 
 An agent that retries in a loop keeps every request in its visit's

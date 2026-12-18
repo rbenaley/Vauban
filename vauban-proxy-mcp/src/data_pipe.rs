@@ -336,6 +336,11 @@ impl DataLoopConfig {
             tunnel: TunnelTimeouts {
                 handshake: base.tunnel.handshake,
                 idle: secs("VAUBAN_MCP_TUNNEL_IDLE_SECS", base.tunnel.idle),
+                header_read: base.tunnel.header_read,
+                body_read: base.tunnel.body_read,
+                // A tunnel lives no longer than a visit may: the visit TTL
+                // the supervisor already emits.
+                max_life: secs("SESSION_TTL_SECONDS", base.tunnel.max_life),
             },
         }
     }
@@ -370,8 +375,12 @@ impl TunnelTable {
         self.slots.len()
     }
 
+    /// Live tunnels counted under `client_ip`'s bucket (an IPv6 /64).
     pub(crate) fn per_ip(&self, client_ip: &str) -> usize {
-        self.per_ip.get(client_ip).copied().unwrap_or(0)
+        self.per_ip
+            .get(&shared::ip_bucket::ip_bucket(client_ip))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// `Err(reason)` when another tunnel would exceed a cap.
@@ -387,6 +396,7 @@ impl TunnelTable {
 
     pub fn insert(&mut self, tunnel_id: u64, inbound: mpsc::Sender<Vec<u8>>, client_ip: String) {
         self.remove(tunnel_id);
+        let client_ip = shared::ip_bucket::ip_bucket(&client_ip);
         *self.per_ip.entry(client_ip.clone()).or_insert(0) += 1;
         self.slots
             .insert(tunnel_id, LeafSlot { inbound, client_ip });
@@ -432,6 +442,62 @@ impl TunnelTable {
     }
 }
 
+/// Bytes one tunnel may have queued toward web and not yet written to the
+/// pipe. Beyond that its sender waits for the writer: a tunnel whose bytes
+/// web does not take slows itself, and the leaf holds at most this much
+/// per tunnel.
+pub const TUNNEL_OUTBOUND_CREDIT_BYTES: usize = 512 * 1024;
+const _: () = assert!(MCP_PIPE_CHUNK_BYTES <= TUNNEL_OUTBOUND_CREDIT_BYTES);
+
+/// A message for the pipe writer, with the tunnel credit it holds until
+/// it is written.
+type Outgoing = (Message, Option<tokio::sync::OwnedSemaphorePermit>);
+
+/// The one queue to the pipe writer: control and data stay in order.
+#[derive(Clone)]
+struct PipeTx(mpsc::UnboundedSender<Outgoing>);
+
+impl PipeTx {
+    fn send(&self, msg: Message) -> Result<(), ()> {
+        self.0.send((msg, None)).map_err(|_| ())
+    }
+
+    fn send_credited(
+        &self,
+        msg: Message,
+        credit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<(), ()> {
+        self.0.send((msg, Some(credit))).map_err(|_| ())
+    }
+}
+
+/// Forward one tunnel's leaf bytes to web in pipe chunks, each holding
+/// its share of `credit` bytes until the writer has written it.
+async fn forward_tunnel_bytes(
+    tunnel_id: u64,
+    mut outbound: mpsc::Receiver<Vec<u8>>,
+    tx: PipeTx,
+    credit: usize,
+) -> Option<()> {
+    let credit = Arc::new(Semaphore::new(credit));
+    while let Some(data) = outbound.recv().await {
+        for piece in data.chunks(MCP_PIPE_CHUNK_BYTES) {
+            // The semaphore is never closed: an error cannot happen.
+            let permit = credit
+                .clone()
+                .acquire_many_owned(piece.len() as u32)
+                .await
+                .ok()?;
+            let msg = Message::McpTunnelData {
+                tunnel_id,
+                data: piece.to_vec(),
+            };
+            tx.send_credited(msg, permit).ok()?;
+        }
+    }
+    Some(())
+}
+
 /// Send `msg`. A message over `MAX_MESSAGE_SIZE` is dropped and
 /// reported; any other error means the pipe is gone.
 fn write_or_drop(
@@ -472,13 +538,15 @@ pub async fn data_ipc_loop(
     config: DataLoopConfig,
     mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
 ) -> ExitCode {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let (raw_tx, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+    let tx = PipeTx(raw_tx);
     let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<(u64, &'static str)>();
     let writer = Arc::new(channel);
     let reader = Arc::clone(&writer);
     let writer_closed = closed_tx.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+        // The credit a message holds is returned once it is written.
+        while let Some((msg, _credit)) = rx.recv().await {
             if let Err(e) = write_or_drop(&writer, &msg, &writer_closed) {
                 warn!(error = %e, "MCP data pipe write failed; writer stopped");
                 return;
@@ -544,23 +612,15 @@ pub async fn data_ipc_loop(
                     });
                     continue;
                 };
-                let (stream, mut ends) = crate::tunnel::PipeStream::pair();
+                let (stream, ends) = crate::tunnel::PipeStream::pair();
                 tunnels.insert(tunnel_id, ends.inbound, client_ip.clone());
                 let router = router.clone();
-                let tx_bytes = tx.clone();
-                tokio::spawn(async move {
-                    while let Some(data) = ends.outbound.recv().await {
-                        for piece in data.chunks(MCP_PIPE_CHUNK_BYTES) {
-                            let msg = Message::McpTunnelData {
-                                tunnel_id,
-                                data: piece.to_vec(),
-                            };
-                            if tx_bytes.send(msg).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                });
+                tokio::spawn(forward_tunnel_bytes(
+                    tunnel_id,
+                    ends.outbound,
+                    tx.clone(),
+                    TUNNEL_OUTBOUND_CREDIT_BYTES,
+                ));
                 let closed = closed_tx.clone();
                 let timeouts = config.tunnel;
                 tokio::spawn(async move {
@@ -624,7 +684,7 @@ pub async fn data_ipc_loop(
 async fn serve_one(
     router: axum::Router,
     relay: AssembledRelay,
-    tx: mpsc::UnboundedSender<Message>,
+    tx: PipeTx,
     relay_timeout: std::time::Duration,
 ) {
     let relay_id = relay.relay_id;
@@ -695,6 +755,140 @@ async fn serve_one(
 mod tests {
     use super::*;
     use shared::messages::SensitiveString;
+
+    fn tunnel_bytes(m: &Outgoing) -> usize {
+        match &m.0 {
+            Message::McpTunnelData { data, .. } => data.len(),
+            _ => 0,
+        }
+    }
+
+    /// A tunnel queues at most its credit toward web; the next chunk
+    /// waits until the writer has written one.
+    #[tokio::test]
+    async fn a_tunnel_waits_for_its_credit() {
+        let (raw, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+        let (out_tx, out_rx) = mpsc::channel(8);
+        tokio::spawn(forward_tunnel_bytes(7, out_rx, PipeTx(raw), 2048));
+        for _ in 0..3 {
+            out_tx.send(vec![0u8; 1024]).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first = rx.try_recv().expect("first chunk");
+        let second = rx.try_recv().expect("second chunk");
+        assert!(rx.try_recv().is_err(), "the third waits for credit");
+        drop(first);
+        let third = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("credit returned")
+            .unwrap();
+        assert_eq!(tunnel_bytes(&third), 1024);
+        assert!(matches!(
+            third.0,
+            Message::McpTunnelData { tunnel_id: 7, .. }
+        ));
+        drop(second);
+        drop(out_tx);
+    }
+
+    /// A tunnel whose pipe writer is gone stops forwarding instead of
+    /// queuing its bytes for nobody.
+    #[tokio::test]
+    async fn a_tunnel_stops_when_the_writer_is_gone() {
+        let (raw, rx) = mpsc::unbounded_channel::<Outgoing>();
+        drop(rx);
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let task = tokio::spawn(forward_tunnel_bytes(7, out_rx, PipeTx(raw), 2048));
+        out_tx.send(vec![0u8; 16]).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the forwarder ends")
+            .unwrap();
+        assert_eq!(ended, None);
+    }
+
+    /// Battle: 200 tunnels push while web reads nothing; the leaf holds at
+    /// most their credit, and they flow again once the writer writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_two_hundred_tunnels_web_does_not_read() {
+        const CREDIT: usize = 4096;
+        let (raw, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+        for id in 0..200u64 {
+            let (out_tx, out_rx) = mpsc::channel(4);
+            tokio::spawn(forward_tunnel_bytes(
+                id,
+                out_rx,
+                PipeTx(raw.clone()),
+                CREDIT,
+            ));
+            tokio::spawn(async move {
+                for _ in 0..64 {
+                    if out_tx.send(vec![1u8; 1024]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(raw);
+        let mut held = Vec::new();
+        crate::test_support::wait_until("every tunnel fills its credit", || {
+            while let Ok(m) = rx.try_recv() {
+                held.push(m);
+            }
+            held.iter().map(tunnel_bytes).sum::<usize>() >= 200 * CREDIT
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while let Ok(m) = rx.try_recv() {
+            held.push(m);
+        }
+        let queued: usize = held.iter().map(tunnel_bytes).sum();
+        assert_eq!(
+            queued,
+            200 * CREDIT,
+            "each tunnel filled its credit, no more"
+        );
+        drop(held);
+        let more = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("written chunks return credit");
+        assert!(more.is_some());
+    }
+
+    /// A tunnel lives no longer than a visit: the visit TTL the supervisor
+    /// emits, else eight hours.
+    #[test]
+    fn a_tunnel_max_life_follows_the_visit_ttl() {
+        let only_ttl =
+            DataLoopConfig::from_env(|k| (k == "SESSION_TTL_SECONDS").then(|| "3600".to_string()));
+        assert_eq!(only_ttl.tunnel.max_life, Duration::from_secs(3600));
+        let zero = DataLoopConfig::from_env(|k| (k == "SESSION_TTL_SECONDS").then(|| "0".into()));
+        assert_eq!(zero.tunnel.max_life, Duration::from_secs(28_800));
+        let none = DataLoopConfig::from_env(|_| None);
+        assert_eq!(none.tunnel.max_life, Duration::from_secs(28_800));
+        assert_eq!(none.tunnel.header_read, Duration::from_secs(10));
+        assert_eq!(none.tunnel.body_read, Duration::from_secs(10));
+    }
+
+    /// One IPv6 host owns a whole /64: its addresses share the leaf's
+    /// per-address cap; IPv4 and mapped IPv4 count as one address.
+    #[test]
+    fn ipv6_addresses_of_one_slash_64_share_the_leaf_cap() {
+        let mut table = TunnelTable::new(16, 2);
+        table.insert(1, mpsc::channel(1).0, "2001:db8:1:2::1".into());
+        table.insert(2, mpsc::channel(1).0, "2001:db8:1:2::ffff".into());
+        assert_eq!(
+            table.admit("2001:db8:1:2:abcd::9"),
+            Err("max_tunnels_per_ip")
+        );
+        assert_eq!(table.admit("2001:db8:1:3::1"), Ok(()));
+        table.insert(3, mpsc::channel(1).0, "203.0.113.4".into());
+        table.insert(4, mpsc::channel(1).0, "::ffff:203.0.113.4".into());
+        assert_eq!(table.admit("203.0.113.4"), Err("max_tunnels_per_ip"));
+        assert!(table.remove(1));
+        assert_eq!(table.admit("2001:db8:1:2::42"), Ok(()));
+        assert!(table.consistent());
+    }
 
     fn small_config() -> DataLoopConfig {
         DataLoopConfig {
@@ -1196,6 +1390,49 @@ mod tests {
         }
         let extra = closes(&peer, 1, Duration::from_millis(300)).await;
         assert!(extra.is_empty(), "no duplicate close: {extra:?}");
+    }
+
+    /// The direct relay through the real loop, on the one ordered queue
+    /// the tunnels share: a request and its body in, the router's answer
+    /// out in order; a router slower than the relay timeout is aborted.
+    #[tokio::test]
+    async fn a_relayed_request_is_answered_through_the_loop() {
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|body: axum::body::Bytes| async move {
+                if body.as_ref() == b"slow" {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                ([("mcp-session-id", "sess-1")], body)
+            }),
+        );
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        tokio::spawn(data_ipc_loop(leaf, router, small_config(), rx));
+        peer.send(&request(1, "Bearer vbw_relay", 5)).unwrap();
+        peer.send(&chunk(1, 0, true, b"hello")).unwrap();
+        peer.send(&request(2, "Bearer vbw_relay", 4)).unwrap();
+        peer.send(&chunk(2, 0, true, b"slow")).unwrap();
+        let mut got = Vec::new();
+        crate::test_support::wait_until("three answers", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            got.len() >= 3
+        })
+        .await;
+        assert!(
+            matches!(&got[0], Message::McpRelayResponse { relay_id: 1, status: 200, mcp_session_id: Some(s), body_len: 5, .. } if s == "sess-1"),
+            "{got:?}"
+        );
+        assert!(
+            matches!(&got[1], Message::McpRelayBody { relay_id: 1, seq: 0, last: true, data } if data == b"hello"),
+            "{got:?}"
+        );
+        assert!(
+            matches!(&got[2], Message::McpRelayAbort { relay_id: 2, reason } if reason == "timeout"),
+            "{got:?}"
+        );
     }
 
     fn request(id: u64, auth: &str, body_len: u32) -> Message {
