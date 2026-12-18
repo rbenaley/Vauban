@@ -35,7 +35,8 @@ PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26"]
 CALLS: DefaultDict[str, int] = defaultdict(int)
 # Every JSON-RPC method the server was asked, tools/list included (runbook S).
 METHODS: DefaultDict[str, int] = defaultdict(int)
-# The last requests as they arrived: body and X-Vauban-Identity (runbook Q, T).
+# The last requests as they arrived: body, X-Vauban-Identity and whether the
+# required bearer matched (runbook Q, T, Z).
 SEEN: list[dict[str, Any]] = []
 SEEN_MAX = 50
 ENDLESS_PAGE_SIZE = 1
@@ -285,6 +286,7 @@ LAB_MODE_DEFAULT: dict[str, Any] = {
     "endless_pages": False,  # tools/list never ends: always a nextCursor (R.2)
     "list_tasks_hidden_for": "",  # take list_tasks out of tools/list for this X-Vauban-User-Name only (U)
     "empty_answer": False,  # answer tools/call with HTTP 200 and an empty body (V)
+    "require_bearer": "",  # refuse (HTTP 401) any request without Authorization: Bearer <this> (Z)
 }
 LAB_MODE: dict[str, Any] = dict(LAB_MODE_DEFAULT)
 MARKUP_TOOL_NAME = "<div/x-data/x-init=alert(1)>"
@@ -602,8 +604,22 @@ async def handle_mcp(request: web.Request) -> web.Response:
     method = body.get("method")
     params = body.get("params") or {}
     METHODS[str(method)] += 1
-    SEEN.append({"body": body, "identity": request.headers.get("X-Vauban-Identity")})
+    # Like a server reachable only through Vauban: the shared secret is
+    # checked, never stored or echoed; /lab/seen says only if it matched.
+    required = LAB_MODE["require_bearer"]
+    bearer_ok = None
+    if required:
+        bearer_ok = request.headers.get("Authorization", "") == f"Bearer {required}"
+    SEEN.append(
+        {
+            "body": body,
+            "identity": request.headers.get("X-Vauban-Identity"),
+            "bearer_ok": bearer_ok,
+        }
+    )
     del SEEN[:-SEEN_MAX]
+    if bearer_ok is False:
+        return web.json_response(_err(req_id, -32001, "unauthorized"), status=401)
 
     if method == "initialize":
         client_version = (

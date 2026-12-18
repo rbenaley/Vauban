@@ -75,7 +75,9 @@ flowchart TD
 
 ### 1. Create the asset
 
-**Assets** → type **MCP** → host, port, path, upstream secret (vaulted like an SSH password), and **Upstream TLS → Server SPKI pin**.
+**Assets** → type **MCP** → host, port, path, **Upstream secret** (optional), and **Upstream TLS → Server SPKI pin**.
+
+**Upstream secret.** Many MCP servers (a CRM, for example) refuse any call without a shared secret, so that they can only be reached through Vauban. Type that secret in the **Upstream secret** card. Vauban sends it to the MCP server as `Authorization: Bearer <secret>` on every call, tool discovery included. It is stored encrypted for this asset and never shown again: the edit page only says whether one is stored. On the edit page, leave the field blank to keep the current secret, type a new value to replace it, or tick **Remove upstream secret** to remove it (not both). The secret cannot contain a line break, and it cannot be saved while the vault is down. Visits already open keep the secret they started with; the change applies to the next visit and the next discovery. The generic **Secret** field of SSH and RDP assets is not used for MCP.
 
 Vauban always talks to the MCP server in HTTPS, even on `127.0.0.1`, and checks the server key against the pin (`SHA256:<base64>` of the SubjectPublicKeyInfo). Without a pin, discover and sessions are refused.
 

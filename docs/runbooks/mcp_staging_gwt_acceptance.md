@@ -266,9 +266,10 @@ curl -sk -X POST $OPS/lab/mode -d '{"description_suffix": "Changed"}' # P, R, S
 curl -sk -X POST $OPS/lab/mode -d '{"endless_pages": true}'         # R.2
 curl -sk -X POST $OPS/lab/mode -d '{"list_tasks_hidden_for": "alice"}' # U
 curl -sk -X POST $OPS/lab/mode -d '{"empty_answer": true}'          # V
+curl -sk -X POST $OPS/lab/mode -d '{"require_bearer": "lab-up-secret"}' # Z
 curl -sk -X POST $OPS/lab/mode/reset                     # back to normal
 curl -sk $OPS/stats              # tool calls, and every method (tools/list: S)
-curl -sk $OPS/lab/seen           # last requests as received, with X-Vauban-Identity (Q, T)
+curl -sk $OPS/lab/seen           # last requests as received, with X-Vauban-Identity (Q, T) and bearer_ok (Z)
 ```
 
 Reset after each section. An unknown key is refused (HTTP 400).
@@ -286,7 +287,7 @@ what it checks:
 What the scripts cannot see stays manual: the asset page and the mails
 (G.3's asset page, P.1's comparison with **Full definition**, P.2's
 asset page, other visits and mails, R.2's mail), and I.8, I.9, J.2,
-P.5, S.2, S.3, T.1, T.4, T.5, X.1 to X.4, Y.1, Y.2. The scripts need a
+P.5, S.2, S.3, T.1, T.4, T.5, X.1 to X.4, Y.1, Y.2, Z.1 to Z.4. The scripts need a
 `vbn_` key of a user granted the "mcp ops" asset, never printed;
 creating it is a web step:
 
@@ -488,6 +489,35 @@ as the operator, never from web.
    refused with "Identity cannot be signed: …", `secret_kind`
    `identity_key`, `reason` `sealed_for_another_asset`; the server
    receives nothing. Restore the key from the backup.
+
+## Z -- the upstream secret reaches the server
+
+The MCP server of a CRM refuses any call without its shared secret, so
+it can only be reached through Vauban. The lab server does the same with
+`require_bearer`. Reset the lab mode and `/lab/seen` before and after.
+
+1. On the lab host: `curl -sk -X POST $OPS/lab/mode -d '{"require_bearer":
+   "lab-up-secret"}'`. Open a visit and `initialize`. Pass: the agent
+   gets an upstream error (`-32010`, `upstream_http_error`), and
+   `/lab/seen` shows the request with `"bearer_ok": false` (the asset
+   has no secret yet).
+2. Administration > Assets > the MCP asset > Edit. In the **Upstream
+   secret** card, type `lab-up-secret`, then **Save**. Pass: the card
+   now says "A secret is stored. Leave this field blank to keep it, or
+   type a new value to replace it.", the field is empty with the
+   placeholder "Leave blank to keep current secret", a **Remove upstream
+   secret** box is offered, and neither the secret nor a `v1:` value
+   appears in the page source. In the database,
+   `connection_config->>'password'` is a `v1:` ciphertext; the asset
+   detail page and `GET /api/v1/assets` do not show it.
+3. **Discover tools**, then open a new visit: `initialize`, `tools/list`
+   and a granted `tools/call`. Pass: Discover lists the tools, the visit
+   works, and every request in `/lab/seen` since step 2 has
+   `"bearer_ok": true`. Save the edit page again with the field blank.
+   Pass: the next visit still works (blank keeps the secret).
+4. Tick **Remove upstream secret**, **Save**, and open a visit. Pass:
+   refused upstream as in step 1, `"bearer_ok": false`. Type
+   `lab-up-secret` again and save; then reset the lab mode.
 
 ## Y -- drift notices are checked against the visit
 

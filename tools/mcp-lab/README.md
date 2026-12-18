@@ -48,8 +48,12 @@ from "Require a plan" in the rule for the run. `run_smoke.sh` refuses to
 start while it is set, and says so.
 
 The server also answers, from loopback only, `GET /lab/seen` (the last
-requests as received, `X-Vauban-Identity` included) and counts every
-method in `GET /stats` (`methods`). `MCP_OPS_DATA_DIR` and
+requests as received, `X-Vauban-Identity` included, and `bearer_ok`
+when a bearer is required) and counts every method in `GET /stats`
+(`methods`). `POST /lab/mode` with `{"require_bearer": "<secret>"}`
+makes it refuse (HTTP 401) every request without
+`Authorization: Bearer <secret>`, like a server reachable only through
+Vauban (runbook Z). `MCP_OPS_DATA_DIR` and
 `MCP_LAB_CERT_DIR` point it at another data or certificate tree.
 
 ## Environment variables
