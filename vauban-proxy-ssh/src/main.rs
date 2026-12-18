@@ -363,18 +363,19 @@ async fn run_service() -> Result<ServiceExit> {
             })
             .unwrap_or(shared::sftp_mandate::DEFAULT_MAX_CONNECTIONS_PER_MANDATE as usize);
 
-    // SECURITY: load and CLEAR the session-token MAC key BEFORE any
-    // other thread is spawned, BEFORE Capsicum closes us out of env
-    // mutation, and BEFORE we accept any session-open. Without it the
-    // proxy would have to fail-closed on every SshSessionOpen, which
-    // is correct but useless: in production the supervisor MUST set
-    // VAUBAN_SESSION_TOKEN_KEY for proxy_ssh.
+    // SECURITY: load and CLEAR the session-token verifying key BEFORE
+    // any other thread is spawned, BEFORE Capsicum closes us out of
+    // env mutation, and BEFORE we accept any session-open. Without it
+    // the proxy would have to fail-closed on every SshSessionOpen,
+    // which is correct but useless: in production the supervisor MUST
+    // set VAUBAN_SESSION_TOKEN_VERIFYING_KEY for proxy_ssh. This
+    // process holds no key that signs a token.
     session_token_gate::init_from_env().context(
-        "Failed to load VAUBAN_SESSION_TOKEN_KEY - vauban-proxy-ssh \
-         requires the cryptographic session-token key (refusing to \
+        "Failed to load VAUBAN_SESSION_TOKEN_VERIFYING_KEY - vauban-proxy-ssh \
+         requires the session-token verifying key (refusing to \
          start; sessions cannot be cryptographically gated without it)",
     )?;
-    info!("session-token MAC key loaded (BLAKE3-keyed)");
+    info!("session-token verifying key loaded");
 
     // SAFETY: We clear environment variables immediately after reading.
     // Note: VAUBAN_ACCESS_IPC_READ / WRITE are consumed (and removed)
@@ -1046,7 +1047,7 @@ async fn handle_web_message(
             );
 
             // SECURITY: cryptographic session-token gate. Verifies the
-            // BLAKE3-keyed MAC, freshness window, anti-replay nonce, and
+            // hybrid signature, freshness window, anti-replay nonce, and
             // field-bindings (user_uuid, asset_uuid, protocol, session_id)
             // against the token vauban-access minted. A compromised
             // vauban-web cannot piggy-back another user's session here
@@ -2003,7 +2004,7 @@ mod tests {
 
     // ==================== Cryptographic session-token gate ====================
     //
-    // SECURITY: vauban-proxy-ssh MUST verify the BLAKE3-keyed session
+    // SECURITY: vauban-proxy-ssh MUST verify the signed session
     // token on every SshSessionOpen BEFORE the AccessGuard re-check
     // and BEFORE any upstream connection work. The token is the only
     // proof we have that vauban-access (not a compromised vauban-web)
@@ -2017,7 +2018,7 @@ mod tests {
         assert!(
             source.contains("session_token_gate::init_from_env()"),
             "proxy-ssh boot MUST call session_token_gate::init_from_env() \
-             so the BLAKE3 MAC key is loaded BEFORE Capsicum closes us \
+             so the verifying key is loaded BEFORE Capsicum closes us \
              out of env mutation. Removing this call disables the \
              cryptographic gate and lets a compromised vauban-web open \
              arbitrary sessions."
@@ -2032,8 +2033,8 @@ mod tests {
             init_idx < cap_enter_idx,
             "session_token_gate::init_from_env() MUST run BEFORE \
              capsicum::setup_service_sandbox. After Capsicum mode is \
-             entered, env mutation is impossible and TokenKey::from_env \
-             will panic on the remove_var step."
+             entered, env mutation is impossible and the key cannot \
+             be removed from the environment."
         );
     }
 

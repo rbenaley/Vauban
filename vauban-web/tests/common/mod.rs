@@ -1831,7 +1831,7 @@ pub mod ipc_test_service {
     use casbin::prelude::*;
     use shared::ipc::{IpcChannel, IpcError};
     use shared::messages::{AccessRequest, AccessResponse, Message, RbacResult};
-    use shared::session_token::{SessionTokenParams, TokenKey};
+    use shared::session_token::{SessionTokenParams, TokenIssuerKey};
     use vauban_web::ipc::AccessIpcClient;
 
     pub struct InProcessAccessService {
@@ -1930,10 +1930,10 @@ pub mod ipc_test_service {
 
         let enforcer = load_test_enforcer(&rt);
 
-        // Test-only MAC key (production loads VAUBAN_SESSION_TOKEN_KEY
-        // from the supervisor). Required so IssueSessionToken can mint
-        // for IACS connect-iacs after Lot A (proxy-only path).
-        let session_token_key = TokenKey::from_bytes([0xABu8; 32]);
+        // Test-only issuer key (production loads it from the
+        // supervisor, in vauban-access alone). Required so
+        // IssueSessionToken can sign for IACS connect-iacs.
+        let session_token_key = TokenIssuerKey::generate().expect("random");
 
         // Initialize vauban-access's virtual-group OnceLock from the test
         // database. The handlers that special-case the "All assets"

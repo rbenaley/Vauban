@@ -28,7 +28,7 @@ use shared::messages::{
     AccessRequest, AccessResponse, ControlMessage, Message, RbacResult, ServiceStats,
 };
 use shared::sandbox as capsicum;
-use shared::session_token::TokenKey;
+use shared::session_token::TokenIssuerKey;
 use std::os::unix::io::RawFd;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -54,11 +54,12 @@ struct ServiceState {
     /// Tokio runtime for running async DB queries in the sync main loop.
     /// Created once at startup; None only in tests without DB.
     rt: Option<tokio::runtime::Runtime>,
-    /// BLAKE3 keyed-MAC key for minting session tokens.
-    /// Loaded from `VAUBAN_SESSION_TOKEN_KEY` (set by vauban-supervisor)
-    /// at boot, BEFORE entering the Capsicum sandbox. None only in
-    /// tests or when running standalone without the supervisor.
-    session_token_key: Option<TokenKey>,
+    /// Key that signs session tokens (Ed25519 + ML-DSA-65). This
+    /// service is the only child of the supervisor that holds it.
+    /// Loaded from `VAUBAN_SESSION_TOKEN_ISSUER_KEY` at boot, BEFORE
+    /// entering the Capsicum sandbox. None only in tests or when
+    /// running standalone without the supervisor.
+    session_token_key: Option<TokenIssuerKey>,
 }
 
 impl Default for ServiceState {
@@ -132,25 +133,25 @@ fn run_service() -> Result<()> {
     let proxy_mcp_channel = parse_topology_channel("PROXY_MCP");
     let auth_channel = parse_topology_channel("AUTH");
 
-    // SECURITY: load and CLEAR the session-token MAC key before any
-    // other env access or thread spawn. `TokenKey::from_env` removes
-    // the variable internally so descendants and the rest of the
-    // process never see the secret in their env.
+    // SECURITY: load and CLEAR the session-token issuer key before
+    // any other env access or thread spawn. `TokenIssuerKey::from_env`
+    // removes the variable internally so descendants and the rest of
+    // the process never see the secret in their env.
     //
     // The key is mandatory in production (it is what binds every
     // session-open to a fresh authorization). We tolerate its absence
     // here only when running without the supervisor (dev / unit
     // tests), and surface that as a `warn!` so the operator knows
     // session-token issuance is dead in this mode.
-    let session_token_key = match TokenKey::from_env() {
+    let session_token_key = match TokenIssuerKey::from_env() {
         Ok(k) => {
-            info!("Loaded session-token MAC key from environment");
+            info!("Loaded session-token issuer key from environment");
             Some(k)
         }
         Err(e) => {
             warn!(
                 error = %e,
-                "VAUBAN_SESSION_TOKEN_KEY not loaded; IssueSessionToken \
+                "VAUBAN_SESSION_TOKEN_ISSUER_KEY not loaded; IssueSessionToken \
                  requests will fail-closed (dev mode without supervisor?)"
             );
             None
@@ -562,7 +563,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
 
             let response = match (&state.db_pool, &state.rt) {
                 (Some(pool), Some(rt)) => match request {
-                    // SECURITY: IssueSessionToken needs the MAC key; route
+                    // SECURITY: IssueSessionToken needs the issuer key; route
                     // it to the dedicated handler instead of the generic
                     // dispatch. Any path that fails to obtain the key
                     // collapses to SessionTokenDenied (fail-closed).
@@ -591,7 +592,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                         None => {
                             warn!(
                                 "IssueSessionToken request received but no \
-                                 MAC key loaded; fail-closed deny"
+                                 issuer key loaded; fail-closed deny"
                             );
                             AccessResponse::SessionTokenDenied
                         }
@@ -599,7 +600,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                     // SECURITY: IssueDiagnosticToken issues a session-token-
                     // shaped credential for a strictly read-only diagnostic
                     // operation (today: SSH host-key verify and fetch). Same
-                    // MAC key as IssueSessionToken so the supervisor and the
+                    // issuer key as IssueSessionToken so the supervisor and the
                     // proxy accept the token without modification, but the
                     // authorisation check skips the access-rule re-run and
                     // gates only on `caller_has_assets_manage`. See the
@@ -632,7 +633,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                         None => {
                             warn!(
                                 "IssueDiagnosticToken request received but no \
-                                 MAC key loaded; fail-closed deny"
+                                 issuer key loaded; fail-closed deny"
                             );
                             AccessResponse::SessionTokenDenied
                         }
@@ -654,7 +655,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                         None => {
                             warn!(
                                 "ResolveSftpMandate request received but no \
-                                 MAC key loaded; fail-closed refusal"
+                                 issuer key loaded; fail-closed refusal"
                             );
                             AccessResponse::SftpMandateRefused
                         }

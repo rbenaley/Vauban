@@ -40,7 +40,7 @@ use shared::messages::{
     AccessCheckResult, AccessResponse, Service, SftpIssuedFrom, SftpMandateAddress,
     SftpMandateDenial, SftpMandateResolution,
 };
-use shared::session_token::{SessionToken, SessionTokenParams, TokenKey};
+use shared::session_token::{SessionToken, SessionTokenParams, TokenIssuerKey};
 use shared::sftp_mandate::{
     DISPLAY_PREFIX_LEN, REVOKE_REASON_SUPERSEDED, SECRET_PREFIX, SecretHash,
     is_requestable_revoke_reason, parse_canonical_ip,
@@ -532,7 +532,7 @@ fn admit_resolution(mandate_id: i32, now_unix: i64) -> bool {
 /// of vauban-access only.
 pub async fn handle_resolve(
     pool: &DbPool,
-    key: &TokenKey,
+    key: &TokenIssuerKey,
     secret_hash: [u8; 32],
     peer_ip: &str,
 ) -> AccessResponse {
@@ -556,7 +556,7 @@ pub async fn handle_resolve(
 /// log label, never sent to the caller.
 pub(crate) async fn resolve(
     conn: &mut DbConnection,
-    key: &TokenKey,
+    key: &TokenIssuerKey,
     secret_hash: [u8; 32],
     peer_ip: &str,
     now: DateTime<Utc>,
@@ -721,7 +721,9 @@ pub(crate) async fn resolve(
         },
         None,
     );
-    let session_token = token.to_bytes().map_err(|_| "token serialization failed")?;
+    let session_token = token
+        .and_then(|token| token.to_bytes())
+        .map_err(|_| "token signing failed")?;
 
     let auth_type = config_text(&target.config, "auth_type").unwrap_or_else(|| "password".into());
     info!(

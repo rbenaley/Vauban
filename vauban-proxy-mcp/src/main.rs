@@ -3936,7 +3936,7 @@ async fn main() -> ExitCode {
         tracing::debug!("Default CryptoProvider already installed");
     }
 
-    // Parse IPC / FD-passing FDs before TokenKey / AccessGuard consume env.
+    // Parse IPC / FD-passing FDs before the token gate / AccessGuard consume env.
     let supervisor_fds: Option<(RawFd, RawFd)> = match (
         std::env::var("VAUBAN_IPC_READ"),
         std::env::var("VAUBAN_IPC_WRITE"),
@@ -3999,13 +3999,14 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Session-token MAC key BEFORE Capsicum (env mutation impossible after).
+    // Session-token verifying key BEFORE Capsicum (env mutation
+    // impossible after). This process holds no key that signs.
     match session_token_gate::init_from_env() {
-        Ok(()) => info!("session-token MAC key loaded (BLAKE3-keyed)"),
+        Ok(()) => info!("session-token verifying key loaded"),
         Err(e) if supervised => {
             error!(
                 error = %e,
-                "VAUBAN_SESSION_TOKEN_KEY required under supervisor (refusing to start)"
+                "VAUBAN_SESSION_TOKEN_VERIFYING_KEY required under supervisor (refusing to start)"
             );
             return ExitCode::FAILURE;
         }
@@ -6465,17 +6466,19 @@ mod gwt_tests {
         assert!(g.sessions.values().all(|s| s.require_seal));
     }
 
-    /// Process-wide session-token key; the gate accepts one key only.
-    fn token_gate() -> &'static shared::session_token::TokenKey {
+    /// Process-wide session-token key pair. The gate holds its
+    /// verifying half and accepts one key only; the issuer half stays
+    /// in the test, which plays `vauban-access`.
+    fn token_gate() -> &'static shared::session_token::TokenIssuerKey {
         crate::mcp_fix_e2e_tests::token_key()
     }
 
-    fn fresh_key_bytes() -> [u8; 32] {
-        *blake3::hash(uuid::Uuid::new_v4().as_bytes()).as_bytes()
+    fn rogue_key() -> shared::session_token::TokenIssuerKey {
+        shared::session_token::TokenIssuerKey::generate().unwrap()
     }
 
     fn mint_with(
-        key: &shared::session_token::TokenKey,
+        key: &shared::session_token::TokenIssuerKey,
         session_id: &str,
         user: &str,
         asset: &str,
@@ -6493,6 +6496,7 @@ mod gwt_tests {
                 target_service: shared::messages::Service::ProxyMcp,
             },
         )
+        .unwrap()
         .to_bytes()
         .unwrap()
     }
@@ -6500,12 +6504,11 @@ mod gwt_tests {
     #[test]
     fn attack_second_token_key_is_rejected() {
         let installed = token_gate();
-        let rogue = shared::session_token::TokenKey::from_bytes(fresh_key_bytes());
+        let rogue = rogue_key();
         assert!(matches!(
-            session_token_gate::init_with_key(rogue),
+            session_token_gate::init_with_key(rogue.verifying_key()),
             Err(session_token_gate::ProxyGateError::AlreadyInitialized)
         ));
-        let rogue = shared::session_token::TokenKey::from_bytes(fresh_key_bytes());
         let forged = mint_with(&rogue, "s-rogue", "u-rogue", "a-rogue");
         assert!(
             !session_token_gate::verify_proxy(&forged, "u-rogue", "a-rogue", "mcp", "s-rogue"),
@@ -6523,10 +6526,10 @@ mod gwt_tests {
 
     #[test]
     fn init_with_key_never_touches_the_environment() {
-        let before = std::env::var_os(shared::session_token::SESSION_TOKEN_KEY_ENV);
+        let before = std::env::var_os(shared::session_token::SESSION_TOKEN_VERIFYING_KEY_ENV);
         let _ = token_gate();
         assert_eq!(
-            std::env::var_os(shared::session_token::SESSION_TOKEN_KEY_ENV),
+            std::env::var_os(shared::session_token::SESSION_TOKEN_VERIFYING_KEY_ENV),
             before
         );
         assert!(matches!(
@@ -6550,6 +6553,7 @@ mod gwt_tests {
                 target_service: shared::messages::Service::ProxyMcp,
             },
         )
+        .unwrap()
         .to_bytes()
         .unwrap()
     }

@@ -235,7 +235,7 @@ struct Scenario {
     asset_id: i32,
     asset_uuid: Uuid,
     rule_id: i32,
-    key: TokenKey,
+    key: TokenIssuerKey,
 }
 
 impl Scenario {
@@ -255,7 +255,7 @@ impl Scenario {
             asset_id,
             asset_uuid,
             rule_id,
-            key: TokenKey::generate(),
+            key: TokenIssuerKey::generate().expect("random"),
         }
     }
 
@@ -1487,7 +1487,7 @@ async fn e2e_issue_resolve_and_verify_the_token() {
         .as_secs();
     SessionToken::verify_bytes(
         &resolution.session_token,
-        &s.key,
+        &s.key.verifying_key(),
         now,
         &Verifier::Supervisor {
             host: resolution.asset_host.clone(),
@@ -1499,7 +1499,7 @@ async fn e2e_issue_resolve_and_verify_the_token() {
     .expect("supervisor verifier accepts the token");
     SessionToken::verify_bytes(
         &resolution.session_token,
-        &s.key,
+        &s.key.verifying_key(),
         now,
         &Verifier::Proxy {
             user_uuid: resolution.user_uuid.clone(),
@@ -1513,7 +1513,7 @@ async fn e2e_issue_resolve_and_verify_the_token() {
     assert!(
         SessionToken::verify_bytes(
             &resolution.session_token,
-            &s.key,
+            &s.key.verifying_key(),
             now,
             &Verifier::Proxy {
                 user_uuid: resolution.user_uuid.clone(),
@@ -1528,7 +1528,7 @@ async fn e2e_issue_resolve_and_verify_the_token() {
     assert!(
         SessionToken::verify_bytes(
             &resolution.session_token,
-            &TokenKey::generate(),
+            &TokenIssuerKey::generate().expect("random").verifying_key(),
             now,
             &Verifier::Supervisor {
                 host: resolution.asset_host.clone(),
@@ -1606,7 +1606,7 @@ async fn e2e_key_authentication_material_is_forwarded_as_ciphertext() {
         issue_for(&pool, user_uuid, asset_uuid, hash, Utc::now()).await,
         AccessResponse::SftpMandateIssued { .. }
     ));
-    let key = TokenKey::generate();
+    let key = TokenIssuerKey::generate().expect("random");
     let mut conn = pool.get().await.unwrap();
     let resolution = resolve(&mut conn, &key, hash, CLIENT_IP, Utc::now())
         .await

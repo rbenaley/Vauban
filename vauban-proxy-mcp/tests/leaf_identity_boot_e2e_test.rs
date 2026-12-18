@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use shared::ipc::{IpcChannel, IpcError, clear_cloexec, socketpair_for_fd_passing};
 use shared::messages::{ControlMessage, Message, SensitiveString, ServiceStats};
-use shared::session_token::TokenKey;
+use shared::session_token::TokenIssuerKey;
 
 const BOOT: Duration = Duration::from_secs(20);
 
@@ -91,7 +91,13 @@ impl LeafHarness {
                 "VAUBAN_FD_PASSING_SOCKET",
                 fd_socket_leaf.as_raw_fd().to_string(),
             )
-            .env("VAUBAN_SESSION_TOKEN_KEY", TokenKey::generate().to_base64())
+            .env(
+                "VAUBAN_SESSION_TOKEN_VERIFYING_KEY",
+                TokenIssuerKey::generate()
+                    .unwrap()
+                    .verifying_key()
+                    .to_base64(),
+            )
             .env("VAUBAN_RECORDING_STORAGE_PATH", &recordings)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone().unwrap()))

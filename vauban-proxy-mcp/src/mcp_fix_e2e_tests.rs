@@ -342,12 +342,15 @@ async fn e2e_lost_tools_call_not_replayed() {
     assert_eq!(e.up.tool_calls(), 1);
 }
 
-pub(crate) fn token_key() -> &'static shared::session_token::TokenKey {
-    use shared::session_token::TokenKey;
-    static KEY: std::sync::OnceLock<TokenKey> = std::sync::OnceLock::new();
+/// The key pair of this test binary. The gate is given the verifying
+/// half, as the supervisor gives it to the leaf; the issuer half is
+/// returned to the tests, which sign as `vauban-access` does.
+pub(crate) fn token_key() -> &'static shared::session_token::TokenIssuerKey {
+    use shared::session_token::TokenIssuerKey;
+    static KEY: std::sync::OnceLock<TokenIssuerKey> = std::sync::OnceLock::new();
     KEY.get_or_init(|| {
-        let key = TokenKey::from_bytes([0x5a; 32]);
-        match session_token_gate::init_with_key(TokenKey::from_bytes([0x5a; 32])) {
+        let key = TokenIssuerKey::generate().expect("random");
+        match session_token_gate::init_with_key(key.verifying_key()) {
             Ok(()) | Err(session_token_gate::ProxyGateError::AlreadyInitialized) => {}
             Err(e) => panic!("session token key: {e}"),
         }
@@ -432,6 +435,7 @@ async fn discover_on(
             target_service: shared::messages::Service::ProxyMcp,
         },
     )
+    .unwrap()
     .to_bytes()
     .unwrap();
     let fd = OwnedFd::from(up.tcp().await.into_std().unwrap());
@@ -764,6 +768,7 @@ pub(crate) fn mint_open_token(sid: &str, port: u16) -> Vec<u8> {
             target_service: shared::messages::Service::ProxyMcp,
         },
     )
+    .unwrap()
     .to_bytes()
     .unwrap()
 }

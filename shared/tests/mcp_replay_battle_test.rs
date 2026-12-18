@@ -4,7 +4,7 @@
 
 use shared::messages::Service;
 use shared::session_token::{
-    SESSION_TOKEN_KEY_ENV, SessionToken, SessionTokenParams, TokenKey, proxy_gate,
+    SESSION_TOKEN_VERIFYING_KEY_ENV, SessionToken, SessionTokenParams, TokenIssuerKey, proxy_gate,
 };
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -19,7 +19,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn mint(key: &TokenKey, sid: &str) -> Vec<u8> {
+fn mint(key: &TokenIssuerKey, sid: &str) -> Vec<u8> {
     SessionToken::mint(
         key,
         now(),
@@ -33,6 +33,7 @@ fn mint(key: &TokenKey, sid: &str) -> Vec<u8> {
             target_service: Service::ProxyMcp,
         },
     )
+    .unwrap()
     .to_bytes()
     .unwrap()
 }
@@ -55,9 +56,15 @@ fn race(f: impl Fn(usize) -> bool + Send + Sync + 'static) -> Vec<bool> {
 
 #[test]
 fn battle_replay_gate_under_contention() {
-    let key = TokenKey::generate();
+    let key = TokenIssuerKey::generate().unwrap();
+    // The gate receives the verifying key only, as a proxy does.
     // SAFETY: single-threaded here; no other thread exists yet in this test binary.
-    unsafe { std::env::set_var(SESSION_TOKEN_KEY_ENV, key.to_base64()) };
+    unsafe {
+        std::env::set_var(
+            SESSION_TOKEN_VERIFYING_KEY_ENV,
+            key.verifying_key().to_base64(),
+        )
+    };
     proxy_gate::init_from_env().unwrap();
 
     let same = Arc::new(mint(&key, "s-replay"));

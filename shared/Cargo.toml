@@ -35,18 +35,16 @@ tokio = { workspace = true, optional = true }
 # (vault, audit, auth) MUST stay free of crypto deps to keep their
 # attack surface minimal.
 blake3 = { workspace = true, optional = true }
-secrecy = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 sha2 = { version = "0.10", optional = true }
 sha3 = { workspace = true, optional = true }
 x509-cert = { version = "0.2", default-features = false, features = ["std"], optional = true }
-rand = { version = "0.8", optional = true }
 subtle = { version = "2.5", optional = true }
 
-# Hybrid signature (Ed25519 + ML-DSA-65), behind the `hybrid-sig`
-# feature. ml-dsa is a 0.1 crate: it is pinned to an exact version,
-# and any change of version goes through the property tests of
-# shared::hybrid_sig again.
+# Hybrid signature (Ed25519 + ML-DSA-65) of the session token, behind
+# the `hybrid-sig` feature. ml-dsa is a 0.1 crate: it is pinned to an
+# exact version, and any change of version goes through the property
+# tests of shared::hybrid_sig and shared::session_token again.
 ed25519-dalek = { version = "3.0", optional = true }
 ml-dsa = { version = "=0.1.3", features = ["zeroize"], optional = true }
 
@@ -88,9 +86,9 @@ tasks = ["dep:tokio", "tokio/time", "tokio/rt"]
 # supervisor and every protocol proxy (verify). vauban-web does NOT
 # need this feature -- it only transports an opaque byte vector.
 # Ed25519 + ML-DSA-65 signature with domain separation and byte
-# encodings (shared::hybrid_sig).
+# encodings (shared::hybrid_sig). Pulled by `session-token`.
 hybrid-sig = ["dep:ed25519-dalek", "dep:ml-dsa", "dep:getrandom"]
-session-token = ["dep:blake3", "dep:secrecy", "dep:base64", "dep:rand", "dep:subtle"]
+session-token = ["hybrid-sig", "dep:base64"]
 # Enables shared::iacs_host_key (load_or_generate_host_key,
 # prepare_host_key_fd, read_host_key_from_fd). Pulled in by vauban-
 # supervisor (pre-loads + handsover FD) and vauban-proxy-iacs (parses
@@ -143,13 +141,11 @@ proptest = "1"
 # AccessGuard tests need real tokio + nix pipes. Keep this in dev-deps
 # so a default-feature build of the consumer doesn't pay for it.
 tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
-# session_token unit tests pull blake3, base64, secrecy, rand and subtle
-# in the test binary even when the `session-token` feature is not the
-# default for the workspace consumers.
+# Unit tests of the optional modules pull their crates in the test
+# binary even when the feature is not the default for the workspace
+# consumers.
 blake3 = { workspace = true }
 base64 = { workspace = true }
-secrecy = { workspace = true }
-rand = "0.8"
 subtle = "2.5"
 ed25519-dalek = "3.0"
 ml-dsa = { version = "=0.1.3", features = ["zeroize"] }

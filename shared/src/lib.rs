@@ -71,15 +71,15 @@ pub mod mcp_drift_iam;
 pub mod access_rule_revoke;
 
 // Hybrid signature (Ed25519 + ML-DSA-65) with domain separation and
-// fixed-length encodings.
+// fixed-length encodings. Pulled in by `session-token`.
 #[cfg(feature = "hybrid-sig")]
 pub mod hybrid_sig;
 
-// Cryptographic session-token gate (BLAKE3-keyed MAC binding every
-// session-open to a fresh access decision). Pulled in by vauban-access
-// (mints), vauban-supervisor and the protocol proxies (verify).
-// vauban-web does NOT enable this feature -- it transports the token
-// as opaque bytes.
+// Signed session token (hybrid signature binding every session-open
+// to a fresh access decision). Pulled in by vauban-access (signs),
+// vauban-supervisor and the protocol proxies (verify). vauban-web
+// uses the parameter types only: it receives no key and carries the
+// token as opaque bytes.
 #[cfg(feature = "session-token")]
 pub mod session_token;
 
