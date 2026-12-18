@@ -519,6 +519,26 @@ it can only be reached through Vauban. The lab server does the same with
    refused upstream as in step 1, `"bearer_ok": false`. Type
    `lab-up-secret` again and save; then reset the lab mode.
 
+## W -- a retry loop cannot fill the shared WORM queue
+
+An agent that retries in a loop keeps every request in its visit's
+recording, but sends at most ten of them a minute to the WORM queue every
+proxy shares.
+
+1. Keep the MCP asset's `connection_config.envelope_on_exceed` at
+   `"throttle"` (the default). Open a visit and send 160 `tools/call` of
+   a granted tool within 60 s (the envelope admits 120). Pass: the last
+   forty get `-32029` `rate_limited`; the visit JSONL has forty
+   `tools/call` lines with `decision` `throttle`.
+2. End the visit from the console. Pass: the WORM log holds ten
+   `McpToolCallThrottled` lines with `decision` `throttle` for this
+   visit, then one `McpToolCallThrottled` line with `event`
+   `mcp_throttle_coalesced`, `suppressed` `30` and `window_seconds` `60`,
+   before the visit's `McpRecordingFinalized`.
+3. Open a visit and call a tool that is not granted twenty times. Pass:
+   the WORM log holds all twenty `McpToolCallDenied` lines (a rule's
+   refusal is never coalesced).
+
 ## V -- a newer MCP client connects
 
 Claude Code (and other recent clients) ask for MCP `2025-06-18`; Vauban

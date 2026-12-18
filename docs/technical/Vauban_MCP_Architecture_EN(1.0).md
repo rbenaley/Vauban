@@ -297,6 +297,20 @@ against the envelope like calls. Each such refusal is recorded
 (`decision` `suspended` or `throttle`, `reason` `session_suspended` or
 `rate_limited`).
 
+An agent retrying in a loop cannot fill the WORM queue every proxy
+shares. A retryable line (a throttle, a paused visit, a poll of a call
+waiting for approval, a replay of a done step, a refusal Vauban or the
+server causes: `pdp_unavailable`, `step_inflight`, `server_unverifiable`,
+`tool_definition_drift`, `session_suspended`, `refused_while_waiting`)
+always goes to the visit's JSONL. Its WORM copy goes out for the first
+ten such lines of a visit in a minute; the rest are counted by decision
+and reason in one coalesced WORM line, written with the first line of the
+next minute or when the visit ends: `mcp_throttle_coalesced` when every
+line counted was throttled, else `mcp_refusals_coalesced` with a `counts`
+list. A count the audit pipe loses goes back to the window. A policy
+refusal (a tool not granted, arguments outside the schema) is never
+coalesced.
+
 The visit's end (`expires_at`) is read as strict RFC 3339: a day the
 month does not have, an hour 24, a missing offset, anything else is
 unreadable. An open with an unreadable end is refused (`Invalid
@@ -1801,6 +1815,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| WORM share of retried lines: ten retryable lines per visit and minute reach the WORM log whatever their kind, the rest are counted by decision and reason, the next window's first line brings the count, another visit has its own share; only retryable refusals are coalesced; a lost count goes back to its window, a queued one is delivered once; the sweep forgets finished visits and idle windows (`retryable_worm_lines_are_coalesced_per_visit_and_window`, `only_retryable_refusals_are_coalesced`, `the_coalesced_line_counts_each_decision_and_reason`, `a_new_refusal_window_sends_the_last_ones_count_first`, `a_lost_summary_keeps_its_count_for_the_next_window`, `a_queued_summary_is_delivered_once`, `the_sweep_forgets_finished_visits_and_idle_windows`) | `vauban-proxy-mcp/src/audit.rs` |
 | Upstream re-broker: one at a time per visit, back-off, five a minute; an unclaimed FD expires; a stale FD left by a re-broker given up is closed, never reused | `vauban-proxy-mcp/src/upstream_rebroker_tests.rs` (`rebroker_budget_spaces_and_caps_attempts`, `an_unclaimed_brokered_fd_expires`, `a_stale_brokered_fd_is_never_reused`) |
 | Protocol version: a version Vauban speaks is kept, another dated one gets `2025-03-26`, what is no version is refused; the agent is told the server's version only when Vauban speaks it | `vauban-proxy-mcp/src/protocol_version.rs` tests |
 | Shim stdout: a notification writes nothing, an answer is one compact JSON line, an empty or non-JSON answer to a request is `-32603` (`vauban_empty_answer`, `vauban_answer_not_json`); property: stdout gets one JSON line or nothing | `vauban-mcp/src/lib.rs` (`stdout_frame` tests, `stdout_gets_one_json_line_or_nothing`) |
@@ -1831,6 +1846,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Every retryable deny reason is one the relay records, the list is frozen, and a `tools/call` line reaches the WORM log only through the coalescing gate (`retryable_reasons_are_recorded_and_tool_calls_are_gated`) | `vauban-proxy-mcp/src/audit.rs` |
 | The latest offered version is the last one Vauban speaks, the list is ordered | `vauban-proxy-mcp/src/protocol_version.rs` (`the_latest_is_the_last_version_vauban_speaks`) |
 | Shared sources build no query or template from input | `shared/tests/mcp_source_invariants.rs` |
 | A sealed step is settled by the digest it was allowed under; only a call that never left gives it back | `shared/tests/mcp_source_invariants.rs` (`sealed_steps_are_settled_by_the_digest_they_were_allowed_under`) |
@@ -1863,6 +1879,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Any sequence of retryable lines over two visits: at most ten per visit and window reach the WORM log, every line kept out is counted once, in a summary or at the end (`every_line_kept_out_is_counted_once`) | `vauban-proxy-mcp/src/audit.rs` |
 | Any requested version leads to a version Vauban speaks or a refusal; any dated one is never refused; the agent is never told another version | `vauban-proxy-mcp/src/protocol_version.rs` (`negotiation_never_leaves_what_vauban_speaks`, `a_dated_version_is_never_refused`, `the_agent_is_never_told_another_version`) |
 | Allow intersection, HITL union; effective tools (approved AND granted, NULL rule or no catalogue = deny); drift IAM severity; rule prune keeps approved names only, never adds, is idempotent, keeps a NULL allow-list NULL and leaves effective tools unchanged | `shared/tests/mcp_policy_proptest.rs` |
 | Session token | `shared/tests/session_token_proptest.rs` |
@@ -1894,6 +1911,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| 32 writers of retried lines racing the visit's end: a late line goes to the WORM log and opens no window (`battle_a_refused_line_racing_the_end_opens_no_window`) | `vauban-proxy-mcp/src/audit.rs` |
 | 32 re-brokers of one visit dropped at random moments: the slot is never left taken | `vauban-proxy-mcp/src/upstream_rebroker_tests.rs` (`battle_racing_dropped_rebrokers_never_keep_the_slot`, `a_dropped_rebroker_releases_its_slot`) |
 | Protocol version: not applicable, the negotiation writes no shared row (one visit, one `initialize`) | — |
 | Concurrent CheckStep allows one | `shared/tests/mcp_mandate_battle.rs` |
@@ -1921,6 +1939,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| A retry loop cannot fill the shared WORM queue: a throttle loop, a quarantined tool and a paused visit retried, a poll of a pending call, a replay of a done step each keep every JSONL line, send ten WORM lines a minute and one coalesced line at the end; another visit's line still reaches the queue; a policy refusal is never coalesced (`attack_a_throttle_loop_reaches_the_worm_coalesced`, `attack_a_refusal_loop_keeps_a_bystanders_worm_share`, `attack_polling_a_pending_call_reaches_the_worm_coalesced`, `attack_a_replay_loop_reaches_the_worm_coalesced`, `attack_policy_refusals_all_reach_the_worm`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs` |
 | Every visit of the server records its comparison: a visit opened while another (read first) is open shows `retry` and `mcp_server_compared` in its own JSONL | `vauban-proxy-mcp/src/mcp_watch_tests.rs` (`every_compared_visit_records_the_comparison`) |
 | A visit whose connection never answers does not fail the comparison: the next visit is read, the server is compared, nothing is retried | `vauban-proxy-mcp/src/mcp_watch_tests.rs` (`a_visit_that_never_answers_does_not_fail_the_comparison`) |
 | Protocol version: an agent asking `2025-06-18` or `1999-01-01` is offered `2025-03-26` and the visit calls tools; a version Vauban speaks reaches the server unchanged; what is no version closes the visit before the server hears anything; a server answering another version closes the visit; a server naming none is taken at what Vauban asked | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` (`an_agent_asking_another_protocol_version_is_offered_the_latest`, `a_protocol_version_vauban_speaks_reaches_the_server_unchanged`, `attack_a_protocol_version_that_is_no_version_ends_the_session`, `attack_a_server_answering_another_protocol_version_ends_the_visit`, `a_server_naming_no_version_is_taken_at_what_vauban_asked`) |
@@ -1969,6 +1988,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Coalesced WORM lines, whole, `ts` aside: `mcp_throttle_coalesced` (`McpToolCallThrottled`, `suppressed`, `window_seconds` 60) and `mcp_refusals_coalesced` (`McpToolCallDenied`, a `counts` list of `decision`, `reason`, `suppressed`), ten a window (`the_coalesced_refusal_lines_are_frozen`, `the_coalesced_poll_and_replay_counts_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | Versions spoken, the offered `2025-03-26`, `-32600` `unsupported_protocol_version`, `-32010` `upstream_protocol_error` *upstream answered a protocol version Vauban does not speak* | `vauban-proxy-mcp/src/mcp_wire_tests.rs` (`protocol_version_negotiation_is_frozen`) |
 | `Message` / `AccessRequest` / `AccessResponse` MCP indices and golden bytes (relay and tunnel 111..119, `McpProxyReady` 120, `McpToolDefinitionDrift` 121, `McpSessionCards` 134, `McpToolDefinitionDriftAck` 135, `McpServerUnverifiable` 136, `McpSessionSigningKey` 137, `VaultEncryptBound` 138, `VaultDecryptBound` 139, `AccessRequest::SettleMcpMandateStep`, `PruneMcpRuleTools` 57, `McpRuleToolsPruned` 42), `AuditEventType` MCP indices, `ServiceStats` layout, `Service::ProxyMcp` = 10 | `shared/tests/mcp_wire_frozen_test.rs` |
 | JSON-RPC codes, `arguments.vauban` schema on Require plan tools only, JSONL and `meta.json` field names; the asset-deleted and asset-reconfigured reasons reach the recording's session end line unchanged; the closing sentences and `data.reason` (access rule changed, tool disapproved) of `-32004`; the catalogue statuses `pending`, `tombstone`, `disapproved` with the code, token and `data.message` each one gets; the percent-encoding of `X-Vauban-User-Name`; the signed identity (header `x-vauban-identity`, JOSE header, claim names, 60 s, issuer `vauban`, 64-byte signature); the initialize-required refusal, `Invalid expires_at` and the cut reasons (session terminated, session suspended); `-32600 unknown_key` with `data.key` and both sentences | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
@@ -1987,6 +2007,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| A retry loop: forty throttled calls leave forty JSONL lines, ten WORM lines and one `mcp_throttle_coalesced` line at the end | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section W) |
 | Protocol version: a client speaking `2025-06-18` (Claude Code through `vauban-mcp`) connects and lists its tools | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section V) |
 | Lab | `tools/mcp-lab/` (test MCP server `mcp-ops`, the agent client and the smoke scripts in `tools/mcp-lab/smoke/`; not packaged): `smoke_common.py` (shared helpers), `smoke_refusals.py`, `smoke_server_cards.py`, `smoke_recording_identity.py` and `smoke_hop2_edges.py`, each naming the runbook steps it covers. Each check proves what Vauban did: its error shape plus the lab server's counters before and after, and an absent tool only on a `tools/list` Vauban answered. Prerequisites: the asset in tunnel mode with Forward identity on, every lab tool approved, the lab tools create_task, list_tasks and slow_echo granted. `tools/mcp-lab/run_smoke.sh` runs the scripts with one command against the lab (`VAUBAN_VBN_KEY` set); see `tools/mcp-lab/README.md` |
 | Hop-2 relay | [`mcp_hop2_relay_smoke_test.md`](../runbooks/mcp_hop2_relay_smoke_test.md) |

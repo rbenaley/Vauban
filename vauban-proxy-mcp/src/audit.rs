@@ -27,7 +27,7 @@ use crate::mcp_recording::{FinalizeStats, McpRecording, RecordingLeaseTx};
 use serde_json::{Value, json};
 use shared::json_redact::redact_sensitive_json;
 use shared::messages::{AuditEventType, Message};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,6 +113,249 @@ struct McpAuditInner {
     recording: McpRecording,
     last_ts: AtomicU64,
     worm: Arc<WormOverflow>,
+    coalesced: Arc<RefusalCoalescer>,
+    clock: Clock,
+}
+
+/// Retryable refused lines of one visit ([`is_retryable_refusal`]: a
+/// throttle, a paused visit, a refusal Vauban or the server causes, a
+/// poll of a pending call, a replay from the cache) that reach the WORM
+/// log in a window. The rest stay in the visit's JSONL only and are
+/// counted in one coalesced WORM line: an agent retrying in a loop cannot
+/// fill the WORM queue every proxy shares (wire, frozen).
+pub const THROTTLE_WORM_PER_WINDOW: u32 = 10;
+/// The window of [`THROTTLE_WORM_PER_WINDOW`], in seconds.
+pub const THROTTLE_WORM_WINDOW_SECS: u32 = 60;
+/// `event` of the coalesced line when every line it counts was throttled
+/// (wire, frozen).
+pub const THROTTLE_COALESCED_EVENT: &str = "mcp_throttle_coalesced";
+/// `event` of the coalesced line when it counts other retryable refusals
+/// too, with a count per decision and reason (wire, frozen).
+pub const REFUSALS_COALESCED_EVENT: &str = "mcp_refusals_coalesced";
+/// How long a finished visit is remembered, so a refused line racing its
+/// end opens no window that nothing would ever close.
+const FINISHED_VISIT_KEEP_SECS: f64 = 600.0;
+
+/// Refusals Vauban or the server cause, which an agent is right to
+/// retry: access unreachable or without the mission, a step still in
+/// flight, a server that changed or cannot be verified, a paused visit,
+/// a call whose rules changed while it waited.
+pub(crate) const RETRYABLE_DENY_REASONS: [&str; 6] = [
+    "pdp_unavailable",
+    "step_inflight",
+    "server_unverifiable",
+    "tool_definition_drift",
+    "session_suspended",
+    crate::relay_recheck::REFUSED_WHILE_WAITING,
+];
+
+/// A line an agent retrying in a loop repeats: a throttle, a paused
+/// visit, a refusal listed in [`RETRYABLE_DENY_REASONS`], a poll of a
+/// call still waiting for approval (`hitl_pending`) or a done step
+/// answered from the cache (`mandate_replay`): the pending and the
+/// step's own line already reached the WORM log. Their WORM copies are
+/// coalesced; the JSONL keeps every line. A policy refusal never is.
+pub(crate) fn is_retryable_refusal(decision: &str, reason: &str) -> bool {
+    match decision {
+        "throttle" | "suspended" | "hitl_pending" | "mandate_replay" => true,
+        "deny" | "hitl_deny" => RETRYABLE_DENY_REASONS.contains(&reason),
+        _ => false,
+    }
+}
+
+/// Lines kept out of the WORM log, by decision and reason.
+type Suppressed = BTreeMap<(String, String), u64>;
+
+/// One visit's window of retryable refused WORM lines.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct RefusalWindow {
+    start: f64,
+    /// The last line seen: an idle window with nothing counted is swept.
+    last: f64,
+    sent: u32,
+    suppressed: Suppressed,
+    /// The visit ended then: its lines go to the WORM log uncounted and
+    /// no window is opened for it again.
+    finished_at: Option<f64>,
+}
+
+/// What becomes of one retryable refused line's WORM copy.
+#[derive(Debug, PartialEq, Eq)]
+enum CoalescedWorm {
+    Send,
+    /// Kept out: counted for the window's summary.
+    Skip,
+    /// A new window: the last one's counts first, then this line.
+    SummaryThenSend(Suppressed),
+}
+
+#[derive(Default)]
+struct CoalescerState {
+    windows: HashMap<String, RefusalWindow>,
+    last_sweep: f64,
+}
+
+#[derive(Default)]
+struct RefusalCoalescer {
+    state: Mutex<CoalescerState>,
+}
+
+impl RefusalCoalescer {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CoalescerState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn gate(&self, session_id: &str, decision: &str, reason: &str, now: f64) -> CoalescedWorm {
+        let mut st = self.lock();
+        st.sweep(now);
+        let win = st
+            .windows
+            .entry(session_id.to_string())
+            .or_insert(RefusalWindow {
+                start: now,
+                ..RefusalWindow::default()
+            });
+        if win.finished_at.is_some() {
+            return CoalescedWorm::Send;
+        }
+        win.last = now;
+        if now - win.start >= f64::from(THROTTLE_WORM_WINDOW_SECS) {
+            let suppressed = std::mem::take(&mut win.suppressed);
+            win.start = now;
+            win.sent = 1;
+            return if suppressed.is_empty() {
+                CoalescedWorm::Send
+            } else {
+                CoalescedWorm::SummaryThenSend(suppressed)
+            };
+        }
+        if win.sent < THROTTLE_WORM_PER_WINDOW {
+            win.sent += 1;
+            CoalescedWorm::Send
+        } else {
+            *win.suppressed
+                .entry((decision.to_string(), reason.to_string()))
+                .or_default() += 1;
+            CoalescedWorm::Skip
+        }
+    }
+
+    /// A summary the audit pipe lost: its counts go back to the visit's
+    /// window, for the next summary. False when the visit has ended.
+    fn restore(&self, session_id: &str, counts: Suppressed) -> bool {
+        let mut st = self.lock();
+        match st.windows.get_mut(session_id) {
+            Some(win) if win.finished_at.is_none() => {
+                for (kind, n) in counts {
+                    *win.suppressed.entry(kind).or_default() += n;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The visit ended: what its last window kept out. The visit is
+    /// remembered as finished, so a line racing its end opens no window.
+    fn take(&self, session_id: &str, now: f64) -> Suppressed {
+        let finished = RefusalWindow {
+            finished_at: Some(now),
+            ..RefusalWindow::default()
+        };
+        self.lock()
+            .windows
+            .insert(session_id.to_string(), finished)
+            .map(|w| w.suppressed)
+            .unwrap_or_default()
+    }
+}
+
+impl CoalescerState {
+    /// Once a window: forget the visits finished long ago, and the idle
+    /// windows with nothing counted (a later line opens a fresh one).
+    fn sweep(&mut self, now: f64) {
+        let window = f64::from(THROTTLE_WORM_WINDOW_SECS);
+        if now - self.last_sweep < window {
+            return;
+        }
+        self.last_sweep = now;
+        self.windows.retain(|_, w| match w.finished_at {
+            Some(at) => now - at < FINISHED_VISIT_KEEP_SECS,
+            None => !w.suppressed.is_empty() || now - w.last < 2.0 * window,
+        });
+    }
+}
+
+/// The coalesced line of `counts`: `mcp_throttle_coalesced` when every
+/// line was throttled, else `mcp_refusals_coalesced` with a count per
+/// decision and reason.
+fn coalesced_summary(session_id: &str, counts: &Suppressed) -> (AuditEventType, Value) {
+    let total: u64 = counts.values().sum();
+    let mut ev = json!({
+        "ts": McpAudit::rfc3339_now(),
+        "session_id": session_id,
+        "suppressed": total,
+        "window_seconds": THROTTLE_WORM_WINDOW_SECS,
+    });
+    if counts.keys().all(|(decision, _)| decision == "throttle") {
+        ev["event"] = json!(THROTTLE_COALESCED_EVENT);
+        return (AuditEventType::McpToolCallThrottled, ev);
+    }
+    ev["event"] = json!(REFUSALS_COALESCED_EVENT);
+    ev["counts"] = counts
+        .iter()
+        .map(|((decision, reason), n)| {
+            json!({"decision": decision, "reason": reason, "suppressed": n})
+        })
+        .collect();
+    (AuditEventType::McpToolCallDenied, ev)
+}
+
+/// A WORM event refused to its caller; `kept` when it still waits in the
+/// queue and a later drain may deliver it.
+#[derive(Debug)]
+struct WormRefused {
+    why: &'static str,
+    kept: bool,
+}
+
+impl From<WormRefused> for std::io::Error {
+    fn from(r: WormRefused) -> Self {
+        std::io::Error::other(r.why)
+    }
+}
+
+/// Seconds since the epoch, as the WORM coalescing reads them. Tests
+/// freeze or move it; production reads the system clock.
+#[derive(Clone, Default)]
+pub(crate) struct Clock {
+    #[cfg(test)]
+    frozen: Arc<Mutex<Option<f64>>>,
+}
+
+impl Clock {
+    pub(crate) fn now(&self) -> f64 {
+        #[cfg(test)]
+        if let Some(t) = *self.frozen.lock().unwrap_or_else(|p| p.into_inner()) {
+            return t;
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64())
+    }
+
+    /// Stop the clock at `at` (tests only).
+    #[cfg(test)]
+    pub(crate) fn freeze(&self, at: f64) {
+        *self.frozen.lock().unwrap() = Some(at);
+    }
+
+    /// Move a frozen clock forward (tests only).
+    #[cfg(test)]
+    pub(crate) fn advance(&self, secs: f64) {
+        let mut t = self.frozen.lock().unwrap();
+        *t = Some(t.expect("a frozen clock") + secs);
+    }
 }
 
 /// Events waiting for room on the Audit pipe, kept in emission order.
@@ -158,10 +401,16 @@ impl WormOverflow {
         error!(?event_type, why, total, "MCP audit event refused");
     }
 
-    fn park_locked(&self, st: &mut OverflowState, event_type: AuditEventType, msg: Message) {
+    /// Keep an event the closed channel refused. True when it is queued.
+    fn park_locked(
+        &self,
+        st: &mut OverflowState,
+        event_type: AuditEventType,
+        msg: Message,
+    ) -> bool {
         if st.queue.len() >= WORM_OVERFLOW_MAX {
             self.note_refused(event_type, "overflow full");
-            return;
+            return false;
         }
         st.queue.push_back(Queued {
             event_type,
@@ -169,6 +418,7 @@ impl WormOverflow {
             ack: None,
         });
         self.note_refused(event_type, "audit channel closed");
+        true
     }
 
     fn fail_waiters(&self, st: &mut OverflowState, why: &'static str) {
@@ -186,15 +436,18 @@ impl WormOverflow {
         tx: &mpsc::Sender<Message>,
         event_type: AuditEventType,
         mut msg: Message,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), WormRefused> {
         let (ack_rx, start_drain) = {
             let mut st = self.lock();
             if st.queue.is_empty() && !st.running {
                 match tx.try_send(msg) {
                     Ok(()) => return Ok(()),
                     Err(TrySendError::Closed(returned)) => {
-                        self.park_locked(&mut st, event_type, returned);
-                        return Err("audit channel closed");
+                        let kept = self.park_locked(&mut st, event_type, returned);
+                        return Err(WormRefused {
+                            why: "audit channel closed",
+                            kept,
+                        });
                     }
                     Err(TrySendError::Full(returned)) => msg = returned,
                 }
@@ -202,7 +455,10 @@ impl WormOverflow {
             if st.queue.len() >= WORM_OVERFLOW_MAX {
                 drop(st);
                 self.note_refused(event_type, "overflow full");
-                return Err("overflow full");
+                return Err(WormRefused {
+                    why: "overflow full",
+                    kept: false,
+                });
             }
             let (ack_tx, ack_rx) = oneshot::channel();
             st.queue.push_back(Queued {
@@ -214,7 +470,10 @@ impl WormOverflow {
                 (ack_rx, false)
             } else if tokio::runtime::Handle::try_current().is_err() {
                 self.fail_waiters(&mut st, "no runtime to wait for room");
-                return Err("no runtime to wait for room");
+                return Err(WormRefused {
+                    why: "no runtime to wait for room",
+                    kept: true,
+                });
             } else {
                 st.running = true;
                 (ack_rx, true)
@@ -225,10 +484,14 @@ impl WormOverflow {
             let tx = tx.clone();
             tokio::spawn(async move { this.drain(tx).await });
         }
+        // A waiter is refused only with its event put back in the queue.
         match ack_rx.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(why)) => Err(why),
-            Err(_closed) => Err("audit drain dropped the waiter"),
+            Ok(Err(why)) => Err(WormRefused { why, kept: true }),
+            Err(_closed) => Err(WormRefused {
+                why: "audit drain dropped the waiter",
+                kept: false,
+            }),
         }
     }
 
@@ -296,6 +559,8 @@ impl McpAudit {
                 recording,
                 last_ts: AtomicU64::new(0),
                 worm: WormOverflow::new(),
+                coalesced: Arc::default(),
+                clock: Clock::default(),
             }),
         }
     }
@@ -326,6 +591,8 @@ impl McpAudit {
                 recording: self.inner.recording.clone(),
                 last_ts: AtomicU64::new(self.inner.last_ts.load(Ordering::SeqCst)),
                 worm: Arc::clone(&self.inner.worm),
+                coalesced: Arc::clone(&self.inner.coalesced),
+                clock: self.inner.clock.clone(),
             }),
         }
     }
@@ -365,6 +632,76 @@ impl McpAudit {
             .unwrap_or(now)
     }
 
+    /// The clock the WORM coalescing reads.
+    #[cfg(test)]
+    pub(crate) fn clock(&self) -> &Clock {
+        &self.inner.clock
+    }
+
+    /// The WORM copy of a line, unless it is a retryable refusal
+    /// ([`is_retryable_refusal`]) past the visit's share of the window
+    /// ([`THROTTLE_WORM_PER_WINDOW`]); the first such line of a new window
+    /// brings the last one's counts. Counts the audit pipe lost go back to
+    /// the window. The line itself is already in the visit's JSONL.
+    async fn emit_worm_coalesced(
+        &self,
+        event_type: AuditEventType,
+        user_id: Option<String>,
+        session_id: &str,
+        decision: &str,
+        reason: &str,
+        details: Value,
+    ) -> std::io::Result<()> {
+        if is_retryable_refusal(decision, reason) {
+            let now = self.inner.clock.now();
+            match self.inner.coalesced.gate(session_id, decision, reason, now) {
+                CoalescedWorm::Skip => return Ok(()),
+                CoalescedWorm::SummaryThenSend(counts) => {
+                    if let Err(refused) = self
+                        .emit_coalesced_summary(session_id, user_id.clone(), &counts)
+                        .await
+                    {
+                        if !refused.kept {
+                            self.give_back(session_id, counts);
+                        }
+                        return Err(refused.into());
+                    }
+                }
+                CoalescedWorm::Send => {}
+            }
+        }
+        self.emit_worm(event_type, user_id, Some(session_id.to_string()), details)
+            .await
+    }
+
+    /// The counts of a summary the audit pipe lost go back to the visit's
+    /// window. A visit that ended meanwhile takes none back: the count is
+    /// logged as lost, never dropped silently. Returns the count lost.
+    fn give_back(&self, session_id: &str, counts: Suppressed) -> u64 {
+        let suppressed: u64 = counts.values().sum();
+        if self.inner.coalesced.restore(session_id, counts) {
+            return 0;
+        }
+        error!(
+            session_id,
+            suppressed, "MCP coalesced count lost: the visit ended before the audit pipe took it"
+        );
+        suppressed
+    }
+
+    /// The counts of the retryable refused lines a window kept out of the
+    /// WORM log.
+    async fn emit_coalesced_summary(
+        &self,
+        session_id: &str,
+        user_id: Option<String>,
+        counts: &Suppressed,
+    ) -> Result<(), WormRefused> {
+        let (event_type, ev) = coalesced_summary(session_id, counts);
+        self.send_worm(event_type, user_id, Some(session_id.to_string()), ev)
+            .await
+    }
+
     async fn emit_worm(
         &self,
         event_type: AuditEventType,
@@ -372,7 +709,7 @@ impl McpAudit {
         session_id: Option<String>,
         details: Value,
     ) -> std::io::Result<()> {
-        let Some(tx) = self.inner.audit_tx.clone() else {
+        if self.inner.audit_tx.is_none() {
             self.inner
                 .worm
                 .note_refused(event_type, "audit ipc not attached");
@@ -380,6 +717,28 @@ impl McpAudit {
                 std::io::ErrorKind::NotConnected,
                 "audit ipc not attached",
             ));
+        }
+        self.send_worm(event_type, user_id, session_id, details)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// [`Self::emit_worm`], saying whether a refused event is still queued.
+    async fn send_worm(
+        &self,
+        event_type: AuditEventType,
+        user_id: Option<String>,
+        session_id: Option<String>,
+        details: Value,
+    ) -> Result<(), WormRefused> {
+        let Some(tx) = self.inner.audit_tx.clone() else {
+            self.inner
+                .worm
+                .note_refused(event_type, "audit ipc not attached");
+            return Err(WormRefused {
+                why: "audit ipc not attached",
+                kept: false,
+            });
         };
         let redacted = redact_sensitive_json(&details);
         let details_s = redacted.to_string();
@@ -391,11 +750,7 @@ impl McpAudit {
             source_ip: None,
             details: details_s,
         };
-        self.inner
-            .worm
-            .accept(&tx, event_type, msg)
-            .await
-            .map_err(std::io::Error::other)
+        self.inner.worm.accept(&tx, event_type, msg).await
     }
 
     /// Append one redacted JSONL line and sync. Spec: sync before client success.
@@ -496,10 +851,12 @@ impl McpAudit {
             "hitl_allow" => AuditEventType::McpToolCallAllowed,
             _ => AuditEventType::McpToolCallAllowed,
         };
-        self.emit_worm(
+        self.emit_worm_coalesced(
             event_type,
             user_id.map(str::to_string),
-            Some(session_id.to_string()),
+            session_id,
+            decision,
+            reason_code,
             event,
         )
         .await?;
@@ -963,6 +1320,17 @@ impl McpAudit {
         let uid = user_id.map(str::to_string);
         let reason = reason.to_string();
         tokio::spawn(async move {
+            // The refused lines the visit's last window kept out of the
+            // WORM log are counted before its end is.
+            let counts = this.inner.coalesced.take(&sid, this.inner.clock.now());
+            if !counts.is_empty()
+                && let Err(e) = this
+                    .emit_coalesced_summary(&sid, uid.clone(), &counts)
+                    .await
+            {
+                let suppressed: u64 = counts.values().sum();
+                error!(session_id = %sid, why = e.why, suppressed, "MCP coalesced count refused by the audit pipe");
+            }
             let stats = this.inner.recording.finalize(&sid, &reason, partial).await;
             let Some(FinalizeStats {
                 blake3_hex,
@@ -1071,6 +1439,481 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    fn counts(list: &[(&str, &str, u64)]) -> Suppressed {
+        list.iter()
+            .map(|(d, r, n)| ((d.to_string(), r.to_string()), *n))
+            .collect()
+    }
+
+    fn full_window(start: f64, suppressed: Suppressed) -> RefusalWindow {
+        RefusalWindow {
+            start,
+            last: start,
+            sent: THROTTLE_WORM_PER_WINDOW,
+            suppressed,
+            finished_at: None,
+        }
+    }
+
+    fn sent_details(rx: &mut mpsc::Receiver<Message>) -> Vec<Value> {
+        let mut got = Vec::new();
+        while let Ok(Message::AuditEvent { details, .. }) = rx.try_recv() {
+            got.push(serde_json::from_str::<Value>(&details).unwrap());
+        }
+        got
+    }
+
+    async fn throttled_list(audit: &McpAudit, sid: &str) -> std::io::Result<()> {
+        audit
+            .record_tool_call(
+                sid,
+                Some("u-1"),
+                "echo",
+                "throttle",
+                "rate_limited",
+                None,
+                None,
+            )
+            .await
+    }
+
+    /// A retryable refused line in a new window brings the last window's
+    /// counts to the WORM log first; a count the audit pipe refuses at
+    /// the visit's end is logged, the end goes on.
+    #[tokio::test]
+    async fn a_new_refusal_window_sends_the_last_ones_count_first() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let audit = McpAudit::with_recording_dir(temp_dir("throttle-window")).with_audit_tx(tx);
+        audit.clock().freeze(1_000.0);
+        audit.inner.coalesced.lock().windows.insert(
+            "s-win".into(),
+            full_window(0.0, counts(&[("throttle", "rate_limited", 7)])),
+        );
+        throttled_list(&audit, "s-win").await.unwrap();
+        let got = sent_details(&mut rx);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0]["event"], THROTTLE_COALESCED_EVENT);
+        assert_eq!(got[0]["suppressed"], 7);
+        assert!(got[0].get("counts").is_none(), "{got:?}");
+        assert_eq!(got[1]["event"], "tools/call");
+        assert_eq!(got[1]["decision"], "throttle");
+
+        // No audit pipe: the count is refused, the visit still ends.
+        let bare = McpAudit::with_recording_dir(temp_dir("throttle-bare"));
+        bare.inner.coalesced.lock().windows.insert(
+            "s-bare".into(),
+            full_window(0.0, counts(&[("suspended", "session_suspended", 3)])),
+        );
+        bare.finalize_recording("s-bare", None, "user_terminated", false);
+        crate::test_support::wait_until("the count is taken", || {
+            bare.inner.coalesced.lock().windows["s-bare"]
+                .finished_at
+                .is_some()
+        })
+        .await;
+    }
+
+    /// Unit: a visit's retryable refused WORM lines, window by window:
+    /// the first ten of a minute go whatever their kind, the rest are
+    /// counted by decision and reason; the next window's first line
+    /// brings the counts; another visit has its own share; the end of the
+    /// visit takes the last counts.
+    #[test]
+    fn retryable_worm_lines_are_coalesced_per_visit_and_window() {
+        let c = RefusalCoalescer::default();
+        for i in 0..THROTTLE_WORM_PER_WINDOW {
+            let (d, r) = if i % 2 == 0 {
+                ("throttle", "rate_limited")
+            } else {
+                ("suspended", "session_suspended")
+            };
+            assert_eq!(c.gate("s-1", d, r, 100.0), CoalescedWorm::Send);
+        }
+        assert_eq!(
+            c.gate("s-1", "throttle", "rate_limited", 101.0),
+            CoalescedWorm::Skip
+        );
+        assert_eq!(
+            c.gate("s-1", "deny", "step_inflight", 159.9),
+            CoalescedWorm::Skip
+        );
+        assert_eq!(
+            c.gate("s-1", "deny", "step_inflight", 159.9),
+            CoalescedWorm::Skip
+        );
+        assert_eq!(
+            c.gate("s-2", "throttle", "rate_limited", 159.9),
+            CoalescedWorm::Send,
+            "own share"
+        );
+        assert_eq!(
+            c.gate("s-1", "throttle", "rate_limited", 160.0),
+            CoalescedWorm::SummaryThenSend(counts(&[
+                ("deny", "step_inflight", 2),
+                ("throttle", "rate_limited", 1),
+            ]))
+        );
+        for _ in 1..THROTTLE_WORM_PER_WINDOW {
+            assert_eq!(
+                c.gate("s-1", "throttle", "rate_limited", 161.0),
+                CoalescedWorm::Send
+            );
+        }
+        assert_eq!(
+            c.gate("s-1", "throttle", "rate_limited", 162.0),
+            CoalescedWorm::Skip
+        );
+        assert_eq!(
+            c.take("s-1", 163.0),
+            counts(&[("throttle", "rate_limited", 1)])
+        );
+        assert!(c.take("s-1", 163.0).is_empty(), "forgotten once taken");
+        // A quiet window rolls over without a count.
+        assert_eq!(
+            c.gate("s-2", "throttle", "rate_limited", 300.0),
+            CoalescedWorm::Send
+        );
+        assert!(c.take("s-2", 300.0).is_empty());
+        // Wire: the names and numbers an auditor reads.
+        assert_eq!(THROTTLE_COALESCED_EVENT, "mcp_throttle_coalesced");
+        assert_eq!(REFUSALS_COALESCED_EVENT, "mcp_refusals_coalesced");
+        assert_eq!(THROTTLE_WORM_PER_WINDOW, 10);
+        assert_eq!(THROTTLE_WORM_WINDOW_SECS, 60);
+    }
+
+    /// Unit: the refusals an agent is right to retry are the coalesced
+    /// ones; a policy refusal, an allowed call or a server's error is not.
+    #[test]
+    fn only_retryable_refusals_are_coalesced() {
+        for (decision, reason, retryable) in [
+            ("throttle", "rate_limited", true),
+            ("suspended", "session_suspended", true),
+            ("deny", "pdp_unavailable", true),
+            ("deny", "step_inflight", true),
+            ("deny", "server_unverifiable", true),
+            ("deny", "tool_definition_drift", true),
+            ("deny", "session_suspended", true),
+            ("deny", "refused_while_waiting", true),
+            ("hitl_deny", "step_inflight", true),
+            ("deny", "tool_not_allowed", false),
+            ("hitl_deny", "hitl_denied_or_exhausted", false),
+            ("allow", "ok", false),
+            ("hitl_pending", "tool_approval_required", true),
+            ("mandate_replay", "ok", true),
+            ("upstream_error", "upstream_protocol_error", false),
+        ] {
+            assert_eq!(
+                is_retryable_refusal(decision, reason),
+                retryable,
+                "{decision} {reason}"
+            );
+        }
+    }
+
+    /// Unit + wire: the coalesced line keeps its throttle-only shape, and
+    /// names each decision and reason once other refusals are counted.
+    #[test]
+    fn the_coalesced_line_counts_each_decision_and_reason() {
+        let (kind, mut ev) = coalesced_summary("s-1", &counts(&[("throttle", "rate_limited", 4)]));
+        assert_eq!(kind, AuditEventType::McpToolCallThrottled);
+        assert!(ev.as_object_mut().unwrap().remove("ts").is_some());
+        assert_eq!(
+            ev,
+            json!({"session_id": "s-1", "event": "mcp_throttle_coalesced",
+                   "suppressed": 4, "window_seconds": 60})
+        );
+        let (kind, mut ev) = coalesced_summary(
+            "s-1",
+            &counts(&[
+                ("throttle", "rate_limited", 4),
+                ("deny", "step_inflight", 2),
+                ("suspended", "session_suspended", 1),
+            ]),
+        );
+        assert_eq!(kind, AuditEventType::McpToolCallDenied);
+        assert!(ev.as_object_mut().unwrap().remove("ts").is_some());
+        assert_eq!(
+            ev,
+            json!({"session_id": "s-1", "event": "mcp_refusals_coalesced",
+            "suppressed": 7, "window_seconds": 60,
+            "counts": [
+                {"decision": "deny", "reason": "step_inflight", "suppressed": 2},
+                {"decision": "suspended", "reason": "session_suspended", "suppressed": 1},
+                {"decision": "throttle", "reason": "rate_limited", "suppressed": 4}
+            ]})
+        );
+    }
+
+    /// A summary the audit pipe lost (no pipe) gives its count back to
+    /// the window: the next window's summary carries it, nothing is lost.
+    #[tokio::test]
+    async fn a_lost_summary_keeps_its_count_for_the_next_window() {
+        let bare = McpAudit::with_recording_dir(temp_dir("summary-lost"));
+        bare.clock().freeze(1_000.0);
+        bare.inner.coalesced.lock().windows.insert(
+            "s-lost".into(),
+            full_window(0.0, counts(&[("throttle", "rate_limited", 5)])),
+        );
+        assert!(throttled_list(&bare, "s-lost").await.is_err());
+        assert_eq!(
+            bare.inner.coalesced.lock().windows["s-lost"].suppressed,
+            counts(&[("throttle", "rate_limited", 5)]),
+            "the count is back in the window"
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let audit = bare.with_audit_tx(tx);
+        audit.clock().advance(f64::from(THROTTLE_WORM_WINDOW_SECS));
+        throttled_list(&audit, "s-lost").await.unwrap();
+        let got = sent_details(&mut rx);
+        assert_eq!(got[0]["event"], THROTTLE_COALESCED_EVENT, "{got:?}");
+        assert_eq!(got[0]["suppressed"], 5);
+        // A visit that ended takes no count back: the count is logged as
+        // lost, a live one takes it back.
+        assert!(
+            !audit
+                .inner
+                .coalesced
+                .restore("s-gone", counts(&[("throttle", "x", 1)]))
+        );
+        assert!(audit.inner.coalesced.take("s-ended", 1_000.0).is_empty());
+        assert_eq!(
+            audit.give_back(
+                "s-ended",
+                counts(&[
+                    ("throttle", "rate_limited", 2),
+                    ("hitl_pending", "tool_approval_required", 3)
+                ])
+            ),
+            5
+        );
+        assert_eq!(
+            audit.give_back("s-lost", counts(&[("throttle", "rate_limited", 4)])),
+            0
+        );
+        assert_eq!(
+            audit.inner.coalesced.lock().windows["s-lost"].suppressed,
+            counts(&[("throttle", "rate_limited", 4)])
+        );
+    }
+
+    /// A summary refused but kept in the queue is delivered by the next
+    /// drain; its count is not given back, so it is never counted twice.
+    #[tokio::test]
+    async fn a_queued_summary_is_delivered_once() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let audit =
+            McpAudit::with_recording_dir(temp_dir("summary-kept")).with_audit_tx(tx.clone());
+        audit.set_worm_send_timeout(Duration::from_millis(10));
+        audit.clock().freeze(1_000.0);
+        let filler = Message::AuditEvent {
+            timestamp: 0,
+            event_type: AuditEventType::McpToolCallThrottled,
+            user_id: None,
+            session_id: None,
+            source_ip: None,
+            details: "{}".into(),
+        };
+        tx.try_send(filler).unwrap();
+        audit.inner.coalesced.lock().windows.insert(
+            "s-kept".into(),
+            full_window(0.0, counts(&[("throttle", "rate_limited", 6)])),
+        );
+        assert!(throttled_list(&audit, "s-kept").await.is_err());
+        assert!(
+            audit.inner.coalesced.lock().windows["s-kept"]
+                .suppressed
+                .is_empty()
+        );
+        assert_eq!(audit.inner.worm.queued_len(), 1, "the summary waits");
+        assert!(matches!(
+            rx.recv().await,
+            Some(Message::AuditEvent { timestamp: 0, .. })
+        ));
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(Message::AuditEvent { details, .. }) = rx.recv().await {
+                got.push(serde_json::from_str::<Value>(&details).unwrap());
+                if got.len() == 3 {
+                    break;
+                }
+            }
+            got
+        });
+        throttled_list(&audit, "s-kept").await.unwrap();
+        audit.clock().advance(f64::from(THROTTLE_WORM_WINDOW_SECS));
+        throttled_list(&audit, "s-kept").await.unwrap();
+        let got = reader.await.unwrap();
+        let summaries: Vec<_> = got
+            .iter()
+            .filter(|d| d["event"] == THROTTLE_COALESCED_EVENT)
+            .collect();
+        assert_eq!(summaries.len(), 1, "{got:?}");
+        assert_eq!(summaries[0]["suppressed"], 6);
+    }
+
+    /// Battle: refused lines racing the visit's end. The end is forced
+    /// first, then a late line: it goes to the WORM log and opens no
+    /// window. Then thirty-two writers race the end for real: whatever
+    /// the order, no live window of the finished visit is left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_a_refused_line_racing_the_end_opens_no_window() {
+        let c = RefusalCoalescer::default();
+        assert!(c.take("s-late", 10.0).is_empty());
+        assert_eq!(
+            c.gate("s-late", "throttle", "rate_limited", 11.0),
+            CoalescedWorm::Send
+        );
+        assert_eq!(c.lock().windows["s-late"].finished_at, Some(10.0));
+
+        let audit = McpAudit::with_recording_dir(temp_dir("race-end")).attach_blackhole();
+        let barrier = Arc::new(tokio::sync::Barrier::new(33));
+        let mut writers = Vec::new();
+        for _ in 0..32 {
+            let (audit, barrier) = (audit.clone(), Arc::clone(&barrier));
+            writers.push(tokio::spawn(async move {
+                barrier.wait().await;
+                for _ in 0..4 {
+                    let _ = throttled_list(&audit, "s-race").await;
+                }
+            }));
+        }
+        barrier.wait().await;
+        audit.finalize_recording("s-race", None, "user_terminated", false);
+        for w in writers {
+            w.await.unwrap();
+        }
+        crate::test_support::wait_until("the visit is finished", || {
+            audit
+                .inner
+                .coalesced
+                .lock()
+                .windows
+                .get("s-race")
+                .is_some_and(|w| w.finished_at.is_some())
+        })
+        .await;
+        let _ = throttled_list(&audit, "s-race").await;
+        let st = audit.inner.coalesced.lock();
+        let w = &st.windows["s-race"];
+        assert!(w.finished_at.is_some() && w.suppressed.is_empty(), "{w:?}");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 64, failure_persistence: None, ..Default::default()
+        })]
+
+        /// Any sequence of retryable refused lines over two visits: at most
+        /// the share per visit and window reaches the WORM log, and every
+        /// line kept out is counted once, in a summary or at the end.
+        #[test]
+        fn every_line_kept_out_is_counted_once(
+            steps in proptest::collection::vec(
+                (0usize..2, 0usize..5, 0u32..40), 1..300),
+        ) {
+            const KINDS: [(&str, &str); 5] = [
+                ("throttle", "rate_limited"),
+                ("suspended", "session_suspended"),
+                ("deny", "step_inflight"),
+                ("hitl_pending", "tool_approval_required"),
+                ("mandate_replay", "ok"),
+            ];
+            for (d, r) in KINDS {
+                proptest::prop_assert!(is_retryable_refusal(d, r), "{} {}", d, r);
+            }
+            let c = RefusalCoalescer::default();
+            let mut now = 0.0;
+            let mut skipped: HashMap<&str, u64> = HashMap::new();
+            let mut counted: HashMap<&str, u64> = HashMap::new();
+            // The model's windows: (start, lines sent in it).
+            let mut windows: HashMap<&str, (f64, u32)> = HashMap::new();
+            for (visit, kind, gap) in steps {
+                now += f64::from(gap) * 0.5;
+                let sid = ["s-a", "s-b"][visit];
+                let (d, r) = KINDS[kind];
+                let w = windows.entry(sid).or_insert((now, 0));
+                if now - w.0 >= f64::from(THROTTLE_WORM_WINDOW_SECS) {
+                    *w = (now, 0);
+                }
+                match c.gate(sid, d, r, now) {
+                    CoalescedWorm::Skip => *skipped.entry(sid).or_default() += 1,
+                    CoalescedWorm::Send => w.1 += 1,
+                    CoalescedWorm::SummaryThenSend(n) => {
+                        *counted.entry(sid).or_default() += n.values().sum::<u64>();
+                        w.1 += 1;
+                    }
+                }
+                proptest::prop_assert!(w.1 <= THROTTLE_WORM_PER_WINDOW);
+            }
+            for sid in ["s-a", "s-b"] {
+                *counted.entry(sid).or_default() += c.take(sid, now).values().sum::<u64>();
+                proptest::prop_assert_eq!(counted.get(sid), skipped.get(sid).or(Some(&0)));
+            }
+        }
+    }
+
+    /// Unit: once a window, finished visits past their keep and idle
+    /// windows with nothing counted are forgotten; a window still holding
+    /// a count stays until a summary takes it.
+    #[test]
+    fn the_sweep_forgets_finished_visits_and_idle_windows() {
+        let c = RefusalCoalescer::default();
+        assert!(c.take("s-done", 0.0).is_empty());
+        c.gate("s-idle", "throttle", "rate_limited", 0.0);
+        c.lock().windows.insert(
+            "s-held".into(),
+            full_window(0.0, counts(&[("throttle", "x", 1)])),
+        );
+        // Within a window of the last sweep: nothing is swept.
+        c.lock().last_sweep = 100.0;
+        c.gate("s-other", "throttle", "rate_limited", 2.0 * 60.0);
+        assert!(c.lock().windows.contains_key("s-idle"));
+        c.gate(
+            "s-other",
+            "throttle",
+            "rate_limited",
+            FINISHED_VISIT_KEEP_SECS,
+        );
+        let st = c.lock();
+        assert!(!st.windows.contains_key("s-done"));
+        assert!(!st.windows.contains_key("s-idle"));
+        assert!(st.windows.contains_key("s-held"));
+        assert!(st.windows.contains_key("s-other"));
+    }
+
+    /// Invariant: every retryable deny reason is one the relay really
+    /// records (a typo would leave its loop uncoalesced), and the list is
+    /// frozen; a `tools/call` line reaches the WORM log only through the
+    /// coalescing gate.
+    #[test]
+    fn retryable_reasons_are_recorded_and_tool_calls_are_gated() {
+        assert_eq!(
+            RETRYABLE_DENY_REASONS,
+            [
+                "pdp_unavailable",
+                "step_inflight",
+                "server_unverifiable",
+                "tool_definition_drift",
+                "session_suspended",
+                "refused_while_waiting",
+            ]
+        );
+        let main = include_str!("main.rs");
+        let relay = include_str!("relay_recheck.rs");
+        for r in RETRYABLE_DENY_REASONS {
+            let lit = format!("\"{r}\"");
+            assert!(main.contains(&lit) || relay.contains(&lit), "{r}");
+        }
+        let src = include_str!("audit.rs");
+        let body = src
+            .split("pub async fn record_tool_call(")
+            .nth(1)
+            .and_then(|b| b.split("pub async fn record_tool_call_intent(").next())
+            .unwrap();
+        assert!(body.contains("self.emit_worm_coalesced("), "{body}");
+        assert!(!body.contains("self.emit_worm("), "{body}");
+    }
 
     #[tokio::test]
     async fn append_redacts_token_before_disk() {
@@ -1771,7 +2614,7 @@ mod tests {
         let before = audit.worm_dropped();
         let worm = &audit.inner.worm;
         let mut st = worm.lock();
-        worm.park_locked(&mut st, AuditEventType::McpHitlExpired, msg);
+        assert!(!worm.park_locked(&mut st, AuditEventType::McpHitlExpired, msg));
         assert_eq!(st.queue.len(), WORM_OVERFLOW_MAX);
         drop(st);
         assert_eq!(audit.worm_dropped(), before + 1);
