@@ -15,10 +15,15 @@ use super::*;
 pub(crate) const MAX_COMPARE_PAGES: usize = 32;
 
 /// A signal for the server of `sess`. Compares at most once a minute per
-/// server; signals inside the minute are grouped.
-pub(crate) fn raise_signal(state: &GatewayState, sess: &Session, signal: server_watch::Signal) {
+/// server; signals inside the minute are grouped. `true` when the signal
+/// started or planned a comparison (and was written to `sess`'s JSONL).
+pub(crate) fn raise_signal(
+    state: &GatewayState,
+    sess: &Session,
+    signal: server_watch::Signal,
+) -> bool {
     let Some(asset) = sess.asset_id.clone().filter(|a| !a.is_empty()) else {
-        return;
+        return false;
     };
     let verdict = state
         .server_watch
@@ -33,8 +38,9 @@ pub(crate) fn raise_signal(state: &GatewayState, sess: &Session, signal: server_
     };
     if noisy.is_none() && at.is_none() {
         // Grouped into a planned comparison: a signal costs no more.
-        return;
+        return false;
     }
+    let planned = at.is_some();
     if at.is_some()
         && let Err(e) = state.audit.record_method(
             &sess.session_id,
@@ -70,6 +76,33 @@ pub(crate) fn raise_signal(state: &GatewayState, sess: &Session, signal: server_
         }
         compare_server_cards(&state, &asset).await;
     });
+    planned
+}
+
+/// What a comparison found is written to the JSONL of every visit it
+/// compared, not only the one it read through: each visit's recording
+/// shows when its server was checked.
+fn record_on_visits(state: &GatewayState, visits: &[Session], event: &str, payload: &Value) {
+    for v in visits {
+        if let Err(e) = state
+            .audit
+            .record_method(&v.session_id, event, payload.clone())
+        {
+            warn!(session_id = %v.session_id, error = %e, "MCP comparison event not written to the audit");
+        }
+    }
+}
+
+/// A comparison planned again: the signal goes to every visit compared.
+fn retry_on_visits(state: &GatewayState, visits: &[Session]) {
+    if raise_signal(state, &visits[0], server_watch::Signal::Retry) {
+        record_on_visits(
+            state,
+            &visits[1..],
+            "mcp_server_signal",
+            &json!({ "signal": server_watch::Signal::Retry.as_str() }),
+        );
+    }
 }
 
 /// Compare the cards of `asset` every [`GatewayState::compare_period`]
@@ -364,7 +397,7 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
     if failed {
         if state.server_watch.failed(asset) {
             warn!(asset_id = %asset, "MCP server cards could not be read; trying again");
-            raise_signal(state, &visits[0], server_watch::Signal::Retry);
+            retry_on_visits(state, &visits);
         } else {
             // Out of retries: nothing of this server is callable until a
             // comparison succeeds (fail-closed), and the next visit to
@@ -375,7 +408,7 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
     } else if busy {
         // The agents hold the connections: no failure of the server.
         info!(asset_id = %asset, "MCP connections busy; comparison planned again");
-        raise_signal(state, &visits[0], server_watch::Signal::Retry);
+        retry_on_visits(state, &visits);
     } else {
         state.server_watch.succeeded(asset);
     }
@@ -393,26 +426,24 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
             }
         }
     }
-    let Some(reader) = first_reader else {
+    if first_reader.is_none() {
         return;
-    };
+    }
     if !failed && !busy && state.asset_holds.verified(asset) {
         info!(asset_id = %asset, "MCP server verified again; its tools are served");
-        if let Err(e) = state.audit.record_method(
-            &reader.session_id,
+        record_on_visits(
+            state,
+            &visits,
             "mcp_server_verified",
-            json!({ "asset_id": asset }),
-        ) {
-            warn!(session_id = %reader.session_id, error = %e, "MCP server verified not written to the audit");
-        }
+            &json!({ "asset_id": asset }),
+        );
     }
-    if let Err(e) = state.audit.record_method(
-        &reader.session_id,
+    record_on_visits(
+        state,
+        &visits,
         "mcp_server_compared",
-        json!({ "tools": listed, "changed": seen.len() }),
-    ) {
-        warn!(session_id = %reader.session_id, error = %e, "MCP comparison not written to the audit");
-    }
+        &json!({ "tools": listed, "changed": seen.len() }),
+    );
     let mut reported = std::collections::HashSet::new();
     for (v, d, per_caller) in changed {
         let hidden_for_caller = per_caller && d.live_fp == tool_drift::ABSENT_LIVE_FP;
