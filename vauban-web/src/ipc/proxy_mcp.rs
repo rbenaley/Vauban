@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 const MCP_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -612,11 +612,11 @@ impl ProxyMcpClient {
                         )
                         .await
                         {
-                            warn!(
+                            error!(
                                 session_id = %sid,
                                 pending_id = %pid,
                                 error = %e,
-                                "Failed to queue mcp.hitl_pending emails"
+                                "HITL reviewers NOT mailed: failed to queue mcp.hitl_pending emails"
                             );
                         }
                     });
@@ -974,6 +974,18 @@ mod tests {
         assert!(
             arm.contains("queue_hitl_pending"),
             "HITL pending notify must queue mcp.hitl_pending"
+        );
+        // What an operator reads when the reviewers could not be told
+        // (the policy did not answer): an error, literally this sentence.
+        assert!(
+            arm.contains(concat!(
+                "error!(\n",
+                "                                session_id = %sid,\n",
+                "                                pending_id = %pid,\n",
+                "                                error = %e,\n",
+                "                                \"HITL reviewers NOT mailed: failed to queue mcp.hitl_pending emails\""
+            )),
+            "a HITL mail that could not be queued is logged as an error"
         );
     }
 }

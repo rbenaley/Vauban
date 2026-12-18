@@ -1034,7 +1034,15 @@ returning it while the agent retries; nothing reaches upstream until a
 human approves on `/sessions/mcp`. Separation of duties: the user who
 opened the visit, and the `vbn_` that opened it, cannot approve. HITL
 offers Approve and Deny only; it is neither a contestation nor an IAM
-lever. Mail is sent on pending and on decision. When two staff decide
+lever. Mail is sent on pending and on decision. The pending mail (and
+the contestation mail) goes to the accounts whose role holds
+`sessions:supervise` in the access policy, the ones who can decide,
+minus the requester; a staff or superuser flag alone is not enough. If
+access does not answer, no list is guessed: the lookup is an error,
+nothing is queued, and `vauban-web` logs at error level "HITL reviewers
+NOT mailed: failed to queue mcp.hitl_pending emails" (contestation:
+"Contestation reviewers NOT mailed: ..."). The pending itself is not
+held by it; it stays listed on `/sessions/mcp`. When two staff decide
 the same pending at once, web claims it atomically before forwarding:
 one decision reaches the proxy, the other is told it was already
 decided. If the proxy did not take the decision, the pending stays
@@ -2059,6 +2067,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Upstream secret: the MCP arms of both builders keep a non-empty secret as `password`, blank keeps the stored one, no SSH or RDP field is added (`build_connection_config_mcp_keeps_the_upstream_secret_only`, `compute_updated_connection_config_mcp_blank_keeps_new_replaces`); MCP takes only its own field, a control character is refused (`form_password_takes_the_field_of_the_asset_type`); the remove box (`apply_mcp_upstream_secret_removal_rules`); the refusal sentences (`mcp_upstream_secret_sentences`); the forms render the field, never a value, and hide the generic Secret for MCP (`create_form_offers_the_mcp_upstream_secret`, `edit_form_offers_the_mcp_upstream_secret`, `edit_form_hides_the_generic_secret_for_mcp`) | `vauban-web/src/handlers/web/tests.rs`, `vauban-web/src/templates/assets/asset_create.rs`, `asset_edit.rs` |
 | HITL gate records: every refusal and answer of the HITL gate is recorded before it is sent (`gwt_hitl_answers_the_record_refuses_are_recording_sync_failed`) | `vauban-proxy-mcp/src/main.rs` |
 | Ticket never cached: the `Cache-Control` value is `no-store` (`the_ticket_page_is_sent_no_store`) | `vauban-web/src/handlers/web/mcp.rs` |
+| Review mails to supervisors: an account is a reviewer when the role it acts as (`role:superuser`, `role:staff`, `role:user`) holds `sessions:supervise` (`supervisors_are_read_from_the_role_the_account_acts_as`) | `vauban-web/src/services/mcp_mail.rs` |
 
 ### 13.2 Invariants and Lint
 
@@ -2074,6 +2083,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | A sealed step is settled by the digest it was allowed under; only a call that never left gives it back | `shared/tests/mcp_source_invariants.rs` (`sealed_steps_are_settled_by_the_digest_they_were_allowed_under`) |
 | Packaging | `vauban-web/tests/web/mcp_pkg_packaging_invariants_test.rs` |
 | No lab escape hatch | `vauban-proxy-mcp/scripts/check_mcp_no_lab_escape.sh` |
+| Review mails to supervisors: HITL and contestation mails read `load_supervisor_contacts` through the access client, drift mails the approvers; the lookup propagates an unanswered policy, never `unwrap_or` (`helper_uses_approver_pool_and_requester_mail_gate`); a HITL mail that could not be queued is logged at error level (`pending_notify_broadcasts_sidebar_badge`) | `vauban-web/src/services/mcp_mail.rs`, `vauban-web/src/ipc/proxy_mcp.rs` |
 | Ticket never cached: both ticket responses of Connect (full page and HTMX) and the hop 1 answer set `TICKET_CACHE_CONTROL` themselves (`the_ticket_page_is_sent_no_store`) | `vauban-web/src/handlers/web/mcp.rs` |
 | Upstream TLS mandatory | `check_mcp_upstream_tls_mandatory.sh` |
 | HITL decisions web-only | `check_mcp_hitl_web_only.sh` |
@@ -2133,6 +2143,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Bound secrets: a secret of asset A never opens for asset B, a shared-domain secret never opens as an MCP secret (`prop_a_secret_of_asset_a_never_opens_for_asset_b`, `prop_a_shared_domain_secret_never_opens_as_an_mcp_secret`) | `vauban-vault/tests/vault_bound_proptest.rs` |
 | Bound secrets: any rewritten header byte fails (`prop_any_rewritten_header_byte_fails`) | `vauban-vault/tests/vault_bound_proptest.rs` |
 | Ticket never cached: not applicable, the header is a constant that depends on no input | — |
+| Review mails to supervisors: for any policy and account flags, an account is a reviewer exactly when its own role holds `sessions:supervise`; a grant to another role never lets it in (`prop_a_reviewer_is_exactly_a_holder_of_its_own_role`) | `vauban-web/src/services/mcp_mail.rs` |
 | MCP secret migration: a non-string secret is never written, other secret keys are told by name (`proptest_a_non_string_secret_is_never_written`, `proptest_other_secret_keys_are_told_by_name`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
 
 ### 13.4 Battle
@@ -2169,6 +2180,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | A plan approved while the call waits on the record of an expired pending runs its step, then the same call is answered from the cache (`battle_a_plan_approved_while_the_call_waits_runs_its_step_then_replays_it`) | `vauban-proxy-mcp/src/main.rs` |
 | The decision author keys are validated while visits are written (`battle_the_author_keys_are_validated_while_visits_are_written`) | `vauban-db/tests/migrate_runner_test.rs` |
 | Ticket never cached: not applicable, a response header writes no shared row | — |
+| Review mails to supervisors: not applicable, the lookup only reads; two queues of one event are already one row (deterministic `event_id`, `Duplicate`) | — |
 
 ### 13.5 End-to-End and Attack
 
@@ -2223,6 +2235,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | The operator entry point dry-runs over every asset (`the_operator_entry_point_dry_runs_over_every_asset`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
 | With MCP recording off a human cut still decides with its author (`a_cut_without_recording_still_decides_with_its_author`) | `vauban-web/tests/web/mcp_cut_authors_e2e_test.rs` |
 | MCP secret migration end to end: `--accept-shared` naming an unknown or non-MCP asset fails the step, a nested secret or an SSH key on an MCP row fails the step (`e2e_accept_shared_naming_an_unknown_or_non_mcp_asset_fails_the_step`, `e2e_a_nested_secret_or_an_ssh_key_on_an_mcp_row_fails_the_step`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
+| Review mails to supervisors: with `sessions:supervise` granted to `role:staff` only, a HITL pending and a contestation mail a staff account, never a superuser, the requester or the opener; with no role holding it nobody is mailed; an access service that does not answer is a `supervisor lookup:` error for both and nothing is queued; a HITL pending reported by the proxy while access does not answer is logged at error level with its cause and pending id (`hitl_review_mail_follows_the_supervise_permission`, `contestation_review_mail_follows_the_supervise_permission`, `an_unanswered_policy_is_an_error_not_an_empty_reviewer_list`, `a_hitl_pending_whose_reviewers_cannot_be_read_is_logged_as_an_error`) | `vauban-web/tests/web/mcp_supervisor_mail_e2e_test.rs` |
 | Ticket never cached: a granted Connect (full page and HTMX) shows the `vbw_` ticket with `Cache-Control: no-store`, and so does a granted hop 1 (`connect_mcp_ticket_page_is_never_stored`, `hop1_ticket_response_is_never_stored`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | The `20261216190000` rollback never drops a kept removal author (`a_rollback_never_drops_a_kept_removal_author`); the `20261216090000` rollback never drops a kept decision author (`a_rollback_never_drops_a_kept_decision_author`) | `vauban-db/tests/migrate_runner_test.rs` |
 
@@ -2249,6 +2262,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | A call refused while it waited: the refused-while-waiting reason, `outcome` `refused`, the retry sentence (`a_call_refused_while_it_waited_is_frozen`); a visit's life: a plan refused over an active mission or an unsealable one, and the 15-second sweep (`visit_life_records_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | Every sentence the validator writes for a refused schema, pattern, pattern budget or argument, `- next to \w inside a character class`, `\a` and `\U` included (`schema_refusals_are_frozen`, `pattern_refusals_are_frozen`, `pattern_budget_refusals_are_frozen`, `argument_refusals_are_frozen`) | `shared/tests/json_schema_wire_frozen_test.rs` |
 | MCP secrets sealed for their asset: the domain names, `VBOUND01`, the header length and the associated-data prefix (`bound_literals_are_frozen`); the proxy's refusal sentences and secret kinds (`refusal_sentences_are_frozen`); the migration's literals (`migration_literals_are_frozen`); `VaultEncryptBound` 138 and `VaultDecryptBound` 139 golden bytes | `shared/src/vault_envelope.rs`, `vauban-proxy-mcp/src/vault.rs`, `vauban-supervisor/src/mcp_secret_migration.rs`, `shared/tests/mcp_wire_frozen_test.rs` |
+| What an operator reads when reviewers were not mailed: the error prefix `supervisor lookup: ` (`an_unanswered_policy_is_an_error_not_an_empty_reviewer_list`) and the log sentence "HITL reviewers NOT mailed: failed to queue mcp.hitl_pending emails" at error level (`pending_notify_broadcasts_sidebar_badge`, `a_hitl_pending_whose_reviewers_cannot_be_read_is_logged_as_an_error`) | `vauban-web/tests/web/mcp_supervisor_mail_e2e_test.rs`, `vauban-web/src/ipc/proxy_mcp.rs` |
 | What a browser or proxy reads on a ticket response: `Cache-Control` `no-store`, literally, on Connect (full page and HTMX) and hop 1 (`connect_mcp_ticket_page_is_never_stored`, `hop1_ticket_response_is_never_stored`, `the_ticket_page_is_sent_no_store`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `vauban-web/src/handlers/web/mcp.rs` |
 | `--accept-shared` takes asset UUIDs (`accept_shared_takes_asset_uuids`); the refusal sentences (a secret left, not a string, not a secret of an MCP asset, not a 32-byte seed, an `--accept-shared` UUID naming no MCP asset) and the closing JSON line (`migration_literals_are_frozen`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
 
@@ -2259,6 +2273,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | A tunnel without a valid ticket, a trickled or stalled request, a client that stops reading, a browser upgrade and one IPv6 /64 against the per-address cap | `docs/runbooks/mcp_staging_gwt_acceptance.md` (J2) |
 | MCP decisions audited first: with the audit service stopped, a claim and an HITL decision change nothing and say so; restarted, they land with one line each; a resume is recorded before the visit runs again | `docs/runbooks/mcp_staging_gwt_acceptance.md` (section G3) |
 | Secrets never reach a recording: a visit's JSONL and player show `***` in place of each secret, a refused call shows only its digest | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section K) |
+| Review mails reach supervisors only, and an unanswered policy is logged: a staff account without `sessions:supervise` gets no HITL mail; with `vauban-access` not answering, nothing is queued and the web log holds "HITL reviewers NOT mailed" | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section B, steps 5 and 6) |
 | The ticket is never cached: Connect's ticket page and the hop 1 answer carry `Cache-Control: no-store` | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section A, step 6) |
 | A visit that fills its recording ends with `recording_limit` | `docs/runbooks/mcp_staging_gwt_acceptance.md` section H |
 | A retry loop: forty throttled calls leave forty JSONL lines, ten WORM lines and one `mcp_throttle_coalesced` line at the end | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section W) |
