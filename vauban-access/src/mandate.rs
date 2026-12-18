@@ -307,6 +307,76 @@ mod tests {
         assert_eq!(counter.len(), 2);
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// A window, when there is one, starts after the issuance and
+        /// ends no later than the ceiling and no later than the
+        /// approval.
+        #[test]
+        fn window_end_respects_every_bound(
+            minutes in -10i64..5000,
+            ceiling in 1i64..2000,
+            approval in proptest::option::of(-3600i64..200_000),
+        ) {
+            let issued = at(0);
+            let approval_at = approval.map(at);
+            match opening_window_end(issued, minutes, ceiling, approval_at) {
+                Some(end) => {
+                    proptest::prop_assert!(end > issued);
+                    proptest::prop_assert!(end <= at(ceiling * 60));
+                    proptest::prop_assert!(end <= at(minutes.clamp(1, ceiling) * 60));
+                    if let Some(expiry) = approval_at {
+                        proptest::prop_assert!(end <= expiry);
+                    }
+                }
+                None => {
+                    // Only an approval already over leaves no window.
+                    proptest::prop_assert!(approval.is_some_and(|a| a <= 0));
+                }
+            }
+        }
+
+        /// A deadline is the earliest of the terms that exist, and
+        /// exists as soon as one of them does.
+        #[test]
+        fn deadline_is_the_earliest_existing_term(
+            duration in proptest::option::of(-10i32..100_000),
+            approval in proptest::option::of(0i64..200_000),
+        ) {
+            let by_duration = duration.filter(|d| *d > 0).map(|d| at(i64::from(d)));
+            let by_approval = approval.map(at);
+            let expected = match (by_duration, by_approval) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            proptest::prop_assert_eq!(
+                connection_deadline(at(0), duration, by_approval),
+                expected
+            );
+        }
+
+        /// A counter never admits more than the allowance in a
+        /// minute, whatever the order of the requests.
+        #[test]
+        fn counter_never_exceeds_the_allowance_per_minute(
+            requests in proptest::collection::vec((0i32..4, 0i64..180), 0..400),
+        ) {
+            let mut counter = ResolutionCounter::default();
+            let mut sorted = requests.clone();
+            sorted.sort_by_key(|(_, t)| *t);
+            let mut admitted: HashMap<(i32, i64), u32> = HashMap::new();
+            for (mandate, now) in sorted {
+                if counter.admit(mandate, now) {
+                    *admitted.entry((mandate, now.div_euclid(60))).or_default() += 1;
+                }
+            }
+            for count in admitted.values() {
+                proptest::prop_assert!(*count <= MAX_RESOLUTIONS_PER_MINUTE);
+            }
+        }
+    }
+
     #[test]
     fn counter_is_bounded_and_evicts_older_minutes() {
         let mut counter = ResolutionCounter::default();

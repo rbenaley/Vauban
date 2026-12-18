@@ -188,6 +188,10 @@ name = "sftp_mandate_proptest"
 required-features = ["sftp-mandate"]
 
 [[test]]
+name = "mandate_proptest"
+required-features = ["sftp-mandate", "db-mandate"]
+
+[[test]]
 name = "sftp_mandate_battle_test"
 required-features = ["sftp-mandate"]
 
