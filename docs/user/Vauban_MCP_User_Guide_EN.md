@@ -281,6 +281,8 @@ claude mcp add --scope local vauban -- vauban-mcp \
 
 `claude mcp list` then shows it `Connected`. Recent clients ask for MCP `2025-06-18`; Vauban speaks `2024-11-05` and `2025-03-26` and answers with `2025-03-26`, which these clients accept. A `protocolVersion` that is not a date (`YYYY-MM-DD`) closes the visit (`-32600`, `unsupported_protocol_version`).
 
+The shim writes only JSON-RPC messages on stdout, one per line: nothing for a notification. If Vauban's answer to a request is empty or not JSON, the client gets `-32603` (`vauban_empty_answer` or `vauban_answer_not_json`) instead of waiting.
+
 Hosted connectors that require MCP OAuth are not supported.
 
 DTO and sequence: [`Vauban_MCP_Architecture_EN(1.0).md`, §7 The Agent View](../technical/Vauban_MCP_Architecture_EN(1.0).md#7-the-agent-view).

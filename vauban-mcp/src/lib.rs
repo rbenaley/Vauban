@@ -40,10 +40,89 @@ pub fn parse_line(line: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(line).map_err(|e| e.to_string())
 }
 
+/// What the shim writes on stdout for Vauban's answer to `request`: one
+/// compact JSON-RPC message, or nothing. The stdio transport carries
+/// messages only: an empty answer (a notification's) writes nothing,
+/// and an answer that is not JSON never reaches the client; a request
+/// with an `id` then gets an error instead of waiting forever.
+pub fn stdout_frame(request: &serde_json::Value, response: &str) -> Option<String> {
+    let response = response.trim();
+    let refused = |message: &str| {
+        request.get("id").filter(|id| !id.is_null()).map(|id| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32603, "message": message},
+            })
+            .to_string()
+        })
+    };
+    if response.is_empty() {
+        return refused("vauban_empty_answer");
+    }
+    match serde_json::from_str::<serde_json::Value>(response) {
+        Ok(v) => Some(v.to_string()),
+        Err(_) => refused("vauban_answer_not_json"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_notification_answer_writes_nothing() {
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert_eq!(stdout_frame(&note, ""), None);
+        assert_eq!(stdout_frame(&note, "  \n"), None);
+        assert_eq!(stdout_frame(&note, "<html>"), None);
+    }
+
+    #[test]
+    fn an_answer_is_one_compact_line() {
+        let req = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
+        let out = stdout_frame(
+            &req,
+            "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 4,\n  \"result\": {}\n}\n",
+        )
+        .unwrap();
+        assert!(!out.contains('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"],
+            4
+        );
+    }
+
+    #[test]
+    fn a_request_never_waits_on_an_empty_or_broken_answer() {
+        let req = json!({"jsonrpc": "2.0", "id": "a", "method": "tools/call"});
+        for (answer, message) in [
+            ("", "vauban_empty_answer"),
+            ("Bad Gateway", "vauban_answer_not_json"),
+        ] {
+            let out: serde_json::Value =
+                serde_json::from_str(&stdout_frame(&req, answer).unwrap()).unwrap();
+            assert_eq!(out["id"], "a");
+            assert_eq!(out["error"]["code"], -32603);
+            assert_eq!(out["error"]["message"], message);
+        }
+    }
+
+    proptest! {
+        /// Whatever Vauban answers, stdout gets at most one line, and it
+        /// is JSON.
+        #[test]
+        fn stdout_gets_one_json_line_or_nothing(answer in "\\PC{0,80}", id in proptest::option::of(0u32..9)) {
+            let mut req = json!({"jsonrpc": "2.0", "method": "tools/list"});
+            if let Some(id) = id { req["id"] = json!(id); }
+            if let Some(out) = stdout_frame(&req, &answer) {
+                prop_assert!(!out.contains('\n'));
+                prop_assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+            }
+        }
+    }
     use std::sync::{Arc, Barrier};
 
     proptest! {
