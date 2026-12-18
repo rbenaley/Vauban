@@ -368,6 +368,9 @@ struct GatewayInner {
     /// HITL decision...), with web's later messages for them in arrival
     /// order, applied once it is done.
     busy_visits: HashMap<String, Vec<Message>>,
+    /// HITL calls whose decision is being recorded: one decision at a
+    /// time per call, so two never both reach the audit.
+    hitl_deciding: HashSet<String>,
     /// Replies to web its channel did not take (logged and counted).
     web_replies_failed: u64,
 }
@@ -816,17 +819,21 @@ impl GatewayState {
     }
 
     /// Leave `suspended`, reset envelope counter. Returns true when resumed.
+    ///
+    /// Recorded before it applies: the visit stays suspended (no call
+    /// passes) until the audit confirmed the resume; refused, nothing
+    /// changes. A visit that ended (or was resumed) while the resume was
+    /// recorded stays as it is, and the record is corrected
+    /// (`mcp_session_resume_not_applied`).
     async fn resume_session(&self, session_id: &str, actor_user_id: &str) -> bool {
         let user_id = {
-            let mut guard = self.lock_inner();
-            let Some(sess) = guard.sessions.get_mut(session_id) else {
+            let guard = self.lock_inner();
+            let Some(sess) = guard.sessions.get(session_id) else {
                 return false;
             };
             if sess.terminated || !sess.suspended {
                 return false;
             }
-            sess.suspended = false;
-            sess.call_times.clear();
             sess.user_id.clone()
         };
         if let Err(e) = self
@@ -835,9 +842,30 @@ impl GatewayState {
             .await
         {
             error!(session_id, error = %e, "MCP resume refused: audit pipe did not accept the event");
+            return false;
+        }
+        let applied = {
             let mut guard = self.lock_inner();
-            if let Some(sess) = guard.sessions.get_mut(session_id) {
-                sess.suspended = true;
+            match guard.sessions.get_mut(session_id) {
+                Some(sess) if !sess.terminated && sess.suspended => {
+                    sess.suspended = false;
+                    sess.call_times.clear();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !applied {
+            warn!(
+                session_id,
+                "MCP resume not applied: the visit changed while it was recorded"
+            );
+            if let Err(e) = self
+                .audit
+                .record_session_resume_not_applied(session_id, user_id.as_deref(), actor_user_id)
+                .await
+            {
+                error!(session_id, error = %e, "MCP resume correction was refused by the audit pipe");
             }
             return false;
         }
@@ -2301,6 +2329,11 @@ async fn handle_hitl_tools_call(
                     )
                     .await
                 {
+                    // Not recorded, so not opened: web is never told of
+                    // it, and an approver can never approve it.
+                    if let Some(live) = state.lock_inner().sessions.get_mut(&sess.session_id) {
+                        live.hitl_pendings.remove(&p.pending_id);
+                    }
                     return Err(jsonl_sync_failed(req_id.clone(), e));
                 }
                 state.notify_web(Message::McpHitlPendingNotify {
@@ -4404,11 +4437,41 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
         warn!(decision = %decision, "invalid HITL decision");
         return;
     }
-    let (user_id, worm_mid, worm_digest, contract, effective, overridden) = {
+    let blocked = |sess: &Session, pending: &HitlPending| {
+        hitl_decision_blocked(
+            unix_now(),
+            pending.expires_at,
+            &pending.status,
+            sess.user_id.as_deref(),
+            sess.api_key_id.as_deref(),
+            &actor_user_id,
+        )
+    };
+    // 1) Check, and work out what the decision installs, changing nothing
+    //    yet (a visit's messages run one after the other: no other
+    //    decision of this visit runs meanwhile).
+    let (user_id, worm_mid, worm_digest, contract, effective, overridden, mandate) = {
         let mut guard = state.lock_inner();
-        let Some(sess) = guard.sessions.get_mut(&session_id) else {
+        if guard.hitl_deciding.contains(&pending_id) {
+            warn!(session_id = %session_id, pending_id = %pending_id, "HITL decision rejected: another decision is being recorded");
+            return;
+        }
+        let Some(sess) = guard.sessions.get(&session_id) else {
             return;
         };
+        let Some(pending) = sess.hitl_pendings.get(&pending_id) else {
+            warn!(session_id = %session_id, pending_id = %pending_id, "HITL decision for unknown pending");
+            return;
+        };
+        if let Some(why) = blocked(sess, pending) {
+            warn!(
+                session_id = %session_id,
+                pending_id = %pending_id,
+                reason = why,
+                "HITL decision rejected"
+            );
+            return;
+        }
         let seal_asset = GatewayState::mandate_asset_id(sess);
         // One mission at a time: a plan is not approved over a mission of
         // the visit still in progress (its mission would be replaced
@@ -4419,26 +4482,6 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
             .mandate
             .as_ref()
             .is_some_and(|m| mandate::pep_mandate_active(m) && !mandate::is_expired(m, now));
-        let Some(pending) = sess.hitl_pendings.get_mut(&pending_id) else {
-            warn!(session_id = %session_id, pending_id = %pending_id, "HITL decision for unknown pending");
-            return;
-        };
-        if let Some(why) = hitl_decision_blocked(
-            now,
-            pending.expires_at,
-            &pending.status,
-            sess.user_id.as_deref(),
-            sess.api_key_id.as_deref(),
-            &actor_user_id,
-        ) {
-            warn!(
-                session_id = %session_id,
-                pending_id = %pending_id,
-                reason = why,
-                "HITL decision rejected"
-            );
-            return;
-        }
         // Mission Seal: an approval installs its mandate or is a denial
         // (fail closed: never Approved without an active mandate).
         let sealed = (decision == "approve" && !pending.plan_contract_json.is_empty()).then(|| {
@@ -4461,44 +4504,29 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
             Some(Ok(m)) => ("approve", None, Some(m)),
             None => (decision.as_str(), None, None),
         };
-        pending.status = if effective == "approve" {
-            HitlStatus::Approved
-        } else {
-            HitlStatus::Denied
-        };
-        let decided = (
+        let claim = (
             sess.user_id.clone(),
             pending.mandate_id.clone(),
             pending.sealed_digest.clone(),
             pending.plan_contract_json.clone(),
             effective,
             overridden,
+            mandate,
         );
-        if let Some(m) = mandate {
-            info!(
-                session_id = %session_id,
-                mandate_id = %m.mandate_id,
-                expires_at = m.expires_at,
-                "Mission Seal mandate activated"
-            );
-            sess.mandate = Some(m);
-        }
-        decided
+        guard.hitl_deciding.insert(pending_id.clone());
+        claim
     };
-    if effective == "approve" {
-        if !contract.is_empty() {
-            let asset = {
-                let g = state.lock_inner();
-                g.sessions
-                    .get(&session_id)
-                    .map(GatewayState::mandate_asset_id)
-                    .unwrap_or_default()
-            };
-            pdp_mirror_seal(state, &session_id, &worm_mid, &asset, &contract, unix_now()).await;
+    // Whatever happens next, the claim on this call is given back.
+    struct Release<'a>(&'a GatewayState, &'a str);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.lock_inner().hitl_deciding.remove(self.1);
         }
-    } else {
-        state.spawn_clear_mcp_mandate(&session_id);
     }
+    let _release = Release(state, &pending_id);
+
+    // 2) The audit first: a decision nobody can trace is not applied, and
+    //    the call keeps waiting (until a decision is recorded, or expiry).
     if let Err(e) = state
         .audit
         .record_hitl_decided(
@@ -4513,7 +4541,76 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
         )
         .await
     {
-        error!(session_id = %session_id, error = %e, "MCP HITL decision audit was refused");
+        error!(session_id = %session_id, pending_id = %pending_id, error = %e, "MCP HITL decision not applied: its audit was refused");
+        return;
+    }
+
+    // 3) Apply, if the call still waits for it: the end of the visit (the
+    //    kill switch runs at once) or the call's expiry may have come while
+    //    the decision was recorded; then the record is corrected.
+    let applied = {
+        let mut guard = state.lock_inner();
+        match guard.sessions.get_mut(&session_id) {
+            Some(sess)
+                if !sess.terminated
+                    && sess
+                        .hitl_pendings
+                        .get(&pending_id)
+                        .is_some_and(|p| blocked(sess, p).is_none()) =>
+            {
+                let status = if effective == "approve" {
+                    HitlStatus::Approved
+                } else {
+                    HitlStatus::Denied
+                };
+                // The guard above saw the pending: this only sets it.
+                sess.hitl_pendings
+                    .entry(pending_id.clone())
+                    .and_modify(|pending| pending.status = status);
+                if let Some(m) = mandate {
+                    info!(
+                        session_id = %session_id,
+                        mandate_id = %m.mandate_id,
+                        expires_at = m.expires_at,
+                        "Mission Seal mandate activated"
+                    );
+                    sess.mandate = Some(m);
+                }
+                true
+            }
+            _ => false,
+        }
+    };
+    if !applied {
+        warn!(session_id = %session_id, pending_id = %pending_id, "HITL decision not applied: the call stopped waiting while it was recorded");
+        if let Err(e) = state
+            .audit
+            .record_hitl_decided_not_applied(
+                &session_id,
+                user_id.as_deref(),
+                &pending_id,
+                effective,
+                &actor_user_id,
+            )
+            .await
+        {
+            error!(session_id = %session_id, error = %e, "MCP HITL decision correction was refused by the audit pipe");
+        }
+        return;
+    }
+    if effective == "approve" {
+        if !contract.is_empty() {
+            let asset = {
+                let g = state.lock_inner();
+                g.sessions
+                    .get(&session_id)
+                    .map(GatewayState::mandate_asset_id)
+                    .unwrap_or_default()
+            };
+            pdp_mirror_seal(state, &session_id, &worm_mid, &asset, &contract, unix_now()).await;
+        }
+    } else {
+        state.spawn_clear_mcp_mandate(&session_id);
     }
     info!(
         session_id = %session_id,

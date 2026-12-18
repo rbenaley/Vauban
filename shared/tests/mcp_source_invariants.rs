@@ -789,4 +789,32 @@ fn mcp_actions_are_audited_before_they_are_written() {
     );
     comes_before("hitl web", web_hitl, "audit_hitl_decision(", "hitl_decide(");
 
+    let proxy_hitl = body(
+        prod(PROXY_MAIN),
+        "async fn handle_mcp_hitl_decision(",
+        "\ntype RecordingLeaseReply",
+    );
+    comes_before(
+        "hitl proxy",
+        proxy_hitl,
+        ".record_hitl_decided(",
+        "pending.status =",
+    );
+    comes_before(
+        "hitl proxy",
+        proxy_hitl,
+        ".record_hitl_decided(",
+        "sess.mandate = Some(",
+    );
+    let resume = body(
+        prod(PROXY_MAIN),
+        "async fn resume_session(",
+        "\n    fn resume_recours_available(",
+    );
+    comes_before(
+        "resume",
+        resume,
+        ".record_session_resumed(",
+        "sess.suspended = false",
+    );
 }

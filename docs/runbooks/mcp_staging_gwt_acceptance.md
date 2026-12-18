@@ -148,6 +148,28 @@ Setup: an upstream that offers `list_tasks` and a tool named
    `AssetUpdated` event with `"action": "mcp_forward_identity"`,
    `"forward_identity": true` and the public key, and no seed.
 
+## G3 -- every MCP decision is audited first
+
+1. With the lab running and a visit cut (a contestation open on it),
+   stop vauban-audit. As a supervisor, on the contestation page click
+   **Claim**. Pass: the page says "Nothing was changed: the audit log
+   did not confirm this action. Try again." and the contestation stays
+   open, unclaimed.
+2. Still with vauban-audit stopped, have the agent call an HITL tool,
+   then on `/sessions/mcp` click **Approve**. Pass: the page says
+   "Nothing was saved: the audit log did not confirm this action. Try
+   again.", the request is still listed, and the agent's retry still
+   gets `-32030`.
+3. Start vauban-audit again, then claim and uphold the contestation and
+   approve the HITL request. Pass: the WORM log holds one
+   `McpContestationClaimChanged` with `"change": "claimed"`, one
+   `McpContestationResolved`, and one `McpHitlDecided` with `"event":
+   "mcp_hitl_decision_requested"`, and no `_not_applied` line; the
+   visit's JSONL holds `mcp_hitl_decided` before the call's result.
+4. Pause a visit, then resume it. Pass: the visit's JSONL holds
+   `mcp_session_resumed` before any later call of the visit, and no
+   `mcp_session_resume_not_applied`.
+
 ## I -- contestations: separation of duties
 
 Setup: three supervisors S (subject), R1 and R2; an operator opens a

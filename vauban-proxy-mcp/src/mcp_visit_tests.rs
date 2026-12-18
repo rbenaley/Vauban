@@ -9,6 +9,7 @@ use super::*;
 use crate::mcp_fix_e2e_tests::{E2e, decide, first_hitl_call, hitl_session, pending_status};
 use crate::test_support::wait_until;
 use crate::test_upstream::Mode;
+use shared::messages::AuditEventType;
 
 fn live<R>(e: &E2e, f: impl FnOnce(&mut Session) -> R) -> R {
     f(e.state.lock_inner().sessions.get_mut(&e.sid).unwrap())
@@ -24,6 +25,234 @@ async fn a_resume_the_audit_refuses_leaves_the_visit_paused() {
     e.state.audit = e.state.audit.clone().with_audit_tx(tx);
     assert!(!e.state.resume_session(&e.sid, "ops-1").await);
     assert!(live(&e, |s| s.suspended));
+}
+
+/// A WORM channel the test answers: full until the test reads it, so the
+/// next line waits for room (`gate.recv()` lets one through).
+fn gated_worm(e: &mut E2e) -> mpsc::Receiver<Message> {
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(Message::McpProxyReady).unwrap();
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    rx
+}
+
+/// Let the line waiting at the gate through (it must be of `kind`), then
+/// close the gate: every later line is refused.
+async fn pass_one(gate: &mut mpsc::Receiver<Message>, kind: AuditEventType) {
+    assert!(matches!(gate.recv().await, Some(Message::McpProxyReady)));
+    match gate.recv().await {
+        Some(Message::AuditEvent { event_type, .. }) => assert_eq!(event_type, kind),
+        other => panic!("{other:?}"),
+    }
+    gate.close();
+}
+
+fn has_line(e: &E2e, event: &str) -> bool {
+    e.jsonl().iter().any(|v| v["event"] == event)
+}
+
+/// A resume is recorded before it applies: while its line waits for the
+/// audit, the visit stays paused (no call passes); once accepted, it
+/// runs again.
+#[tokio::test]
+async fn a_resume_waits_for_its_record_before_the_visit_runs() {
+    let mut e = E2e::start(Mode::default()).await;
+    live(&e, |s| s.suspended = true);
+    let mut gate = gated_worm(&mut e);
+    let resume = {
+        let (state, sid) = (e.state.clone(), e.sid.clone());
+        tokio::spawn(async move { state.resume_session(&sid, "ops-1").await })
+    };
+    wait_until("the resume is being recorded", || {
+        has_line(&e, "mcp_session_resumed")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(live(&e, |s| s.suspended), "still paused while recorded");
+    gate.recv().await.unwrap();
+    assert!(resume.await.unwrap());
+    assert!(!live(&e, |s| s.suspended));
+}
+
+/// Battle: the visit ends while its resume waits for the audit. The
+/// resume is not applied (the visit stays ended and paused) and its
+/// record is corrected (`mcp_session_resume_not_applied`, frozen).
+#[tokio::test]
+async fn battle_a_resume_overtaken_by_the_end_of_its_visit_is_corrected() {
+    let mut e = E2e::start(Mode::default()).await;
+    live(&e, |s| s.suspended = true);
+    let mut gate = gated_worm(&mut e);
+    let resume = {
+        let (state, sid) = (e.state.clone(), e.sid.clone());
+        tokio::spawn(async move { state.resume_session(&sid, "ops-1").await })
+    };
+    wait_until("the resume is being recorded", || {
+        has_line(&e, "mcp_session_resumed")
+    })
+    .await;
+    handle_mcp_session_terminate(
+        &e.state,
+        Message::McpSessionTerminate {
+            request_id: 1,
+            session_id: e.sid.clone(),
+            reason: "ops".into(),
+        },
+    );
+    // The resume's line goes through; the audit then stops answering, so
+    // the correction itself is refused (logged; the JSONL keeps it).
+    pass_one(&mut gate, AuditEventType::McpSessionResumed).await;
+    assert!(!resume.await.unwrap(), "not applied");
+    assert!(live(&e, |s| s.terminated && s.suspended));
+    let fix = e
+        .jsonl()
+        .into_iter()
+        .find(|v| v["event"] == "mcp_session_resume_not_applied")
+        .expect("the resume is corrected");
+    assert_eq!(fix["actor_user_id"], "ops-1");
+    assert_eq!(fix["session_id"], e.sid.as_str());
+}
+
+/// Attack: a supervisor's decision the audit refuses is not applied:
+/// approve or deny, the call keeps waiting (pending), no mission is
+/// installed; accepted later, it applies.
+#[tokio::test]
+async fn attack_a_hitl_decision_the_audit_refuses_is_not_applied() {
+    let mut e = hitl_session(true).await;
+    let pid = first_hitl_call(&mut e, plan_args("one")).await;
+    let accepting = e.state.audit.clone();
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    for decision in ["approve", "deny"] {
+        decide(&e, &pid, decision, "admin-e2e").await;
+        assert_eq!(
+            pending_status(&e, &pid),
+            Some(HitlStatus::Pending),
+            "{decision}"
+        );
+        assert!(live(&e, |s| s.mandate.is_none()), "{decision}");
+    }
+    e.state.audit = accepting;
+    decide(&e, &pid, "approve", "admin-e2e").await;
+    assert_eq!(pending_status(&e, &pid), Some(HitlStatus::Approved));
+    assert!(live(&e, |s| s.mandate.is_some()));
+}
+
+/// A decision is recorded before it applies: while its line waits for
+/// the audit the call stays pending. Battle: the visit ends meanwhile;
+/// the decision is not applied and its record is corrected
+/// (`mcp_hitl_decided_not_applied`, frozen).
+#[tokio::test]
+async fn battle_a_hitl_decision_overtaken_by_the_end_of_its_visit_is_corrected() {
+    let mut e = hitl_session(false).await;
+    let pid = first_hitl_call(&mut e, json!({"msg": "hi"})).await;
+    let mut gate = gated_worm(&mut e);
+    let decided = {
+        let (state, sid, pid) = (e.state.clone(), e.sid.clone(), pid.clone());
+        tokio::spawn(async move {
+            handle_mcp_hitl_decision(
+                &state,
+                Message::McpHitlDecision {
+                    request_id: 1,
+                    session_id: sid,
+                    pending_id: pid,
+                    decision: "approve".into(),
+                    actor_user_id: "admin-e2e".into(),
+                },
+            )
+            .await
+        })
+    };
+    wait_until("the decision is being recorded", || {
+        has_line(&e, "mcp_hitl_decided")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_ne!(
+        pending_status(&e, &pid),
+        Some(HitlStatus::Approved),
+        "not applied before its record"
+    );
+    handle_mcp_session_terminate(
+        &e.state,
+        Message::McpSessionTerminate {
+            request_id: 2,
+            session_id: e.sid.clone(),
+            reason: "ops".into(),
+        },
+    );
+    pass_one(&mut gate, AuditEventType::McpHitlDecided).await;
+    decided.await.unwrap();
+    assert_ne!(pending_status(&e, &pid), Some(HitlStatus::Approved));
+    let fix = e
+        .jsonl()
+        .into_iter()
+        .find(|v| v["event"] == "mcp_hitl_decided_not_applied")
+        .expect("the decision is corrected");
+    assert_eq!(fix["pending_id"], pid.as_str());
+    assert_eq!(fix["decision"], "approve");
+    assert_eq!(fix["actor_user_id"], "admin-e2e");
+}
+
+/// Battle: a second decision on a call whose first decision is still
+/// being recorded is refused at once (one decision per call reaches the
+/// audit); the first one then applies.
+#[tokio::test]
+async fn battle_a_second_decision_while_the_first_is_recorded_is_refused() {
+    let mut e = hitl_session(false).await;
+    let pid = first_hitl_call(&mut e, json!({"msg": "hi"})).await;
+    let mut gate = gated_worm(&mut e);
+    let first = {
+        let (state, sid, pid) = (e.state.clone(), e.sid.clone(), pid.clone());
+        tokio::spawn(async move {
+            handle_mcp_hitl_decision(
+                &state,
+                Message::McpHitlDecision {
+                    request_id: 1,
+                    session_id: sid,
+                    pending_id: pid,
+                    decision: "approve".into(),
+                    actor_user_id: "admin-e2e".into(),
+                },
+            )
+            .await
+        })
+    };
+    wait_until("the first decision is being recorded", || {
+        has_line(&e, "mcp_hitl_decided")
+    })
+    .await;
+    decide(&e, &pid, "deny", "admin-two").await;
+    tokio::spawn(async move { while gate.recv().await.is_some() {} });
+    first.await.unwrap();
+    assert_eq!(pending_status(&e, &pid), Some(HitlStatus::Approved));
+    let decided: Vec<Value> = e
+        .jsonl()
+        .into_iter()
+        .filter(|v| v["event"] == "mcp_hitl_decided")
+        .collect();
+    assert_eq!(decided.len(), 1, "{decided:?}");
+    assert_eq!(decided[0]["actor_user_id"], "admin-e2e");
+}
+
+/// Attack: a call whose waiting-for-approval line the audit refuses opens
+/// no pending: the agent is told the recording failed, web is never told
+/// of it, and no approval can ever reach it.
+#[tokio::test]
+async fn attack_a_pending_the_audit_refuses_is_withdrawn() {
+    let mut e = hitl_session(false).await;
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    let (_, out) = e.call("echo", json!({"msg": "hi"})).await;
+    assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+    assert!(live(&e, |s| s.hitl_pendings.is_empty()), "no pending kept");
+    while let Ok(m) = e.web_rx.try_recv() {
+        assert!(
+            !matches!(m, Message::McpHitlPendingNotify { .. }),
+            "web is never told"
+        );
+    }
 }
 
 /// A Require plan call for `msg`, sealing a one-step mission.

@@ -134,8 +134,8 @@ vauban-proxy-mcp/src/audit.rs:~std::env::remove_var("VAUBAN_AUDIT_IPC_READ")
 vauban-proxy-mcp/src/audit.rs:~std::env::remove_var("VAUBAN_AUDIT_IPC_WRITE")
 vauban-proxy-mcp/src/audit.rs:~info!("Audit IPC channel attached (MCP WORM events)");
 vauban-proxy-mcp/src/audit.rs:~Some(ch)
-vauban-proxy-mcp/src/audit.rs:1458  # `unsafe {` around the two remove_var calls (same reason)
-vauban-proxy-mcp/src/audit.rs:1461  # `}` closing that block (same reason)
+vauban-proxy-mcp/src/audit.rs:1511  # `unsafe {` around the two remove_var calls (same reason)
+vauban-proxy-mcp/src/audit.rs:1514  # `}` closing that block (same reason)
 
 # Boot sweep of expired MCP missions: runs once in the access binary before
 # capsicum, with the real pool. sweep_expired and the periodic task are
@@ -187,7 +187,7 @@ vauban-proxy-mcp/src/main.rs:~reason = %refusal.detail(),
 # battle_a_cut_whose_result_the_audit_refuses_still_ends_the_call (its
 # error! line is hit), but llvm-cov counts the closing brace of the
 # `if method == "tools/call"` after that error! macro as never hit.
-vauban-proxy-mcp/src/main.rs:3080
+vauban-proxy-mcp/src/main.rs:3113
 
 # Per-caller lists: llvm-cov marks the closing brace of the
 # `if fresh` around an info! whose fields are evaluated only when INFO is
@@ -281,10 +281,10 @@ vauban-supervisor/src/admin.rs:590  # closing brace of cmd_migrate_mcp_secrets (
 vauban-proxy-mcp/src/main.rs:~crate::fd_passing::stash_pending(
 vauban-proxy-mcp/src/main.rs:~&fp.pending,
 vauban-proxy-mcp/src/main.rs:~crate::fd_passing::PENDING_FD_TTL,
-vauban-proxy-mcp/src/main.rs:4618  # `session_id,` argument of stash_pending (same reason)
-vauban-proxy-mcp/src/main.rs:4619  # `fd,` argument of stash_pending (same reason)
-vauban-proxy-mcp/src/main.rs:4621  # `)` closing the stash_pending call (same reason)
-vauban-proxy-mcp/src/main.rs:4622  # `.await;` of the stash_pending call (same reason)
+vauban-proxy-mcp/src/main.rs:4715  # `session_id,` argument of stash_pending (same reason)
+vauban-proxy-mcp/src/main.rs:4716  # `fd,` argument of stash_pending (same reason)
+vauban-proxy-mcp/src/main.rs:4718  # `)` closing the stash_pending call (same reason)
+vauban-proxy-mcp/src/main.rs:4719  # `.await;` of the stash_pending call (same reason)
 
 # MCP tunnel socket: a send that fails or exceeds 10 s needs a client
 # whose TCP window stays at zero; the clean path is tested

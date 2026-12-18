@@ -657,6 +657,8 @@ async fn battle_a_message_waiting_for_its_audit_never_delays_another_visit() {
 /// visit's HITL decision waits for its WORM line (an audit pipe that
 /// does not take it) ends the visit before that decision is recorded; no
 /// request of the visit goes out meanwhile, not even the approved call.
+/// The decision, recorded before it applies, finds the visit ended: it
+/// is not applied and its record is corrected.
 #[tokio::test]
 async fn battle_a_terminate_never_waits_behind_its_visits_stalled_decision() {
     let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
@@ -675,11 +677,15 @@ async fn battle_a_terminate_never_waits_behind_its_visits_stalled_decision() {
             actor_user_id: "admin-e2e".into(),
         })
         .unwrap();
-    wait_until("the decision is applied and waits for its audit", || {
-        crate::mcp_fix_e2e_tests::pending_status(&e, &pid)
-            == Some(crate::visit_policy::HitlStatus::Approved)
+    wait_until("the decision waits for its audit", || {
+        e.jsonl().iter().any(|v| v["event"] == "mcp_hitl_decided")
     })
     .await;
+    assert_eq!(
+        crate::mcp_fix_e2e_tests::pending_status(&e, &pid),
+        Some(crate::visit_policy::HitlStatus::Pending),
+        "not applied before its record"
+    );
     side.web.send(&terminate(&e.sid)).unwrap();
     wait_until("the visit ends while the decision waits", || {
         is_terminated(&e)
@@ -702,6 +708,12 @@ async fn battle_a_terminate_never_waits_behind_its_visits_stalled_decision() {
     })
     .await;
     assert!(is_terminated(&e));
+    assert!(
+        e.jsonl()
+            .iter()
+            .any(|v| v["event"] == "mcp_hitl_decided_not_applied"),
+        "the decision found the visit ended"
+    );
     side.stop().await;
 }
 
