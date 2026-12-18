@@ -67,8 +67,11 @@ async fn run() -> Result<(), String> {
                 }
             }
         }?;
+        let Some(frame) = vauban_mcp::stdout_frame(&body, &response) else {
+            continue;
+        };
         stdout
-            .write_all(response.as_bytes())
+            .write_all(frame.as_bytes())
             .await
             .map_err(|e| e.to_string())?;
         stdout.write_all(b"\n").await.map_err(|e| e.to_string())?;

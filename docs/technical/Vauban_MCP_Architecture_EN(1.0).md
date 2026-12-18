@@ -1786,6 +1786,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Component | Artifact |
 |---|---|
 | Protocol version: a version Vauban speaks is kept, another dated one gets `2025-03-26`, what is no version is refused; the agent is told the server's version only when Vauban speaks it | `vauban-proxy-mcp/src/protocol_version.rs` tests |
+| Shim stdout: a notification writes nothing, an answer is one compact JSON line, an empty or non-JSON answer to a request is `-32603` (`vauban_empty_answer`, `vauban_answer_not_json`); property: stdout gets one JSON line or nothing | `vauban-mcp/src/lib.rs` (`stdout_frame` tests, `stdout_gets_one_json_line_or_nothing`) |
 | Proxy PEP, HITL, Seal, envelope, drift, recording | inline `#[cfg(test)]` in `vauban-proxy-mcp/src/*.rs` (`gwt_*`) |
 | PDP | `vauban-access/src/mcp_pdp.rs` tests |
 | Rule tools approved-only: refusal names every unapproved tool, approved set read from the asset's allowed tools; create/update refused and row unchanged, prune after quarantine, regroup and delete, boot prune | `vauban-access/src/mcp_rule_tools.rs`, `vauban-access/src/handlers.rs` tests |
