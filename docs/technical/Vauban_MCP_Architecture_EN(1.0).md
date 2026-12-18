@@ -12,6 +12,11 @@
 > security fixes of the same release (hop 3 always HTTPS with an SPKI
 > pin, live tool-definition drift, two-phase `tools/call` recording) and
 > the MCP test pyramid (§13).
+>
+> **1.0 amended 18 December 2026 (crates 0.9.65):** the visit ticket
+> `vbw_` is an opaque random value. It used to be the session token
+> itself, encoded; the token now stays inside the bastion and travels
+> over IPC only. See §1.3 and §3.4.
 
 ---
 
@@ -69,7 +74,7 @@ enforcement point. It:
 | **Hop 2** | The MCP traffic itself: `POST /mcp`, JSON-RPC, authenticated by the visit ticket. |
 | **Hop 3** | The relay from `vauban-proxy-mcp` to the upstream MCP server. |
 | `vbn_` | Long-lived API key of a Vauban user. Used at hop 1 only. |
-| `vbw_` | Visit ticket. Minted at hop 1, presented as `Authorization: Bearer` at hop 2, dies with the visit. |
+| `vbw_` | Visit ticket. Drawn at hop 1, presented as `Authorization: Bearer` at hop 2, dies with the visit. Opaque: `vbw_` and 256 random bits in base64url, 47 characters. It carries no session data and is not the session token. |
 | **PEP / PDP** | `vauban-proxy-mcp` enforces (policy enforcement point); `vauban-access` decides (policy decision point). |
 | **Story / Contract** | What the agent tells the human (Story) and what the agent commits to do (Contract). Only the Contract is authority. |
 
@@ -207,6 +212,17 @@ Casbin (assets:connect_mcp) -> access rules -> IssueSessionToken
 There is no superuser bypass of access rules on connect.
 
 ### 3.4 The Visit Outlives the TCP Connection
+
+**Ticket and session token are two objects.** `vauban-web` draws the
+ticket from the system random generator and gives it to the agent. It
+sends the leaf the BLAKE3 of the ticket and, in a separate field, the
+session token issued by `vauban-access`. The leaf finds the visit by
+that hash and verifies the token it received over IPC. The session
+token is never sent to the agent: it does not appear in an HTTP
+header, in the agent's configuration or in its logs. A ticket built
+from a session token names no visit
+(`attack_ticket_built_from_the_session_token_is_rejected`,
+`attack_ticket_derived_from_a_token_is_not_accepted`).
 
 The visit (`session_id`, `vbw_`, allow-list, Mission Seal state, HITL
 queue, recording) is not tied to one upstream TCP connection. If the

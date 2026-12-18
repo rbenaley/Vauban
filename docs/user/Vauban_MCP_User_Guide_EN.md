@@ -28,7 +28,7 @@ Without Vauban, the agent calls the server directly — no PAM control.
 | **MCP asset** | The tool-server record (host, port, secret) |
 | **Access rule** | Who may use which asset, with which tools |
 | **API key `vbn_…`** | Machine identity. Used only to **open** a session |
-| **Ticket `vbw_…`** | Short-lived bearer for the **proxy** during the visit |
+| **Ticket `vbw_…`** | Short-lived bearer for the **proxy** during the visit. A random value of 47 characters; it holds no information |
 | **Catalogue / TOFU** | Discover tools → they stay *pending* until an admin approves them |
 | **HITL** | One tool call waits for a human Approve / Deny |
 | **Mission Seal / mandate** | The agent declares a plan; after Approve, Vauban refuses any drift |

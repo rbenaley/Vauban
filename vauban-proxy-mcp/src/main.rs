@@ -5959,6 +5959,33 @@ mod gwt_tests {
         sess
     }
 
+    /// The visit ticket is opaque: the leaf knows only its BLAKE3. A
+    /// ticket of the former shape, `vbw_` + base64url(session token),
+    /// built from the very token of a live visit, names no visit.
+    #[test]
+    fn attack_ticket_built_from_the_session_token_is_rejected() {
+        use base64::Engine as _;
+        let state = test_state();
+        let ticket = "vbw_kQ3mJ1n0mYp8d7xT2aVb9cE4fG6hH5iL0oPqRsTuVwX";
+        let mut sess = session_with_token("s-opaque-ticket", ticket);
+        sess.session_token = b"wire-bytes-of-the-session-token".to_vec();
+        let former = format!(
+            "vbw_{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sess.session_token)
+        );
+        insert_session(&state, sess);
+
+        match state.resolve_session(&bearer_headers(&former)) {
+            Err((status, _)) => assert_eq!(status, StatusCode::UNAUTHORIZED),
+            Ok(_) => panic!("the former ticket names no visit"),
+        }
+        // The ticket that was drawn for the visit still opens it.
+        match state.resolve_session(&bearer_headers(ticket)) {
+            Ok(found) => assert_eq!(found.session_id, "s-opaque-ticket"),
+            Err(_) => panic!("the drawn ticket opens its visit"),
+        }
+    }
+
     #[tokio::test]
     async fn gwt_handle_mcp_contract_step_falls_through_to_upstream() {
         let state = test_state();
