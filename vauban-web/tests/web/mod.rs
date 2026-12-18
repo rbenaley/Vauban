@@ -136,6 +136,7 @@ pub mod mcp_schema_e2e_test;
 pub mod mcp_security_fixes_e2e_test;
 pub mod mcp_session_control_e2e_test;
 pub mod mcp_session_ttl_e2e_test;
+pub mod mcp_supervisor_mail_e2e_test;
 pub mod mcp_tool_disapprove_e2e_test;
 pub mod mcp_tunnel_spki_page_test;
 pub mod mcp_ws_signal_e2e_test;

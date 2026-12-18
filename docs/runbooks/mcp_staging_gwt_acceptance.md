@@ -49,6 +49,18 @@ stays false.
 2. `tools/call` on that tool returns `-32030`.
 3. A second human who is not the opener approves it on `/sessions/mcp`.
 4. Pass: the same `tools/call` is then relayed. The opener cannot approve their own pending.
+5. Review mail goes to supervisors only. With the mailer on, give one
+   staff account a mailbox and a policy in which its role has no
+   `sessions:supervise`, and another account whose role has it. Repeat
+   step 2. Pass: the `mcp.hitl_pending` mail (outbox or mailbox) reaches
+   the supervising account only, never the requester.
+6. An unanswered policy is not silent (staging only, never a shared
+   lab). Make `vauban-access` unable to answer while step 2 queues a
+   pending (for example stop it with the supervisor's restart turned
+   off). Pass: no `mcp.hitl_pending` row is queued for it, and the
+   `vauban-web` log holds, at error level, "HITL reviewers NOT mailed:
+   failed to queue mcp.hitl_pending emails". The in-process proof is
+   `an_unanswered_policy_is_an_error_not_an_empty_reviewer_list`.
 
 ## C -- linked restart, no reqwest
 

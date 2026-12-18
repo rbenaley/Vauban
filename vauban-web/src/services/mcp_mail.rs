@@ -1,9 +1,12 @@
 //! Queue MCP HITL / contestation emails through the existing outbox.
 //!
 //! Web INSERTs `email_outbox` only. SMTP stays in sealed `vauban-mailer`.
-//! Reviewers = `load_approver_contacts` minus the author (SoD). Decision
+//! HITL and contestation reviewers = `load_supervisor_contacts` (accounts
+//! whose role holds `sessions:supervise`, the ones who can decide) minus
+//! the author (SoD). Drift mails go to `load_approver_contacts`. Decision
 //! mails go to the requester / opener when `requester_may_receive_mail`.
-//! Best-effort: callers log and never fail the business action.
+//! Best-effort: callers log and never fail the business action; a policy
+//! the access service did not answer is an error, never an empty list.
 
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -44,6 +47,63 @@ pub(crate) fn exclude_author(
         .collect()
 }
 
+/// The RBAC subject `check_rbac` uses for an account.
+fn rbac_role(is_superuser: bool, is_staff: bool) -> usize {
+    if is_superuser {
+        0
+    } else if is_staff {
+        1
+    } else {
+        2
+    }
+}
+
+/// Whether an account's role holds `sessions:supervise`, given what the
+/// policy says for `[role:superuser, role:staff, role:user]`.
+pub fn role_supervises(is_superuser: bool, is_staff: bool, grants: [bool; 3]) -> bool {
+    grants[rbac_role(is_superuser, is_staff)]
+}
+
+/// Live accounts with a mailbox whose role holds `sessions:supervise`:
+/// the people who can decide a HITL call or a contestation. A policy the
+/// access service did not answer is an error, never an empty list: the
+/// caller logs it loudly (the reviewers were not told), and a decision
+/// never waits on a mail.
+pub async fn load_supervisor_contacts(
+    access: &crate::ipc::AccessIpcClient,
+    conn: &mut diesel_async::AsyncPgConnection,
+) -> Result<Vec<(String, String)>, crate::error::AppError> {
+    let mut grants = [false; 3];
+    for (slot, role) in ["role:superuser", "role:staff", "role:user"]
+        .iter()
+        .enumerate()
+    {
+        grants[slot] = access
+            .check_permission(role, "sessions", "supervise")
+            .await?;
+    }
+    if grants == [false; 3] {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(String, String, bool, bool)> = users::table
+        .filter(users::is_active.eq(true))
+        .filter(users::is_deleted.eq(false))
+        .filter(users::email.ne(""))
+        .select((
+            users::email,
+            users::username,
+            users::is_superuser,
+            users::is_staff,
+        ))
+        .load(conn)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, su, staff)| role_supervises(*su, *staff, grants))
+        .map(|(email, username, _, _)| (email, username))
+        .collect())
+}
+
 pub async fn queue_hitl_pending(
     state: &AppState,
     session_id: &str,
@@ -60,9 +120,9 @@ pub async fn queue_hitl_pending(
     let (requester_username, requester_email) =
         lookup_user_by_uuid(&mut conn, requester_user_id).await;
     let asset_name = lookup_asset_name(&mut conn, session_id).await;
-    let approvers = load_approver_contacts(&mut conn)
+    let approvers = load_supervisor_contacts(&state.access_client, &mut conn)
         .await
-        .map_err(|e| format!("approver lookup: {e}"))?;
+        .map_err(|e| format!("supervisor lookup: {e}"))?;
     drop(conn);
 
     let approvers = exclude_author(
@@ -178,9 +238,9 @@ pub async fn queue_contestation_opened(
         .await
         .map(|(email, _, _, _)| email)
         .unwrap_or_default();
-    let approvers = load_approver_contacts(&mut conn)
+    let approvers = load_supervisor_contacts(&state.access_client, &mut conn)
         .await
-        .map_err(|e| format!("approver lookup: {e}"))?;
+        .map_err(|e| format!("supervisor lookup: {e}"))?;
     drop(conn);
 
     let approvers = exclude_author(
@@ -549,7 +609,40 @@ async fn load_user_mail_by_id(
 
 #[cfg(test)]
 mod tests {
-    use super::exclude_author;
+    use super::{exclude_author, role_supervises};
+    use proptest::prelude::*;
+
+    #[test]
+    fn supervisors_are_read_from_the_role_the_account_acts_as() {
+        let only_staff = [false, true, false];
+        assert!(role_supervises(false, true, only_staff));
+        assert!(
+            !role_supervises(true, true, only_staff),
+            "a superuser acts as role:superuser"
+        );
+        assert!(!role_supervises(false, false, only_staff));
+        let everyone = [true, true, true];
+        assert!(role_supervises(false, false, everyone));
+        assert!(role_supervises(true, false, [true, false, false]));
+    }
+
+    proptest! {
+        /// Whatever the policy and the account flags, an account is a
+        /// reviewer exactly when the one role it acts as holds the
+        /// permission: a grant to another role never lets it in.
+        #[test]
+        fn prop_a_reviewer_is_exactly_a_holder_of_its_own_role(
+            su in any::<bool>(),
+            staff in any::<bool>(),
+            grants in any::<[bool; 3]>(),
+        ) {
+            let own = if su { 0 } else if staff { 1 } else { 2 };
+            prop_assert_eq!(role_supervises(su, staff, grants), grants[own]);
+            let mut others_only = grants;
+            others_only[own] = false;
+            prop_assert!(!role_supervises(su, staff, others_only));
+        }
+    }
 
     #[test]
     fn exclude_author_drops_matching_username_and_email() {
@@ -575,9 +668,30 @@ mod tests {
     fn helper_uses_approver_pool_and_requester_mail_gate() {
         let src = include_str!("mcp_mail.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert_eq!(
+            prod.matches("load_supervisor_contacts(&state.access_client")
+                .count(),
+            2,
+            "HITL and contestation reviewer mails go to sessions:supervise holders"
+        );
+        for f in [
+            "pub async fn queue_hitl_pending",
+            "pub async fn queue_contestation_opened",
+        ] {
+            let body = &prod[prod.find(f).expect(f)..];
+            let body = &body[..body[1..].find("pub async fn").map_or(body.len(), |e| e + 1)];
+            assert!(!body.contains("load_approver_contacts"), "{f}");
+            assert!(body.contains("\"supervisor lookup: {e}\""), "{f}");
+        }
+        let lookup = &prod[prod.find("pub async fn load_supervisor_contacts").unwrap()..];
+        let lookup = &lookup[..lookup.find("\n}\n").unwrap()];
+        assert!(
+            lookup.contains(".await?;") && !lookup.contains("unwrap_or"),
+            "an unanswered policy is an error, never an empty list"
+        );
         assert!(
             prod.contains("load_approver_contacts"),
-            "MCP reviewer mail must use load_approver_contacts"
+            "drift mails still go to the approvers"
         );
         assert!(
             prod.contains("requester_may_receive_mail"),
