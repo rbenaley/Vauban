@@ -17,3 +17,4 @@ doc-family only).
 | [009](009-mcp-no-oauth-for-now.md) | MCP hop 2 keeps the Vauban visit ticket (no MCP OAuth for now) | Accepted |
 | [010](010-mcp-upstream-spki-pin.md) | MCP upstream TLS is pinned to the asset SPKI | Accepted |
 | [011](011-sftp-mandate.md) | SFTP access is carried by a short-lived bearer mandate | Accepted |
+| [012](012-db-mandate.md) | SQL access: mandate, protocol-aware proxy, three outbound routes | Accepted (partly qualified) |
