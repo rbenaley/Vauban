@@ -272,7 +272,7 @@ async fn e2e_secrets_sealed_for_the_asset_open_and_reach_the_upstream() {
     assert_eq!(asked.load(Ordering::SeqCst), 2, "bearer and identity key");
     let sess = state.lock_inner().sessions["s-sealed-ok"].clone_snapshot();
     let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
-    post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None)
+    post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None, None)
         .await
         .unwrap();
     let rx_up = up.received();

@@ -221,6 +221,7 @@ pub(crate) enum ReadFail {
 pub(crate) async fn read_server_tools(
     state: &GatewayState,
     sess: &Session,
+    turn: Duration,
 ) -> Result<Vec<Value>, ReadFail> {
     let mut tools = Vec::new();
     let mut bytes = 0usize;
@@ -234,7 +235,15 @@ pub(crate) async fn read_server_tools(
         if let Some(c) = cursor.take() {
             body["params"] = json!({ "cursor": c });
         }
-        let (_, out) = match post_json_on_brokered_fd(state, sess, "tools/list", &body, None).await
+        let (_, out) = match post_json_on_brokered_fd(
+            state,
+            sess,
+            "tools/list",
+            &body,
+            None,
+            Some(turn),
+        )
+        .await
         {
             Ok(v) => v,
             Err(UpstreamError::Busy(_)) => return Err(ReadFail::Busy),
@@ -309,7 +318,11 @@ async fn read_through<'a>(
     for (i, v) in readers.iter().enumerate() {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let share = left / u32::try_from(readers.len() - i).unwrap_or(u32::MAX);
-        match tokio::time::timeout(share, read_server_tools(state, v)).await {
+        // The wait for the connection ends (busy, nothing sent) by half the
+        // share: a read sent is never cancelled for time spent waiting, which
+        // would close the visit's connection under its agent.
+        let turn = (state.compare_deadline / 4).min(share / 2);
+        match tokio::time::timeout(share, read_server_tools(state, v, turn)).await {
             Ok(Ok(tools)) => return Ok((tools, v)),
             Ok(Err(ReadFail::Busy)) => busy = true,
             Ok(Err(ReadFail::Failed)) => failed = true,

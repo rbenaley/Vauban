@@ -2356,6 +2356,70 @@ async fn battle_sixteen_callers_one_list_at_a_time() {
     assert!(g.sessions.values().all(|s| s.quarantined.contains("echo")));
 }
 
+/// The comparison waits its turn behind an agent's call and gets the
+/// connection near the end of its share of the deadline (a share shorter
+/// than the turn, as when the server has many visits): it must not send a
+/// read it then cancels. A cancelled request closes the HTTP/1 connection,
+/// which is the agent's: the agent's next call would find it dead, and
+/// every visit reading through it would fail. The visit is passed over as
+/// busy instead, and the next one is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_comparison_never_cancels_a_read_sent_after_waiting_its_turn() {
+    let mut e = approved_session(
+        Mode {
+            call_delay: Some(Duration::from_millis(600)),
+            list_delay: Some(Duration::from_millis(400)),
+            ..Mode::default()
+        },
+        None,
+    )
+    .await;
+    // Eight visits read one after the other: the first one's share is
+    // 800 ms, its turn (a quarter of the deadline) 1.6 s. The agent's call
+    // holds the connection for 600 ms; a list then needs 400 ms more.
+    for i in 0..7 {
+        second_visit(&e, &format!("s-more-{i}"), &format!("vbw_more_{i}")).await;
+    }
+    e.state.compare_deadline = Duration::from_millis(6400);
+    let call = {
+        let (state, token) = (e.state.clone(), e.token.clone());
+        tokio::spawn(async move {
+            post(
+                state,
+                token,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "echo", "arguments": {"msg": "long"}}}),
+            )
+            .await
+        })
+    };
+    crate::test_support::wait_until("the long call on the wire", || e.up.tool_calls() == 1).await;
+    compare_now(&e).await;
+    let (_, out) = call.await.unwrap();
+    assert!(out.get("error").is_none(), "{out}");
+    let (_, out) = post(
+        e.state.clone(),
+        e.token.clone(),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "echo", "arguments": {"msg": "next"}}}),
+    )
+    .await;
+    assert!(
+        out.get("error").is_none(),
+        "the agent's connection is still alive: {out}"
+    );
+    assert_eq!(upstream_lists(&e), 1, "one read, answered");
+    let events = jsonl_of(&e, &e.sid);
+    assert!(
+        events.iter().any(|v| v["event"] == "mcp_server_compared"),
+        "the server was compared: {events:?}"
+    );
+    assert!(
+        !signals_of(&e, &e.sid).iter().any(|s| s == "retry"),
+        "the comparison did not fail"
+    );
+}
+
 /// A visit whose connection never answers (an agent gone without ending
 /// it, a server that dropped the idle connection) does not take the whole
 /// comparison: the next visit of the server is read, and the server is

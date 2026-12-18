@@ -959,7 +959,7 @@ async fn e2e_open_freezes_forwarded_identity() {
         };
         assert!(success, "{error:?}");
         let sess = state.lock_inner().sessions[sid].clone_snapshot();
-        post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None)
+        post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None, None)
             .await
             .unwrap();
     }
@@ -1065,7 +1065,7 @@ async fn e2e_every_request_of_a_forwarding_visit_is_signed() {
     {
         let body = json!({"jsonrpc": "2.0", "id": i, "method": method,
                           "params": {"name": "echo", "arguments": {}}});
-        let _ = post_json_on_brokered_fd(&state, &sess, method, &body, None).await;
+        let _ = post_json_on_brokered_fd(&state, &sess, method, &body, None, None).await;
     }
     let rx = up.received();
     assert_eq!(rx.len(), 4);
@@ -1286,7 +1286,7 @@ async fn e2e_a_non_ascii_name_reaches_the_upstream_encoded() {
         };
         assert!(success, "{name:?}: {error:?}");
         let sess = state.lock_inner().sessions[sid].clone_snapshot();
-        post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None)
+        post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None, None)
             .await
             .unwrap();
     }
@@ -1324,7 +1324,7 @@ async fn e2e_open_requires_pinned_tls() {
         Some(format!("https://localhost:{}/mcp", up.addr.port()).as_str())
     );
     let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
-    let (status, _) = post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None)
+    let (status, _) = post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None, None)
         .await
         .unwrap();
     assert_eq!(status, 200);
