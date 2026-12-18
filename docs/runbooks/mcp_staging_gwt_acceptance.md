@@ -132,6 +132,22 @@ Setup: an upstream that offers `list_tasks` and a tool named
    change signal (section P) nothing is quarantined and the visit's
    JSONL shows `mcp_server_signal` with `"signal": "retry"`.
 
+## G2 -- an administrator's MCP action is audited first
+
+1. With the lab running, stop vauban-audit, then on an MCP asset page
+   click **Approve** on a pending tool. Pass: the page says "Nothing was
+   saved: the audit log did not confirm this action. Try again." and the
+   tool stays pending. Same for **Approve all**, **Disapprove**,
+   **Discover tools**, and for saving the asset with **Forward identity**
+   switched.
+2. Start vauban-audit again and click **Approve all**. Pass: the tools
+   are approved; the WORM log holds one `AssetUpdated` event with
+   `"action": "mcp_approve_tools"`, `"tool": "*"`, the names in `tools`
+   and `tool_count`.
+3. Switch **Forward identity** on and save. Pass: the WORM log holds an
+   `AssetUpdated` event with `"action": "mcp_forward_identity"`,
+   `"forward_identity": true` and the public key, and no seed.
+
 ## I -- contestations: separation of duties
 
 Setup: three supervisors S (subject), R1 and R2; an operator opens a

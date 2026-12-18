@@ -119,7 +119,7 @@ A **disapproved** tool:
 
 **Approve all** approves what the page showed. If another administrator refuses or changes a tool before you click, nothing is approved and you are asked to review the page again.
 
-**Discover tools**, **Approve**, **Approve all** and **Disapprove** are recorded in the audit log once saved. If another administrator changed the asset at the same moment, or the database failed, nothing is saved and you see an error: try again.
+**Discover tools**, **Approve**, **Approve all** and **Disapprove** are recorded in the audit log before they are saved; **Approve all** records the names it approves (the first 100) and how many. If the audit log does not confirm the action, nothing is saved and you read "Nothing was saved: the audit log did not confirm this action. Try again." If another administrator changed the asset at the same moment, or the database failed, nothing is saved and you see an error: try again (the audit log then says the action was not applied). Turning **Forward identity** on or off is recorded the same way, before the asset is saved.
 
 A tool name may only use letters, digits and `_ . - /`, up to 128 characters. A tool whose name breaks this rule (a space, an accent, a look-alike letter from another alphabet, two names that differ only by case such as `Read_File` and `read_file`) does not stop the other tools: it appears with a red **not approvable** badge and the reason, and can never be approved. Ask the server owner to rename it.
 

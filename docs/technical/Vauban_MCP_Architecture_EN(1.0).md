@@ -1742,10 +1742,35 @@ allow-list (`-32001`, `data.message` =
 `shared::mcp_tool_fingerprint::DISAPPROVED_TOOL_MESSAGE`) should a visit
 have escaped the list. A call already sent upstream finishes.
 
-Discover, Approve, Approve all and Disapprove are audited once written
-(`AssetUpdated`, details `asset`, `action` = `mcp_discover` /
-`mcp_approve_tools` / `mcp_disapprove_tool`, and the tool, `"*"` for
-Approve all).
+Discover, Approve, Approve all and Disapprove are audited before they
+are written: the handler sends a critical `AssetUpdated` event
+(`emit_audit_critical`, details `asset`, `action` = `mcp_discover` /
+`mcp_approve_tools` / `mcp_disapprove_tool`, and the tool, or the tool
+count for Discover) and touches the catalogue only once the audit
+service confirmed it. When the audit refuses, nothing is written and the
+administrator reads "Nothing was saved: the audit log did not confirm
+this action. Try again." (`AUDIT_REFUSED_MESSAGE`). Approve all records
+`"tool": "*"`, the names it approves (`tools`, at most 100,
+`mcp_discover::AUDIT_APPROVED_NAMES_MAX`), `tool_count` (exact) and
+`truncated`. An approval that no longer matches the page, or a
+Disapprove with nothing to take away, is refused before the audit and
+records nothing. A write that does not land after its audit (the
+catalogue kept changing, the asset is gone, the database failed, the
+rules could not be pruned first) is corrected through the same critical
+path: the same details, `action` suffixed `_not_applied`
+(`mcp_approve_tools_not_applied` ...) and a `reason` (`conflict`,
+`stale`, `database_error`, `rule_prune_failed`). A correction the audit
+refuses is logged; the catalogue as it is stays the truth.
+
+Saving an asset that turns identity forwarding on or off, or that makes
+its signing pair, sends a critical `AssetUpdated` line before the insert
+or update: `action` `mcp_forward_identity`, `forward_identity`, `was`,
+`key_minted` and the public key (never the seed). Refused, nothing is
+written and the same sentence is shown. An insert that fails is
+corrected with `mcp_forward_identity_not_applied`, reason `not_created`;
+an update that loses its row or fails, with reason `asset_changed` or
+`database_error`. A save that leaves forwarding as it was sends no such
+line (non-MCP assets never do).
 
 An approval names what it approves. Each Approve form carries `shown`:
 the fingerprint of the definition (or of the instructions) the page
@@ -1924,6 +1949,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Admin MCP actions audited first: the Approve all line lists at most 100 names in catalogue order, the pending instructions last, with an exact count (`approve_all_details_list_the_names_bounded_and_count_them_all`, `approvable_names_end_with_pending_instructions`); a forwarding line exists only when forwarding flips or a pair is made, and carries the public key, never the seed (`a_forwarding_change_is_detailed_with_the_public_key_only`) | `vauban-web/src/services/mcp_discover.rs`, `vauban-web/src/services/mcp_identity_key.rs` |
 | Tunnel bounds: only a request whose ticket verified renews a tunnel, a request in flight holds off the idle end, every answer without a verified ticket counts as a refusal and a verified one counts them from zero (`activity_counts_requests_not_refusals`, `a_verified_request_counts_the_refusals_from_zero`, `any_answer_without_a_ticket_is_a_refusal`); a body error is 413 or 400 (`body_errors_are_named`); a full outbound queue makes the writer wait and a closed pipe fails cleanly (`a_full_outbound_queue_makes_the_writer_wait`, `a_pipe_closed_with_a_chunk_waiting_fails_cleanly`); a tunnel waits for its 512 KiB credit and stops when the writer is gone (`a_tunnel_waits_for_its_credit`, `a_tunnel_stops_when_the_writer_is_gone`); the tunnel life follows the visit TTL (`a_tunnel_max_life_follows_the_visit_ttl`); IPv6 addresses of one /64 share the leaf cap (`ipv6_addresses_of_one_slash_64_share_the_leaf_cap`) and the web cap (`ipv6_addresses_of_one_slash_64_share_the_per_ip_cap`), `shared::ip_bucket` (`ipv6_hosts_of_one_slash_64_share_a_bucket`, `ipv4_and_mapped_ipv4_count_per_address`); a full web queue closes the tunnel and its slot counts until the socket task ends (`a_full_queue_closes_the_tunnel`, `leaf_close_ends_the_stream_and_the_task_frees_the_slot`) | `vauban-proxy-mcp/src/tunnel.rs`, `vauban-proxy-mcp/src/data_pipe.rs`, `shared/src/ip_bucket.rs`, `vauban-web/src/ipc/proxy_mcp_data.rs` |
 | Redaction of everything a recording writes: key spellings (`api-key`, `X-Api-Key`, `passwd`, `credentials`, `privateKey`, `SecretAccessKey`, plurals, camelCase), named pairs, prefixed tokens (`sk_live_`, `sk_test_`, `github_pat_`, `ghp_`, `xoxb-`, `AKIA`/`ASIA`…), a JWT anywhere in a text, `NAME=value`, URL passwords and parameters, PEM and PGP blocks, a JSON text giving a key twice, broken JSON texts, depth limits, lookalikes kept, linear work on hostile inputs (`redacts_the_added_forms`, `the_new_sensitive_keys_are_masked`, `a_key_given_twice_in_a_json_text_hides_every_value`, `an_unparsable_json_text_hides_any_quoted_sensitive_key`, `leaves_the_added_lookalikes_in_clear`, `hostile_inputs_cost_linear_work`, and the 41 other tests of the module) | `shared/src/json_redact.rs` |
 | Recording cap: 256 MiB per visit (`the_cap_is_256_mib`); past the cap nothing new is written, the end line and the seal say partial and count the refused events, the seal hashes what is on disk (`the_cap_stops_writing_and_the_seal_says_partial`); the result of an announced call is written past the cap (`an_owed_result_is_written_past_the_cap`); a visit under its cap is sealed whole (`a_recording_under_its_cap_is_whole`); the line-by-line check reports every bad cast (`streaming_check_reports_a_bad_cast`) and a file that cannot be read back seals partial (`finalize_seals_partial_when_the_files_cannot_be_read_back`); a capped recording is sealed partial in the WORM (`a_capped_recording_is_sealed_partial_in_the_worm`) and a result after the seal reaches the WORM (`a_result_after_the_seal_still_reaches_the_worm`) | `vauban-proxy-mcp/src/mcp_recording.rs`, `audit.rs` |
@@ -1958,6 +1984,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Admin MCP actions audited first: every catalogue write in the handler (Discover, Approve, Disapprove) follows its critical audit, none uses the fire-and-forget audit, and every way out after the audit that leaves the catalogue unwritten corrects the line first (`every_catalogue_write_is_audited_first`) | `vauban-web/src/handlers/web/mcp_discover.rs` |
 | Tunnel bounds: the per-address count stays a lookup written only by insert and remove on both sides, now keyed by the address bucket (`per_ip_counters_are_lookups_written_in_one_place`); the handshake and idle deadlines stay in `serve_tunnel` (`writer_loops_survive_oversize_and_handle_a_full_queue`) | `vauban-proxy-mcp/src/data_pipe.rs` |
 | Recording cap: only the result of an announced call writes past the cap, and every request is checked against the cap before it is served (`only_an_announced_result_writes_past_the_cap`) | `vauban-proxy-mcp/src/audit.rs` |
 | Every retryable deny reason is one the relay records, the list is frozen, and a `tools/call` line reaches the WORM log only through the coalescing gate (`retryable_reasons_are_recorded_and_tool_calls_are_gated`) | `vauban-proxy-mcp/src/audit.rs` |
@@ -1993,6 +2020,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Admin MCP actions audited first: for any catalogue size the Approve all line counts every approvable item, lists at most the bound, in order, and says when it cut (`approve_all_details_are_bounded_and_exact`); for any before/after forwarding and new or stored asset, a line exists exactly when forwarding changes or a pair is made, without the seed (`a_line_exactly_when_forwarding_changes`) | `vauban-web/src/services/mcp_discover.rs`, `vauban-web/src/services/mcp_identity_key.rs` |
 | Tunnel slots under random opens, socket closes and leaf closes: a leaf close keeps the slot counted until its socket task ends, and the per-address count always equals a recount (`per_ip_counter_matches_a_model`, model updated) | `vauban-web/src/ipc/proxy_mcp_data.rs` |
 | Recording cap: whatever the sizes and order, the capped lines never pass the cap, every refused event is counted, every owed line is kept (`capped_lines_never_pass_the_cap`); the line-by-line check decides what the whole-file check decides and hashes what is on disk (`streaming_check_equals_the_full_read`) | `vauban-proxy-mcp/src/mcp_recording.rs` |
 | Any sequence of retryable lines over two visits: at most ten per visit and window reach the WORM log, every line kept out is counted once, in a summary or at the end (`every_line_kept_out_is_counted_once`) | `vauban-proxy-mcp/src/audit.rs` |
@@ -2027,6 +2055,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Admin MCP actions audited first: an Approve, a Disapprove and a Discover whose write keeps losing the row to another writer save nothing and correct the audited line (`conflict`); a Discover whose asset is deleted meanwhile corrects it (`database_error`); an Approve or a Disapprove overtaken by another administrator after its audit corrects it (`stale`), and a refused correction leaves the catalogue as it is; an Approve whose write fails on the database corrects it (`database_error`); a forwarding save whose row is edited meanwhile writes nothing and corrects it (`asset_changed`), one whose insert or update fails corrects it (`not_created`, `database_error`) (`battle_an_approval_overtaken_after_its_audit_is_corrected_as_stale`, `battle_a_disapproval_overtaken_after_its_audit_is_corrected_as_stale`, `an_approval_whose_write_fails_after_its_audit_is_corrected`, `a_forwarding_save_that_fails_is_corrected`, `battle_an_approval_that_keeps_losing_its_write_is_corrected`, `battle_a_disapproval_that_keeps_losing_its_write_is_corrected`, `battle_a_forwarding_save_that_loses_its_row_is_corrected`, `battle_a_discovery_that_keeps_losing_its_write_saves_nothing`, `battle_a_discovery_that_loses_its_asset_saves_nothing`) | `vauban-web/tests/web/mcp_admin_audit_e2e_test.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | Tunnels at scale: two hundred tunnels refused at once each close on their third 401 (`battle_two_hundred_refused_tunnels_all_close`); two hundred tunnels web does not read hold exactly their credit, then flow again (`battle_two_hundred_tunnels_web_does_not_read`); two hundred tunnels whose clients never read each close on back-pressure holding at most their queue, and every slot comes back (`battle_two_hundred_tunnels_that_never_read`) | `vauban-proxy-mcp/src/tunnel.rs`, `vauban-proxy-mcp/src/data_pipe.rs`, `vauban-web/src/ipc/proxy_mcp_data.rs` |
 | Redaction: not applicable, it is a pure function of one value and writes no shared row; the recording writer it feeds has its own battle (`battle_calls_racing_the_cap_never_run_unrecorded`) | — |
 | Forty-eight calls racing the recording cap on one visit: every intent has its result, every call the server ran is on record, the visit ends on `recording_limit` (`battle_calls_racing_the_cap_never_run_unrecorded`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
@@ -2058,6 +2087,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Admin MCP actions audited first: Approve, Approve all, Disapprove and Discover refused by the audit write nothing and tell the administrator; confirmed they write and the line names the tool; Approve all lists the names with their count, bounded over 103 tools; creating an asset with forwarding on and turning it off are refused the same way, a save that leaves forwarding off is not held back; (attack) a stale approval and a Disapprove with nothing to take away record nothing (`an_approval_the_audit_refuses_approves_nothing`, `approve_all_is_audited_first_with_the_names_it_approves`, `approve_all_of_many_tools_lists_a_bounded_set_and_the_exact_count`, `attack_a_stale_approval_is_refused_before_the_audit`, `a_disapproval_the_audit_refuses_takes_nothing_away`, `creating_a_forwarding_asset_is_audited_first`, `turning_forwarding_off_is_audited_first`, `discover_is_audited_before_the_catalogue_is_written`, `a_discovery_is_audited_then_written`) | `vauban-web/tests/web/mcp_admin_audit_e2e_test.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | A client without a valid ticket cannot exhaust the tunnel: 401s do not keep a tunnel and the third closes it (`attack_refused_requests_do_not_keep_a_tunnel`, `the_third_refusal_closes_the_tunnel`), three answers given before the ticket close it too (`attack_requests_refused_before_the_ticket_do_not_keep_a_tunnel`), a trickled request and a stalled body do not hold it (`attack_a_trickled_request_does_not_hold_the_tunnel`, `attack_a_stalled_body_does_not_hold_the_tunnel`), an oversized body is 413 (`an_oversized_body_is_refused`), requests keep it and its life is bounded (`completed_requests_keep_a_tunnel_and_its_life_is_bounded`); through the real `/mcp` handler only a verified ticket renews a tunnel (`attack_only_a_verified_ticket_renews_a_tunnel`); on web a browser upgrade (`Origin`) is refused with 403 and reaches no leaf (`attack_mcp_tunnel_upgrade_from_a_browser_is_refused`), leaf bytes reach the client over a real socket (`e2e_mcp_tunnel_bytes_from_the_leaf_reach_the_client`), idle tunnels free their slots once their socket task ends (`attack_idle_tunnels_do_not_exhaust_slots`) | `vauban-proxy-mcp/src/tunnel.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `vauban-web/tests/web/mcp_relay_e2e_test.rs` |
 | Secrets never reach a recording in clear: every added secret form sent by the agent and echoed by the server is `***` in the JSONL, the cast and `meta.json`, while the agent reads its answer as sent (`attack_no_added_secret_form_reaches_the_recording`, `e2e_recording_masks_every_added_secret_shape`); a JSON text giving a key twice records no value of it (`attack_a_json_text_giving_a_key_twice_never_records_its_secret`); a hostile `eyJ-` text does not stall the call (`attack_a_hostile_text_does_not_stall_the_recording`); a refused call keeps only `{bytes, blake3}` of its arguments (`attack_refused_arguments_are_recorded_as_a_digest`); a refusal whose line fills the recording (its tool name is kept) ends the visit with `recording_limit` at the next request (`attack_a_refusal_that_fills_the_recording_ends_the_visit_at_the_next_request`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `mcp_fix_e2e_tests.rs` |
 | A visit's recording is bounded: an agent that floods its recording is ended with `recording_limit` (this request and every later one), the server ran only recorded calls, web is told once, the seal says partial and counts the refused event (`attack_a_visit_that_fills_its_recording_is_terminated`); a large answer past the cap is still recorded, then the visit ends (`attack_a_large_answer_past_the_cap_is_still_recorded`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
@@ -2111,6 +2141,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Admin MCP audit lines, literally: Approve all and Approve details (`approval_details_shape_is_frozen`, bound 100), the `_not_applied` correction, its four reasons and the refusal sentence (`a_correction_names_the_action_and_the_reason`), the forwarding line and its correction (`forwarding_details_shape_is_frozen`) | `vauban-web/src/services/mcp_discover.rs`, `vauban-web/src/handlers/web/mcp_discover.rs`, `vauban-web/src/services/mcp_identity_key.rs` |
 | Tunnel close reasons `done`, `idle`, `max_life`, `unauthorized`, the limit of three refusals, the 10 s header and body deadlines, the 28 800 s default life, the 32-frame outbound queue and the 524 288-byte credit (`tunnel_close_reasons_and_bounds_are_frozen`); web's `backpressure` close reason (`a_full_queue_closes_the_tunnel`), the 403 on a browser upgrade (`attack_mcp_tunnel_upgrade_from_a_browser_is_refused`), the 408 and 413 status lines (`attack_a_stalled_body_does_not_hold_the_tunnel`, `an_oversized_body_is_refused`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs`, `vauban-web/src/ipc/proxy_mcp_data.rs`, `vauban-web/tests/web/mcp_relay_e2e_test.rs`, `vauban-proxy-mcp/src/tunnel.rs` |
 | What an auditor reads in place of a secret: `***`, `Basic ***`, `PGPASSWORD=***`, `scheme://user:***@host`, a JWT inside a text; a refused call's `args` is exactly `{bytes, blake3}` (`redaction_mask_and_refused_digest_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | Recording cap: `-32004`, `data.reason` `recording_limit`, the sentence, web's reason, the `session_end` fields (`refused_events`), `meta.json` `refused_events`, the 256 MiB default (`recording_limit_reason_and_fields_are_frozen`, `session_jsonl_and_meta_fields_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |

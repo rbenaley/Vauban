@@ -109,6 +109,7 @@ pub mod manage_assets_gate_matrix_test;
 pub mod manage_assets_invariants_test;
 pub mod manage_assets_render_snapshot_test;
 pub mod mcp_access_hitl_e2e_test;
+pub mod mcp_admin_audit_e2e_test;
 pub mod mcp_asset_create_test;
 pub mod mcp_attack_e2e_test;
 pub mod mcp_audit_fixes_e2e_test;

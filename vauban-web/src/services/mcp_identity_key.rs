@@ -160,6 +160,87 @@ pub async fn seal_missing_identity_key(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("reload asset config: {e}")))
 }
 
+/// `action` of the audited change of an asset's identity forwarding.
+pub const FORWARDING_ACTION: &str = "mcp_forward_identity";
+
+/// The audited details of an administrator's save that turns identity
+/// forwarding on or off or makes the asset's signing pair; `None` when the
+/// save changes neither (every non-MCP asset, and an MCP save that leaves
+/// forwarding as it was). `before` is the stored config (`None` for a new
+/// asset), `after` the one about to be written, `minted` whether
+/// [`ensure_identity_key`] made a pair. Carries the public key, never the
+/// seed.
+pub fn forwarding_audit_details(
+    asset: &str,
+    before: Option<&serde_json::Value>,
+    after: &serde_json::Value,
+    minted: bool,
+) -> Option<serde_json::Value> {
+    use crate::services::mcp_session::mcp_forward_identity;
+    let was = before.is_some_and(mcp_forward_identity);
+    let now = mcp_forward_identity(after);
+    if was == now && !minted {
+        return None;
+    }
+    Some(serde_json::json!({
+        "asset": asset,
+        "action": FORWARDING_ACTION,
+        "forward_identity": now,
+        "was": was,
+        "key_minted": minted,
+        PUBLIC_KEY_FIELD: identity_public_key(after),
+    }))
+}
+
+/// Send the critical line of a forwarding change before it is written;
+/// `Err` when the audit service did not confirm it (nothing is written).
+pub async fn audit_forwarding_first(
+    state: &crate::AppState,
+    user: &str,
+    details: &serde_json::Value,
+) -> Result<(), String> {
+    crate::services::emit_audit_critical(
+        state,
+        crate::ipc::AuditEvent::new(
+            shared::messages::AuditEventType::AssetUpdated,
+            details.to_string(),
+        )
+        .user(user.to_string()),
+    )
+    .await
+}
+
+/// The details of the correcting line of an audited forwarding change.
+pub fn forwarding_not_applied_details(
+    details: &serde_json::Value,
+    reason: &str,
+) -> serde_json::Value {
+    let mut details = details.clone();
+    details["action"] = format!("{FORWARDING_ACTION}_not_applied").into();
+    details["reason"] = reason.into();
+    details
+}
+
+/// Correct an audited forwarding change whose write did not land (the row
+/// changed meanwhile, or the write failed): the same details, `action`
+/// `mcp_forward_identity_not_applied` and the `reason`, through the
+/// confirmed path. A refusal is logged: the row as it is now is the truth.
+pub async fn correct_forwarding(
+    state: &crate::AppState,
+    user: &str,
+    details: &serde_json::Value,
+    reason: &str,
+) {
+    let event = crate::ipc::AuditEvent::new(
+        shared::messages::AuditEventType::AssetUpdated,
+        forwarding_not_applied_details(details, reason).to_string(),
+    )
+    .user(user.to_string());
+    if let Err(e) = crate::services::emit_audit_critical(state, event).await {
+        tracing::error!(error = %e, reason, "identity forwarding correction not confirmed by the audit");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +299,76 @@ mod tests {
         ] {
             let err = identity_key_blob(&cfg).unwrap_err().to_string();
             assert!(err.contains(NO_SEALED_KEY), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_forwarding_change_is_detailed_with_the_public_key_only() {
+        let off = json!({"forward_identity_headers": false});
+        let mut on = json!({"forward_identity_headers": true});
+        assert!(ensure_identity_key(&mut on));
+        let seed = on[SIGNING_KEY_FIELD].as_str().unwrap().to_string();
+        let d = forwarding_audit_details("a", Some(&off), &on, true).unwrap();
+        assert_eq!(d["action"], FORWARDING_ACTION);
+        assert_eq!(
+            (d["was"].clone(), d["forward_identity"].clone()),
+            (json!(false), json!(true))
+        );
+        assert_eq!(d["key_minted"], true);
+        assert_eq!(d[PUBLIC_KEY_FIELD], json!(identity_public_key(&on)));
+        assert!(
+            !d.to_string().contains(&seed),
+            "the seed never reaches the audit"
+        );
+        // Turned off: audited, the key kept.
+        let mut off_again = on.clone();
+        off_again["forward_identity_headers"] = json!(false);
+        let d = forwarding_audit_details("a", Some(&on), &off_again, false).unwrap();
+        assert_eq!(
+            (d["was"].clone(), d["forward_identity"].clone()),
+            (json!(true), json!(false))
+        );
+        // Nothing changed, or not an MCP forwarding save: no line.
+        assert!(forwarding_audit_details("a", Some(&on), &on, false).is_none());
+        assert!(forwarding_audit_details("a", None, &json!({}), false).is_none());
+        assert!(forwarding_audit_details("a", Some(&off), &off, false).is_none());
+    }
+
+    /// Wire: an auditor reads these details; their shape is frozen.
+    #[test]
+    fn forwarding_details_shape_is_frozen() {
+        let on = json!({"forward_identity_headers": true, PUBLIC_KEY_FIELD: "PK"});
+        let d = forwarding_audit_details("a-1", None, &on, false).unwrap();
+        assert_eq!(
+            d.to_string(),
+            r#"{"action":"mcp_forward_identity","asset":"a-1","forward_identity":true,"identity_public_key":"PK","key_minted":false,"was":false}"#
+        );
+        assert_eq!(
+            forwarding_not_applied_details(&d, "asset_changed").to_string(),
+            r#"{"action":"mcp_forward_identity_not_applied","asset":"a-1","forward_identity":true,"identity_public_key":"PK","key_minted":false,"reason":"asset_changed","was":false}"#
+        );
+    }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// A line exists exactly when forwarding flips or a pair is
+            /// made, and it never carries the seed.
+            #[test]
+            fn a_line_exactly_when_forwarding_changes(was in any::<bool>(), now in any::<bool>(), new_asset in any::<bool>()) {
+                let before = json!({"forward_identity_headers": was});
+                let mut after = json!({"forward_identity_headers": now});
+                let minted = ensure_identity_key(&mut after);
+                let before = (!new_asset).then_some(&before);
+                let was = before.is_some() && was;
+                let d = forwarding_audit_details("a", before, &after, minted);
+                prop_assert_eq!(d.is_some(), was != now || minted);
+                if let (Some(d), Some(seed)) = (d, after.get(SIGNING_KEY_FIELD).and_then(|v| v.as_str())) {
+                    prop_assert!(!d.to_string().contains(seed));
+                }
+            }
         }
     }
 }

@@ -2127,6 +2127,15 @@ async fn discover_failure_shows_the_constant_message_not_the_upstream_text() {
 
 /// Bench for a Discover that reaches a proxy answering `tools`.
 fn discover_bench(app: &TestApp, tools: &[&str]) -> (TestServer, crate::common::AuditLog) {
+    discover_bench_audited(app, tools, true)
+}
+
+/// The same, with an audit service that confirms (`accept`) or refuses.
+fn discover_bench_audited(
+    app: &TestApp,
+    tools: &[&str],
+    accept: bool,
+) -> (TestServer, crate::common::AuditLog) {
     let listed: Vec<Value> = tools
         .iter()
         .map(|t| json!({"name": t, "description": "a tool", "inputSchema": {"type": "object"}}))
@@ -2136,7 +2145,7 @@ fn discover_bench(app: &TestApp, tools: &[&str]) -> (TestServer, crate::common::
     let mut state = proxy.state(app);
     state.supervisor = Some(supervisor_that_connects());
     state.access_client = access_with_diagnostic_token(app.config.database.url.expose_secret());
-    let log = crate::common::fake_audit(&mut state, true);
+    let log = crate::common::fake_audit(&mut state, accept);
     (TestServer::new(build_test_router(state)).unwrap(), log)
 }
 
@@ -2152,11 +2161,11 @@ async fn stored_catalogue(
         .collect()
 }
 
-/// A Discover the proxy answers is merged into the catalogue as stored
-/// now, then audited (`mcp_discover`, with the number of tools).
+/// A Discover the proxy answers is audited (`mcp_discover`, with the
+/// number of tools), then merged into the catalogue as stored now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn a_discovery_is_written_then_audited() {
+async fn a_discovery_is_audited_then_written() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("gap_disc_ok")).await;
@@ -2184,8 +2193,34 @@ async fn a_discovery_is_written_then_audited() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Discover writes the catalogue only once the audit confirmed it:
+/// refused, the asset keeps its catalogue and the administrator is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn discover_is_audited_before_the_catalogue_is_written() {
+    use vauban_web::handlers::web::AUDIT_REFUSED_MESSAGE;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("gap_disc_r")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    let (server, log) = discover_bench_audited(app, &["echo", "fresh"], false);
+    let (_, flash) = discover_and_follow(&server, app, &admin, &asset).await;
+    assert!(flash.contains(AUDIT_REFUSED_MESSAGE), "{flash}");
+    assert_eq!(
+        stored_catalogue(&mut conn, asset.id).await,
+        vec!["echo".to_string()],
+        "nothing written"
+    );
+    let asked = audited(&log, "mcp_discover", 1).await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let line: Value = serde_json::from_str(&asked[0].1).unwrap();
+    assert_eq!(line["tools"], 2);
+    test_db::cleanup(&mut conn).await;
+}
+
 /// Battle: the asset is removed while the Discover waits for its row.
-/// The write fails, the administrator is told, nothing is audited.
+/// The write fails, the administrator is told, and the audited line is
+/// corrected (`mcp_discover_not_applied`, `database_error`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn battle_a_discovery_that_loses_its_asset_saves_nothing() {
@@ -2212,10 +2247,11 @@ async fn battle_a_discovery_that_loses_its_asset_saves_nothing() {
     let (resp, ()) = tokio::join!(discover, other);
     let flash = crate::common::flash_of(&resp);
     assert!(flash.contains("Failed to save discovered tools"), "{flash}");
-    assert!(
-        audited(&log, "mcp_discover", 1).await.is_empty(),
-        "nothing audited"
-    );
+    assert_eq!(audited(&log, "mcp_discover", 1).await.len(), 1);
+    let fixed = audited(&log, "mcp_discover_not_applied", 1).await;
+    assert_eq!(fixed.len(), 1, "the audited line is corrected");
+    let fixed: Value = serde_json::from_str(&fixed[0].1).unwrap();
+    assert_eq!(fixed["reason"], "database_error");
     test_db::cleanup(&mut conn).await;
 }
 
@@ -2229,7 +2265,7 @@ async fn battle_a_discovery_that_keeps_losing_its_write_saves_nothing() {
     let mut conn = app.get_conn().await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("gap_disc_c")).await;
     let asset = mcp_asset(&mut conn, &["echo"]).await;
-    let (server, _log) = discover_bench(app, &["echo", "fresh"]);
+    let (server, log) = discover_bench(app, &["echo", "fresh"]);
     let hold = crate::common::RowHold::take(app, "assets", asset.id).await;
     let csrf = app.generate_csrf_token();
     let discover = server
@@ -2248,6 +2284,10 @@ async fn battle_a_discovery_that_keeps_losing_its_write_saves_nothing() {
         flash.contains("The asset changed while tools were being discovered"),
         "{flash}"
     );
+    let fixed = audited(&log, "mcp_discover_not_applied", 1).await;
+    assert_eq!(fixed.len(), 1, "the audited line is corrected");
+    let fixed: Value = serde_json::from_str(&fixed[0].1).unwrap();
+    assert_eq!(fixed["reason"], "conflict");
     assert!(
         !stored_catalogue(&mut conn, asset.id)
             .await

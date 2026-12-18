@@ -1163,6 +1163,50 @@ pub fn approvable_count(config: &Value) -> usize {
     tools + usize::from(instructions)
 }
 
+/// Most names an "Approve all" audit event lists; its count is always
+/// exact.
+pub const AUDIT_APPROVED_NAMES_MAX: usize = 100;
+
+/// Names "Approve all" would approve, in catalogue order: the
+/// [`approvable`] tools, then [`INSTRUCTIONS_KEY`] when the upstream
+/// instructions wait for approval. As many as [`approvable_count`].
+pub fn approvable_names(config: &Value) -> Vec<String> {
+    let mut names: Vec<String> = catalog_from_config(config)
+        .into_iter()
+        .filter(approvable)
+        .map(|t| t.name)
+        .collect();
+    if instructions_from_config(config).is_some_and(|e| e.status == ToolCatalogStatus::Pending) {
+        names.push(INSTRUCTIONS_KEY.to_string());
+    }
+    names
+}
+
+/// Details of the critical audit event an approval sends before it is
+/// written: the tool, or for "Approve all" (`tool_name` `None`) `"*"`
+/// with the names it approves (at most [`AUDIT_APPROVED_NAMES_MAX`]),
+/// their exact count and whether the list was cut.
+pub fn approval_audit_details(asset: &str, tool_name: Option<&str>, config: &Value) -> Value {
+    let Some(tool) = tool_name else {
+        let names = approvable_names(config);
+        let count = names.len();
+        let listed: Vec<String> = names.into_iter().take(AUDIT_APPROVED_NAMES_MAX).collect();
+        return serde_json::json!({
+            "asset": asset,
+            "action": "mcp_approve_tools",
+            "tool": "*",
+            "tools": listed,
+            "tool_count": count,
+            "truncated": count > AUDIT_APPROVED_NAMES_MAX,
+        });
+    };
+    serde_json::json!({
+        "asset": asset,
+        "action": "mcp_approve_tools",
+        "tool": tool,
+    })
+}
+
 /// One value for everything "Approve all" would approve: each
 /// [`approvable`] tool with its status and fingerprint, and the pending
 /// instructions. The page carries it; the approval is applied only if it
@@ -1304,6 +1348,98 @@ pub fn merge_approved_group_catalog(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod approval_audit_tests {
+    use super::*;
+
+    fn pending(names: &[String]) -> Value {
+        let tools: Vec<DiscoveredTool> = names
+            .iter()
+            .map(|n| {
+                DiscoveredTool {
+                    name: n.clone(),
+                    ..Default::default()
+                }
+                .with_computed_fingerprint()
+            })
+            .collect();
+        apply_discovered_catalog(serde_json::json!({}), &tools)
+    }
+
+    #[test]
+    fn approve_all_details_list_the_names_bounded_and_count_them_all() {
+        let names: Vec<String> = (0..AUDIT_APPROVED_NAMES_MAX + 5)
+            .map(|i| format!("t{i:03}"))
+            .collect();
+        let cfg = pending(&names);
+        let d = approval_audit_details("a-1", None, &cfg);
+        assert_eq!(d["tool_count"], AUDIT_APPROVED_NAMES_MAX + 5);
+        assert_eq!(d["truncated"], true);
+        let listed = d["tools"].as_array().unwrap();
+        assert_eq!(listed.len(), AUDIT_APPROVED_NAMES_MAX);
+        assert_eq!(listed[0], "t000");
+        // Nothing left to approve once approved.
+        let none = approval_audit_details("a-1", None, &approve_all_catalog(cfg));
+        assert_eq!(none["tool_count"], 0);
+        assert_eq!(none["truncated"], false);
+    }
+
+    /// Wire: an auditor reads these details; their shape is frozen.
+    #[test]
+    fn approval_details_shape_is_frozen() {
+        let cfg = pending(&["read".to_string()]);
+        assert_eq!(
+            approval_audit_details("a-1", None, &cfg).to_string(),
+            r#"{"action":"mcp_approve_tools","asset":"a-1","tool":"*","tool_count":1,"tools":["read"],"truncated":false}"#
+        );
+        assert_eq!(
+            approval_audit_details("a-1", Some("read"), &cfg).to_string(),
+            r#"{"action":"mcp_approve_tools","asset":"a-1","tool":"read"}"#
+        );
+        assert_eq!(AUDIT_APPROVED_NAMES_MAX, 100);
+    }
+
+    #[test]
+    fn approvable_names_end_with_pending_instructions() {
+        let cfg = apply_discovered_instructions_at(
+            pending(&["read".to_string()]),
+            Some("Use read first."),
+            "2026-01-01T00:00:00Z",
+        );
+        assert_eq!(
+            approvable_names(&cfg),
+            vec!["read".to_string(), INSTRUCTIONS_KEY.to_string()]
+        );
+    }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+            /// Whatever the catalogue, the Approve all line counts every
+            /// approvable item exactly, lists at most the bound, lists them
+            /// in order, and says when it cut the list.
+            #[test]
+            fn approve_all_details_are_bounded_and_exact(n in 0usize..260) {
+                let names: Vec<String> = (0..n).map(|i| format!("t{i:04}")).collect();
+                let cfg = pending(&names);
+                let d = approval_audit_details("a", None, &cfg);
+                let listed = d["tools"].as_array().unwrap();
+                prop_assert_eq!(d["tool_count"].as_u64().unwrap() as usize, approvable_count(&cfg));
+                prop_assert_eq!(approvable_count(&cfg), n);
+                prop_assert!(listed.len() <= AUDIT_APPROVED_NAMES_MAX);
+                prop_assert_eq!(listed.len(), n.min(AUDIT_APPROVED_NAMES_MAX));
+                prop_assert_eq!(d["truncated"].as_bool().unwrap(), n > AUDIT_APPROVED_NAMES_MAX);
+                for (i, v) in listed.iter().enumerate() {
+                    prop_assert_eq!(v.as_str().unwrap(), names[i].as_str());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -479,9 +479,8 @@ pub async fn create_asset_web(
     // A forwarding asset gets its identity signing pair only when the vault
     // can seal it: a private key never rests in clear in the database.
     // Without a vault the open is refused until a key is sealed.
-    if state.vault_client.is_some() {
-        crate::services::mcp_identity_key::ensure_identity_key(&mut connection_config);
-    }
+    let minted = state.vault_client.is_some()
+        && crate::services::mcp_identity_key::ensure_identity_key(&mut connection_config);
 
     // Issue #17: every create produces a fresh UUID. Soft-deleted rows
     // are tombstones (audit-only) and must NEVER be reactivated -- the
@@ -492,6 +491,14 @@ pub async fn create_asset_web(
     // registered under several distinct names. Minted before the
     // credentials are sealed: they are sealed for this asset.
     let new_uuid = ::uuid::Uuid::new_v4();
+    // MCP identity forwarding turned on, or a pair made: audited before
+    // the asset is written, with the public key (never the seed).
+    let forwarding = crate::services::mcp_identity_key::forwarding_audit_details(
+        &new_uuid.to_string(),
+        None,
+        &connection_config,
+        minted,
+    );
 
     let (cfg, ty) = (&mut connection_config, parsed_asset_type);
     if let Some(ref vault) = state.vault_client
@@ -500,6 +507,20 @@ pub async fn create_asset_web(
         tracing::error!("Failed to encrypt connection config: {}", e);
         return flash_redirect(
             flash.error("Failed to encrypt credentials"),
+            "/assets/manage/new",
+        );
+    }
+    if let Some(ref details) = forwarding
+        && let Err(e) = crate::services::mcp_identity_key::audit_forwarding_first(
+            &state,
+            &auth_user.uuid,
+            details,
+        )
+        .await
+    {
+        tracing::error!(error = %e, "asset not created: identity forwarding audit not confirmed");
+        return flash_redirect(
+            flash.error(super::AUDIT_REFUSED_MESSAGE),
             "/assets/manage/new",
         );
     }
@@ -534,6 +555,17 @@ pub async fn create_asset_web(
         .execute(&mut conn)
         .await;
 
+    if result.is_err()
+        && let Some(ref details) = forwarding
+    {
+        crate::services::mcp_identity_key::correct_forwarding(
+            &state,
+            &auth_user.uuid,
+            details,
+            "not_created",
+        )
+        .await;
+    }
     match result {
         Ok(_) => {
             crate::services::emit_audit(
@@ -1960,9 +1992,16 @@ pub async fn update_asset_web(
     // A forwarding asset gets its identity signing pair only when the vault
     // can seal it: a private key never rests in clear in the database.
     // Without a vault the open is refused until a key is sealed.
-    if state.vault_client.is_some() {
-        crate::services::mcp_identity_key::ensure_identity_key(&mut connection_config);
-    }
+    let minted = state.vault_client.is_some()
+        && crate::services::mcp_identity_key::ensure_identity_key(&mut connection_config);
+    // MCP identity forwarding turned on or off, or a pair made: audited
+    // before the write, with the public key (never the seed).
+    let forwarding = crate::services::mcp_identity_key::forwarding_audit_details(
+        &asset_uuid.to_string(),
+        Some(&existing.connection_config),
+        &connection_config,
+        minted,
+    );
 
     if let Some(ref vault) = state.vault_client
         && let Err(e) = encrypt_connection_config(
@@ -1977,6 +2016,21 @@ pub async fn update_asset_web(
         return htmx_or_flash_redirect(
             &headers,
             flash.error("Failed to encrypt credentials"),
+            &format!("/assets/manage/{asset_uuid}/edit"),
+        );
+    }
+    if let Some(ref details) = forwarding
+        && let Err(e) = crate::services::mcp_identity_key::audit_forwarding_first(
+            &state,
+            &auth_user.uuid,
+            details,
+        )
+        .await
+    {
+        tracing::error!(error = %e, "asset not updated: identity forwarding audit not confirmed");
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(super::AUDIT_REFUSED_MESSAGE),
             &format!("/assets/manage/{asset_uuid}/edit"),
         );
     }
@@ -2038,9 +2092,25 @@ pub async fn update_asset_web(
     .execute(&mut conn)
     .await;
 
+    // An audited MCP forwarding change that was not written is corrected.
+    let lost = match &result {
+        Ok(0) => Some("asset_changed"),
+        Err(_) => Some("database_error"),
+        Ok(_) => None,
+    };
+    if let (Some(reason), Some(details)) = (lost, forwarding.as_ref()) {
+        crate::services::mcp_identity_key::correct_forwarding(
+            &state,
+            &auth_user.uuid,
+            details,
+            reason,
+        )
+        .await;
+    }
     match result {
         // No row: the asset was edited, pinned or deleted since it was
-        // read above. Nothing is written and nothing is audited.
+        // read above. Nothing is written; an MCP forwarding change
+        // audited above was corrected.
         Ok(0) => htmx_or_flash_redirect(
             &headers,
             flash.error(crate::models::asset::ASSET_CHANGED_MESSAGE),
