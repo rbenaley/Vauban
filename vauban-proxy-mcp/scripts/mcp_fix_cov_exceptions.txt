@@ -92,20 +92,6 @@ vauban-web/src/main.rs:2107  # `.route(` of the disapprove route (same reason)
 vauban-web/src/main.rs:~"/{uuid}/disapprove-mcp-tool",
 vauban-web/src/main.rs:~post(handlers::web::disapprove_mcp_tool_web),
 
-# open_audit_channel with both descriptors set: reaching it needs
-# env::set_var, which no_env_writes_and_test_seams_stay_dev_only forbids
-# anywhere in src/. The supervisor sets them at boot; the absent case is
-# tested (audit_channel_from_env) and the channel itself by
-# audit_writer_forwards_then_stops_on_broken_pipe.
-vauban-proxy-mcp/src/audit.rs:~(Some(read_fd), Some(write_fd)) => {
-vauban-proxy-mcp/src/audit.rs:~let ch = unsafe { shared::ipc::IpcChannel::from_raw_fds(read_fd, write_fd) };
-vauban-proxy-mcp/src/audit.rs:~std::env::remove_var("VAUBAN_AUDIT_IPC_READ")
-vauban-proxy-mcp/src/audit.rs:~std::env::remove_var("VAUBAN_AUDIT_IPC_WRITE")
-vauban-proxy-mcp/src/audit.rs:~info!("Audit IPC channel attached (MCP WORM events)");
-vauban-proxy-mcp/src/audit.rs:~Some(ch)
-vauban-proxy-mcp/src/audit.rs:1596  # `unsafe {` around the two remove_var calls (same reason)
-vauban-proxy-mcp/src/audit.rs:1599  # `}` closing that block (same reason)
-
 # Boot sweep of expired MCP missions: runs once in the access binary before
 # capsicum, with the real pool. sweep_expired and the periodic task are
 # tested in vauban-access (the_sweep_removes_expired_missions_only,
@@ -351,3 +337,15 @@ vauban-web/src/services/mcp_drift.rs:~Err(e) => return Err(e),  # DB error mid-t
 # llvm-cov gap region: the closing brace of `if let Some(obj)` on a value
 # that is always a JSON object.
 vauban-web/src/services/mcp_discover.rs:728  # closing brace (llvm-cov gap region)
+
+# policy_recheck.rs: IACS legacy soft-fill, outside MCP scope (not modified).
+# The file is listed among MCP files for its MCP recheck; this IACS block is not.
+vauban-web/src/services/policy_recheck.rs:~Ok(_) => {}  # IACS soft-fill matched no row: needs a race with a concurrent delete
+vauban-web/src/services/policy_recheck.rs:250  # IACS soft-fill DB error arm (`Err(e) => {`)
+vauban-web/src/services/policy_recheck.rs:~policy_recheck: soft-fill failed  # its log line
+vauban-web/src/services/policy_recheck.rs:256  # unreachable: new_exp = now + DEFAULT_IACS_SESSION_SECONDS, so `now >= new_exp` never holds (IACS code, left unchanged)
+vauban-web/src/services/policy_recheck.rs:257  # same unreachable IACS branch
+vauban-web/src/services/policy_recheck.rs:258  # same unreachable IACS branch
+vauban-web/src/services/policy_recheck.rs:259  # same unreachable IACS branch
+vauban-web/src/services/policy_recheck.rs:260  # same unreachable IACS branch
+vauban-web/src/services/policy_recheck.rs:261  # same unreachable IACS branch
