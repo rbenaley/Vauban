@@ -24,6 +24,7 @@
 //! byte of its body is read.
 
 pub mod cancel;
+pub mod mask;
 pub mod relay;
 pub mod startup;
 pub mod tracker;

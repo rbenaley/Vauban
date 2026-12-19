@@ -580,6 +580,7 @@ mod tests {
             include_str!("postgres/relay.rs"),
             include_str!("postgres/tracker.rs"),
             include_str!("postgres/cancel.rs"),
+            include_str!("postgres/mask.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
@@ -616,6 +617,7 @@ mod tests {
             include_str!("postgres/relay.rs"),
             include_str!("postgres/tracker.rs"),
             include_str!("postgres/cancel.rs"),
+            include_str!("postgres/mask.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
