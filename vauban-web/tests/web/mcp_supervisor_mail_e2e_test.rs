@@ -619,3 +619,113 @@ async fn a_drift_mail_for_an_unknown_requester_reaches_the_approvers() {
     assert!(body.contains("sess-1"), "{body}");
     test_db::cleanup(&mut conn).await;
 }
+
+/// An access service that answers each `sessions:supervise` check only
+/// once `release` is set, telling `asked` when the first one arrives.
+fn slow_access(
+    asked: std::sync::mpsc::Sender<()>,
+    release: Arc<std::sync::atomic::AtomicBool>,
+) -> Arc<vauban_web::ipc::AccessIpcClient> {
+    let (web_side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+    let client =
+        vauban_web::ipc::AccessIpcClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+    std::mem::forget(web_side);
+    let pump = Arc::clone(&client);
+    tokio::spawn(async move { pump.process_incoming().await });
+    std::thread::spawn(move || {
+        while let Ok(msg) = peer.recv() {
+            let Message::RbacCheck { request_id, .. } = msg else {
+                continue;
+            };
+            let _ = asked.send(());
+            while !std::sync::atomic::AtomicBool::load(
+                &release,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let reply = Message::RbacResponse {
+                request_id,
+                result: RbacResult {
+                    allowed: true,
+                    reason: None,
+                },
+            };
+            if peer.send(&reply).is_err() {
+                return;
+            }
+        }
+    });
+    client
+}
+
+/// Given a pool of one connection and an access service slow to answer
+/// who may supervise, when a HITL call waits (and when a contestation is
+/// opened), then the reviewer lookup holds no database connection while
+/// it asks access: the pool stays usable, and the mails still go out
+/// once access answers.
+#[tokio::test]
+#[serial]
+async fn a_slow_access_never_holds_a_database_connection_for_review_mails() {
+    use diesel_async::AsyncPgConnection;
+    use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+    use diesel_async::pooled_connection::deadpool::Pool;
+    use secrecy::ExposeSecret;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let staff =
+        create_staff_only_user(&mut conn, &app.auth_service, &unique_name("slow_staff")).await;
+    let requester = create_test_user(&mut conn, &app.auth_service, &unique_name("slow_req")).await;
+    let url = app
+        .app_state
+        .config
+        .database
+        .url
+        .expose_secret()
+        .to_string();
+    for case in ["hitl", "contestation"] {
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut state = mailing_state(app, slow_access(asked_tx, Arc::clone(&release)));
+        state.db_pool = Pool::builder(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+            url.clone(),
+        ))
+        .max_size(1)
+        .build()
+        .unwrap();
+        let pool = state.db_pool.clone();
+        let req_uuid = requester.user.uuid.to_string();
+        let (opener_id, opener_name) = (requester.user.id, requester.user.username.clone());
+        let task = tokio::spawn(async move {
+            if case == "hitl" {
+                queue_hitl(&state, &uuid::Uuid::new_v4().to_string(), &req_uuid).await
+            } else {
+                let row = contestation(opener_id, opener_id);
+                vauban_web::services::mcp_mail::queue_contestation_opened(
+                    &state,
+                    &row,
+                    &opener_name,
+                )
+                .await
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            asked_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("access is asked")
+        })
+        .await
+        .unwrap();
+        let free = tokio::time::timeout(std::time::Duration::from_secs(2), pool.get()).await;
+        assert!(
+            matches!(free, Ok(Ok(_))),
+            "{case}: the only connection is free while access is slow"
+        );
+        drop(free);
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        task.await.unwrap().unwrap();
+    }
+    let to = recipients(&mut conn, "mcp.hitl_pending", &requester.user.username).await;
+    assert!(to.contains(&staff.user.email), "{to:?}");
+    test_db::cleanup(&mut conn).await;
+}

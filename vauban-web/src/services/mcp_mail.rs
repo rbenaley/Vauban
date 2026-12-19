@@ -64,15 +64,13 @@ pub fn role_supervises(is_superuser: bool, is_staff: bool, grants: [bool; 3]) ->
     grants[rbac_role(is_superuser, is_staff)]
 }
 
-/// Live accounts with a mailbox whose role holds `sessions:supervise`:
-/// the people who can decide a HITL call or a contestation. A policy the
-/// access service did not answer is an error, never an empty list: the
-/// caller logs it loudly (the reviewers were not told), and a decision
-/// never waits on a mail.
-pub async fn load_supervisor_contacts(
+/// Which of `[role:superuser, role:staff, role:user]` hold
+/// `sessions:supervise`, asked of the access service. Asked before any
+/// database connection is taken: a slow access never holds one. A
+/// policy the access service did not answer is an error, never "nobody".
+pub async fn supervise_grants(
     access: &crate::ipc::AccessIpcClient,
-    conn: &mut diesel_async::AsyncPgConnection,
-) -> Result<Vec<(String, String)>, crate::error::AppError> {
+) -> Result<[bool; 3], crate::error::AppError> {
     let mut grants = [false; 3];
     for (slot, role) in ["role:superuser", "role:staff", "role:user"]
         .iter()
@@ -82,6 +80,18 @@ pub async fn load_supervisor_contacts(
             .check_permission(role, "sessions", "supervise")
             .await?;
     }
+    Ok(grants)
+}
+
+/// Live accounts with a mailbox whose role holds `sessions:supervise`
+/// (`grants`, from [`supervise_grants`]): the people who can decide a
+/// HITL call or a contestation. A policy the access service did not
+/// answer is an error, never an empty list: the caller logs it loudly
+/// (the reviewers were not told), and a decision never waits on a mail.
+pub async fn load_supervisor_contacts(
+    grants: [bool; 3],
+    conn: &mut diesel_async::AsyncPgConnection,
+) -> Result<Vec<(String, String)>, crate::error::AppError> {
     if grants == [false; 3] {
         return Ok(Vec::new());
     }
@@ -116,11 +126,16 @@ pub async fn queue_hitl_pending(
         return Ok(());
     }
 
+    // Access is asked before a connection is taken: a slow access never
+    // holds one from the pool.
+    let grants = supervise_grants(&state.access_client)
+        .await
+        .map_err(|e| format!("supervisor lookup: {e}"))?;
     let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
     let (requester_username, requester_email) =
         lookup_user_by_uuid(&mut conn, requester_user_id).await;
     let asset_name = lookup_asset_name(&mut conn, session_id).await;
-    let approvers = load_supervisor_contacts(&state.access_client, &mut conn)
+    let approvers = load_supervisor_contacts(grants, &mut conn)
         .await
         .map_err(|e| format!("supervisor lookup: {e}"))?;
     drop(conn);
@@ -233,12 +248,16 @@ pub async fn queue_contestation_opened(
         return Ok(());
     }
 
+    // Access is asked before a connection is taken (as above).
+    let grants = supervise_grants(&state.access_client)
+        .await
+        .map_err(|e| format!("supervisor lookup: {e}"))?;
     let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
     let opener_email = load_user_mail_by_id(&mut conn, row.opened_by_id)
         .await
         .map(|(email, _, _, _)| email)
         .unwrap_or_default();
-    let approvers = load_supervisor_contacts(&state.access_client, &mut conn)
+    let approvers = load_supervisor_contacts(grants, &mut conn)
         .await
         .map_err(|e| format!("supervisor lookup: {e}"))?;
     drop(conn);
@@ -669,7 +688,7 @@ mod tests {
         let src = include_str!("mcp_mail.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert_eq!(
-            prod.matches("load_supervisor_contacts(&state.access_client")
+            prod.matches("load_supervisor_contacts(grants, &mut conn)")
                 .count(),
             2,
             "HITL and contestation reviewer mails go to sessions:supervise holders"
@@ -682,8 +701,17 @@ mod tests {
             let body = &body[..body[1..].find("pub async fn").map_or(body.len(), |e| e + 1)];
             assert!(!body.contains("load_approver_contacts"), "{f}");
             assert!(body.contains("\"supervisor lookup: {e}\""), "{f}");
+            // Access is asked before the pool gives a connection.
+            let asked = body
+                .find("supervise_grants(&state.access_client)")
+                .expect(f);
+            let pooled = body.find("state.db_pool.get()").expect(f);
+            assert!(
+                asked < pooled,
+                "{f}: access is asked with a connection held"
+            );
         }
-        let lookup = &prod[prod.find("pub async fn load_supervisor_contacts").unwrap()..];
+        let lookup = &prod[prod.find("pub async fn supervise_grants").unwrap()..];
         let lookup = &lookup[..lookup.find("\n}\n").unwrap()];
         assert!(
             lookup.contains(".await?;") && !lookup.contains("unwrap_or"),
