@@ -3,7 +3,7 @@
 **Status:** Accepted (amended 2026-11-29)  
 **Date:** 2026-07-21  
 **Amended:** 2026-07-24 (proxy-owned SSH/RDP FDs), 2026-11-29 (SFTP journal)  
-**Related:** [Recording Architecture 1.10](../technical/Vauban_Recording_Architecture_EN(1.10).md)
+**Related:** [Recording Architecture 1.11](../technical/Vauban_Recording_Architecture_EN(1.11).md)
 
 ## Context
 

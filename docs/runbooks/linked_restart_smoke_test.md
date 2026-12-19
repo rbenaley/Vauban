@@ -12,8 +12,10 @@
 
 Related:
 
-- [Privsep Architecture 1.3](../technical/Vauban_Privsep_Architecture_EN(1.3).md) §7.5
+- [Privsep Architecture 1.5](../technical/Vauban_Privsep_Architecture_EN(1.5).md) §7.5
 - [IPC topology debugging](ipc_topology_debugging.md)
+- [SQL access smoke test](db_mandate_smoke_test.md), section F, for
+  the same restarts under SQL traffic
 - Lint: `shared/scripts/check_ipc_eof_handling.sh`
 
 ## Automated prerequisites
@@ -33,6 +35,17 @@ rtk cargo test -p vauban-proxy-rdp -- classify_web recv_delivers battle_recv e2e
 - One SSH asset and one RDP asset the operator can open.
 - Ability to `kill -9` / `kill -STOP` children and read `/var/log/vauban.log`.
 - `fstat -p <supervisor-pid>` (or `procstat -f`) for fd-count stability.
+
+## The linked closure
+
+`vauban-web` shares pipes with every proxy it drives, so the group
+is transitive: `web`, `proxy_ssh`, `proxy_rdp`, `proxy_mcp` and
+`proxy_db`. A death of any of them restarts all of them. Only the
+services that are started are killed and respawned: with
+`[mcp]` or `[ssh.database]` disabled, that proxy is absent from
+what actually restarts. The steps below name `proxy_ssh` and
+`proxy_rdp`, which always run; with the optional proxies enabled,
+expect them in the same restart and check them the same way.
 
 ## A -- Kill web once
 
@@ -69,6 +82,24 @@ Pass: second restart does not poison topology fds.
    RDP open.
 
 Pass: unresponsive path uses the same transitive closure.
+
+## D -- Kill the SQL proxy (0.9.65+, `[ssh.database]` enabled)
+
+1. Open an SSH session, an RDP session and a SQL tunnel with one
+   console.
+2. `kill -9` `vauban-proxy-db`.
+3. Expect the same linked closure as in A: `vauban-web` and the
+   other proxies restart with it. The SSH and RDP sessions are
+   interrupted; this coupling is a stated limit of 0.9.65
+   ([SQL Access Architecture](../technical/Vauban_DB_Architecture_EN(1.0).md),
+   section 14.4).
+4. After the group is back: the SQL session of step 1 is closed in
+   the session list and its journal is listed as incomplete; SSH,
+   RDP and a new SQL tunnel open.
+5. Repeat once. `fstat -p <supervisor-pid>` fd count is stable.
+
+Pass: two successive kills of the SQL proxy leave every protocol
+working, and no journal is presented as complete when it is not.
 
 ## Rollback notes
 

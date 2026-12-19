@@ -19,6 +19,10 @@ unchanged (vauban-vault keyring only). Shipped with crate version 0.9.21.
 loop documents all four keyrings (`mfa`, `credentials`, `audit`, `secrets`).
 Factual repayment for architecture scorecard §9.2 / §10.15 (no 1.3 bump).
 
+**Amended:** 19 December 2026 (crates 0.9.65) — §7 lists a new peer,
+`proxy_db` (the SQL proxy), with `Decrypt{credentials}` only. No
+change of wire format, domain or key.
+
 ---
 
 ## Table of Contents
@@ -579,6 +583,11 @@ supervisor handed it. Authorization is thus a pure function of
 - `proxy_mcp`: `Decrypt{credentials}` only. This peer is a live client:
   the leaf asks the vault to materialise the upstream bearer for a visit.
   It cannot encrypt, and it cannot touch `mfa`, `secrets`, or `audit`.
+- `proxy_db`: `Decrypt{credentials}` only. The SQL proxy asks for the
+  password of the SQL role of an asset, and for the credential of the
+  SSH gateway in front of it, at the moment it signs in. It requires
+  a vault envelope: a value stored in clear is refused, not used. It
+  cannot encrypt, and it cannot touch `mfa`, `secrets`, or `audit`.
 - `audit`: `Decrypt{audit}` only. The audit service unseals its Ed25519
   signing-key seed (sealed with the dedicated `audit` keyring) exactly once at
   boot, then signs WORM segment seals locally. It can do nothing else: it

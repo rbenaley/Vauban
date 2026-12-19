@@ -89,7 +89,7 @@ every request.
 | Document | Relation |
 |---|---|
 | [Privilege Separation Architecture](Vauban_Privsep_Architecture_EN(1.5).md) | Process model, pipes, sandbox, listener and host key descriptors |
-| [Session Recording Architecture](Vauban_Recording_Architecture_EN(1.10).md) | Recording formats, durability, integrity seal |
+| [Session Recording Architecture](Vauban_Recording_Architecture_EN(1.11).md) | Recording formats, durability, integrity seal |
 | [IAM Architecture](Vauban_IAM_Architecture_EN(1.2).md) | Permissions, access rules, approvals |
 | [AccessGuard Architecture](Vauban_AccessGuard_Architecture_EN(1.1).md) | Periodic re-check of an open session; the signed session token (§6) |
 | [ADR 011](../adr/011-sftp-mandate.md) | Why a bearer mandate, two clocks and a second factor at issuance |

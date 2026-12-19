@@ -1,5 +1,9 @@
 # Vauban Session Recording Architecture
 
+> **Superseded.** This document is retained for archaeology. The current
+> revision is
+> [Vauban_Recording_Architecture_EN(1.11).md](Vauban_Recording_Architecture_EN(1.11).md).
+
 **Version:** 1.10  
 **Date:** 29 November 2026  
 **Author:** Richard Ben Aleya

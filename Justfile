@@ -78,6 +78,7 @@ lint:
     just check-mcp-pkg
     just check-sftp-pkg
     just check-db-pkg
+    just check-db-docs
     just deny
     just semgrep
 
@@ -159,6 +160,11 @@ check-sftp-pkg:
 # shipped [ssh.database]. On FreeBSD after pkg add: --live
 check-db-pkg *args:
     ./pkg/check-db-pkg.sh {{args}}
+
+# Check that the documentation of SQL access follows the code: links,
+# service inventories, peer counts, configuration keys.
+check-db-docs:
+    ./pkg/check-db-docs.sh
 
 # Update dependencies in the workspace lockfile
 update *ARGS:

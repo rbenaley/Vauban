@@ -7,6 +7,13 @@
 > Supersedes
 > [Vauban_IAM_Architecture_EN(1.1).md](Vauban_IAM_Architecture_EN(1.1).md).
 >
+> **Amended 19 December 2026 (crates 0.9.65):** access rules gain the
+> protocols `mysql` and `postgres`, roles gain the permissions
+> `assets:connect_mysql` and `assets:connect_postgres`, and
+> `vauban-access` issues, resolves and revokes SQL mandates. See §6.8
+> and
+> [Vauban_DB_Architecture_EN(1.0).md](Vauban_DB_Architecture_EN(1.0).md).
+>
 > **1.2 (crates 0.9.64):** access rules gain the protocol `sftp`, roles
 > gain the permission `assets:connect_sftp`, approvals are valid for
 > one protocol, and `vauban-access` issues, resolves and revokes SFTP
@@ -750,6 +757,59 @@ revoke the mandates concerned with the reason `policy`, and close
 their connections. A rule that is disabled, expired or withdrawn is
 caught by the evaluation at the next resolution and by the periodic
 re-check of open sessions (AccessGuard, 30 seconds).
+
+### 6.8 The `mysql` and `postgres` Protocols and SQL Mandates
+
+Since crates 0.9.65 a MySQL, MariaDB or PostgreSQL asset can be
+reached by a native SQL client through `vauban-proxy-db`. The design
+is in
+[Vauban_DB_Architecture_EN(1.0).md](Vauban_DB_Architecture_EN(1.0).md);
+this section states what it adds to authorization.
+
+**Two protocols.** `mysql` and `postgres` are values of the protocol
+list of an access rule, distinct from each other and from `ssh` and
+`sftp`. MariaDB assets are `mysql` assets. A rule that allows one
+does not allow the other.
+
+**Two permissions.** `assets:connect_mysql` and
+`assets:connect_postgres` gate the feature for a role, as
+`assets:connect_sftp` does, and are granted to the same roles. While
+`[ssh.database].enabled` is false no SQL control is rendered and
+issuance is refused.
+
+**Approvals are per protocol.** An approval for `mysql` does not
+open `postgres`, and neither opens a terminal.
+
+**Mandates.** `vauban-access` owns the tables `db_mandates` and
+`db_transports` and these verbs:
+
+| Verb | Caller | What is checked |
+|------|--------|-----------------|
+| `IssueDbMandate` | `vauban-web`, after CSRF, permission and a fresh TOTP code | Asset of that engine with a valid route, rule evaluated for the user and the protocol, valid approval when the rule requires one |
+| `ResolveDbTransport` | `vauban-proxy-db`, with the SHA3-256 of the presented secret and the peer address | Mandate not revoked, window open, same address, route revision unchanged, tunnel quota |
+| `AuthorizeDbChannel` | `vauban-proxy-db`, for each SQL connection | Tunnel alive, holder still active, rule and approval still valid now, route and gateway still valid, channel quota. Returns the route and a signed session token |
+| `AuthorizeDbCancel` | `vauban-proxy-db`, for a protocol cancellation | A live SQL connection of the same user on the same asset and engine. No session row, no quota |
+| `CloseDbTransport` | `vauban-proxy-db` | Records the end of a tunnel and its cause |
+| `RevokeDbMandate` | `vauban-web`, for the holder or a supervisor | Ownership or supervision right |
+| Orphan close | `vauban-proxy-db`, at its start | Closes the tunnels and SQL sessions a previous life of the proxy left open |
+
+The secret is a short-lived secret displayed once, with the prefix
+`vbd_`; `vauban-access` stores its SHA3-256 and eight characters for
+display. A new mandate for the same user, asset and protocol
+supersedes the previous one: the old secret opens no new tunnel,
+and the tunnels it opened stay listed and revocable.
+
+**One SQL role per asset.** Authorization decides who may connect;
+on the engine every user of an asset is the role stored with it.
+What that implies between users connected at the same time is a
+stated limit of the SQL access design, not an authorization gap.
+
+**Policy events.** As for SFTP: deactivating a user and deleting an
+asset revoke the mandates concerned; a change of the route of an
+asset invalidates the mandates and tunnels of its earlier revision;
+a rule that is disabled, expired or withdrawn is caught at the next
+SQL connection and by the periodic re-check of open sessions
+(30 seconds).
 
 ---
 

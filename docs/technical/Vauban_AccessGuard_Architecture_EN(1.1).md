@@ -15,6 +15,13 @@
 > version 2, version 1 is refused everywhere, and the broker serves a
 > target only to the services listed for it. §6 is rewritten; §8 gains
 > two steps. The rest is unchanged.
+>
+> **1.1 also (crates 0.9.65):** `vauban-proxy-db`, the SQL proxy, is a
+> fifth holder of the verifying key and a seventh peer of
+> `vauban-access`. It does not use `AccessGuard`: it asks
+> `vauban-access` for each tunnel and each SQL connection with verbs
+> of its own, and receives the token with the authorization. See
+> [Vauban_DB_Architecture_EN(1.0).md](Vauban_DB_Architecture_EN(1.0).md).
 
 ---
 
@@ -696,7 +703,7 @@ bastion.
 | Service | Receives | Variable | Can sign a token |
 |---|---|---|---|
 | `vauban-access` | The issuer key, as two 32-byte seeds | `VAUBAN_SESSION_TOKEN_ISSUER_KEY` | Yes: it is the only child that can |
-| `vauban-proxy-ssh`, `vauban-proxy-rdp`, `vauban-proxy-iacs`, `vauban-proxy-mcp` | The verifying key, 1,984 bytes | `VAUBAN_SESSION_TOKEN_VERIFYING_KEY` | No |
+| `vauban-proxy-ssh`, `vauban-proxy-rdp`, `vauban-proxy-iacs`, `vauban-proxy-mcp`, `vauban-proxy-db` | The verifying key, 1,984 bytes | `VAUBAN_SESSION_TOKEN_VERIFYING_KEY` | No |
 | `vauban-supervisor` | Nothing: it holds the pair it drew | none | It holds the issuer key (see below) |
 | `vauban-web`, `vauban-auth`, `vauban-vault`, `vauban-audit`, `vauban-mailer` | Nothing | none | No |
 
@@ -708,6 +715,7 @@ flowchart LR
     Sup -->|verifying key| PrdpLoad["vauban-proxy-rdp"]
     Sup -->|verifying key| PiacsLoad["vauban-proxy-iacs"]
     Sup -->|verifying key| PmcpLoad["vauban-proxy-mcp"]
+    Sup -->|verifying key| PdbLoad["vauban-proxy-db"]
     AccLoad -.->|signs| Tok((Session Token))
     Tok -.->|verified by| Sup
     Tok -.->|verified by| PsshLoad
@@ -752,6 +760,7 @@ session it already holds. No proxy asks for its neighbour's target.
 | `ProxyRdp` | `web` |
 | `ProxyIacs` | `proxy_iacs`; `web` claims the session and asks for no connection |
 | `ProxyMcp` | `web`, `proxy_mcp` (a further connection of a visit) |
+| `ProxyDb` | `proxy_db` alone; `web` never holds a token for a SQL connection |
 | `Mailer` | `mailer`, without a token, behind the relay whitelist |
 | `Auth` | `auth`, without a token, behind the directory whitelist |
 
@@ -793,7 +802,7 @@ does not check, and vice versa). Sharing a cache across services would
 add coupling without security benefit.
 
 Lifetimes and reuse depend on the target service. A token for SSH,
-RDP or SFTP lives 30 seconds and is used once. A token for an IACS
+RDP, SFTP or a SQL connection lives 30 seconds and is used once. A token for an IACS
 tunnel (12 hours) or an MCP visit (1 hour by default, less when the
 access rule says so) is presented again for each connection of the
 same session: the supervisor does not record it in its replay cache.
@@ -1066,7 +1075,7 @@ INFO  AccessGuard dispatcher started   protocol="ssh"
 `vauban-access` logs the peer set it has bound:
 
 ```
-INFO  vauban-access ready  peers=["web", "auth", "proxy_ssh", "proxy_rdp", "proxy_iacs"]  peer_count=5
+INFO  vauban-access ... peers=["web", "proxy_ssh", "proxy_rdp", "proxy_iacs", "proxy_mcp", "proxy_db", "auth"]  peer_count=7 expected_peer_count=7
 ```
 
 If the peer count does not match the supervisor topology, `vauban-access`

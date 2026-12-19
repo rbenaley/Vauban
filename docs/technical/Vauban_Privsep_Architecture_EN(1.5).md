@@ -13,8 +13,19 @@
 > protocol proxy, and verifies with it before it connects. The
 > symmetric key and `VAUBAN_SESSION_TOKEN_KEY` are gone. The TCP
 > broker serves each target to its own callers only (§4, §5.6.2).
-> `TOPOLOGY` is unchanged. See
+> The token change adds no pipe. See
 > [Vauban_AccessGuard_Architecture_EN(1.1).md §6](Vauban_AccessGuard_Architecture_EN(1.1).md#6-cryptographic-session-token-gate).
+>
+> **1.5 also (crates 0.9.65):** a new optional child,
+> `vauban-proxy-db` (uid 911, `vb-db`), serves SQL clients. It is
+> started only with `[ssh.database].enabled`, inherits a listening
+> socket, its host key and an optional CA bundle, and adds four
+> pipes: `web -> proxy-db`, `proxy-db -> access`, `proxy-db -> vault`
+> and `proxy-db -> audit`. `TOPOLOGY` has 27 edges. The service
+> table, the connection matrix, the brokers, the linked restart
+> closure, the accounts and the start-up order below now include it
+> and `vauban-proxy-mcp`, which some of them had left out. See §5.8
+> and [Vauban_DB_Architecture_EN(1.0).md](Vauban_DB_Architecture_EN(1.0).md).
 >
 > **1.4 (crates 0.9.64):** `vauban-proxy-ssh` can hold a listening
 > socket. With `[ssh.sftp].enabled`, the supervisor binds the SFTP
@@ -134,6 +145,8 @@ Vauban consists of 10 processes (9 leaves + supervisor):
 | `vauban-proxy-rdp` | RDP proxy (IronRDP) | Unprivileged (uid 906) |
 | `vauban-proxy-iacs` | IACS / EWS tunnel proxy (russh, per-asset target resolution) | Unprivileged (uid 908) |
 | `vauban-mailer` | Sealed SMTP outbox drainer (Capsicum leaf; no peer `TOPOLOGY` edges) | Unprivileged (uid/gid **909**, login `vb-mailer`) |
+| `vauban-proxy-mcp` | Model Context Protocol proxy (optional, `[mcp].enabled`) | Unprivileged (uid 910) |
+| `vauban-proxy-db` | SQL proxy for native clients: MySQL, MariaDB, PostgreSQL (optional, `[ssh.database].enabled`) | Unprivileged (uid 911) |
 
 `Service::Mailer` wire discriminant is **9** (frozen in
 `shared::messages::service_token_discriminants_are_frozen`). The
@@ -281,9 +294,19 @@ Services communicate directly via Unix pipes in a partial mesh topology. This av
 | `proxy-iacs` | `access` | Defense-in-depth RBAC re-check (`shared::access_guard`, see §3.5) |
 | `proxy-iacs` | `audit` | IACS PCAP / ChannelEnd media + session meta |
 | `audit` | `vault` | Unseal Ed25519 WORM signing-key seed (`audit` key domain) |
+| `web` | `proxy-mcp` | MCP session control |
+| `web` | `proxy-mcp` | MCP hop-2 bytes (a second edge, of kind `Data`) |
+| `proxy-mcp` | `access` | Authorization of each step |
+| `proxy-mcp` | `vault` | Upstream credentials |
+| `proxy-mcp` | `audit` | Session meta and events |
+| `web` | `proxy-db` | Address and window of a SQL mandate, revocation, close of one SQL connection; back: readiness, tunnels and connections opened and closed |
+| `proxy-db` | `access` | Resolve a mandate secret; authorize each SQL connection and each cancellation |
+| `proxy-db` | `vault` | Credential of the SQL role and of the SSH gateway |
+| `proxy-db` | `audit` | Audit events; the seal of a SQL journal; **not** SQL bytes |
 
-**Total: 18 pipe pairs (36 file descriptors)** — pinned by
-`vauban-supervisor` `assert_eq!(TOPOLOGY.len(), 18)`.
+**Total: 27 pipe pairs (54 file descriptors)** — pinned by
+`vauban-supervisor` `assert_eq!(TOPOLOGY.len(), 27)`. The pipes of an
+optional proxy exist whether or not it is started.
 
 `vauban-mailer` (uid **909**) is **not** in `TOPOLOGY`. It only has a
 supervisor control channel plus SMTP connect FD-passing (whitelist).
@@ -561,7 +584,7 @@ reason to ask. The second check is a single table in
 
 | Operation | Message | Allowed callers |
 |-----------|---------|-----------------|
-| Write a recording file | `RecordingFileRequest { read_only: false }` | `proxy_ssh`, `proxy_rdp`, `proxy_mcp`, `audit` |
+| Write a recording file | `RecordingFileRequest { read_only: false }` | `proxy_ssh`, `proxy_rdp`, `proxy_mcp`, `proxy_db`, `audit` |
 | Read a recording back | `RecordingFileRequest { read_only: true }` | `web` |
 | Open an audit-log segment | `AuditLogFileRequest` | `audit` |
 | Unlink a raw capture | `RecordingFileUnlinkRequest` | `audit` |
@@ -597,6 +620,7 @@ under its own name, and only on a file of its own format:
 | `proxy_ssh` | `session.cast` |
 | `proxy_rdp` | `NNN.mp4` |
 | `proxy_mcp` | `session.mcp.jsonl`, `session.cast`, `meta.json` |
+| `proxy_db` | `session.mysql.jsonl`, `session.postgres.jsonl`: created new, never an existing file, for the session it serves |
 
 **What audit may ask for.** The audit service writes the seal
 (`meta.json`) of an SSH or RDP session and the whole IACS bundle. It
@@ -610,6 +634,7 @@ audit.
 |--------|-------|-----------|
 | `proxy_ssh`, `proxy_rdp` | `meta.json` | that proxy serves the session |
 | `proxy_iacs` | `session.json`, `meta.json`, `channels/NNN.pcap`, `channels/NNN.pcap.gz` | `proxy_iacs` serves the session |
+| `proxy_db` | `meta.json` | `proxy_db` serves the session |
 
 An IACS session records from the moment the operator authenticates
 (`session.json`), before its first channel asks for a connection, and
@@ -659,7 +684,9 @@ ask for the SMTP relay and only `auth` for the directory, before the
 host whitelist is consulted. A target gated by a session token is
 asked for by `web`, which opens the session, or by the proxy that
 serves it: `web` and `proxy_ssh` for `ProxySsh`, `web` for `ProxyRdp`,
-`proxy_iacs` for `ProxyIacs`, `web` and `proxy_mcp` for `ProxyMcp`. A
+`proxy_iacs` for `ProxyIacs`, `web` and `proxy_mcp` for `ProxyMcp`,
+`proxy_db` alone for `ProxyDb` (`vauban-web` never holds a token for a
+SQL connection). A
 valid token presented by another service is refused before it is read
 (`TCP_CONNECT_CALLERS`, since 0.9.65). A new proxy is one row.
 
@@ -1253,7 +1280,45 @@ transfers; mandates are database rows and survive.
 
 ---
 
+### 5.8 SQL Listener in vauban-proxy-db
+
+Since crates 0.9.65, `vauban-proxy-db` accepts SSH tunnels from SQL
+clients. The design is described in
+[Vauban_DB_Architecture_EN(1.0).md](Vauban_DB_Architecture_EN(1.0).md);
+this section covers what it adds to the process model.
+
+**Nothing exists when the feature is off.** With
+`[ssh.database].enabled = false` the supervisor binds nothing,
+creates no host key and starts no child. Enabled, it refuses to
+start without `[services.proxy_db]`, with database recording off,
+with a bind address another listener uses, or with a CA bundle that
+is not a readable PEM file.
+
+**What the child inherits**, opened before privileges are dropped:
+
+| Descriptor | Variable | Note |
+|------------|----------|------|
+| Listening socket | `VAUBAN_DB_LISTENER_FD` | Bound by the supervisor |
+| Host key, read-only | `VAUBAN_DB_HOST_KEY_FD` | Created at the first start |
+| CA bundle, read-only | `VAUBAN_DB_CA_BUNDLE_FD` | Only when `ca_cert_file` is set; opened again at each start of the child, so a rotated file is read. `VAUBAN_DB_CA_BUNDLE_EXPECTED` makes the child refuse to start without it |
+
+**What it asks for afterwards.** One outgoing socket per SQL
+connection, to the engine or to its SSH gateway, with a token signed
+by `vauban-access` that names the destination. The broker refuses
+the SQL listener itself and the addresses of the bastion (loopback,
+unspecified, link-local) unless `allow_loopback_targets` admits the
+loopback for development. And one journal file per SQL connection
+from the file broker (§4).
+
+**Not `AccessGuard`.** The SQL proxy does not use the shared RBAC
+re-check: it asks `vauban-access` for each tunnel and each SQL
+connection with verbs of its own, and `vauban-web` rechecks the open
+sessions periodically like any other.
+
 ## 6. Database Connections
+
+This section is about Vauban's own PostgreSQL database (`[database]`,
+crate `vauban-db`), not about the SQL proxy of §5.8.
 
 ### 6.1 Database Access per Service
 
@@ -1364,7 +1429,7 @@ To prevent crash loops, the supervisor limits respawns:
 
 ### 7.5 Linked Restart Groups
 
-Services that share inter-process pipes form **linked restart groups**. Overlapping groups are resolved by **transitive closure**: a crash of `web`, `proxy-ssh`, or `proxy-rdp` restarts `{web, proxy-ssh, proxy-rdp}` together. When a service that has **already heartbeated** crashes, the anonymous Unix pipe connecting them becomes broken. Since new file descriptors cannot be created after `cap_enter()`, all services in the closure must be restarted together to re-establish communication. A process that never reached its main loop (config `EACCES`, missing binary, exit 1 before the first Pong) is a boot failure: the supervisor refuses respawn and **must not** SIGTERM the rest of the group.
+Services that share inter-process pipes form **linked restart groups**. Overlapping groups are resolved by **transitive closure**: a crash of `web`, `proxy-ssh`, `proxy-rdp`, `proxy-mcp` or `proxy-db` restarts `{web, proxy-ssh, proxy-rdp, proxy-mcp, proxy-db}` together (the optional proxies only when they are started). When a service that has **already heartbeated** crashes, the anonymous Unix pipe connecting them becomes broken. Since new file descriptors cannot be created after `cap_enter()`, all services in the closure must be restarted together to re-establish communication. A process that never reached its main loop (config `EACCES`, missing binary, exit 1 before the first Pong) is a boot failure: the supervisor refuses respawn and **must not** SIGTERM the rest of the group.
 
 The supervisor **owns both ends** of every live topology pipe for its entire lifetime (`shared::pipe_store::PipeStore`). Linked restart calls `PipeStore::replace` on intra-group edges and rebuilds child fd tables only via `derive_service_pipes`. Dropping a local `(IpcChannel, IpcChannel)` map after copying raw fd numbers is forbidden: those numbers are recycled and the next spawn inherits stale or colliding descriptors.
 
@@ -1375,6 +1440,12 @@ The supervisor **owns both ends** of every live topology pipe for its entire lif
 | Group | Services | Shared Pipes |
 |-------|----------|--------------|
 | Web / SSH / RDP (closure) | `web`, `proxy-ssh`, `proxy-rdp` | Terminal + session data streams |
+| Web / MCP | `web`, `proxy-mcp` | MCP control and hop-2 bytes |
+| Web / SQL | `web`, `proxy-db` | Mandate addresses, revocations, session reports |
+
+The four pairs declared in `LINKED_RESTART_GROUPS` all contain `web`,
+so their closure is one set. A death of the SQL proxy therefore
+restarts `vauban-web` and the other proxies with it.
 
 #### 7.5.2 Group Restart Sequence
 
@@ -1575,7 +1646,7 @@ canonical `vb-*` logins with fixed UIDs **901–909**. Manual creation
 # Canonical package account names (hyphenated vb-* logins)
 #   vb-audit 901  vb-vault 902  vb-access 903  vb-auth 904
 #   vb-ssh 905    vb-rdp 906    vb-web 907     vb-iacs 908
-#   vb-mailer 909
+#   vb-mailer 909 vb-mcp 910    vb-db 911
 for pair in \
     "vb-audit:901:vauban-audit" \
     "vb-vault:902:vauban-vault" \
@@ -1585,7 +1656,9 @@ for pair in \
     "vb-rdp:906:vauban-proxy-rdp" \
     "vb-web:907:vauban-web" \
     "vb-iacs:908:vauban-proxy-iacs" \
-    "vb-mailer:909:vauban-mailer"
+    "vb-mailer:909:vauban-mailer" \
+    "vb-mcp:910:vauban-proxy-mcp" \
+    "vb-db:911:vauban-proxy-db"
 do
     name=${pair%%:*}; rest=${pair#*:}; id=${rest%%:*}; svc=${rest#*:}
     pw groupadd -n "$name" -g "$id" 2>/dev/null || true
@@ -1643,7 +1716,7 @@ sequenceDiagram
 ### 10.1 Boot Order
 
 Services are started in dependency order (`SupervisorConfig::startup_order`,
-nine keys; optional leaves are skipped when their master switch is off):
+eleven keys; optional leaves are skipped when their master switch is off):
 
 1. `vauban-audit` - No dependencies
 2. `vauban-vault` - No internal dependencies
@@ -1652,8 +1725,10 @@ nine keys; optional leaves are skipped when their master switch is off):
 5. `vauban-proxy-ssh` - Depends on access, vault, audit
 6. `vauban-proxy-rdp` - Depends on access, vault, audit
 7. `vauban-proxy-iacs` - Depends on access, audit (gated on `industrial.enabled`)
-8. `vauban-web` - Depends on auth, access, vault, audit
-9. `vauban-mailer` - Sealed SMTP outbox leaf (gated on `mailer.enabled`).
+8. `vauban-proxy-mcp` - Depends on access, vault, audit (gated on `mcp.enabled`)
+9. `vauban-proxy-db` - Depends on access, vault, audit (gated on `ssh.database.enabled`)
+10. `vauban-web` - Depends on auth, access, vault, audit
+11. `vauban-mailer` - Sealed SMTP outbox leaf (gated on `mailer.enabled`).
 
 ### 10.2 Startup Diagram
 
@@ -1678,6 +1753,8 @@ gantt
     vauban-proxy-ssh      :3, 4
     vauban-proxy-rdp      :3, 4
     vauban-proxy-iacs     :3, 4
+    vauban-proxy-mcp      :3, 4
+    vauban-proxy-db       :3, 4
     
     section Phase 5
     vauban-web            :4, 5
