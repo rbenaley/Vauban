@@ -876,6 +876,61 @@ mod tests {
         delete_mandate_row(&pool, &sid).await;
     }
 
+    /// A database that cannot be reached: a seal is refused
+    /// (`persist_failed`) and not kept in memory, so the proxy never runs a
+    /// mission a restart would forget; a step settled on a mission held in
+    /// memory answers an error instead of an acknowledgement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mission_the_database_cannot_store_is_refused_not_kept() {
+        let dead = crate::db::create_pool_sandboxed("postgresql://nobody:none@127.0.0.1:1/none", 1)
+            .unwrap();
+        let sid = sid();
+        let sealed = handle(
+            Some(&dead),
+            AccessRequest::SealMcpMandate {
+                session_id: sid.clone(),
+                mandate_id: "m-dead".into(),
+                asset_id: "asset-1".into(),
+                contract_json: contract_json(),
+                now_unix: 1_000.0,
+            },
+        )
+        .await;
+        match sealed {
+            AccessResponse::McpMandateSealDenied { reason } => {
+                assert!(reason.starts_with("persist_failed: "), "{reason}");
+            }
+            other => panic!("a seal that cannot be stored must be refused, got {other:?}"),
+        }
+        assert!(
+            !lock_store().contains_key(&sid),
+            "a refused seal is not kept"
+        );
+
+        // Sealed in memory only (as before a database outage), then settled.
+        let sealed = ram_handle(AccessRequest::SealMcpMandate {
+            session_id: sid.clone(),
+            mandate_id: "m-dead".into(),
+            asset_id: "asset-1".into(),
+            contract_json: contract_json(),
+            now_unix: 1_000.0,
+        });
+        assert!(matches!(sealed, AccessResponse::McpMandateSealed { .. }));
+        let commit = handle(
+            Some(&dead),
+            AccessRequest::CommitMcpMandateStep {
+                session_id: sid.clone(),
+                result_json: "{}".into(),
+            },
+        )
+        .await;
+        match commit {
+            AccessResponse::Error(e) => assert!(e.starts_with("mandate persist failed: "), "{e}"),
+            other => panic!("a step that cannot be stored must not be acknowledged, got {other:?}"),
+        }
+        lock_store().remove(&sid);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn checkstep_no_mandate_does_not_delete_undecodable_row() {
         let pool = test_pool().await;
