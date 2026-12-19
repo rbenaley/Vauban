@@ -8403,12 +8403,15 @@ mod tests {
             "vauban-proxy-ssh", // test_handle_control_ping
             "vauban-proxy-rdp", // test_handle_control_ping
             "vauban-web",       // test_heartbeat_state_new, etc.
+            // tests/process_test.rs: the real binary answers a Ping
+            // with its sequence number.
+            "vauban-proxy-db",
         ];
 
         assert_eq!(
             services_with_heartbeat_tests.len(),
-            7,
-            "All 7 services should have heartbeat tests"
+            8,
+            "All 8 services should have heartbeat tests"
         );
     }
 

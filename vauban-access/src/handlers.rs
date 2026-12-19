@@ -375,6 +375,9 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
         AccessRequest::ListDbMandateAddresses => {
             crate::db_mandate::handle_list_addresses(&mut conn, Utc::now()).await
         }
+        AccessRequest::CloseOrphanDbTransports => {
+            crate::db_mandate::handle_close_orphan_transports(&mut conn, Utc::now()).await
+        }
         AccessRequest::CloseDbTransport {
             transport_id,
             cause,

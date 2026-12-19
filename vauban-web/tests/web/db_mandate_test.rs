@@ -1395,3 +1395,37 @@ async fn a_transport_reported_by_the_proxy_reloads_the_lists_of_its_mandate() {
 
     test_db::cleanup(&mut conn).await;
 }
+
+/// The supervision view shows the state of the SQL listener as it is
+/// when it is asked, not as it was when the counters were computed: a
+/// proxy that stops being ready is shown so at the next read, cache or
+/// not. With the listener off it reads "off", whatever a proxy says.
+#[tokio::test]
+#[serial]
+async fn supervision_shows_the_live_state_of_the_sql_listener() {
+    use vauban_web::services::system_health::SqlListenerState;
+
+    let app = TestApp::spawn_database().await;
+    let cache = &app.app_state.system_health_cache;
+    let proxy = app.app_state.proxy_db.clone().expect("mock proxy");
+
+    // Warm the cache, then change the state under it.
+    assert_eq!(cache.snapshot().await.sql_listener, SqlListenerState::Ready);
+    proxy.set_ready(false);
+    let not_ready = cache.snapshot().await.sql_listener;
+    proxy.set_ready(true);
+    let ready_again = cache.snapshot().await.sql_listener;
+    assert_eq!(not_ready, SqlListenerState::NotReady, "read past the cache");
+    assert_eq!(ready_again, SqlListenerState::Ready);
+
+    let off = TestApp::spawn().await;
+    assert_eq!(
+        off.app_state
+            .system_health_cache
+            .snapshot()
+            .await
+            .sql_listener,
+        SqlListenerState::Disabled
+    );
+    assert_eq!(SqlListenerState::Disabled.label(), "off");
+}

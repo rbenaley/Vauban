@@ -121,6 +121,7 @@ fn is_db_proxy_verb(req: &AccessRequest) -> bool {
             | AccessRequest::AuthorizeDbChannel { .. }
             | AccessRequest::ListDbMandateAddresses
             | AccessRequest::CloseDbTransport { .. }
+            | AccessRequest::CloseOrphanDbTransports
     )
 }
 
@@ -206,6 +207,9 @@ pub fn denied_response(msg: &Message) -> Option<Message> {
                 AccessRequest::AuthorizeDbChannel { .. } => AccessResponse::DbChannelRefused,
                 AccessRequest::CloseDbTransport { .. } => {
                     AccessResponse::DbTransportClosed { closed: false }
+                }
+                AccessRequest::CloseOrphanDbTransports => {
+                    AccessResponse::DbOrphanTransportsClosed { closed: 0 }
                 }
                 AccessRequest::IssueDbMandate { .. } => AccessResponse::DbMandateDenied {
                     reason: shared::messages::DbMandateDenial::Internal,
@@ -515,6 +519,9 @@ mod tests {
     fn db_list() -> Message {
         req(AccessRequest::ListDbMandateAddresses)
     }
+    fn db_orphans() -> Message {
+        req(AccessRequest::CloseOrphanDbTransports)
+    }
     fn db_close() -> Message {
         req(AccessRequest::CloseDbTransport {
             transport_id: "t".into(),
@@ -544,6 +551,7 @@ mod tests {
                 (db_channel(), "AuthorizeDbChannel"),
                 (db_list(), "ListDbMandateAddresses"),
                 (db_close(), "CloseDbTransport"),
+                (db_orphans(), "CloseOrphanDbTransports"),
             ] {
                 assert_eq!(
                     is_authorized(peer, &msg),
@@ -586,7 +594,13 @@ mod tests {
     /// a session token.
     #[test]
     fn attack_db_resolution_from_web_channel_is_rejected() {
-        for msg in [db_resolve(), db_channel(), db_list(), db_close()] {
+        for msg in [
+            db_resolve(),
+            db_channel(),
+            db_list(),
+            db_close(),
+            db_orphans(),
+        ] {
             assert!(!is_authorized(AccessPeer::Web, &msg));
         }
         // A closure refused for the wrong peer answers "nothing was

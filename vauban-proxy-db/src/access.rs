@@ -163,6 +163,24 @@ impl AccessClient {
         }
     }
 
+    /// Say that this instance has just started and holds nothing:
+    /// vauban-access closes every transport still open, which only a
+    /// previous instance can have held. `None` when no answer came:
+    /// the caller must not go on as if the table were clean.
+    pub async fn close_orphan_transports(&self) -> Option<u32> {
+        match self.request(AccessRequest::CloseOrphanDbTransports).await {
+            Ok(AccessResponse::DbOrphanTransportsClosed { closed }) => Some(closed),
+            Ok(_) => {
+                warn!("unexpected answer to CloseOrphanDbTransports");
+                None
+            }
+            Err(e) => {
+                warn!(error = %e, "CloseOrphanDbTransports failed");
+                None
+            }
+        }
+    }
+
     /// Record that a transport ended. `true` when vauban-access wrote
     /// the closure now; `false` when it was closed already, unknown,
     /// or when no answer came.

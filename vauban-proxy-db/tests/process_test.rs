@@ -141,8 +141,23 @@ impl Stage {
         channel.recv().ok()
     }
 
-    /// Answer the address list the proxy asks for at boot.
+    /// Answer what the proxy asks at boot, in the order it must ask:
+    /// first that the transports of a previous instance be closed,
+    /// then the address list.
     fn answer_address_list(&self, entries: Vec<DbMandateAddress>) {
+        match Self::next(&self.access, Duration::from_secs(20)) {
+            Some(Message::AccessRequest {
+                request_id,
+                request: AccessRequest::CloseOrphanDbTransports,
+            }) => self
+                .access
+                .send(&Message::AccessResponse {
+                    request_id,
+                    response: AccessResponse::DbOrphanTransportsClosed { closed: 0 },
+                })
+                .unwrap(),
+            other => panic!("expected the orphan closure request first, got {other:?}"),
+        }
         match Self::next(&self.access, Duration::from_secs(20)) {
             Some(Message::AccessRequest {
                 request_id,

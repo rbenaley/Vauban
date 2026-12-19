@@ -268,17 +268,30 @@ async fn run_service() -> Result<()> {
         .context("tokio listener on the inherited SQL socket")?;
     tokio::spawn(Arc::clone(&listener).serve(tcp));
 
-    // === 6. Ready only once the addresses of the live mandates are
-    // known. Silence from vauban-access is not an empty list.
+    // === 6. Ready only once the state left by a previous instance is
+    // cleared and the addresses of the live mandates are known. This
+    // instance holds no transport yet: every row still open belonged
+    // to one that is gone. Silence from vauban-access is neither a
+    // clean table nor an empty list.
     {
         let listener = Arc::clone(&listener);
         let access = Arc::clone(&access);
         let web_tx = web_tx.clone();
         let state = Arc::clone(&state);
         tokio::spawn(async move {
+            let mut reconciled = false;
             loop {
                 if state.shutdown_requested.load(Ordering::SeqCst) {
                     return;
+                }
+                if !reconciled {
+                    let Some(closed) = access.close_orphan_transports().await else {
+                        warn!("previous transports not reconciled; the listener stays closed");
+                        tokio::time::sleep(SYNC_RETRY).await;
+                        continue;
+                    };
+                    reconciled = true;
+                    info!(closed, "transports of a previous instance closed");
                 }
                 if let Some(entries) = access.list_addresses().await {
                     listener.load_addresses(&entries);
@@ -407,6 +420,25 @@ mod tests {
             position("Message::DbProxyReady { ready: true }"),
         ];
         assert!(steps.is_sorted(), "{steps:?}");
+    }
+
+    /// The transports a previous instance left open are closed before
+    /// anything else of the synchronization: before the address list
+    /// is read, and so before "ready" is said. A reconciliation that
+    /// got no answer does not fall through to the list.
+    #[test]
+    fn orphans_are_closed_before_the_listener_opens() {
+        let reconcile = position("access.close_orphan_transports().await");
+        let list = position("access.list_addresses().await");
+        let ready = position("Message::DbProxyReady { ready: true }");
+        assert!(reconcile < list && list < ready);
+        let failure = production()
+            .split("let Some(closed) = access.close_orphan_transports().await else {")
+            .nth(1)
+            .and_then(|rest| rest.split("};").next())
+            .expect("failure branch");
+        assert!(failure.contains("continue;"));
+        assert!(!failure.contains("list_addresses"));
     }
 
     /// "Ready" is said after the address list was received, on the

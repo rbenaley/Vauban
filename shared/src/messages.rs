@@ -2709,6 +2709,13 @@ pub enum AccessRequest {
         transport_id: String,
         cause: DbCloseCause,
     },
+    /// The SQL proxy has just started and holds no transport: every
+    /// transport still open in the table was held by an instance that
+    /// is gone. Close them all, with the cause `ProxyGone`. Caller =
+    /// the SQL proxy only, once, before it says it is ready. There is
+    /// one SQL proxy: what it does not hold, nobody holds. Appended at
+    /// END.
+    CloseOrphanDbTransports,
 }
 
 /// Access control response from vauban-access.
@@ -2967,6 +2974,11 @@ pub enum AccessResponse {
     /// transport was unknown or already closed. Appended at END.
     DbTransportClosed {
         closed: bool,
+    },
+    /// Reply to `CloseOrphanDbTransports`: how many were closed.
+    /// Appended at END.
+    DbOrphanTransportsClosed {
+        closed: u32,
     },
 }
 

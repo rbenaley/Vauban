@@ -1003,13 +1003,15 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         });
     let iacs_recording_telemetry =
         vauban_web::services::system_health::IacsRecordingTelemetry::default();
-    let system_health_cache =
-        std::sync::Arc::new(vauban_web::services::system_health::SystemHealthCache::new(
+    let system_health_cache = std::sync::Arc::new(
+        vauban_web::services::system_health::SystemHealthCache::new(
             db_pool.clone(),
             broker_latency_tracker,
             http_rate.clone(),
             Some(iacs_recording_telemetry.clone()),
-        ));
+        )
+        .with_sql_listener(config.ssh.database.enabled, proxy_db.clone()),
+    );
 
     // Create application state
     let app_state = AppState {

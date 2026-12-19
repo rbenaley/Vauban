@@ -631,6 +631,14 @@ impl TestApp {
         // countdown tests exercise the real handler path.
         let proxy_iacs = Some(spawn_mock_proxy_iacs_always_open());
 
+        // No SQL proxy in tests, except in the database variant, where
+        // a recording mock stands for it and says it is ready.
+        let proxy_db = config
+            .ssh
+            .database
+            .enabled
+            .then(spawn_mock_proxy_db_recording);
+
         // Create app state
         let state = AppState {
             config: config.clone(),
@@ -647,13 +655,7 @@ impl TestApp {
             rdp_proxy: None, // No RDP proxy in tests
             proxy_iacs,
             proxy_mcp: None,
-            // No SQL proxy in tests, except in the database variant,
-            // where a recording mock stands for it.
-            proxy_db: config
-                .ssh
-                .database
-                .enabled
-                .then(spawn_mock_proxy_db_recording),
+            proxy_db: proxy_db.clone(),
             supervisor: None,   // No supervisor in tests
             vault_client: None, // No vault in tests (dev mode fallback)
             audit_client: None, // No audit sink in tests (emissions no-op)
@@ -671,16 +673,20 @@ impl TestApp {
                 vauban_web::services::system_health::LiveSessionHistory::default(),
             ),
             iacs_recording_telemetry: iacs_recording_telemetry.clone(),
-            system_health_cache: std::sync::Arc::new(
-                vauban_web::services::system_health::SystemHealthCache::new(
-                    db_pool.clone(),
-                    std::sync::Arc::new(
-                        vauban_web::services::broker_latency::BrokerLatencyTracker::default(),
-                    ),
-                    std::sync::Arc::new(vauban_web::services::system_health::HttpRateTracker::new()),
-                    Some(iacs_recording_telemetry),
+            system_health_cache:
+                std::sync::Arc::new(
+                    vauban_web::services::system_health::SystemHealthCache::new(
+                        db_pool.clone(),
+                        std::sync::Arc::new(
+                            vauban_web::services::broker_latency::BrokerLatencyTracker::default(),
+                        ),
+                        std::sync::Arc::new(
+                            vauban_web::services::system_health::HttpRateTracker::new(),
+                        ),
+                        Some(iacs_recording_telemetry),
+                    )
+                    .with_sql_listener(config.ssh.database.enabled, proxy_db),
                 ),
-            ),
             pending_mfa: vauban_web::services::pending_mfa::PendingMfaStore::new(),
             client_acl: std::sync::Arc::new(unwrap_ok!(shared::client_acl::ClientAcl::parse(
                 &config.security.allowed_client_networks

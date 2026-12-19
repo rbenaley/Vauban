@@ -1204,6 +1204,45 @@ pub async fn handle_close_transport(
     }
 }
 
+/// `CloseOrphanDbTransports`: the SQL proxy has just started.
+///
+/// It holds nothing yet, and it is the only process that ever holds a
+/// transport: every row still open belonged to an instance that is
+/// gone. They are closed with the cause `proxy_gone`, so that no
+/// transport nobody serves keeps a place in the quota of its mandate
+/// or shows as an open tunnel. A row already closed keeps its date
+/// and its cause.
+pub async fn handle_close_orphan_transports(
+    conn: &mut DbConnection,
+    now: DateTime<Utc>,
+) -> AccessResponse {
+    let result = diesel::update(db_transports::table.filter(db_transports::closed_at.is_null()))
+        .set((
+            db_transports::closed_at.eq(diesel::dsl::sql::<
+                diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
+            >("GREATEST(opened_at, ")
+            .bind::<diesel::sql_types::Timestamptz, _>(now)
+            .sql(")")),
+            db_transports::close_cause.eq(Some(DbCloseCause::ProxyGone.as_str())),
+        ))
+        .execute(conn)
+        .await;
+    match result {
+        Ok(closed) => {
+            if closed > 0 {
+                info!(closed, "SQL transports of a previous proxy instance closed");
+            }
+            AccessResponse::DbOrphanTransportsClosed {
+                closed: u32::try_from(closed).unwrap_or(u32::MAX),
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "CloseOrphanDbTransports: update failed");
+            AccessResponse::Error("orphan transports not closed".to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "db_mandate_tests.rs"]
 mod tests;

@@ -1829,3 +1829,69 @@ async fn every_cause_is_stored_and_a_late_clock_does_not_block_a_closure() {
         );
     }
 }
+
+/// A proxy that starts holds nothing: what is still open in the table
+/// was held by an instance that is gone. All of it is closed, as
+/// `proxy_gone`; what was closed before keeps its own cause; the
+/// places in the quotas are free again, and no connection is
+/// authorized on an orphan.
+#[tokio::test]
+async fn transports_of_a_previous_proxy_instance_are_closed_at_its_restart() {
+    let s = Scenario::new().await;
+    let (issuer, _) = key();
+    // Other tests may have left open rows in the shared database:
+    // start from a table with none.
+    let mut conn = s.pool.get().await.unwrap();
+    let _ = handle_close_orphan_transports(&mut conn, Utc::now()).await;
+    drop(conn);
+
+    let (hash, mandate) = s.issue().await;
+    let now = Utc::now();
+    let closed_before = s.resolve_at(hash, CLIENT_IP, now, 3).await.expect("a");
+    let orphan_one = s.resolve_at(hash, CLIENT_IP, now, 3).await.expect("b");
+    let orphan_two = s.resolve_at(hash, CLIENT_IP, now, 3).await.expect("c");
+    assert!(
+        s.resolve_at(hash, CLIENT_IP, now, 3).await.is_err(),
+        "quota of three"
+    );
+    s.close_at(
+        &closed_before.transport_id,
+        DbCloseCause::ClientClosed,
+        Utc::now(),
+    )
+    .await;
+
+    let mut conn = s.pool.get().await.unwrap();
+    let answer = handle_close_orphan_transports(&mut conn, Utc::now()).await;
+    assert!(matches!(
+        answer,
+        AccessResponse::DbOrphanTransportsClosed { closed: 2 }
+    ));
+    // A second start finds nothing left.
+    assert!(matches!(
+        handle_close_orphan_transports(&mut conn, Utc::now()).await,
+        AccessResponse::DbOrphanTransportsClosed { closed: 0 }
+    ));
+    drop(conn);
+
+    assert_eq!(
+        s.closure(&closed_before.transport_id).await.1.as_deref(),
+        Some("client_closed"),
+        "a closure already written keeps its cause"
+    );
+    for orphan in [&orphan_one, &orphan_two] {
+        assert_eq!(
+            s.closure(&orphan.transport_id).await,
+            (true, Some("proxy_gone".to_string()))
+        );
+        assert_eq!(
+            s.authorize(&issuer, &orphan.transport_id)
+                .await
+                .unwrap_err(),
+            "transport closed"
+        );
+    }
+    assert_eq!(s.open_transports(mandate).await, 0);
+    // The mandate is untouched: inside its window it opens again.
+    assert!(s.resolve_at(hash, CLIENT_IP, Utc::now(), 3).await.is_ok());
+}

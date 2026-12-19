@@ -143,6 +143,11 @@ fn db_access_request_indices_are_frozen() {
         },
         REQ_ISSUE + 5,
     );
+    assert_frozen(
+        "CloseOrphanDbTransports",
+        &AccessRequest::CloseOrphanDbTransports,
+        REQ_ISSUE + 6,
+    );
     // Appended right after the SFTP verbs, which did not move.
     assert_eq!(
         index(&AccessRequest::ListSftpMandateAddresses),
@@ -209,6 +214,11 @@ fn db_access_response_indices_are_frozen() {
         "DbTransportClosed",
         &AccessResponse::DbTransportClosed { closed: true },
         RESP_ISSUED + 8,
+    );
+    assert_frozen(
+        "DbOrphanTransportsClosed",
+        &AccessResponse::DbOrphanTransportsClosed { closed: 3 },
+        RESP_ISSUED + 9,
     );
     assert_eq!(
         index(&AccessResponse::SftpMandateAddresses { entries: vec![] }),
