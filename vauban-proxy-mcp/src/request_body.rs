@@ -13,6 +13,12 @@
 //! - `params._meta` lies outside every digest a human approves (HITL args,
 //!   Mission Seal call): only `progressToken` goes to the server, Vauban's
 //!   own `_meta.vauban` stays here, any other key is refused;
+//! - what the server receives beyond the checked fields is bounded and
+//!   recorded: the JSON-RPC `id` (a string of at most [`MAX_ID_BYTES`] or
+//!   an integer, required on the requests the server answers), the
+//!   `progressToken` (the same bound), and the `initialize` parameters
+//!   (`clientInfo` at most [`MAX_CLIENT_INFO_BYTES`], `capabilities` at
+//!   most [`MAX_CAPABILITIES_BYTES`]);
 //! - the body the server receives is rebuilt from the checked fields only.
 
 use serde_json::{Map, Value};
@@ -22,6 +28,27 @@ use crate::mandate;
 
 /// `data.reason` of the refusal (wire, frozen).
 pub const UNKNOWN_KEY: &str = "unknown_key";
+/// `data.reason` of a request whose `id` is not a bounded string or an
+/// integer (wire, frozen).
+pub const INVALID_ID: &str = "invalid_id";
+/// `data.reason` of a `tools/call` or `initialize` without an `id`
+/// (wire, frozen).
+pub const MISSING_ID: &str = "missing_id";
+/// `data.reason` of an `initialize` whose `clientInfo` or `capabilities`
+/// is over its bound (wire, frozen).
+pub const PARAM_TOO_LARGE: &str = "param_too_large";
+
+/// Longest string `id` or `progressToken`, in bytes.
+pub const MAX_ID_BYTES: usize = 128;
+/// Largest `initialize` `clientInfo`, serialized.
+pub const MAX_CLIENT_INFO_BYTES: usize = 1024;
+/// Largest `initialize` `capabilities`, serialized.
+pub const MAX_CAPABILITIES_BYTES: usize = 4096;
+
+/// The relayed requests the server answers: without an `id` one would be
+/// a notification the server still runs, and its answer could not be
+/// tied to the request. A notification (`notifications/...`) carries none.
+const ID_REQUIRED: &[&str] = &["tools/call", "initialize"];
 
 const ROOT_KEYS: &[&str] = &["jsonrpc", "id", "method", "params"];
 
@@ -124,8 +151,118 @@ pub fn check_request_keys(method: &str, body: &Value) -> Result<(), KeyRefusal> 
     no_folded_twins(body)
 }
 
-/// `params._meta`: an object holding `progressToken` (a string or a
-/// number) and Vauban's own `vauban`, nothing else.
+/// A JSON-RPC `id` or `progressToken` the server may receive: a string of
+/// at most [`MAX_ID_BYTES`], or an integer.
+pub fn bounded_token(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.len() <= MAX_ID_BYTES,
+        Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
+    }
+}
+
+/// Why a request was refused on its `id` or a value over its bound: the
+/// `data.reason`, the key, and a sentence the agent can relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundRefusal {
+    pub reason: &'static str,
+    pub key: String,
+    pub message: String,
+}
+
+impl BoundRefusal {
+    /// The refusal names no `id` it could echo: the agent reads
+    /// `id: null` (an `id` refused, or none).
+    pub fn about_id(&self) -> bool {
+        self.key == "id"
+    }
+}
+
+/// Refuse what the server would receive unbounded or could not answer:
+/// a `tools/call` or an `initialize` without an `id`; an `id` that is not
+/// a bounded string or an integer (`null` included); an `initialize`
+/// `clientInfo` or `capabilities` over its bound.
+pub fn check_bounds(method: &str, body: &Value) -> Result<(), BoundRefusal> {
+    match body.get("id") {
+        None if ID_REQUIRED.contains(&method) => {
+            return Err(BoundRefusal {
+                reason: MISSING_ID,
+                key: "id".into(),
+                message: format!(
+                    "Vauban refused this request: `{method}` needs an `id` (a string of at most {MAX_ID_BYTES} bytes or an integer)."
+                ),
+            });
+        }
+        Some(id) if !bounded_token(id) => {
+            return Err(BoundRefusal {
+                reason: INVALID_ID,
+                key: "id".into(),
+                message: format!(
+                    "Vauban refused this request: `id` must be a string of at most {MAX_ID_BYTES} bytes or an integer."
+                ),
+            });
+        }
+        _ => {}
+    }
+    if method == "initialize" {
+        for (key, cap) in [
+            ("clientInfo", MAX_CLIENT_INFO_BYTES),
+            ("capabilities", MAX_CAPABILITIES_BYTES),
+        ] {
+            if let Some(v) = body.get("params").and_then(|p| p.get(key))
+                && v.to_string().len() > cap
+            {
+                return Err(BoundRefusal {
+                    reason: PARAM_TOO_LARGE,
+                    key: format!("params.{key}"),
+                    message: format!(
+                        "Vauban refused this request: `params.{key}` is over {cap} bytes."
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the line of a relayed request records of the body the server
+/// receives, beyond the method and (for `tools/call`) the tool and its
+/// arguments: the `id` (`rpc_id`), the `progressToken` (`progress`), and
+/// for `initialize` the protocol version the server is asked for, its
+/// `clientInfo` and the size and BLAKE3 of all its parameters
+/// (`params_digest`). Absent values are left out.
+pub fn recorded_fields(method: &str, upstream: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(id) = upstream.get("id") {
+        out.insert("rpc_id".into(), id.clone());
+    }
+    if let Some(t) = upstream.pointer("/params/_meta/progressToken") {
+        out.insert("progress".into(), t.clone());
+    }
+    if method == "initialize"
+        && let Some(params) = upstream.get("params")
+    {
+        if let Some(v) = params.get("protocolVersion") {
+            out.insert("protocol_version".into(), v.clone());
+        }
+        if let Some(v) = params.get("clientInfo") {
+            out.insert("client_info".into(), v.clone());
+        }
+        let s = params.to_string();
+        out.insert(
+            "params_digest".into(),
+            serde_json::json!({
+                "bytes": s.len(),
+                "blake3": blake3::hash(s.as_bytes()).to_hex().to_string(),
+            }),
+        );
+    }
+    out
+}
+
+/// `params._meta`: an object holding `progressToken` (a string of at
+/// most [`MAX_ID_BYTES`] or an integer) and Vauban's own `vauban`,
+/// nothing else.
 fn check_meta(meta: &Value) -> Result<(), KeyRefusal> {
     let Value::Object(meta) = meta else {
         return Err(refusal(
@@ -136,14 +273,14 @@ fn check_meta(meta: &Value) -> Result<(), KeyRefusal> {
     for (k, v) in meta {
         let readable = match k.as_str() {
             VAUBAN_META_KEY => true,
-            "progressToken" => v.is_string() || v.is_number(),
+            "progressToken" => bounded_token(v),
             _ => false,
         };
         if !readable {
             return Err(refusal(
                 &format!("_meta.{k}"),
                 format!(
-                    "Vauban refused this request: `params._meta.{k}` is not passed to the server (only `progressToken`, a string or a number)."
+                    "Vauban refused this request: `params._meta.{k}` is not passed to the server (only `progressToken`, a string of at most {MAX_ID_BYTES} bytes or an integer)."
                 ),
             ));
         }
@@ -376,14 +513,270 @@ mod tests {
                 let sent = upstream_request_body("tools/call", &body);
                 let fwd = sent["params"].get("_meta").and_then(Value::as_object);
                 let only_token = fwd.is_none_or(|m| {
-                    m.keys().all(|k| k == "progressToken")
-                        && m.values().all(|v| v.is_string() || v.is_number())
+                    m.keys().all(|k| k == "progressToken") && m.values().all(bounded_token)
                 });
                 proptest::prop_assert!(only_token);
             } else {
                 let unlisted = keys.iter().any(|k| *k != "vauban" && *k != "progressToken");
-                let bad_token = !(token.is_string() || token.is_number());
+                let bad_token = !bounded_token(&token);
                 proptest::prop_assert!(unlisted || bad_token);
+            }
+        }
+    }
+
+    #[test]
+    fn an_id_or_progress_token_is_a_bounded_string_or_an_integer() {
+        for ok in [
+            json!(1),
+            json!(0),
+            json!(-3),
+            json!(u64::MAX),
+            json!(i64::MIN),
+            json!(""),
+            json!("x".repeat(MAX_ID_BYTES)),
+        ] {
+            assert!(bounded_token(&ok), "{ok}");
+        }
+        for bad in [
+            json!(null),
+            json!(1.5),
+            json!(true),
+            json!([1]),
+            json!({"a": 1}),
+            json!("x".repeat(MAX_ID_BYTES + 1)),
+            // 128 characters, 256 bytes: the bound is in bytes.
+            json!("é".repeat(MAX_ID_BYTES)),
+        ] {
+            assert!(!bounded_token(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_call_or_initialize_needs_an_id_and_a_notification_none() {
+        for method in ["tools/call", "initialize"] {
+            let err = check_bounds(method, &json!({"method": method})).unwrap_err();
+            assert_eq!((err.reason, err.key.as_str()), (MISSING_ID, "id"));
+            assert!(err.about_id());
+            assert_eq!(
+                err.message,
+                format!(
+                    "Vauban refused this request: `{method}` needs an `id` (a string of at most 128 bytes or an integer)."
+                )
+            );
+        }
+        for method in ["notifications/initialized", "tools/list", "bogus"] {
+            assert!(
+                check_bounds(method, &json!({"method": method})).is_ok(),
+                "{method}"
+            );
+        }
+        // An id of 0 is an id.
+        assert!(check_bounds("tools/call", &json!({"id": 0})).is_ok());
+    }
+
+    #[test]
+    fn bounds_refuse_an_unbounded_id_and_oversized_initialize_params() {
+        let with_id = |id: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call"});
+        assert!(check_bounds("tools/call", &with_id(json!(7))).is_ok());
+        let err = check_bounds("tools/call", &with_id(json!({"big": 1}))).unwrap_err();
+        assert_eq!((err.reason, err.key.as_str()), (INVALID_ID, "id"));
+        assert!(err.about_id());
+        assert_eq!(
+            err.message,
+            "Vauban refused this request: `id` must be a string of at most 128 bytes or an integer."
+        );
+        // A notification with an unbounded id is refused all the same.
+        let note = json!({"id": null, "method": "notifications/initialized"});
+        assert_eq!(
+            check_bounds("notifications/initialized", &note)
+                .unwrap_err()
+                .reason,
+            INVALID_ID
+        );
+        let init = |info: Value, caps: Value| {
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2025-03-26", "clientInfo": info, "capabilities": caps}})
+        };
+        let fits = init(json!({"name": "a"}), json!({}));
+        assert!(check_bounds("initialize", &fits).is_ok());
+        // Exactly at the bound passes.
+        let pad = MAX_CLIENT_INFO_BYTES - json!({"n": ""}).to_string().len();
+        let at = init(json!({"n": "a".repeat(pad)}), json!({}));
+        assert!(check_bounds("initialize", &at).is_ok());
+        let over = init(json!({"n": "a".repeat(pad + 1)}), json!({}));
+        let err = check_bounds("initialize", &over).unwrap_err();
+        assert_eq!(
+            (err.reason, err.key.as_str()),
+            (PARAM_TOO_LARGE, "params.clientInfo")
+        );
+        assert!(!err.about_id());
+        assert_eq!(
+            err.message,
+            "Vauban refused this request: `params.clientInfo` is over 1024 bytes."
+        );
+        let caps = init(
+            json!({"name": "a"}),
+            json!({"x": "y".repeat(MAX_CAPABILITIES_BYTES)}),
+        );
+        let err = check_bounds("initialize", &caps).unwrap_err();
+        assert_eq!(err.key, "params.capabilities");
+        assert_eq!(
+            err.message,
+            "Vauban refused this request: `params.capabilities` is over 4096 bytes."
+        );
+        // The bounds of `initialize` apply to it only.
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"clientInfo": "z".repeat(MAX_CLIENT_INFO_BYTES * 2)}});
+        assert!(check_bounds("tools/call", &call).is_ok());
+        let scalar = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": 3});
+        assert!(check_bounds("initialize", &scalar).is_ok());
+    }
+
+    #[test]
+    fn the_recorded_fields_name_what_else_the_server_receives() {
+        let init = json!({"jsonrpc": "2.0", "id": "i-1", "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "c", "version": "1"},
+                       "capabilities": {"roots": {}}, "_meta": {"progressToken": 4}}});
+        let sent = upstream_request_body("initialize", &init);
+        let rec = recorded_fields("initialize", &sent);
+        let params = sent["params"].to_string();
+        assert_eq!(
+            Value::Object(rec),
+            json!({"rpc_id": "i-1", "progress": 4, "protocol_version": "2025-03-26",
+                   "client_info": {"name": "c", "version": "1"},
+                   "params_digest": {"bytes": params.len(),
+                                     "blake3": blake3::hash(params.as_bytes()).to_hex().to_string()}})
+        );
+        let call = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "echo", "arguments": {}}});
+        let rec = recorded_fields("tools/call", &upstream_request_body("tools/call", &call));
+        assert_eq!(Value::Object(rec), json!({"rpc_id": 9}));
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert!(recorded_fields("notifications/initialized", &note).is_empty());
+        let bare = json!({"jsonrpc": "2.0", "method": "initialize"});
+        assert!(recorded_fields("initialize", &bare).is_empty());
+    }
+
+    fn any_id() -> impl proptest::strategy::Strategy<Value = Option<Value>> {
+        use proptest::prelude::*;
+        prop_oneof![
+            Just(None),
+            Just(Some(json!(null))),
+            any::<i64>().prop_map(|n| Some(json!(n))),
+            any::<u64>().prop_map(|n| Some(json!(n))),
+            any::<f64>().prop_map(|f| Some(json!(f))),
+            "[ -~]{0,200}".prop_map(|s| Some(json!(s))),
+            Just(Some(json!({"nested": [1, 2, 3]}))),
+            Just(Some(json!([true]))),
+        ]
+    }
+
+    fn any_value() -> impl proptest::strategy::Strategy<Value = Value> {
+        use proptest::prelude::*;
+        let leaf = prop_oneof![
+            Just(json!(null)),
+            any::<i64>().prop_map(|n| json!(n)),
+            "[ -~]{0,64}".prop_map(|s| json!(s)),
+        ];
+        leaf.prop_recursive(3, 24, 4, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..4).prop_map(Value::from),
+                proptest::collection::btree_map("[a-z_]{1,8}", inner, 0..4)
+                    .prop_map(|m| Value::Object(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    use proptest::strategy::Strategy as _;
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 512, failure_persistence: None, ..Default::default()
+        })]
+
+        /// Whatever an agent sends, every byte the server receives is
+        /// either one of the checked fields or recorded in the request's
+        /// line (`recorded_fields`; the tool and its arguments in the
+        /// intent line), whole or as a digest; and a request the server
+        /// answers always carries the id of its answer.
+        #[test]
+        fn prop_every_forwarded_byte_is_bounded_and_recorded(
+            method in proptest::sample::select(vec!["tools/call", "initialize", "notifications/initialized"]),
+            id in any_id(),
+            token in proptest::option::of(proptest::prop_oneof![
+                any_id().prop_map(|t| t.unwrap_or(json!(0))),
+                any_value(),
+            ]),
+            info in proptest::option::of(any_value()),
+            caps in proptest::option::of(any_value()),
+            args in any_value(),
+            extra in proptest::option::weighted(0.1, "[a-zA-Z]{1,6}"),
+        ) {
+            let mut params = Map::new();
+            match method {
+                "tools/call" => {
+                    params.insert("name".into(), json!("echo"));
+                    params.insert("arguments".into(), args);
+                }
+                "initialize" => {
+                    params.insert("protocolVersion".into(), json!("2025-03-26"));
+                    if let Some(i) = info { params.insert("clientInfo".into(), i); }
+                    if let Some(c) = caps { params.insert("capabilities".into(), c); }
+                }
+                _ => {}
+            }
+            if let Some(t) = token {
+                params.insert("_meta".into(), json!({"progressToken": t, "vauban": {"x": 1}}));
+            }
+            if let Some(k) = extra { params.insert(k, json!(1)); }
+            let mut body = json!({"jsonrpc": "2.0", "method": method, "params": params});
+            if let Some(id) = id { body["id"] = id; }
+            // A refused request reaches no server.
+            if check_request_keys(method, &body).is_err() || check_bounds(method, &body).is_err() {
+                return Ok(());
+            }
+            let sent = upstream_request_body(method, &body);
+            let rec = recorded_fields(method, &sent);
+            let root = sent.as_object().unwrap();
+            proptest::prop_assert!(root.keys().all(|k| ROOT_KEYS.contains(&k.as_str())));
+            proptest::prop_assert_eq!(&sent["jsonrpc"], &json!("2.0"));
+            proptest::prop_assert_eq!(&sent["method"], &json!(method));
+            proptest::prop_assert_eq!(sent.get("id"), rec.get("rpc_id"));
+            if ID_REQUIRED.contains(&method) {
+                proptest::prop_assert!(sent.get("id").is_some());
+            }
+            if let Some(id) = sent.get("id") {
+                proptest::prop_assert!(bounded_token(id));
+            }
+            let sent_params = sent["params"].as_object().unwrap();
+            if let Some(meta) = sent_params.get("_meta") {
+                proptest::prop_assert_eq!(meta, &json!({"progressToken": rec["progress"]}));
+                proptest::prop_assert!(bounded_token(&rec["progress"]));
+            }
+            match method {
+                "tools/call" => {
+                    proptest::prop_assert!(sent_params.keys().all(|k| ["name", "arguments", "_meta"].contains(&k.as_str())));
+                    // The intent line records `tool_name` and these arguments.
+                    proptest::prop_assert_eq!(&sent_params["name"], &json!("echo"));
+                    let recorded_args = mandate::strip_vauban_args(&body["params"]["arguments"]);
+                    proptest::prop_assert_eq!(&sent_params["arguments"], &recorded_args);
+                }
+                "initialize" => {
+                    let s = sent["params"].to_string();
+                    proptest::prop_assert_eq!(&rec["params_digest"]["bytes"], &json!(s.len()));
+                    proptest::prop_assert_eq!(
+                        &rec["params_digest"]["blake3"],
+                        &json!(blake3::hash(s.as_bytes()).to_hex().to_string())
+                    );
+                    proptest::prop_assert_eq!(sent_params.get("clientInfo"), rec.get("client_info"));
+                    proptest::prop_assert_eq!(sent_params.get("protocolVersion"), rec.get("protocol_version"));
+                    for (k, cap) in [("clientInfo", MAX_CLIENT_INFO_BYTES), ("capabilities", MAX_CAPABILITIES_BYTES)] {
+                        proptest::prop_assert!(sent_params.get(k).is_none_or(|v| v.to_string().len() <= cap));
+                    }
+                }
+                _ => {
+                    proptest::prop_assert!(sent_params.keys().all(|k| k == "_meta"));
+                }
             }
         }
     }

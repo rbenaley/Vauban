@@ -716,3 +716,513 @@ async fn attack_policy_refusals_all_reach_the_worm() {
         .count();
     assert_eq!(sent, 20);
 }
+
+// ---- What the server receives beyond the checked fields (M4) ----
+
+/// E2e: an `id` that is not a bounded string or an integer never reaches
+/// the server; the agent reads `-32600 invalid_id` with `id: null`, and
+/// the refusal is recorded (JSONL and WORM).
+#[tokio::test]
+async fn e2e_an_unbounded_id_is_refused_and_recorded() {
+    let mut e = E2e::start(Mode::default()).await;
+    let mut worm = worm_tap(&mut e);
+    for id in [
+        json!({"blob": "x".repeat(4096)}),
+        json!([1]),
+        json!(1.5),
+        json!(null),
+        json!(true),
+        json!("i".repeat(129)),
+    ] {
+        let (st, out) = e
+            .send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                         "params": {"name": "echo", "arguments": {"msg": "x"}}}))
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+        assert_eq!(out["id"], Value::Null);
+        assert_eq!(out["error"]["code"], rpc_codes::INVALID_REQUEST);
+        assert_eq!(out["error"]["data"]["reason"], "invalid_id");
+    }
+    assert!(e.up.received().is_empty(), "nothing reached the server");
+    let denied = e
+        .tool_events()
+        .into_iter()
+        .filter(|ev| ev["reason_code"] == "invalid_id" && ev["decision"] == "deny")
+        .count();
+    assert_eq!(denied, 6);
+    let worm = worm_events(&mut worm);
+    assert_eq!(
+        worm.iter()
+            .filter(|(_, d)| d["reason_code"] == "invalid_id")
+            .count(),
+        6
+    );
+    // The longest string and any integer pass, and are recorded.
+    for id in [json!("i".repeat(128)), json!(-9), json!(u64::MAX), json!(0)] {
+        let (_, out) = e
+            .send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                         "params": {"name": "echo", "arguments": {"msg": "x"}}}))
+            .await;
+        assert!(out.get("result").is_some(), "{out}");
+        assert_eq!(out["id"], id);
+    }
+    let sent: Vec<Value> =
+        e.up.received()
+            .iter()
+            .map(|r| r.body["id"].clone())
+            .collect();
+    let recorded: Vec<Value> = e
+        .tool_events()
+        .into_iter()
+        .filter(|ev| ev["phase"] == "intent")
+        .map(|ev| ev["rpc_id"].clone())
+        .collect();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent, recorded, "every id sent is in its intent line");
+}
+
+/// Attack: a `tools/call` or an `initialize` without an `id` (a
+/// notification the server would still run, whose answer the relay could
+/// not tie to the request) never reaches the server: `-32600 missing_id`,
+/// `id: null`, recorded in the JSONL and the WORM log. A notification
+/// still carries none.
+#[tokio::test]
+async fn attack_a_call_or_initialize_without_an_id_is_refused_and_recorded() {
+    let mut e = E2e::start(Mode::default()).await;
+    let mut worm = worm_tap(&mut e);
+    for body in [
+        json!({"jsonrpc": "2.0", "method": "tools/call",
+               "params": {"name": "echo", "arguments": {"msg": "x"}}}),
+        json!({"jsonrpc": "2.0", "method": "initialize",
+               "params": {"protocolVersion": "2025-03-26",
+                          "clientInfo": {"name": "a", "version": "1"}, "capabilities": {}}}),
+    ] {
+        let (st, out) = e.send(body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+        assert_eq!(out["id"], Value::Null);
+        assert_eq!(out["error"]["code"], rpc_codes::INVALID_REQUEST);
+        assert_eq!(out["error"]["data"]["reason"], "missing_id");
+    }
+    assert!(e.up.received().is_empty(), "nothing reached the server");
+    let jsonl = e.jsonl();
+    assert!(
+        jsonl
+            .iter()
+            .any(|v| v["event"] == "tools/call" && v["reason_code"] == "missing_id")
+    );
+    assert!(jsonl.iter().any(|v| v["event"] == "initialize"
+        && v["decision"] == "deny"
+        && v["reason"] == "missing_id"));
+    let worm = worm_events(&mut worm);
+    let refused = worm
+        .iter()
+        .filter(|(_, d)| d["reason_code"] == "missing_id" || d["reason"] == "missing_id")
+        .count();
+    assert_eq!(refused, 2, "{worm:?}");
+    // The notification that follows initialize carries no id and passes.
+    let (st, _) = e
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(e.up.received().len(), 1);
+    assert!(e.up.received()[0].body.get("id").is_none());
+}
+
+/// E2e: a `progressToken` over its bound is refused; one within it is
+/// sent and recorded in the intent line.
+#[tokio::test]
+async fn e2e_a_progress_token_is_bounded_and_recorded() {
+    let e = E2e::start(Mode::default()).await;
+    let call = |token: Value| json!({"name": "echo", "arguments": {"msg": "x"}, "_meta": {"progressToken": token}});
+    for bad in [json!("t".repeat(129)), json!(0.5), json!({"a": 1})] {
+        let (st, out) = e.rpc("tools/call", call(bad)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(out["error"]["data"]["key"], "_meta.progressToken");
+    }
+    assert!(e.up.received().is_empty());
+    let (_, out) = e.rpc("tools/call", call(json!("t".repeat(128)))).await;
+    assert!(out.get("result").is_some(), "{out}");
+    let intent = e
+        .tool_events()
+        .into_iter()
+        .find(|ev| ev["phase"] == "intent")
+        .unwrap();
+    assert_eq!(intent["progress"], "t".repeat(128));
+    assert_eq!(intent["rpc_id"], 7);
+    assert_eq!(
+        e.up.received()[0].body["params"]["_meta"]["progressToken"],
+        "t".repeat(128)
+    );
+}
+
+/// E2e: what `initialize` sends is recorded in its line before it is sent
+/// (`clientInfo`, the protocol version the server is asked for, the
+/// digest of all its parameters); an oversized `clientInfo` or
+/// `capabilities` is refused and recorded.
+#[tokio::test]
+async fn e2e_initialize_params_are_bounded_and_recorded() {
+    let mut e = E2e::start(Mode::default()).await;
+    let mut worm = worm_tap(&mut e);
+    // A version Vauban does not speak: the server is asked the latest,
+    // and that is what the line records.
+    let params = json!({"protocolVersion": "2099-01-01",
+                        "clientInfo": {"name": "agent", "version": "2", "title": "A"},
+                        "capabilities": {"roots": {"listChanged": true}}});
+    let (st, out) = e.rpc("initialize", params.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(out["result"]["protocolVersion"], protocol_version::LATEST);
+    let line = e
+        .jsonl()
+        .into_iter()
+        .find(|v| v["event"] == "initialize")
+        .unwrap();
+    let sent = &e.up.received()[0].body["params"];
+    assert_eq!(sent["protocolVersion"], protocol_version::LATEST);
+    assert_eq!(line["decision"], "allow");
+    assert_eq!(line["client_info"], params["clientInfo"]);
+    assert_eq!(line["protocol_version"], protocol_version::LATEST);
+    assert_eq!(line["rpc_id"], 7);
+    assert_eq!(line["params_digest"], crate::audit::args_digest(sent));
+    for (key, big) in [
+        ("clientInfo", json!({"name": "a", "pad": "p".repeat(1100)})),
+        ("capabilities", json!({"pad": "p".repeat(4100)})),
+    ] {
+        let mut p = params.clone();
+        p[key] = big;
+        let (st, out) = e.rpc("initialize", p).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+        assert_eq!(out["id"], 7);
+        assert_eq!(out["error"]["data"]["reason"], "param_too_large");
+        assert_eq!(out["error"]["data"]["key"], format!("params.{key}"));
+    }
+    assert_eq!(e.up.received().len(), 1, "the oversized ones were not sent");
+    let refused = e
+        .jsonl()
+        .into_iter()
+        .filter(|v| {
+            v["event"] == "initialize"
+                && v["decision"] == "deny"
+                && v["reason"] == "param_too_large"
+        })
+        .count();
+    assert_eq!(refused, 2);
+    let worm = worm_events(&mut worm);
+    assert_eq!(
+        worm.iter()
+            .filter(
+                |(t, d)| *t == shared::messages::AuditEventType::McpToolCallDenied
+                    && d["reason"] == "param_too_large"
+            )
+            .count(),
+        2
+    );
+}
+
+/// E2e: an `initialize` whose line cannot be written is not sent, and
+/// the client is not pinned.
+#[tokio::test]
+async fn e2e_an_initialize_whose_line_fails_is_not_sent() {
+    let mut e = E2e::start_with(Mode::default(), |s| s.clientinfo_pin = true).await;
+    e.state.audit = McpAudit::with_recording(
+        crate::mcp_fix_e2e_tests::refusing_lease_recording_at(e.dir.clone()),
+    );
+    let (_, out) = e
+        .rpc(
+            "initialize",
+            json!({"protocolVersion": "2025-03-26", "clientInfo": {"name": "a", "version": "1"}}),
+        )
+        .await;
+    assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+    assert!(e.up.received().is_empty(), "nothing reached the server");
+    assert!(live(&e, |s| s.client_info.is_none()), "not pinned");
+}
+
+/// E2e: a server that answers `initialize` with no result object, or
+/// with a protocol version Vauban does not speak: the refusal is recorded
+/// (JSONL and WORM) as the server's error.
+#[tokio::test]
+async fn e2e_an_initialize_the_server_answers_wrong_is_recorded() {
+    for reply in [
+        json!({"jsonrpc": "2.0", "id": 7, "result": "not an object"}),
+        json!({"jsonrpc": "2.0", "id": 7, "result": {"protocolVersion": "1999-01-01"}}),
+    ] {
+        let mut raw = std::collections::HashMap::new();
+        raw.insert("initialize".to_string(), reply.clone());
+        let mut e = E2e::start(Mode {
+            raw_replies: raw,
+            ..Mode::default()
+        })
+        .await;
+        let mut worm = worm_tap(&mut e);
+        let (st, out) = e
+            .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+            .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY, "{reply}");
+        assert_eq!(out["error"]["message"], "upstream_protocol_error");
+        let line = e
+            .jsonl()
+            .into_iter()
+            .find(|v| v["reason"] == "upstream_protocol_error")
+            .unwrap_or_else(|| panic!("{reply}: no line"));
+        assert_eq!(line["event"], "initialize");
+        assert_eq!(line["decision"], "upstream_error");
+        let worm = worm_events(&mut worm);
+        assert!(
+            worm.iter().any(|(t, d)| {
+                *t == shared::messages::AuditEventType::McpToolCallUpstreamFailed
+                    && d["reason"] == "upstream_protocol_error"
+            }),
+            "{reply}: {worm:?}"
+        );
+    }
+}
+
+/// E2e: a tunnel visit reached directly is refused and recorded, a
+/// `tools/call` as a refused call, any other method as a refused request.
+#[tokio::test]
+async fn e2e_a_tunnel_visit_reached_directly_is_recorded() {
+    let mut e = E2e::start_with(Mode::default(), |s| s.transport = "tunnel".into()).await;
+    let mut worm = worm_tap(&mut e);
+    let (st, out) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(out["error"]["message"], "tunnel_required");
+    assert_eq!(out["id"], 7);
+    let (st, _) = e.call("echo", json!({"msg": "x"})).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let lines = e.jsonl();
+    let list = lines
+        .iter()
+        .find(|v| v["reason"] == "tunnel_required")
+        .unwrap();
+    assert_eq!(list["event"], "tools/list");
+    assert_eq!(list["decision"], "deny");
+    assert!(lines.iter().any(|v| v["event"] == "tools/call"
+        && v["decision"] == "deny"
+        && v["reason_code"] == "tunnel_required"));
+    let worm = worm_events(&mut worm);
+    assert_eq!(
+        worm.iter()
+            .filter(
+                |(_, d)| d["reason"] == "tunnel_required" || d["reason_code"] == "tunnel_required"
+            )
+            .count(),
+        2,
+        "{worm:?}"
+    );
+    assert!(e.up.received().is_empty());
+}
+
+/// E2e: a method Vauban does not relay, and a request before `initialize`
+/// on a pinned visit, are recorded (JSONL and WORM). A long or
+/// unprintable method is recorded as its digest.
+#[tokio::test]
+async fn e2e_unknown_methods_and_requests_before_initialize_are_recorded() {
+    let mut e = E2e::start_with(Mode::default(), |s| s.clientinfo_pin = true).await;
+    let mut worm = worm_tap(&mut e);
+    let (st, out) = e.rpc("resources/list", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(out["error"]["code"], rpc_codes::METHOD_NOT_FOUND);
+    let long = "m".repeat(65);
+    e.rpc(&long, json!({})).await;
+    e.rpc("bad\nmethod", json!({})).await;
+    let (st, out) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(out["error"]["message"], "initialize_required");
+    let lines = e.jsonl();
+    let unknown: Vec<&Value> = lines
+        .iter()
+        .filter(|v| v["event"] == "unknown_method")
+        .collect();
+    assert_eq!(unknown.len(), 3);
+    assert_eq!(unknown[0]["method"], "resources/list");
+    assert_eq!(unknown[0]["decision"], "deny");
+    assert_eq!(unknown[0]["reason"], "method_not_found");
+    assert_eq!(
+        unknown[1]["method"],
+        crate::audit::args_digest(&json!(long))
+    );
+    assert_eq!(
+        unknown[2]["method"],
+        crate::audit::args_digest(&json!("bad\nmethod"))
+    );
+    assert!(lines.iter().any(|v| v["event"] == "tools/list"
+        && v["decision"] == "deny"
+        && v["reason"] == "initialize_required"));
+    let worm = worm_events(&mut worm);
+    assert_eq!(
+        worm.iter()
+            .filter(|(_, d)| d["event"] == "unknown_method")
+            .count(),
+        3
+    );
+    assert!(
+        worm.iter()
+            .any(|(_, d)| d["reason"] == "initialize_required")
+    );
+    assert!(e.up.received().is_empty());
+}
+
+/// E2e: a refused request other than `tools/call` (a key the server
+/// could read differently, a paused visit) reaches the WORM log too.
+#[tokio::test]
+async fn e2e_refused_requests_other_than_calls_reach_the_worm() {
+    let mut e = E2e::start(Mode::default()).await;
+    let mut worm = worm_tap(&mut e);
+    let (st, _) = e
+        .send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "paramſ": {}}))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    live(&e, |s| s.suspended = true);
+    let (_, out) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(out["error"]["code"], rpc_codes::SESSION_SUSPENDED);
+    let worm = worm_events(&mut worm);
+    assert!(
+        worm.iter().any(
+            |(t, d)| *t == shared::messages::AuditEventType::McpToolCallDenied
+                && d["event"] == "tools/list"
+                && d["reason"] == "unknown_key"
+        ),
+        "{worm:?}"
+    );
+    assert!(
+        worm.iter().any(|(_, d)| d["event"] == "tools/list"
+            && d["decision"] == "suspended"
+            && d["reason"] == "session_suspended"),
+        "{worm:?}"
+    );
+}
+
+/// E2e: an `initialize` refused for its version or a missing
+/// `clientInfo` (both end the visit) is recorded first.
+#[tokio::test]
+async fn e2e_an_initialize_that_ends_the_visit_is_recorded() {
+    let e = E2e::start(Mode::default()).await;
+    let (st, out) = e.rpc("initialize", json!({"protocolVersion": 5})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(out["error"]["message"], "unsupported_protocol_version");
+    let e2 = E2e::start_with(Mode::default(), |s| s.clientinfo_pin = true).await;
+    let (_, out) = e2
+        .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    assert_eq!(out["error"]["message"], "missing_client_info");
+    for (e, reason) in [
+        (&e, "unsupported_protocol_version"),
+        (&e2, "missing_client_info"),
+    ] {
+        let line = wait_for(reason, || {
+            let lines = e.jsonl();
+            lines
+                .iter()
+                .any(|v| v["event"] == "session_end")
+                .then(|| lines.into_iter().find(|v| v["reason"] == reason))
+                .flatten()
+        })
+        .await;
+        assert_eq!(
+            (&line["event"], &line["decision"]),
+            (&json!("initialize"), &json!("deny"))
+        );
+        assert!(e.up.received().is_empty());
+    }
+}
+
+/// E2e (fail closed): a refusal whose record the WORM log refuses is
+/// answered `recording_sync_failed`, and nothing reaches the server
+/// beyond what was already recorded.
+#[tokio::test]
+async fn e2e_a_refusal_that_cannot_be_recorded_fails_closed() {
+    /// A visit whose audit has no WORM pipe: JSONL lines are written, a
+    /// line that needs the WORM log fails.
+    async fn worm_less(mode: Mode, tweak: impl FnOnce(&mut Session)) -> E2e {
+        let mut e = E2e::start_with(mode, tweak).await;
+        e.state.audit = McpAudit::with_recording(e.state.audit.recording().clone());
+        e
+    }
+    let failed = |out: &Value| out["error"]["message"] == "recording_sync_failed";
+    let e = worm_less(Mode::default(), |_| {}).await;
+    let (_, out) = e
+        .send(json!({"jsonrpc": "2.0", "id": [1], "method": "tools/call",
+                     "params": {"name": "echo", "arguments": {}}}))
+        .await;
+    assert!(failed(&out), "{out}");
+    let (_, out) = e.rpc("bogus/method", json!({})).await;
+    assert!(failed(&out), "{out}");
+    live(&e, |s| s.suspended = true);
+    let (_, out) = e.rpc("tools/list", json!({})).await;
+    assert!(failed(&out), "{out}");
+    let (_, out) = e.rpc("initialize", json!({"protocolVersion": 5})).await;
+    assert!(failed(&out), "{out}");
+    let e = worm_less(Mode::default(), |s| s.clientinfo_pin = true).await;
+    let (_, out) = e
+        .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    assert!(failed(&out), "{out}");
+    assert!(e.up.received().is_empty());
+    for reply in [
+        json!({"jsonrpc": "2.0", "id": 7, "result": "not an object"}),
+        json!({"jsonrpc": "2.0", "id": 7, "result": {"protocolVersion": "1999-01-01"}}),
+    ] {
+        let mut raw = std::collections::HashMap::new();
+        raw.insert("initialize".to_string(), reply.clone());
+        let e = worm_less(
+            Mode {
+                raw_replies: raw,
+                ..Mode::default()
+            },
+            |_| {},
+        )
+        .await;
+        let (_, out) = e
+            .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+            .await;
+        assert!(failed(&out), "{reply}: {out}");
+    }
+}
+
+/// Battle: thirty-two requests over a bound racing on one visit (ids,
+/// missing ids, unknown methods, interleaved with good calls): every
+/// refusal has its line, every good call its intent with its own id, and
+/// the server got only the good calls.
+#[tokio::test]
+async fn battle_refused_requests_racing_good_calls_are_all_recorded() {
+    let e = E2e::start(Mode::default()).await;
+    let mut tasks = Vec::new();
+    for i in 0..32u64 {
+        let body = match i % 4 {
+            0 => json!({"jsonrpc": "2.0", "id": [i], "method": "tools/call",
+                        "params": {"name": "echo", "arguments": {}}}),
+            1 => json!({"jsonrpc": "2.0", "method": "tools/call",
+                        "params": {"name": "echo", "arguments": {}}}),
+            2 => json!({"jsonrpc": "2.0", "id": i, "method": format!("bogus/{i}")}),
+            _ => call_body(1000 + i, "echo", json!({"msg": "ok"})),
+        };
+        let (state, token) = (e.state.clone(), e.token.clone());
+        tasks.push(tokio::spawn(async move { post(state, token, body).await }));
+    }
+    for t in tasks {
+        let (_, out) = t.await.unwrap();
+        assert!(
+            out.get("result").is_some() || out.get("error").is_some(),
+            "{out}"
+        );
+    }
+    let lines = e.jsonl();
+    let count = |f: &dyn Fn(&Value) -> bool| lines.iter().filter(|v| f(v)).count();
+    assert_eq!(count(&|v| v["reason_code"] == "invalid_id"), 8);
+    assert_eq!(count(&|v| v["reason_code"] == "missing_id"), 8);
+    assert_eq!(count(&|v| v["event"] == "unknown_method"), 8);
+    let mut sent: Vec<Value> =
+        e.up.received()
+            .iter()
+            .map(|r| r.body["id"].clone())
+            .collect();
+    let mut intents: Vec<Value> = lines
+        .iter()
+        .filter(|v| v["phase"] == "intent")
+        .map(|v| v["rpc_id"].clone())
+        .collect();
+    sent.sort_by_key(|v| v.as_u64());
+    intents.sort_by_key(|v| v.as_u64());
+    assert_eq!(sent.len(), 8);
+    assert_eq!(sent, intents);
+}

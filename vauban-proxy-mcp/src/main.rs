@@ -2457,15 +2457,61 @@ async fn gate_other_method(
         ("throttle", "rate_limited")
     };
     warn!(session_id = %sess.session_id, method, decision, "request refused");
-    if let Err(e) = state.audit.record_method(
-        &sess.session_id,
-        method,
-        json!({ "decision": decision, "reason": reason }),
-    ) {
+    if let Err(e) = record_method_refusal(state, sess, method, decision, reason).await {
         return Some(jsonl_sync_failed(req_id.clone(), e));
     }
     Some(Json(refused).into_response())
 }
+
+/// A refused request other than `tools/call`: one line, in the visit's
+/// JSONL and the WORM log (coalesced like a refused call when it may be
+/// retried), under its method, or [`UNKNOWN_METHOD_EVENT`] for a method
+/// Vauban does not relay.
+async fn record_method_refusal(
+    state: &GatewayState,
+    sess: &Session,
+    method: &str,
+    decision: &str,
+    reason: &str,
+) -> std::io::Result<()> {
+    let (event, mut extra) = recorded_method(method);
+    extra.insert("decision".into(), json!(decision));
+    extra.insert("reason".into(), json!(reason));
+    state
+        .audit
+        .record_method_refused(
+            &sess.session_id,
+            sess.user_id.as_deref(),
+            event,
+            Value::Object(extra),
+        )
+        .await
+}
+
+/// `event` of a refused request's line: its method when Vauban relays
+/// it, else [`UNKNOWN_METHOD_EVENT`] with the method as sent (a short
+/// printable one) or its size and BLAKE3.
+fn recorded_method(method: &str) -> (&str, serde_json::Map<String, Value>) {
+    if SUPPORTED_METHODS.contains(&method) {
+        return (method, serde_json::Map::new());
+    }
+    let label = if method.len() <= MAX_RECORDED_METHOD_BYTES
+        && method.chars().all(|c| c.is_ascii_graphic())
+    {
+        json!(method)
+    } else {
+        audit::args_digest(&json!(method))
+    };
+    let mut extra = serde_json::Map::new();
+    extra.insert("method".into(), label);
+    (UNKNOWN_METHOD_EVENT, extra)
+}
+
+/// `event` of the line of a refused request whose method Vauban does not
+/// relay (JSONL and WORM, frozen).
+const UNKNOWN_METHOD_EVENT: &str = "unknown_method";
+/// Longest method recorded as sent; a longer one is recorded as a digest.
+const MAX_RECORDED_METHOD_BYTES: usize = 64;
 
 /// A Require plan call without a whole, matching plan: `-32602` with its
 /// reason, recorded as a policy refusal.
@@ -2580,6 +2626,40 @@ async fn refuse_unknown_key(
     refused: request_body::KeyRefusal,
 ) -> Response {
     warn!(session_id = %sess.session_id, method, key = %refused.key, "request refused: unknown key");
+    let refusal = RelayRefusal {
+        code: rpc_codes::INVALID_REQUEST,
+        message: request_body::UNKNOWN_KEY.into(),
+        data: Some(json!({
+            "reason": request_body::UNKNOWN_KEY,
+            "key": refused.key,
+            "message": refused.message,
+        })),
+    };
+    refuse_request(
+        state,
+        sess,
+        method,
+        params,
+        req_id,
+        StatusCode::BAD_REQUEST,
+        refusal,
+    )
+    .await
+}
+
+/// A request refused before it is relayed, with `refusal`: recorded (a
+/// `tools/call` as a refused call, any other method as a refused
+/// request) under the refusal's message as reason, then answered.
+async fn refuse_request(
+    state: &GatewayState,
+    sess: &Session,
+    method: &str,
+    params: &Value,
+    req_id: Value,
+    status: StatusCode,
+    refusal: RelayRefusal,
+) -> Response {
+    let reason = refusal.message.as_str();
     let recorded = if method == "tools/call" {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").map(mandate::strip_vauban_args);
@@ -2590,33 +2670,20 @@ async fn refuse_unknown_key(
                 sess.user_id.as_deref(),
                 name,
                 "deny",
-                request_body::UNKNOWN_KEY,
+                reason,
                 args.as_ref(),
                 None,
             )
             .await
     } else {
-        state.audit.record_method(
-            &sess.session_id,
-            method,
-            json!({ "decision": "deny", "reason": request_body::UNKNOWN_KEY }),
-        )
+        record_method_refusal(state, sess, method, "deny", reason).await
     };
     if let Err(e) = recorded {
         return jsonl_sync_failed(req_id, e);
     }
     (
-        StatusCode::BAD_REQUEST,
-        Json(jsonrpc_err(
-            req_id,
-            rpc_codes::INVALID_REQUEST,
-            request_body::UNKNOWN_KEY,
-            Some(json!({
-                "reason": request_body::UNKNOWN_KEY,
-                "key": refused.key,
-                "message": refused.message,
-            })),
-        )),
+        status,
+        Json(jsonrpc_err(req_id, refusal.code, reason, refusal.data)),
     )
         .into_response()
 }
@@ -2645,50 +2712,68 @@ async fn handle_mcp(
     if let Some(Extension(verified)) = &verified {
         verified.mark();
     }
-    if sess.transport == "tunnel" && matches!(ingress, McpIngress::Direct { .. }) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(jsonrpc_err(
-                body.get("id").cloned().unwrap_or(Value::Null),
-                rpc_codes::SESSION_UNKNOWN,
-                "tunnel_required",
-                None,
-            )),
-        )
-            .into_response();
-    }
-
-    let req_id = body.get("id").cloned().unwrap_or(Value::Null);
     let method = body
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
     let params = body.get("params").cloned().unwrap_or(json!({}));
+    // What the server would receive unbounded, or could not answer, is
+    // refused before anything echoes it: a refused or missing `id` gets
+    // `id: null`.
+    if let Err(b) = request_body::check_bounds(&method, &body) {
+        warn!(session_id = %sess.session_id, method = %method, reason = b.reason, "request refused: id or bound");
+        let req_id = if b.about_id() {
+            Value::Null
+        } else {
+            body.get("id").cloned().unwrap_or(Value::Null)
+        };
+        let refusal = RelayRefusal {
+            code: rpc_codes::INVALID_REQUEST,
+            message: b.reason.into(),
+            data: Some(json!({ "reason": b.reason, "key": b.key, "message": b.message })),
+        };
+        let status = StatusCode::BAD_REQUEST;
+        return refuse_request(&state, &sess, &method, &params, req_id, status, refusal).await;
+    }
+    let req_id = body.get("id").cloned().unwrap_or(Value::Null);
 
-    if !SUPPORTED_METHODS.contains(&method.as_str()) {
-        return Json(jsonrpc_err(
-            req_id,
+    // Refused before any gate reads the request, and recorded like any
+    // other refusal.
+    let early = if sess.transport == "tunnel" && matches!(ingress, McpIngress::Direct { .. }) {
+        Some((
+            StatusCode::UNAUTHORIZED,
+            rpc_codes::SESSION_UNKNOWN,
+            "tunnel_required",
+            None,
+        ))
+    } else if !SUPPORTED_METHODS.contains(&method.as_str()) {
+        Some((
+            StatusCode::OK,
             rpc_codes::METHOD_NOT_FOUND,
             "method_not_found",
             Some(json!({ "method": method })),
         ))
-        .into_response();
-    }
-
-    // Nothing but `initialize` before the client said who it is: the pin
-    // is set by the first `initialize`, so no call runs unpinned.
-    if sess.clientinfo_pin && sess.client_info.is_none() && method != "initialize" {
-        return (
+    } else if sess.clientinfo_pin && sess.client_info.is_none() && method != "initialize" {
+        // Nothing but `initialize` before the client said who it is: the
+        // pin is set by the first `initialize`, so no call runs unpinned.
+        Some((
             StatusCode::BAD_REQUEST,
-            Json(jsonrpc_err(
-                req_id,
-                rpc_codes::INVALID_REQUEST,
-                "initialize_required",
-                None,
-            )),
-        )
-            .into_response();
+            rpc_codes::INVALID_REQUEST,
+            "initialize_required",
+            None,
+        ))
+    } else {
+        None
+    };
+    if let Some((status, code, message, data)) = early {
+        warn!(session_id = %sess.session_id, method = %method, reason = message, "request refused");
+        let refusal = RelayRefusal {
+            code,
+            message: message.into(),
+            data,
+        };
+        return refuse_request(&state, &sess, &method, &params, req_id, status, refusal).await;
     }
 
     // A key the server could read differently from Vauban never passes:
@@ -2706,7 +2791,18 @@ async fn handle_mcp(
         if let Ok(version) = protocol_version::negotiate(params.get("protocolVersion")) {
             asked_version = Some(version);
         } else {
+            let recorded = record_method_refusal(
+                &state,
+                &sess,
+                &method,
+                "deny",
+                "unsupported_protocol_version",
+            )
+            .await;
             state.terminate_session(&sess.session_id, "unsupported_protocol_version");
+            if let Err(e) = recorded {
+                return jsonl_sync_failed(req_id, e);
+            }
             return (
                 StatusCode::BAD_REQUEST,
                 Json(jsonrpc_err(
@@ -2721,7 +2817,18 @@ async fn handle_mcp(
         if sess.clientinfo_pin {
             match ClientInfo::from_params(&params) {
                 None => {
+                    let recorded = record_method_refusal(
+                        &state,
+                        &sess,
+                        &method,
+                        "deny",
+                        "missing_client_info",
+                    )
+                    .await;
                     state.terminate_session(&sess.session_id, "missing_client_info");
+                    if let Err(e) = recorded {
+                        return jsonl_sync_failed(req_id, e);
+                    }
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(jsonrpc_err(
@@ -2979,6 +3086,23 @@ async fn handle_mcp(
     if let Some(version) = asked_version {
         upstream_body["params"]["protocolVersion"] = json!(version);
     }
+    // What else of the body the server receives (`id`, `progressToken`,
+    // the `initialize` parameters) is recorded before it is sent: in the
+    // intent line of a call, in its own line for any other method. A line
+    // that cannot be written sends nothing (and pins no client).
+    let forwarded = request_body::recorded_fields(&method, &upstream_body);
+    if method != "tools/call" {
+        let mut line = forwarded.clone();
+        if method == "initialize" {
+            line.insert("decision".into(), json!("allow"));
+        }
+        if let Err(e) = state
+            .audit
+            .record_method(&sess.session_id, &method, Value::Object(line))
+        {
+            return jsonl_sync_failed(req_id, e);
+        }
+    }
 
     let call_tool_name = params
         .get("name")
@@ -3045,6 +3169,7 @@ async fn handle_mcp(
                 &call_tool_name,
                 decision,
                 args.as_ref(),
+                forwarded,
             )
             .await
         {
@@ -3214,6 +3339,17 @@ async fn handle_mcp(
         && out.get("error").is_none()
     {
         warn!(session_id = %sess.session_id, method = %method, "upstream answer has no result object");
+        if let Err(e) = record_method_refusal(
+            &state,
+            &sess,
+            &method,
+            "upstream_error",
+            "upstream_protocol_error",
+        )
+        .await
+        {
+            return jsonl_sync_failed(req_id, e);
+        }
         return (
             StatusCode::BAD_GATEWAY,
             Json(jsonrpc_err(
@@ -3225,83 +3361,86 @@ async fn handle_mcp(
         )
             .into_response();
     }
-    if method == "initialize" {
-        if let Some(result) = out.get_mut("result") {
-            // The agent is told a version Vauban speaks, never another.
-            let sent = asked_version.unwrap_or(protocol_version::LATEST);
-            let Ok(told) = protocol_version::answered(result.get("protocolVersion"), sent) else {
-                warn!(session_id = %sess.session_id, "upstream answered a protocol version Vauban does not speak");
-                state.terminate_session(&sess.session_id, "upstream_protocol_version");
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(jsonrpc_err(
-                        req_id,
-                        rpc_codes::UPSTREAM_OR_RECORDING,
-                        "upstream_protocol_error",
-                        Some(json!({
-                            "detail": "upstream answered a protocol version Vauban does not speak"
-                        })),
-                    )),
-                )
-                    .into_response();
-            };
-            // The server accepted this initialize: the client is pinned
-            // now, and only now may the visit call tools.
-            if let Some(info) = pin_on_success.take()
-                && let Some(resp) = compare_client_info(&state, &sess, &info, true, &req_id).await
-            {
-                return resp;
+    if method == "initialize"
+        && let Some(result) = out.get_mut("result")
+    {
+        // The agent is told a version Vauban speaks, never another.
+        let sent = asked_version.unwrap_or(protocol_version::LATEST);
+        let Ok(told) = protocol_version::answered(result.get("protocolVersion"), sent) else {
+            warn!(session_id = %sess.session_id, "upstream answered a protocol version Vauban does not speak");
+            let recorded = record_method_refusal(
+                &state,
+                &sess,
+                &method,
+                "upstream_error",
+                "upstream_protocol_error",
+            )
+            .await;
+            state.terminate_session(&sess.session_id, "upstream_protocol_version");
+            if let Err(e) = recorded {
+                return jsonl_sync_failed(req_id, e);
             }
-            // The first initialize of a visit compares the cards, and the
-            // server is then compared periodically while a visit is open:
-            // a server that changes without saying so is caught.
-            let first_open = opened_for_comparison(&state, &sess);
-            // A server card other than the one kept at discovery is a
-            // change signal: the cards are compared.
-            if sess.server_card.as_ref().is_some_and(|kept| {
-                use shared::mcp_tool_fingerprint::{server_card, server_card_signal_part};
-                server_card_signal_part(kept) != server_card_signal_part(&server_card(result))
-            }) {
-                raise_signal(&state, &sess, server_watch::Signal::ServerCardChanged);
-            } else if sess
-                .asset_id
-                .as_deref()
-                .is_some_and(|a| state.server_watch.take_owed(a))
-            {
-                // A comparison no visit could run before: this one does.
-                raise_signal(&state, &sess, server_watch::Signal::Retry);
-            } else if first_open {
-                raise_signal(&state, &sess, server_watch::Signal::VisitOpened);
-            }
-            if first_open && let Some(asset) = sess.asset_id.as_deref() {
-                watch_periodically(&state, asset);
-            }
-            let verdict = agent_view::attach_visit_instructions(
-                result,
-                sess.allowed_tools.as_deref(),
-                &sess.tool_constraints,
-                sess.approved_instructions_fp.as_deref(),
-                sess.approved_instructions_text.as_deref(),
-            );
-            let instructions = result
-                .get("instructions")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            *result =
-                agent_view::rebuild_initialize(result, instructions, sess.server_card.as_ref());
-            result["protocolVersion"] = json!(told);
-            if let agent_view::UpstreamInstructions::Omitted { live_fp, text } = verdict {
-                report_instructions_drift(&state, &sess, live_fp, &text).await;
-                raise_signal(&state, &sess, server_watch::Signal::InstructionsChanged);
-            }
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(jsonrpc_err(
+                    req_id,
+                    rpc_codes::UPSTREAM_OR_RECORDING,
+                    "upstream_protocol_error",
+                    Some(json!({
+                        "detail": "upstream answered a protocol version Vauban does not speak"
+                    })),
+                )),
+            )
+                .into_response();
+        };
+        // The server accepted this initialize: the client is pinned
+        // now, and only now may the visit call tools.
+        if let Some(info) = pin_on_success.take()
+            && let Some(resp) = compare_client_info(&state, &sess, &info, true, &req_id).await
+        {
+            return resp;
         }
-        if let Err(e) = state.audit.record_method(
-            &sess.session_id,
-            "initialize",
-            json!({ "decision": "allow" }),
-        ) {
-            return jsonl_sync_failed(req_id, e);
+        // The first initialize of a visit compares the cards, and the
+        // server is then compared periodically while a visit is open:
+        // a server that changes without saying so is caught.
+        let first_open = opened_for_comparison(&state, &sess);
+        // A server card other than the one kept at discovery is a
+        // change signal: the cards are compared.
+        if sess.server_card.as_ref().is_some_and(|kept| {
+            use shared::mcp_tool_fingerprint::{server_card, server_card_signal_part};
+            server_card_signal_part(kept) != server_card_signal_part(&server_card(result))
+        }) {
+            raise_signal(&state, &sess, server_watch::Signal::ServerCardChanged);
+        } else if sess
+            .asset_id
+            .as_deref()
+            .is_some_and(|a| state.server_watch.take_owed(a))
+        {
+            // A comparison no visit could run before: this one does.
+            raise_signal(&state, &sess, server_watch::Signal::Retry);
+        } else if first_open {
+            raise_signal(&state, &sess, server_watch::Signal::VisitOpened);
+        }
+        if first_open && let Some(asset) = sess.asset_id.as_deref() {
+            watch_periodically(&state, asset);
+        }
+        let verdict = agent_view::attach_visit_instructions(
+            result,
+            sess.allowed_tools.as_deref(),
+            &sess.tool_constraints,
+            sess.approved_instructions_fp.as_deref(),
+            sess.approved_instructions_text.as_deref(),
+        );
+        let instructions = result
+            .get("instructions")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        *result = agent_view::rebuild_initialize(result, instructions, sess.server_card.as_ref());
+        result["protocolVersion"] = json!(told);
+        if let agent_view::UpstreamInstructions::Omitted { live_fp, text } = verdict {
+            report_instructions_drift(&state, &sess, live_fp, &text).await;
+            raise_signal(&state, &sess, server_watch::Signal::InstructionsChanged);
         }
     }
 
@@ -3345,13 +3484,6 @@ async fn handle_mcp(
     }
 
     if method == "notifications/initialized" {
-        if let Err(e) =
-            state
-                .audit
-                .record_method(&sess.session_id, "notifications/initialized", json!({}))
-        {
-            return jsonl_sync_failed(req_id, e);
-        }
         return StatusCode::NO_CONTENT.into_response();
     }
 

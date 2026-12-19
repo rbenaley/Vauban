@@ -181,11 +181,14 @@ async fn session_jsonl_and_meta_fields_are_frozen() {
     let base = ["ts", "session_id", "event"];
     let with = |extra: &[&str]| set(&[&base[..], extra].concat());
     assert_eq!(shape("session_open", None), with(&[]));
-    assert_eq!(shape("initialize", None), with(&["decision"]));
+    assert_eq!(
+        shape("initialize", None),
+        with(&["decision", "rpc_id", "protocol_version", "params_digest"])
+    );
     assert_eq!(shape("tools/list", None), with(&["decision"]));
     assert_eq!(
         shape("tools/call", Some("intent")),
-        with(&["phase", "tool_name", "decision", "args"])
+        with(&["phase", "tool_name", "decision", "args", "rpc_id"])
     );
     assert_eq!(
         shape("tools/call", Some("result")),
@@ -1011,7 +1014,7 @@ async fn forwarded_meta_and_its_refusal_are_frozen() {
     assert_eq!(
         out["error"]["data"],
         json!({"reason": "unknown_key", "key": "_meta.traceparent",
-               "message": "Vauban refused this request: `params._meta.traceparent` is not passed to the server (only `progressToken`, a string or a number)."})
+               "message": "Vauban refused this request: `params._meta.traceparent` is not passed to the server (only `progressToken`, a string of at most 128 bytes or an integer)."})
     );
 }
 
@@ -1491,4 +1494,140 @@ fn tunnel_close_reasons_and_bounds_are_frozen() {
     );
     assert_eq!(crate::tunnel::TUNNEL_OUTBOUND_QUEUE, 32);
     assert_eq!(crate::data_pipe::TUNNEL_OUTBOUND_CREDIT_BYTES, 524_288);
+}
+
+/// What the server may receive beyond the checked fields, its bounds,
+/// their refusals and the lines that record them. Frozen as literals.
+#[tokio::test]
+async fn forwarded_bounds_and_their_records_are_frozen() {
+    assert_eq!(request_body::INVALID_ID, "invalid_id");
+    assert_eq!(request_body::MISSING_ID, "missing_id");
+    assert_eq!(request_body::PARAM_TOO_LARGE, "param_too_large");
+    assert_eq!(request_body::MAX_ID_BYTES, 128);
+    assert_eq!(request_body::MAX_CLIENT_INFO_BYTES, 1024);
+    assert_eq!(request_body::MAX_CAPABILITIES_BYTES, 4096);
+    assert_eq!(UNKNOWN_METHOD_EVENT, "unknown_method");
+    assert_eq!(MAX_RECORDED_METHOD_BYTES, 64);
+    let e = E2e::start(Mode::default()).await;
+    let (st, out) = e
+        .send(json!({"jsonrpc": "2.0", "id": [1], "method": "tools/list"}))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        out,
+        json!({"jsonrpc": "2.0", "id": null, "error": {
+            "code": -32600,
+            "message": "invalid_id",
+            "data": {"reason": "invalid_id", "key": "id",
+                     "message": "Vauban refused this request: `id` must be a string of at most 128 bytes or an integer."},
+        }})
+    );
+    for method in ["tools/call", "initialize"] {
+        let (st, out) = e
+            .send(json!({"jsonrpc": "2.0", "method": method, "params": {}}))
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            out,
+            json!({"jsonrpc": "2.0", "id": null, "error": {
+                "code": -32600,
+                "message": "missing_id",
+                "data": {"reason": "missing_id", "key": "id",
+                         "message": format!("Vauban refused this request: `{method}` needs an `id` (a string of at most 128 bytes or an integer).")},
+            }})
+        );
+    }
+    let mut init = json!({"protocolVersion": "2025-03-26",
+                          "clientInfo": {"name": "a", "version": "1"},
+                          "capabilities": {"pad": "p".repeat(4097)}});
+    let (st, out) = e.rpc("initialize", init.clone()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        out,
+        json!({"jsonrpc": "2.0", "id": 7, "error": {
+            "code": -32600,
+            "message": "param_too_large",
+            "data": {"reason": "param_too_large", "key": "params.capabilities",
+                     "message": "Vauban refused this request: `params.capabilities` is over 4096 bytes."},
+        }})
+    );
+    init["capabilities"] = json!({});
+    init["clientInfo"] = json!({"name": "n".repeat(1100)});
+    let (_, out) = e.rpc("initialize", init.clone()).await;
+    assert_eq!(
+        out["error"]["data"],
+        json!({"reason": "param_too_large", "key": "params.clientInfo",
+               "message": "Vauban refused this request: `params.clientInfo` is over 1024 bytes."})
+    );
+    init["clientInfo"] = json!({"name": "a", "version": "1"});
+    init["_meta"] = json!({"progressToken": "p-1"});
+    e.rpc("initialize", init).await;
+    e.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .await;
+    let (st, out) = e.rpc("bogus/method", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        out,
+        json!({"jsonrpc": "2.0", "id": 7, "error": {
+            "code": -32601, "message": "method_not_found",
+            "data": {"method": "bogus/method"}}})
+    );
+    let lines = e.jsonl();
+    let line = |pred: &dyn Fn(&Value) -> bool| lines.iter().find(|v| pred(v)).unwrap().clone();
+    assert_eq!(
+        keys(&line(&|v| v["event"] == "tools/list")),
+        set(&["ts", "session_id", "event", "decision", "reason"])
+    );
+    let tool_line = line(&|v| v["event"] == "tools/call");
+    assert_eq!(
+        (&tool_line["decision"], &tool_line["reason_code"]),
+        (&json!("deny"), &json!("missing_id"))
+    );
+    let allowed = line(&|v| v["event"] == "initialize" && v["decision"] == "allow");
+    assert_eq!(
+        keys(&allowed),
+        set(&[
+            "ts",
+            "session_id",
+            "event",
+            "decision",
+            "rpc_id",
+            "progress",
+            "protocol_version",
+            "client_info",
+            "params_digest"
+        ])
+    );
+    assert_eq!(allowed["progress"], "p-1");
+    assert_eq!(keys(&allowed["params_digest"]), set(&["bytes", "blake3"]));
+    assert_eq!(
+        keys(&line(&|v| v["event"] == "notifications/initialized")),
+        set(&["ts", "session_id", "event"])
+    );
+    let unknown = line(&|v| v["event"] == "unknown_method");
+    assert_eq!(
+        keys(&unknown),
+        set(&["ts", "session_id", "event", "method", "decision", "reason"])
+    );
+    assert_eq!(
+        (&unknown["method"], &unknown["decision"], &unknown["reason"]),
+        (
+            &json!("bogus/method"),
+            &json!("deny"),
+            &json!("method_not_found")
+        )
+    );
+    let refused: Vec<Value> = lines
+        .iter()
+        .filter(|v| v["event"] == "initialize" && v["decision"] == "deny")
+        .map(|v| v["reason"].clone())
+        .collect();
+    assert_eq!(
+        refused,
+        vec![
+            json!("missing_id"),
+            json!("param_too_large"),
+            json!("param_too_large")
+        ]
+    );
 }
