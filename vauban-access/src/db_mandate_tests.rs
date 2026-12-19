@@ -1713,3 +1713,119 @@ async fn each_channel_has_its_own_session_and_token() {
     assert_ne!(a.session_token, b.session_token);
     assert_eq!(a.transport_id, b.transport_id);
 }
+
+// ── transport closure ─────────────────────────────────────────────
+
+impl Scenario {
+    async fn close_at(
+        &self,
+        transport_id: &str,
+        cause: DbCloseCause,
+        now: DateTime<Utc>,
+    ) -> AccessResponse {
+        let mut conn = self.pool.get().await.unwrap();
+        handle_close_transport(&mut conn, transport_id, cause, now).await
+    }
+
+    /// (closed, cause) of a transport row.
+    async fn closure(&self, transport_id: &str) -> (bool, Option<String>) {
+        let mut conn = self.pool.get().await.unwrap();
+        let (closed_at, cause): (Option<DateTime<Utc>>, Option<String>) = db_transports::table
+            .filter(db_transports::uuid.eq(Uuid::parse_str(transport_id).unwrap()))
+            .select((db_transports::closed_at, db_transports::close_cause))
+            .first(&mut conn)
+            .await
+            .unwrap();
+        (closed_at.is_some(), cause)
+    }
+}
+
+/// A closed transport frees its place in the quota of its mandate,
+/// authorizes no further connection, and is closed once: the first
+/// cause stays.
+#[tokio::test]
+async fn closing_a_transport_is_written_once_and_ends_its_channels() {
+    let s = Scenario::new().await;
+    let (issuer, _) = key();
+    let (hash, mandate) = s.issue().await;
+    let now = Utc::now();
+    let first = s.resolve_at(hash, CLIENT_IP, now, 1).await.expect("first");
+    assert!(
+        s.resolve_at(hash, CLIENT_IP, now, 1).await.is_err(),
+        "the quota of one is taken"
+    );
+    assert!(s.authorize(&issuer, &first.transport_id).await.is_ok());
+
+    assert!(matches!(
+        s.close_at(&first.transport_id, DbCloseCause::Idle, Utc::now())
+            .await,
+        AccessResponse::DbTransportClosed { closed: true }
+    ));
+    assert_eq!(
+        s.closure(&first.transport_id).await,
+        (true, Some("idle".to_string()))
+    );
+    assert_eq!(s.open_transports(mandate).await, 0);
+    // No connection on a closed transport.
+    assert_eq!(
+        s.authorize(&issuer, &first.transport_id).await.unwrap_err(),
+        "transport closed"
+    );
+    // The place is free again.
+    assert!(s.resolve_at(hash, CLIENT_IP, Utc::now(), 1).await.is_ok());
+
+    // A second closure changes nothing: the first cause stays.
+    assert!(matches!(
+        s.close_at(
+            &first.transport_id,
+            DbCloseCause::MandateRevoked,
+            Utc::now()
+        )
+        .await,
+        AccessResponse::DbTransportClosed { closed: false }
+    ));
+    assert_eq!(
+        s.closure(&first.transport_id).await.1.as_deref(),
+        Some("idle")
+    );
+}
+
+#[tokio::test]
+async fn closing_an_unknown_transport_closes_nothing() {
+    let s = Scenario::new().await;
+    for bogus in ["", "not-a-uuid", &Uuid::new_v4().to_string()] {
+        assert!(
+            matches!(
+                s.close_at(bogus, DbCloseCause::ClientClosed, Utc::now())
+                    .await,
+                AccessResponse::DbTransportClosed { closed: false }
+            ),
+            "{bogus:?}"
+        );
+    }
+}
+
+/// Every cause is a code the row accepts, and a closure reported with
+/// a clock behind the opening is still written.
+#[tokio::test]
+async fn every_cause_is_stored_and_a_late_clock_does_not_block_a_closure() {
+    let s = Scenario::new().await;
+    for cause in DbCloseCause::ALL {
+        let (hash, _) = s.issue().await;
+        let transport = s.resolve(hash).await.expect("transport");
+        // One hour before the transport opened.
+        let behind = Utc::now() - Duration::hours(1);
+        assert!(
+            matches!(
+                s.close_at(&transport.transport_id, cause, behind).await,
+                AccessResponse::DbTransportClosed { closed: true }
+            ),
+            "{cause:?}"
+        );
+        assert_eq!(
+            s.closure(&transport.transport_id).await,
+            (true, Some(cause.as_str().to_string())),
+            "{cause:?}"
+        );
+    }
+}

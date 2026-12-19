@@ -1052,6 +1052,61 @@ impl std::fmt::Debug for DbChannelResolution {
     }
 }
 
+/// Why a transport of the SQL listener ended, as a closed set.
+///
+/// A transport is one SSH connection of a SQL client. The proxy names
+/// the cause when it reports the closure to vauban-access, which
+/// writes it on the row, and to vauban-web. The text of an error never
+/// chooses the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DbCloseCause {
+    /// The client closed its SSH connection.
+    ClientClosed,
+    /// The transport carried no SQL connection for longer than
+    /// `[ssh.database].transport_idle_minutes`.
+    Idle,
+    /// The deadline fixed when the transport opened has passed.
+    Deadline,
+    /// Its mandate was revoked.
+    MandateRevoked,
+    /// A bound of the listener was reached, or the client asked for
+    /// something the listener does not serve.
+    BoundExceeded,
+    /// The proxy is shutting down.
+    ProxyShutdown,
+    /// The proxy that held it is gone: closed on its behalf.
+    ProxyGone,
+    /// Anything else. Fail closed.
+    Internal,
+}
+
+impl DbCloseCause {
+    pub const ALL: [DbCloseCause; 8] = [
+        DbCloseCause::ClientClosed,
+        DbCloseCause::Idle,
+        DbCloseCause::Deadline,
+        DbCloseCause::MandateRevoked,
+        DbCloseCause::BoundExceeded,
+        DbCloseCause::ProxyShutdown,
+        DbCloseCause::ProxyGone,
+        DbCloseCause::Internal,
+    ];
+
+    /// Stable code, as stored in `db_transports.close_cause`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DbCloseCause::ClientClosed => "client_closed",
+            DbCloseCause::Idle => "idle",
+            DbCloseCause::Deadline => "deadline",
+            DbCloseCause::MandateRevoked => "mandate_revoked",
+            DbCloseCause::BoundExceeded => "bound_exceeded",
+            DbCloseCause::ProxyShutdown => "proxy_shutdown",
+            DbCloseCause::ProxyGone => "proxy_gone",
+            DbCloseCause::Internal => "internal",
+        }
+    }
+}
+
 /// One address the SQL listener answers to. No secret, no hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbMandateAddress {
@@ -2645,6 +2700,15 @@ pub enum AccessRequest {
     /// Addresses of the mandates whose opening window is running.
     /// Caller = the SQL proxy only, at boot. Appended at END.
     ListDbMandateAddresses,
+    /// A transport ended: record its closure. Caller = the SQL proxy
+    /// only. vauban-access is the only writer of `db_transports`; the
+    /// proxy, which sees the connection end, cannot write the row.
+    /// Idempotent: closing a closed transport changes nothing.
+    /// Appended at END.
+    CloseDbTransport {
+        transport_id: String,
+        cause: DbCloseCause,
+    },
 }
 
 /// Access control response from vauban-access.
@@ -2898,6 +2962,11 @@ pub enum AccessResponse {
     /// Reply to `ListDbMandateAddresses`. Carries no hash.
     DbMandateAddresses {
         entries: Vec<DbMandateAddress>,
+    },
+    /// Reply to `CloseDbTransport`. `closed` is false when the
+    /// transport was unknown or already closed. Appended at END.
+    DbTransportClosed {
+        closed: bool,
     },
 }
 
@@ -5099,6 +5168,29 @@ pub enum Message {
     /// Appended at END.
     DbSessionClose {
         session_id: String,
+    },
+    /// The SQL proxy says whether it can take connections (the SQL
+    /// proxy -> Web). `true` once its listener is up and the addresses
+    /// of the live mandates were read from vauban-access; `false` when
+    /// it stops taking them. vauban-web issues no SQL mandate while it
+    /// has not read `true`. Appended at END.
+    DbProxyReady {
+        ready: bool,
+    },
+    /// A transport was opened with a mandate (the SQL proxy -> Web):
+    /// the lists of mandates reload. Carries no secret. Appended at
+    /// END.
+    DbTransportOpened {
+        transport_id: String,
+        mandate_uuid: String,
+    },
+    /// A transport ended (the SQL proxy -> Web): the lists reload. The
+    /// row is closed by vauban-access, on `CloseDbTransport`.
+    /// Appended at END.
+    DbTransportClosed {
+        transport_id: String,
+        mandate_uuid: String,
+        cause: DbCloseCause,
     },
 }
 

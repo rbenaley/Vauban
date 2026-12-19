@@ -120,6 +120,7 @@ fn is_db_proxy_verb(req: &AccessRequest) -> bool {
         AccessRequest::ResolveDbTransport { .. }
             | AccessRequest::AuthorizeDbChannel { .. }
             | AccessRequest::ListDbMandateAddresses
+            | AccessRequest::CloseDbTransport { .. }
     )
 }
 
@@ -203,6 +204,9 @@ pub fn denied_response(msg: &Message) -> Option<Message> {
                 },
                 AccessRequest::ResolveDbTransport { .. } => AccessResponse::DbTransportRefused,
                 AccessRequest::AuthorizeDbChannel { .. } => AccessResponse::DbChannelRefused,
+                AccessRequest::CloseDbTransport { .. } => {
+                    AccessResponse::DbTransportClosed { closed: false }
+                }
                 AccessRequest::IssueDbMandate { .. } => AccessResponse::DbMandateDenied {
                     reason: shared::messages::DbMandateDenial::Internal,
                 },
@@ -511,6 +515,12 @@ mod tests {
     fn db_list() -> Message {
         req(AccessRequest::ListDbMandateAddresses)
     }
+    fn db_close() -> Message {
+        req(AccessRequest::CloseDbTransport {
+            transport_id: "t".into(),
+            cause: shared::messages::DbCloseCause::ClientClosed,
+        })
+    }
 
     /// Exactly one peer per verb: web issues and revokes, the SQL
     /// proxy resolves, authorizes and lists. Every other couple is
@@ -533,6 +543,7 @@ mod tests {
                 (db_resolve(), "ResolveDbTransport"),
                 (db_channel(), "AuthorizeDbChannel"),
                 (db_list(), "ListDbMandateAddresses"),
+                (db_close(), "CloseDbTransport"),
             ] {
                 assert_eq!(
                     is_authorized(peer, &msg),
@@ -575,8 +586,19 @@ mod tests {
     /// a session token.
     #[test]
     fn attack_db_resolution_from_web_channel_is_rejected() {
-        for msg in [db_resolve(), db_channel(), db_list()] {
+        for msg in [db_resolve(), db_channel(), db_list(), db_close()] {
             assert!(!is_authorized(AccessPeer::Web, &msg));
+        }
+        // A closure refused for the wrong peer answers "nothing was
+        // closed", typed.
+        match denied_response(&db_close()) {
+            Some(Message::AccessResponse { response, .. }) => {
+                assert!(matches!(
+                    response,
+                    AccessResponse::DbTransportClosed { closed: false }
+                ));
+            }
+            other => panic!("unexpected {other:?}"),
         }
         // The refusals are typed and carry no reason.
         match denied_response(&db_resolve()) {

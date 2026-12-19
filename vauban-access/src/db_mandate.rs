@@ -42,8 +42,8 @@ use shared::db_mandate::{
     same_address,
 };
 use shared::messages::{
-    AccessResponse, DbChannelResolution, DbGatewayAccess, DbMandateAddress, DbMandateDenial,
-    DbRouteMode, DbTransportResolution, Service,
+    AccessResponse, DbChannelResolution, DbCloseCause, DbGatewayAccess, DbMandateAddress,
+    DbMandateDenial, DbRouteMode, DbTransportResolution, Service,
 };
 use shared::session_token::{SessionToken, SessionTokenParams, TokenIssuerKey, TokenRoute};
 use tracing::{info, warn};
@@ -1154,6 +1154,53 @@ pub async fn handle_list_addresses(conn: &mut DbConnection, now: DateTime<Utc>) 
                 window_ends_at: window_ends_at.timestamp(),
             })
             .collect(),
+    }
+}
+
+/// `CloseDbTransport`: record that a transport ended.
+///
+/// The proxy sees the SSH connection end; this service writes the row.
+/// The closure is written once: a transport already closed keeps its
+/// date and its cause, and the answer says nothing was closed. From
+/// then on no connection is authorized on it.
+pub async fn handle_close_transport(
+    conn: &mut DbConnection,
+    transport_id: &str,
+    cause: DbCloseCause,
+    now: DateTime<Utc>,
+) -> AccessResponse {
+    let not_closed = AccessResponse::DbTransportClosed { closed: false };
+    let Ok(transport_uuid) = Uuid::parse_str(transport_id) else {
+        return not_closed;
+    };
+    // `GREATEST`: the closure constraint wants `closed_at >= opened_at`,
+    // and a transport opened and closed within one clock step, or a
+    // proxy whose clock is behind, must still be closable.
+    let result = diesel::update(
+        db_transports::table
+            .filter(db_transports::uuid.eq(transport_uuid))
+            .filter(db_transports::closed_at.is_null()),
+    )
+    .set((
+        db_transports::closed_at.eq(diesel::dsl::sql::<
+            diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
+        >("GREATEST(opened_at, ")
+        .bind::<diesel::sql_types::Timestamptz, _>(now)
+        .sql(")")),
+        db_transports::close_cause.eq(Some(cause.as_str())),
+    ))
+    .execute(conn)
+    .await;
+    match result {
+        Ok(1) => {
+            info!(transport_id = %transport_uuid, cause = cause.as_str(), "SQL transport closed");
+            AccessResponse::DbTransportClosed { closed: true }
+        }
+        Ok(_) => not_closed,
+        Err(e) => {
+            warn!(error = %e, "CloseDbTransport: update failed");
+            not_closed
+        }
     }
 }
 

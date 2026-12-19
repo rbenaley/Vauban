@@ -375,6 +375,13 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
         AccessRequest::ListDbMandateAddresses => {
             crate::db_mandate::handle_list_addresses(&mut conn, Utc::now()).await
         }
+        AccessRequest::CloseDbTransport {
+            transport_id,
+            cause,
+        } => {
+            crate::db_mandate::handle_close_transport(&mut conn, &transport_id, cause, Utc::now())
+                .await
+        }
 
         AccessRequest::CheckApprovalEligibility {
             actor_user_uuid,

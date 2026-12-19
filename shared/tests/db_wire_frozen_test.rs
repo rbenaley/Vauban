@@ -8,8 +8,9 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use shared::messages::{
-    AccessRequest, AccessResponse, AuditEventType, DbChannelResolution, DbGatewayAccess,
-    DbMandateAddress, DbMandateDenial, DbRouteMode, DbTransportResolution, Message,
+    AccessRequest, AccessResponse, AuditEventType, DbChannelResolution, DbCloseCause,
+    DbGatewayAccess, DbMandateAddress, DbMandateDenial, DbRouteMode, DbTransportResolution,
+    Message,
 };
 
 fn encode<T: Serialize>(v: &T) -> Vec<u8> {
@@ -134,6 +135,14 @@ fn db_access_request_indices_are_frozen() {
         &AccessRequest::ListDbMandateAddresses,
         REQ_ISSUE + 4,
     );
+    assert_frozen(
+        "CloseDbTransport",
+        &AccessRequest::CloseDbTransport {
+            transport_id: "t".into(),
+            cause: DbCloseCause::ClientClosed,
+        },
+        REQ_ISSUE + 5,
+    );
     // Appended right after the SFTP verbs, which did not move.
     assert_eq!(
         index(&AccessRequest::ListSftpMandateAddresses),
@@ -196,6 +205,11 @@ fn db_access_response_indices_are_frozen() {
         },
         RESP_ISSUED + 7,
     );
+    assert_frozen(
+        "DbTransportClosed",
+        &AccessResponse::DbTransportClosed { closed: true },
+        RESP_ISSUED + 8,
+    );
     assert_eq!(
         index(&AccessResponse::SftpMandateAddresses { entries: vec![] }),
         RESP_ISSUED - 1
@@ -227,6 +241,28 @@ fn db_message_indices_are_frozen() {
         },
         MSG_ANNOUNCE + 2,
     );
+    assert_frozen(
+        "DbProxyReady",
+        &Message::DbProxyReady { ready: true },
+        MSG_ANNOUNCE + 3,
+    );
+    assert_frozen(
+        "DbTransportOpened",
+        &Message::DbTransportOpened {
+            transport_id: "t".into(),
+            mandate_uuid: "m".into(),
+        },
+        MSG_ANNOUNCE + 4,
+    );
+    assert_frozen(
+        "DbTransportClosed",
+        &Message::DbTransportClosed {
+            transport_id: "t".into(),
+            mandate_uuid: "m".into(),
+            cause: DbCloseCause::Idle,
+        },
+        MSG_ANNOUNCE + 5,
+    );
 }
 
 /// The closed sets are encoded by position: their order is frozen too.
@@ -239,6 +275,17 @@ fn db_closed_set_encodings_are_frozen() {
     let denials: Vec<u8> = DbMandateDenial::ALL.iter().map(index).collect();
     assert_eq!(denials, (0u8..6).collect::<Vec<_>>());
     assert_eq!(DbMandateDenial::ALL[3], DbMandateDenial::RouteInvalid);
+
+    // The causes of a closure are stored by their code: eight of
+    // them, each within the column, no two alike.
+    let causes: Vec<u8> = DbCloseCause::ALL.iter().map(index).collect();
+    assert_eq!(causes, (0u8..8).collect::<Vec<_>>());
+    assert_eq!(DbCloseCause::ALL[3], DbCloseCause::MandateRevoked);
+    let mut codes: Vec<&str> = DbCloseCause::ALL.iter().map(|c| c.as_str()).collect();
+    assert!(codes.iter().all(|c| !c.is_empty() && c.len() <= 32));
+    codes.sort_unstable();
+    codes.dedup();
+    assert_eq!(codes.len(), DbCloseCause::ALL.len());
 
     assert_eq!(encode(&AuditEventType::DbMandateIssued), vec![84]);
     assert_eq!(encode(&AuditEventType::DbMandateRevoked), vec![85]);
