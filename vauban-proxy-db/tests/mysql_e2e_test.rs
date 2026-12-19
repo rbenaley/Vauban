@@ -703,3 +703,81 @@ async fn attack_kill_from_another_user_or_with_a_foreign_identifier_reaches_noth
         );
     }
 }
+
+/// The limit the decision record states, measured: users of one asset
+/// share its SQL role, and the engine lets connections of one account
+/// see and stop each other. A `KILL` built by a statement is run by
+/// the engine with the rights of the role; the proxy does not claim
+/// to refuse it. What it guarantees is that the statements are in the
+/// journal of who sent them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limit_kill_built_by_a_statement_is_the_engine_rule_and_is_journaled() {
+    for flavor in Flavor::ALL {
+        let Some(cluster) = Cluster::start(flavor).map(Arc::new) else {
+            continue;
+        };
+        let proxy = Proxy::new(Asset::of(&cluster, DbRouteMode::DirectTls, None));
+        let alice = proxy.door("u-alice").await;
+        let bob = proxy.door("u-bob").await;
+        let mut victim = Raw::connect(alice).await;
+        let mut other = Raw::connect(bob).await;
+
+        let started = std::time::Instant::now();
+        let sleeping = tokio::spawn(async move { victim.query("SELECT SLEEP(30)").await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // The other user reads the statement of the first: visible.
+        let Answer::Rows(rows) = other
+            .query("SELECT ID FROM information_schema.PROCESSLIST WHERE INFO LIKE 'SELECT SLEEP%'")
+            .await
+        else {
+            panic!("{flavor:?}: rows expected");
+        };
+        assert_eq!(
+            rows.len(),
+            1,
+            "{flavor:?}: the statement of the other user is visible"
+        );
+        let engine_id = String::from_utf8_lossy(&rows[0][1..]).to_string();
+        // The identifier as a literal is refused by the proxy...
+        assert_eq!(
+            other.query(&format!("KILL QUERY {engine_id}")).await,
+            Answer::Err(1094)
+        );
+        // ... and the same built by a statement is the engine's to run.
+        assert_eq!(
+            other
+                .query(&format!("SET @k = CONCAT('KILL QUERY ', {engine_id} + 0)"))
+                .await,
+            Answer::Ok
+        );
+        assert_eq!(other.query("PREPARE k FROM @k").await, Answer::Ok);
+        assert_eq!(other.query("EXECUTE k").await, Answer::Ok);
+        let outcome = sleeping.await.unwrap();
+        assert!(
+            matches!(outcome, Answer::Rows(_) | Answer::Err(1317)),
+            "{flavor:?}: {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{flavor:?}: the engine stopped the statement"
+        );
+
+        other.send(0, &[0x01]).await;
+        proxy.wait_outcomes(2).await;
+        let journals = proxy.journals.lock().unwrap().clone();
+        let texts: Vec<String> = journals.iter().map(|j| j.text()).collect();
+        let by_bob = texts
+            .iter()
+            .find(|t| t.contains("PREPARE k FROM @k"))
+            .expect("the journal of who stopped it");
+        assert!(
+            by_bob.contains("\"user_id\":\"u-bob\""),
+            "{flavor:?}: {by_bob}"
+        );
+        assert!(by_bob.contains("EXECUTE k"), "{flavor:?}");
+        assert!(
+            by_bob.contains("CONCAT('?', ? + ?)"),
+            "{flavor:?}: {by_bob}"
+        );
+    }
+}

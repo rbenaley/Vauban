@@ -66,7 +66,7 @@ library that opens its own socket or owns the read loop does not fit.
 | `postgres-protocol` 0.6 (MIT/Apache-2.0) | Message encoding and parsing, SCRAM-SHA-256 client | **Retained** for the engine side. Works on bytes, opens nothing. Pinned to an exact version |
 | `tokio-postgres` 0.7 | Full PostgreSQL client | Rejected: a driver hides the protocol the proxy must relay and record message by message |
 | `pgwire` 0.43 | PostgreSQL server framework | Rejected: it owns the connection loop and answers queries through handlers; the proxy relays them |
-| `mysql_common` 0.38 (MIT/Apache-2.0) | MySQL packets, capability flags, authentication scrambles | **Retained** for both sides, default features off. Works on bytes |
+| `mysql_common` 0.38 (MIT/Apache-2.0) | MySQL packets, capability flags, authentication scrambles | **Not retained** (revised when the MySQL lot was written, see below) |
 | `mysql_async` 0.37 | Full MySQL client | Rejected: connects by address, same objection as a driver |
 | `opensrv-mysql` 0.7 | MySQL server framework | Rejected: same objection as `pgwire` |
 
@@ -75,11 +75,20 @@ length of a packet is read and bounded before a byte reaches a parsing
 crate, and a parse error is a journal line or a clean close, never a
 panic. Each retained crate is named in one module per engine.
 
-**To verify when each engine lot starts:** that `postgres-protocol`
-and `mysql_common` expose what is listed above at the pinned version
-without pulling a runtime or a socket type, their dependency sets
-(`cargo deny check advisories`), and the MySQL authentication plugins
-`mysql_common` can compute.
+**Verified when each engine lot started.** `postgres-protocol` is
+pinned to `=0.6.13`; it pulls no runtime and no socket type, and
+`cargo deny check advisories` passes with it.
+
+`mysql_common` was not taken. What the proxy needs from it is two
+scrambles (`mysql_native_password`, `caching_sha2_password`), one RSA
+encryption and a list of capability bits. The crate brings its own
+SHA-1, SHA-2 and big-number code for them, beside the provider the
+process already uses for TLS. The scrambles are a few lines each on
+`aws-lc-rs`, tested against the values the MySQL documentation and a
+real server give; the RSA encryption (OAEP with SHA-1, the padding
+the engine asks for) is `aws-lc-rs` too. The MySQL adapter therefore
+has no protocol dependency: one cryptographic provider in the
+process, and no parsing code that Vauban did not bound itself.
 
 ## First hop: what the client is asked
 
@@ -91,14 +100,27 @@ the authentication.
   the role is the one of the asset, and answers that authentication
   is done. A different role is refused. An `SSLRequest` is answered
   "no"; a client that then insists on TLS is refused with a message.
-- **MySQL and MariaDB.** The proxy sends a server greeting offering
-  `mysql_native_password` and accepts an empty authentication
-  response only, for the role of the asset. `CLIENT_SSL` is not
-  offered.
+- **MySQL and MariaDB.** The server speaks first in this protocol,
+  so the route is opened before the client has said anything. The
+  proxy sends a greeting with the version of the engine, a
+  connection identifier of its own and `mysql_native_password`, and
+  accepts an empty authentication response only, for the role and
+  the database of the asset. It offers a fixed, small set of
+  capabilities, the ones both the engine and the proxy serve:
+  `CLIENT_SSL`, compression, `LOCAL INFILE`, connection attributes,
+  session tracking, the new end-of-result framing, query attributes
+  and the MariaDB extensions are not offered, so every answer has
+  one shape the proxy follows. MariaDB is served as MySQL.
 
 The second hop authenticates with what the engine asks
 (SCRAM-SHA-256, `caching_sha2_password`, `mysql_native_password`),
-using the vault credential, independently of the first hop.
+using the vault credential, independently of the first hop. For
+`caching_sha2_password`, when the engine asks for the full
+exchange, the password goes in clear only inside verified TLS; on
+the `ssh_loopback` route, which has no SQL TLS, it goes encrypted
+with the RSA key the engine sends. The TLS request to a MySQL engine
+carries the capabilities the connection will have: an engine refuses
+a handshake whose two halves disagree.
 
 ## Cancellation and users who share a SQL role
 
@@ -114,9 +136,20 @@ running `pg_sleep`:
 | The same from a session under another role | Refused; the query text is hidden |
 
 This is the engine's rule, not a defect: sessions of one role hold the
-same rights over each other. MySQL and MariaDB document the same rule
-for `KILL` between connections of one account. **It was not measured
-here**: no MySQL or MariaDB server was available on the host.
+same rights over each other. MySQL and MariaDB have the same rule for
+`KILL` between connections of one account. Measured on MySQL 8.4 and
+MariaDB 11.4, two users of one asset through the proxy, one running
+`SLEEP`:
+
+| Attempt by the other user | Result |
+|---|---|
+| Read the first user's statement in `information_schema.PROCESSLIST` | Visible |
+| `KILL QUERY` or `KILL` with the identifier the first user's client was given | Answered "unknown thread" by the proxy; the statement goes on |
+| `KILL QUERY` with the engine's identifier, as a literal | Answered "unknown thread" by the proxy; the statement goes on |
+| The same built by a statement (`PREPARE ... FROM @k`, `EXECUTE`) | The engine stops the statement |
+
+The last row is kept as a test named as a limit, so that a change of
+the engines or of the proxy shows.
 
 Two mechanisms must be told apart.
 
@@ -207,7 +240,11 @@ of the same role. Both are limits.
 
 ## What is not qualified yet
 
-- MySQL and MariaDB: nothing was run against a server.
+- MySQL and MariaDB: qualified with the native clients (`mysql`,
+  `mariadb`) against MySQL 8.4 and MariaDB 11.4 over the three
+  routes. Other server versions were not run; a MariaDB server whose
+  role uses an authentication plugin other than the two above
+  (`ed25519`, PAM, GSSAPI) is refused at sign-in.
 - SQL clients: DBeaver, DataGrip, TablePlus and MySQL Workbench were
   not run. The sequence of SSH authentication requests they send, the
   local port their tunnel opens, how they cancel and how they
