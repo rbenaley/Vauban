@@ -3207,12 +3207,14 @@ async fn handle_mcp(
     // What else of the body the server receives (`id`, `progressToken`,
     // the `initialize` parameters) is recorded before it is sent: in the
     // intent line of a call, in its own line for any other method. A line
-    // that cannot be written sends nothing (and pins no client).
+    // that cannot be written sends nothing (and pins no client). The
+    // `initialize` line is its intent: it claims no decision, its outcome
+    // is recorded once the answer is checked.
     let forwarded = request_body::recorded_fields(&method, &upstream_body);
     if method != "tools/call" {
         let mut line = forwarded.clone();
         if method == "initialize" {
-            line.insert("decision".into(), json!("allow"));
+            line.insert("phase".into(), json!(audit::TOOL_CALL_PHASE_INTENT));
         }
         if let Err(e) = state
             .audit
@@ -3559,6 +3561,25 @@ async fn handle_mcp(
         if let agent_view::UpstreamInstructions::Omitted { live_fp, text } = verdict {
             report_instructions_drift(&state, &sess, live_fp, &text).await;
             raise_signal(&state, &sess, server_watch::Signal::InstructionsChanged);
+        }
+    }
+
+    // The answer passed every check: the `initialize` is allowed, its
+    // result line says so (a refusal above wrote its own line instead).
+    if method == "initialize" {
+        let outcome = if out.get("result").is_some() {
+            audit::ToolCallOutcome::Ok
+        } else {
+            audit::ToolCallOutcome::UpstreamError
+        };
+        let line = json!({
+            "phase": audit::TOOL_CALL_PHASE_RESULT,
+            "decision": "allow",
+            "outcome": outcome.as_str(),
+            "rpc_id": req_id,
+        });
+        if let Err(e) = state.audit.record_method(&sess.session_id, &method, line) {
+            return jsonl_sync_failed(req_id, e);
         }
     }
 

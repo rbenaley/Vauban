@@ -914,7 +914,7 @@ async fn e2e_initialize_params_are_bounded_and_recorded() {
         .unwrap();
     let sent = &e.up.received()[0].body["params"];
     assert_eq!(sent["protocolVersion"], protocol_version::LATEST);
-    assert_eq!(line["decision"], "allow");
+    assert_eq!(line["phase"], "intent");
     assert_eq!(line["client_info"], params["clientInfo"]);
     assert_eq!(line["protocol_version"], protocol_version::LATEST);
     assert_eq!(line["rpc_id"], 7);
@@ -971,6 +971,122 @@ async fn e2e_an_initialize_whose_line_fails_is_not_sent() {
     assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
     assert!(e.up.received().is_empty(), "nothing reached the server");
     assert!(live(&e, |s| s.client_info.is_none()), "not pinned");
+}
+
+/// E2e (M4): the line written before `initialize` is sent is its intent
+/// and claims no decision; the outcome is recorded once the answer is
+/// checked. An answer Vauban refuses (no result object, a version it
+/// does not speak) leaves no `allow` line next to the refusal; an
+/// accepted one adds a `result` line with `decision` `allow`.
+#[tokio::test]
+async fn e2e_an_initialize_line_claims_allow_only_once_the_answer_passed() {
+    for reply in [
+        json!({"jsonrpc": "2.0", "id": 7, "result": "not an object"}),
+        json!({"jsonrpc": "2.0", "id": 7, "result": {"protocolVersion": "1999-01-01"}}),
+    ] {
+        let mut raw = std::collections::HashMap::new();
+        raw.insert("initialize".to_string(), reply.clone());
+        let e = E2e::start(Mode {
+            raw_replies: raw,
+            ..Mode::default()
+        })
+        .await;
+        let (_, out) = e
+            .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+            .await;
+        assert_eq!(
+            out["error"]["message"], "upstream_protocol_error",
+            "{reply}"
+        );
+        let inits: Vec<Value> = e
+            .jsonl()
+            .into_iter()
+            .filter(|v| v["event"] == "initialize")
+            .collect();
+        assert!(
+            !inits.iter().any(|v| v["decision"] == "allow"),
+            "{reply}: {inits:?}"
+        );
+        assert_eq!(inits[0]["phase"], "intent", "{inits:?}");
+        assert!(inits[0].get("decision").is_none(), "{inits:?}");
+        assert_eq!(inits[1]["decision"], "upstream_error", "{inits:?}");
+    }
+    let e = E2e::start(Mode::default()).await;
+    let (_, out) = e
+        .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    assert!(out.get("result").is_some(), "{out}");
+    let inits: Vec<Value> = e
+        .jsonl()
+        .into_iter()
+        .filter(|v| v["event"] == "initialize")
+        .collect();
+    assert_eq!(inits.len(), 2, "{inits:?}");
+    assert_eq!(inits[0]["phase"], "intent");
+    assert!(inits[0].get("decision").is_none(), "{inits:?}");
+    assert_eq!(inits[1]["phase"], "result");
+    assert_eq!(inits[1]["decision"], "allow");
+    assert_eq!(inits[1]["outcome"], "ok");
+    assert_eq!(inits[1]["rpc_id"], 7);
+
+    // A server's JSON-RPC error is relayed as is: allowed, its outcome
+    // the server's error.
+    let mut raw = std::collections::HashMap::new();
+    raw.insert(
+        "initialize".to_string(),
+        json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32602, "message": "bad"}}),
+    );
+    let e = E2e::start(Mode {
+        raw_replies: raw,
+        ..Mode::default()
+    })
+    .await;
+    let (_, out) = e
+        .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    assert_eq!(out["error"]["message"], "bad", "{out}");
+    let result = e
+        .jsonl()
+        .into_iter()
+        .find(|v| v["event"] == "initialize" && v["phase"] == "result")
+        .unwrap();
+    assert_eq!(
+        (&result["decision"], &result["outcome"]),
+        (&json!("allow"), &json!("upstream_error"))
+    );
+}
+
+/// E2e (M4): an `initialize` whose result line cannot be written (the
+/// recording is full) answers `recording_sync_failed`, never the
+/// server's answer.
+#[tokio::test]
+async fn e2e_an_initialize_whose_result_line_fails_is_not_answered() {
+    let probe = E2e::start(Mode::default()).await;
+    probe
+        .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    let rel = crate::mcp_recording::compute_jsonl_relative_path(&probe.sid, probe.open_unix);
+    let raw = std::fs::read_to_string(probe.dir.join(rel)).unwrap();
+    let sizes: Vec<u64> = raw.lines().map(|l| l.len() as u64 + 1).collect();
+    // Room for the open and the intent, not for the result.
+    let cap = sizes[0] + sizes[1] + sizes[2] / 2;
+    let e = E2e::start_capped(Mode::default(), |_| {}, cap).await;
+    let (_, out) = e
+        .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+    assert_eq!(
+        e.up.received().len(),
+        1,
+        "the intent was written, then sent"
+    );
+    let inits: Vec<Value> = e
+        .jsonl()
+        .into_iter()
+        .filter(|v| v["event"] == "initialize")
+        .collect();
+    assert_eq!(inits.len(), 1, "{inits:?}");
+    assert_eq!(inits[0]["phase"], "intent");
 }
 
 /// E2e: a server that answers `initialize` with no result object, or

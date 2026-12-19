@@ -182,8 +182,20 @@ async fn session_jsonl_and_meta_fields_are_frozen() {
     let with = |extra: &[&str]| set(&[&base[..], extra].concat());
     assert_eq!(shape("session_open", None), with(&[]));
     assert_eq!(
-        shape("initialize", None),
-        with(&["decision", "rpc_id", "protocol_version", "params_digest"])
+        shape("initialize", Some("intent")),
+        with(&["phase", "rpc_id", "protocol_version", "params_digest"])
+    );
+    assert_eq!(
+        shape("initialize", Some("result")),
+        with(&["phase", "decision", "outcome", "rpc_id"])
+    );
+    let init_result = events
+        .iter()
+        .find(|v| v["event"] == "initialize" && v["phase"] == "result")
+        .unwrap();
+    assert_eq!(
+        (&init_result["decision"], &init_result["outcome"]),
+        (&json!("allow"), &json!("ok"))
     );
     assert_eq!(shape("tools/list", None), with(&["decision"]));
     assert_eq!(
@@ -1583,14 +1595,28 @@ async fn forwarded_bounds_and_their_records_are_frozen() {
         (&tool_line["decision"], &tool_line["reason_code"]),
         (&json!("deny"), &json!("missing_id"))
     );
-    let allowed = line(&|v| v["event"] == "initialize" && v["decision"] == "allow");
+    let allowed = line(&|v| v["event"] == "initialize" && v["phase"] == "intent");
+    assert_eq!(
+        keys(&line(
+            &|v| v["event"] == "initialize" && v["decision"] == "allow"
+        )),
+        set(&[
+            "ts",
+            "session_id",
+            "event",
+            "phase",
+            "decision",
+            "outcome",
+            "rpc_id"
+        ])
+    );
     assert_eq!(
         keys(&allowed),
         set(&[
             "ts",
             "session_id",
             "event",
-            "decision",
+            "phase",
             "rpc_id",
             "progress",
             "protocol_version",
