@@ -476,6 +476,103 @@ fn a_transport_of_the_real_binary_is_resolved_reported_and_closed() {
     assert_eq!(status.code(), Some(0));
 }
 
+/// The supervisor waits five seconds for a child it asked to stop,
+/// then kills it. A tunnel that is open at that moment, held by a
+/// client that does not hang up, and a vauban-access that has
+/// stopped answering (it is stopping too) must not keep the process
+/// past that: it leaves on its own, cleanly, well inside the wait.
+#[test]
+fn a_shutdown_with_an_open_tunnel_leaves_before_the_supervisor_kills() {
+    let stage = Stage::start(Options {
+        ca_expected: false,
+        with_listener: true,
+    });
+    stage.answer_address_list(vec![DbMandateAddress {
+        mandate_uuid: "m-1".into(),
+        ip: "127.0.0.1".into(),
+        window_ends_at: unix_now() + 600,
+    }]);
+    stage.expect_ready(true);
+
+    let secret = shared::db_mandate::format_secret(&[9u8; 32]);
+    let addr = stage.addr;
+    let access = Arc::new(stage.access);
+    let supervisor = stage.supervisor;
+    let mut child = stage.child;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (code, elapsed) = runtime.block_on(async {
+        struct Trust;
+        impl russh::client::Handler for Trust {
+            type Error = russh::Error;
+            async fn check_server_key(
+                &mut self,
+                _key: &russh::keys::PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+        }
+        // vauban-access answers the resolution, then nothing more.
+        let access_side = Arc::clone(&access);
+        let resolved = tokio::task::spawn_blocking(move || {
+            match Stage::next(&access_side, Duration::from_secs(20)) {
+                Some(Message::AccessRequest { request_id, .. }) => access_side
+                    .send(&Message::AccessResponse {
+                        request_id,
+                        response: AccessResponse::DbTransportResolved(Box::new(
+                            DbTransportResolution {
+                                mandate_uuid: "m-1".into(),
+                                transport_id: "t-open".into(),
+                                user_uuid: "u-1".into(),
+                                asset_uuid: "a-1".into(),
+                                protocol: "postgres".into(),
+                                transport_deadline: None,
+                            },
+                        )),
+                    })
+                    .unwrap(),
+                other => panic!("expected the resolution request, got {other:?}"),
+            }
+        });
+        let config = Arc::new(russh::client::Config::default());
+        let mut client = russh::client::connect(config, addr, Trust).await.unwrap();
+        let outcome = client
+            .authenticate_password("vauban", secret.as_str())
+            .await
+            .unwrap();
+        assert!(outcome.success());
+        resolved.await.unwrap();
+
+        // The tunnel is open and stays open. Stop.
+        let asked = Instant::now();
+        supervisor
+            .send(&Message::Control(ControlMessage::Shutdown))
+            .unwrap();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if asked.elapsed() > Duration::from_secs(15) {
+                let _ = child.kill();
+                panic!("the process did not stop");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        drop(client);
+        (status.code(), asked.elapsed())
+    });
+    let _ = std::fs::remove_dir_all(&stage.dir);
+    assert_eq!(code, Some(0));
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "left after {elapsed:?}: the supervisor kills at five seconds"
+    );
+}
+
 /// Without its listener the process refuses to start, and says which
 /// descriptor is missing. It does not wait, and binds nothing itself.
 /// The supervisor says a socket was passed and none was: the pairing

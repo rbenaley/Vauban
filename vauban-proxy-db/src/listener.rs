@@ -476,7 +476,15 @@ impl Listener {
                     let _ = session
                         .disconnect(Disconnect::ByApplication, String::new(), String::new())
                         .await;
-                    let _ = tokio::time::timeout(Duration::from_secs(5), &mut running).await;
+                    // How long the client is given to hang up. When the
+                    // proxy itself stops there is no time to give: the
+                    // supervisor waits a few seconds for the process.
+                    let wait = if cause == DbCloseCause::ProxyShutdown {
+                        Duration::from_millis(300)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    let _ = tokio::time::timeout(wait, &mut running).await;
                     break cause;
                 }
             }

@@ -41,7 +41,15 @@ use vauban_proxy_db::vault::VaultClient;
 const SYNC_RETRY: Duration = Duration::from_secs(2);
 
 /// How long the transports are given to close when the proxy stops.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+// The supervisor kills a child that has not left five seconds after
+// it was asked to stop. The wait above, and what follows it, must
+// end well before: a tunnel whose client does not hang up, or whose
+// end vauban-access no longer records because it is stopping too,
+// must not turn a clean stop into a kill. What is left open then is
+// closed by the next instance when it starts.
+const _: () = assert!(SHUTDOWN_GRACE.as_secs() <= 3);
 
 /// Counters of the process, for the heartbeat.
 struct ServiceState {
