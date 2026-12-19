@@ -153,6 +153,12 @@ diesel::table! {
         deleted_at -> Nullable<Timestamptz>,
         #[max_length = 100]
         connection_username -> Varchar,
+        #[max_length = 16]
+        db_route_mode -> Nullable<Varchar>,
+        ssh_gateway_asset_id -> Nullable<Int4>,
+        #[max_length = 253]
+        db_tls_server_name -> Nullable<Varchar>,
+        db_route_revision -> Nullable<Int4>,
     }
 }
 
@@ -305,6 +311,51 @@ diesel::table! {
 }
 
 diesel::table! {
+    db_mandates (id) {
+        id -> Int4,
+        uuid -> Uuid,
+        user_id -> Int4,
+        asset_id -> Int4,
+        #[max_length = 16]
+        protocol -> Varchar,
+        route_revision -> Int4,
+        #[max_length = 64]
+        secret_hash -> Varchar,
+        #[max_length = 8]
+        secret_prefix -> Varchar,
+        allowed_ip -> Inet,
+        issued_at -> Timestamptz,
+        window_ends_at -> Timestamptz,
+        #[max_length = 16]
+        issued_from -> Varchar,
+        revoked_at -> Nullable<Timestamptz>,
+        revoked_by_id -> Nullable<Int4>,
+        #[max_length = 32]
+        revoke_reason -> Nullable<Varchar>,
+        last_used_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    db_transports (id) {
+        id -> Int4,
+        uuid -> Uuid,
+        mandate_id -> Nullable<Int4>,
+        user_id -> Int4,
+        asset_id -> Int4,
+        #[max_length = 16]
+        protocol -> Varchar,
+        route_revision -> Int4,
+        peer_ip -> Inet,
+        opened_at -> Timestamptz,
+        deadline_at -> Nullable<Timestamptz>,
+        closed_at -> Nullable<Timestamptz>,
+        #[max_length = 32]
+        close_cause -> Nullable<Varchar>,
+    }
+}
+
+diesel::table! {
     proxy_sessions (id) {
         id -> Int4,
         uuid -> Uuid,
@@ -371,6 +422,8 @@ diesel::table! {
         decision_source_group_id -> Nullable<Int4>,
         decision_source_group_ids -> Nullable<Jsonb>,
         sftp_mandate_id -> Nullable<Int4>,
+        db_mandate_id -> Nullable<Int4>,
+        db_transport_id -> Nullable<Int4>,
     }
 }
 
@@ -513,6 +566,10 @@ diesel::joinable!(auth_sessions -> users (user_id));
 diesel::joinable!(proxy_sessions -> assets (asset_id));
 diesel::joinable!(proxy_sessions -> sftp_mandates (sftp_mandate_id));
 diesel::joinable!(sftp_mandates -> assets (asset_id));
+diesel::joinable!(proxy_sessions -> db_mandates (db_mandate_id));
+diesel::joinable!(proxy_sessions -> db_transports (db_transport_id));
+diesel::joinable!(db_mandates -> assets (asset_id));
+diesel::joinable!(db_transports -> db_mandates (mandate_id));
 diesel::joinable!(proxy_sessions -> vauban_groups (decision_source_group_id));
 diesel::joinable!(secret_access_rules -> asset_groups (asset_group_id));
 diesel::joinable!(secret_access_rules -> secret_groups (secret_group_id));
@@ -531,6 +588,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     asset_groups,
     assets,
     auth_sessions,
+    db_mandates,
+    db_transports,
     email_outbox,
     ews,
     ews_audit_log,

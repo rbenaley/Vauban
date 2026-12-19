@@ -98,7 +98,10 @@ pub async fn asset_create_form(
         header_user,
         form,
         csrf_token,
-        asset_types: AssetType::select_options(state.config.industrial.enabled),
+        asset_types: AssetType::select_options_with_sql(
+            state.config.industrial.enabled,
+            state.config.ssh.database.enabled,
+        ),
         ntlm_denied: state.config.rdp.ntlm_policy == shared::messages::NtlmPolicy::Deny,
         remote_guard_outbound_identity_allowed: state
             .config
@@ -709,7 +712,10 @@ pub async fn manage_asset_list(
         search: search_filter,
         type_filter,
         status_filter,
-        asset_types: AssetType::filter_options(state.config.industrial.enabled),
+        asset_types: AssetType::filter_options_with_sql(
+            state.config.industrial.enabled,
+            state.config.ssh.database.enabled,
+        ),
         statuses: crate::models::asset::AssetStatus::filter_options(),
     };
 

@@ -207,6 +207,279 @@ pub fn display_prefix(secret: &str) -> &str {
     SECRET_FORMAT.display_prefix(secret)
 }
 
+// ---------------------------------------------------------------------------
+// Route of a SQL asset
+// ---------------------------------------------------------------------------
+
+pub use crate::messages::DbRouteMode;
+
+/// The two destinations a loopback route accepts, compared as written:
+/// no trimming, no case folding, no name. `localhost`, `127.0.0.2` or
+/// `0:0:0:0:0:0:0:1` are refused.
+pub const LOOPBACK_LITERALS: [&str; 2] = ["127.0.0.1", "::1"];
+
+/// Longest name a certificate is checked against (a DNS name).
+pub const MAX_TLS_SERVER_NAME_BYTES: usize = 253;
+
+/// Largest private CA an asset may carry, PEM text.
+pub const MAX_CA_PEM_BYTES: usize = 64 * 1024;
+
+/// Most certificates a private CA bundle of an asset may hold.
+pub const MAX_CA_CERTIFICATES: usize = 16;
+
+/// Key of `connection_config`: private CA of the asset, PEM. When
+/// present it is the only trust root for this asset.
+pub const CONFIG_TLS_CA_PEM: &str = "db_tls_ca_pem";
+/// Key of `connection_config`: SHA-256 of the engine's leaf
+/// certificate (DER), 64 lowercase hexadecimal digits. An extra
+/// condition, never a substitute for the chain or the name.
+pub const CONFIG_TLS_CERT_PIN: &str = "db_tls_cert_pin";
+/// Key of `connection_config`: initial database, when the asset names
+/// one. Not an authorization boundary: the engine decides what the
+/// role may reach.
+pub const CONFIG_DATABASE: &str = "db_database";
+
+/// Why a route is not one of the three.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RouteError {
+    #[error("unknown route mode; expected direct_tls, ssh_tls or ssh_loopback")]
+    UnknownMode,
+    #[error("a direct route has no SSH gateway")]
+    GatewayNotAllowed,
+    #[error("this route needs an SSH gateway asset")]
+    GatewayRequired,
+    #[error("this route needs the name the server certificate must carry")]
+    TlsNameRequired,
+    #[error("the TLS server name must be a host name or an IP address")]
+    TlsNameInvalid,
+    #[error("a loopback route has no SQL TLS: no server name, no CA, no pin")]
+    TlsNotAllowed,
+    #[error("a loopback route targets 127.0.0.1 or ::1, written exactly so")]
+    LoopbackLiteralRequired,
+    #[error("the route columns do not describe a SQL route")]
+    Incomplete,
+}
+
+/// The route of a SQL asset: one of three shapes, and no other.
+///
+/// The same type validates what a form or the API submits, what a row
+/// holds and what a pipe carries. There is no plain TCP shape, and
+/// nothing turns an invalid route into another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// TCP from the bastion to the engine, then verified TLS.
+    DirectTls { tls_server_name: String },
+    /// Through an SSH gateway asset, then verified TLS inside the
+    /// channel.
+    SshTls {
+        gateway_asset_id: i32,
+        tls_server_name: String,
+    },
+    /// Through an SSH gateway asset to its own loopback, no SQL TLS.
+    SshLoopback { gateway_asset_id: i32 },
+}
+
+fn checked_tls_name(name: Option<&str>) -> Result<String, RouteError> {
+    let name = name.ok_or(RouteError::TlsNameRequired)?;
+    if name.is_empty() {
+        return Err(RouteError::TlsNameRequired);
+    }
+    if name.len() > MAX_TLS_SERVER_NAME_BYTES || !is_valid_advertised_host(name) {
+        return Err(RouteError::TlsNameInvalid);
+    }
+    Ok(name.to_string())
+}
+
+impl Route {
+    /// Build a route from its parts. `hostname` is the SQL destination
+    /// of the asset, exactly as it is stored. Absent means absent: a
+    /// caller turns a blank form field into `None` before it calls.
+    pub fn build(
+        mode: DbRouteMode,
+        hostname: &str,
+        gateway_asset_id: Option<i32>,
+        tls_server_name: Option<&str>,
+    ) -> Result<Self, RouteError> {
+        match mode {
+            DbRouteMode::DirectTls => {
+                if gateway_asset_id.is_some() {
+                    return Err(RouteError::GatewayNotAllowed);
+                }
+                Ok(Route::DirectTls {
+                    tls_server_name: checked_tls_name(tls_server_name)?,
+                })
+            }
+            DbRouteMode::SshTls => Ok(Route::SshTls {
+                gateway_asset_id: gateway_asset_id.ok_or(RouteError::GatewayRequired)?,
+                tls_server_name: checked_tls_name(tls_server_name)?,
+            }),
+            DbRouteMode::SshLoopback => {
+                let gateway_asset_id = gateway_asset_id.ok_or(RouteError::GatewayRequired)?;
+                if tls_server_name.is_some() {
+                    return Err(RouteError::TlsNotAllowed);
+                }
+                if !LOOPBACK_LITERALS.contains(&hostname) {
+                    return Err(RouteError::LoopbackLiteralRequired);
+                }
+                Ok(Route::SshLoopback { gateway_asset_id })
+            }
+        }
+    }
+
+    /// Read the route columns of a SQL asset. An unknown mode, or
+    /// columns that do not fit their mode, is an invalid route: it is
+    /// not read as another one.
+    pub fn from_columns(
+        mode: Option<&str>,
+        hostname: &str,
+        gateway_asset_id: Option<i32>,
+        tls_server_name: Option<&str>,
+    ) -> Result<Self, RouteError> {
+        let mode = mode.ok_or(RouteError::Incomplete)?;
+        let mode = DbRouteMode::parse(mode).ok_or(RouteError::UnknownMode)?;
+        Self::build(mode, hostname, gateway_asset_id, tls_server_name)
+    }
+
+    pub const fn mode(&self) -> DbRouteMode {
+        match self {
+            Route::DirectTls { .. } => DbRouteMode::DirectTls,
+            Route::SshTls { .. } => DbRouteMode::SshTls,
+            Route::SshLoopback { .. } => DbRouteMode::SshLoopback,
+        }
+    }
+
+    /// The SSH gateway asset, when the route uses one.
+    pub const fn gateway_asset_id(&self) -> Option<i32> {
+        match self {
+            Route::DirectTls { .. } => None,
+            Route::SshTls {
+                gateway_asset_id, ..
+            }
+            | Route::SshLoopback { gateway_asset_id } => Some(*gateway_asset_id),
+        }
+    }
+
+    /// The name the engine's certificate must carry, when the route is
+    /// under SQL TLS.
+    pub fn tls_server_name(&self) -> Option<&str> {
+        match self {
+            Route::DirectTls { tls_server_name }
+            | Route::SshTls {
+                tls_server_name, ..
+            } => Some(tls_server_name),
+            Route::SshLoopback { .. } => None,
+        }
+    }
+}
+
+/// True when `host`, as written, names the bastion itself or no
+/// machine at all: a loopback, unspecified or link-local address, or
+/// the name `localhost`. A direct route to such a destination is
+/// refused unless `[ssh.database].allow_loopback_targets` is set. The
+/// supervisor checks again after name resolution; this is the early,
+/// readable refusal.
+pub fn is_bastion_local_literal(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>().map(canonical_ip) {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.is_link_local()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+/// Why a trust anchor of an asset is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AnchorError {
+    #[error("the CA bundle is larger than {MAX_CA_PEM_BYTES} bytes")]
+    CaTooLarge,
+    #[error("the CA bundle holds no certificate")]
+    CaEmpty,
+    #[error("the CA bundle holds more than {MAX_CA_CERTIFICATES} certificates")]
+    CaTooMany,
+    #[error("the CA bundle is not PEM, or holds something that is not an X.509 certificate")]
+    CaInvalid,
+    #[error("the certificate pin must be 64 lowercase hexadecimal digits (SHA-256 of the leaf)")]
+    PinInvalid,
+}
+
+const PEM_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_END: &str = "-----END CERTIFICATE-----";
+
+/// Check a private CA bundle: bounded, made only of `CERTIFICATE`
+/// blocks, each of which decodes to an X.509 certificate. Returns the
+/// number of certificates. Nothing is learned from a server: the
+/// bundle is what an administrator pasted.
+pub fn validate_ca_pem(pem: &str) -> Result<usize, AnchorError> {
+    use base64::Engine as _;
+    use x509_cert::der::Decode as _;
+
+    if pem.len() > MAX_CA_PEM_BYTES {
+        return Err(AnchorError::CaTooLarge);
+    }
+    let mut rest = pem.trim();
+    let mut count = 0usize;
+    while !rest.is_empty() {
+        let body = rest.strip_prefix(PEM_BEGIN).ok_or(AnchorError::CaInvalid)?;
+        let (encoded, after) = body.split_once(PEM_END).ok_or(AnchorError::CaInvalid)?;
+        let compact: String = encoded
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .map_err(|_| AnchorError::CaInvalid)?;
+        x509_cert::Certificate::from_der(&der).map_err(|_| AnchorError::CaInvalid)?;
+        count += 1;
+        if count > MAX_CA_CERTIFICATES {
+            return Err(AnchorError::CaTooMany);
+        }
+        rest = after.trim_start();
+    }
+    if count == 0 {
+        return Err(AnchorError::CaEmpty);
+    }
+    Ok(count)
+}
+
+/// Check a leaf certificate pin: exactly 64 lowercase hexadecimal
+/// digits.
+pub fn validate_cert_pin(pin: &str) -> Result<(), AnchorError> {
+    if SecretHash::from_hex(pin).is_some() {
+        Ok(())
+    } else {
+        Err(AnchorError::PinInvalid)
+    }
+}
+
+/// True when a change from `old` to `new` must bump the revision of
+/// the asset's route: a mandate or a transport bound to the earlier
+/// revision then opens nothing.
+///
+/// Everything a connection is routed by or trusts counts: the route
+/// itself (mode, gateway, TLS name), the destination, the SQL role and
+/// the two trust anchors.
+pub fn route_revision_must_change(old: &RouteFingerprint<'_>, new: &RouteFingerprint<'_>) -> bool {
+    old != new
+}
+
+/// What a route revision stands for. Two equal fingerprints route and
+/// trust the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteFingerprint<'a> {
+    pub route: &'a Route,
+    pub hostname: &'a str,
+    pub port: i32,
+    pub sql_role: &'a str,
+    pub tls_ca_pem: Option<&'a str>,
+    pub tls_cert_pin: Option<&'a str>,
+}
+
 /// The keys of `[ssh.database]`, as read from the configuration file.
 ///
 /// The supervisor and vauban-web each read the file; both validate
@@ -506,6 +779,317 @@ mod tests {
                 .is_ok()
             );
         }
+    }
+
+    // ── route ─────────────────────────────────────────────────────
+
+    const CA: &str = include_str!("../tests/fixtures/db_test_ca.pem");
+
+    #[test]
+    fn the_three_routes_build_and_read_back() {
+        let direct = Route::build(
+            DbRouteMode::DirectTls,
+            "db01.contoso.com",
+            None,
+            Some("db01.contoso.com"),
+        )
+        .expect("direct");
+        assert_eq!(direct.mode(), DbRouteMode::DirectTls);
+        assert_eq!(direct.gateway_asset_id(), None);
+        assert_eq!(direct.tls_server_name(), Some("db01.contoso.com"));
+
+        // The certificate name may differ from the routed address.
+        let tunnel = Route::build(
+            DbRouteMode::SshTls,
+            "10.0.0.5",
+            Some(7),
+            Some("db.contoso.com"),
+        )
+        .expect("ssh_tls");
+        assert_eq!(tunnel.gateway_asset_id(), Some(7));
+        assert_eq!(tunnel.tls_server_name(), Some("db.contoso.com"));
+
+        for host in LOOPBACK_LITERALS {
+            let local = Route::build(DbRouteMode::SshLoopback, host, Some(7), None).expect(host);
+            assert_eq!(local.mode(), DbRouteMode::SshLoopback);
+            assert_eq!(local.tls_server_name(), None);
+            assert_eq!(local.gateway_asset_id(), Some(7));
+        }
+        for route in [direct, tunnel] {
+            let back = Route::from_columns(
+                Some(route.mode().as_str()),
+                "db01.contoso.com",
+                route.gateway_asset_id(),
+                route.tls_server_name(),
+            );
+            assert_eq!(back, Ok(route));
+        }
+    }
+
+    #[test]
+    fn attack_route_combinations_outside_the_three_are_rejected() {
+        use DbRouteMode::{DirectTls, SshLoopback, SshTls};
+        let b = Route::build;
+        // A direct route with a gateway, or without the name to verify.
+        assert_eq!(
+            b(
+                DirectTls,
+                "db01.contoso.com",
+                Some(7),
+                Some("db01.contoso.com")
+            ),
+            Err(RouteError::GatewayNotAllowed)
+        );
+        assert_eq!(
+            b(DirectTls, "db01.contoso.com", None, None),
+            Err(RouteError::TlsNameRequired)
+        );
+        assert_eq!(
+            b(DirectTls, "db01.contoso.com", None, Some("")),
+            Err(RouteError::TlsNameRequired)
+        );
+        // A tunnelled route without its gateway or its name.
+        assert_eq!(
+            b(SshTls, "10.0.0.5", None, Some("db.contoso.com")),
+            Err(RouteError::GatewayRequired)
+        );
+        assert_eq!(
+            b(SshTls, "10.0.0.5", Some(7), None),
+            Err(RouteError::TlsNameRequired)
+        );
+        // A loopback route with TLS material, or without a gateway.
+        assert_eq!(
+            b(SshLoopback, "127.0.0.1", Some(7), Some("db.contoso.com")),
+            Err(RouteError::TlsNotAllowed)
+        );
+        assert_eq!(
+            b(SshLoopback, "127.0.0.1", None, None),
+            Err(RouteError::GatewayRequired)
+        );
+        // Names that are not names.
+        for bad in [
+            "db 01",
+            "https://db01",
+            "db01:5432",
+            "-db01",
+            &"a".repeat(254),
+        ] {
+            assert_eq!(
+                b(DirectTls, "db01.contoso.com", None, Some(bad)),
+                Err(RouteError::TlsNameInvalid),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The loopback destination is one of two literals, compared as
+    /// written, before any normalisation.
+    #[test]
+    fn attack_loopback_route_to_anything_but_the_two_literals_is_rejected() {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.2",
+            "127.1",
+            "0.0.0.0",
+            "::",
+            "0:0:0:0:0:0:0:1",
+            "::ffff:127.0.0.1",
+            " 127.0.0.1",
+            "127.0.0.1 ",
+            "db01.contoso.com",
+            "",
+        ] {
+            assert_eq!(
+                Route::build(DbRouteMode::SshLoopback, host, Some(7), None),
+                Err(RouteError::LoopbackLiteralRequired),
+                "{host:?}"
+            );
+        }
+    }
+
+    /// Stored columns that do not describe a route are an invalid
+    /// route. Nothing is read as plain TCP or as another mode.
+    #[test]
+    fn attack_unknown_or_incomplete_stored_route_is_not_read_as_another() {
+        let f = Route::from_columns;
+        assert_eq!(
+            f(None, "db01.contoso.com", None, None),
+            Err(RouteError::Incomplete)
+        );
+        for mode in ["tcp", "plain", "direct", "DIRECT_TLS", "ssh", ""] {
+            assert_eq!(
+                f(
+                    Some(mode),
+                    "db01.contoso.com",
+                    None,
+                    Some("db01.contoso.com")
+                ),
+                Err(RouteError::UnknownMode),
+                "{mode:?}"
+            );
+        }
+        // A tunnelled row that lost its gateway is not a direct route.
+        assert_eq!(
+            f(
+                Some("ssh_tls"),
+                "db01.contoso.com",
+                None,
+                Some("db01.contoso.com")
+            ),
+            Err(RouteError::GatewayRequired)
+        );
+        assert_eq!(
+            f(Some("ssh_loopback"), "db01.contoso.com", Some(7), None),
+            Err(RouteError::LoopbackLiteralRequired)
+        );
+    }
+
+    #[test]
+    fn bastion_local_destinations_are_recognised() {
+        for host in [
+            "127.0.0.1",
+            "127.8.9.10",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "localhost",
+            "LocalHost",
+            "db.localhost",
+        ] {
+            assert!(is_bastion_local_literal(host), "{host}");
+        }
+        // An IPv4 link-local address, built from its octets: the
+        // repository holds no such literal.
+        let link_local = std::net::Ipv4Addr::new(169, 254, 10, 1).to_string();
+        assert!(is_bastion_local_literal(&link_local));
+        for host in [
+            "db01.contoso.com",
+            "192.0.2.10",
+            "2001:db8::10",
+            "localhost.contoso.com",
+            "",
+        ] {
+            assert!(!is_bastion_local_literal(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn ca_bundle_must_be_bounded_pem_of_certificates() {
+        assert_eq!(validate_ca_pem(CA), Ok(1));
+        let two = format!("{CA}\n{CA}");
+        assert_eq!(validate_ca_pem(&two), Ok(2));
+        assert_eq!(validate_ca_pem(""), Err(AnchorError::CaEmpty));
+        assert_eq!(validate_ca_pem("  \n"), Err(AnchorError::CaEmpty));
+        for bad in [
+            "not pem",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----",
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+            "-----BEGIN CERTIFICATE-----\nAAAA",
+        ] {
+            assert_eq!(validate_ca_pem(bad), Err(AnchorError::CaInvalid), "{bad}");
+        }
+        // A certificate followed by something else is refused whole.
+        let trailing = format!("{CA}\ngarbage");
+        assert_eq!(validate_ca_pem(&trailing), Err(AnchorError::CaInvalid));
+        let many = vec![CA; MAX_CA_CERTIFICATES + 1].join("\n");
+        assert_eq!(validate_ca_pem(&many), Err(AnchorError::CaTooMany));
+        let huge = "x".repeat(MAX_CA_PEM_BYTES + 1);
+        assert_eq!(validate_ca_pem(&huge), Err(AnchorError::CaTooLarge));
+    }
+
+    #[test]
+    fn certificate_pin_is_a_sha256_in_lowercase_hex() {
+        assert_eq!(validate_cert_pin(&"ab".repeat(32)), Ok(()));
+        for bad in [
+            "",
+            "ab",
+            &"AB".repeat(32),
+            &"zz".repeat(32),
+            &"ab".repeat(33),
+            "SHA256:abcd",
+        ] {
+            assert_eq!(
+                validate_cert_pin(bad),
+                Err(AnchorError::PinInvalid),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// Everything a connection is routed by or trusts moves the
+    /// revision; nothing else is part of the fingerprint.
+    #[test]
+    fn route_revision_changes_with_each_routing_or_trust_fact() {
+        let direct = Route::DirectTls {
+            tls_server_name: "db01.contoso.com".into(),
+        };
+        let base = RouteFingerprint {
+            route: &direct,
+            hostname: "db01.contoso.com",
+            port: 5432,
+            sql_role: "app",
+            tls_ca_pem: None,
+            tls_cert_pin: None,
+        };
+        assert!(!route_revision_must_change(&base, &base.clone()));
+        let renamed = Route::DirectTls {
+            tls_server_name: "db02.contoso.com".into(),
+        };
+        let tunnel = Route::SshTls {
+            gateway_asset_id: 7,
+            tls_server_name: "db01.contoso.com".into(),
+        };
+        let other_gateway = Route::SshTls {
+            gateway_asset_id: 8,
+            tls_server_name: "db01.contoso.com".into(),
+        };
+        let pin = "ab".repeat(32);
+        let changed = [
+            RouteFingerprint {
+                route: &renamed,
+                ..base.clone()
+            },
+            RouteFingerprint {
+                route: &tunnel,
+                ..base.clone()
+            },
+            RouteFingerprint {
+                hostname: "db02.contoso.com",
+                ..base.clone()
+            },
+            RouteFingerprint {
+                port: 5433,
+                ..base.clone()
+            },
+            RouteFingerprint {
+                sql_role: "admin",
+                ..base.clone()
+            },
+            RouteFingerprint {
+                tls_ca_pem: Some(CA),
+                ..base.clone()
+            },
+            RouteFingerprint {
+                tls_cert_pin: Some(&pin),
+                ..base.clone()
+            },
+        ];
+        for new in &changed {
+            assert!(route_revision_must_change(&base, new), "{new:?}");
+        }
+        let a = RouteFingerprint {
+            route: &tunnel,
+            ..base.clone()
+        };
+        let b = RouteFingerprint {
+            route: &other_gateway,
+            ..base.clone()
+        };
+        assert!(route_revision_must_change(&a, &b), "another gateway");
     }
 
     /// The defaults are the documented ones, and the probe leaves room

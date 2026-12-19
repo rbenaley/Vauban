@@ -422,7 +422,10 @@ pub async fn asset_list(
         search: search_filter,
         type_filter,
         status_filter,
-        asset_types: AssetType::filter_options(state.config.industrial.enabled),
+        asset_types: AssetType::filter_options_with_sql(
+            state.config.industrial.enabled,
+            state.config.ssh.database.enabled,
+        ),
         statuses: crate::models::asset::AssetStatus::filter_options(),
         require_justification: state.config.security.require_justification,
         iacs_request_allowed: perms.iacs_request,

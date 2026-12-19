@@ -427,6 +427,12 @@ pub struct ProxySession {
     /// Mandate an `sftp` session was opened with. `None` for every other
     /// session type (CHECK `proxy_sessions_sftp_mandate_chk`).
     pub sftp_mandate_id: Option<i32>,
+    /// Mandate a SQL connection was opened with. `None` for every other
+    /// session type and for an access request waiting for approval
+    /// (CHECK `proxy_sessions_db_links_type_chk`).
+    pub db_mandate_id: Option<i32>,
+    /// SSH transport a SQL connection runs on. Same rule.
+    pub db_transport_id: Option<i32>,
 }
 
 /// New session for insertion.
@@ -562,6 +568,8 @@ mod tests {
             decision_source_group_id: None,
             decision_source_group_ids: None,
             sftp_mandate_id: None,
+            db_mandate_id: None,
+            db_transport_id: None,
         }
     }
 

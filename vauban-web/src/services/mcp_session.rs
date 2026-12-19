@@ -654,6 +654,10 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             connection_username: String::new(),
+            db_route_mode: None,
+            ssh_gateway_asset_id: None,
+            db_tls_server_name: None,
+            db_route_revision: None,
         };
         for (cfg, want) in [
             (json!({}), "direct"),
@@ -685,6 +689,10 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             connection_username: String::new(),
+            db_route_mode: None,
+            ssh_gateway_asset_id: None,
+            db_tls_server_name: None,
+            db_route_revision: None,
         }
     }
 

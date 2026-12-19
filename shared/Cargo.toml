@@ -118,7 +118,7 @@ mandate = ["dep:sha3", "dep:subtle"]
 sftp-mandate = ["mandate"]
 # Enables shared::db_mandate (SQL mandate: `vbd_` secret, bounds and
 # validation of `[ssh.database]`).
-db-mandate = ["mandate"]
+db-mandate = ["mandate", "dep:x509-cert", "dep:base64"]
 json-redact = ["dep:serde_json"]
 mcp-mandate = ["dep:blake3", "dep:serde_json"]
 # SPKI fingerprint and pin compare for MCP upstream and the hop-2 tunnel.

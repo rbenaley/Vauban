@@ -951,3 +951,763 @@ fn battle_concurrent_inserts_of_one_secret_hash() {
     );
     assert_eq!(rows, vec!["1".to_string()]);
 }
+
+// ==================== SQL listener (routes, mandates, transports) ====================
+
+const DB_VERSION: &str = "20261218120000";
+const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn scalar_i32(conn: &mut PgConnection, sql: &str) -> i32 {
+    use diesel::sql_types::Integer;
+    #[derive(diesel::QueryableByName)]
+    struct Id {
+        #[diesel(sql_type = Integer)]
+        id: i32,
+    }
+    diesel::sql_query(sql)
+        .get_result::<Id>(conn)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .id
+}
+
+fn constraint_def(conn: &mut PgConnection, name: &str) -> String {
+    text_rows(
+        conn,
+        &format!(
+            "SELECT pg_get_constraintdef(oid) AS item FROM pg_constraint WHERE conname = '{name}'"
+        ),
+    )
+    .join("\n")
+}
+
+/// An owner, an SSH gateway and a SQL asset on a direct route.
+/// Returns `(user_id, gateway_id, sql_asset_id)`.
+fn seed_sql_fixture(conn: &mut PgConnection, tag: &str) -> (i32, i32, i32) {
+    let user = scalar_i32(
+        conn,
+        &format!(
+            "INSERT INTO users (username, email, password_hash) \
+             VALUES ('db-{tag}', 'db-{tag}@example.com', 'x') RETURNING id"
+        ),
+    );
+    let gateway = scalar_i32(
+        conn,
+        &format!(
+            "INSERT INTO assets (name, hostname) VALUES ('gw-{tag}', 'gw01.contoso.com') RETURNING id"
+        ),
+    );
+    let asset = scalar_i32(
+        conn,
+        &format!(
+            "INSERT INTO assets (name, hostname, port, asset_type, db_route_mode, \
+             db_tls_server_name, db_route_revision) \
+             VALUES ('pg-{tag}', 'db01.contoso.com', 5432, 'postgres', 'direct_tls', \
+             'db01.contoso.com', 1) RETURNING id"
+        ),
+    );
+    (user, gateway, asset)
+}
+
+fn sql_literal(value: Option<&str>) -> String {
+    value.map_or_else(|| "NULL".to_string(), |v| format!("'{v}'"))
+}
+
+fn insert_db_mandate_sql(user_id: i32, asset_id: i32, hash: &str) -> String {
+    format!(
+        "INSERT INTO db_mandates \
+         (user_id, asset_id, protocol, route_revision, secret_hash, secret_prefix, allowed_ip, \
+          window_ends_at) \
+         VALUES ({user_id}, {asset_id}, 'postgres', 1, '{hash}', 'vbd_aaaa', '192.0.2.10', \
+                 NOW() + interval '15 minutes')"
+    )
+}
+
+/// The migration applies on a fresh database, and its `down.sql` puts
+/// every widened constraint back exactly as the SFTP migration left it.
+#[test]
+fn db_migration_up_then_down_round_trip() {
+    let db = ScratchDb::create("db_rt");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let snapshot_up = schema_snapshot(&mut conn);
+
+    let tables = text_rows(
+        &mut conn,
+        "SELECT table_name AS item FROM information_schema.tables \
+         WHERE table_schema = 'public' AND table_name IN ('db_mandates', 'db_transports') \
+         ORDER BY table_name",
+    );
+    assert_eq!(tables, vec!["db_mandates", "db_transports"]);
+    let columns = |conn: &mut PgConnection| {
+        text_rows(
+            conn,
+            "SELECT table_name || '.' || column_name AS item FROM information_schema.columns \
+             WHERE (table_name = 'assets' AND column_name IN ('db_route_mode', \
+                    'ssh_gateway_asset_id', 'db_tls_server_name', 'db_route_revision')) \
+                OR (table_name = 'proxy_sessions' AND column_name IN ('db_mandate_id', \
+                    'db_transport_id')) ORDER BY 1",
+        )
+    };
+    assert_eq!(columns(&mut conn).len(), 6);
+
+    let types_up = constraint_def(&mut conn, "assets_asset_type_chk");
+    let consistency_up = constraint_def(&mut conn, "proxy_sessions_iacs_consistency");
+    let format_up = constraint_def(&mut conn, "recording_format_enum");
+    for (def, needle) in [
+        (&types_up, "'mysql'"),
+        (&types_up, "'postgres'"),
+        (&consistency_up, "'mysql'"),
+        (&consistency_up, "'postgres'"),
+        (&format_up, "'mysql-jsonl-v1'"),
+        (&format_up, "'postgres-jsonl-v1'"),
+    ] {
+        assert!(def.contains(needle), "{needle} missing in {def}");
+    }
+
+    // Rows of the new types go with the migration: seed some first.
+    let (user, _gateway, asset) = seed_sql_fixture(&mut conn, "rt");
+    conn.batch_execute(&insert_db_mandate_sql(user, asset, HASH_A))
+        .expect("mandate");
+
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    let mut guard = 0;
+    while tracked_versions(&mut conn).iter().any(|v| v == DB_VERSION) {
+        conn.revert_last_migration(source.clone()).expect("revert");
+        guard += 1;
+        assert!(guard < 10, "revert loop did not reach the SQL migration");
+    }
+
+    let tables = text_rows(
+        &mut conn,
+        "SELECT table_name AS item FROM information_schema.tables \
+         WHERE table_schema = 'public' AND table_name IN ('db_mandates', 'db_transports')",
+    );
+    assert!(tables.is_empty(), "both tables must be dropped: {tables:?}");
+    assert!(
+        columns(&mut conn).is_empty(),
+        "every column must be dropped"
+    );
+    for name in [
+        "assets_db_route_mode_chk",
+        "assets_db_route_presence_chk",
+        "assets_db_route_shape_chk",
+        "assets_db_gateway_not_self_chk",
+        "proxy_sessions_db_links_type_chk",
+        "proxy_sessions_db_request_has_no_link_chk",
+        "proxy_sessions_db_recording_format_chk",
+    ] {
+        assert_eq!(constraint_def(&mut conn, name), "", "{name} must be gone");
+    }
+    let types_down = constraint_def(&mut conn, "assets_asset_type_chk");
+    let consistency_down = constraint_def(&mut conn, "proxy_sessions_iacs_consistency");
+    let format_down = constraint_def(&mut conn, "recording_format_enum");
+    assert!(
+        !types_down.contains("mysql") && types_down.contains("'mcp'"),
+        "{types_down}"
+    );
+    assert!(
+        !consistency_down.contains("mysql") && consistency_down.contains("'sftp'"),
+        "{consistency_down}"
+    );
+    assert!(
+        !format_down.contains("mysql") && format_down.contains("sftp-jsonl-v1"),
+        "{format_down}"
+    );
+    // The SQL asset went with its type; the gateway, an SSH asset, stays.
+    let left = text_rows(&mut conn, "SELECT name AS item FROM assets ORDER BY name");
+    assert_eq!(left, vec!["gw-rt"]);
+
+    // Re-applying converges to the same schema.
+    run(&mut conn).expect("re-apply");
+    assert_eq!(schema_snapshot(&mut conn), snapshot_up);
+}
+
+/// What a route must look like, stated again here on purpose: the
+/// database must agree with it for every combination of present and
+/// absent column, not only for the handful a form can produce.
+fn route_is_valid(
+    asset_type: &str,
+    mode: Option<&str>,
+    gateway: bool,
+    tls_name: Option<&str>,
+    revision: Option<i32>,
+    hostname: &str,
+) -> bool {
+    let sql = matches!(asset_type, "mysql" | "postgres");
+    let Some(mode) = mode else {
+        return !sql && !gateway && tls_name.is_none() && revision.is_none();
+    };
+    if !sql || !matches!(revision, Some(r) if r >= 1) {
+        return false;
+    }
+    let named = tls_name.is_some_and(|n| !n.is_empty());
+    match mode {
+        "direct_tls" => !gateway && named,
+        "ssh_tls" => gateway && named,
+        "ssh_loopback" => gateway && tls_name.is_none() && matches!(hostname, "127.0.0.1" | "::1"),
+        _ => false,
+    }
+}
+
+/// Every combination of mode, gateway, TLS name, revision and host,
+/// for a SQL asset and for an SSH asset: the database accepts exactly
+/// the three routes, and a route on nothing but a SQL asset.
+#[test]
+fn db_route_constraints_accept_the_three_routes_and_nothing_else() {
+    let db = ScratchDb::create("db_route");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let gateway_id = scalar_i32(
+        &mut conn,
+        "INSERT INTO assets (name, hostname) VALUES ('gw', 'gw01.contoso.com') RETURNING id",
+    );
+
+    let modes = [
+        None,
+        Some("direct_tls"),
+        Some("ssh_tls"),
+        Some("ssh_loopback"),
+        Some("tcp"),
+        Some("DIRECT_TLS"),
+    ];
+    let names = [None, Some(""), Some("db01.contoso.com")];
+    let revisions = [None, Some(0), Some(1), Some(7)];
+    let hosts = [
+        "127.0.0.1",
+        "::1",
+        "localhost",
+        "127.0.0.2",
+        "db01.contoso.com",
+    ];
+    let (mut accepted, mut refused, mut n) = (0, 0, 0);
+    for asset_type in ["mysql", "postgres", "ssh"] {
+        for mode in modes {
+            for gateway in [false, true] {
+                for name in names {
+                    for revision in revisions {
+                        for host in hosts {
+                            n += 1;
+                            let sql = format!(
+                                "INSERT INTO assets (name, hostname, port, asset_type, \
+                                 db_route_mode, ssh_gateway_asset_id, db_tls_server_name, \
+                                 db_route_revision) VALUES ('a{n}', '{host}', 5432, \
+                                 '{asset_type}', {mode}, {gw}, {name}, {rev})",
+                                mode = sql_literal(mode),
+                                gw = if gateway {
+                                    gateway_id.to_string()
+                                } else {
+                                    "NULL".into()
+                                },
+                                name = sql_literal(name),
+                                rev = revision.map_or("NULL".to_string(), |r| r.to_string()),
+                            );
+                            let expected =
+                                route_is_valid(asset_type, mode, gateway, name, revision, host);
+                            let got = conn.batch_execute(&sql);
+                            assert_eq!(
+                                got.is_ok(),
+                                expected,
+                                "{asset_type} mode={mode:?} gateway={gateway} name={name:?} \
+                                 revision={revision:?} host={host}: {got:?}"
+                            );
+                            if expected {
+                                accepted += 1
+                            } else {
+                                refused += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Per SQL type: direct 2 revisions x 5 hosts, ssh_tls the same,
+    // loopback 2 revisions x 2 hosts. For `ssh`: no route, 5 hosts.
+    assert_eq!(accepted, 2 * (10 + 10 + 4) + 5);
+    assert_eq!(accepted + refused, n);
+}
+
+/// Each refusal comes from the constraint that names its rule.
+#[test]
+fn db_route_refusals_name_their_constraint() {
+    let db = ScratchDb::create("db_route_names");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (_user, gateway, asset) = seed_sql_fixture(&mut conn, "names");
+    let refused = |conn: &mut PgConnection, sql: &str, constraint: &str| {
+        let err = conn.batch_execute(sql).expect_err(sql);
+        assert!(
+            err.to_string().contains(constraint),
+            "expected {constraint}: {err}"
+        );
+    };
+    let insert = |cols: &str, vals: &str| {
+        format!(
+            "INSERT INTO assets (name, hostname, port, {cols}) VALUES ('x', 'db02.contoso.com', 3306, {vals})"
+        )
+    };
+    // No plain TCP route, under any name.
+    for mode in ["tcp", "plain", "direct", "ssh"] {
+        refused(
+            &mut conn,
+            &insert(
+                "asset_type, db_route_mode, db_tls_server_name, db_route_revision",
+                &format!("'mysql', '{mode}', 'db02.contoso.com', 1"),
+            ),
+            "assets_db_route_mode_chk",
+        );
+    }
+    // A SQL asset without a route, and a route on an SSH asset.
+    refused(
+        &mut conn,
+        &insert("asset_type", "'mysql'"),
+        "assets_db_route_presence_chk",
+    );
+    refused(
+        &mut conn,
+        &insert(
+            "asset_type, db_route_mode, db_tls_server_name, db_route_revision",
+            "'ssh', 'direct_tls', 'db02.contoso.com', 1",
+        ),
+        "assets_db_route_presence_chk",
+    );
+    // A direct route without TLS name; a loopback route to a name.
+    refused(
+        &mut conn,
+        &insert(
+            "asset_type, db_route_mode, db_route_revision",
+            "'mysql', 'direct_tls', 1",
+        ),
+        "assets_db_route_shape_chk",
+    );
+    refused(
+        &mut conn,
+        &format!(
+            "INSERT INTO assets (name, hostname, port, asset_type, db_route_mode, \
+             ssh_gateway_asset_id, db_route_revision) \
+             VALUES ('x', 'localhost', 3306, 'mysql', 'ssh_loopback', {gateway}, 1)"
+        ),
+        "assets_db_route_shape_chk",
+    );
+    // An asset is not its own gateway.
+    refused(
+        &mut conn,
+        &format!(
+            "UPDATE assets SET db_route_mode = 'ssh_tls', ssh_gateway_asset_id = id WHERE id = {asset}"
+        ),
+        "assets_db_gateway_not_self_chk",
+    );
+    // A gateway that does not exist.
+    refused(
+        &mut conn,
+        &format!(
+            "UPDATE assets SET db_route_mode = 'ssh_tls', ssh_gateway_asset_id = 2000000 WHERE id = {asset}"
+        ),
+        "assets_ssh_gateway_asset_id_fkey",
+    );
+}
+
+/// A gateway a SQL asset still names cannot be removed alone. A
+/// statement that removes both succeeds, so emptying the table works.
+#[test]
+fn db_gateway_cannot_be_deleted_under_a_sql_asset() {
+    let db = ScratchDb::create("db_gw");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (_user, gateway, asset) = seed_sql_fixture(&mut conn, "gw");
+    conn.batch_execute(&format!(
+        "UPDATE assets SET db_route_mode = 'ssh_tls', ssh_gateway_asset_id = {gateway} WHERE id = {asset}"
+    ))
+    .expect("route through the gateway");
+
+    let err = conn
+        .batch_execute(&format!("DELETE FROM assets WHERE id = {gateway}"))
+        .expect_err("the gateway is still named");
+    assert!(
+        err.to_string().contains("assets_ssh_gateway_asset_id_fkey"),
+        "{err}"
+    );
+    // Soft deletion is a matter for the application: the row stays.
+    conn.batch_execute(&format!(
+        "UPDATE assets SET is_deleted = true, deleted_at = NOW(), connection_config = '{{}}' WHERE id = {gateway}"
+    ))
+    .expect("soft deletion is not stopped by the schema");
+
+    conn.batch_execute("DELETE FROM assets")
+        .expect("one statement removes the SQL asset and its gateway");
+    assert_eq!(
+        text_rows(&mut conn, "SELECT count(*)::text AS item FROM assets"),
+        vec!["0"]
+    );
+}
+
+/// The table refuses what the code must never write.
+#[test]
+fn db_mandate_constraints_refuse_malformed_rows() {
+    let db = ScratchDb::create("db_chk");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (user, _gateway, asset) = seed_sql_fixture(&mut conn, "chk");
+    let good = insert_db_mandate_sql(user, asset, HASH_A);
+    conn.batch_execute(&good)
+        .expect("a well-formed mandate is accepted");
+
+    let refused = |conn: &mut PgConnection, sql: String, constraint: &str| {
+        let err = conn.batch_execute(&sql).expect_err("must be refused");
+        assert!(
+            err.to_string().contains(constraint),
+            "expected {constraint}, got {err}"
+        );
+    };
+    let fresh = insert_db_mandate_sql(user, asset, HASH_B);
+    for engine in ["ssh", "sftp", "mariadb", "MySQL", ""] {
+        refused(
+            &mut conn,
+            fresh.replace("'postgres'", &format!("'{engine}'")),
+            "db_mandates_protocol_chk",
+        );
+    }
+    // A secret of the SFTP family, or free text, is not a SQL prefix.
+    for prefix in ["vbs_aaaa", "vbd_AAAA", "vbd_aaa", "vbn_aaaa", "password"] {
+        refused(
+            &mut conn,
+            fresh.replace("'vbd_aaaa'", &format!("'{prefix}'")),
+            if prefix.len() > 8 {
+                "value too long"
+            } else {
+                "db_mandates_secret_prefix_chk"
+            },
+        );
+    }
+    refused(
+        &mut conn,
+        fresh.replace(HASH_B, &HASH_B.to_uppercase()),
+        "db_mandates_secret_hash_chk",
+    );
+    refused(
+        &mut conn,
+        fresh.replace("'postgres', 1,", "'postgres', 0,"),
+        "db_mandates_route_revision_chk",
+    );
+    refused(
+        &mut conn,
+        fresh.replace(
+            "NOW() + interval '15 minutes'",
+            "NOW() - interval '1 minute'",
+        ),
+        "db_mandates_window_chk",
+    );
+    // No issuance from a terminal.
+    refused(
+        &mut conn,
+        fresh
+            .replace("window_ends_at)", "window_ends_at, issued_from)")
+            .replace("'15 minutes')", "'15 minutes', 'terminal')"),
+        "db_mandates_issued_from_chk",
+    );
+    // A revocation without a reason.
+    refused(
+        &mut conn,
+        fresh
+            .replace("window_ends_at)", "window_ends_at, revoked_at)")
+            .replace("'15 minutes')", "'15 minutes', NOW())"),
+        "db_mandates_revocation_chk",
+    );
+    refused(&mut conn, good, "db_mandates_secret_hash_key");
+    // The same secret hash may exist in the SFTP table: the two
+    // families do not share a namespace, their prefixes keep them apart.
+    conn.batch_execute(&format!(
+        "INSERT INTO sftp_mandates (user_id, asset_id, secret_hash, secret_prefix, allowed_ip, \
+         window_ends_at, issued_from) VALUES ({user}, {asset}, '{HASH_A}', 'vbs_aaaa', \
+         '192.0.2.10', NOW() + interval '15 minutes', 'asset_list')"
+    ))
+    .expect("another table, another family");
+}
+
+/// A transport closes with a date and a cause, keeps its deadline
+/// after its opening, and outlives its mandate.
+#[test]
+fn db_transport_rows_obey_their_constraints() {
+    let db = ScratchDb::create("db_tr");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (user, _gateway, asset) = seed_sql_fixture(&mut conn, "tr");
+    conn.batch_execute(&insert_db_mandate_sql(user, asset, HASH_A))
+        .expect("mandate");
+    let transport = |extra_cols: &str, extra_vals: &str| {
+        format!(
+            "INSERT INTO db_transports (mandate_id, user_id, asset_id, protocol, route_revision, \
+             peer_ip{extra_cols}) VALUES ((SELECT id FROM db_mandates LIMIT 1), {user}, {asset}, \
+             'postgres', 1, '192.0.2.10'{extra_vals})"
+        )
+    };
+    conn.batch_execute(&transport("", ""))
+        .expect("an open transport");
+    conn.batch_execute(&transport(
+        ", deadline_at, closed_at, close_cause",
+        ", NOW() + interval '1 hour', NOW() + interval '1 minute', 'client_closed'",
+    ))
+    .expect("a closed transport");
+
+    let refused = |conn: &mut PgConnection, sql: String, constraint: &str| {
+        let err = conn.batch_execute(&sql).expect_err("must be refused");
+        assert!(
+            err.to_string().contains(constraint),
+            "expected {constraint}, got {err}"
+        );
+    };
+    refused(
+        &mut conn,
+        transport(", closed_at", ", NOW() + interval '1 minute'"),
+        "db_transports_closure_chk",
+    );
+    refused(
+        &mut conn,
+        transport(", close_cause", ", 'client_closed'"),
+        "db_transports_closure_chk",
+    );
+    refused(
+        &mut conn,
+        transport(
+            ", closed_at, close_cause",
+            ", NOW() - interval '1 hour', 'client_closed'",
+        ),
+        "db_transports_closure_chk",
+    );
+    refused(
+        &mut conn,
+        transport(", deadline_at", ", NOW() - interval '1 minute'"),
+        "db_transports_deadline_chk",
+    );
+    refused(
+        &mut conn,
+        transport("", "").replace("'postgres'", "'ssh'"),
+        "db_transports_protocol_chk",
+    );
+    refused(
+        &mut conn,
+        transport("", "").replace("'postgres', 1,", "'postgres', 0,"),
+        "db_transports_route_revision_chk",
+    );
+
+    // The mandate goes; the transports stay as history, unlinked.
+    conn.batch_execute("DELETE FROM db_mandates")
+        .expect("delete mandate");
+    assert_eq!(
+        text_rows(
+            &mut conn,
+            "SELECT count(*)::text AS item FROM db_transports WHERE mandate_id IS NULL"
+        ),
+        vec!["2"]
+    );
+}
+
+/// A session names a mandate and a transport only when it is a SQL
+/// connection, never when it is a request waiting for approval, and
+/// its journal format is the one of its engine.
+#[test]
+fn db_session_rows_obey_the_session_constraints() {
+    let db = ScratchDb::create("db_sess");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (user, _gateway, asset) = seed_sql_fixture(&mut conn, "sess");
+    conn.batch_execute(&insert_db_mandate_sql(user, asset, HASH_A))
+        .expect("mandate");
+    conn.batch_execute(&format!(
+        "INSERT INTO db_transports (mandate_id, user_id, asset_id, protocol, route_revision, peer_ip) \
+         VALUES ((SELECT id FROM db_mandates LIMIT 1), {user}, {asset}, 'postgres', 1, '192.0.2.10')"
+    ))
+    .expect("transport");
+    const MANDATE: &str = "(SELECT id FROM db_mandates LIMIT 1)";
+    const TRANSPORT: &str = "(SELECT id FROM db_transports LIMIT 1)";
+    let session =
+        |session_type: &str, credential: &str, mandate: &str, transport: &str, format: &str| {
+            format!(
+                "INSERT INTO proxy_sessions \
+             (user_id, asset_id, credential_id, credential_username, session_type, status, \
+              client_ip, db_mandate_id, db_transport_id, recording_format) \
+             VALUES ({user}, {asset}, '{credential}', 'app', '{session_type}', 'connecting', \
+                     '192.0.2.10', {mandate}, {transport}, {format})"
+            )
+        };
+    let refused = |conn: &mut PgConnection, sql: String, constraint: &str| {
+        let err = conn.batch_execute(&sql).expect_err("must be refused");
+        assert!(
+            err.to_string().contains(constraint),
+            "expected {constraint}, got {err}"
+        );
+    };
+
+    conn.batch_execute(&session(
+        "postgres",
+        "vault",
+        MANDATE,
+        TRANSPORT,
+        "'postgres-jsonl-v1'",
+    ))
+    .expect("a SQL connection with its links and its format");
+    conn.batch_execute(&session(
+        "mysql",
+        "vault",
+        MANDATE,
+        TRANSPORT,
+        "'mysql-jsonl-v1'",
+    ))
+    .expect("the other engine");
+    conn.batch_execute(&session("postgres", "pending", "NULL", "NULL", "NULL"))
+        .expect("an access request waiting for approval names neither");
+    conn.batch_execute(&session("ssh", "vault", "NULL", "NULL", "NULL"))
+        .expect("another protocol names neither");
+
+    for other in ["ssh", "rdp", "sftp", "mcp"] {
+        refused(
+            &mut conn,
+            session(other, "vault", MANDATE, TRANSPORT, "NULL"),
+            "proxy_sessions_db_links_type_chk",
+        );
+        refused(
+            &mut conn,
+            session(other, "vault", "NULL", TRANSPORT, "NULL"),
+            "proxy_sessions_db_links_type_chk",
+        );
+    }
+    refused(
+        &mut conn,
+        session("postgres", "pending", MANDATE, TRANSPORT, "NULL"),
+        "proxy_sessions_db_request_has_no_link_chk",
+    );
+    // The journal of one engine on a session of the other, or on a
+    // session that is not SQL.
+    refused(
+        &mut conn,
+        session("postgres", "vault", MANDATE, TRANSPORT, "'mysql-jsonl-v1'"),
+        "proxy_sessions_db_recording_format_chk",
+    );
+    refused(
+        &mut conn,
+        session("ssh", "vault", "NULL", "NULL", "'postgres-jsonl-v1'"),
+        "proxy_sessions_db_recording_format_chk",
+    );
+    refused(
+        &mut conn,
+        session(
+            "postgres",
+            "vault",
+            MANDATE,
+            TRANSPORT,
+            "'postgres-jsonl-v2'",
+        ),
+        "recording_format_enum",
+    );
+    // An unknown session type still fails the type list.
+    refused(
+        &mut conn,
+        session("mariadb", "vault", "NULL", "NULL", "NULL"),
+        "proxy_sessions_iacs_consistency",
+    );
+
+    // History: the mandate and the transport go, the sessions stay.
+    conn.batch_execute("DELETE FROM db_transports; DELETE FROM db_mandates;")
+        .expect("delete");
+    assert_eq!(
+        text_rows(
+            &mut conn,
+            "SELECT count(*)::text AS item FROM proxy_sessions \
+             WHERE session_type IN ('mysql', 'postgres') AND credential_id <> 'pending' \
+               AND db_mandate_id IS NULL AND db_transport_id IS NULL"
+        ),
+        vec!["2"]
+    );
+}
+
+/// Two writers present the same secret hash at once: exactly one row
+/// exists afterwards. The unique index, not the application, decides.
+#[test]
+fn battle_concurrent_inserts_of_one_db_secret_hash() {
+    let db = ScratchDb::create("db_battle");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (user, _gateway, asset) = seed_sql_fixture(&mut conn, "battle");
+
+    const WRITERS: usize = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS));
+    let sql = insert_db_mandate_sql(user, asset, HASH_A);
+    let handles: Vec<_> = (0..WRITERS)
+        .map(|_| {
+            let mut writer = db.connect();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let sql = sql.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                writer.batch_execute(&sql).is_ok()
+            })
+        })
+        .collect();
+    let accepted = handles
+        .into_iter()
+        .map(|h| h.join().expect("writer thread"))
+        .filter(|ok| *ok)
+        .count();
+    assert_eq!(accepted, 1, "exactly one insert may win");
+    assert_eq!(
+        text_rows(&mut conn, "SELECT count(*)::text AS item FROM db_mandates"),
+        vec!["1"]
+    );
+}
+
+/// A gateway changes while routes are written through it: every
+/// writer either sees the gateway or is refused by the foreign key,
+/// and no SQL asset is left pointing at a row that is gone.
+#[test]
+fn battle_gateway_deletion_against_route_writes() {
+    let db = ScratchDb::create("db_gw_battle");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    const ROUNDS: usize = 12;
+    for round in 0..ROUNDS {
+        let gateway = scalar_i32(
+            &mut conn,
+            &format!(
+                "INSERT INTO assets (name, hostname) VALUES ('gw-{round}', 'gw01.contoso.com') RETURNING id"
+            ),
+        );
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut writer = db.connect();
+        let b = std::sync::Arc::clone(&barrier);
+        let write = std::thread::spawn(move || {
+            b.wait();
+            writer
+                .batch_execute(&format!(
+                    "INSERT INTO assets (name, hostname, port, asset_type, db_route_mode, \
+                     ssh_gateway_asset_id, db_tls_server_name, db_route_revision) \
+                     VALUES ('pg-{round}', 'db01.contoso.com', 5432, 'postgres', 'ssh_tls', \
+                     {gateway}, 'db01.contoso.com', 1)"
+                ))
+                .is_ok()
+        });
+        let mut deleter = db.connect();
+        let b = std::sync::Arc::clone(&barrier);
+        let delete = std::thread::spawn(move || {
+            b.wait();
+            deleter
+                .batch_execute(&format!("DELETE FROM assets WHERE id = {gateway}"))
+                .is_ok()
+        });
+        let (wrote, deleted) = (
+            write.join().expect("writer"),
+            delete.join().expect("deleter"),
+        );
+        assert!(
+            wrote != deleted,
+            "round {round}: wrote={wrote} deleted={deleted}"
+        );
+    }
+    assert_eq!(
+        text_rows(
+            &mut conn,
+            "SELECT count(*)::text AS item FROM assets a WHERE a.ssh_gateway_asset_id IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM assets g WHERE g.id = a.ssh_gateway_asset_id)"
+        ),
+        vec!["0"]
+    );
+}
