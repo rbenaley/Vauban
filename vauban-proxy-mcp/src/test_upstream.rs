@@ -68,6 +68,8 @@ pub struct Mode {
     /// Raw JSON body sent for a method instead of the normal answer
     /// (malicious server: array, wrong id, extra fields).
     pub raw_replies: HashMap<String, Value>,
+    /// HTTP status of a `raw_replies` answer, by method (200 otherwise).
+    pub reply_status: HashMap<String, u16>,
     /// Methods answered 200 with an empty body.
     pub empty_replies: Vec<String>,
     /// Answer `tools/list` in pages of this many tools (`nextCursor`).
@@ -98,6 +100,7 @@ impl Default for Mode {
             extras: HashMap::new(),
             huge_result: None,
             raw_replies: HashMap::new(),
+            reply_status: HashMap::new(),
             empty_replies: Vec::new(),
             page_size: None,
             endless_pages: false,
@@ -441,7 +444,8 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, shared: A
             continue;
         }
         if let Some(raw) = mode.raw_replies.get(&method) {
-            if write_response(&mut s, 200, mode.framing, &extra, Some(raw))
+            let status = mode.reply_status.get(&method).copied().unwrap_or(200);
+            if write_response(&mut s, status, mode.framing, &extra, Some(raw))
                 .await
                 .is_err()
             {

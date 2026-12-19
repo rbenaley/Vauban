@@ -19,9 +19,13 @@
 #[cfg(test)]
 mod mcp_attack_e2e_tests;
 #[cfg(test)]
+mod mcp_control_tests;
+#[cfg(test)]
 mod mcp_fix_e2e_tests;
 #[cfg(test)]
 mod mcp_gap_tests;
+#[cfg(test)]
+mod mcp_main_tests;
 #[cfg(test)]
 mod mcp_pyramid_tests;
 #[cfg(test)]
@@ -568,20 +572,18 @@ impl GatewayState {
         }
         let digest = Self::vbw_hash(token);
         let mut guard = self.lock_inner();
-        let sid = guard.by_hash.get(&digest).cloned().ok_or_else(|| {
-            session_error(
-                rpc_codes::SESSION_UNKNOWN,
-                "session_expired_or_unknown",
-                StatusCode::UNAUTHORIZED,
-            )
-        })?;
-        let sess = guard.sessions.get_mut(&sid).ok_or_else(|| {
-            session_error(
-                rpc_codes::SESSION_UNKNOWN,
-                "session_expired_or_unknown",
-                StatusCode::UNAUTHORIZED,
-            )
-        })?;
+        let inner = &mut *guard;
+        let sess = inner
+            .by_hash
+            .get(&digest)
+            .and_then(|sid| inner.sessions.get_mut(sid))
+            .ok_or_else(|| {
+                session_error(
+                    rpc_codes::SESSION_UNKNOWN,
+                    "session_expired_or_unknown",
+                    StatusCode::UNAUTHORIZED,
+                )
+            })?;
 
         if let Some(hdr_sid) = headers.get("Mcp-Session-Id").and_then(|v| v.to_str().ok())
             && hdr_sid != sess.session_id
@@ -2118,27 +2120,29 @@ async fn handle_hitl_tools_call(
                 Some(p) if p.status == HitlStatus::Approved => {
                     live.hitl_pendings.remove(&pid);
                     if !p.plan_contract_json.is_empty() {
-                        if let Some(ref mut mandate) = live.mandate {
-                            match mandate::check_step(mandate, name, args) {
-                                mandate::CheckStepOutcome::Allow { .. } => {
-                                    HitlCallOutcome::AllowStep
+                        // A plan ticket whose mandate is gone was dropped
+                        // above (`spent_plan`); fail closed all the same.
+                        live.mandate
+                            .as_mut()
+                            .map_or(HitlCallOutcome::DeniedExhausted, |mandate| {
+                                match mandate::check_step(mandate, name, args) {
+                                    mandate::CheckStepOutcome::Allow { .. } => {
+                                        HitlCallOutcome::AllowStep
+                                    }
+                                    mandate::CheckStepOutcome::Replay { cached, .. } => {
+                                        HitlCallOutcome::ReplayCached(cached)
+                                    }
+                                    mandate::CheckStepOutcome::Deny { reason } => {
+                                        HitlCallOutcome::MandateDeny(reason.to_string())
+                                    }
                                 }
-                                mandate::CheckStepOutcome::Replay { cached, .. } => {
-                                    HitlCallOutcome::ReplayCached(cached)
-                                }
-                                mandate::CheckStepOutcome::Deny { reason } => {
-                                    HitlCallOutcome::MandateDeny(reason.to_string())
-                                }
-                            }
-                        } else {
-                            HitlCallOutcome::DeniedExhausted
-                        }
+                            })
                     } else {
                         HitlCallOutcome::AllowTicket(p)
                     }
                 }
-                Some(p) if p.status == HitlStatus::Pending => HitlCallOutcome::StillPending(p),
-                Some(_) => HitlCallOutcome::DeniedExhausted,
+                // Denied and Approved are handled above: it is Pending.
+                Some(p) => HitlCallOutcome::StillPending(p),
             };
             (outcome, false)
         } else if require_plan {
@@ -5289,10 +5293,8 @@ async fn handle_mcp_discover(
             card,
         );
     }
-    let tools_json = match serde_json::to_string(&listed) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("serialize tools: {e}")),
-    };
+    // A `Value` always serializes (its keys are strings).
+    let tools_json = listed.to_string();
 
     info!(
         session_id = %session_id,
@@ -5573,12 +5575,8 @@ async fn main() -> ExitCode {
     info!("vauban-proxy-mcp starting");
 
     // Same as proxy-rdp: aws-lc-rs CryptoProvider for rustls SPKI pinning.
-    if tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .is_err()
-    {
-        tracing::debug!("Default CryptoProvider already installed");
-    }
+    // Nothing installs one before this first line of `main`.
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Parse IPC / FD-passing FDs before TokenKey / AccessGuard consume env.
     let supervisor_fds: Option<(RawFd, RawFd)> = match (
