@@ -1697,3 +1697,217 @@ async fn refusal_flood_reason_sentence_and_fields_are_frozen() {
     assert_eq!(sealed["reason"], "refusal_flood", "{sealed}");
     assert_eq!(sealed["session_id"], e.sid.as_str(), "{sealed}");
 }
+
+/// The WORM line of a secret whose header names the asset but that the
+/// vault refuses to open (a forged header over another ciphertext): the
+/// whole line an auditor reads, `ts` aside, a privilege escalation
+/// attempt, on an open and a discovery. The vault's words stay out.
+#[tokio::test]
+async fn the_vault_refused_seal_worm_line_is_frozen() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let audit = crate::audit::McpAudit::with_recording_dir(
+        std::env::temp_dir().join(format!("mcp-wire-vault-seal-{}", std::process::id())),
+    )
+    .with_audit_tx(tx);
+    let refused = crate::vault::SecretRefused {
+        secret: crate::vault::SecretKind::IdentityKey,
+        reason: crate::vault::VAULT_REFUSED_SEAL,
+        message: crate::vault::SECRET_SEAL_REFUSED.into(),
+    };
+    let ids = ("s-open", "user-o", "asset-o");
+    crate::audit_secret_refused(&audit, ids, &refused, false).await;
+    let ids = ("mcp-discover-1", "user-o", "asset-o");
+    crate::audit_secret_refused(&audit, ids, &refused, true).await;
+    let mut got = Vec::new();
+    while let Ok(Message::AuditEvent {
+        event_type,
+        details,
+        ..
+    }) = rx.try_recv()
+    {
+        assert_eq!(
+            event_type,
+            shared::messages::AuditEventType::McpPrivilegeEscalationAttempt
+        );
+        let mut d: Value = serde_json::from_str(&details).unwrap();
+        assert!(d["ts"].is_string());
+        d.as_object_mut().unwrap().remove("ts");
+        got.push(d);
+    }
+    let line = json!({
+        "session_id": "s-open",
+        "event": "mcp_secret_refused",
+        "reason_code": "mcp_secret_not_sealed_for_asset",
+        "asset_id": "asset-o",
+        "secret_kind": "identity_key",
+        "reason": "vault_refused_seal"
+    });
+    let mut discovered = line.clone();
+    discovered["session_id"] = json!("mcp-discover-1");
+    discovered["discovery"] = json!(true);
+    assert_eq!(got, vec![line, discovered]);
+}
+
+/// The WORM line of a secret the vault did not open for a reason other
+/// than its seal (`vault_error`, `vault_unavailable`): the whole line,
+/// `ts` aside, an access denied (never a privilege escalation), on an
+/// open and a discovery.
+#[tokio::test]
+async fn the_vault_unopened_worm_lines_are_frozen() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let audit = crate::audit::McpAudit::with_recording_dir(
+        std::env::temp_dir().join(format!("mcp-wire-vault-error-{}", std::process::id())),
+    )
+    .with_audit_tx(tx);
+    let mut want = Vec::new();
+    for (reason, err) in [
+        (
+            "vault_error",
+            vault::SecretError::VaultError(crate::vault::SecretRefused {
+                secret: crate::vault::SecretKind::Bearer,
+                reason: crate::vault::VAULT_ERROR,
+                message: "vault decrypt error: unauthorized: vault capability denied".into(),
+            }),
+        ),
+        (
+            "vault_unavailable",
+            vault::SecretError::Unavailable(crate::vault::SecretRefused {
+                secret: crate::vault::SecretKind::Bearer,
+                reason: crate::vault::VAULT_UNAVAILABLE,
+                message: "the vault is unavailable, try again: vault did not answer in time".into(),
+            }),
+        ),
+    ] {
+        for discovery in [false, true] {
+            crate::report_secret_error(&audit, ("s-open", "user-o", "asset-o"), &err, discovery)
+                .await;
+            let mut line = json!({
+                "session_id": "s-open",
+                "event": "mcp_secret_unopened",
+                "asset_id": "asset-o",
+                "secret_kind": "bearer",
+                "reason": reason
+            });
+            if discovery {
+                line["discovery"] = json!(true);
+            }
+            want.push(line);
+        }
+    }
+    // A failure that is neither (an unusable seed) writes no line.
+    let failed = vault::SecretError::Failed("not a seed".into());
+    crate::report_secret_error(&audit, ("s-open", "user-o", "asset-o"), &failed, false).await;
+    let mut got = Vec::new();
+    while let Ok(Message::AuditEvent {
+        event_type,
+        details,
+        ..
+    }) = rx.try_recv()
+    {
+        assert_eq!(event_type, shared::messages::AuditEventType::AccessDenied);
+        let mut d: Value = serde_json::from_str(&details).unwrap();
+        assert!(d["ts"].is_string());
+        d.as_object_mut().unwrap().remove("ts");
+        got.push(d);
+    }
+    assert_eq!(got, want);
+    assert_eq!(crate::audit::SECRET_UNOPENED_EVENT, "mcp_secret_unopened");
+}
+
+/// What an open and a discovery read when the vault refuses a seal, errs
+/// or does not answer: reason codes, sentences and the deadline, as
+/// literals. A vault outage reads "try again"; a forgery never carries
+/// the vault's own words.
+#[test]
+fn the_vault_refusal_sentences_are_frozen() {
+    use crate::vault::{SecretKind, SecretRefused};
+    assert_eq!(crate::vault::VAULT_REFUSED_SEAL, "vault_refused_seal");
+    assert_eq!(crate::vault::VAULT_ERROR, "vault_error");
+    assert_eq!(crate::vault::VAULT_UNAVAILABLE, "vault_unavailable");
+    assert_eq!(
+        crate::vault::SECRET_SEAL_REFUSED,
+        "the vault cannot open the secret with this asset's key (forged or damaged secret, \
+         refused): enter the secret again"
+    );
+    assert_eq!(
+        crate::vault::VAULT_UNAVAILABLE_SENTENCE,
+        "the vault is unavailable, try again"
+    );
+    assert_eq!(
+        crate::vault::VAULT_DECRYPT_DEADLINE,
+        std::time::Duration::from_secs(10)
+    );
+    let seal = vault::SecretError::Refused(SecretRefused {
+        secret: SecretKind::Bearer,
+        reason: crate::vault::VAULT_REFUSED_SEAL,
+        message: crate::vault::SECRET_SEAL_REFUSED.into(),
+    });
+    let late = vault::SecretError::Unavailable(SecretRefused {
+        secret: SecretKind::Bearer,
+        reason: crate::vault::VAULT_UNAVAILABLE,
+        message: "the vault is unavailable, try again: vault did not answer in time".into(),
+    });
+    let erred = vault::SecretError::VaultError(SecretRefused {
+        secret: SecretKind::Bearer,
+        reason: crate::vault::VAULT_ERROR,
+        message: "vault decrypt error: unknown key version 9 for domain 'mcp_credentials'".into(),
+    });
+    let open =
+        |e| crate::bearer_refusal(crate::CREDENTIAL_REFUSED, crate::CREDENTIAL_NOT_OPENED, e);
+    let discover = |e| {
+        crate::bearer_refusal(
+            crate::CREDENTIAL_REFUSED,
+            crate::DISCOVER_CREDENTIAL_NOT_OPENED,
+            e,
+        )
+    };
+    assert_eq!(
+        open(&seal),
+        "Credential refused: the vault cannot open the secret with this asset's key \
+         (forged or damaged secret, refused): enter the secret again"
+    );
+    assert_eq!(
+        open(&late),
+        "Credential decrypt failed: the vault is unavailable, try again: vault did not answer \
+         in time"
+    );
+    assert_eq!(
+        open(&erred),
+        "Credential decrypt failed: vault decrypt error: unknown key version 9 for domain \
+         'mcp_credentials'"
+    );
+    assert_eq!(
+        discover(&seal),
+        "Credential refused: the vault cannot open the secret with this asset's key \
+         (forged or damaged secret, refused): enter the secret again"
+    );
+    assert_eq!(
+        discover(&late),
+        "credential decrypt: the vault is unavailable, try again: vault did not answer in time"
+    );
+    assert_eq!(
+        crate::identity_refusal(crate::IDENTITY_NOT_SIGNED, &late),
+        "Identity cannot be signed: the vault is unavailable, try again: vault did not answer \
+         in time"
+    );
+    assert_eq!(
+        crate::identity_refusal(crate::IDENTITY_NOT_SIGNED, &seal),
+        "Identity cannot be signed: the vault cannot open the secret with this asset's key \
+         (forged or damaged secret, refused): enter the secret again"
+    );
+    // Every way the vault fails to answer, as the open reads it after the
+    // prefix (the pipe tests in vault.rs produce each).
+    let src = include_str!("vault.rs");
+    let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+    for detail in [
+        "\"vault connection closed\"",
+        "\"vault send queue full\"",
+        "\"vault send error: writer stopped\"",
+        "\"vault did not take the request in time\"",
+        "\"vault response channel dropped\"",
+        "\"vault did not answer in time\"",
+        "\"vault send error: {e}\"",
+    ] {
+        assert!(prod.contains(detail), "{detail}");
+    }
+}

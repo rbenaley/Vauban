@@ -144,6 +144,10 @@ pub const THROTTLE_COALESCED_EVENT: &str = "mcp_throttle_coalesced";
 /// `event` of the coalesced line when it counts other retryable refusals
 /// too, with a count per decision and reason (wire, frozen).
 pub const REFUSALS_COALESCED_EVENT: &str = "mcp_refusals_coalesced";
+/// `event` of the WORM line of a secret the vault did not open for a
+/// reason other than its seal: a vault error or a vault that did not
+/// answer (wire, frozen).
+pub const SECRET_UNOPENED_EVENT: &str = "mcp_secret_unopened";
 /// How long a finished visit is remembered, so a refused line racing its
 /// end opens no window that nothing would ever close.
 const FINISHED_VISIT_KEEP_SECS: f64 = 600.0;
@@ -1152,8 +1156,10 @@ impl McpAudit {
 
     /// An open whose bearer or identity key is not sealed for its asset
     /// (a shared-domain ciphertext such as an SSH password, another
-    /// asset's secret, plaintext): refused before any decryption. WORM
-    /// only: the visit has no recording.
+    /// asset's secret, plaintext): refused before any decryption; or one
+    /// whose header names the asset but that the vault refuses to open
+    /// (`reason: "vault_refused_seal"`, a forged header). WORM only: the
+    /// visit has no recording.
     pub async fn record_secret_refused(
         &self,
         session_id: &str,
@@ -1200,6 +1206,40 @@ impl McpAudit {
         }
         self.emit_worm(
             AuditEventType::McpPrivilegeEscalationAttempt,
+            Some(user_id.to_string()),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
+    }
+
+    /// A secret the vault did not open for a reason other than its seal:
+    /// `reason: "vault_error"` (a capability denied, an unknown key
+    /// version) or `"vault_unavailable"` (its pipe closed or stalled past
+    /// the deadline). The open fails closed and this line says so, as an
+    /// access denied, never as a forgery. `"discovery": true` on an
+    /// admin's discovery. Never the ciphertext nor the vault's sentence.
+    pub async fn record_secret_unopened(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        asset_id: &str,
+        unopened: &crate::vault::SecretRefused,
+        discovery: bool,
+    ) -> std::io::Result<()> {
+        let mut ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": SECRET_UNOPENED_EVENT,
+            "asset_id": asset_id,
+            "secret_kind": unopened.secret.as_str(),
+            "reason": unopened.reason,
+        });
+        if discovery {
+            ev["discovery"] = json!(true);
+        }
+        self.emit_worm(
+            AuditEventType::AccessDenied,
             Some(user_id.to_string()),
             Some(session_id.to_string()),
             ev,

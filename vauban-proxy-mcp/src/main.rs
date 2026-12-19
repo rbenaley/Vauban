@@ -3882,9 +3882,75 @@ async fn sign_identity(
     user_name: &str,
     session_id: &str,
     asset_id: &str,
-) -> Result<identity_jwt::IdentitySigner, String> {
+) -> Result<identity_jwt::IdentitySigner, vault::SecretError> {
     let seed = vault::materialise_identity_seed(vault, signing_key, asset_id).await?;
     identity_jwt::IdentitySigner::from_seed_b64(&seed, user_id, user_name, session_id, asset_id)
+        .map_err(vault::SecretError::Failed)
+}
+
+/// Write the WORM line of a refused secret (header check or vault seal);
+/// a line the audit cannot write is logged, the refusal stands.
+async fn audit_secret_refused(
+    audit: &McpAudit,
+    ids: (&str, &str, &str),
+    refused: &vault::SecretRefused,
+    discovery: bool,
+) {
+    let (session_id, user_id, asset_id) = ids;
+    let written = if discovery {
+        audit
+            .record_discover_secret_refused(session_id, user_id, asset_id, refused)
+            .await
+    } else {
+        audit
+            .record_secret_refused(session_id, user_id, asset_id, refused)
+            .await
+    };
+    if let Err(e) = written {
+        error!(session_id = %session_id, error = %e, "refused secret not audited");
+    }
+}
+
+/// Log a secret the vault did not open and audit it: a seal the vault
+/// refuses is a forgery (critical line), a vault error (`vault_error`) or
+/// a vault that did not answer (`vault_unavailable`) a line that is no
+/// forgery, anything else only a warning.
+async fn report_secret_error(
+    audit: &McpAudit,
+    ids: (&str, &str, &str),
+    err: &vault::SecretError,
+    discovery: bool,
+) {
+    let (session_id, user_id, asset_id) = ids;
+    match err {
+        vault::SecretError::Refused(refused) => {
+            let kind = refused.secret.as_str();
+            warn!(session_id = %session_id, kind, reason = refused.reason, discovery, "MCP secret refused by the vault");
+            audit_secret_refused(audit, ids, refused, discovery).await;
+        }
+        vault::SecretError::VaultError(unopened) | vault::SecretError::Unavailable(unopened) => {
+            let kind = unopened.secret.as_str();
+            warn!(session_id = %session_id, kind, reason = unopened.reason, discovery, "MCP secret not opened by the vault");
+            if let Err(e) = audit
+                .record_secret_unopened(session_id, user_id, asset_id, unopened, discovery)
+                .await
+            {
+                error!(session_id = %session_id, error = %e, "unopened secret not audited");
+            }
+        }
+        vault::SecretError::Failed(e) => {
+            warn!(session_id = %session_id, error = %e, discovery, "MCP secret not opened");
+        }
+    }
+}
+
+/// The sentence of a bearer the vault did not open: `refused` when the
+/// seal was refused (a forgery), `failed` otherwise.
+fn bearer_refusal(refused: &str, failed: &str, err: &vault::SecretError) -> String {
+    match err {
+        vault::SecretError::Refused(_) => identity_refusal(refused, err),
+        _ => identity_refusal(failed, err),
+    }
 }
 
 /// Why an open refused for an asset that forwards identity: the caller
@@ -3898,8 +3964,16 @@ fn identity_refusal(why: &str, detail: &impl std::fmt::Display) -> String {
     format!("{why}: {detail}")
 }
 
-/// Why an open refused on its upstream bearer, before any decryption.
+/// Why an open refused on its upstream bearer: not sealed for the asset,
+/// or a seal the vault refuses (a forgery).
 const CREDENTIAL_REFUSED: &str = "Credential refused";
+
+/// Why an open refused on an upstream bearer the vault did not open (a
+/// vault error, or a vault that did not answer: try again).
+const CREDENTIAL_NOT_OPENED: &str = "Credential decrypt failed";
+
+/// The same, on an admin's discovery.
+const DISCOVER_CREDENTIAL_NOT_OPENED: &str = "credential decrypt";
 
 /// Why an open refused for a visit terminated while it was opening.
 const OPEN_TERMINATED: &str = "Session terminated";
@@ -3910,7 +3984,7 @@ const OPEN_TERMINATED: &str = "Session terminated";
 /// 1. SessionToken MAC verify (`verify_proxy`, protocol `"mcp"`)
 /// 2. non-empty `allowed_tools`
 /// 3. AccessGuard live RBAC re-check
-/// 4. claim supervisor-brokered upstream FD (required under IPC)
+/// 4. the vault opens the secrets (seal checked, deadline), then claim the brokered upstream FD
 ///
 /// Capsicum prevents free `connect()` after seal; the brokered FD is
 /// the only upstream path.
@@ -4081,13 +4155,8 @@ async fn open_with_parts(
             reason = refused.reason,
             "McpSessionOpen refused: secret not sealed for this asset"
         );
-        if let Err(e) = state
-            .audit
-            .record_secret_refused(&session_id, &user_id, &asset_id, &refused)
-            .await
-        {
-            error!(session_id = %session_id, error = %e, "refused secret not audited");
-        }
+        let ids = (session_id.as_str(), user_id.as_str(), asset_id.as_str());
+        audit_secret_refused(&state.audit, ids, &refused, false).await;
         let why = match refused.secret {
             vault::SecretKind::Bearer => CREDENTIAL_REFUSED,
             vault::SecretKind::IdentityKey => IDENTITY_NOT_SIGNED,
@@ -4140,6 +4209,57 @@ async fn open_with_parts(
             });
         }
     }
+
+    // The vault opens the secrets before the upstream connection is
+    // claimed: a forged one (this asset's header over another ciphertext)
+    // is refused by the vault, audited, and never reaches the upstream; a
+    // vault that does not answer fails the open within its deadline.
+    let ids = (session_id.as_str(), user_id.as_str(), asset_id.as_str());
+    let bearer = materialise_upstream_bearer(vault.as_ref(), credential_blob, &asset_id).await;
+    let upstream_bearer = match bearer {
+        Ok(b) => b,
+        Err(e) => {
+            report_secret_error(&state.audit, ids, &e, false).await;
+            return Some(Message::McpSessionOpened {
+                request_id,
+                session_id,
+                success: false,
+                error: Some(bearer_refusal(
+                    CREDENTIAL_REFUSED,
+                    CREDENTIAL_NOT_OPENED,
+                    &e,
+                )),
+            });
+        }
+    };
+    // What an upstream may trust is the signed identity: a visit whose
+    // identity cannot be signed with its asset's key is refused.
+    let signer = match identity {
+        Some(_) => {
+            let signed = sign_identity(
+                vault.as_ref(),
+                signing_key,
+                &user_id,
+                &user_name,
+                &session_id,
+                &asset_id,
+            )
+            .await;
+            match signed {
+                Ok(signer) => Some(signer),
+                Err(e) => {
+                    report_secret_error(&state.audit, ids, &e, false).await;
+                    return Some(Message::McpSessionOpened {
+                        request_id,
+                        session_id,
+                        success: false,
+                        error: Some(identity_refusal(IDENTITY_NOT_SIGNED, &e)),
+                    });
+                }
+            }
+        }
+        None => None,
+    };
 
     // Claim brokered upstream TCP (web already issued TcpConnect).
     let Some(pending_map) = pending else {
@@ -4253,55 +4373,9 @@ async fn open_with_parts(
     };
     let upstream_url = format!("https://{authority}/mcp");
     let upstream_stream = Some(Arc::new(upstream_io));
-    let bearer = materialise_upstream_bearer(vault.as_ref(), credential_blob, &asset_id).await;
-    let upstream_bearer = match bearer {
-        Ok(b) => b,
-        Err(e) => {
-            warn!(
-                session_id = %session_id,
-                error = %e,
-                "McpSessionOpen refused: credential VaultDecrypt failed"
-            );
-            return Some(Message::McpSessionOpened {
-                request_id,
-                session_id,
-                success: false,
-                error: Some(format!("Credential decrypt failed: {e}")),
-            });
-        }
-    };
-    // What an upstream may trust is the signed identity: a visit whose
-    // identity cannot be signed with its asset's key is refused.
-    let identity = match identity {
-        Some(who) => {
-            match sign_identity(
-                vault.as_ref(),
-                signing_key,
-                &user_id,
-                &user_name,
-                &session_id,
-                &asset_id,
-            )
-            .await
-            {
-                Ok(signer) => Some(Arc::new(who.signed(signer))),
-                Err(e) => {
-                    warn!(
-                        session_id = %session_id,
-                        error = %e,
-                        "McpSessionOpen refused: identity cannot be signed"
-                    );
-                    return Some(Message::McpSessionOpened {
-                        request_id,
-                        session_id,
-                        success: false,
-                        error: Some(identity_refusal(IDENTITY_NOT_SIGNED, &e)),
-                    });
-                }
-            }
-        }
-        None => None,
-    };
+    let identity = identity
+        .zip(signer)
+        .map(|(who, signer)| Arc::new(who.signed(signer)));
     let api_key_id_opt = if api_key_id.is_empty() {
         None
     } else {
@@ -5000,7 +5074,7 @@ async fn supervisor_control_loop(
 }
 
 /// Admin discover (Phase 2.1): check the bearer is sealed for the asset,
-/// claim brokered FD, VaultDecrypt, run initialize + tools/list — no
+/// VaultDecrypt, claim brokered FD, run initialize + tools/list — no
 /// durable session, no AccessGuard connect rule (diagnostic token already
 /// gated by assets:manage).
 async fn handle_mcp_discover(
@@ -5052,14 +5126,26 @@ async fn handle_mcp_discover(
             reason = refused.reason,
             "McpDiscover refused: secret not sealed for this asset"
         );
-        if let Err(e) = audit
-            .record_discover_secret_refused(&session_id, &user_id, &asset_id, &refused)
-            .await
-        {
-            error!(session_id = %session_id, error = %e, "refused secret not audited");
-        }
+        let ids = (session_id.as_str(), user_id.as_str(), asset_id.as_str());
+        audit_secret_refused(audit, ids, &refused, true).await;
         return fail(identity_refusal(CREDENTIAL_REFUSED, &refused));
     }
+
+    // The vault checks the seal before the upstream is touched: a forged
+    // header over another ciphertext is refused here and audited.
+    let ids = (session_id.as_str(), user_id.as_str(), asset_id.as_str());
+    let bearer = materialise_upstream_bearer(vault.as_ref(), credential_blob, &asset_id).await;
+    let bearer_secret = match bearer {
+        Ok(b) => b,
+        Err(e) => {
+            report_secret_error(audit, ids, &e, true).await;
+            return fail(bearer_refusal(
+                CREDENTIAL_REFUSED,
+                DISCOVER_CREDENTIAL_NOT_OPENED,
+                &e,
+            ));
+        }
+    };
 
     let Some(pending_map) = pending else {
         return fail("FD passing not configured".into());
@@ -5089,11 +5175,6 @@ async fn handle_mcp_discover(
         Err(e) => return fail(e),
     };
 
-    let bearer = materialise_upstream_bearer(vault.as_ref(), credential_blob, &asset_id).await;
-    let bearer_secret = match bearer {
-        Ok(b) => b,
-        Err(e) => return fail(format!("credential decrypt: {e}")),
-    };
     let bearer = bearer_secret.as_deref().map(|b| b.as_str());
 
     let init_body = json!({
