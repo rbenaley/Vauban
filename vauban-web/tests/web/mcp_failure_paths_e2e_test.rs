@@ -26,7 +26,7 @@ use crate::common::{RowHold, TestApp, flash_of, test_db};
 use crate::fixtures::{create_admin_user, create_test_session_with_uuid, unique_name};
 
 /// `state` on a pool whose database cannot be reached.
-fn dead_pool(app: &TestApp) -> AppState {
+pub(crate) fn dead_pool(app: &TestApp) -> AppState {
     let mut state = app.app_state.clone();
     state.db_pool = Pool::builder(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
         "postgresql://nobody:none@127.0.0.1:1/none",
@@ -648,5 +648,47 @@ async fn mcp_a_take_over_whose_reviewer_cannot_be_read_changes_nothing() {
         .await
         .unwrap();
     assert_eq!(claimed, None, "the claim did not move");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Without `assets:manage`, discovery and approval refuse on their own
+/// (frozen sentences) and send the browser back to the asset list; the
+/// catalogue is untouched.
+#[tokio::test]
+#[serial]
+async fn attack_mcp_discover_and_approve_refuse_without_assets_manage_on_their_own() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "bare_perm2").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["echo"], false)).await;
+    let server = bare_catalogue(app.app_state.clone(), &f.admin, false);
+    for (action, sentence) in [
+        (
+            "discover-mcp-tools",
+            "Only administrators can discover MCP tools",
+        ),
+        (
+            "approve-mcp-tools",
+            "Only administrators can approve MCP tools",
+        ),
+    ] {
+        let r = post_form(
+            app,
+            &server,
+            &format!("/assets/manage/{}/{action}", asset.uuid),
+            &[],
+        )
+        .await;
+        assert_eq!(r.status_code().as_u16(), 303, "{}", r.text());
+        assert_eq!(
+            r.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/assets/manage")
+        );
+        assert!(flash_of(&r).contains(sentence), "{action}");
+    }
+    assert_eq!(
+        crate::common::config_of(app, &asset).await,
+        asset.connection_config
+    );
+    let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }

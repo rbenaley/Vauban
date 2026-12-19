@@ -49,7 +49,7 @@ const GOOD_JUSTIFICATION: &str = "gap test: open a visit";
 // ------------------------------------------------------------- fixtures
 
 /// `connection_config` of an MCP asset whose catalogue approves `tools`.
-fn catalogue(tools: &[&str]) -> Value {
+pub(crate) fn catalogue(tools: &[&str]) -> Value {
     let entries: Vec<Value> = tools
         .iter()
         .map(|t| json!({"name": t, "description": format!("{t} tool"), "status": "approved"}))
@@ -85,13 +85,13 @@ async fn insert_asset(
         .unwrap()
 }
 
-async fn mcp_asset(conn: &mut vauban_web::db::DbConnection, tools: &[&str]) -> Asset {
+pub(crate) async fn mcp_asset(conn: &mut vauban_web::db::DbConnection, tools: &[&str]) -> Asset {
     insert_asset(conn, AssetType::Mcp, catalogue(tools)).await
 }
 
 /// A user group holding `user`, an asset group holding `asset`, and an
 /// active MCP rule between them granting `tools`. Returns the rule uuid.
-async fn grant(
+pub(crate) async fn grant(
     conn: &mut vauban_web::db::DbConnection,
     user_id: i32,
     asset: &Asset,
@@ -162,7 +162,7 @@ async fn rows_of(conn: &mut vauban_web::db::DbConnection, user_id: i32) -> i64 {
         .unwrap()
 }
 
-async fn load(conn: &mut vauban_web::db::DbConnection, uuid: Uuid) -> ProxySession {
+pub(crate) async fn load(conn: &mut vauban_web::db::DbConnection, uuid: Uuid) -> ProxySession {
     proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(uuid))
         .first(conn)
@@ -232,18 +232,18 @@ fn assert_connect_refused(resp: &TestResponse, message: &str) {
 /// Fake vauban-proxy-mcp. `open_error: None` accepts every open;
 /// `Some(e)` refuses it with `e`. Every discover fails with
 /// `discover_error`, unless built by [`MockProxy::spawn_listing`].
-struct MockProxy {
+pub(crate) struct MockProxy {
     client: Arc<ProxyMcpClient>,
     log: Arc<Mutex<Vec<Message>>>,
 }
 
 impl MockProxy {
-    fn spawn(open_error: Option<&str>, discover_error: Option<&str>) -> Self {
+    pub(crate) fn spawn(open_error: Option<&str>, discover_error: Option<&str>) -> Self {
         Self::spawn_with(open_error, discover_error, None)
     }
 
     /// A proxy whose discover succeeds with this `tools/list` result.
-    fn spawn_listing(tools_json: &str) -> Self {
+    pub(crate) fn spawn_listing(tools_json: &str) -> Self {
         Self::spawn_with(None, None, Some(tools_json.to_string()))
     }
 
@@ -301,7 +301,7 @@ impl MockProxy {
     /// Everything web wrote to the proxy before this call. The pipe keeps
     /// order: a marker written now is seen after all of it, so a message
     /// that is absent was never sent (no fixed pause).
-    async fn received(&self) -> Vec<Message> {
+    pub(crate) async fn received(&self) -> Vec<Message> {
         let marker = format!("barrier-{}", Uuid::new_v4());
         self.client
             .ack_tool_drift(marker.clone(), String::new(), String::new())
@@ -325,14 +325,14 @@ impl MockProxy {
         }
     }
 
-    fn state(&self, app: &TestApp) -> vauban_web::AppState {
+    pub(crate) fn state(&self, app: &TestApp) -> vauban_web::AppState {
         let mut state = app.app_state.clone();
         state.proxy_mcp = Some(Arc::clone(&self.client));
         state
     }
 }
 
-fn terminates(msgs: &[Message]) -> Vec<(String, String)> {
+pub(crate) fn terminates(msgs: &[Message]) -> Vec<(String, String)> {
     msgs.iter()
         .filter_map(|m| match m {
             Message::McpSessionTerminate {
@@ -343,7 +343,7 @@ fn terminates(msgs: &[Message]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn updates(msgs: &[Message]) -> Vec<(String, Option<Vec<String>>)> {
+pub(crate) fn updates(msgs: &[Message]) -> Vec<(String, Option<Vec<String>>)> {
     msgs.iter()
         .filter_map(|m| match m {
             Message::McpSessionUpdate {
@@ -2115,7 +2115,7 @@ async fn hitl_page_masks_secrets_in_the_plan() {
 /// Access client whose service mints a diagnostic token (the shared test
 /// service is fail-closed on that verb) and answers the rest like the real
 /// one, allowing every RBAC check. Lets a Discover reach the proxy.
-fn access_with_diagnostic_token(database_url: &str) -> Arc<AccessIpcClient> {
+pub(crate) fn access_with_diagnostic_token(database_url: &str) -> Arc<AccessIpcClient> {
     use diesel_async::AsyncPgConnection;
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
     use diesel_async::pooled_connection::deadpool::Pool;
@@ -3086,6 +3086,83 @@ async fn a_plaintext_upstream_secret_is_never_shipped_on_ipc() {
     assert!(
         !format!("{sent:?}").contains("sk-clear"),
         "the plaintext reached the proxy"
+    );
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A Discover whose upstream lists no tool: the admin is told so and the
+/// stored catalogue is left as it was.
+#[tokio::test]
+#[serial]
+async fn discover_of_an_upstream_with_no_tool_says_so() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("gap_d0")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    let (server, _log) = discover_bench(app, &[]);
+    let (_, flash) = discover_and_follow(&server, app, &admin, &asset).await;
+    assert!(
+        flash.contains("Upstream MCP server returned no tools"),
+        "{flash}"
+    );
+    assert_eq!(stored_catalogue(&mut conn, asset.id).await, vec!["echo"]);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Discovery itself refuses an asset that is not MCP, and needs a
+/// supervisor that brokers the upstream TCP: without one, with one that
+/// refuses, or with one that is gone, nothing reaches proxy-mcp.
+#[tokio::test]
+#[serial]
+async fn discovery_needs_an_mcp_asset_and_a_brokered_upstream() {
+    use super::mcp_handler_paths_e2e_test::supervisor;
+    use vauban_web::services::mcp_discover::discover_tools_from_upstream;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("gap_dsup")).await;
+    let admin_uuid = admin.user.uuid.to_string();
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    let ssh = insert_asset(&mut conn, AssetType::Ssh, json!({})).await;
+    let proxy = MockProxy::spawn_listing(r#"{"result":{"tools":[]}}"#);
+    let mut state = proxy.state(app);
+    state.access_client = access_with_diagnostic_token(app.config.database.url.expose_secret());
+
+    let err = discover_tools_from_upstream(&state, &ssh, &admin_uuid)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("only available for MCP assets"),
+        "{err}"
+    );
+    state.supervisor = None;
+    let err = discover_tools_from_upstream(&state, &asset, &admin_uuid)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("requires supervisor TcpConnect"),
+        "{err}"
+    );
+    state.supervisor = Some(supervisor(Some(false)));
+    let err = discover_tools_from_upstream(&state, &asset, &admin_uuid)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("TcpConnect failed for MCP discover"),
+        "{err}"
+    );
+    state.supervisor = Some(supervisor(None));
+    let err = discover_tools_from_upstream(&state, &asset, &admin_uuid)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("MCP discover TcpConnect"), "{err}");
+    assert!(
+        !proxy
+            .received()
+            .await
+            .iter()
+            .any(|m| matches!(m, Message::McpDiscover { .. })),
+        "nothing reached proxy-mcp"
     );
     test_db::cleanup(&mut conn).await;
 }

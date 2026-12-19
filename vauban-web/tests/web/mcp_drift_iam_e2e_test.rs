@@ -998,3 +998,339 @@ async fn a_drift_sanction_the_database_refuses_is_corrected() {
     assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
     test_db::cleanup(&mut conn).await;
 }
+
+/// A second rule of the fixture's user group on the fixture's asset
+/// (through a second asset group), listing `plan` as require-plan tools,
+/// with drift IAM `iam`.
+async fn second_rule(
+    conn: &mut diesel_async::AsyncPgConnection,
+    fx: &DriftFixture,
+    plan: Option<&[&str]>,
+    iam: &str,
+) {
+    let ag = create_test_asset_group(conn, &unique_name("drift-ag2")).await;
+    let ag_id: i32 = asset_groups::table
+        .filter(asset_groups::uuid.eq(ag))
+        .select(asset_groups::id)
+        .first(conn)
+        .await
+        .unwrap();
+    diesel::insert_into(asset_asset_groups::table)
+        .values(&NewAssetAssetGroup {
+            asset_id: fx.asset_id,
+            asset_group_id: ag_id,
+        })
+        .execute(conn)
+        .await
+        .unwrap();
+    diesel::insert_into(access_rules::table)
+        .values(&NewAccessRule {
+            uuid: Uuid::new_v4(),
+            name: unique_name("drift-rule2"),
+            description: None,
+            user_group_id: fx.ug_id,
+            asset_group_id: ag_id,
+            allowed_protocols: vec![Some("mcp".into())],
+            valid_from: None,
+            valid_until: None,
+            require_mfa: false,
+            require_approval: false,
+            max_session_duration: None,
+            is_active: true,
+            priority: 0,
+            created_by_id: None,
+            mcp_allowed_tools: Some(vec![Some("purge_tasks".into())]),
+            mcp_hitl_tools: None,
+            mcp_require_plan_tools: plan.map(|p| p.iter().map(|t| Some(t.to_string())).collect()),
+            mcp_drift_iam: iam.into(),
+        })
+        .execute(conn)
+        .await
+        .unwrap();
+}
+
+async fn drift_tool(
+    state: &vauban_web::AppState,
+    fx: &DriftFixture,
+    visit: Uuid,
+    tool: &str,
+) -> Result<(), String> {
+    vauban_web::services::mcp_drift::apply_mandate_drift(
+        state,
+        &visit.to_string(),
+        tool,
+        "binding",
+        "M-iam",
+        &fx.subject.user.uuid.to_string(),
+    )
+    .await
+}
+
+/// Two rules of one group grant the asset, one with a harsher drift IAM:
+/// the harsher one is applied, whether the drifting tool is a require-plan
+/// tool of both rules or of none (then every granting rule counts). Here
+/// it is `revoke_opener_key` on a visit opened without a key: the visit is
+/// cut, the membership kept, and the missing key logged.
+#[tokio::test]
+#[serial]
+async fn a_drift_applies_the_harshest_iam_of_the_rules_that_grant_the_asset() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    second_rule(&mut conn, &fx, Some(&["purge_tasks"]), "revoke_opener_key").await;
+    let state = app.app_state.clone();
+    let (logs, _guard) = super::mcp_recheck_paths_e2e_test::capture();
+
+    for tool in ["purge_tasks", "not_a_plan_tool"] {
+        let (_, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+        drift_tool(&state, &fx, visit, tool).await.unwrap();
+        assert_eq!(
+            session_reason(&mut conn, visit).await,
+            ("terminated".into(), Some("mandate_drift".into())),
+            "{tool}"
+        );
+        assert!(
+            member_of(&mut conn, fx.subject.user.id, fx.ug_id).await,
+            "{tool}: the key revoke removes no group"
+        );
+    }
+    assert_eq!(
+        logs.text()
+            .matches("revoke_opener_key without metadata.api_key_id")
+            .count(),
+        2
+    );
+    // A key id that is not a UUID revokes nothing either: cut and logged.
+    let (_, visit) = drift_visit(
+        &mut conn,
+        &fx,
+        "active",
+        serde_json::json!({"api_key_id": "not-a-uuid"}),
+    )
+    .await;
+    drift_tool(&state, &fx, visit, "purge_tasks").await.unwrap();
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+    assert!(
+        logs.text()
+            .contains("revoke_opener_key: invalid api_key_id")
+    );
+    test_db::cleanup(&mut conn).await;
+}
+
+/// No rule grants the visit any more (the rule is off, then the user is in
+/// no group at all): a drift still cuts the visit and removes no group.
+#[tokio::test]
+#[serial]
+async fn a_drift_on_a_visit_no_rule_grants_cuts_it_and_removes_no_group() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    diesel::update(access_rules::table.filter(access_rules::uuid.eq(fx.rule_uuid)))
+        .set(access_rules::is_active.eq(false))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (_, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    drift_tool(&state, &fx, visit, "purge_tasks").await.unwrap();
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+    assert!(member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+
+    diesel::delete(user_groups::table.filter(user_groups::user_id.eq(fx.subject.user.id)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (_, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    drift_tool(&state, &fx, visit, "purge_tasks").await.unwrap();
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+    assert!(
+        lines_of(&log, shared::messages::AuditEventType::GroupMemberRemoved).is_empty(),
+        "no group removal was announced"
+    );
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A visit stamped with the group it came from (a group removal ran
+/// before): the drift suspends that group, per that group's rules.
+#[tokio::test]
+#[serial]
+async fn a_drift_on_a_stamped_visit_suspends_the_group_it_came_from() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let (id, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+        .set(proxy_sessions::decision_source_group_id.eq(Some(fx.ug_id)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drift_tool(&app.app_state, &fx, visit, "purge_tasks")
+        .await
+        .unwrap();
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+    assert!(!member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The drift's cut fails in the database (no group to remove: IAM
+/// `terminate`): nothing more runs, no mail is queued, and the announced
+/// decision is corrected (`database_error`).
+#[tokio::test]
+#[serial]
+async fn a_drift_whose_cut_the_database_refuses_queues_no_mail() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "terminate").await;
+    let mut state = enabled_mailer_state(app);
+    let log = crate::common::fake_audit(&mut state, true);
+    let (id, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+
+    let mut hold = crate::common::RowHold::take(app, "proxy_sessions", id).await;
+    let drift = drift_tool(&state, &fx, visit, "purge_tasks");
+    let other = async {
+        hold.cancel_waiter("UPDATE \"proxy_sessions\"").await;
+        hold.commit().await;
+    };
+    let (got, ()) = tokio::join!(drift, other);
+    got.unwrap();
+
+    assert_eq!(session_reason(&mut conn, visit).await.0, "active");
+    let decisions = lines_of(&log, shared::messages::AuditEventType::McpAccessDecision);
+    let correction = decisions.last().expect("a correcting line");
+    assert_eq!(correction["event"], "mcp_access_decision_not_applied");
+    assert_eq!(correction["not_applied"], "database_error");
+    let mails: i64 = email_outbox::table
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(mails, 0, "no mail for a drift that did not cut");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The subject's stored address would inject a mail header: the mailer
+/// refuses that mail (the approvers' mails still go), the visit is still
+/// cut, and the refused mail is logged.
+#[tokio::test]
+#[serial]
+async fn a_drift_whose_mail_cannot_be_queued_still_cuts_and_logs() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "terminate").await;
+    diesel::update(users::table.filter(users::id.eq(fx.subject.user.id)))
+        .set(users::email.eq("drift@test.vauban.io\r\nBcc: x@evil.test"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let state = enabled_mailer_state(app);
+    let (logs, _guard) = super::mcp_recheck_paths_e2e_test::capture();
+    let (_, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    drift_tool(&state, &fx, visit, "purge_tasks").await.unwrap();
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+    assert!(
+        logs.text()
+            .contains("Failed to queue mcp.mandate_drift emails"),
+        "{}",
+        logs.text()
+    );
+    let to_approvers: i64 = email_outbox::table
+        .filter(email_outbox::recipient.eq(&fx.admin.user.email))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(to_approvers, 1, "the approvers are still mailed");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The account is already soft-deleted when its drift asks for the
+/// account's deletion: it is not deleted twice (its name keeps one
+/// suffix), the announced deletion is corrected (`not_deletable`), and the
+/// visit is cut.
+#[tokio::test]
+#[serial]
+async fn a_drift_never_deletes_an_account_twice() {
+    use shared::messages::AuditEventType;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "soft_delete_user").await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    diesel::update(users::table.filter(users::id.eq(fx.subject.user.id)))
+        .set((users::is_deleted.eq(true), users::is_active.eq(false)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (_, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    drift_tool(&state, &fx, visit, "purge_tasks").await.unwrap();
+
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+    let name: String = users::table
+        .filter(users::id.eq(fx.subject.user.id))
+        .select(users::username)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(name, fx.subject.user.username, "not renamed a second time");
+    let lines = lines_of(&log, AuditEventType::UserDeleted);
+    let correction = lines.last().expect("a correcting line");
+    assert_eq!(
+        correction["action"],
+        "mandate_drift_soft_delete_not_applied"
+    );
+    assert_eq!(correction["reason"], "not_deletable");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The drift notify as proxy-mcp sends it, over the IPC link: the visit is
+/// cut (`mandate_drift`). A notify for a visit web does not know is
+/// refused by the drift service, and the link logs it.
+#[tokio::test]
+#[serial]
+async fn a_drift_notify_over_the_proxy_link_cuts_the_visit() {
+    use shared::messages::Message;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "terminate").await;
+    let (logs, _guard) = super::mcp_recheck_paths_e2e_test::capture();
+    let (web_side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+    let client =
+        vauban_web::ipc::ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+    std::mem::forget(web_side);
+    let pump = std::sync::Arc::clone(&client);
+    tokio::spawn(async move { pump.process_incoming().await });
+    let mut state = app.app_state.clone();
+    state.proxy_mcp = Some(std::sync::Arc::clone(&client));
+    client.set_runtime(state);
+
+    let (_, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    let notify = |session_id: String| Message::McpMandateDriftNotify {
+        session_id,
+        tool: "purge_tasks".into(),
+        reason: "binding".into(),
+        mandate_id: "M-ipc".into(),
+        sealed_digest: String::new(),
+        requester_user_id: fx.subject.user.uuid.to_string(),
+    };
+    peer.send(&notify(Uuid::new_v4().to_string())).unwrap();
+    super::mcp_recheck_paths_e2e_test::logged(&logs, "failed to apply MCP mandate drift").await;
+    peer.send(&notify(visit.to_string())).unwrap();
+    let mut got = (String::new(), None);
+    for _ in 0..500 {
+        got = session_reason(&mut conn, visit).await;
+        if got.0 == "terminated" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(got, ("terminated".into(), Some("mandate_drift".into())));
+    test_db::cleanup(&mut conn).await;
+}

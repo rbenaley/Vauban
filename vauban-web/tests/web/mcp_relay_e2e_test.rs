@@ -1160,3 +1160,112 @@ async fn every_slot_taken_is_answered_relay_busy() {
     assert_eq!(std::str::from_utf8(&body).unwrap(), RELAY_BUSY_BODY);
     held.abort();
 }
+
+/// The handler itself refuses a body over 1 MiB, even when a router in
+/// front of it lets one through.
+#[tokio::test]
+async fn relay_refuses_an_oversize_body_on_its_own() {
+    use axum::extract::State;
+    use vauban_web::handlers::mcp_relay::relay_mcp;
+    use vauban_web::middleware::client_addr::ClientAddr;
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    let leaf = attach_leaf(&mut state);
+    let relays = Arc::clone(&leaf.relays);
+    spawn_leaf(leaf);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("authorization", "Bearer vbw_ticket".parse().unwrap());
+    let response = relay_mcp(
+        State(state),
+        ClientAddr("127.0.0.1:4000".parse().unwrap()),
+        headers,
+        axum::body::Bytes::from(vec![b'a'; 1_048_577]),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*relays.lock().unwrap(), 0);
+}
+
+/// With proxy-mcp gone, or its data pipe not yet attached, a POST is
+/// answered 503 and nothing is relayed.
+#[tokio::test]
+async fn relay_without_proxy_mcp_or_its_data_pipe_is_503() {
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    state.rate_limiter = RateLimiter::in_memory();
+    state.proxy_mcp = None;
+    let router = mcp_bare_router(&state).with_state(state.clone());
+    let response = router
+        .oneshot(post(b"{}", "Bearer vbw_ticket", None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let (ctrl_web, ctrl_peer) = IpcChannel::pair().unwrap();
+    let proxy = ProxyMcpClient::new(ctrl_web.read_fd(), ctrl_web.write_fd()).unwrap();
+    std::mem::forget(ctrl_web);
+    std::mem::forget(ctrl_peer);
+    state.proxy_mcp = Some(proxy);
+    let router = mcp_bare_router(&state).with_state(state);
+    let response = router
+        .oneshot(post(b"{}", "Bearer vbw_ticket", None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// The `Mcp-Session-Id` the leaf chose reaches the client; one it could
+/// not put in a header is dropped.
+#[tokio::test]
+async fn relay_hands_back_the_session_id_the_leaf_chose() {
+    for (sid, expected) in [("sess-1", Some("sess-1")), ("bad\nid", None)] {
+        let app = TestApp::spawn().await;
+        let mut state = app.app_state.clone();
+        let leaf = attach_leaf(&mut state);
+        let peer = leaf.peer;
+        let sid = sid.to_string();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while std::time::Instant::now() < deadline {
+                match peer.try_recv() {
+                    Ok(Message::McpRelayBody {
+                        relay_id,
+                        last: true,
+                        ..
+                    }) => {
+                        let _ = peer.send(&Message::McpRelayResponse {
+                            relay_id,
+                            status: 200,
+                            content_type: "application/json".into(),
+                            mcp_session_id: Some(sid.clone()),
+                            body_len: 2,
+                        });
+                        let _ = peer.send(&Message::McpRelayBody {
+                            relay_id,
+                            seq: 0,
+                            last: true,
+                            data: b"{}".to_vec(),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) if would_block(&e) => std::thread::sleep(Duration::from_millis(2)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let router = mcp_bare_router(&state).with_state(state);
+        let response = router
+            .oneshot(post(b"{}", "Bearer vbw_ticket", None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok()),
+            expected
+        );
+    }
+}
