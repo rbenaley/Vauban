@@ -7,5 +7,5 @@
 pub mod detail;
 pub mod list;
 
-pub use detail::{ManageAssetDetail, ManageAssetDetailTemplate};
+pub use detail::{ManageAssetDetail, ManageAssetDetailTemplate, SqlRouteView};
 pub use list::{ManageAssetItem, ManageAssetListTemplate};

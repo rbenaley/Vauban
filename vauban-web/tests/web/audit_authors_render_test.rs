@@ -106,6 +106,7 @@ fn make_manage_detail(
             rdp_server_cert_fingerprint: None,
             rdp_server_cert_mismatch: false,
             mcp_tunnel_spki: None,
+            sql_route: None,
         },
     }
 }

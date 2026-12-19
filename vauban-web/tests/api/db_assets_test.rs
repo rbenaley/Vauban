@@ -122,6 +122,7 @@ async fn sql_assets_are_created_by_each_of_the_three_routes() {
     assert_eq!(body["db_tls_server_name"], "db01.contoso.com");
     assert_eq!(body["db_route_revision"], 1);
     assert_eq!(body["ssh_gateway_asset_id"], Value::Null);
+    assert_eq!(body["db_gateway_asset_uuid"], Value::Null);
     assert_eq!(body["connection_username"], "app");
 
     // ssh_tls, MySQL: through the gateway, anchors and database kept.
@@ -143,6 +144,8 @@ async fn sql_assets_are_created_by_each_of_the_three_routes() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["port"], 3306);
     assert_eq!(body["ssh_gateway_asset_id"], gateway_id);
+    // The answer names the gateway the way a request does.
+    assert_eq!(body["db_gateway_asset_uuid"], gateway_uuid);
     assert_eq!(body["db_tls_server_name"], "db.contoso.com");
     assert_eq!(body["connection_config"]["db_tls_ca_pem"], CA.trim());
     assert_eq!(
@@ -167,6 +170,8 @@ async fn sql_assets_are_created_by_each_of_the_three_routes() {
     assert_eq!(body["db_route_mode"], "ssh_loopback");
     assert_eq!(body["db_tls_server_name"], Value::Null);
     assert_eq!(body["ssh_gateway_asset_id"], gateway_id);
+    // The answer names the gateway the way a request does.
+    assert_eq!(body["db_gateway_asset_uuid"], gateway_uuid);
 
     test_db::cleanup(&mut conn).await;
 }
@@ -448,12 +453,15 @@ async fn route_revision_moves_with_routing_and_trust_only() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(revision(&body), 9);
     assert_eq!(body["ssh_gateway_asset_id"], gateway_id);
+    // The answer names the gateway the way a request does.
+    assert_eq!(body["db_gateway_asset_uuid"], gateway_uuid);
     let (status, body) = api
         .update(&uuid, json!({"db_route_mode": "direct_tls"}))
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(revision(&body), 10);
     assert_eq!(body["ssh_gateway_asset_id"], Value::Null);
+    assert_eq!(body["db_gateway_asset_uuid"], Value::Null);
 
     // A refused update writes nothing and moves nothing.
     let (status, _) = api.update(&uuid, json!({"db_route_mode": "tcp"})).await;
@@ -524,4 +532,128 @@ async fn moving_a_gateway_moves_the_revision_of_what_is_behind_it() {
     assert_eq!(revisions, vec![Some(2), Some(2), Some(1), Some(1)]);
 
     test_db::cleanup(&mut conn).await;
+}
+
+/// The host key of a gateway is what a SQL connection through it
+/// trusts. Pinning another key moves the revision of the SQL assets
+/// behind that gateway, in the same transaction as the pin; pinning
+/// the same key again, or a pin refused because it changed meanwhile,
+/// moves nothing.
+#[tokio::test]
+#[serial]
+async fn a_new_gateway_host_key_moves_the_revision_of_what_is_behind_it() {
+    use vauban_web::models::asset::ConfigPatch;
+    use vauban_web::schema::assets;
+    use vauban_web::services::db_route::pin_host_key;
+
+    const NEW_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnotherKeyForTheGatewayTests";
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let api = api(app, &mut conn).await;
+    let (gateway_id, gateway_uuid) = gateway(&mut conn, "db-gwk").await;
+    let (_other_id, other_uuid) = gateway(&mut conn, "db-gwk-other").await;
+    let behind = |name: String, gw: &str| {
+        with(
+            postgres(&name),
+            json!({"db_route_mode": "ssh_tls", "db_gateway_asset_uuid": gw}),
+        )
+    };
+    let (_, a) = api
+        .create(behind(unique_name("pgk-a"), &gateway_uuid))
+        .await;
+    let (_, b) = api.create(behind(unique_name("pgk-b"), &other_uuid)).await;
+    let (_, c) = api.create(postgres(&unique_name("pgk-c"))).await;
+    let uuids: Vec<uuid::Uuid> = [&a, &b, &c]
+        .iter()
+        .map(|body| uuid::Uuid::parse_str(body["uuid"].as_str().expect("uuid")).expect("uuid"))
+        .collect();
+    let gateway_uuid = uuid::Uuid::parse_str(&gateway_uuid).expect("uuid");
+    let pin = |key: &'static str, expecting: &'static str| {
+        ConfigPatch::new()
+            .set("ssh_host_key", key.to_string())
+            .remove("ssh_host_key_mismatch")
+            .expecting("ssh_host_key", Some(expecting))
+    };
+
+    let mut seen = Vec::new();
+    for (label, patch, key_changes, pinned) in [
+        // The same key again: stored, nothing moves.
+        ("same key", pin(HOST_KEY, HOST_KEY), false, 1),
+        // A pin made on a key that is no longer the stored one:
+        // refused, and nothing moves even though the key would change.
+        (
+            "stale decision",
+            pin(NEW_KEY, "ssh-ed25519 AAAAstale"),
+            true,
+            0,
+        ),
+        // The administrator accepts another key: what is behind moves.
+        ("new key", pin(NEW_KEY, HOST_KEY), true, 1),
+    ] {
+        let done = pin_host_key(&mut conn, gateway_uuid, gateway_id, &patch, key_changes)
+            .await
+            .expect("pin");
+        assert_eq!(done, pinned, "{label}");
+        let mut revisions = Vec::new();
+        for uuid in &uuids {
+            let r: Option<i32> = assets::table
+                .filter(assets::uuid.eq(uuid))
+                .select(assets::db_route_revision)
+                .first(&mut conn)
+                .await
+                .expect("row");
+            revisions.push(r);
+        }
+        seen.push((label, revisions));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            ("same key", vec![Some(1), Some(1), Some(1)]),
+            ("stale decision", vec![Some(1), Some(1), Some(1)]),
+            // Behind this gateway only; the other gateway's asset and
+            // the direct one keep their revision.
+            ("new key", vec![Some(2), Some(1), Some(1)]),
+        ]
+    );
+    let stored: serde_json::Value = assets::table
+        .filter(assets::id.eq(gateway_id))
+        .select(assets::connection_config)
+        .first(&mut conn)
+        .await
+        .expect("gateway");
+    assert_eq!(stored["ssh_host_key"], NEW_KEY);
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Both places that store a fetched host key go through the function
+/// that re-versions the SQL assets behind a gateway: neither writes
+/// the pin on its own.
+#[test]
+fn both_host_key_approvals_reversion_the_dependents() {
+    for (name, source) in [
+        ("web", include_str!("../../src/handlers/web/ssh.rs")),
+        (
+            "api",
+            include_str!("../../src/handlers/api/manage_assets.rs"),
+        ),
+    ] {
+        let pins: Vec<&str> = source
+            .split(".set(\"ssh_host_key\", host_key.clone())")
+            .skip(1)
+            .collect();
+        assert_eq!(pins.len(), 1, "{name}: one place stores a fetched key");
+        let after = &pins[0][..pins[0].len().min(1200)];
+        assert!(
+            after.contains("crate::services::db_route::pin_host_key("),
+            "{name}: the pin goes through pin_host_key"
+        );
+        assert!(
+            !after.contains("patch_connection_config("),
+            "{name}: the pin is not written on its own"
+        );
+        assert!(after.contains("key_changes"), "{name}");
+    }
 }

@@ -1277,6 +1277,11 @@ pub struct AssetDetail {
     pub db_route_mode: Option<String>,
     /// SQL assets on an SSH route: internal id of the gateway asset.
     pub ssh_gateway_asset_id: Option<i32>,
+    /// SQL assets on an SSH route: UUID of the gateway asset, the
+    /// value `db_gateway_asset_uuid` takes on a create or an update.
+    /// Filled by the handler, which reads the gateway; `None` from the
+    /// plain conversion.
+    pub db_gateway_asset_uuid: Option<Uuid>,
     /// SQL assets under TLS: the name the certificate must carry.
     pub db_tls_server_name: Option<String>,
     /// SQL assets only: revision of the route.
@@ -1315,6 +1320,7 @@ impl From<Asset> for AssetDetail {
             connection_username: asset.connection_username,
             db_route_mode: asset.db_route_mode,
             ssh_gateway_asset_id: asset.ssh_gateway_asset_id,
+            db_gateway_asset_uuid: None,
             db_tls_server_name: asset.db_tls_server_name,
             db_route_revision: asset.db_route_revision,
         }

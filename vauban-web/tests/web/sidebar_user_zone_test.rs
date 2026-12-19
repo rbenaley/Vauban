@@ -156,6 +156,7 @@ fn render_with(sidebar: SidebarContentTemplate) -> String {
             rdp_server_cert_fingerprint: None,
             rdp_server_cert_mismatch: false,
             mcp_tunnel_spki: None,
+            sql_route: None,
         },
     };
     template.render().expect("template renders")

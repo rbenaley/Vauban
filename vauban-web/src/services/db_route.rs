@@ -430,6 +430,80 @@ pub async fn bump_dependents_of_gateway(
     .await
 }
 
+/// The gateway of a SQL asset, as the pages and the API show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayView {
+    pub uuid: Uuid,
+    pub name: String,
+    /// Why the gateway cannot carry a connection now, as a sentence;
+    /// `None` when it can.
+    pub problem: Option<&'static str>,
+}
+
+/// Read the gateway of a SQL asset for display. `None` when the asset
+/// names none, or names a row that is gone.
+pub async fn gateway_view(
+    conn: &mut diesel_async::AsyncPgConnection,
+    gateway_id: Option<i32>,
+) -> Option<GatewayView> {
+    let asset: Asset = assets::table
+        .filter(assets::id.eq(gateway_id?))
+        .select(Asset::as_select())
+        .first(conn)
+        .await
+        .ok()?;
+    let problem = match GatewayState::of(&asset).usable() {
+        Ok(_) => None,
+        Err(DbRouteRefusal::GatewayUnknown) => Some("This gateway asset was deleted."),
+        Err(DbRouteRefusal::GatewayNotSsh) => Some("This asset is not an SSH asset."),
+        Err(DbRouteRefusal::GatewayWithoutHostKey) => {
+            Some("No SSH host key is approved for this gateway.")
+        }
+        Err(DbRouteRefusal::GatewayHostKeyMismatch) => {
+            Some("The SSH host key of this gateway no longer matches the approved one.")
+        }
+        Err(_) => Some("This gateway cannot be used."),
+    };
+    Some(GatewayView {
+        uuid: asset.uuid,
+        name: asset.name,
+        problem,
+    })
+}
+
+/// Pin the host key of an SSH asset, and move the route revision of
+/// the SQL assets behind it when the key changes, in one transaction.
+///
+/// The host key of a gateway is what a SQL connection through it
+/// trusts. A mandate or a tunnel issued under the earlier key must not
+/// go on under the new one: it was issued for another answer to "who
+/// is at the other end". With the revision moved, they open nothing
+/// and the user asks for a new mandate.
+///
+/// Returns what [`crate::models::asset::patch_connection_config`]
+/// returns: `0` when the pin is no longer the one the decision was
+/// made on, and then nothing moves.
+pub async fn pin_host_key(
+    conn: &mut diesel_async::AsyncPgConnection,
+    asset_uuid: Uuid,
+    asset_id: i32,
+    patch: &crate::models::asset::ConfigPatch,
+    key_changes: bool,
+) -> Result<usize, diesel::result::Error> {
+    use diesel_async::AsyncConnection;
+    conn.transaction::<usize, diesel::result::Error, _>(|conn| {
+        Box::pin(async move {
+            let pinned =
+                crate::models::asset::patch_connection_config(conn, asset_uuid, patch).await?;
+            if pinned == 1 && key_changes {
+                bump_dependents_of_gateway(conn, asset_id).await?;
+            }
+            Ok(pinned)
+        })
+    })
+    .await
+}
+
 /// Write the anchors and the initial database into a
 /// `connection_config` object, and remove the ones the route does not
 /// carry: a key left behind would be an anchor nobody chose.

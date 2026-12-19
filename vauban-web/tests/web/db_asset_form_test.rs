@@ -477,3 +477,98 @@ async fn attack_gateway_in_use_cannot_be_deleted() {
 
     test_db::cleanup(&mut conn).await;
 }
+
+/// The detail page of a SQL asset says how it is reached and what is
+/// trusted on the way, and says so when the gateway stops being
+/// usable. It shows that a trust anchor is set, never its value, and
+/// nothing of the credential.
+#[tokio::test]
+#[serial]
+async fn detail_page_shows_the_route_and_the_state_of_its_gateway() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let admin = admin(app, &mut conn).await;
+    let gw = gateway(&mut conn, "db-detail-gw").await;
+    let gw_uuid = gw.uuid.to_string();
+    let pin = "ab".repeat(32);
+
+    // A direct route with the public roots.
+    let direct_name = unique_name("pg-detail-direct");
+    let (status, location) = admin
+        .post(app, "/assets/manage/new", &direct(&direct_name))
+        .await;
+    assert_eq!(status, 303, "{location}");
+    let asset = by_name(&mut conn, &direct_name).await.expect("created");
+    let html = admin
+        .get(app, &format!("/assets/manage/{}", asset.uuid))
+        .await;
+    assert!(html.contains("data-testid=\"sql-route\""));
+    assert!(html.contains("Direct, verified TLS"));
+    assert!(html.contains("db01.contoso.com"));
+    assert!(html.contains("Public roots of the appliance"));
+    assert!(!html.contains("SSH gateway</dt>"));
+    assert!(html.contains("Route revision"));
+    assert!(html.contains("share its SQL role"));
+    assert!(!html.contains("role-secret"));
+    assert!(!html.contains("data-testid=\"sql-route-problem\""));
+
+    // Through a gateway, with a CA bundle and a pin.
+    let name = unique_name("my-detail-gw");
+    let (status, location) = admin
+        .post(
+            app,
+            "/assets/manage/new",
+            &[
+                ("name", &name),
+                ("hostname", "10.0.0.5"),
+                ("port", "3306"),
+                ("asset_type", "mysql"),
+                ("status", "online"),
+                ("ssh_username", "app"),
+                ("ssh_password", "role-secret"),
+                ("db_route_mode", "ssh_tls"),
+                ("db_gateway_asset_uuid", &gw_uuid),
+                ("db_tls_server_name", "db.contoso.com"),
+                ("db_tls_ca_pem", CA),
+                ("db_tls_cert_pin", &pin),
+                ("db_database", "appdb"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 303, "{location}");
+    let asset = by_name(&mut conn, &name).await.expect("created");
+    let page = format!("/assets/manage/{}", asset.uuid);
+    let html = admin.get(app, &page).await;
+    assert!(html.contains("Through an SSH gateway, verified TLS"));
+    assert!(html.contains(&format!("href=\"/assets/manage/{gw_uuid}\"")));
+    assert!(html.contains(&gw.name));
+    assert!(html.contains("host key approved"));
+    assert!(html.contains("CA bundle of this asset, and a pinned certificate"));
+    assert!(html.contains("appdb"));
+    // That an anchor is set, never what it is.
+    assert!(!html.contains(&pin));
+    assert!(!html.contains("BEGIN CERTIFICATE"));
+    assert!(!html.contains("role-secret"));
+    assert!(!html.contains("data-testid=\"sql-gateway-problem\""));
+
+    // The gateway's key no longer matches: the page says so.
+    diesel::update(assets::table.filter(assets::id.eq(gw.id)))
+        .set(assets::connection_config.eq(json!({
+            "ssh_host_key": HOST_KEY,
+            "ssh_host_key_mismatch": true,
+        })))
+        .execute(&mut conn)
+        .await
+        .expect("flag");
+    let html = admin.get(app, &page).await;
+    assert!(html.contains("data-testid=\"sql-gateway-problem\""));
+    assert!(html.contains("no longer matches the approved one"));
+    assert!(!html.contains("host key approved"));
+
+    // An SSH asset has no such card.
+    let html = admin.get(app, &format!("/assets/manage/{gw_uuid}")).await;
+    assert!(!html.contains("data-testid=\"sql-route\""));
+
+    test_db::cleanup(&mut conn).await;
+}

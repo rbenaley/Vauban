@@ -1087,6 +1087,52 @@ pub async fn asset_search(
 }
 
 /// The hop-2 tunnel pin is one per appliance; only MCP assets show it.
+/// What the detail page says about the route of a SQL asset. `None`
+/// for an asset that is not one. A helper of the detail handler, which
+/// holds the permission gate: not a handler, and not public.
+async fn sql_route_view(
+    conn: &mut diesel_async::AsyncPgConnection,
+    asset: &crate::models::asset::Asset,
+) -> Option<crate::templates::assets::manage::SqlRouteView> {
+    use shared::db_mandate::{CONFIG_DATABASE, CONFIG_TLS_CA_PEM, CONFIG_TLS_CERT_PIN};
+    use shared::messages::DbRouteMode;
+
+    let stored = crate::services::db_route::stored(asset)?;
+    let set = |key: &str| {
+        asset
+            .connection_config
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let mode = asset.db_route_mode.as_deref().unwrap_or_default();
+    let parsed = DbRouteMode::parse(mode);
+    let mode_label = match parsed {
+        Some(DbRouteMode::DirectTls) => "Direct, verified TLS".to_string(),
+        Some(DbRouteMode::SshTls) => "Through an SSH gateway, verified TLS".to_string(),
+        Some(DbRouteMode::SshLoopback) => {
+            "Through an SSH gateway to its own loopback, no SQL TLS".to_string()
+        }
+        None => mode.to_string(),
+    };
+    let gateway = crate::services::db_route::gateway_view(conn, asset.ssh_gateway_asset_id).await;
+    let uses_gateway = parsed.is_some_and(DbRouteMode::uses_gateway);
+    Some(crate::templates::assets::manage::SqlRouteView {
+        mode_label,
+        gateway_missing: uses_gateway && gateway.is_none(),
+        gateway,
+        tls_server_name: asset.db_tls_server_name.clone(),
+        has_ca_bundle: set(CONFIG_TLS_CA_PEM).is_some(),
+        has_cert_pin: set(CONFIG_TLS_CERT_PIN).is_some(),
+        sql_role: asset.connection_username.clone(),
+        database: set(CONFIG_DATABASE),
+        revision: asset.db_route_revision,
+        problem: stored.err().map(|e| e.to_string()),
+    })
+}
+
 pub fn mcp_tunnel_spki_for(asset_type: &AssetType, pin: Option<String>) -> Option<String> {
     if matches!(asset_type, AssetType::Mcp) {
         pin
@@ -1203,6 +1249,8 @@ pub async fn asset_detail(
         state.supervisor.as_ref().and_then(|s| s.tunnel_spki()),
     );
 
+    let sql_route = sql_route_view(&mut conn, &asset_model).await;
+
     let group_rows: Vec<(String, ::uuid::Uuid)> = aag::asset_asset_groups
         .inner_join(ag::asset_groups.on(aag::asset_group_id.eq(ag::id)))
         .filter(aag::asset_id.eq(asset_model.id))
@@ -1265,6 +1313,7 @@ pub async fn asset_detail(
         rdp_server_cert_fingerprint,
         rdp_server_cert_mismatch,
         mcp_tunnel_spki,
+        sql_route,
     };
 
     let flash_messages: Vec<crate::templates::base::FlashMessage> = incoming_flash

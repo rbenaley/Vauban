@@ -87,7 +87,7 @@ pub async fn get_asset(
         return Err(AppError::NotFound("Asset not found".to_string()));
     }
 
-    Ok(Json(AssetDetail::from(asset)))
+    Ok(Json(detail_of(&mut conn, asset).await))
 }
 
 /// Create asset handler (admin zone).
@@ -309,7 +309,7 @@ pub async fn create_asset(
         .user(user.uuid.clone()),
     );
 
-    Ok(Json(AssetDetail::from(asset)))
+    Ok(Json(detail_of(&mut conn, asset).await))
 }
 
 /// Update asset handler (admin zone).
@@ -693,9 +693,9 @@ pub async fn update_asset(
             .parse()
             .expect("UUID format produces valid header value");
         response_headers.insert("HX-Redirect", redirect_value);
-        (response_headers, Json(AssetDetail::from(asset))).into_response()
+        (response_headers, Json(detail_of(&mut conn, asset).await)).into_response()
     } else {
-        Json(AssetDetail::from(asset)).into_response()
+        Json(detail_of(&mut conn, asset).await).into_response()
     }
 }
 
@@ -1011,7 +1011,13 @@ pub async fn fetch_ssh_host_key_api(
         .remove("ssh_host_key_mismatch")
         .expecting("ssh_host_key", stored_host_key.as_deref())
         .stamped_by(actor_id);
-    if crate::models::asset::patch_connection_config(&mut conn, asset_uuid, &patch).await? != 1 {
+    // When the key changes, the SQL assets that use this asset as
+    // their gateway are re-versioned in the same transaction.
+    let key_changes = stored_host_key.as_deref() != Some(host_key.as_str());
+    if crate::services::db_route::pin_host_key(&mut conn, asset_uuid, asset.id, &patch, key_changes)
+        .await?
+        != 1
+    {
         return Err(AppError::Conflict(
             crate::models::asset::PIN_CHANGED_MESSAGE.to_string(),
         ));
@@ -1022,6 +1028,15 @@ pub async fn fetch_ssh_host_key_api(
         "host_key": host_key,
         "fingerprint": fingerprint,
     })))
+}
+
+/// The detail of an asset, with the UUID of its SQL gateway when it
+/// has one: the conversion alone knows the internal id only.
+async fn detail_of(conn: &mut diesel_async::AsyncPgConnection, asset: Asset) -> AssetDetail {
+    let gateway = crate::services::db_route::gateway_view(conn, asset.ssh_gateway_asset_id).await;
+    let mut detail = AssetDetail::from(asset);
+    detail.db_gateway_asset_uuid = gateway.map(|g| g.uuid);
+    detail
 }
 
 /// Get the SSH host key verification status for an asset (admin zone).
