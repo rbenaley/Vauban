@@ -2422,13 +2422,21 @@ async fn battle_calls_racing_the_cap_never_run_unrecorded() {
     for i in 0..48 {
         let (state, token) = (e.state.clone(), e.token.clone());
         joins.push(tokio::spawn(async move {
-            post(
-                state,
-                token,
-                json!({"jsonrpc": "2.0", "id": i, "method": "tools/call",
-                       "params": {"name": "echo", "arguments": {"msg": "z".repeat(700)}}}),
-            )
-            .await
+            // Past its eight requests in flight the agent is answered
+            // `relay_busy` and retries, so every call races the cap.
+            loop {
+                let out = post(
+                    state.clone(),
+                    token.clone(),
+                    json!({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                           "params": {"name": "echo", "arguments": {"msg": "z".repeat(700)}}}),
+                )
+                .await;
+                if out.1["error"]["data"]["reason"] != "relay_busy" {
+                    break out;
+                }
+                tokio::task::yield_now().await;
+            }
         }));
     }
     let mut cut = 0;
