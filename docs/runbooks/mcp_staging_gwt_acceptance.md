@@ -653,6 +653,15 @@ recording (JSONL, cast, `meta.json`) holds `***` in their place.
    `decision` `deny` has `args` `{"bytes": 22, "blake3": "…"}` and
    `Refused-K-5` appears nowhere in the recording.
 
+## K2 -- terminal controls replay as text
+
+From an agent, call `echo` with `{"msg": "\u009b2J\u009b31mfake$ \u007f"}`
+(JSON escapes, so the agent sends the raw characters). Pass: on the
+player the call and its answer read `\u009b2J\u009b31mfake$ \u007f` as
+text, the screen is not cleared and nothing turns red; the visit's JSONL
+holds the raw characters (`jq -r .args.msg` shows them) and the
+recording is sealed clean (not partial).
+
 ## V -- a newer MCP client connects
 
 Claude Code (and other recent clients) ask for MCP `2025-06-18`; Vauban

@@ -22,8 +22,10 @@
 //!
 //! Each event is serialized once (`redact` → compact JSON). That exact string
 //! is appended to the JSONL (plus `\n`) and embedded as the asciicast `o`
-//! payload. Finalize re-reads both files and refuses a clean seal unless
-//! `join(cast_o_payloads, "\n") + "\n" == jsonl_bytes`.
+//! payload, in its visible form ([`visible_controls`]: DEL and C1
+//! controls written as `\u009b` text, so a player shows them and never
+//! obeys them). Finalize re-reads both files and refuses a clean seal
+//! unless `join(cast_o_payloads, "\n") + "\n" == visible(jsonl_bytes)`.
 //!
 //! **FD lease vs local open:** when a supervisor recording lease channel is
 //! wired (`lease_tx = Some`), all opens/writes go through that channel and
@@ -145,10 +147,36 @@ pub fn cast_header_line(session_id: &str) -> String {
     )
 }
 
-/// Encode one event payload string as an asciicast `o` frame (trailing newline).
+/// Encode one event payload string as an asciicast `o` frame (trailing
+/// newline), in its visible form ([`visible_controls`]): text an agent or
+/// a server put in an event can never drive a player through CSI or OSC.
 pub fn cast_frame_line(t_rel_secs: f64, payload: &str) -> io::Result<String> {
-    let payload_json = serde_json::to_string(payload).map_err(io::Error::other)?;
+    let payload_json =
+        serde_json::to_string(&*visible_controls(payload)).map_err(io::Error::other)?;
     Ok(format!("[{t_rel_secs:.6},\"o\",{payload_json}]\n"))
+}
+
+/// A recorded line as the cast shows it: DEL and the C1 controls
+/// (U+007F..U+009F, e.g. U+009B, an 8-bit CSI a terminal obeys) are
+/// written as the six characters `\u009b` in the text itself, so a player
+/// displays them and never runs them (a JSON escape alone would decode
+/// back to the raw control). C0 controls never appear raw in a line: JSON
+/// escapes them. A JSONL line never holds these six characters for a C1
+/// control (JSON writes C1 raw), so the form is unambiguous.
+pub fn visible_controls(line: &str) -> std::borrow::Cow<'_, str> {
+    let c1 = |c: char| ('\u{7f}'..='\u{9f}').contains(&c);
+    if !line.chars().any(c1) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    for c in line.chars() {
+        if c1(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Extract `o` payload strings from an asciicast v2 file (skips header).
@@ -201,10 +229,14 @@ pub fn jsonl_bytes_from_payloads(payloads: &[String]) -> Vec<u8> {
     out
 }
 
-/// True iff cast `o` payloads reconstruct `jsonl_bytes` exactly.
+/// True iff cast `o` payloads reconstruct `jsonl_bytes` exactly, in its
+/// visible form ([`visible_controls`]).
 pub fn cast_mirrors_jsonl(jsonl_bytes: &[u8], cast_bytes: &[u8]) -> Result<bool, String> {
     let payloads = extract_payloads_from_cast(cast_bytes)?;
-    Ok(jsonl_bytes_from_payloads(&payloads) == jsonl_bytes)
+    let Ok(jsonl) = std::str::from_utf8(jsonl_bytes) else {
+        return Ok(false);
+    };
+    Ok(jsonl_bytes_from_payloads(&payloads) == visible_controls(jsonl).as_bytes())
 }
 
 /// What a line-by-line pass over a finished recording found.
@@ -213,8 +245,8 @@ pub struct StreamCheck {
     pub cast_digest: String,
     pub bytes: u64,
     pub events: u64,
-    /// The cast's `o` payloads rebuild the JSONL exactly; `Err` when the
-    /// cast does not parse.
+    /// The cast's `o` payloads rebuild the JSONL exactly, in its visible
+    /// form ([`visible_controls`]); `Err` when the cast does not parse.
     pub mirrors: Result<bool, String>,
 }
 
@@ -290,7 +322,8 @@ pub fn verify_streaming(jsonl: &mut File, cast: &mut File) -> io::Result<StreamC
             (_, Some(Ok(p))) => {
                 let mut expect = p.into_bytes();
                 expect.push(b'\n');
-                if mirrors == Ok(true) && expect != jline {
+                let shown = std::str::from_utf8(&jline).map(visible_controls);
+                if mirrors == Ok(true) && shown.map_or(true, |j| expect != j.as_bytes()) {
                     mirrors = Ok(false);
                 }
             }
@@ -1161,6 +1194,48 @@ mod tests {
         assert_eq!(got, vec![payload.to_string()]);
     }
 
+    /// DEL and C1 controls replay as text: the cast payload names them,
+    /// holds none raw, and still mirrors the JSONL line (visible form).
+    #[test]
+    fn controls_replay_as_text() {
+        let line = "{\"msg\":\"\u{9b}31mred\u{7f}\u{85}x\u{9d}0;t\u{7}\u{a0}\"}";
+        let frame = cast_frame_line(0.5, line).unwrap();
+        assert!(!frame.chars().any(|c| ('\u{7f}'..='\u{9f}').contains(&c)));
+        let mut cast = cast_header_line("sid");
+        cast.push_str(&frame);
+        let got = extract_payloads_from_cast(cast.as_bytes()).unwrap();
+        assert_eq!(
+            got,
+            vec!["{\"msg\":\"\\u009b31mred\\u007f\\u0085x\\u009d0;t\u{7}\u{a0}\"}".to_string()]
+        );
+        let jsonl = format!("{line}\n");
+        assert!(cast_mirrors_jsonl(jsonl.as_bytes(), cast.as_bytes()).unwrap());
+        // The raw line in the cast no longer mirrors: the check compares
+        // visible forms, never the raw control.
+        let raw = format!(
+            "{}[0.500000,\"o\",{}]\n",
+            cast_header_line("sid"),
+            serde_json::to_string(line).unwrap()
+        );
+        assert!(!cast_mirrors_jsonl(jsonl.as_bytes(), raw.as_bytes()).unwrap());
+        assert!(matches!(
+            visible_controls("plain"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // A JSONL that is not UTF-8 mirrors nothing.
+        assert!(!cast_mirrors_jsonl(b"\xff\n", cast.as_bytes()).unwrap());
+        // The streaming check agrees, and refuses a JSONL line that is not
+        // UTF-8.
+        let dir = cap_dir("visible");
+        let (mut j, mut c) = files_with(&dir, jsonl.as_bytes(), cast.as_bytes());
+        assert_eq!(verify_streaming(&mut j, &mut c).unwrap().mirrors, Ok(true));
+        let (mut j, mut c) = files_with(&dir, jsonl.as_bytes(), raw.as_bytes());
+        assert_eq!(verify_streaming(&mut j, &mut c).unwrap().mirrors, Ok(false));
+        let (mut j, mut c) = files_with(&dir, b"\xff\n", cast.as_bytes());
+        assert_eq!(verify_streaming(&mut j, &mut c).unwrap().mirrors, Ok(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn mirrors_detects_tamper() {
         let jsonl = b"{\"a\":1}\n{\"b\":2}\n";
@@ -1563,6 +1638,21 @@ mod tests {
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// No DEL or C1 control ever reaches a cast line, nor its payload
+        /// once read back (what a player gets), and the payload reads back
+        /// as the visible form of the line.
+        #[test]
+        fn no_c1_control_reaches_the_cast(payload in "\\PC*|[\\x00-\\u{a0}]{0,40}") {
+            let c1 = |c: char| ('\u{7f}'..='\u{9f}').contains(&c);
+            let line = cast_frame_line(1.0, &payload).unwrap();
+            proptest::prop_assert!(!line.chars().any(c1), "raw C1 in {:?}", line);
+            let mut cast = cast_header_line("sid");
+            cast.push_str(&line);
+            let back = extract_payloads_from_cast(cast.as_bytes()).unwrap();
+            proptest::prop_assert!(!back[0].chars().any(c1), "raw C1 read back from {:?}", line);
+            proptest::prop_assert_eq!(back, vec![visible_controls(&payload).into_owned()]);
+        }
 
         /// The line-by-line pass decides exactly what the whole-file
         /// check decides, and hashes what is on disk.
