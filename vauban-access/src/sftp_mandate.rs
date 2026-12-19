@@ -36,8 +36,8 @@ use diesel_async::scoped_futures::ScopedFutureExt;
 use ipnetwork::IpNetwork;
 use shared::access_guard::PROTOCOL_SFTP;
 use shared::messages::{
-    AccessCheckResult, AccessResponse, Service, SftpIssuedFrom, SftpMandateAddress,
-    SftpMandateDenial, SftpMandateResolution,
+    AccessResponse, Service, SftpIssuedFrom, SftpMandateAddress, SftpMandateDenial,
+    SftpMandateResolution,
 };
 use shared::session_token::{SessionToken, SessionTokenParams, TokenIssuerKey};
 use shared::sftp_mandate::{
@@ -47,7 +47,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::db::{DbConnection, DbPool};
-use crate::handlers::handle_check_access_by_uuid;
+use crate::mandate_grant::Grant;
 use crate::schema::{assets, proxy_sessions, sftp_mandates, users};
 
 /// Environment variable set by the supervisor from
@@ -103,48 +103,6 @@ pub fn opening_window_end(
         MAX_MANDATE_MINUTES_CEILING,
         approval_expires_at,
     )
-}
-
-/// A valid approval of the protocol `sftp`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SftpApproval {
-    expires_at: Option<DateTime<Utc>>,
-    max_session_duration: Option<i32>,
-}
-
-/// The live approval of `user_id` on `asset_id` **for SFTP**.
-///
-/// The filter on `session_type` is the point: an approval granted for a
-/// terminal says nothing about file transfer. A database error is no
-/// approval (fail-closed).
-async fn find_sftp_approval(
-    conn: &mut DbConnection,
-    user_id: i32,
-    asset_id: i32,
-    now: DateTime<Utc>,
-) -> Option<SftpApproval> {
-    proxy_sessions::table
-        .filter(proxy_sessions::user_id.eq(user_id))
-        .filter(proxy_sessions::asset_id.eq(asset_id))
-        .filter(proxy_sessions::session_type.eq(PROTOCOL_SFTP))
-        .filter(proxy_sessions::status.eq("approved"))
-        .filter(
-            proxy_sessions::expires_at
-                .is_null()
-                .or(proxy_sessions::expires_at.gt(now)),
-        )
-        .order(proxy_sessions::approved_at.desc())
-        .select((
-            proxy_sessions::expires_at,
-            proxy_sessions::max_session_duration,
-        ))
-        .first::<(Option<DateTime<Utc>>, Option<i32>)>(conn)
-        .await
-        .ok()
-        .map(|(expires_at, max_session_duration)| SftpApproval {
-            expires_at,
-            max_session_duration,
-        })
 }
 
 /// What the target row must provide before a mandate may point at it.
@@ -230,11 +188,6 @@ async fn load_target(
 
 /// The grant of the rule for `sftp`, with the approval when one is
 /// required. `Err(true)` = an approval is missing; `Err(false)` = no rule.
-struct Grant {
-    max_session_duration: Option<i32>,
-    approval_expires_at: Option<DateTime<Utc>>,
-}
-
 async fn evaluate_grant(
     conn: &mut DbConnection,
     user_id: i32,
@@ -243,31 +196,16 @@ async fn evaluate_grant(
     asset_uuid: &str,
     now: DateTime<Utc>,
 ) -> Result<Grant, bool> {
-    let check = handle_check_access_by_uuid(conn, user_uuid, asset_uuid, PROTOCOL_SFTP).await;
-    let AccessResponse::AccessChecked(AccessCheckResult {
-        allowed: true,
-        require_approval,
-        max_session_duration,
-        ..
-    }) = check
-    else {
-        return Err(false);
-    };
-    if !require_approval {
-        return Ok(Grant {
-            max_session_duration,
-            approval_expires_at: None,
-        });
-    }
-    match find_sftp_approval(conn, user_id, asset_id, now).await {
-        Some(approval) => Ok(Grant {
-            // The approver's duration wins over the rule's, as for a
-            // terminal opened under an approval.
-            max_session_duration: approval.max_session_duration.or(max_session_duration),
-            approval_expires_at: approval.expires_at,
-        }),
-        None => Err(true),
-    }
+    crate::mandate_grant::evaluate(
+        conn,
+        user_id,
+        user_uuid,
+        asset_id,
+        asset_uuid,
+        PROTOCOL_SFTP,
+        now,
+    )
+    .await
 }
 
 /// Fields of `AccessRequest::IssueSftpMandate`.
@@ -292,14 +230,7 @@ fn is_valid_display_prefix(prefix: &str) -> bool {
 }
 
 async fn active_user_id(conn: &mut DbConnection, user_uuid: Uuid) -> Option<i32> {
-    users::table
-        .filter(users::uuid.eq(user_uuid))
-        .filter(users::is_active.eq(true))
-        .filter(users::is_deleted.eq(false))
-        .select(users::id)
-        .first::<i32>(conn)
-        .await
-        .ok()
+    crate::mandate_grant::active_user_id(conn, user_uuid).await
 }
 
 /// `IssueSftpMandate`: create the mandate of a user for an asset.

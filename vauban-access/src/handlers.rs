@@ -304,20 +304,70 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             crate::sftp_mandate::handle_list_addresses(&mut conn, Utc::now()).await
         }
 
-        // SQL mandates. The listener is not served yet: each request
-        // gets its typed refusal, and nothing is read or written. The
-        // peer check has already refused the verbs of the SQL proxy.
-        AccessRequest::IssueDbMandate { .. } => AccessResponse::DbMandateDenied {
-            reason: shared::messages::DbMandateDenial::Internal,
-        },
-        AccessRequest::ResolveDbTransport { .. } => AccessResponse::DbTransportRefused,
-        AccessRequest::AuthorizeDbChannel { .. } => AccessResponse::DbChannelRefused,
-        AccessRequest::RevokeDbMandate { .. } => {
-            AccessResponse::DbMandateRevoked { revoked: false }
+        // SQL mandates. Issuance and revocation come from vauban-web.
+        // The verbs of the SQL proxy are refused by the peer check
+        // until that proxy is a peer; they are served here all the
+        // same, so that the day it is one nothing is left unwritten.
+        AccessRequest::IssueDbMandate {
+            user_uuid,
+            asset_uuid,
+            secret_hash,
+            secret_prefix,
+            client_ip,
+        } => {
+            crate::db_mandate::handle_issue(
+                &mut conn,
+                crate::db_mandate::IssueParams {
+                    user_uuid: &user_uuid,
+                    asset_uuid: &asset_uuid,
+                    secret_hash,
+                    secret_prefix: &secret_prefix,
+                    client_ip: &client_ip,
+                },
+                Utc::now(),
+                crate::db_mandate::max_mandate_minutes(),
+            )
+            .await
         }
-        AccessRequest::ListDbMandateAddresses => AccessResponse::DbMandateAddresses {
-            entries: Vec::new(),
+        AccessRequest::ResolveDbTransport {
+            secret_hash,
+            peer_ip,
+        } => match crate::db_mandate::resolve_transport(
+            &mut conn,
+            secret_hash,
+            &peer_ip,
+            Utc::now(),
+            crate::db_mandate::max_transports_per_mandate(),
+        )
+        .await
+        {
+            Ok(resolution) => AccessResponse::DbTransportResolved(Box::new(resolution)),
+            Err(cause) => {
+                info!(cause, "ResolveDbTransport refused");
+                AccessResponse::DbTransportRefused
+            }
         },
+        // A channel needs a session token whose target service is the
+        // SQL proxy, which does not exist yet: refused, with the answer
+        // that carries no reason.
+        AccessRequest::AuthorizeDbChannel { .. } => AccessResponse::DbChannelRefused,
+        AccessRequest::RevokeDbMandate {
+            mandate_uuid,
+            revoked_by_uuid,
+            reason,
+        } => {
+            crate::db_mandate::handle_revoke(
+                &mut conn,
+                &mandate_uuid,
+                &revoked_by_uuid,
+                &reason,
+                Utc::now(),
+            )
+            .await
+        }
+        AccessRequest::ListDbMandateAddresses => {
+            crate::db_mandate::handle_list_addresses(&mut conn, Utc::now()).await
+        }
 
         AccessRequest::CheckApprovalEligibility {
             actor_user_uuid,

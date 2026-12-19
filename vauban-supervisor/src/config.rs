@@ -1944,10 +1944,17 @@ impl SupervisorConfig {
                     shared::sftp_mandate::env::MAX_MANDATE_MINUTES.to_string(),
                     self.ssh.sftp.max_mandate_minutes.to_string(),
                 ));
-                // Opening window of a SQL mandate, set the same way.
+                // Opening window of a SQL mandate, set the same way, and
+                // the number of transports a mandate may hold open:
+                // vauban-access writes the transport rows, so it is the
+                // one that counts them.
                 vars.push((
                     shared::db_mandate::env::MAX_MANDATE_MINUTES.to_string(),
                     self.ssh.database.max_mandate_minutes.to_string(),
+                ));
+                vars.push((
+                    shared::db_mandate::env::MAX_TRANSPORTS_PER_MANDATE.to_string(),
+                    self.ssh.database.max_transports_per_mandate.to_string(),
                 ));
             }
             "proxy_db" => {
@@ -3775,6 +3782,11 @@ mod tests {
             var("access", "VAUBAN_DB_MAX_MANDATE_MINUTES").as_deref(),
             Some("45")
         );
+        // vauban-access counts the transports of a mandate.
+        assert_eq!(
+            var("access", "VAUBAN_DB_MAX_TRANSPORTS_PER_MANDATE").as_deref(),
+            Some("3")
+        );
         assert_eq!(
             var("proxy_db", "VAUBAN_DB_MAX_TRANSPORTS_PER_MANDATE").as_deref(),
             Some("3")
@@ -3825,11 +3837,13 @@ mod tests {
     fn test_service_env_vars_access() {
         let config = test_config();
         let vars = config.service_env_vars("access");
-        assert_eq!(vars.len(), 6);
+        assert_eq!(vars.len(), 7);
         assert_eq!(vars[4].0, "VAUBAN_SFTP_MAX_MANDATE_MINUTES");
         assert_eq!(vars[4].1, "15");
         assert_eq!(vars[5].0, "VAUBAN_DB_MAX_MANDATE_MINUTES");
         assert_eq!(vars[5].1, "15");
+        assert_eq!(vars[6].0, "VAUBAN_DB_MAX_TRANSPORTS_PER_MANDATE");
+        assert_eq!(vars[6].1, "4");
         assert_eq!(vars[0].0, "VAUBAN_ACCESS_MODEL_PATH");
         assert_eq!(vars[0].1, "config/access/model.conf");
         assert_eq!(vars[1].0, "VAUBAN_ACCESS_POLICY_PATH");

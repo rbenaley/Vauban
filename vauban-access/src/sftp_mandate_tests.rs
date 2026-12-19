@@ -560,15 +560,30 @@ fn address_list_query_selects_no_hash() {
     assert!(!body.contains("secret_prefix"));
 }
 
+/// An approval counts only when it is an approval of `sftp`. The
+/// lookup is shared by the mandate families and filters on the
+/// protocol it is given; this module gives it `sftp` and nothing else.
 #[test]
 fn approval_lookup_filters_on_the_sftp_session_type() {
-    let src = include_str!("sftp_mandate.rs");
-    let body = src
-        .split("async fn find_sftp_approval")
+    let lookup = include_str!("mandate_grant.rs");
+    let body = lookup
+        .split("async fn find_approval")
         .nth(1)
         .and_then(|rest| rest.split("\n}\n").next())
-        .expect("find_sftp_approval body");
-    assert!(body.contains("proxy_sessions::session_type.eq(PROTOCOL_SFTP)"));
+        .expect("find_approval body");
+    assert!(body.contains("proxy_sessions::session_type.eq(protocol)"));
+
+    let src = include_str!("sftp_mandate.rs");
+    let prod = src.split("#[cfg(test)]").next().expect("production half");
+    let grant = prod
+        .split("async fn evaluate_grant")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("evaluate_grant body");
+    assert!(grant.contains("crate::mandate_grant::evaluate("));
+    assert!(grant.contains("PROTOCOL_SFTP,"));
+    // No other protocol is ever handed to the lookup from here.
+    assert_eq!(prod.matches("mandate_grant::evaluate(").count(), 1);
 }
 
 // =====================================================================
