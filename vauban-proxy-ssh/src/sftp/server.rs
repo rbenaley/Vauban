@@ -159,30 +159,11 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Make the next `close` of this socket send a TCP reset.
-///
-/// `SO_LINGER` with a zero timeout: the kernel drops the connection
-/// instead of closing it in order. A scanner at an unknown address
-/// reads "connection reset", the same as a filtered port that answers.
+/// Make the next `close` of this socket send a TCP reset. See
+/// [`shared::mandate_listener::reset_on_close`].
 pub fn reset_on_close(fd: RawFd) {
-    let linger = libc::linger {
-        l_onoff: 1,
-        l_linger: 0,
-    };
-    // SAFETY: `fd` is an open socket owned by the caller for the
-    // duration of the call; `linger` is a valid, initialized struct of
-    // the size passed.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_LINGER,
-            std::ptr::from_ref(&linger).cast(),
-            std::mem::size_of::<libc::linger>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        debug!(error = %std::io::Error::last_os_error(), "SO_LINGER not set; plain close");
+    if let Err(error) = shared::mandate_listener::reset_on_close(fd) {
+        debug!(error = %error, "SO_LINGER not set; plain close");
     }
 }
 
@@ -218,7 +199,7 @@ impl Listener {
         Arc::new(Self {
             backend,
             book: Mutex::new(AddressBook::new()),
-            gate: Gate::new(),
+            gate: super::gate::new(),
             registry: Registry::new(),
             config: build_server_config(host_key),
             max_per_mandate,
@@ -233,7 +214,7 @@ impl Listener {
 
     /// Replace the address book with what vauban-access listed.
     pub fn load_addresses(&self, entries: &[SftpMandateAddress]) {
-        self.book().load(entries, unix_now());
+        super::address_book::load(&mut self.book(), entries, unix_now());
     }
 
     /// Record the address of a newly issued mandate.

@@ -111,6 +111,12 @@ pub mod sshd_host_key;
 #[cfg(feature = "mandate")]
 pub mod mandate;
 
+// What a mandate listener holds before the SSH handshake starts: the
+// addresses it answers to and its connection counters. One
+// implementation for the SFTP and the SQL listeners.
+#[cfg(feature = "mandate")]
+pub mod mandate_listener;
+
 // SFTP mandate: its prefix, its bounds, its configuration section.
 // Pulled in by vauban-web (issues), vauban-access (stores and
 // resolves) and vauban-proxy-ssh (hashes what a client presents).
