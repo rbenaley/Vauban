@@ -40,7 +40,7 @@
                 {{ view.username }} on {{ view.asset_name }} ({{ view.asset_hostname }})
             </p>
             <p class="mt-1 text-xs font-mono text-gray-500 dark:text-gray-400 break-all">
-                Session {{ view.session_uuid }}{% if let Some(format) = view.format %} &middot; {{ format }}{% endif %} &middot; {{ view.total }} lines
+                Session {{ view.session_uuid }}{% if let Some(format) = view.format %} &middot; {{ format }}{% endif %} &middot; {{ view.file_lines }} lines
             </p>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400 break-all">
                 {% if let Some(role) = view.role %}Role <span class="font-mono">{{ role }}</span>{% endif %}
@@ -95,7 +95,7 @@
         {% endif %}
     </form>
     {% if view.filtered %}
-    <p class="text-sm text-gray-500 dark:text-gray-400">{{ view.matching }} of {{ view.total }} lines</p>
+    <p class="text-sm text-gray-500 dark:text-gray-400">{{ view.matching }} of {{ view.total }} entries</p>
     {% endif %}
 
     <div class="overflow-x-auto rounded-lg shadow ring-1 ring-black/5 dark:ring-white/10">

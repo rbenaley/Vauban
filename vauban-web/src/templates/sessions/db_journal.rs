@@ -28,7 +28,9 @@ pub struct DbJournalView {
     pub database: Option<String>,
     /// The journal does not end with a complete line.
     pub cut_short: bool,
-    /// Lines of the journal, before the filter.
+    /// Lines of the file, header included: the count its seal gives.
+    pub file_lines: usize,
+    /// Lines after the header, before the filter.
     pub total: usize,
     /// Lines the filter keeps.
     pub matching: usize,
@@ -58,6 +60,7 @@ impl DbJournalView {
     ) -> Self {
         let total = journal.entries.len();
         let header = journal.header;
+        let file_lines = total + usize::from(header.is_some());
         let kept = filter.apply(journal.entries);
         let (slice, page, pages) = page_of(&kept, page);
         let entries = slice.to_vec();
@@ -73,6 +76,7 @@ impl DbJournalView {
             role: header.as_ref().and_then(|h| h.role.clone()),
             database: header.and_then(|h| h.database),
             cut_short: !journal.ends_cleanly,
+            file_lines,
             total,
             matching: kept.len(),
             entries,
@@ -184,7 +188,8 @@ mod tests {
         assert!(html.contains("42601"));
         assert!(html.contains("client_closed"));
         assert!(html.contains("ssh_tls") && html.contains("app_ro") && html.contains("appdb"));
-        assert!(html.contains("4 lines"));
+        // The header counts: the same number as in the seal.
+        assert!(html.contains("5 lines"));
         assert!(
             html.contains("/sessions/recordings/00000000-0000-0000-0000-000000000000/download")
         );
@@ -218,7 +223,8 @@ mod tests {
         assert!(html.contains("only=errors"));
         assert!(html.contains("q=people"));
         assert!(html.contains("page=2"));
-        assert!(html.contains("203 of 204 lines"));
+        assert!(html.contains("203 of 204 entries"));
+        assert!(html.contains("205 lines"));
         // A search text is data too.
         let filter = Filter::new(None, Some("\"><script>x</script>"));
         let html = render(&text, None, filter, 1);
