@@ -2807,7 +2807,10 @@ mod tests {
             let short = &text[..4096];
             let _ = compile(&schema).unwrap().validate(&json!(short));
         }
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Unbounded, these passes took 17.7 s; bounded, about 0.5 s alone.
+        // 8 s keeps that gap visible under coverage and a loaded machine,
+        // where 2 s failed although nothing was unbounded.
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
     }
 
     /// `format` is an annotation Vauban does not enforce: listed by path so
