@@ -136,17 +136,33 @@ Two mechanisms must be told apart.
   deciding the meaning of arbitrary SQL, which this design excludes.
   **This is a limit, not a guarantee.**
 
-**Decision.** One SQL role per asset, as designed. The limit is
-written in the architecture and the user guide: developers who share
-an asset share a role, and the engine lets them see and stop each
-other's statements. Where that matters, the administrator creates one
-asset, and one SQL role, per person or per team. The journal records
-the statement, attributed to the user who sent it. A per-user
-credential on one asset is not in this release.
+**Decision.** One SQL role per asset. Developers who share an asset
+share a role, and the engine lets them see and stop each other's
+statements. Where that matters, the administrator creates one asset,
+and one SQL role, per person or per team. The journal records the
+statement, attributed to the user who sent it. A per-user credential
+on one asset is not planned.
 
-This decision was taken without the plan's blocking test passing for
-SQL-level cancellation. It is reversible until the schema of lot 2a is
-fixed: a per-user credential would add a table, not change one.
+Confirmed by the product owner on 2026-12-19, with three
+consequences:
+
+- **The limit is said where it is met.** The page that issues a
+  mandate tells the user that others connected to the same asset can
+  see and stop their statements, and that each statement is recorded
+  under the name of its sender. The page of a SQL asset says it to
+  its administrator.
+- **The administrator is warned when granting.** The forms that
+  create and edit an access rule carry a notice next to the SQL
+  protocols, and the page of a rule that grants one repeats it: the
+  members of the group share the role, and the way to keep users
+  apart is an asset with a role of its own. It is a notice, not a
+  refusal: sharing a role is the ordinary case of a team database.
+- **The exit criterion says what is true.** The plan asked that two
+  users who share a role be unable to cancel each other. That cannot
+  be promised for a cancellation written in SQL. The criterion is:
+  cancellation **by the protocol** is kept to its owner, and tested
+  as an attack; cancellation **by a SQL statement** is a limit of the
+  engine, recorded and attributed.
 
 ## Journal event contract
 

@@ -98,6 +98,9 @@ mod tests {
         assert!(html.contains("30 minutes without a SQL connection"));
         assert!(html.contains("within the session duration of your access rule"));
         assert!(html.contains("share its SQL role"));
+        // What sharing means, said to the user who gets the access.
+        assert!(html.contains("see your running statements and stop them"));
+        assert!(html.contains("recorded under the name of the user who sent it"));
     }
 
     #[test]

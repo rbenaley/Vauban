@@ -73,7 +73,7 @@
         {% if host_key_fingerprint.is_some() %}
         <p>At the first connection your client shows the key of the SSH server: it must match the one above.</p>
         {% endif %}
-        <p>Every statement is recorded. Users of this asset share its SQL role.</p>
+        <p><strong>Shared role.</strong> Users of this asset share its SQL role: someone else connected to it at the same time can see your running statements and stop them, and you can see and stop theirs. Every statement is recorded under the name of the user who sent it.</p>
         <p>You can revoke this access at any time from <a href="/accounts/db-mandates" class="underline">SQL access</a>.</p>
     </div>
 

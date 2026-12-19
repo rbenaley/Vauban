@@ -84,6 +84,11 @@ async fn rule_forms_offer_the_sql_protocols_only_when_the_listener_is_on() {
     assert!(html.contains("name=\"allowed_mysql\""));
     assert!(html.contains("name=\"allowed_postgres\""));
     assert!(html.contains("one does not grant the other"));
+    // The administrator is told what sharing a SQL role means, where
+    // the SQL protocols are granted.
+    assert!(html.contains("data-testid=\"sql-shared-role-notice\""));
+    assert!(html.contains("see and stop each other"));
+    assert!(html.contains("an asset with a SQL role of its own"));
     // The SFTP listener is another switch.
     assert!(!html.contains("name=\"allowed_sftp\""));
 
@@ -91,6 +96,7 @@ async fn rule_forms_offer_the_sql_protocols_only_when_the_listener_is_on() {
         let html = page(off).await;
         assert!(!html.contains("name=\"allowed_mysql\""));
         assert!(!html.contains("name=\"allowed_postgres\""));
+        assert!(!html.contains("sql-shared-role-notice"));
     }
 
     test_db::cleanup(&mut conn).await;
