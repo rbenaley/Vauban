@@ -179,6 +179,9 @@ async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
                 // this push it would keep transferring, absent from
                 // every list.
                 close_swept_sftp_connections(state, &rows);
+                // The same holds for a SQL connection: its row is
+                // written when it opens and when it ends.
+                close_swept_sql_connections(state, &rows);
                 let ids: Vec<i32> = rows.iter().map(|(id, _, _)| *id).collect();
                 enqueue_hydration_for(state, &ids);
             }
@@ -197,6 +200,27 @@ pub fn close_swept_sftp_connections(state: &AppState, rows: &[(i32, uuid::Uuid, 
     for (_, session_uuid, session_type) in rows {
         if session_type == shared::access_guard::PROTOCOL_SFTP {
             let _ = proxy.close_sftp_session(&session_uuid.to_string());
+            asked += 1;
+        }
+    }
+    asked
+}
+
+/// Tell vauban-proxy-db to close the SQL connections whose rows the
+/// stale sweep just marked disconnected. Returns how many were asked.
+///
+/// A SQL connection under a rule without a duration limit has no
+/// deadline and never updates its row, so it reaches the sweep while
+/// it is still live. The sweep closes it rather than leave a
+/// connection that no list shows. The tunnel that carried it stays.
+pub fn close_swept_sql_connections(state: &AppState, rows: &[(i32, uuid::Uuid, String)]) -> usize {
+    let Some(ref proxy) = state.proxy_db else {
+        return 0;
+    };
+    let mut asked = 0;
+    for (_, session_uuid, session_type) in rows {
+        if shared::db_mandate::Engine::from_protocol(session_type).is_some() {
+            let _ = proxy.close_session(&session_uuid.to_string());
             asked += 1;
         }
     }

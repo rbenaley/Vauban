@@ -1362,6 +1362,7 @@ fn render_active_list_oob(
     json: &str,
     tz: chrono_tz::Tz,
     sftp_enabled: bool,
+    sql_enabled: bool,
     mcp_enabled: bool,
 ) -> Option<Vec<String>> {
     use crate::services::broadcast::WsMessage;
@@ -1374,6 +1375,7 @@ fn render_active_list_oob(
         sessions: payload.sessions.clone(),
         industrial_enabled: payload.industrial_enabled,
         sftp_enabled,
+        sql_enabled,
         mcp_enabled,
     };
     if let Ok(html) = stats.render() {
@@ -1476,6 +1478,7 @@ async fn handle_active_sessions_socket(
                         &json,
                         tz,
                         state.config.ssh.sftp.enabled,
+                        state.config.ssh.database.enabled,
                         state.config.mcp.enabled,
                     )
                 {
@@ -1518,6 +1521,7 @@ async fn send_initial_active_sessions_data(
         sessions: sessions.clone(),
         industrial_enabled: state.config.industrial.enabled,
         sftp_enabled: state.config.ssh.sftp.enabled,
+        sql_enabled: state.config.ssh.database.enabled,
         mcp_enabled: state.config.mcp.enabled,
     };
     if let Ok(html) = stats_widget.render() {

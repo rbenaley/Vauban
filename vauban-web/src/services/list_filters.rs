@@ -196,8 +196,9 @@ pub fn matches_bool(value: bool, filter: Option<bool>) -> bool {
     filter.is_none_or(|f| value == f)
 }
 
-/// Protocol select filter for access rules: `ssh` / `rdp` / `sftp` match
-/// exactly (a rule for `ssh` is not a rule for `sftp`), `iacs` matches any `iacs_*` protocol (rules store the
+/// Protocol select filter for access rules: `ssh` / `rdp` / `sftp` /
+/// `mysql` / `postgres` match exactly (a rule for `ssh` is not a rule
+/// for `sftp`, a rule for one SQL engine is not a rule for the other), `iacs` matches any `iacs_*` protocol (rules store the
 /// concrete IACS protocol names, e.g. `iacs_modbus`). Unknown filter
 /// values match nothing (fail-closed). `None` matches everything.
 #[must_use]
@@ -207,6 +208,8 @@ pub fn protocol_matches(protocols: &[String], filter: Option<&str>) -> bool {
         Some("ssh") => protocols.iter().any(|p| p == "ssh"),
         Some("rdp") => protocols.iter().any(|p| p == "rdp"),
         Some("sftp") => protocols.iter().any(|p| p == "sftp"),
+        Some("mysql") => protocols.iter().any(|p| p == "mysql"),
+        Some("postgres") => protocols.iter().any(|p| p == "postgres"),
         Some("iacs") => protocols.iter().any(|p| p.starts_with("iacs_")),
         Some(_) => false,
     }
@@ -402,6 +405,15 @@ mod tests {
         assert!(!protocol_matches(&protos, Some("sftp")));
         let sftp_only = vec!["sftp".to_string()];
         assert!(protocol_matches(&sftp_only, Some("sftp")));
+        // Each SQL engine matches itself and not the other.
+        let postgres_only = vec!["postgres".to_string()];
+        assert!(protocol_matches(&postgres_only, Some("postgres")));
+        assert!(!protocol_matches(&postgres_only, Some("mysql")));
+        assert!(!protocol_matches(&postgres_only, Some("ssh")));
+        let mysql_only = vec!["mysql".to_string()];
+        assert!(protocol_matches(&mysql_only, Some("mysql")));
+        assert!(!protocol_matches(&mysql_only, Some("postgres")));
+        assert!(!protocol_matches(&mysql_only, Some("mariadb")));
         assert!(!protocol_matches(&sftp_only, Some("ssh")));
     }
 

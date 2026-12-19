@@ -47,6 +47,7 @@ impl ActiveSessionItem {
             "iacs_tunnel" => "bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300",
             "mcp" => "bg-orange-100 text-orange-800 dark:bg-orange-900/50 dark:text-orange-300",
             "sftp" => "bg-teal-100 text-teal-800 dark:bg-teal-900/50 dark:text-teal-300",
+            "mysql" | "postgres" => "bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-300",
             _ => "bg-gray-100 text-gray-800 dark:bg-gray-900/50 dark:text-gray-300",
         }
     }
@@ -63,6 +64,8 @@ impl ActiveSessionItem {
             "iacs_tunnel" => "IACS",
             "mcp" => "MCP",
             "sftp" => "SFTP",
+            "mysql" => "MYSQL",
+            "postgres" => "PGSQL",
             _ => "OTHER",
         }
     }
@@ -87,6 +90,9 @@ pub struct ActiveListTemplate {
     pub industrial_enabled: bool,
     /// SFTP listener switch (`[ssh.sftp].enabled`): shows the SFTP tile.
     pub sftp_enabled: bool,
+    /// SQL listener switch (`[ssh.database].enabled`): shows the SQL
+    /// tile, which counts the connections of both engines.
+    pub sql_enabled: bool,
     /// MCP switch (`[mcp].enabled`): shows the MCP tile.
     pub mcp_enabled: bool,
     /// Viewer's browser timezone (IANA), used to render `connected_at`
@@ -122,6 +128,14 @@ impl ActiveListTemplate {
         self.sessions
             .iter()
             .filter(|s| s.session_type == "sftp")
+            .count()
+    }
+
+    /// SQL connections, both engines together.
+    pub fn sql_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| s.session_type == "mysql" || s.session_type == "postgres")
             .count()
     }
 
@@ -168,6 +182,9 @@ pub struct ActiveListStatsWidget {
     pub industrial_enabled: bool,
     /// SFTP listener switch (`[ssh.sftp].enabled`): shows the SFTP tile.
     pub sftp_enabled: bool,
+    /// SQL listener switch (`[ssh.database].enabled`): shows the SQL
+    /// tile, which counts the connections of both engines.
+    pub sql_enabled: bool,
     /// MCP switch (`[mcp].enabled`): shows the MCP tile.
     pub mcp_enabled: bool,
 }
@@ -198,6 +215,14 @@ impl ActiveListStatsWidget {
         self.sessions
             .iter()
             .filter(|s| s.session_type == "sftp")
+            .count()
+    }
+
+    /// SQL connections, both engines together.
+    pub fn sql_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| s.session_type == "mysql" || s.session_type == "postgres")
             .count()
     }
 
@@ -301,6 +326,7 @@ mod tests {
             pagination: None,
             industrial_enabled: true,
             sftp_enabled: true,
+            sql_enabled: false,
             mcp_enabled: true,
             tz: chrono_tz::Tz::UTC,
         };
@@ -357,6 +383,46 @@ mod tests {
         assert!(html.contains("RDP"));
     }
 
+    /// One SQL tile for both engines, shown with the SQL listener
+    /// and placed after SFTP and before MCP and IACS.
+    #[test]
+    fn sql_tile_counts_both_engines_and_follows_the_listener_switch() {
+        let widget = |sql_enabled| ActiveListStatsWidget {
+            sessions: vec![
+                create_test_active_session_item("postgres"),
+                create_test_active_session_item("postgres"),
+                create_test_active_session_item("mysql"),
+                create_test_active_session_item("sftp"),
+                create_test_active_session_item("ssh"),
+            ],
+            industrial_enabled: true,
+            sftp_enabled: true,
+            sql_enabled,
+            mcp_enabled: true,
+        };
+        assert_eq!(widget(true).sql_count(), 3);
+        assert_eq!(widget(true).sftp_count(), 1);
+        let html = unwrap_ok!(widget(true).render());
+        assert!(html.contains(r#"data-testid="active-sql-count">3<"#));
+        let at = |needle: &str| html.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("active-sftp-count") < at("active-sql-count"));
+        assert!(at("active-sql-count") < at("active-mcp-count"));
+        assert!(at("active-mcp-count") < at(">IACS<"));
+
+        let html = unwrap_ok!(widget(false).render());
+        assert!(!html.contains("active-sql-count"));
+        assert!(html.contains("active-sftp-count"));
+    }
+
+    #[test]
+    fn sql_sessions_have_their_badge() {
+        for (session_type, label) in [("mysql", "MYSQL"), ("postgres", "PGSQL")] {
+            let item = create_test_active_session_item(session_type);
+            assert_eq!(item.session_type_label(), label);
+            assert!(item.session_type_class().contains("sky"));
+        }
+    }
+
     // Tests for ActiveListStatsWidget (WebSocket partial)
     #[test]
     fn test_active_list_stats_widget_renders() {
@@ -364,6 +430,7 @@ mod tests {
             sessions: vec![create_test_active_session_item("ssh")],
             industrial_enabled: true,
             sftp_enabled: true,
+            sql_enabled: false,
             mcp_enabled: true,
         };
         let result = widget.render();
@@ -389,6 +456,7 @@ mod tests {
             ],
             industrial_enabled: true,
             sftp_enabled: true,
+            sql_enabled: false,
             mcp_enabled: true,
         };
         assert_eq!(widget.sftp_count(), 2);
@@ -410,6 +478,7 @@ mod tests {
             sessions: Vec::new(),
             industrial_enabled: true,
             sftp_enabled: true,
+            sql_enabled: false,
             mcp_enabled: true,
         };
         let html = unwrap_ok!(widget.render());
@@ -447,6 +516,7 @@ mod tests {
             sessions: Vec::new(),
             industrial_enabled: false,
             sftp_enabled: false,
+            sql_enabled: false,
             mcp_enabled: false,
         };
         let html = unwrap_ok!(widget.render());
@@ -461,6 +531,7 @@ mod tests {
             sessions: Vec::new(),
             industrial_enabled: true,
             sftp_enabled: true,
+            sql_enabled: false,
             mcp_enabled: true,
         };
         let result = widget.render();
@@ -479,6 +550,7 @@ mod tests {
             ],
             industrial_enabled: true,
             sftp_enabled: true,
+            sql_enabled: false,
             mcp_enabled: true,
         };
         let result = widget.render();

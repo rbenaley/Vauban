@@ -1201,3 +1201,127 @@ async fn terminating_a_sql_session_pushes_the_close_to_the_proxy() {
 
     test_db::cleanup(&mut conn).await;
 }
+
+/// A SQL connection under a rule without a duration limit reaches the
+/// stale sweep while it is still live: the sweep closes it on the
+/// proxy. Other sessions are not this proxy's.
+#[tokio::test]
+#[serial]
+async fn sessions_swept_as_stale_are_closed_on_the_proxy_when_sql() {
+    let app = TestApp::spawn_database().await;
+    let postgres = Uuid::new_v4();
+    let mysql = Uuid::new_v4();
+    let ssh = Uuid::new_v4();
+    let sftp = Uuid::new_v4();
+    let rows = vec![
+        (1, postgres, "postgres".to_string()),
+        (2, mysql, "mysql".to_string()),
+        (3, ssh, "ssh".to_string()),
+        (4, sftp, "sftp".to_string()),
+    ];
+    let asked = vauban_web::tasks::cleanup::close_swept_sql_connections(&app.app_state, &rows);
+    assert_eq!(asked, 2);
+    for wanted in [postgres.to_string(), mysql.to_string()] {
+        wait_db_proxy_message(
+            |m| matches!(m, Message::DbSessionClose { session_id } if *session_id == wanted),
+        )
+        .await;
+    }
+    for other in [ssh.to_string(), sftp.to_string()] {
+        assert!(
+            !db_proxy_log().iter().any(
+                |m| matches!(m, Message::DbSessionClose { session_id } if *session_id == other)
+            )
+        );
+    }
+    // And the SFTP sweep does not take a SQL row for one of its own.
+    assert_eq!(
+        vauban_web::tasks::cleanup::close_swept_sftp_connections(&app.app_state, &rows),
+        0,
+        "this app has no SSH proxy"
+    );
+}
+
+/// An approved request for a SQL engine offers the SQL access modal on
+/// My Requests, never a Connect form: there is no web session to open.
+#[tokio::test]
+#[serial]
+async fn approved_sql_request_offers_sql_access_on_my_requests() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = approval_fixture(&mut conn, app, "db_myreq", "postgres", &["postgres"]).await;
+    approve(&mut conn, &f, SessionType::Postgres).await;
+
+    let page = app
+        .server
+        .get("/sessions/my-requests")
+        .add_header(COOKIE, format!("access_token={}", f.user.token))
+        .await;
+    assert_eq!(page.status_code(), StatusCode::OK);
+    let html = page.text();
+    assert!(
+        html.contains("data-testid=\"sql-btn\""),
+        "the SQL access button"
+    );
+    assert!(html.contains(&format!(
+        "$store.dbModal.open('/assets/{}/db-mandate'",
+        f.asset_uuid
+    )));
+    assert!(
+        html.contains("id=\"db-mandate-result\""),
+        "the modal is on the page"
+    );
+    for connect in ["connect", "connect-rdp", "connect-mcp"] {
+        assert!(
+            !html.contains(&format!("hx-post=\"/assets/{}/{connect}\"", f.asset_uuid)),
+            "{connect}"
+        );
+    }
+    assert!(!html.contains(&format!(
+        "$store.justificationModal.open('{}'",
+        f.asset_uuid
+    )));
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The lists filter on each engine by its own name.
+#[tokio::test]
+#[serial]
+async fn session_list_filters_on_each_sql_engine() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let admin =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_filt_adm")).await;
+    let f = Fixture::new(&mut conn, app, "db_filt", "postgres", &["postgres"]).await;
+    create_test_session_with_uuid(&mut conn, f.user.user.id, f.asset_id, "postgres", "active")
+        .await;
+    let name: String = {
+        use vauban_web::schema::assets;
+        assets::table
+            .filter(assets::id.eq(f.asset_id))
+            .select(assets::name)
+            .first(&mut conn)
+            .await
+            .unwrap()
+    };
+    let list = |filter: &'static str| {
+        let token = admin.token.clone();
+        async move {
+            app.server
+                .get(&format!("/sessions?type={filter}"))
+                .add_header(COOKIE, format!("access_token={token}"))
+                .await
+                .text()
+        }
+    };
+    let html = list("postgres").await;
+    assert!(html.contains(&name), "the PostgreSQL session is listed");
+    assert!(html.contains("PGSQL"));
+    assert!(html.contains("value=\"postgres\" selected"));
+    assert!(html.contains("value=\"mysql\""));
+    assert!(!list("mysql").await.contains(&name));
+    assert!(!list("sftp").await.contains(&name));
+
+    test_db::cleanup(&mut conn).await;
+}

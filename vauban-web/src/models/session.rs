@@ -645,6 +645,138 @@ mod tests {
         assert_eq!(SessionType::ALL.len(), 7);
     }
 
+    /// Inventory of the places that depend on the session type and
+    /// that the compiler does not check: string matches in view
+    /// models, branches and filter options in templates. An exhaustive
+    /// `match` on `SessionType` stops the build when a type is added;
+    /// these places would stay silent and show a grey badge, an
+    /// "OTHER" label or no filter option.
+    ///
+    /// Each place names every session type, or says here which ones
+    /// it leaves out and why. A type added later fails this test at
+    /// every place until it is handled or left out on purpose.
+    #[test]
+    fn test_inventory_of_session_type_sites_is_complete() {
+        // (place, source, types left out on purpose)
+        let sites: &[(&str, &str, &[&str])] = &[
+            (
+                "active list badge",
+                include_str!("../templates/sessions/active_list.rs"),
+                &[],
+            ),
+            (
+                "session detail badge",
+                include_str!("../templates/sessions/session_detail.rs"),
+                &[],
+            ),
+            (
+                "session list label",
+                include_str!("../templates/sessions/session_list.rs"),
+                &[],
+            ),
+            (
+                // No MCP format name: an MCP row falls to "raw".
+                "recording list label and format",
+                include_str!("../templates/sessions/recording_list.rs"),
+                &[],
+            ),
+            (
+                // An IACS capture has no play page.
+                "recording play badge",
+                include_str!("../templates/sessions/recording_play.rs"),
+                &["iacs_tunnel"],
+            ),
+            (
+                "dashboard label",
+                include_str!("../services/dashboard/snapshot.rs"),
+                &[],
+            ),
+            (
+                // Recent activity names the sessions a user opens
+                // from a client; the others read "Session started".
+                "dashboard recent activity",
+                include_str!("../tasks/dashboard.rs"),
+                &["iacs_tunnel", "mcp"],
+            ),
+            (
+                // The rule filter speaks of protocols: `iacs` stands
+                // for the industrial ones, and MCP has no option.
+                "access rule protocol filter",
+                include_str!("../services/list_filters.rs"),
+                &["iacs_tunnel", "mcp"],
+            ),
+            (
+                // Industrial requests take the default colour.
+                "approval list icon",
+                include_str!("../../templates/sessions/approval_list.html"),
+                &["iacs_tunnel"],
+            ),
+            (
+                "recording detail badge",
+                include_str!("../../templates/sessions/recording_detail.html"),
+                &[],
+            ),
+            (
+                "recording list icon and filter",
+                include_str!("../../templates/sessions/recording_list.html"),
+                &[],
+            ),
+            (
+                "recording play icon",
+                include_str!("../../templates/sessions/recording_play.html"),
+                &["iacs_tunnel"],
+            ),
+            (
+                "session detail icon",
+                include_str!("../../templates/sessions/session_detail.html"),
+                &[],
+            ),
+            (
+                // Industrial rows take the default colour.
+                "session list icon",
+                include_str!("../../templates/sessions/session_list_content.html"),
+                &["iacs_tunnel"],
+            ),
+            (
+                // MCP sessions have their own page.
+                "session list filter",
+                include_str!("../../templates/sessions/session_list.html"),
+                &["mcp"],
+            ),
+            (
+                "access rule list filter",
+                include_str!("../../templates/assets/access_list.html"),
+                &["iacs_tunnel", "mcp"],
+            ),
+            (
+                // What an approved request offers: SSH is the default
+                // branch, industrial ones go by `is_iacs`.
+                "my requests connect control",
+                include_str!("../../templates/sessions/my_requests.html"),
+                &["ssh", "iacs_tunnel"],
+            ),
+        ];
+        for (place, source, left_out) in sites {
+            for name in *left_out {
+                assert!(
+                    SessionType::try_parse(name).is_some(),
+                    "{place}: `{name}` is not a session type"
+                );
+            }
+            for variant in SessionType::ALL {
+                let name = variant.as_str();
+                if left_out.contains(&name) {
+                    continue;
+                }
+                assert!(
+                    source.contains(&format!("\"{name}\"")),
+                    "{place} does not name the session type `{name}`: handle it there, \
+                     or list it as left out with the reason"
+                );
+            }
+        }
+    }
+
     /// Each SQL engine is a session type of its own, served by the
     /// asset type of the same name and by no other.
     #[test]

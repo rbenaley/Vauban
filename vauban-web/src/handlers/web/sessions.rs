@@ -702,7 +702,8 @@ pub async fn recording_list(
                     recording_path: recording_path.unwrap_or_default(),
                     // allow-status-vocab: recording view-model state, not a proxy_sessions status
                     status: "ready".to_string(),
-                    show_play_recording: session_type != SessionType::IacsTunnel,
+                    show_play_recording: session_type != SessionType::IacsTunnel
+                        && !session_type.is_sql(),
                     recording_lossy,
                     // Same gate as recording_detail: an IACS bundle is
                     // inspectable only once hydrated with >= 1 channel;
@@ -848,6 +849,11 @@ pub async fn recording_play(
     // An SFTP session has no player: its recording is a journal.
     if r_session_type == "sftp" {
         return Redirect::to(&format!("/sessions/recordings/{}/journal", r_uuid)).into_response();
+    }
+    // Nor has a SQL connection. Its journal has no page of its own
+    // yet: the detail page shows the seal and offers the download.
+    if r_session_type == "mysql" || r_session_type == "postgres" {
+        return Redirect::to(&format!("/sessions/recordings/{}", r_uuid)).into_response();
     }
 
     // Calculate duration
@@ -3328,6 +3334,7 @@ pub async fn active_sessions(
         pagination,
         industrial_enabled: state.config.industrial.enabled,
         sftp_enabled: state.config.ssh.sftp.enabled,
+        sql_enabled: state.config.ssh.database.enabled,
         mcp_enabled: state.config.mcp.enabled,
         tz: browser_tz.0,
     };
@@ -3836,7 +3843,7 @@ pub async fn recording_detail(
         download_url: format!("/sessions/recordings/{}/download", session_uuid_str),
         back_url: "/sessions/recordings".to_string(),
         list_url: "/sessions/recordings".to_string(),
-        show_play_recording: s_type != SessionType::IacsTunnel,
+        show_play_recording: s_type != SessionType::IacsTunnel && !s_type.is_sql(),
         show_inspect_capture: has_inspectable_capture,
         inspect_url: if has_inspectable_capture {
             format!("/sessions/recordings/{}/inspect", session_uuid_str)
