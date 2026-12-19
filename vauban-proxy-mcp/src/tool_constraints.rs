@@ -485,6 +485,48 @@ mod tests {
         );
     }
 
+    /// A tool the live map did not hold yet arrives with its constraint:
+    /// from then on its calls are checked against it, the other tools
+    /// keep theirs.
+    #[test]
+    fn a_tighten_adds_the_constraint_of_a_new_tool() {
+        let mut cur =
+            parse_constraints_json(r#"{"echo":{"hitl":true,"input_schema":{}}}"#).unwrap();
+        let incoming = parse_constraints_json(
+            r#"{"rm":{"hitl":true,"forbidden_keys":["force"],"input_schema":{"type":"object"}}}"#,
+        )
+        .unwrap();
+        merge_constraints_tighten(&mut cur, incoming);
+        assert!(cur["echo"].hitl, "the tool already held is untouched");
+        assert!(cur["rm"].hitl, "the new tool needs approval");
+        let err = validate_tool_args(&cur["rm"], Some(&json!({"path": "/x", "force": true})))
+            .unwrap_err();
+        assert!(
+            matches!(&err, ArgsRefusal::Invalid(m) if m.contains("forbidden argument key: force")),
+            "{err:?}"
+        );
+        assert!(validate_tool_args(&cur["rm"], Some(&json!({"path": "/x"}))).is_ok());
+    }
+
+    /// A forbidden key is found inside an array of objects too; an array
+    /// that holds none passes.
+    #[test]
+    fn forbidden_keys_are_found_inside_arrays() {
+        let c = ToolConstraint {
+            input_schema: json!({"type": "object"}),
+            forbidden_keys: vec!["force".into()],
+            ..Default::default()
+        };
+        let hidden = json!({"ops": [{"path": "/a"}, {"path": "/b", "force": true}]});
+        let err = validate_tool_args(&c, Some(&hidden)).unwrap_err();
+        assert!(
+            matches!(&err, ArgsRefusal::Invalid(m) if m.contains("forbidden argument key: force")),
+            "{err:?}"
+        );
+        let clean = json!({"ops": [{"path": "/a"}, ["x", 1], {"path": "/b"}]});
+        assert!(validate_tool_args(&c, Some(&clean)).is_ok());
+    }
+
     #[test]
     fn an_update_never_serves_a_mixed_card() {
         let mut cur = parse_constraints_json(
