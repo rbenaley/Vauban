@@ -56,56 +56,142 @@ struct LeafHarness {
     child: Child,
     sup: IpcChannel,
     data: IpcChannel,
-    _access: IpcChannel,
+    web: Option<IpcChannel>,
+    _others: Vec<IpcChannel>,
     _fd_socket: OwnedFd,
     dir: tempfile::TempDir,
 }
 
+/// The pipes and settings the fake supervisor hands the leaf. The
+/// default is the minimal supervised boot (supervisor, data, access,
+/// FD passing, token key); each field takes one of them away or adds an
+/// optional edge.
+#[derive(Default)]
+struct Topology {
+    no_supervisor: bool,
+    no_data: bool,
+    no_access: bool,
+    no_fd_socket: bool,
+    no_token_key: bool,
+    web: bool,
+    vault: bool,
+    audit: bool,
+    /// Vault "pipes" that are directories: the leaf cannot watch them.
+    vault_unwatchable: bool,
+    /// Extra variables, set after the pipes (they win over them).
+    env: Vec<(&'static str, &'static str)>,
+}
+
 impl LeafHarness {
     fn spawn() -> Self {
+        Self::spawn_with(Topology::default())
+    }
+
+    fn spawn_with(topo: Topology) -> Self {
         // A panic while holding the lock (a failed spawn) must not turn
         // every other test into a poisoned-lock failure.
         let spawn_lock = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         let (sup, sup_leaf) = IpcChannel::pair().unwrap();
         let (data, data_leaf) = IpcChannel::pair().unwrap();
-        let (access, access_leaf) = IpcChannel::pair().unwrap();
         let (fd_socket, fd_socket_leaf) = socketpair_for_fd_passing().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let recordings = dir.path().join("recordings");
         std::fs::create_dir_all(&recordings).unwrap();
         let log = File::create(dir.path().join("leaf.log")).unwrap();
 
-        let inherited: Vec<RawFd> = vec![
-            sup_leaf.read_fd(),
-            sup_leaf.write_fd(),
-            data_leaf.read_fd(),
-            data_leaf.write_fd(),
-            access_leaf.read_fd(),
-            access_leaf.write_fd(),
-            fd_socket_leaf.as_raw_fd(),
-        ];
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vauban-proxy-mcp"));
         cmd.env_clear()
             .env("NO_COLOR", "1")
-            .env("VAUBAN_IPC_READ", sup_leaf.read_fd().to_string())
-            .env("VAUBAN_IPC_WRITE", sup_leaf.write_fd().to_string())
-            .env("VAUBAN_WEB_DATA_IPC_READ", data_leaf.read_fd().to_string())
-            .env(
+            .env("VAUBAN_RECORDING_STORAGE_PATH", &recordings);
+        // Under `cargo llvm-cov` the leaf writes its profile where the
+        // run collects them; without this its boot is never measured.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", profile);
+        }
+        let mut inherited: Vec<RawFd> = Vec::new();
+        let mut leaf_ends: Vec<IpcChannel> = Vec::new();
+        let mut others: Vec<IpcChannel> = Vec::new();
+        let mut give = |cmd: &mut Command, read: &str, write: &str, leaf: IpcChannel| {
+            cmd.env(read, leaf.read_fd().to_string())
+                .env(write, leaf.write_fd().to_string());
+            inherited.extend([leaf.read_fd(), leaf.write_fd()]);
+            leaf_ends.push(leaf);
+        };
+        if !topo.no_supervisor {
+            give(&mut cmd, "VAUBAN_IPC_READ", "VAUBAN_IPC_WRITE", sup_leaf);
+        }
+        if !topo.no_data {
+            give(
+                &mut cmd,
+                "VAUBAN_WEB_DATA_IPC_READ",
                 "VAUBAN_WEB_DATA_IPC_WRITE",
-                data_leaf.write_fd().to_string(),
-            )
-            .env("VAUBAN_ACCESS_IPC_READ", access_leaf.read_fd().to_string())
-            .env(
+                data_leaf,
+            );
+        }
+        if !topo.no_access {
+            let (access, access_leaf) = IpcChannel::pair().unwrap();
+            give(
+                &mut cmd,
+                "VAUBAN_ACCESS_IPC_READ",
                 "VAUBAN_ACCESS_IPC_WRITE",
-                access_leaf.write_fd().to_string(),
-            )
-            .env(
+                access_leaf,
+            );
+            others.push(access);
+        }
+        let mut web = None;
+        if topo.web {
+            let (ours, leaf) = IpcChannel::pair().unwrap();
+            give(
+                &mut cmd,
+                "VAUBAN_WEB_IPC_READ",
+                "VAUBAN_WEB_IPC_WRITE",
+                leaf,
+            );
+            web = Some(ours);
+        }
+        if topo.vault {
+            let (ours, leaf) = IpcChannel::pair().unwrap();
+            give(
+                &mut cmd,
+                "VAUBAN_VAULT_IPC_READ",
+                "VAUBAN_VAULT_IPC_WRITE",
+                leaf,
+            );
+            others.push(ours);
+        }
+        if topo.audit {
+            let (ours, leaf) = IpcChannel::pair().unwrap();
+            give(
+                &mut cmd,
+                "VAUBAN_AUDIT_IPC_READ",
+                "VAUBAN_AUDIT_IPC_WRITE",
+                leaf,
+            );
+            others.push(ours);
+        }
+        let mut dirs: Vec<File> = Vec::new();
+        if topo.vault_unwatchable {
+            for name in ["VAUBAN_VAULT_IPC_READ", "VAUBAN_VAULT_IPC_WRITE"] {
+                let d = File::open(dir.path()).unwrap();
+                cmd.env(name, d.as_raw_fd().to_string());
+                inherited.push(d.as_raw_fd());
+                dirs.push(d);
+            }
+        }
+        if !topo.no_fd_socket {
+            cmd.env(
                 "VAUBAN_FD_PASSING_SOCKET",
                 fd_socket_leaf.as_raw_fd().to_string(),
-            )
-            .env("VAUBAN_SESSION_TOKEN_KEY", TokenKey::generate().to_base64())
-            .env("VAUBAN_RECORDING_STORAGE_PATH", &recordings)
-            .stdin(Stdio::null())
+            );
+            inherited.push(fd_socket_leaf.as_raw_fd());
+        }
+        if !topo.no_token_key {
+            cmd.env("VAUBAN_SESSION_TOKEN_KEY", TokenKey::generate().to_base64());
+        }
+        for (name, value) in &topo.env {
+            cmd.env(name, value);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
         // SAFETY: the closure only calls fcntl(2) on fds owned by this
@@ -120,13 +206,14 @@ impl LeafHarness {
             });
         }
         let child = cmd.spawn().unwrap();
-        drop((sup_leaf, data_leaf, access_leaf, fd_socket_leaf));
+        drop((leaf_ends, fd_socket_leaf, dirs));
         drop(spawn_lock);
         let mut leaf = Self {
             child,
             sup,
             data,
-            _access: access,
+            web,
+            _others: others,
             _fd_socket: fd_socket,
             dir,
         };
@@ -367,4 +454,214 @@ fn battle_four_leaves_boot_in_parallel() {
     for handle in handles {
         handle.join().unwrap();
     }
+}
+
+/// Boot with every optional edge a supervisor hands the leaf: web (it
+/// announces itself there first), vault and audit. It serves and shuts
+/// down like the minimal boot.
+#[test]
+fn e2e_full_topology_boots_announces_itself_to_web_and_serves() {
+    let mut leaf = LeafHarness::spawn_with(Topology {
+        web: true,
+        vault: true,
+        audit: true,
+        ..Topology::default()
+    });
+    boot_and_serve(&mut leaf);
+    let web = leaf.web.as_ref().unwrap();
+    let deadline = Instant::now() + BOOT;
+    loop {
+        match web.try_recv() {
+            Ok(Message::McpProxyReady) => break,
+            Ok(other) => panic!("first web message must be McpProxyReady: {other:?}"),
+            Err(IpcError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "no McpProxyReady\n{}",
+                    leaf.log()
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("web channel: {e}\n{}", leaf.log()),
+        }
+    }
+    let log = leaf.log();
+    assert!(
+        log.contains("Vault decrypt-only IPC client initialised"),
+        "{log}"
+    );
+    assert!(log.contains("Audit IPC channel attached"), "{log}");
+    assert!(log.contains("Web IPC channel attached"), "{log}");
+}
+
+/// The leaf stops on its own when the supervisor goes away: no orphan
+/// gateway keeps serving without its parent.
+#[test]
+fn the_leaf_exits_when_its_supervisor_goes_away() {
+    let mut leaf = LeafHarness::spawn();
+    let (cert, key) = identity(true);
+    leaf.provision(cert, key);
+    leaf.ping(1);
+    let stats = leaf
+        .pong(1, BOOT)
+        .unwrap_or_else(|| panic!("no Pong\n{}", leaf.log()));
+    if stats.requests_processed == 0 {
+        // Answered by the identity wait: the next one is the main loop's.
+        leaf.ping(2);
+        let stats = leaf
+            .pong(2, BOOT)
+            .unwrap_or_else(|| panic!("no main-loop Pong\n{}", leaf.log()));
+        assert!(stats.requests_processed >= 1, "{stats:?}");
+    }
+    leaf.sup = IpcChannel::pair().unwrap().0;
+    let status = leaf
+        .wait_exit(BOOT)
+        .unwrap_or_else(|| panic!("leaf outlived its supervisor\n{}", leaf.log()));
+    assert!(status.success(), "{status:?}\n{}", leaf.log());
+    let log = leaf.log();
+    assert!(
+        log.contains("Supervisor connection closed, exiting"),
+        "{log}"
+    );
+}
+
+/// A supervisor that goes away before it hands the identity stops the
+/// leaf in its pre-sandbox wait: it never serves without an identity.
+#[test]
+fn a_supervisor_gone_before_the_identity_stops_the_leaf() {
+    let mut leaf = LeafHarness::spawn();
+    leaf.sup = IpcChannel::pair().unwrap().0;
+    let status = leaf
+        .wait_exit(BOOT)
+        .unwrap_or_else(|| panic!("leaf kept waiting\n{}", leaf.log()));
+    assert!(!status.success(), "{status:?}");
+    let log = leaf.log();
+    assert!(
+        log.contains("MCP tunnel identity required before the sandbox"),
+        "{log}"
+    );
+    assert!(!log.contains("MCP gateway ready"), "{log}");
+}
+
+/// The leaf exits with a failure, naming why, before it serves anything.
+fn assert_refuses_to_start(topo: Topology, why: &str) {
+    let mut leaf = LeafHarness::spawn_with(topo);
+    let status = leaf
+        .wait_exit(BOOT)
+        .unwrap_or_else(|| panic!("leaf started without {why}\n{}", leaf.log()));
+    assert!(!status.success(), "{status:?}");
+    let log = leaf.log();
+    assert!(log.contains(why), "expected {why:?}\n{log}");
+    assert!(!log.contains("MCP gateway ready"), "{log}");
+}
+
+#[test]
+fn attack_supervised_boot_without_a_data_pipe_is_refused() {
+    // Unparsable descriptors count as absent, for every pipe.
+    assert_refuses_to_start(
+        Topology {
+            env: vec![
+                ("VAUBAN_WEB_DATA_IPC_READ", "not-a-fd"),
+                ("VAUBAN_WEB_IPC_READ", "not-a-fd"),
+                ("VAUBAN_WEB_IPC_WRITE", "1"),
+            ],
+            ..Topology::default()
+        },
+        "MCP data pipe required under supervisor",
+    );
+}
+
+#[test]
+fn attack_supervised_boot_without_the_token_key_is_refused() {
+    assert_refuses_to_start(
+        Topology {
+            no_token_key: true,
+            ..Topology::default()
+        },
+        "VAUBAN_SESSION_TOKEN_KEY required under supervisor",
+    );
+}
+
+#[test]
+fn attack_supervised_boot_without_access_is_refused() {
+    assert_refuses_to_start(
+        Topology {
+            no_access: true,
+            ..Topology::default()
+        },
+        "AccessGuard required under supervisor",
+    );
+}
+
+#[test]
+fn attack_supervised_boot_without_the_recording_lease_is_refused() {
+    assert_refuses_to_start(
+        Topology {
+            no_fd_socket: true,
+            // An unparsable audit pipe counts as absent.
+            env: vec![
+                ("VAUBAN_AUDIT_IPC_READ", "not-a-fd"),
+                ("VAUBAN_AUDIT_IPC_WRITE", "1"),
+            ],
+            ..Topology::default()
+        },
+        "recording FD lease required under supervisor",
+    );
+}
+
+#[test]
+fn attack_web_only_boot_without_fd_passing_is_refused() {
+    assert_refuses_to_start(
+        Topology {
+            no_supervisor: true,
+            no_fd_socket: true,
+            web: true,
+            ..Topology::default()
+        },
+        "FD passing socket required under supervisor",
+    );
+}
+
+#[test]
+fn attack_web_only_boot_without_the_supervisor_channel_is_refused() {
+    // An unparsable supervisor pipe counts as no supervisor.
+    assert_refuses_to_start(
+        Topology {
+            web: true,
+            env: vec![("VAUBAN_IPC_READ", "not-a-fd")],
+            ..Topology::default()
+        },
+        "supervisor channel required before the sandbox",
+    );
+}
+
+#[test]
+fn attack_supervised_boot_with_no_data_pipe_at_all_is_refused() {
+    assert_refuses_to_start(
+        Topology {
+            no_data: true,
+            ..Topology::default()
+        },
+        "MCP data pipe required under supervisor",
+    );
+}
+
+/// A vault channel the leaf cannot watch does not stop it: it serves
+/// without credential decryption (opens that need a secret fail closed).
+#[test]
+fn an_unwatchable_vault_channel_leaves_the_leaf_serving_without_decryption() {
+    let mut leaf = LeafHarness::spawn_with(Topology {
+        vault_unwatchable: true,
+        ..Topology::default()
+    });
+    boot_and_serve(&mut leaf);
+    let log = leaf.log();
+    assert!(
+        log.contains("Failed to initialise Vault IPC client"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("Vault decrypt-only IPC client initialised"),
+        "{log}"
+    );
 }
