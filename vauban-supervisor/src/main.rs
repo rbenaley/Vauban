@@ -236,6 +236,7 @@ fn service_key_to_service(key: &str) -> Option<Service> {
         "proxy_rdp" => Some(Service::ProxyRdp),
         "proxy_iacs" => Some(Service::ProxyIacs),
         "proxy_mcp" => Some(Service::ProxyMcp),
+        "proxy_db" => Some(Service::ProxyDb),
         "mailer" => Some(Service::Mailer),
         _ => None,
     }
@@ -253,6 +254,7 @@ fn service_to_env_suffix(service: Service) -> &'static str {
         Service::ProxyRdp => "PROXY_RDP",
         Service::ProxyIacs => "PROXY_IACS",
         Service::ProxyMcp => "PROXY_MCP",
+        Service::ProxyDb => "PROXY_DB",
         Service::Mailer => "MAILER",
         Service::Supervisor => "SUPERVISOR",
     }
@@ -2890,6 +2892,7 @@ fn service_to_key(service: Service) -> &'static str {
         Service::ProxyRdp => "proxy_rdp",
         Service::ProxyIacs => "proxy_iacs",
         Service::ProxyMcp => "proxy_mcp",
+        Service::ProxyDb => "proxy_db",
         Service::Mailer => "mailer",
         Service::Supervisor => "supervisor",
     }
@@ -5092,6 +5095,7 @@ fn service_key_to_enum(key: &str) -> Option<Service> {
         "proxy_rdp" => Some(Service::ProxyRdp),
         "proxy_iacs" => Some(Service::ProxyIacs),
         "proxy_mcp" => Some(Service::ProxyMcp),
+        "proxy_db" => Some(Service::ProxyDb),
         "mailer" => Some(Service::Mailer),
         _ => None,
     }
@@ -5955,6 +5959,7 @@ mod tests {
                 Service::ProxyRdp => "proxy_rdp",
                 Service::ProxyIacs => "proxy_iacs",
                 Service::ProxyMcp => "proxy_mcp",
+                Service::ProxyDb => "proxy_db",
                 Service::Supervisor => continue, // Supervisor not in services
             };
 

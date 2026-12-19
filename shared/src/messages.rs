@@ -1312,6 +1312,11 @@ pub enum Service {
     Mailer,
     /// MCP L7 proxy (Streamable HTTP). Discriminant 10 — append only.
     ProxyMcp,
+    /// SQL proxy. Hosts the russh sshd that SQL clients open their
+    /// tunnel on, speaks MySQL and PostgreSQL to them, and reaches the
+    /// database over a socket the supervisor brokers. Discriminant 11
+    /// — append only.
+    ProxyDb,
 }
 
 impl Service {
@@ -1333,6 +1338,7 @@ impl Service {
             Service::ProxyIacs => 8,
             Service::Mailer => 9,
             Service::ProxyMcp => 10,
+            Service::ProxyDb => 11,
         }
     }
 }
@@ -5214,8 +5220,9 @@ mod tests {
             Service::ProxyIacs,
             Service::Mailer,
             Service::ProxyMcp,
+            Service::ProxyDb,
         ];
-        assert_eq!(services.len(), 11);
+        assert_eq!(services.len(), 12);
     }
 
     /// Drift pin: the wire discriminants are an immutable contract
@@ -5237,6 +5244,7 @@ mod tests {
         assert_eq!(Service::ProxyIacs.as_token_discriminant(), 8);
         assert_eq!(Service::Mailer.as_token_discriminant(), 9);
         assert_eq!(Service::ProxyMcp.as_token_discriminant(), 10);
+        assert_eq!(Service::ProxyDb.as_token_discriminant(), 11);
     }
 
     /// Pinned variant count -- adding a new Service MUST update this
@@ -5256,10 +5264,11 @@ mod tests {
             Service::ProxyIacs,
             Service::Mailer,
             Service::ProxyMcp,
+            Service::ProxyDb,
         ];
         assert_eq!(
             all.len(),
-            11,
+            12,
             "Service enum has changed -- update topology, mailer whitelist, broker gate, and proxy_*::env_suffix"
         );
     }
