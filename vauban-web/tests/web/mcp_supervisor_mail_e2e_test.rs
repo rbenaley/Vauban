@@ -356,3 +356,266 @@ async fn a_hitl_pending_whose_reviewers_cannot_be_read_is_logged_as_an_error() {
     assert_eq!(queued, 0);
     test_db::cleanup(&mut conn).await;
 }
+
+// ------------------------------------------------ every mail on every path
+
+/// Mails queued so far for `email`, of kind `kind`.
+async fn mails_to(conn: &mut vauban_web::db::DbConnection, kind: &str, email: &str) -> i64 {
+    email_outbox::table
+        .filter(email_outbox::event_kind.eq(kind))
+        .filter(email_outbox::recipient.eq(email))
+        .count()
+        .get_result(conn)
+        .await
+        .unwrap()
+}
+
+async fn set_email(conn: &mut vauban_web::db::DbConnection, user_id: i32, email: &str) {
+    diesel::update(
+        vauban_web::schema::users::table.filter(vauban_web::schema::users::id.eq(user_id)),
+    )
+    .set(vauban_web::schema::users::email.eq(email))
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+async fn disable(conn: &mut vauban_web::db::DbConnection, user_id: i32) {
+    diesel::update(
+        vauban_web::schema::users::table.filter(vauban_web::schema::users::id.eq(user_id)),
+    )
+    .set(vauban_web::schema::users::is_active.eq(false))
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+/// The requester of a HITL call learns of a denial, and of any other
+/// decision under its own name; an unknown or disabled requester is not
+/// mailed, and a session that is not a UUID is named "MCP session".
+#[tokio::test]
+#[serial]
+async fn the_requester_learns_every_hitl_decision_it_can_receive() {
+    use vauban_web::services::mcp_mail::queue_hitl_decided;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let state = mailing_state(app, access_granting_supervise_to(&[]));
+    let requester = create_test_user(&mut conn, &app.auth_service, &unique_name("ml_req")).await;
+    let req_uuid = requester.user.uuid.to_string();
+    let email = requester.user.email.clone();
+    for (pending, decision) in [("p-deny", "deny"), ("p-exp", "expired")] {
+        queue_hitl_decided(
+            &state,
+            "not-a-uuid",
+            pending,
+            "delete_task",
+            &req_uuid,
+            decision,
+            "boss",
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(mails_to(&mut conn, "mcp.hitl_decided", &email).await, 2);
+    let bodies: Vec<String> = email_outbox::table
+        .filter(email_outbox::recipient.eq(&email))
+        .select(email_outbox::body_text)
+        .load(&mut conn)
+        .await
+        .unwrap();
+    assert!(bodies.iter().any(|b| b.contains("denied")), "{bodies:?}");
+    assert!(
+        bodies.iter().all(|b| b.contains("MCP session")),
+        "{bodies:?}"
+    );
+
+    queue_hitl_decided(
+        &state,
+        "s",
+        "p-x",
+        "t",
+        &uuid::Uuid::new_v4().to_string(),
+        "approve",
+        "boss",
+    )
+    .await
+    .unwrap();
+    disable(&mut conn, requester.user.id).await;
+    queue_hitl_decided(&state, "s", "p-y", "t", &req_uuid, "approve", "boss")
+        .await
+        .unwrap();
+    assert_eq!(mails_to(&mut conn, "mcp.hitl_decided", &email).await, 2);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A contestation nobody may review mails nobody; the same contestation
+/// queued twice is mailed once.
+#[tokio::test]
+#[serial]
+async fn a_contestation_is_mailed_once_and_only_to_reviewers() {
+    use vauban_web::services::mcp_mail::queue_contestation_opened;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let opener = create_test_user(&mut conn, &app.auth_service, &unique_name("ml_op")).await;
+    let staff = create_staff_only_user(&mut conn, &app.auth_service, &unique_name("ml_st")).await;
+    let row = contestation(opener.user.id, opener.user.id);
+
+    let nobody = mailing_state(app, access_granting_supervise_to(&[]));
+    queue_contestation_opened(&nobody, &row, &opener.user.username)
+        .await
+        .unwrap();
+    assert_eq!(
+        mails_to(&mut conn, "mcp.contestation_opened", &staff.user.email).await,
+        0
+    );
+    let staff_reviews = mailing_state(app, access_granting_supervise_to(&["role:staff"]));
+    for _ in 0..2 {
+        queue_contestation_opened(&staff_reviews, &row, &opener.user.username)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        mails_to(&mut conn, "mcp.contestation_opened", &staff.user.email).await,
+        1
+    );
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A resolved contestation reaches its opener and, when someone else was
+/// contested, that person too, once each; nobody usable means no mail,
+/// and an address the mailer refuses is an error naming it.
+#[tokio::test]
+#[serial]
+async fn a_resolved_contestation_reaches_opener_and_subject() {
+    use vauban_web::services::mcp_mail::queue_contestation_resolved;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let state = mailing_state(app, access_granting_supervise_to(&[]));
+    let opener = create_test_user(&mut conn, &app.auth_service, &unique_name("ml_ro")).await;
+    let subject = create_test_user(&mut conn, &app.auth_service, &unique_name("ml_rs")).await;
+    let row = contestation(opener.user.id, subject.user.id);
+    for _ in 0..2 {
+        queue_contestation_resolved(&state, &row, "boss", "upheld")
+            .await
+            .unwrap();
+    }
+    for email in [&opener.user.email, &subject.user.email] {
+        assert_eq!(
+            mails_to(&mut conn, "mcp.contestation_resolved", email).await,
+            1
+        );
+    }
+
+    let lone = contestation(opener.user.id, opener.user.id);
+    disable(&mut conn, opener.user.id).await;
+    queue_contestation_resolved(&state, &lone, "boss", "upheld")
+        .await
+        .unwrap();
+    assert_eq!(
+        mails_to(&mut conn, "mcp.contestation_resolved", &opener.user.email).await,
+        1
+    );
+
+    set_email(
+        &mut conn,
+        subject.user.id,
+        "s@example.test\r\nBcc: x@example.test",
+    )
+    .await;
+    let err = queue_contestation_resolved(&state, &row, "boss", "overturned")
+        .await
+        .unwrap_err();
+    assert!(err.contains("s@example.test"), "{err}");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A drift mail for a requester web no longer knows still reaches the
+/// approvers, keyed on the session when no mandate is named; with nobody
+/// to mail, nothing is queued.
+#[tokio::test]
+#[serial]
+async fn a_drift_mail_for_an_unknown_requester_reaches_the_approvers() {
+    use shared::mcp_drift_iam::McpDriftIam;
+    use vauban_web::services::mcp_drift_mail::DriftChange;
+    use vauban_web::services::mcp_mail::{queue_mandate_drift, queue_tool_definition_drift};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let state = mailing_state(app, access_granting_supervise_to(&[]));
+    let ghost = uuid::Uuid::new_v4().to_string();
+    let changes = [DriftChange {
+        tool: "echo".into(),
+        fields: "description".into(),
+    }];
+    // No change, no mail.
+    queue_tool_definition_drift(&state, uuid::Uuid::new_v4(), "a", &[], "w0", None)
+        .await
+        .unwrap();
+
+    queue_mandate_drift(
+        &state,
+        "sess-1",
+        "echo",
+        "drift",
+        "  ",
+        &ghost,
+        McpDriftIam::Terminate,
+    )
+    .await
+    .unwrap();
+    queue_tool_definition_drift(
+        &state,
+        uuid::Uuid::new_v4(),
+        "a",
+        &changes,
+        "w1",
+        Some(&ghost),
+    )
+    .await
+    .unwrap();
+    let total: i64 = email_outbox::table
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(total, 0, "nobody to mail");
+
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("ml_ad")).await;
+    queue_mandate_drift(
+        &state,
+        "sess-1",
+        "echo",
+        "drift",
+        "",
+        &ghost,
+        McpDriftIam::Terminate,
+    )
+    .await
+    .unwrap();
+    queue_tool_definition_drift(
+        &state,
+        uuid::Uuid::new_v4(),
+        "a",
+        &changes,
+        "w1",
+        Some(&ghost),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mails_to(&mut conn, "mcp.mandate_drift", &admin.user.email).await,
+        1
+    );
+    assert_eq!(
+        mails_to(&mut conn, "mcp.tool_definition_drift", &admin.user.email).await,
+        1
+    );
+    let body: String = email_outbox::table
+        .filter(email_outbox::event_kind.eq("mcp.mandate_drift"))
+        .select(email_outbox::body_text)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(body.contains("sess-1"), "{body}");
+    test_db::cleanup(&mut conn).await;
+}
