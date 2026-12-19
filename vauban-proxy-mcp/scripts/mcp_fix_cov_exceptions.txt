@@ -17,7 +17,6 @@ vauban-access/src/main.rs:~if let Err(e) = dispatch_authorized(channel, state, m
 # unreachable database before the first query is covered by
 # gwt_an_unreachable_database_is_logged_not_fatal.
 vauban-web/src/services/session_termination.rs:~Err(e) => tracing::warn!(
-vauban-web/src/services/session_termination.rs:~resend terminate: list failed
 # Same class inside the MCP rule revoke: the open-ticket list loaded, then
 # terminating one row failed. An unreachable database before the first query
 # returns from revoke_sessions_for_rule_change itself and never reaches this warn.
@@ -26,16 +25,10 @@ vauban-web/src/services/session_termination.rs:~resend terminate: list failed
 vauban-web/src/services/rule_revoke.rs:156
 vauban-web/src/services/mcp_rule_prune.rs:74
 
-# web `fn main` starts the 30 s recheck loop; the loop calls `recheck_tick`
-# only after a real tick. `recheck_tick` itself is driven by
-# gwt_lost_terminate_is_resent_by_the_recheck; the pin
-# lost_terminates_are_resent_by_the_safety_net checks main.rs spawns it.
-# The tick summary is an info! event, skipped when tests install no
-# subscriber; llvm-cov then marks the macro and the closing brace of its
-# `if` as missed although the test asserts the branch is taken (resent >= 3).
+# web `fn main` starts the 30 s recheck loop; the pin
+# lost_terminates_are_resent_by_the_safety_net checks main.rs spawns it
+# (the loop itself is driven by policy_recheck_loop_cuts_a_due_visit_on_its_own).
 vauban-web/src/main.rs:~policy_recheck::spawn_policy_recheck(app_state.clone());
-vauban-web/src/services/policy_recheck.rs:~recheck_tick(&state, &mut failures).await;
-vauban-web/src/services/policy_recheck.rs:136
 
 # Heartbeat Pong replies of the web supervisor loop: field added to the shared
 # ServiceStats literal (always 0 outside proxy-mcp); the loop needs the
@@ -63,15 +56,6 @@ vauban-access/src/mcp_rule_tools.rs:217
 vauban-access/src/mcp_rule_tools.rs:218
 vauban-access/src/mcp_rule_tools.rs:219
 
-# MCP access recheck: a terminate IPC that fails needs a proxy-mcp link whose
-# send errors after the database cut; the no-link branch and the cut itself
-# are tested (gwt_lost_access_recheck_terminate_is_resent). The recheck loop
-# body runs only from web `fn main`; run_once and decide_undecided_cuts
-# are driven directly by tests.
-vauban-web/src/services/mcp_recheck.rs:~Some(Err(e)) => tracing::warn!(
-vauban-web/src/services/mcp_recheck.rs:~run_once(&state).await;
-vauban-web/src/services/mcp_recheck.rs:~decide_undecided_cuts(&state).await;
-
 # Binary-only wiring: web `fn main` (proxy-mcp pump reap and the production
 # router; tests/common mirrors the matrix route and drives the handler), the
 # access main loop (capsicum, supervisor pipes; rustfmt splits the
@@ -91,22 +75,7 @@ vauban-supervisor/src/main.rs:~handle_audit_log_file_request(request_id, &segmen
 # the NotSent from `ready()` are tested. A run may hit it by chance.
 vauban-proxy-mcp/src/upstream_http.rs:402  # [race:UpstreamError::NotSent] connection closed between ready() and try_send_request
 
-# Connect success swaps the page: it needs a session token minted by access
-# and an opened visit on proxy-mcp (same as the MCP open entries above).
-# ComputeMcpEffectiveTools fails only when access cannot reach PostgreSQL;
-# its empty answer is tested (connect_and_hop1_refuse_when_no_approved_tool_is_granted).
-vauban-web/src/handlers/web/mcp.rs:~tracing::error!(error = %e, "access ComputeMcpEffectiveTools failed");
-
-# MCP access forms, defence in depth: every role of the default Casbin policy
-# that passes require_mcp_zone also holds access_rules:write, so these
-# refusals only run with a customised policy. Askama render of a fixed
-# template cannot fail at run time. Access refuses a delete only when
-# PostgreSQL fails after the rule was loaded.
-vauban-web/src/handlers/web/mcp_access.rs:612
-vauban-web/src/handlers/web/mcp_access.rs:613
-vauban-web/src/handlers/web/mcp_access.rs:614
-vauban-web/src/handlers/web/mcp_access.rs:615
-vauban-web/src/handlers/web/mcp_access.rs:616
+# MCP access matrix: Askama render of a fixed template cannot fail at run time.
 vauban-web/src/handlers/web/mcp_access.rs:638
 vauban-web/src/handlers/web/mcp_access.rs:639
 vauban-web/src/handlers/web/mcp_access.rs:640
@@ -338,3 +307,47 @@ vauban-proxy-mcp/src/main.rs:5883  # [race:});] end of the spawned web_ipc_loop 
 # 28 times): a gap region after the early returns. Both arms are tested
 # (persist_seal_survives_ram_evict, a_mission_the_database_cannot_store_is_refused_not_kept).
 vauban-access/src/mcp_pdp.rs:134  # closing brace of the persist block (llvm-cov gap region)
+# Askama render of a fixed template (no fallible filter, every field a
+# plain value) cannot fail at run time.
+vauban-web/src/handlers/web/mcp_access.rs:~"MCP access list render failed"  # Askama render of a fixed template
+vauban-web/src/handlers/web/mcp_access.rs:~"Failed to render MCP access rules"  # same
+vauban-web/src/handlers/web/mcp_access.rs:~"MCP access create render failed"  # same
+vauban-web/src/handlers/web/mcp_access.rs:~"MCP access detail render failed"  # same
+vauban-web/src/handlers/web/mcp_access.rs:~"MCP access edit render failed"  # same
+vauban-web/src/handlers/web/mcp_access.rs:~flash_redirect(flash.error("Failed to render form"), "/sessions/mcp/access")  # same (create and edit)
+vauban-web/src/handlers/web/mcp_access.rs:~flash_redirect(flash.error("Failed to render rule"), "/sessions/mcp/access")  # same
+vauban-web/src/handlers/web/mcp_hitl.rs:~"MCP HITL template render failed"  # same
+vauban-web/src/handlers/web/mcp_hitl.rs:~flash_redirect(flash.error("Failed to render HITL queue"), "/sessions")  # same
+vauban-web/src/handlers/web/mcp.rs:~"render mcp_session.html"  # same
+vauban-web/src/handlers/web/mcp.rs:~"Session opened but page render failed"  # same
+vauban-web/src/handlers/web/mcp_access.rs:527  # Err arm of that render (list)
+vauban-web/src/handlers/web/mcp_access.rs:529  # same
+vauban-web/src/handlers/web/mcp_access.rs:531  # same
+vauban-web/src/handlers/web/mcp_access.rs:590  # Err arm of that render (create)
+vauban-web/src/handlers/web/mcp_access.rs:834  # Err arm of that render (detail)
+vauban-web/src/handlers/web/mcp_access.rs:911  # Err arm of that render (edit)
+vauban-web/src/handlers/web/mcp_hitl.rs:87  # Err arm of that render (HITL queue)
+vauban-web/src/handlers/web/mcp.rs:401  # Err arm of that render (session page)
+# Defence in depth: WebAuthUser (Connect) and AuthUser (API hop 1) only
+# extract an MFA-verified principal, so neither handler sees one without MFA.
+vauban-web/src/handlers/web/mcp.rs:~return fail_connect(is_htmx, flash, "MFA verification required for this asset");  # unreachable behind WebAuthUser
+vauban-web/src/handlers/api/mcp_sessions.rs:128  # unreachable behind the AuthUser extractor
+vauban-web/src/handlers/api/mcp_sessions.rs:129  # same
+vauban-web/src/handlers/api/mcp_sessions.rs:130  # same
+# The proxy-mcp pending list mutex is poisoned only by a panic under the
+# lock, and nothing under it can panic.
+vauban-web/src/ipc/proxy_mcp.rs:~Err(_) => Vec::new(),  # poisoned mutex
+# RateLimiter has only in-memory and disabled backends: check() never errs.
+vauban-web/src/handlers/mcp_relay.rs:~Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),  # RateLimiter::check never returns Err
+# The virtual "All assets" group is seeded by migration and holds every
+# asset, so an asset is never in no group at all.
+vauban-web/src/services/mcp_drift.rs:629  # return None when the asset is in no group (virtual group always present)
+vauban-web/src/services/mcp_session.rs:171  # return when the asset is in no group (virtual group always present)
+vauban-web/src/services/mcp_session.rs:246  # same
+# A database error (not a refusal) from the last-superuser check, between
+# two statements of the serializable account-delete transaction: not
+# reproducible deterministically.
+vauban-web/src/services/mcp_drift.rs:~Err(e) => return Err(e),  # DB error mid-transaction in the drift account delete
+# llvm-cov gap region: the closing brace of `if let Some(obj)` on a value
+# that is always a JSON object.
+vauban-web/src/services/mcp_discover.rs:728  # closing brace (llvm-cov gap region)
