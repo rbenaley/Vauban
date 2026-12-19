@@ -662,20 +662,23 @@ its tunnel quickly. Run with `RUST_LOG=debug` on `vauban-proxy-mcp`.
 
 ## W -- a retry loop cannot fill the shared WORM queue
 
-An agent that retries in a loop keeps every request in its visit's
-recording, but sends at most ten of them a minute to the WORM queue every
-proxy shares.
+An agent that retries in a loop sends at most ten of its refused
+retries a minute to the WORM queue every proxy shares, and to its visit's
+recording; the rest are counted in one line of each.
+
 
 1. Keep the MCP asset's `connection_config.envelope_on_exceed` at
    `"throttle"` (the default). Open a visit and send 160 `tools/call` of
    a granted tool within 60 s (the envelope admits 120). Pass: the last
-   forty get `-32029` `rate_limited`; the visit JSONL has forty
+   forty get `-32029` `rate_limited`; the visit JSONL has ten
    `tools/call` lines with `decision` `throttle`.
 2. End the visit from the console. Pass: the WORM log holds ten
    `McpToolCallThrottled` lines with `decision` `throttle` for this
    visit, then one `McpToolCallThrottled` line with `event`
    `mcp_throttle_coalesced`, `suppressed` `30` and `window_seconds` `60`,
-   before the visit's `McpRecordingFinalized`.
+   before the visit's `McpRecordingFinalized`; the visit JSONL has the
+   same `mcp_throttle_coalesced` line (`suppressed` `30`) before
+   `session_end`.
 3. Open a visit and call a tool that is not granted twenty times. Pass:
    the WORM log holds all twenty `McpToolCallDenied` lines (a rule's
    refusal is never coalesced).
@@ -741,6 +744,13 @@ asset's transport).
    body with `id` `null`; `/stats` shows no new `list_tasks`.
 3. While a visit holds eight calls in flight, call `list_tasks` from a
    second visit (another agent). Pass: it is answered at once.
+4. On a visit of an asset in tunnel mode, hold eight `slow_echo` calls
+   with `{"slow_seconds": 30}` and, while they run, send 2000
+   `list_tasks` through the tunnel. Pass: each gets `relay_busy`; the
+   visit stays open (never `recording_limit`); end it from the console:
+   the JSONL has ten `tools/call` lines with `reason_code` `relay_busy`
+   in the first minute and, before `session_end`, an
+   `mcp_throttle_coalesced` line whose `suppressed` counts the others.
 
 ## H -- a visit's recording is bounded
 
@@ -749,7 +759,7 @@ visit ends, and nothing it did is lost silently.
 
 1. Open a visit and send `tools/call` of a granted tool in a loop, each
    with a 900 KiB string argument (under the 1 MiB request cap). Pass:
-   after about 290 requests (throttled ones are recorded too) the agent
+   after about 290 requests (throttled ones count, ten a minute) the agent
    gets `-32004` with `data.reason` `recording_limit` and the message
    "Session closed because its recording reached the size limit. Open a
    new session to continue."; the next request gets the same answer;

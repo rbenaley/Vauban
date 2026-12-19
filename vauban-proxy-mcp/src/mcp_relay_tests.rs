@@ -523,10 +523,10 @@ async fn coalesced_at_end(
     (kind, d)
 }
 
-/// Attack: an agent retries a throttled call in a tight loop. Every
-/// request keeps its JSONL line, but only the first ten of the minute
-/// reach the WORM queue every proxy shares; the rest are counted in one
-/// `mcp_throttle_coalesced` line written when the visit ends.
+/// Attack: an agent retries a throttled call in a tight loop. Only the
+/// first ten of the minute reach the WORM queue every proxy shares, and
+/// the visit's JSONL; the rest are counted in one
+/// `mcp_throttle_coalesced` line, in both, written when the visit ends.
 #[tokio::test]
 async fn attack_a_throttle_loop_reaches_the_worm_coalesced() {
     let mut e = E2e::start_with(Mode::default(), |s| s.envelope_max = 1).await;
@@ -542,8 +542,8 @@ async fn attack_a_throttle_loop_reaches_the_worm_coalesced() {
     let throttled = |v: &Value| v["event"] == "tools/call" && v["decision"] == "throttle";
     assert_eq!(
         e.tool_events().iter().filter(|v| throttled(v)).count(),
-        N,
-        "the visit's record keeps every request"
+        10,
+        "the visit's record keeps its share"
     );
     let sent = worm_events(&mut rx)
         .into_iter()
@@ -558,6 +558,37 @@ async fn attack_a_throttle_loop_reaches_the_worm_coalesced() {
         json!({"session_id": e.sid, "event": "mcp_throttle_coalesced",
                "suppressed": N - 10, "window_seconds": 60})
     );
+    assert_eq!(
+        jsonl_coalesced_at_end(&e).await,
+        d,
+        "the JSONL holds the count"
+    );
+}
+
+/// The visit's coalesced JSONL line, once its end is written; `ts`
+/// checked then removed.
+async fn jsonl_coalesced_at_end(e: &E2e) -> Value {
+    let lines = wait_for("the end line", || {
+        let lines = e.jsonl();
+        lines
+            .iter()
+            .any(|v| v["event"] == "session_end")
+            .then_some(lines)
+    })
+    .await;
+    let mut found: Vec<Value> = lines
+        .into_iter()
+        .filter(|v| {
+            v["event"]
+                .as_str()
+                .is_some_and(|ev| ev.ends_with("_coalesced"))
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let mut d = found.remove(0);
+    assert!(d["ts"].is_string(), "{d}");
+    d.as_object_mut().unwrap().remove("ts");
+    d
 }
 
 /// Attack: an agent retries a quarantined tool and a paused visit in a
@@ -592,7 +623,7 @@ async fn attack_a_refusal_loop_keeps_a_bystanders_worm_share() {
         let (_, out) = e.call("echo", json!({"msg": "x"})).await;
         assert_eq!(out["error"]["message"], "session_suspended", "{i}: {out}");
     }
-    assert_eq!(e.tool_events().len(), 40, "the record keeps every request");
+    assert_eq!(e.tool_events().len(), 10, "the record keeps its share");
     let (_, out) = post(
         e.state.clone(),
         by_token,
@@ -618,6 +649,11 @@ async fn attack_a_refusal_loop_keeps_a_bystanders_worm_share() {
             {"decision": "deny", "reason": "tool_definition_drift", "suppressed": 10},
             {"decision": "suspended", "reason": "session_suspended", "suppressed": 20}
         ]})
+    );
+    assert_eq!(
+        jsonl_coalesced_at_end(&e).await,
+        d,
+        "the JSONL holds the count"
     );
 }
 

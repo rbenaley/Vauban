@@ -1970,3 +1970,61 @@ async fn relay_busy_answers_and_lines_are_frozen() {
         r#"{"error":{"code":-32029,"data":{"message":"Vauban is relaying too many requests; retry in a moment.","reason":"relay_busy"},"message":"rate_limited"},"id":null,"jsonrpc":"2.0"}"#
     );
 }
+
+/// The visit's JSONL keeps ten retryable refusals a minute and counts
+/// the rest in the coalesced line auditors read: its whole shape, `ts`
+/// aside, at the visit's end (a tunnel visit reached directly, then
+/// throttled: `mcp_refusals_coalesced` with a count per decision and
+/// reason). The share and the window are frozen.
+#[tokio::test]
+async fn the_jsonl_coalesced_refusals_line_is_frozen() {
+    assert_eq!(crate::audit::THROTTLE_WORM_PER_WINDOW, 10);
+    assert_eq!(crate::audit::THROTTLE_WORM_WINDOW_SECS, 60);
+    let e = E2e::start_with(Mode::default(), |s| {
+        s.transport = "tunnel".into();
+    })
+    .await;
+    e.state.audit.clock().freeze(1_000_000.0);
+    for _ in 0..12 {
+        let (_, out) = e.rpc("tools/list", json!({})).await;
+        assert_eq!(out["error"]["message"], "tunnel_required", "{out}");
+    }
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .unwrap()
+        .transport = "direct".into();
+    let held: Vec<_> = (0..crate::relay_busy::MAX_INFLIGHT_PER_VISIT)
+        .map(|_| e.state.visit_slots.take(&e.sid).unwrap())
+        .collect();
+    for _ in 0..3 {
+        let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert_eq!(out["error"]["data"]["reason"], "relay_busy", "{out}");
+    }
+    drop(held);
+    e.state.terminate_session(&e.sid, "user_terminated");
+    let lines = crate::test_support::wait_for("session_end", || {
+        let lines = e.jsonl();
+        lines
+            .iter()
+            .any(|v| v["event"] == "session_end")
+            .then_some(lines)
+    })
+    .await;
+    let mut summary = lines
+        .into_iter()
+        .find(|v| v["event"] == "mcp_refusals_coalesced")
+        .unwrap();
+    assert!(summary["ts"].is_string());
+    summary.as_object_mut().unwrap().remove("ts");
+    assert_eq!(
+        summary,
+        json!({"session_id": e.sid, "event": "mcp_refusals_coalesced",
+        "suppressed": 5, "window_seconds": 60,
+        "counts": [
+            {"decision": "deny", "reason": "tunnel_required", "suppressed": 2},
+            {"decision": "throttle", "reason": "relay_busy", "suppressed": 3}
+        ]})
+    );
+}

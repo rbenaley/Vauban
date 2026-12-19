@@ -126,15 +126,20 @@ struct McpAuditInner {
     last_ts: AtomicU64,
     worm: Arc<WormOverflow>,
     coalesced: Arc<RefusalCoalescer>,
+    /// The same windows for the visit's JSONL ([`is_coalesced_jsonl_refusal`]).
+    jsonl_coalesced: Arc<RefusalCoalescer>,
     clock: Clock,
 }
 
 /// Retryable refused lines of one visit ([`is_retryable_refusal`]: a
 /// throttle, a paused visit, a refusal Vauban or the server causes, a
 /// poll of a pending call, a replay from the cache) that reach the WORM
-/// log in a window. The rest stay in the visit's JSONL only and are
-/// counted in one coalesced WORM line: an agent retrying in a loop cannot
-/// fill the WORM queue every proxy shares (wire, frozen).
+/// log in a window. The rest are counted in one coalesced WORM line: an
+/// agent retrying in a loop cannot fill the WORM queue every proxy
+/// shares. The visit's JSONL keeps as many of its retryable refusals
+/// ([`is_coalesced_jsonl_refusal`]) a window, and counts the rest in the
+/// same coalesced line: an agent retrying in a loop cannot fill its own
+/// recording and end on `recording_limit` (wire, frozen).
 pub const THROTTLE_WORM_PER_WINDOW: u32 = 10;
 /// The window of [`THROTTLE_WORM_PER_WINDOW`], in seconds.
 pub const THROTTLE_WORM_WINDOW_SECS: u32 = 60;
@@ -155,14 +160,18 @@ const FINISHED_VISIT_KEEP_SECS: f64 = 600.0;
 /// Refusals Vauban or the server cause, which an agent is right to
 /// retry: access unreachable or without the mission, a step still in
 /// flight, a server that changed or cannot be verified, a paused visit,
-/// a call whose rules changed while it waited.
-pub(crate) const RETRYABLE_DENY_REASONS: [&str; 6] = [
+/// a call whose rules changed while it waited, a request of a tunnel
+/// visit sent on the direct door, a request past the visit's share of
+/// the relay.
+pub(crate) const RETRYABLE_DENY_REASONS: [&str; 8] = [
     "pdp_unavailable",
     "step_inflight",
     "server_unverifiable",
     "tool_definition_drift",
     "session_suspended",
     crate::relay_recheck::REFUSED_WHILE_WAITING,
+    "tunnel_required",
+    crate::relay_busy::RELAY_BUSY,
 ];
 
 /// A line an agent retrying in a loop repeats: a throttle, a paused
@@ -174,6 +183,19 @@ pub(crate) const RETRYABLE_DENY_REASONS: [&str; 6] = [
 pub(crate) fn is_retryable_refusal(decision: &str, reason: &str) -> bool {
     match decision {
         "throttle" | "suspended" | "hitl_pending" | "mandate_replay" => true,
+        "deny" | "hitl_deny" => RETRYABLE_DENY_REASONS.contains(&reason),
+        _ => false,
+    }
+}
+
+/// A refused line whose JSONL copy is coalesced: a throttle (the
+/// envelope's or `relay_busy`), a paused visit, or a refusal listed in
+/// [`RETRYABLE_DENY_REASONS`]. A poll of a pending call and a replay
+/// from the cache are no refusal and are always written; a policy
+/// refusal is always written in full.
+pub(crate) fn is_coalesced_jsonl_refusal(decision: &str, reason: &str) -> bool {
+    match decision {
+        "throttle" | "suspended" => true,
         "deny" | "hitl_deny" => RETRYABLE_DENY_REASONS.contains(&reason),
         _ => false,
     }
@@ -576,6 +598,7 @@ impl McpAudit {
                 last_ts: AtomicU64::new(0),
                 worm: WormOverflow::new(),
                 coalesced: Arc::default(),
+                jsonl_coalesced: Arc::default(),
                 clock: Clock::default(),
             }),
         }
@@ -608,6 +631,7 @@ impl McpAudit {
                 last_ts: AtomicU64::new(self.inner.last_ts.load(Ordering::SeqCst)),
                 worm: Arc::clone(&self.inner.worm),
                 coalesced: Arc::clone(&self.inner.coalesced),
+                jsonl_coalesced: Arc::clone(&self.inner.jsonl_coalesced),
                 clock: self.inner.clock.clone(),
             }),
         }
@@ -779,6 +803,40 @@ impl McpAudit {
         self.inner.recording.append_jsonl(session_id, event)
     }
 
+    /// The JSONL line of a refused request, unless it is a retryable
+    /// refusal ([`is_coalesced_jsonl_refusal`]) past the visit's share of
+    /// the window ([`THROTTLE_WORM_PER_WINDOW`]): then it is only counted.
+    /// The first such line of a new window brings the last one's counts,
+    /// in the coalesced line the WORM log reads; counts a refused write
+    /// lost go back to the window.
+    fn append_refusal_jsonl(
+        &self,
+        session_id: &str,
+        decision: &str,
+        reason: &str,
+        event: Value,
+    ) -> std::io::Result<()> {
+        if is_coalesced_jsonl_refusal(decision, reason) {
+            let now = self.inner.clock.now();
+            match self
+                .inner
+                .jsonl_coalesced
+                .gate(session_id, decision, reason, now)
+            {
+                CoalescedWorm::Skip => return Ok(()),
+                CoalescedWorm::SummaryThenSend(counts) => {
+                    let (_, summary) = coalesced_summary(session_id, &counts);
+                    if let Err(e) = self.append_jsonl(session_id, summary) {
+                        self.inner.jsonl_coalesced.restore(session_id, counts);
+                        return Err(e);
+                    }
+                }
+                CoalescedWorm::Send => {}
+            }
+        }
+        self.append_jsonl(session_id, event)
+    }
+
     /// Security events also reach the WORM log, so the relay goes on; a lost
     /// JSONL line is logged and counted, never silent.
     fn append_security_event(&self, session_id: &str, event: Value) {
@@ -870,7 +928,7 @@ impl McpAudit {
             "args": args_r,
             "response": resp_r,
         });
-        self.append_jsonl(session_id, event.clone())?;
+        self.append_refusal_jsonl(session_id, decision, reason_code, event.clone())?;
 
         let event_type = match decision {
             "deny" | "hitl_deny" | "suspended" => AuditEventType::McpToolCallDenied,
@@ -1108,9 +1166,9 @@ impl McpAudit {
         if let (Value::Object(dst), Value::Object(src)) = (&mut line, extra) {
             dst.extend(src);
         }
-        self.append_jsonl(session_id, line.clone())?;
         let decision = line["decision"].as_str().unwrap_or_default().to_string();
         let reason = line["reason"].as_str().unwrap_or_default().to_string();
+        self.append_refusal_jsonl(session_id, &decision, &reason, line.clone())?;
         let event_type = match decision.as_str() {
             "throttle" => AuditEventType::McpToolCallThrottled,
             "upstream_error" => AuditEventType::McpToolCallUpstreamFailed,
@@ -1517,6 +1575,20 @@ impl McpAudit {
                 let suppressed: u64 = counts.values().sum();
                 error!(session_id = %sid, why = e.why, suppressed, "MCP coalesced count refused by the audit pipe");
             }
+            // The refused lines its JSONL only counted are on record
+            // before its end, whatever the recording's cap.
+            let counts = this
+                .inner
+                .jsonl_coalesced
+                .take(&sid, this.inner.clock.now());
+            if !counts.is_empty() {
+                let (_, summary) = coalesced_summary(&sid, &counts);
+                if let Err(e) = this.inner.recording.append_owed(&sid, summary) {
+                    JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    let suppressed: u64 = counts.values().sum();
+                    error!(session_id = %sid, error = %e, suppressed, "MCP coalesced count not appended to the visit JSONL");
+                }
+            }
             let stats = this.inner.recording.finalize(&sid, &reason, partial).await;
             let Some(FinalizeStats {
                 blake3_hex,
@@ -1821,6 +1893,8 @@ mod tests {
             ("hitl_pending", "tool_approval_required", true),
             ("mandate_replay", "ok", true),
             ("upstream_error", "upstream_protocol_error", false),
+            ("deny", "tunnel_required", true),
+            ("deny", "relay_busy", true),
         ] {
             assert_eq!(
                 is_retryable_refusal(decision, reason),
@@ -1828,6 +1902,155 @@ mod tests {
                 "{decision} {reason}"
             );
         }
+    }
+
+    /// Unit: the refused lines whose JSONL copy is coalesced: a throttle,
+    /// a paused visit and the retryable refusals; never a policy refusal,
+    /// a poll of a pending call, a replay or an allowed call.
+    #[test]
+    fn only_retryable_refusals_are_coalesced_in_the_jsonl() {
+        for (decision, reason, coalesced) in [
+            ("throttle", "rate_limited", true),
+            ("throttle", "relay_busy", true),
+            ("suspended", "session_suspended", true),
+            ("deny", "tunnel_required", true),
+            ("deny", "relay_busy", true),
+            ("deny", "pdp_unavailable", true),
+            ("hitl_deny", "step_inflight", true),
+            ("deny", "tool_not_allowed", false),
+            ("deny", "invalid_id", false),
+            ("hitl_deny", "hitl_denied_or_exhausted", false),
+            ("hitl_pending", "tool_approval_required", false),
+            ("mandate_replay", "ok", false),
+            ("allow", "ok", false),
+            ("upstream_error", "upstream_protocol_error", false),
+        ] {
+            assert_eq!(
+                is_coalesced_jsonl_refusal(decision, reason),
+                coalesced,
+                "{decision} {reason}"
+            );
+            if coalesced {
+                assert!(
+                    is_retryable_refusal(decision, reason),
+                    "{decision} {reason}"
+                );
+            }
+        }
+    }
+
+    /// A visit's retryable refused JSONL lines: ten a minute are written,
+    /// the rest counted; the first one of the next minute brings the
+    /// count in its coalesced line; a policy refusal and a poll are
+    /// always written; the end of the visit writes the last count, even
+    /// past the recording's cap; a count whose write is refused goes back
+    /// to the window.
+    #[tokio::test]
+    async fn retryable_refusals_fill_the_jsonl_by_window_only() {
+        let dir = temp_dir("jsonl-window");
+        let audit = McpAudit::with_recording(
+            crate::mcp_recording::McpRecording::with_storage_base(dir.clone())
+                .with_max_bytes(9_000),
+        );
+        let sid = "s-jsonl-win";
+        audit
+            .inner
+            .recording
+            .open_session_at(sid, 1_700_000_000)
+            .await
+            .unwrap();
+        audit.clock().freeze(1_000.0);
+        for _ in 0..25 {
+            audit
+                .append_refusal_jsonl(
+                    sid,
+                    "throttle",
+                    "relay_busy",
+                    json!({"event": "x", "decision": "throttle"}),
+                )
+                .unwrap();
+        }
+        audit
+            .append_refusal_jsonl(sid, "deny", "tool_not_allowed", json!({"event": "policy"}))
+            .unwrap();
+        audit
+            .append_refusal_jsonl(
+                sid,
+                "hitl_pending",
+                "tool_approval_required",
+                json!({"event": "poll"}),
+            )
+            .unwrap();
+        audit.clock().advance(60.0);
+        audit
+            .append_refusal_jsonl(
+                sid,
+                "deny",
+                "tunnel_required",
+                json!({"event": "x", "decision": "deny"}),
+            )
+            .unwrap();
+        let lines = jsonl_lines(&dir);
+        let events: Vec<&str> = lines.iter().map(|v| v["event"].as_str().unwrap()).collect();
+        assert_eq!(
+            events.iter().filter(|e| **e == "x").count(),
+            11,
+            "{events:?}"
+        );
+        assert!(events.contains(&"policy") && events.contains(&"poll"));
+        let summary = lines
+            .iter()
+            .find(|v| v["event"] == THROTTLE_COALESCED_EVENT)
+            .expect("the count of the first minute");
+        assert_eq!(summary["suppressed"], 15);
+        assert_eq!(events.last(), Some(&"x"), "the count comes before the line");
+
+        // The window's counts are kept when their write is refused (the
+        // cap is reached), and the end writes them past the cap.
+        for _ in 0..9 {
+            audit
+                .append_refusal_jsonl(sid, "deny", "tunnel_required", json!({"event": "x"}))
+                .unwrap();
+        }
+        audit
+            .append_refusal_jsonl(sid, "deny", "tunnel_required", json!({"event": "x"}))
+            .unwrap();
+        let big = json!({"event": "policy", "pad": "p".repeat(10_000)});
+        assert!(
+            audit
+                .append_refusal_jsonl(sid, "deny", "invalid_params", big)
+                .is_err()
+        );
+        assert!(audit.recording_full(sid));
+        audit.clock().advance(60.0);
+        assert!(
+            audit
+                .append_refusal_jsonl(sid, "deny", "tunnel_required", json!({"event": "x"}))
+                .is_err()
+        );
+        assert_eq!(
+            audit.inner.jsonl_coalesced.lock().windows[sid].suppressed,
+            counts(&[("deny", "tunnel_required", 1)]),
+            "the refused count went back"
+        );
+        audit.finalize_recording(sid, None, "ops", false);
+        crate::test_support::wait_until("the end is written", || {
+            jsonl_lines(&dir)
+                .iter()
+                .any(|v| v["event"] == "session_end")
+        })
+        .await;
+        let last = jsonl_lines(&dir);
+        let end_count = last
+            .iter()
+            .rev()
+            .find(|v| v["event"] == REFUSALS_COALESCED_EVENT)
+            .expect("the last count");
+        assert_eq!(end_count["suppressed"], 1, "{end_count}");
+        assert_eq!(
+            end_count["counts"],
+            json!([{"decision": "deny", "reason": "tunnel_required", "suppressed": 1}])
+        );
     }
 
     /// Unit + wire: the coalesced line keeps its throttle-only shape, and
@@ -2116,13 +2339,19 @@ mod tests {
                 "tool_definition_drift",
                 "session_suspended",
                 "refused_while_waiting",
+                "tunnel_required",
+                "relay_busy",
             ]
         );
         let main = include_str!("main.rs");
         let relay = include_str!("relay_recheck.rs");
+        let busy = include_str!("relay_busy.rs");
         for r in RETRYABLE_DENY_REASONS {
             let lit = format!("\"{r}\"");
-            assert!(main.contains(&lit) || relay.contains(&lit), "{r}");
+            assert!(
+                main.contains(&lit) || relay.contains(&lit) || busy.contains(&lit),
+                "{r}"
+            );
         }
         let src = include_str!("audit.rs");
         let body = src
@@ -2132,6 +2361,8 @@ mod tests {
             .unwrap();
         assert!(body.contains("self.emit_worm_coalesced("), "{body}");
         assert!(!body.contains("self.emit_worm("), "{body}");
+        assert!(body.contains("self.append_refusal_jsonl("), "{body}");
+        assert!(!body.contains("self.append_jsonl("), "{body}");
     }
 
     /// Invariant: a refused request other than `tools/call` reaches the
@@ -2146,7 +2377,8 @@ mod tests {
             .nth(1)
             .and_then(|b| b.split("pub async fn record_privilege_escalation(").next())
             .unwrap();
-        assert!(body.contains("self.append_jsonl("), "{body}");
+        assert!(body.contains("self.append_refusal_jsonl("), "{body}");
+        assert!(!body.contains("self.append_jsonl("), "{body}");
         assert!(body.contains("self.emit_worm_coalesced("), "{body}");
         assert!(!body.contains("self.emit_worm("), "{body}");
         let main = include_str!("main.rs");
@@ -2162,14 +2394,22 @@ mod tests {
         }
     }
 
-    /// Invariant: only the result of a call already announced writes past
-    /// the recording's cap, and every visit's request is checked against
-    /// the cap before it is served.
+    /// Invariant: only the result of a call already announced, and the
+    /// one count of the refusals a visit's JSONL coalesced, written as it
+    /// ends, write past the recording's cap; every visit's request is
+    /// checked against the cap before it is served.
     #[test]
     fn only_an_announced_result_writes_past_the_cap() {
         let src = include_str!("audit.rs");
         let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
-        assert_eq!(prod.matches(".append_owed(").count(), 1);
+        assert_eq!(prod.matches(".append_owed(").count(), 2);
+        let finalize = prod
+            .split("pub fn finalize_recording(")
+            .nth(1)
+            .and_then(|b| b.split("this.inner.recording.finalize(").next())
+            .unwrap();
+        assert_eq!(finalize.matches(".append_owed(").count(), 1, "{finalize}");
+        assert!(finalize.contains("jsonl_coalesced"), "{finalize}");
         let body = prod
             .split("pub async fn record_tool_call_result(")
             .nth(1)
