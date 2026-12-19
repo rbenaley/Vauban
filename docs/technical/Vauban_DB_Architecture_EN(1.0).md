@@ -797,7 +797,9 @@ ends.
   sign-in with `my_engine_auth_method`.
 - Kerberos or certificate authentication to PostgreSQL.
 - Latency, memory and descriptor costs are not measured.
-- The FreeBSD package was not exercised with the service enabled.
+- On FreeBSD, crates 0.9.65 were qualified on 20 December 2026 with
+  the service enabled, with the native `mysql` and `psql` clients.
+  Graphical clients were not part of it.
 
 ### 14.7 Out of this version
 

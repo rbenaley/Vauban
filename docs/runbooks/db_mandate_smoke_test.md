@@ -257,4 +257,4 @@ remove the lab CA from `ca_cert_file` if it was added.
 | D | | | | |
 | E | | | | |
 | F | | | | |
-| Package | | | | |
+| Package | 2026-12-20 | 0.9.65 | Passed | FreeBSD, service enabled, native `mysql` and `psql` clients. Graphical clients not run |

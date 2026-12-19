@@ -249,6 +249,8 @@ of the same role. Both are limits.
   not run. The sequence of SSH authentication requests they send, the
   local port their tunnel opens, how they cancel and how they
   reconnect are unknown until they are.
+- FreeBSD: crates 0.9.65 were qualified on 20 December 2026 with
+  the service enabled, with the native `mysql` and `psql` clients.
 - Costs: no latency, memory or descriptor measurement yet.
 
 These are exit criteria of the engine lots and of the delivery lot,
