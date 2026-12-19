@@ -77,6 +77,7 @@ lint:
     # above does not see it. One run, with the other structural checks.
     just check-mcp-pkg
     just check-sftp-pkg
+    just check-db-pkg
     just deny
     just semgrep
 
@@ -153,6 +154,11 @@ check-mcp-pkg *args:
 # Dry-check the shipped [ssh.sftp] configuration (listener off by default).
 check-sftp-pkg:
     ./pkg/check-sftp-pkg.sh
+
+# Dry-check the FreeBSD packaging of the SQL proxy (vb-db 911) and the
+# shipped [ssh.database]. On FreeBSD after pkg add: --live
+check-db-pkg *args:
+    ./pkg/check-db-pkg.sh {{args}}
 
 # Update dependencies in the workspace lockfile
 update *ARGS:

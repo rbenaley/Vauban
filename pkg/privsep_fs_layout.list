@@ -12,6 +12,10 @@ dir  ${PREFIX}/etc/vauban              root  wheel     0750  ALL              rx
 dir  ${PREFIX}/etc/vauban/certs        root  wheel     0700  -                -   none   required
 file ${PREFIX}/etc/vauban/certs/mcp-tunnel.crt root wheel 0600 - - none if_exists
 file ${PREFIX}/etc/vauban/certs/mcp-tunnel.key root wheel 0600 - - none if_exists
+# Operator CA bundle of the SQL listener ([ssh.database].ca_cert_file),
+# when it is kept here. Read by the supervisor, as root, and handed to
+# vauban-proxy-db as a descriptor: vb-db has no right on the file.
+file ${PREFIX}/etc/vauban/certs/database_ca.pem root wheel 0600 - - none if_exists
 dir  ${PREFIX}/etc/vauban/access       root  wheel     0750  vb-access        rx  fd:r   required
 file ${PREFIX}/etc/vauban/vauban.conf  root  wheel     0600  ALL              r   none   required
 dir  /var/vauban/vault                 root  vb-vault  0750  -                -   none   required
