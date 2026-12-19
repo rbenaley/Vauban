@@ -81,6 +81,17 @@ pub(crate) fn capture_logs() -> (tracing::subscriber::DefaultGuard, Logs) {
 mod tests {
     use super::*;
 
+    /// A text field is logged bare, as `name=value`, not quoted.
+    #[test]
+    fn a_text_field_is_captured_unquoted() {
+        let (_guard, logs) = capture_logs();
+        let who: &str = "alice";
+        tracing::warn!(who, "seen");
+        let text = logs.text();
+        assert!(text.contains(" who=alice"), "{text}");
+        assert!(text.starts_with("WARN seen "), "{text}");
+    }
+
     #[tokio::test]
     async fn waits_until_the_condition_then_returns_its_value() {
         let mut n = 0;
