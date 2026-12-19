@@ -2720,4 +2720,69 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_listing_over_the_tool_cap_is_refused() {
+        let tools: Vec<Value> = (0..=MAX_TOOLS)
+            .map(|i| json!({"name": format!("t{i}"), "description": "d"}))
+            .collect();
+        let err = tools_from_list_result(&json!({"result": {"tools": tools}})).unwrap_err();
+        assert!(err.to_string().contains("MCP catalogue too large"), "{err}");
+    }
+
+    #[test]
+    fn constraints_carry_tombstones_and_the_rule_flags_of_every_status() {
+        let tools = [
+            DiscoveredTool {
+                name: "gone".into(),
+                status: Some(ToolCatalogStatus::Tombstone),
+                schema_fingerprint: Some("fp".into()),
+                ..Default::default()
+            },
+            DiscoveredTool {
+                name: "live".into(),
+                status: Some(ToolCatalogStatus::Approved),
+                ..Default::default()
+            },
+            DiscoveredTool {
+                name: "new".into(),
+                status: Some(ToolCatalogStatus::Pending),
+                ..Default::default()
+            },
+            DiscoveredTool {
+                name: "new_hitl".into(),
+                status: Some(ToolCatalogStatus::Pending),
+                ..Default::default()
+            },
+        ];
+        let plan: BTreeSet<String> = ["live".to_string(), "new".to_string()].into();
+        let hitl: BTreeSet<String> = ["new_hitl".to_string()].into();
+        let c: Value = serde_json::from_str(&tool_constraints_json_with_cards(
+            &tools, &hitl, &plan, None,
+        ))
+        .unwrap();
+        assert_eq!(
+            c["gone"],
+            json!({"status": "tombstone", "schema_fingerprint": "fp"})
+        );
+        assert_eq!(c["live"]["hitl"], json!(true));
+        assert_eq!(c["live"]["require_plan"], json!(true));
+        assert_eq!(
+            c["new"],
+            json!({"status": "pending", "hitl": true, "require_plan": true})
+        );
+        assert_eq!(c["new_hitl"], json!({"status": "pending", "hitl": true}));
+    }
+
+    #[test]
+    fn a_group_catalogue_names_a_blank_asset_unnamed() {
+        let echo = DiscoveredTool {
+            name: "echo".into(),
+            status: Some(ToolCatalogStatus::Approved),
+            ..Default::default()
+        };
+        let merged = merge_approved_group_catalog(&[("  ".into(), vec![echo])]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].asset_names, vec!["Unnamed asset".to_string()]);
+    }
 }

@@ -557,7 +557,7 @@ async fn resolve_drift_iam(
     tool: &str,
 ) -> (Vec<i32>, McpDriftIam) {
     if let Some(gid) = session.decision_source_group_id {
-        let iams = load_matching_iams(state, session, tool, Some(gid))
+        let iams = load_group_iams(state, session, tool, gid)
             .await
             .unwrap_or_default();
         return (vec![gid], max_severity(iams));
@@ -568,25 +568,22 @@ async fn resolve_drift_iam(
     }
 }
 
-async fn load_matching_iams(
+/// The IAMs of the matching MCP rules of group `gid` only.
+async fn load_group_iams(
     state: &AppState,
     session: &ProxySession,
     tool: &str,
-    only_group: Option<i32>,
+    gid: i32,
 ) -> Option<Vec<McpDriftIam>> {
     load_matching_rules(state, session, tool)
         .await
         .map(|(groups, iams)| {
-            if let Some(gid) = only_group {
-                groups
-                    .into_iter()
-                    .zip(iams)
-                    .filter(|(g, _)| *g == gid)
-                    .map(|(_, iam)| iam)
-                    .collect()
-            } else {
-                iams
-            }
+            groups
+                .into_iter()
+                .zip(iams)
+                .filter(|(g, _)| *g == gid)
+                .map(|(_, iam)| iam)
+                .collect()
         })
 }
 

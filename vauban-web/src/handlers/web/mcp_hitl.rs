@@ -97,23 +97,24 @@ fn hitl_expires_utc(expires_at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .map(|dt| dt.with_timezone(&chrono::Utc))
 }
 
+/// Queue order: soonest readable expiry first, unreadable ones last in
+/// text order.
+fn hitl_expiry_order(a: &str, b: &str) -> std::cmp::Ordering {
+    match (hitl_expires_utc(a), hitl_expires_utc(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
 async fn enrich_pendings(
     state: &AppState,
     viewer_uuid: &str,
     mut raw: Vec<McpHitlPendingEntry>,
     tz: chrono_tz::Tz,
 ) -> AppResult<(Vec<McpHitlListItem>, Vec<McpHitlListItem>)> {
-    raw.sort_by(|a, b| {
-        match (
-            hitl_expires_utc(&a.expires_at),
-            hitl_expires_utc(&b.expires_at),
-        ) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.expires_at.cmp(&b.expires_at),
-        }
-    });
+    raw.sort_by(|a, b| hitl_expiry_order(&a.expires_at, &b.expires_at));
 
     let mut conn = state
         .db_pool
@@ -362,10 +363,11 @@ async fn decide_web(
 }
 
 fn sanitize_story_field(raw: &str) -> String {
-    match shared::json_redact::redact_sensitive_json(&serde_json::Value::String(raw.to_string())) {
-        serde_json::Value::String(s) => s,
-        other => other.to_string(),
-    }
+    // A JSON string is redacted to a JSON string.
+    shared::json_redact::redact_sensitive_json(&serde_json::Value::String(raw.to_string()))
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn parse_story(plan_story_json: &str) -> Option<McpHitlStory> {
@@ -442,6 +444,37 @@ mod tests {
                 "2026-09-05T14:30:53Z",
             ]
         );
+    }
+
+    #[test]
+    fn readable_expiries_come_first_and_unreadable_ones_in_text_order() {
+        use std::cmp::Ordering;
+        let soon = "2026-09-05T14:27:29Z";
+        let late = "2026-09-05T14:30:53Z";
+        assert_eq!(super::hitl_expiry_order(soon, late), Ordering::Less);
+        assert_eq!(super::hitl_expiry_order(soon, "never"), Ordering::Less);
+        assert_eq!(super::hitl_expiry_order("never", soon), Ordering::Greater);
+        assert_eq!(super::hitl_expiry_order("later", "soon"), Ordering::Less);
+    }
+
+    /// A story that is not JSON, or whose summary is blank, is not shown;
+    /// a story field keeps its text with secrets masked. A contract that
+    /// is not JSON or has no `steps` list shows no step.
+    #[test]
+    fn a_plan_that_cannot_be_read_shows_nothing_and_secrets_are_masked() {
+        assert!(super::parse_story("not json").is_none());
+        let blank = serde_json::json!({
+            "summary": "  ", "context": "c", "objective": "o", "risks": "r",
+        });
+        assert!(super::parse_story(&blank.to_string()).is_none());
+        let story = serde_json::json!({
+            "summary": "Deploy", "context": "Bearer abc.def.ghi", "objective": "o", "risks": "r",
+        });
+        let shown = super::parse_story(&story.to_string()).expect("a story");
+        assert_eq!(shown.summary, "Deploy");
+        assert!(!shown.context.contains("abc.def.ghi"), "{}", shown.context);
+        assert!(super::parse_contract_steps("{").is_empty());
+        assert!(super::parse_contract_steps(r#"{"steps": "none"}"#).is_empty());
     }
 
     #[test]
