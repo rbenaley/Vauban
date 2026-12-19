@@ -89,7 +89,7 @@
               });
           "
           x-data="{
-              defaults: { ssh: 22, rdp: 3389, iacs_modbus: 502, iacs_opcua: 4840, iacs_profinet: 34962, iacs_iec104: 2404, iacs_enip: 44818, iacs_bacnet_sc: 443, iacs_dnp3: 20000, iacs_iec61850: 102, mcp: 443 },
+              defaults: { ssh: 22, rdp: 3389, iacs_modbus: 502, iacs_opcua: 4840, iacs_profinet: 34962, iacs_iec104: 2404, iacs_enip: 44818, iacs_bacnet_sc: 443, iacs_dnp3: 20000, iacs_iec61850: 102, mcp: 443, mysql: 3306, postgres: 5432 },
               usernameDefaults: { ssh: 'root', rdp: 'Administrator' },
               port: {{ form.port }},
               assetType: '{{ form.asset_type }}',
@@ -100,9 +100,13 @@
               submitError: '',
               get isIacs() { return this.assetType.startsWith('iacs_'); },
               get isIacsTcp() { return this.assetType === 'iacs_tcp'; },
-              get isMcp() { return this.assetType === 'mcp'; }
+              dbRouteMode: '{{ form.db_route_mode.as_deref().unwrap_or("direct_tls") }}',
+              get isMcp() { return this.assetType === 'mcp'; },
+              get isSql() { return this.assetType === 'mysql' || this.assetType === 'postgres'; },
+              get dbUsesGateway() { return this.dbRouteMode !== 'direct_tls'; },
+              get dbUsesTls() { return this.dbRouteMode !== 'ssh_loopback'; }
           }"
-          x-effect="if (assetType === 'rdp' && authType !== 'password') { authType = 'password' }">
+          x-effect="if ((assetType === 'rdp' || isSql) && authType !== 'password') { authType = 'password' }">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
 
         <!-- Connection Details -->
@@ -221,6 +225,80 @@
             </div>
         </div>
 
+        {# SQL assets: one of three routes, and no plain TCP. Inputs a
+           route does not use are disabled, so the browser does not send
+           them: the server refuses a field that does not belong to the
+           route rather than ignoring it. #}
+        <div x-show="isSql" x-cloak class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden" data-testid="sql-route-block">
+            <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">
+                <h3 class="text-lg font-medium leading-6 text-gray-900 dark:text-white">Route to the SQL server</h3>
+                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">How Vauban reaches the server. The hostname and port above are the SQL destination: seen from the bastion on a direct route, from the gateway otherwise.</p>
+            </div>
+            <div class="px-4 py-5 sm:p-6 space-y-6">
+                <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
+                    <div>
+                        <label for="db_route_mode" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Route *</label>
+                        <select name="db_route_mode" id="db_route_mode" x-model="dbRouteMode" :disabled="!isSql"
+                                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
+                            <option value="direct_tls">Direct, verified TLS</option>
+                            <option value="ssh_tls">Through an SSH gateway, verified TLS</option>
+                            <option value="ssh_loopback">Through an SSH gateway to its own loopback, no SQL TLS</option>
+                        </select>
+                    </div>
+                    <div x-show="dbUsesGateway" x-cloak>
+                        <label for="db_gateway_asset_uuid" class="block text-sm font-medium text-gray-700 dark:text-gray-300">SSH gateway *</label>
+                        <select name="db_gateway_asset_uuid" id="db_gateway_asset_uuid" :disabled="!isSql || !dbUsesGateway"
+                                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
+                            <option value="">Choose an SSH asset</option>
+                            {% for (value, label) in sql_gateways %}
+                            <option value="{{ value }}">{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Only SSH assets with an approved host key are listed. The gateway account should be restricted to the destinations it must reach.</p>
+                    </div>
+                </div>
+
+                <p x-show="dbRouteMode === 'ssh_loopback'" x-cloak class="text-sm text-amber-700 dark:text-amber-300">
+                    The hostname must be exactly <code>127.0.0.1</code> or <code>::1</code>. The connection inside the gateway is not encrypted by SQL TLS: the gateway host is the trust boundary.
+                </p>
+
+                <div x-show="dbUsesTls" x-cloak class="space-y-6">
+                    <div>
+                        <label for="db_tls_server_name" class="block text-sm font-medium text-gray-700 dark:text-gray-300">TLS server name *</label>
+                        <input type="text" name="db_tls_server_name" id="db_tls_server_name" :disabled="!isSql || !dbUsesTls"
+                               autocomplete="off" spellcheck="false" maxlength="253"
+                               class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm"
+                               placeholder="db01.example.com">
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Name the server certificate must carry. It may differ from the hostname the connection is routed to.</p>
+                    </div>
+                    <div>
+                        <label for="db_tls_ca_pem" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Private CA (optional)</label>
+                        <textarea name="db_tls_ca_pem" id="db_tls_ca_pem" rows="5" :disabled="!isSql || !dbUsesTls"
+                                  autocomplete="off" spellcheck="false"
+                                  class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm font-mono"
+                                  placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">PEM. When set, this CA is the only trust root for this asset. Empty: the public roots and the bundle of the appliance.</p>
+                    </div>
+                    <div>
+                        <label for="db_tls_cert_pin" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Certificate pin (optional)</label>
+                        <input type="text" name="db_tls_cert_pin" id="db_tls_cert_pin" :disabled="!isSql || !dbUsesTls"
+                               autocomplete="off" spellcheck="false" maxlength="64"
+                               class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm font-mono"
+                               placeholder="64 hexadecimal digits">
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">SHA-256 of the server's certificate. An extra condition, never a substitute for the chain or the name. It must be updated before the server changes its certificate.</p>
+                    </div>
+                </div>
+
+                <div>
+                    <label for="db_database" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Initial database (optional)</label>
+                    <input type="text" name="db_database" id="db_database" :disabled="!isSql"
+                           autocomplete="off" spellcheck="false" maxlength="64"
+                           class="mt-1 block w-full max-w-md rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Not an authorization boundary: the server decides what the role below may reach.</p>
+                </div>
+            </div>
+        </div>
+
         <!-- Authentication Settings (protocol-aware) -->
         <p x-show="submitError" x-cloak class="text-sm text-red-600" x-text="submitError"></p>
         <div x-show="!isIacs && !isMcp" x-cloak class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
@@ -243,7 +321,7 @@
                                x-model="username"
                                :placeholder="usernameDefaults[assetType] || 'root'"
                                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
-                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Account on the target system. Default: <code>root</code> for SSH, <code>Administrator</code> for RDP. Override as needed.</p>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Account on the target system. Default: <code>root</code> for SSH, <code>Administrator</code> for RDP. For a SQL asset, the role Vauban signs in with: it is required, and developers who use this asset share it.</p>
                     </div>
                     <!-- Authentication Type selector: SSH only.
                          RDP cannot use private-key auth (rejected

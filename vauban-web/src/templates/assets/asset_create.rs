@@ -31,6 +31,9 @@ pub struct AssetCreateForm {
     /// RDP NLA auth mode (`ntlm` | `kerberos_restricted_admin` | `kerberos` | `kerberos_remote_guard`), shown only
     /// for RDP assets.
     pub rdp_auth_mode: Option<String>,
+    /// Route of a SQL asset (`direct_tls` | `ssh_tls` | `ssh_loopback`),
+    /// shown only for MySQL and PostgreSQL assets.
+    pub db_route_mode: Option<String>,
 }
 
 #[derive(Template)]
@@ -53,6 +56,9 @@ pub struct AssetCreateTemplate {
     /// next to the Remote Credential Guard mode. The forms cannot change
     /// it: it is a bastion-wide setting the RDP proxy applies.
     pub remote_guard_outbound_identity_allowed: bool,
+    /// SSH assets a SQL asset may use as its gateway, `(uuid, name)`.
+    /// Empty while `[ssh.database]` is off.
+    pub sql_gateways: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -85,6 +91,7 @@ mod tests {
             ssh_key_source: None,
             rdp_domain: None,
             rdp_auth_mode: None,
+            db_route_mode: None,
         }
     }
 
@@ -113,6 +120,7 @@ mod tests {
             ],
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         };
         assert_eq!(template.title, "New Asset");
     }
@@ -140,6 +148,7 @@ mod tests {
             asset_types: vec![],
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         };
 
         assert!(template.user.is_some());
@@ -170,6 +179,7 @@ mod tests {
             ],
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         };
 
         let result = template.render();
@@ -203,6 +213,7 @@ mod tests {
             ],
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         };
 
         let html = template.render().expect("render should succeed");
@@ -241,6 +252,7 @@ mod tests {
             ],
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         };
 
         let html = template.render().expect("render should succeed");

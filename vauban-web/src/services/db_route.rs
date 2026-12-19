@@ -216,6 +216,51 @@ pub async fn load_gateway(
     GatewayState::of(&asset).usable()
 }
 
+/// The SSH assets that can be chosen as a gateway right now, as
+/// `(uuid, name)`, in name order: not deleted, with an approved host
+/// key that still matches. The form offers these and no other; a
+/// request that names another one is refused by [`load_gateway`].
+pub async fn gateway_options(
+    conn: &mut diesel_async::AsyncPgConnection,
+) -> Result<Vec<(String, String)>, diesel::result::Error> {
+    let candidates: Vec<Asset> = assets::table
+        .filter(assets::asset_type.eq(AssetType::Ssh))
+        .filter(assets::is_deleted.eq(false))
+        .order(assets::name.asc())
+        .select(Asset::as_select())
+        .load(conn)
+        .await?;
+    Ok(candidates
+        .iter()
+        .filter(|a| GatewayState::of(a).usable().is_ok())
+        .map(|a| (a.uuid.to_string(), a.name.clone()))
+        .collect())
+}
+
+/// The route fields of an HTML form. A form sends every input, filled
+/// or not, so blank values are absent ones. The SQL role is the
+/// account field every asset form has.
+pub fn fields_from_form(
+    mode: Option<&str>,
+    gateway_uuid: Option<&str>,
+    tls_server_name: Option<&str>,
+    tls_ca_pem: Option<&str>,
+    tls_cert_pin: Option<&str>,
+    database: Option<&str>,
+    role: Option<&str>,
+) -> DbRouteFields {
+    let keep = |v: Option<&str>| nonblank(v).map(str::to_string);
+    DbRouteFields {
+        db_route_mode: keep(mode),
+        db_gateway_asset_uuid: keep(gateway_uuid),
+        db_tls_server_name: keep(tls_server_name).map(|n| n.trim().to_string()),
+        db_tls_ca_pem: keep(tls_ca_pem),
+        db_tls_cert_pin: keep(tls_cert_pin),
+        db_database: keep(database),
+        db_role: keep(role),
+    }
+}
+
 /// Check a submitted route. Pure: the gateway has already been looked
 /// up, and `gateway_asset_id` is `None` when the request named none.
 ///
