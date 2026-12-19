@@ -55,6 +55,11 @@ bytes = "1"
 blake3.workspace = true
 getrandom = { workspace = true }
 
+# MySQL and MariaDB adapter: SHA-1 for mysql_native_password and RSA
+# OAEP for caching_sha2_password, from the provider the TLS of this
+# process already uses. No second cryptographic library.
+aws-lc-rs = "1"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 # Tests of the TLS verifier and of the PostgreSQL adapter build a

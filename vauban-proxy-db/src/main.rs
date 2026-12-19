@@ -653,6 +653,11 @@ mod tests {
             include_str!("journal.rs"),
             include_str!("mysql/mod.rs"),
             include_str!("mysql/mask.rs"),
+            include_str!("mysql/wire.rs"),
+            include_str!("mysql/auth.rs"),
+            include_str!("mysql/handshake.rs"),
+            include_str!("mysql/kill.rs"),
+            include_str!("mysql/relay.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
@@ -694,6 +699,11 @@ mod tests {
             include_str!("journal.rs"),
             include_str!("mysql/mod.rs"),
             include_str!("mysql/mask.rs"),
+            include_str!("mysql/wire.rs"),
+            include_str!("mysql/auth.rs"),
+            include_str!("mysql/handshake.rs"),
+            include_str!("mysql/kill.rs"),
+            include_str!("mysql/relay.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
