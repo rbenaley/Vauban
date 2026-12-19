@@ -84,7 +84,18 @@ capture:
   dissectors (Modbus/TCP, OPC-UA Binary, S7, EtherNet/IP) work out of
   the box in Wireshark and tcpdump (Section 5).
 
-All three pipelines share the same backbone: file-descriptor
+Three journal formats were added since, for sessions that have
+neither a screen nor a wire capture to replay. Each is a file of JSON
+lines written by the proxy that serves the session:
+
+- **SFTP** -- one line per SFTP request of a native client
+  (`sftp-jsonl-v1`, §4.5).
+- **SQL** -- one line per statement of a native SQL client, with its
+  values masked (`postgres-jsonl-v1`, `mysql-jsonl-v1`, §4.6).
+- **MCP** -- one line per step of an agent visit (`mcp-jsonl-v1`),
+  described in the MCP architecture document, not here.
+
+All pipelines and journals share the same backbone: file-descriptor
 delegation through `vauban-supervisor` (Section 7), BLAKE3 integrity
 hashing (Section 6) and a `meta.json` manifest written at session end.
 After session end, an event-driven hydrator copies the meta into
@@ -110,6 +121,8 @@ PostgreSQL columns so the UI never re-parses files on the hot path
 | `vauban-proxy-rdp` | Encodes H.264 frames, tees them to web (live) and audit (record) | Capsicum |
 | `vauban-proxy-ssh` | Terminates SSH PTY sessions, redacts input, tees data to audit | Capsicum |
 | `vauban-proxy-iacs` | Brokers EWS SSH tunnels, tees `direct-tcpip` bytes to audit | Capsicum |
+| `vauban-proxy-db` | Relays SQL connections of native clients, writes one statement journal per connection | Capsicum |
+| `vauban-proxy-mcp` | Relays agent tool calls, writes the visit journal | Capsicum |
 | `vauban-audit` | Persists artefacts, writes `meta.json`, emits per-batch ack (IACS) | Capsicum |
 | `vauban-supervisor` | Brokers FDs (write side for proxies/audit, read side for web), unlink raw IACS `.pcap` after audit gzip | Root |
 | `vauban-web` | Serves Recording List, Recording Details, playback, download; runs the hydrator | Capsicum |
@@ -285,6 +298,8 @@ older recordings.
 | `RdpRecordingStart` / `RdpRecordingEnd` (enriched seal stats) | proxy-rdp -> audit | RDP lifecycle; media is proxy FD write (no `RdpVideoFrame` firehose) |
 | `SshRecordingStart` / `SshRecordingEnd` (enriched seal stats) | proxy-ssh -> audit | SSH lifecycle; media is proxy FD write (legacy `SshRecordingData` ignored) |
 | `SftpRecordingEnd` (seal stats, `partial` flag) | proxy-ssh -> audit | SFTP journal seal; the journal is proxy FD write |
+| `DbRecordingEnd` (seal stats, `partial` flag) | proxy-db -> audit | SQL journal seal; the journal is proxy FD write |
+| `DbSessionRecorded` | proxy-db -> web | Where the journal of a SQL connection is, sent before the connection serves anything, so the session row names its journal whatever ends it |
 | `IacsRecordingChannelStart`, `IacsRecordingData`, `IacsRecordingChannelEnd`, `IacsRecordingSessionEnd` | proxy-iacs -> audit | IACS recording control + payload |
 | `IacsRecordingDataAck` | audit -> proxy-iacs | Per-batch durability ack (gates relay forward) |
 
@@ -813,7 +828,9 @@ Capsicum compliance:
 | `vauban-supervisor` | Yes | Native syscalls |
 | `vauban-audit` | No | SCM_RIGHTS write FDs (`meta.json`, IACS PCAP/gzip) |
 | `vauban-web` | No | SCM_RIGHTS read-only FDs |
-| `vauban-proxy-{ssh,rdp}` | No | SCM_RIGHTS write FDs for media (`session.cast` / fMP4 segments) |
+| `vauban-proxy-{ssh,rdp}` | No | SCM_RIGHTS write FDs for media (`session.cast` / fMP4 segments, `session.sftp.jsonl`) |
+| `vauban-proxy-db` | No | SCM_RIGHTS write FD for the journal of each SQL connection (`session.postgres.jsonl`, `session.mysql.jsonl`), created new |
+| `vauban-proxy-mcp` | No | SCM_RIGHTS write FDs for `session.mcp.jsonl` |
 | `vauban-proxy-iacs` | No | Recording payloads via ack-blocked IPC (audit holds PCAP FDs) |
 
 The supervisor enforces path safety: every requested path is
@@ -915,6 +932,8 @@ path. The template branches first on `is_ssh()`, then on
 | `rdp` | ends with `/` | Shaka Player + DASH MPD |
 | `rdp` | ends with `.mp4` | Native `<video>` (legacy) |
 | `iacs_tunnel` | ends with `/` | None -- Play action is hidden; the **Inspect Capture** action opens the inline PCAP analyzer instead (see `Vauban_IACS_Inspect_Capture_EN(1.0).md`) |
+| `sftp` | ends with `/` | None -- the play route redirects to the journal page (§4.5) |
+| `mysql`, `postgres` | ends with `/` | None -- the play route redirects to the SQL journal page (§4.6) |
 
 ### 9.2 RDP -- DASH Multi-Period
 
@@ -985,6 +1004,7 @@ artefact per protocol, all without re-encoding:
 | SSH | `application/x-asciicast` | The raw `.cast` |
 | RDP | `application/zip` | Streaming uncompressed ZIP (`Stored`): every `NNN.mp4` segment + the rendered `manifest.mpd` + `meta.json` |
 | IACS | `application/zip` | Streaming uncompressed ZIP (`Stored`): `meta.json` + every `channels/NNN.pcap.gz` |
+| SFTP, SQL, MCP | `application/x-ndjson` | The raw journal (`session.sftp.jsonl`, `session.postgres.jsonl` or `session.mysql.jsonl`, `session.mcp.jsonl`) |
 
 Both ZIP streams use `Stored` because the contents are either H.264
 elementary streams or already gzipped -- re-deflating would burn CPU

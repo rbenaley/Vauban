@@ -118,7 +118,7 @@ Pinned end-to-end by [`vauban-web/tests/web/iacs_local_forward_port_test.rs`](md
    - Read `industrial.iacs_tunnel.bind_addr` from `vauban.conf`.
    - `bind(2)` a TCP listening socket. The privileged `bind` step lives here so the proxy can stay sandboxed.
    - `mem::forget` the `TcpListener` so the kernel keeps the FD open across the `forget`; export the raw FD via `VAUBAN_IACS_LISTENER_FD`.
-2. **Supervisor fork** the proxy as `vauban_iacs:vauban_iacs` (uid 908, gid 908).
+2. **Supervisor fork** the proxy as `vb-iacs:vb-iacs` (uid 908, gid 908).
 3. **Proxy boot**:
    - Read `VAUBAN_IACS_LISTENER_FD` BEFORE `cap_enter`.
    - Initialize `shared::session_token::proxy_gate::init_from_env` (consumes and clears `VAUBAN_SESSION_TOKEN_VERIFYING_KEY`; since crates 0.9.65 the proxy holds a verifying key only).

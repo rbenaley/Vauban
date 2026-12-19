@@ -33,6 +33,7 @@ vauban-proxy-ssh/     # SSH protocol proxy (russh): web terminal and SFTP listen
 vauban-proxy-rdp/     # RDP protocol proxy (IronRDP, H.264 encoding)
 vauban-proxy-iacs/    # Industrial Automation and Control Systems (IACS) protocols proxy
 vauban-proxy-mcp/     # Model Context Protocol (MCP) protocol proxy
+vauban-mcp/           # MCP stdio shim run on the agent's side (a client binary, not supervised)
 vauban-proxy-db/      # SQL proxy for native clients (MySQL, MariaDB, PostgreSQL)
 vauban-db/            # Vauban's own database: Diesel schema, migrations (a library, not the SQL proxy)
 shared/               # IPC protocol, message types, common utilities
@@ -177,7 +178,8 @@ Four more are started only when their section is enabled: `vauban-mailer`
 (`[mailer]`), `vauban-proxy-iacs` (`[industrial]`), `vauban-proxy-mcp`
 (`[mcp]`) and `vauban-proxy-db` (`[ssh.database]`) -- up to 11 children
 under `vauban-supervisor`. The other directories of the workspace
-(`shared`, `vauban-db`, `vauban-web-evidence`) are libraries, not processes.
+(`shared`, `vauban-db`, `vauban-web-evidence`) are libraries, and
+`vauban-mcp` is a client binary the supervisor does not start.
 
 ## Configuration
 

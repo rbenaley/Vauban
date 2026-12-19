@@ -238,7 +238,7 @@ flowchart TB
 
 ### 2.3 Minimalist Philosophy
 
-**Only `vauban-web` and the proxy services (`vauban-proxy-ssh`, `vauban-proxy-rdp`, `vauban-proxy-iacs`) use Tokio** because they handle continuous bidirectional streams with multiple concurrent connections.
+**Only `vauban-web` and the proxy services (`vauban-proxy-ssh`, `vauban-proxy-rdp`, `vauban-proxy-iacs`, `vauban-proxy-mcp`, `vauban-proxy-db`) use Tokio for concurrency** because they handle continuous bidirectional streams with multiple concurrent connections. `vauban-mailer` runs a Tokio runtime for its SMTP client, and `vauban-access` a single-threaded one for its database driver; its IPC loop stays synchronous.
 
 #### Why Proxies Use Tokio
 
@@ -258,7 +258,7 @@ Additional justifications for async proxies:
 
 #### Synchronous Services
 
-The other 5 services remain **synchronous and minimalist**:
+The other services (`vauban-supervisor`, `vauban-auth`, `vauban-vault`, `vauban-audit`, and the IPC loop of `vauban-access`) remain **synchronous and minimalist**:
 
 - No async runtime (no Tokio, no async-std)
 - Synchronous I/O with `poll(2)` or `kqueue(2)` on FreeBSD
@@ -436,7 +436,7 @@ Operational triage of the `proxy-* <-> access` failure mode is in
 ### 3.6 Correlated IPC client core (`shared::correlated_ipc`)
 
 vauban-web AsyncFd peers (access, auth, vault, audit, proxy-ssh,
-proxy-rdp, proxy-iacs) and `shared::access_guard::RbacClient` share
+proxy-rdp, proxy-iacs, proxy-mcp, proxy-db) and `shared::access_guard::RbacClient` share
 `CorrelatedIpcCore`: AsyncFd `try_io` drain, monotonic request ids, and
 RAII `PendingGuard` pending-map GC (INV-CORR-1..5). `SupervisorClient`
 keeps its sync `poll` + SCM_RIGHTS thread and only reuses `PendingGuard`
@@ -949,6 +949,9 @@ pub fn get_connection_or_exit(pool: &DbPool) -> DbConnection {
 | `vauban-proxy-ssh` | Yes | IPC + pre-established connections via FD passing |
 | `vauban-proxy-rdp` | Yes | IPC + pre-established connections via FD passing |
 | `vauban-proxy-iacs` | Yes | IPC + pre-bound listening FD with `O_NONBLOCK` (`VAUBAN_IACS_LISTENER_FD`) + pre-loaded russh Ed25519 host key FD (`VAUBAN_IACS_HOST_KEY_FD`, rewound with `lseek(0)` before each `execv`) + per-asset upstream connections via SCM_RIGHTS broker. Boot ordering is Capsicum-aware (see §5.6.3c). |
+| `vauban-proxy-mcp` | Yes | IPC + pre-bound Streamable HTTP listener + SCM_RIGHTS fd receiver (upstream sockets and recording files brokered by the supervisor); see the MCP architecture document |
+| `vauban-proxy-db` | Yes | IPC + pre-bound SSH listening FD (`VAUBAN_DB_LISTENER_FD`) + read-only host key FD (`VAUBAN_DB_HOST_KEY_FD`) + optional read-only CA bundle FD (`VAUBAN_DB_CA_BUNDLE_FD`), all read before the sandbox + SCM_RIGHTS fd receiver: one brokered socket and one leased journal file per SQL connection (§5.8) |
+| `vauban-mailer` | Yes | Supervisor control channel + SCM_RIGHTS fd receiver for the SMTP socket (relay whitelist); no peer pipe |
 
 ### 5.6 TCP Connection Brokering for Sandboxed Proxies
 
@@ -1465,28 +1468,39 @@ restarts `vauban-web` and the other proxies with it.
 
 #### 7.5.2 Group Restart Sequence
 
+The diagram shows the two proxies that always run and the SQL proxy
+as the one that dies. `proxy-mcp`, when started, is killed and
+respawned in the same way.
+
 ```mermaid
 sequenceDiagram
     participant S as Supervisor
     participant W as vauban-web
     participant P as vauban-proxy-ssh
     participant R as vauban-proxy-rdp
+    participant D as vauban-proxy-db
 
-    Note over P: proxy-ssh crashes
-    P->>S: Exit (detected via waitpid)
+    Note over D: proxy-db crashes
+    D->>S: Exit (detected via waitpid)
 
-    S->>S: linked_closure = {web, proxy-ssh, proxy-rdp} (+ proxy-mcp, proxy-db when started)
+    S->>S: linked_closure = {web, proxy-ssh, proxy-rdp, proxy-mcp, proxy-db}
     S->>W: SIGTERM / SIGKILL
+    S->>P: SIGTERM / SIGKILL
     S->>R: SIGTERM / SIGKILL
 
-    S->>S: PipeStore.replace(web<->ssh, web<->rdp)
+    S->>S: PipeStore.replace(every edge inside the closure)
     S->>S: service_pipes = derive_service_pipes()
     S->>P: Respawn with new pipes
-    S->>W: Respawn with new pipes
     S->>R: Respawn with new pipes
+    S->>D: Respawn with new pipes
+    S->>W: Respawn with new pipes
 
-    Note over W,P,R: Supervisor still owns both ends of every live pair
+    Note over W,D: Supervisor still owns both ends of every live pair
+    Note over D: closes in vauban-access what its previous life left open
 ```
+
+Edges from the closure to a service outside it (`access`, `vault`,
+`audit`, `auth`) are not replaced: those services keep running.
 
 #### 7.5.3 Benefits
 

@@ -114,9 +114,9 @@ This document describes:
 It does NOT describe:
 
 - Casbin policy authoring or the `access_rules` schema
-  (see [IAM Architecture](Vauban_IAM_Architecture_EN(1.1).md)),
+  (see [IAM Architecture](Vauban_IAM_Architecture_EN(1.2).md)),
 - The supervisor's pipe-creation logic
-  (see [Privsep Architecture](Vauban_Privsep_Architecture_EN(1.3).md)),
+  (see [Privsep Architecture](Vauban_Privsep_Architecture_EN(1.5).md)),
 - Operational triage and tuning
   (see [`docs/runbooks/ipc_topology_debugging.md`](../runbooks/ipc_topology_debugging.md)).
 
@@ -237,7 +237,7 @@ through two environment variables (`VAUBAN_ACCESS_IPC_READ` and
 - Returns an `AccessGuardWiring { guard, fds }` whose `fds` are then
   enrolled in the Capsicum sandbox before the proxy seals itself in.
 
-See [Privsep Architecture §3](Vauban_Privsep_Architecture_EN(1.3).md)
+See [Privsep Architecture §3](Vauban_Privsep_Architecture_EN(1.5).md)
 for the supervisor side.
 
 ---
@@ -367,7 +367,12 @@ pub const RBAC_RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PROTOCOL_SSH: &str = "ssh";
 pub const PROTOCOL_RDP: &str = "rdp";
 pub const PROTOCOL_IACS_TUNNEL: &str = "iacs_tunnel";
+pub const PROTOCOL_MCP: &str = "mcp";
+pub const PROTOCOL_SFTP: &str = "sftp";
 ```
+
+`PROTOCOL_MYSQL` (`"mysql"`) and `PROTOCOL_POSTGRES` (`"postgres"`)
+live in `shared::db_mandate`: the SQL proxy does not use this module.
 
 `PROTOCOL_*` are the canonical strings used in `access_rules.protocols`.
 Adding a new protocol means adding a `PROTOCOL_<X>` constant here, so

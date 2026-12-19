@@ -166,6 +166,7 @@ Both services participate in the supervisor's pipe topology:
 | `proxy-ssh` <-> `access` | Bidirectional | **Implemented** (defense-in-depth re-check) | Session authorization re-check before SSH connect — see [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md) |
 | `proxy-rdp` <-> `access` | Bidirectional | **Implemented** (defense-in-depth re-check) | Session authorization re-check before RDP connect — see [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md) |
 | `proxy-iacs` <-> `access` | Bidirectional | **Implemented** (defense-in-depth re-check) | Session authorization re-check before IACS tunnel open — same AccessGuard path |
+| `proxy-db` <-> `access` | Bidirectional | **Implemented** (authoritative, not a re-check) | SQL mandates: resolve a secret into a tunnel, authorize each SQL connection and each cancellation, record the end of a tunnel (§6.8). The SQL proxy does not use AccessGuard |
 | `proxy-mcp` <-> `access` | Bidirectional | **Implemented** (Mission Seal PDP) | CheckStep and mandate seal for MCP tool calls |
 
 `vauban-access` boot-pins **seven** incoming TOPOLOGY peers
@@ -558,6 +559,7 @@ only (`/accounts/groups/*`) — asset groups live under `assets:manage`.
 |----------|---------|---------|
 | `users` | `read`, `write`, `manage_admins` | Account admin (`/accounts/users/*`); `manage_admins` = superuser only |
 | `assets` | `read`, `read_all`, `manage` | User zone `/assets/*` (`read`); admin CRUD + asset groups `/assets/manage/*` (`manage`) |
+| `assets` | `connect_iacs`, `connect_mcp`, `connect_sftp`, `connect_mysql`, `connect_postgres` | One per way of reaching an asset beyond the browser terminal and desktop: the control is rendered, and the mandate or session issued, only with the permission. Each is also folded on its configuration switch (§6.7, §6.8) |
 | `groups` | `read`, `write`, `manage_members` | **User** groups only (`/accounts/groups/*`) |
 | `access_rules` | `read`, `write` | Access rule CRUD (`/assets/access/*`) |
 | `auth_sessions` | `read`, `write` | Admin auth-session list / revoke |
@@ -1698,6 +1700,11 @@ by `permission_context_middleware`. The full catalogue is:
 | `assets`       | `assets_read`                | user, staff, superuser |
 | `assets`       | `assets_read_all`            | staff, superuser    |
 | `assets`       | `assets_manage`              | staff, superuser    |
+| `assets`       | `assets_connect_iacs`        | user, staff, superuser |
+| `assets`       | `assets_connect_mcp`         | user, staff, superuser |
+| `assets`       | `assets_connect_sftp`        | user, staff, superuser |
+| `assets`       | `assets_connect_mysql`       | user, staff, superuser |
+| `assets`       | `assets_connect_postgres`    | user, staff, superuser |
 | `groups`       | `groups_read`                | staff, superuser    |
 | `groups`       | `groups_write`               | staff, superuser    |
 | `groups`       | `groups_manage_members`      | staff, superuser    |
