@@ -247,13 +247,23 @@ def section_q_bounds() -> None:
     check(len(missing) == 1 and missing[0].get("decision") == "deny",
           "Q.8: the JSONL has the missing_id refusal, a deny",
           json.dumps(missing)[:240])
-    inits = [e for e in events(lines, "initialize") if e.get("decision") == "allow"]
+    inits = [e for e in events(lines, "initialize") if e.get("phase") == "intent"]
+    results = [e for e in events(lines, "initialize") if e.get("phase") == "result"]
     check(
         bool(inits) and all(isinstance(e.get("rpc_id"), (int, str))
+                            and "decision" not in e
                             and set((e.get("params_digest") or {})) == {"bytes", "blake3"}
                             and e.get("protocol_version") for e in inits),
-        "Q.5: the visit's initialize line records rpc_id, protocol_version and params_digest",
+        "Q.5: the visit's initialize intent line records rpc_id, protocol_version and"
+        " params_digest, and claims no decision",
         json.dumps(inits)[:240],
+    )
+    check(
+        bool(results) and all(e.get("decision") == "allow" and e.get("outcome") == "ok"
+                              and e.get("rpc_id") in [i.get("rpc_id") for i in inits]
+                              for e in results),
+        "Q.5: each accepted initialize has its result line, decision allow, outcome ok",
+        json.dumps(results)[:240],
     )
 
 

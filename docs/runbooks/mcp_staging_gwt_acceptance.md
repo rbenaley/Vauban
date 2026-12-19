@@ -456,8 +456,10 @@ Before: approve every lab tool on "mcp ops", grant `list_tasks`.
    `data.key` `id` and "Vauban refused this request: `id` must be a
    string of at most 128 bytes or an integer."; `/stats` shows no new
    call; the JSONL has three `tools/call` `deny` lines with `reason_code`
-   `invalid_id`, and the visit's `initialize` line has `rpc_id`,
-   `protocol_version` and `params_digest` (`bytes`, `blake3`).
+   `invalid_id`, and the visit's `initialize` intent line (`phase`
+   `intent`, no `decision`) has `rpc_id`, `protocol_version` and
+   `params_digest` (`bytes`, `blake3`), followed by its `result` line
+   with `decision` `allow`, `outcome` `ok` and the same `rpc_id`.
 6. `initialize` with `capabilities` over 4096 bytes, then with
    `clientInfo` over 1024 bytes. Pass: HTTP 400, `-32600`
    `param_too_large`, `data.key` `params.capabilities` (then
@@ -823,7 +825,7 @@ lab's API key and CA, on the "mcp ops" asset:
    `-32600: unsupported_protocol_version`.
 2. In the session, list the tools and call `list_tasks`. Pass: the
    granted tools are listed and the call answers; the visit JSONL shows
-   `initialize` with `decision` `allow`, and the lab's `/lab/seen` shows
+   `initialize` with `phase` `result` and `decision` `allow`, and the lab's `/lab/seen` shows
    the `initialize` sent with `protocolVersion` `2025-03-26`.
 3. Send `initialize` with `protocolVersion` `latest` (any client, e.g.
    `curl` through the shim). Pass: `-32600`
