@@ -850,10 +850,10 @@ pub async fn recording_play(
     if r_session_type == "sftp" {
         return Redirect::to(&format!("/sessions/recordings/{}/journal", r_uuid)).into_response();
     }
-    // Nor has a SQL connection. Its journal has no page of its own
-    // yet: the detail page shows the seal and offers the download.
+    // Nor has a SQL connection: its recording is a journal too.
     if r_session_type == "mysql" || r_session_type == "postgres" {
-        return Redirect::to(&format!("/sessions/recordings/{}", r_uuid)).into_response();
+        return Redirect::to(&format!("/sessions/recordings/{}/sql-journal", r_uuid))
+            .into_response();
     }
 
     // Calculate duration
@@ -3837,6 +3837,8 @@ pub async fn recording_detail(
         corrupt_integrity,
         play_url: if s_type == SessionType::Sftp {
             format!("/sessions/recordings/{}/journal", session_uuid_str)
+        } else if s_type.is_sql() {
+            format!("/sessions/recordings/{}/sql-journal", session_uuid_str)
         } else {
             format!("/sessions/recordings/{}/play", session_id)
         },

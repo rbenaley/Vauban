@@ -333,3 +333,165 @@ pub async fn revoke_db_mandate(
         })?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
+
+/// Query of the SQL journal page.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct DbJournalQuery {
+    #[serde(default)]
+    pub page: Option<usize>,
+    /// `errors`, `tx`, `copy`; anything else shows every line.
+    #[serde(default)]
+    pub only: Option<String>,
+    /// Text looked for in the masked statements.
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+/// Read the journal of a SQL connection through the supervisor.
+///
+/// Returns the bytes and whether the file was larger than the cap (the
+/// bytes then stop at the cap and cannot be checked against the seal).
+async fn fetch_db_journal(
+    state: &AppState,
+    session_uuid: ::uuid::Uuid,
+    base_dir: &str,
+    engine: Engine,
+) -> Result<(Vec<u8>, bool), AppError> {
+    use crate::services::db_journal::MAX_JOURNAL_BYTES;
+    use tokio::io::AsyncReadExt;
+
+    let supervisor = state
+        .supervisor
+        .as_ref()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Requires supervisor")))?;
+    let relative = format!("{}{}", base_dir, engine.journal_file_name());
+    let result = supervisor
+        .request_recording_file(&session_uuid.to_string(), &relative)
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor failed: {}", e)))?;
+    if !result.success {
+        return Err(AppError::NotFound("Not found".to_string()));
+    }
+    let std_file = result
+        .file
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("No FD for the journal")))?;
+    let file = tokio::fs::File::from_std(std_file);
+    let mut bytes = Vec::new();
+    // One byte past the cap tells a journal at the cap from a larger one.
+    file.take(MAX_JOURNAL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Read journal: {}", e)))?;
+    let truncated = bytes.len() > MAX_JOURNAL_BYTES;
+    bytes.truncate(MAX_JOURNAL_BYTES);
+    Ok((bytes, truncated))
+}
+
+/// `GET /sessions/recordings/{uuid}/sql-journal`: the journal of a SQL
+/// connection, statement by statement, as a table.
+///
+/// Reserved to `admin_view`, whatever the right to connect: anything
+/// else answers 404, like the other recording pages keyed by UUID. The
+/// row must be a recorded SQL connection; the file read is the journal
+/// of its own engine. Nothing of the journal is trusted: the template
+/// escapes every value.
+pub async fn db_journal(
+    State(state): State<AppState>,
+    auth_user: WebAuthUser,
+    perms: crate::auth::PermissionContext,
+    browser_tz: BrowserTz,
+    axum::extract::Path(session_uuid): axum::extract::Path<::uuid::Uuid>,
+    axum::extract::Query(query): axum::extract::Query<DbJournalQuery>,
+) -> Result<Response, AppError> {
+    use crate::models::session::SessionType;
+    use crate::schema::proxy_sessions::dsl as ps;
+    use crate::services::db_journal;
+    use crate::templates::sessions::db_journal::{DbJournalTemplate, DbJournalView};
+
+    if !perms.admin_view {
+        return Err(AppError::NotFound("Not found".to_string()));
+    }
+
+    let not_found = || AppError::NotFound("Not found".to_string());
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    type Row = (
+        SessionType,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+    );
+    let (s_type, s_path, s_blake3, username, asset_name, asset_hostname): Row = ps::proxy_sessions
+        .inner_join(schema_assets::table)
+        .inner_join(crate::schema::users::table.on(crate::schema::users::id.eq(ps::user_id)))
+        .filter(ps::uuid.eq(session_uuid))
+        .filter(ps::is_recorded.eq(true))
+        .select((
+            ps::session_type,
+            ps::recording_path,
+            ps::recording_blake3,
+            crate::schema::users::username,
+            schema_assets::name,
+            schema_assets::hostname,
+        ))
+        .first(&mut conn)
+        .await
+        .map_err(|_| not_found())?;
+    drop(conn);
+    let engine = s_type.sql_engine().ok_or_else(not_found)?;
+    let recording_path = s_path.ok_or_else(not_found)?;
+    let base_dir = recording_path
+        .strip_prefix(&state.config.recording.storage_path)
+        .unwrap_or(&recording_path)
+        .trim_start_matches('/')
+        .to_string();
+
+    let (bytes, truncated) = fetch_db_journal(&state, session_uuid, &base_dir, engine).await?;
+    let integrity = db_journal::check_integrity(&bytes, s_blake3.as_deref(), truncated);
+    let journal = db_journal::parse(&bytes);
+    let label = match engine {
+        Engine::Mysql => "MySQL",
+        Engine::Postgres => "PostgreSQL",
+    };
+    let view = DbJournalView::new(
+        session_uuid,
+        label,
+        username,
+        asset_name.clone(),
+        asset_hostname,
+        integrity,
+        journal,
+        db_journal::Filter::new(query.only.as_deref(), query.q.as_deref()),
+        query.page.unwrap_or(1),
+    );
+
+    let user = Some(user_context_from_auth(&auth_user));
+    let base = BaseTemplate::new(
+        format!("{label} Journal - {asset_name}"),
+        user.clone(),
+        browser_tz.0,
+    )
+    .with_current_path("/sessions/recordings");
+    let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
+        apply_sidebar_rbac(&state, &auth_user, base)
+            .await
+            .into_fields();
+    let html = DbJournalTemplate {
+        title,
+        user: user_ctx,
+        vauban,
+        messages,
+        language_code,
+        sidebar_content,
+        header_user,
+        view,
+    }
+    .render()
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Template render: {}", e)))?;
+    Ok(Html(html).into_response())
+}

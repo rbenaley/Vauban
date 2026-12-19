@@ -26,6 +26,8 @@ pub mod db_mandate;
 pub mod db_route;
 pub mod iacs;
 pub use vauban_web_evidence::analyzer as iacs_packet_analyzer;
+/// Reading the journal of a SQL connection.
+pub mod db_journal;
 pub mod iacs_tunnel;
 pub mod ldap_aggregation;
 pub mod list_filters;

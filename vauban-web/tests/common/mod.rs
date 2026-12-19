@@ -1143,6 +1143,12 @@ pub fn build_test_router(state: AppState) -> Router {
             "/sessions/recordings/{uuid}/journal",
             get(handlers::web::sftp_journal),
         )
+        // Journal of a SQL connection, as a table. `admin_view`, 404
+        // otherwise.
+        .route(
+            "/sessions/recordings/{uuid}/sql-journal",
+            get(handlers::web::db_journal),
+        )
         // IACS Inspect Capture: mounted so the suite can pin the
         // zero-channel 404 contract of `resolve_inspect_target`.
         .route(

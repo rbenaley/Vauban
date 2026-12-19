@@ -1651,3 +1651,228 @@ async fn attack_sql_proxy_cannot_touch_a_row_that_is_not_a_sql_connection() {
     );
     assert!(!db_mandate::session_opened(&app.app_state, "' OR 1=1 --").await);
 }
+
+// =============================================================================
+// The journal of a SQL connection
+// =============================================================================
+
+type RecordingState = (bool, Option<String>, Option<String>);
+
+async fn recording_state(conn: &mut AsyncPgConnection, uuid: Uuid) -> RecordingState {
+    use vauban_web::schema::proxy_sessions as ps;
+    ps::table
+        .filter(ps::uuid.eq(uuid))
+        .select((ps::is_recorded, ps::recording_path, ps::recording_format))
+        .first(conn)
+        .await
+        .expect("session row")
+}
+
+fn recorded(session: Uuid, dir: &str) -> Message {
+    Message::DbSessionRecorded {
+        session_id: session.to_string(),
+        recording_dir: dir.to_string(),
+    }
+}
+
+/// The proxy names the journal of a connection when it starts it: the
+/// row then names the directory under the recordings and the format of
+/// its engine, once, whatever its status.
+#[tokio::test]
+#[serial]
+async fn sql_connection_names_its_journal_when_the_proxy_starts_it() {
+    use shared::messages::DbSessionEnd;
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let storage = app
+        .app_state
+        .config
+        .recording
+        .storage_path
+        .trim_end_matches('/')
+        .to_string();
+
+    for engine in ["postgres", "mysql"] {
+        let f = Fixture::new(
+            &mut conn,
+            app,
+            &format!("db_jrn_{engine}"),
+            engine,
+            &[engine],
+        )
+        .await;
+        let mandate = f.mandate(app).await;
+        let transport = open_tunnel(&mut conn, mandate).await;
+        let session = sql_connection_row(&mut conn, mandate, transport, engine).await;
+        let dir = format!("2026/12/{session}");
+
+        db_mandate::on_proxy_event(&app.app_state, recorded(session, &dir)).await;
+        let (is_recorded, path, format) = recording_state(&mut conn, session).await;
+        assert!(is_recorded);
+        assert_eq!(path.as_deref(), Some(format!("{storage}/{dir}/").as_str()));
+        assert_eq!(
+            format.as_deref(),
+            Some(format!("{engine}-jsonl-v1").as_str())
+        );
+
+        // Named once: a second report does not move the journal.
+        let other = format!("2027/01/{session}");
+        db_mandate::on_proxy_event(&app.app_state, recorded(session, &other)).await;
+        assert_eq!(
+            recording_state(&mut conn, session).await.1.as_deref(),
+            Some(format!("{storage}/{dir}/").as_str())
+        );
+
+        // The row keeps its journal through its life and its end.
+        db_mandate::on_proxy_event(&app.app_state, opened(session)).await;
+        db_mandate::on_proxy_event(
+            &app.app_state,
+            closed(session, DbSessionEnd::ClientClosed, 10, 20),
+        )
+        .await;
+        assert_eq!(
+            recording_state(&mut conn, session).await.1.as_deref(),
+            Some(format!("{storage}/{dir}/").as_str())
+        );
+    }
+
+    // A connection closed from the web tier before the report arrives
+    // still names its journal.
+    let f = Fixture::new(&mut conn, app, "db_jrn_late", "postgres", &["postgres"]).await;
+    let mandate = f.mandate(app).await;
+    let transport = open_tunnel(&mut conn, mandate).await;
+    let session = sql_connection_row(&mut conn, mandate, transport, "postgres").await;
+    {
+        use vauban_web::schema::proxy_sessions as ps;
+        diesel::update(ps::table.filter(ps::uuid.eq(session)))
+            .set(ps::status.eq("terminated"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let dir = format!("2026/12/{session}");
+    assert!(db_mandate::session_recorded(&app.app_state, &session.to_string(), &dir).await);
+    assert!(recording_state(&mut conn, session).await.1.is_some());
+}
+
+/// The directory is the proxy's word. It is used only when it is the
+/// directory of that very session; and only the row of a SQL
+/// connection can be given a journal this way.
+#[tokio::test]
+#[serial]
+async fn attack_forged_journal_location_is_refused() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_jrn_atk", "postgres", &["postgres"]).await;
+    let mandate = f.mandate(app).await;
+    let transport = open_tunnel(&mut conn, mandate).await;
+    let session = sql_connection_row(&mut conn, mandate, transport, "postgres").await;
+    let before = recording_state(&mut conn, session).await;
+
+    let other = Uuid::new_v4();
+    for dir in [
+        format!("2026/12/{other}"),
+        format!("../../etc/{session}"),
+        format!("2026/12/{session}/../{other}"),
+        format!("/2026/12/{session}"),
+        format!("2026/12/{session}/"),
+        format!("20x6/12/{session}"),
+        format!("2026/1/{session}"),
+        session.to_string(),
+        String::new(),
+    ] {
+        assert!(
+            !db_mandate::session_recorded(&app.app_state, &session.to_string(), &dir).await,
+            "{dir:?}"
+        );
+    }
+    assert_eq!(recording_state(&mut conn, session).await, before);
+
+    // A session of another protocol is not given a journal by the SQL
+    // proxy.
+    let ssh_asset =
+        create_simple_ssh_asset(&mut conn, &unique_name("db-jrn-ssh"), f.user.user.id).await;
+    let (_, ssh) =
+        create_test_session_with_uuid(&mut conn, f.user.user.id, ssh_asset, "ssh", "active").await;
+    let ssh_before = recording_state(&mut conn, ssh).await;
+    assert!(
+        !db_mandate::session_recorded(&app.app_state, &ssh.to_string(), &format!("2026/12/{ssh}"))
+            .await
+    );
+    assert_eq!(recording_state(&mut conn, ssh).await, ssh_before);
+    // Nor an identifier that is no row.
+    assert!(
+        !db_mandate::session_recorded(
+            &app.app_state,
+            &other.to_string(),
+            &format!("2026/12/{other}")
+        )
+        .await
+    );
+}
+
+/// The journal page is reserved to `admin_view`, whatever the right to
+/// connect, and serves recorded SQL connections only. The play link of
+/// a SQL connection leads to it.
+#[tokio::test]
+#[serial]
+async fn attack_sql_journal_page_is_for_auditors_and_sql_connections_only() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_jrn_page", "postgres", &["postgres"]).await;
+    let admin =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_jrn_adm")).await;
+    let mandate = f.mandate(app).await;
+    let transport = open_tunnel(&mut conn, mandate).await;
+    let session = sql_connection_row(&mut conn, mandate, transport, "postgres").await;
+    db_mandate::on_proxy_event(
+        &app.app_state,
+        recorded(session, &format!("2026/12/{session}")),
+    )
+    .await;
+
+    let get = |user: &TestUserWithMfa, path: String| {
+        let token = user.token.clone();
+        async move {
+            app.server
+                .get(&path)
+                .add_header(COOKIE, format!("access_token={token}"))
+                .await
+        }
+    };
+    let page = format!("/sessions/recordings/{session}/sql-journal");
+
+    // The owner of the session, who may connect, may not read it.
+    assert_eq!(
+        get(&f.user, page.clone()).await.status_code(),
+        StatusCode::NOT_FOUND
+    );
+    // Without a session at all.
+    let anonymous = app.server.get(&page).await;
+    assert_ne!(anonymous.status_code(), StatusCode::OK);
+
+    // An auditor: the page is reached (there is no supervisor in this
+    // test to hand the file over, so it stops there, past the gate).
+    let reached = get(&admin, page.clone()).await.status_code();
+    assert_ne!(reached, StatusCode::NOT_FOUND);
+    assert_ne!(reached, StatusCode::OK);
+
+    // A session that is not a SQL connection, one that does not exist,
+    // and the SFTP page for a SQL connection: not found.
+    let ssh_asset =
+        create_simple_ssh_asset(&mut conn, &unique_name("db-jrn-p-ssh"), f.user.user.id).await;
+    let (_, ssh) =
+        create_test_session_with_uuid(&mut conn, f.user.user.id, ssh_asset, "ssh", "disconnected")
+            .await;
+    for path in [
+        format!("/sessions/recordings/{ssh}/sql-journal"),
+        format!("/sessions/recordings/{}/sql-journal", Uuid::new_v4()),
+        format!("/sessions/recordings/{session}/journal"),
+    ] {
+        assert_eq!(
+            get(&admin, path.clone()).await.status_code(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+}

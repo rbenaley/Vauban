@@ -1847,6 +1847,12 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
             "/sessions/recordings/{uuid}/journal",
             get(handlers::web::sftp_journal),
         )
+        // Journal of a SQL connection, as a table. `admin_view`, 404
+        // otherwise.
+        .route(
+            "/sessions/recordings/{uuid}/sql-journal",
+            get(handlers::web::db_journal),
+        )
         .route(
             "/sessions/recordings/{id}/play",
             get(handlers::web::recording_play),

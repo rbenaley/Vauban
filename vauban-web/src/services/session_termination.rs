@@ -78,11 +78,18 @@ pub async fn terminate_live_session(
 
     let updated_session = if is_recording {
         let path_anchor = session.connected_at.unwrap_or(now);
-        let rec_path = crate::services::recording_hydrator::recording_dir_for_session(
+        let computed = crate::services::recording_hydrator::recording_dir_for_session(
             &state.config.recording.storage_path,
             &session.uuid.to_string(),
             path_anchor,
         );
+        // A SQL connection names its journal when the proxy starts it
+        // (`DbSessionRecorded`): that location is the one that holds
+        // the file, and it is kept.
+        let rec_path = match (&session.recording_path, session.session_type.is_sql()) {
+            (Some(named), true) => named.clone(),
+            _ => computed,
+        };
         diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(session.id)))
             .set((
                 proxy_sessions::status.eq("terminated"),

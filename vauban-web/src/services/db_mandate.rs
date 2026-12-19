@@ -961,6 +961,83 @@ async fn open_sql_row(
         .ok()
 }
 
+/// The row of a SQL connection whatever its status: its identifier,
+/// its engine, and whether it already names a journal. Same limits as
+/// [`open_sql_row`]: a SQL protocol, linked to a mandate.
+async fn sql_row(
+    conn: &mut crate::db::DbConnection,
+    session_id: &str,
+) -> Option<(i32, SessionType, Option<String>, bool)> {
+    use crate::schema::proxy_sessions as ps;
+    let uuid = Uuid::parse_str(session_id).ok()?;
+    ps::table
+        .filter(ps::uuid.eq(uuid))
+        .filter(ps::db_mandate_id.is_not_null())
+        .filter(ps::session_type.eq_any(Engine::ALL.map(Engine::protocol)))
+        .select((
+            ps::id,
+            ps::session_type,
+            ps::recording_path,
+            ps::recording_finalized_at.is_not_null(),
+        ))
+        .first(conn)
+        .await
+        .ok()
+}
+
+/// The proxy started the journal of a SQL connection: the row names
+/// it. `true` when a row changed.
+///
+/// The directory is named by the proxy; it is used only when it is
+/// the directory of that very session (`YYYY/MM/<session>`). The row
+/// is written whatever its status, once: a connection terminated from
+/// the web tier a moment earlier still names its journal, and a
+/// journal already named is not renamed.
+pub async fn session_recorded(state: &AppState, session_id: &str, recording_dir: &str) -> bool {
+    use crate::schema::proxy_sessions as ps;
+    if !state.config.recording.database_recording_enabled()
+        || !crate::services::sftp_mandate::is_recording_dir_of(recording_dir, session_id)
+    {
+        tracing::warn!(session_id, "sql: journal location refused");
+        return false;
+    }
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return false;
+    };
+    let Some((row_id, session_type, path, _)) = sql_row(&mut conn, session_id).await else {
+        tracing::warn!(
+            session_id,
+            "sql: journal of a connection unknown to the database"
+        );
+        return false;
+    };
+    let Some(engine) = session_type.sql_engine() else {
+        return false;
+    };
+    if path.is_some() {
+        return false;
+    }
+    let recording_path = format!(
+        "{}/{}/",
+        state.config.recording.storage_path.trim_end_matches('/'),
+        recording_dir
+    );
+    diesel::update(
+        ps::table
+            .filter(ps::id.eq(row_id))
+            .filter(ps::recording_path.is_null()),
+    )
+    .set((
+        ps::is_recorded.eq(true),
+        ps::recording_path.eq(Some(recording_path)),
+        ps::recording_format.eq(Some(engine.recording_format())),
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap_or(0)
+        == 1
+}
+
 /// A SQL connection is established: its row becomes active. `true`
 /// when a row changed.
 pub async fn session_opened(state: &AppState, session_id: &str) -> bool {
@@ -1008,6 +1085,15 @@ pub async fn session_closed(
     let Ok(mut conn) = state.db_pool.get().await else {
         return false;
     };
+    // The journal is sealed when the connection ends, whoever closed
+    // the row: its integrity is read back after the grace period.
+    if let Some((row_id, _, Some(_), false)) = sql_row(&mut conn, session_id).await {
+        std::mem::drop(crate::services::recording_hydrator::enqueue_hydration(
+            state,
+            row_id,
+            std::time::Duration::from_secs(state.config.recording.hydration_enqueue_delay_secs),
+        ));
+    }
     let Some((row_id, status, mandate)) = open_sql_row(&mut conn, session_id).await else {
         // Already closed (terminated from the web tier, swept), or
         // not a SQL connection: nothing is written.
@@ -1046,14 +1132,20 @@ pub async fn session_closed(
 /// row of a transport is written by vauban-access, which the proxy
 /// tells itself; nothing is written from here for it.
 ///
-/// A SQL connection was established, or ended: its row is written
-/// here, and only if it is the open row of a SQL connection. A report
-/// that names anything else writes nothing.
+/// A SQL connection got its journal, was established, or ended: its
+/// row is written here, and only if it is the row of a SQL connection.
+/// A report that names anything else writes nothing.
 pub async fn on_proxy_event(state: &AppState, message: Message) {
     match message {
         Message::DbTransportOpened { mandate_uuid, .. }
         | Message::DbTransportClosed { mandate_uuid, .. } => {
             broadcast_mandate(state, &mandate_uuid).await;
+        }
+        Message::DbSessionRecorded {
+            session_id,
+            recording_dir,
+        } => {
+            session_recorded(state, &session_id, &recording_dir).await;
         }
         Message::DbSessionOpened { session_id, .. } => {
             session_opened(state, &session_id).await;
