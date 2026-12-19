@@ -30,6 +30,9 @@ anyhow.workspace = true
 
 tokio.workspace = true
 
+# Clear credentials, erased when dropped.
+secrecy.workspace = true
+
 # russh sshd, facing the SQL clients.
 russh.workspace = true
 async-trait.workspace = true

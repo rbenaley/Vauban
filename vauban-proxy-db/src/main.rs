@@ -30,6 +30,7 @@ use vauban_proxy_db::access::AccessClient;
 use vauban_proxy_db::boot::{self, Handover};
 use vauban_proxy_db::ipc::AsyncIpcChannel;
 use vauban_proxy_db::listener::{Backend, Listener, Settings};
+use vauban_proxy_db::vault::VaultClient;
 
 /// How long the address list is waited for before it is asked again.
 const SYNC_RETRY: Duration = Duration::from_secs(2);
@@ -210,6 +211,16 @@ async fn run_service() -> Result<()> {
             .context("vauban-access pipe")?,
     );
 
+    // The vault decrypts the credentials a SQL connection signs in
+    // with. No connection is served yet; the pipe is read all the
+    // same, so that nothing accumulates in it.
+    let vault = match handover.vault {
+        Some(pipe) => Some(Arc::new(
+            VaultClient::from_fds(pipe.read, pipe.write).context("vauban-vault pipe")?,
+        )),
+        None => None,
+    };
+
     // === 4. The sandbox. After this point: read and write on the
     // pipes, accept on the inherited listener, receive on the
     // descriptor-passing socket. Nothing else.
@@ -244,6 +255,13 @@ async fn run_service() -> Result<()> {
         tokio::spawn(async move {
             if let Err(e) = access.run().await {
                 warn!(error = %e, "the pipe to vauban-access ended");
+            }
+        });
+    }
+    if let Some(vault) = vault.clone() {
+        tokio::spawn(async move {
+            if let Err(e) = vault.run().await {
+                warn!(error = %e, "the pipe to vauban-vault ended");
             }
         });
     }
@@ -414,6 +432,7 @@ mod tests {
             position("boot::checked_ca_bundle("),
             position("AsyncIpcChannel::new("),
             position("AccessClient::from_fds("),
+            position("VaultClient::from_fds("),
             position("capsicum::setup_service_sandbox_with_listeners("),
             position("tokio::net::TcpListener::from_std("),
             position(".serve(tcp)"),
@@ -473,6 +492,7 @@ mod tests {
             include_str!("boot.rs"),
             include_str!("ipc.rs"),
             include_str!("tls.rs"),
+            include_str!("vault.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
@@ -497,6 +517,7 @@ mod tests {
             include_str!("access.rs"),
             include_str!("ipc.rs"),
             include_str!("tls.rs"),
+            include_str!("vault.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [

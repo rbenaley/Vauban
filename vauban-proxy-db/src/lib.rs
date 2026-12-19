@@ -32,7 +32,9 @@
 //! - [`boot`]: what the process reads from its environment before it
 //!   confines itself;
 //! - [`tls`]: who a SQL engine must prove to be before it is sent
-//!   anything.
+//!   anything;
+//! - [`vault`]: the clear value of a credential, for the connection
+//!   that needs it.
 
 pub mod access;
 pub mod boot;
@@ -40,3 +42,4 @@ pub mod ipc;
 pub mod listener;
 pub mod registry;
 pub mod tls;
+pub mod vault;
