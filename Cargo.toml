@@ -12,6 +12,7 @@ members = [
     "vauban-proxy-ssh",
     "vauban-proxy-iacs",
     "vauban-proxy-mcp",
+    "vauban-proxy-db",
     "vauban-mcp",
     "vauban-vault",
     "vauban-audit",

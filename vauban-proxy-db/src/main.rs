@@ -1,0 +1,488 @@
+//! vauban-proxy-db: the sshd SQL clients open their tunnel on.
+//!
+//! Started by vauban-supervisor, which binds the listening socket and
+//! prepares the host key before it drops privileges. This process
+//! reads its hand-over, loads what must be loaded from a file, then
+//! confines itself: from there it reads and writes its pipes, accepts
+//! on the inherited socket, and receives the descriptors the
+//! supervisor passes. It opens no socket and no file by itself.
+//!
+//! It says it is ready only once the addresses of the live mandates
+//! were read from vauban-access. Until then its address book is empty,
+//! which closes everything, and vauban-web issues no mandate.
+
+use std::net::IpAddr;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use shared::messages::{
+    ControlMessage, DbCloseCause, DbTransportResolution, Message, ServiceStats,
+};
+use shared::sandbox as capsicum;
+use shared::session_token::proxy_gate as session_token_gate;
+use tokio::sync::mpsc;
+use tracing::{debug, error, info, warn};
+use vauban_proxy_db::access::AccessClient;
+use vauban_proxy_db::boot::{self, Handover};
+use vauban_proxy_db::ipc::AsyncIpcChannel;
+use vauban_proxy_db::listener::{Backend, Listener, Settings};
+
+/// How long the address list is waited for before it is asked again.
+const SYNC_RETRY: Duration = Duration::from_secs(2);
+
+/// How long the transports are given to close when the proxy stops.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Counters of the process, for the heartbeat.
+struct ServiceState {
+    start_time: Instant,
+    requests_processed: AtomicU64,
+    requests_failed: AtomicU64,
+    shutdown_requested: AtomicBool,
+}
+
+impl ServiceState {
+    fn new() -> Self {
+        Self {
+            start_time: Instant::now(),
+            requests_processed: AtomicU64::new(0),
+            requests_failed: AtomicU64::new(0),
+            shutdown_requested: AtomicBool::new(false),
+        }
+    }
+
+    fn stats(&self, active: u32, pending: u32) -> ServiceStats {
+        ServiceStats {
+            uptime_secs: self.start_time.elapsed().as_secs(),
+            requests_processed: self.requests_processed.load(Ordering::SeqCst),
+            requests_failed: self.requests_failed.load(Ordering::SeqCst),
+            active_connections: active,
+            pending_requests: pending,
+            ..ServiceStats::default()
+        }
+    }
+}
+
+/// The listener's view of the appliance, in production: vauban-access
+/// for the decisions, vauban-web for the reports.
+struct IpcBackend {
+    access: Arc<AccessClient>,
+    web_tx: mpsc::UnboundedSender<Message>,
+    state: Arc<ServiceState>,
+}
+
+#[async_trait::async_trait]
+impl Backend for IpcBackend {
+    async fn resolve_transport(
+        &self,
+        secret_hash: [u8; 32],
+        peer: IpAddr,
+    ) -> Option<DbTransportResolution> {
+        let resolved = self.access.resolve_transport(secret_hash, peer).await;
+        let counter = if resolved.is_some() {
+            &self.state.requests_processed
+        } else {
+            &self.state.requests_failed
+        };
+        counter.fetch_add(1, Ordering::SeqCst);
+        resolved
+    }
+
+    async fn close_transport(&self, transport_id: &str, cause: DbCloseCause) {
+        if !self.access.close_transport(transport_id, cause).await {
+            // Already closed, or vauban-access did not answer. The
+            // transport is gone here either way; a row left open is
+            // closed when its mandate is revoked or by the
+            // reconciliation of the supervisor.
+            debug!(
+                transport_id,
+                cause = cause.as_str(),
+                "transport closure not recorded now"
+            );
+        }
+    }
+
+    fn report(&self, message: Message) {
+        if self.web_tx.send(message).is_err() {
+            warn!("report to vauban-web dropped: the writer is gone");
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(shared::log_line::SingleLine)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive(tracing::Level::INFO.into()),
+        )
+        .init();
+
+    info!("vauban-proxy-db starting");
+
+    #[allow(clippy::expect_used)]
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to create Tokio runtime");
+
+    match runtime.block_on(run_service()) {
+        Ok(()) => {
+            info!("vauban-proxy-db exiting normally");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            error!("vauban-proxy-db error: {:#}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_service() -> Result<()> {
+    // === 1. The hand-over, and the verifying key of session tokens.
+    // This process holds no key that signs a token.
+    let handover = Handover::from_env().context("hand-over from the supervisor")?;
+    session_token_gate::init_from_env().context(
+        "Failed to load the session-token verifying key - vauban-proxy-db refuses to start \
+         without it: a SQL connection could not be bound to a decision of vauban-access",
+    )?;
+    // SAFETY: nothing has started a thread that reads the environment;
+    // the runtime workers do not.
+    unsafe { boot::clear_environment() };
+
+    // === 2. What must be read from a file, before the sandbox.
+    // SAFETY: the supervisor opened this descriptor for this process
+    // and nothing else here owns it.
+    let host_key = shared::sshd_host_key::read_host_key_from_fd(unsafe {
+        OwnedFd::from_raw_fd(handover.host_key)
+    })
+    .context("Failed to read the host key of the SQL listener from its descriptor")?;
+
+    let ca_bundle = match handover.ca_bundle {
+        Some(fd) => {
+            use std::io::Read;
+            // SAFETY: as above; the file is closed when `file` drops,
+            // before the sandbox is entered.
+            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let mut bytes = Vec::new();
+            file.by_ref()
+                .take(shared::db_mandate::MAX_CA_PEM_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .context("Failed to read the operator CA bundle")?;
+            Some(boot::checked_ca_bundle(bytes).context("operator CA bundle")?)
+        }
+        None => None,
+    };
+    info!(
+        operator_ca_bundle = ca_bundle.is_some(),
+        "trust anchors loaded"
+    );
+    // Held for the TLS of the SQL connections, which is not written
+    // yet. Loaded and checked now so that a bad bundle stops the boot
+    // instead of the first connection.
+    let _ca_bundle = ca_bundle;
+
+    // === 3. The pipes, switched to non-blocking before the sandbox:
+    // it grants no right to change a descriptor's flags afterwards.
+    // SAFETY: each pair is a pipe the supervisor created for this
+    // process; each is wrapped once.
+    let supervisor = Arc::new(
+        AsyncIpcChannel::new(unsafe {
+            shared::ipc::IpcChannel::from_raw_fds(
+                handover.supervisor.read,
+                handover.supervisor.write,
+            )
+        })
+        .context("supervisor pipe")?,
+    );
+    let web = Arc::new(
+        AsyncIpcChannel::new(unsafe {
+            shared::ipc::IpcChannel::from_raw_fds(handover.web.read, handover.web.write)
+        })
+        .context("vauban-web pipe")?,
+    );
+    let access = Arc::new(
+        AccessClient::from_fds(handover.access.read, handover.access.write)
+            .context("vauban-access pipe")?,
+    );
+
+    // === 4. The sandbox. After this point: read and write on the
+    // pipes, accept on the inherited listener, receive on the
+    // descriptor-passing socket. Nothing else.
+    let fd_receiver: Option<Vec<i32>> = handover.fd_passing.map(|fd| vec![fd]);
+    let sealed = capsicum::setup_service_sandbox_with_listeners(
+        &handover.ipc_fds(),
+        None,
+        fd_receiver.as_deref(),
+        Some(&[handover.listener]),
+    )
+    .context("Failed to setup sandbox")?;
+    capsicum::log_main_loop_start(&sealed, "starting main loop");
+
+    // === 5. The listener.
+    let state = Arc::new(ServiceState::new());
+    // One writer for the pipe to vauban-web: every transport reports
+    // through this queue, so two reports never interleave on the wire.
+    let (web_tx, mut web_rx) = mpsc::unbounded_channel::<Message>();
+    {
+        let web = Arc::clone(&web);
+        tokio::spawn(async move {
+            while let Some(message) = web_rx.recv().await {
+                if let Err(e) = web.send(&message) {
+                    error!(error = %e, "send to vauban-web failed");
+                    break;
+                }
+            }
+        });
+    }
+    {
+        let access = Arc::clone(&access);
+        tokio::spawn(async move {
+            if let Err(e) = access.run().await {
+                warn!(error = %e, "the pipe to vauban-access ended");
+            }
+        });
+    }
+    let backend = Arc::new(IpcBackend {
+        access: Arc::clone(&access),
+        web_tx: web_tx.clone(),
+        state: Arc::clone(&state),
+    });
+    let listener = Listener::new(
+        backend,
+        host_key,
+        Settings {
+            max_transports_per_mandate: handover.max_transports_per_mandate,
+            transport_idle: handover.transport_idle,
+        },
+    );
+
+    // SAFETY: the supervisor bound this socket for this process and
+    // set it non-blocking; nothing else here owns it.
+    let std_listener = unsafe { std::net::TcpListener::from_raw_fd(handover.listener) };
+    let tcp = tokio::net::TcpListener::from_std(std_listener)
+        .context("tokio listener on the inherited SQL socket")?;
+    tokio::spawn(Arc::clone(&listener).serve(tcp));
+
+    // === 6. Ready only once the addresses of the live mandates are
+    // known. Silence from vauban-access is not an empty list.
+    {
+        let listener = Arc::clone(&listener);
+        let access = Arc::clone(&access);
+        let web_tx = web_tx.clone();
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if state.shutdown_requested.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(entries) = access.list_addresses().await {
+                    listener.load_addresses(&entries);
+                    info!(
+                        mandates = entries.len(),
+                        "addresses of the live mandates loaded"
+                    );
+                    let _ = web_tx.send(Message::DbProxyReady { ready: true });
+                    return;
+                }
+                warn!("address list not received; the listener stays closed");
+                tokio::time::sleep(SYNC_RETRY).await;
+            }
+        });
+    }
+
+    // === 7. Control and announcements.
+    main_loop(&supervisor, &web, &listener, &state, &access).await;
+
+    // === 8. Stop: no new connection, every transport asked to close,
+    // vauban-web told. The transports report their end on their own
+    // tasks; give them a moment.
+    let _ = web_tx.send(Message::DbProxyReady { ready: false });
+    let asked = listener.shutdown();
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+    while listener.transports() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    info!(
+        asked,
+        left = listener.transports(),
+        "transports closed for shutdown"
+    );
+    // Let the last reports leave.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(sealed);
+    Ok(())
+}
+
+async fn main_loop(
+    supervisor: &AsyncIpcChannel,
+    web: &AsyncIpcChannel,
+    listener: &Listener,
+    state: &ServiceState,
+    access: &AccessClient,
+) {
+    info!("main loop started");
+    loop {
+        if state.shutdown_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::select! {
+            result = supervisor.recv() => match result {
+                Ok(Message::Control(ControlMessage::Ping { seq })) => {
+                    let stats = state.stats(
+                        u32::try_from(listener.transports()).unwrap_or(u32::MAX),
+                        u32::try_from(access.pending()).unwrap_or(u32::MAX),
+                    );
+                    if let Err(e) = supervisor.send(&Message::Control(ControlMessage::Pong { seq, stats })) {
+                        warn!(error = %e, "failed to send Pong");
+                    }
+                }
+                Ok(Message::Control(ControlMessage::Drain)) => {
+                    info!("drain requested");
+                    let _ = supervisor.send(&Message::Control(ControlMessage::DrainComplete {
+                        pending_requests: u32::try_from(listener.transports()).unwrap_or(u32::MAX),
+                    }));
+                }
+                Ok(Message::Control(ControlMessage::Shutdown)) => {
+                    info!("shutdown requested");
+                    state.shutdown_requested.store(true, Ordering::SeqCst);
+                }
+                Ok(_) => debug!("unhandled supervisor message"),
+                Err(e) => {
+                    warn!(error = %e, "supervisor pipe ended");
+                    return;
+                }
+            },
+            result = web.recv() => match result {
+                Ok(message) => {
+                    if !listener.handle_web_message(&message) {
+                        debug!("unhandled message from vauban-web");
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "vauban-web pipe ended");
+                    return;
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    const MAIN: &str = include_str!("main.rs");
+
+    fn production() -> &'static str {
+        MAIN.split("#[cfg(test)]").next().expect("production half")
+    }
+
+    fn position(needle: &str) -> usize {
+        production()
+            .find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` not found"))
+    }
+
+    /// The order the boot depends on: the hand-over is read and the
+    /// environment cleared first; the files are read and the pipes are
+    /// switched to non-blocking before the sandbox; the listener
+    /// accepts only after it.
+    #[test]
+    fn boot_steps_are_in_the_pinned_order() {
+        let steps = [
+            position("Handover::from_env()"),
+            position("session_token_gate::init_from_env()"),
+            position("boot::clear_environment()"),
+            position("read_host_key_from_fd("),
+            position("boot::checked_ca_bundle("),
+            position("AsyncIpcChannel::new("),
+            position("AccessClient::from_fds("),
+            position("capsicum::setup_service_sandbox_with_listeners("),
+            position("tokio::net::TcpListener::from_std("),
+            position(".serve(tcp)"),
+            position("Message::DbProxyReady { ready: true }"),
+        ];
+        assert!(steps.is_sorted(), "{steps:?}");
+    }
+
+    /// "Ready" is said after the address list was received, on the
+    /// branch that received it, and nowhere else.
+    #[test]
+    fn ready_follows_the_address_list() {
+        assert_eq!(
+            production().matches("DbProxyReady { ready: true }").count(),
+            1
+        );
+        let branch = production()
+            .split("if let Some(entries) = access.list_addresses().await {")
+            .nth(1)
+            .and_then(|rest| rest.split("return;").next())
+            .expect("sync branch");
+        assert!(branch.contains("listener.load_addresses(&entries)"));
+        assert!(branch.contains("DbProxyReady { ready: true }"));
+        let load = branch.find("load_addresses").unwrap();
+        let ready = branch.find("DbProxyReady").unwrap();
+        assert!(load < ready, "the book is loaded before ready is said");
+    }
+
+    /// This process verifies tokens. It names no key that signs one.
+    #[test]
+    fn the_process_names_no_issuer_key() {
+        for file in [
+            MAIN,
+            include_str!("lib.rs"),
+            include_str!("listener.rs"),
+            include_str!("registry.rs"),
+            include_str!("access.rs"),
+            include_str!("boot.rs"),
+            include_str!("ipc.rs"),
+        ] {
+            let shipped = file.split("#[cfg(test)]").next().unwrap();
+            for forbidden in [
+                concat!("TokenIssuer", "Key"),
+                concat!("SESSION_TOKEN_", "ISSUER_KEY"),
+                concat!("SessionToken::", "mint"),
+            ] {
+                assert!(!shipped.contains(forbidden), "`{forbidden}`");
+            }
+        }
+    }
+
+    /// After the sandbox the process opens no socket and no file: the
+    /// shipped code names neither `connect` nor `bind` nor a file open
+    /// outside the two descriptors read before it.
+    #[test]
+    fn the_process_opens_nothing_by_itself() {
+        for file in [
+            MAIN,
+            include_str!("listener.rs"),
+            include_str!("registry.rs"),
+            include_str!("access.rs"),
+            include_str!("ipc.rs"),
+        ] {
+            let shipped = file.split("#[cfg(test)]").next().unwrap();
+            for forbidden in [
+                concat!("TcpStream", "::connect"),
+                concat!("TcpListener", "::bind"),
+                concat!("File", "::open"),
+                concat!("OpenOptions", "::new"),
+                concat!("UdpSocket", "::bind"),
+            ] {
+                assert!(!shipped.contains(forbidden), "`{forbidden}`");
+            }
+        }
+    }
+
+    /// Stopping tells vauban-web first, so that no mandate is issued
+    /// for a listener that is closing.
+    #[test]
+    fn shutdown_says_not_ready_before_it_closes_the_transports() {
+        let not_ready = position("Message::DbProxyReady { ready: false }");
+        let close = position("listener.shutdown()");
+        assert!(not_ready < close);
+    }
+}

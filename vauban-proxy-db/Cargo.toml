@@ -1,0 +1,40 @@
+[package]
+name = "vauban-proxy-db"
+description = "Vauban - SQL proxy (russh sshd for the tunnels of SQL clients)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# `db-mandate`: the shape and the hash of the secret a client presents,
+# the bounds of the listener, the address book and the admission
+# counters shared with the SFTP listener.
+# `session-token`: this process holds the verifying key, pinned by
+# `service_verifies_session_tokens` in vauban-supervisor. It signs
+# nothing.
+# `correlated-ipc`: the request/response pipe to vauban-access.
+# `iacs-host-key`: reads the host key of the listener from the
+# descriptor the supervisor prepared.
+shared = { workspace = true, features = ["db-mandate", "session-token", "correlated-ipc", "iacs-host-key"] }
+
+libc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+
+tokio.workspace = true
+
+# russh sshd, facing the SQL clients.
+russh.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+# Tests generate Ed25519 host keys.
+getrandom = { workspace = true }
