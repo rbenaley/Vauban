@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Lab smoke: what Vauban refuses before the server (runbook sections O.2,
-Q.1 to Q.8 and V).
+Q.1 to Q.8, V and W2.1 to W2.3).
 
 Needs the environment of smoke_common.py, with `create_task` and
 `list_tasks` approved and granted on the asset. Each refusal is proved
@@ -296,6 +296,51 @@ def section_v() -> None:
     )
 
 
+# ---- W2: an agent probing refusals is ended ----
+
+FLOOD_SENTENCE = ("Session closed because too many of its calls were refused."
+                  " Open a new session to continue.")
+
+
+def section_w2() -> None:
+    v = Visit("W2 refusal flood")
+    before = tool_calls("list_tasks")
+    codes = [v.call("vauban_smoke_not_a_tool", {"i": i})[1].get("error", {}).get("code")
+             for i in range(100)]
+    check(codes == [-32001] * 100,
+          "W2.1: a hundred calls of a tool not granted each get -32001",
+          str(sorted(set(map(str, codes)))))
+    status, out = v.call("list_tasks", {})
+    check(status == 200 and "result" in out,
+          "W2.1: after a hundred refusals a granted call is still answered", json.dumps(out)[:200])
+    _, out = v.call("vauban_smoke_not_a_tool", {"i": 100})
+    check((out.get("error") or {}).get("code") == -32001,
+          "W2.2: the hundred and first refusal gets its own -32001", json.dumps(out)[:200])
+    status, out = v.call("list_tasks", {})
+    err = out.get("error") or {}
+    check(
+        status == 401 and err.get("code") == -32004 and err.get("message") == FLOOD_SENTENCE
+        and (err.get("data") or {}).get("reason") == "refusal_flood",
+        "W2.2: the next request gets HTTP 401, -32004, data.reason refusal_flood and the sentence",
+        json.dumps(out)[:240],
+    )
+    after = tool_calls("list_tasks")
+    check(after == before + 1, "W2.2: the server got only the one list_tasks call",
+          f"list_tasks calls {before} -> {after}")
+    lines = jsonl(v.session_id, lambda ls: bool(events(ls, "session_end")))
+    denies = [e for e in lines if e.get("event") == "tools/call" and e.get("decision") == "deny"]
+    end = events(lines, "session_end")
+    check(
+        len(denies) == 101 and all(e.get("reason_code") == "tool_not_allowed" for e in denies)
+        and len(end) == 1 and end[0].get("reason") == "refusal_flood"
+        and end[0].get("partial") is False,
+        "W2.3: the JSONL has the 101 tool_not_allowed denies, then session_end"
+        " reason refusal_flood, partial false",
+        json.dumps(end)[:240],
+    )
+    v.close()
+
+
 def main() -> None:
     require_env()
     lab_mode(None)
@@ -303,6 +348,7 @@ def main() -> None:
     section_q()
     section_q_bounds()
     section_v()
+    section_w2()
     finish()
 
 

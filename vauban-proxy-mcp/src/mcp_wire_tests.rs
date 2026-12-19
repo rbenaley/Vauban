@@ -1631,3 +1631,69 @@ async fn forwarded_bounds_and_their_records_are_frozen() {
         ]
     );
 }
+
+/// What an agent reads once its visit ended on a refusal flood, the
+/// reason web stores, and the fields of the end line and of the WORM
+/// seal auditors read (M5).
+#[tokio::test]
+async fn refusal_flood_reason_sentence_and_fields_are_frozen() {
+    assert_eq!(crate::refusal_flood::REFUSAL_FLOOD_MAX, 100);
+    assert_eq!(crate::refusal_flood::REFUSAL_FLOOD_WINDOW_SECS, 60.0);
+    let mut e = E2e::start_with(Mode::default(), |s| s.envelope_max = 1000).await;
+    let (tx, mut worm) = tokio::sync::mpsc::channel(4096);
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    for i in 0..101 {
+        let (_, out) = e.call("not_granted_tool", json!({ "i": i })).await;
+        assert_eq!(out["error"]["code"], -32001, "{i}: {out}");
+    }
+    let sentence = "Session closed because too many of its calls were refused. Open a new session to continue.";
+    for out in [
+        e.call("echo", json!({"msg": "x"})).await,
+        e.rpc("tools/list", json!({})).await,
+    ] {
+        assert_eq!(out.0, axum::http::StatusCode::UNAUTHORIZED, "{}", out.1);
+        assert_eq!(out.1["error"]["code"], -32004, "{}", out.1);
+        assert_eq!(
+            out.1["error"]["data"]["reason"], "refusal_flood",
+            "{}",
+            out.1
+        );
+        assert_eq!(out.1["error"]["message"], sentence, "{}", out.1);
+    }
+    assert_eq!(e.up.tool_calls(), 0);
+    let mut reasons = Vec::new();
+    while let Ok(m) = e.web_rx.try_recv() {
+        if let Message::McpSessionStateNotify { status, reason, .. } = m {
+            assert_eq!(status, "terminated");
+            reasons.push(reason);
+        }
+    }
+    assert_eq!(reasons, ["refusal_flood"]);
+    let end = crate::test_support::wait_for("refusal_flood: session_end", || {
+        e.jsonl().into_iter().find(|v| v["event"] == "session_end")
+    })
+    .await;
+    assert_eq!(
+        keys(&end),
+        set(&["ts", "session_id", "event", "reason", "partial"])
+    );
+    assert_eq!(end["reason"], "refusal_flood");
+    assert_eq!(end["partial"], false);
+    let sealed = loop {
+        let Some(Message::AuditEvent {
+            event_type,
+            details,
+            ..
+        }) = tokio::time::timeout(std::time::Duration::from_secs(10), worm.recv())
+            .await
+            .expect("the WORM seal")
+        else {
+            panic!("no WORM seal");
+        };
+        if event_type == shared::messages::AuditEventType::McpRecordingFinalized {
+            break serde_json::from_str::<Value>(&details).unwrap();
+        }
+    };
+    assert_eq!(sealed["reason"], "refusal_flood", "{sealed}");
+    assert_eq!(sealed["session_id"], e.sid.as_str(), "{sealed}");
+}

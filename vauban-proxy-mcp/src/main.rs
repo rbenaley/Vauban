@@ -50,6 +50,7 @@ mod identity_jwt;
 mod mandate;
 mod mcp_recording;
 mod protocol_version;
+mod refusal_flood;
 mod relay_recheck;
 mod request_body;
 mod rpc_codes;
@@ -163,6 +164,9 @@ struct Session {
     envelope_window: u32,
     on_exceed: String,
     call_times: VecDeque<f64>,
+    /// When the visit's policy refusals of the last minute happened
+    /// (`refusal_flood`).
+    policy_refusals: VecDeque<f64>,
     terminated: bool,
     /// Sentence shown on the next call when an access rule change closed
     /// this visit. Other cuts leave this empty and answer `session_terminated`.
@@ -248,6 +252,7 @@ impl Session {
             envelope_window: self.envelope_window,
             on_exceed: self.on_exceed.clone(),
             call_times: self.call_times.clone(),
+            policy_refusals: self.policy_refusals.clone(),
             terminated: self.terminated,
             close_message: self.close_message.clone(),
             suspended: self.suspended,
@@ -298,6 +303,7 @@ impl Session {
         self.tool_constraints.clear();
         self.quarantined.clear();
         self.call_times.clear();
+        self.policy_refusals.clear();
     }
 
     /// The sweep may drop this row: ended long enough ago, or expired
@@ -920,6 +926,63 @@ impl GatewayState {
         (n > sess.envelope_max as usize).then_some(n)
     }
 
+    /// Every `tools/call` line goes through here: the line is recorded,
+    /// then a policy refusal counts towards the refusal flood
+    /// ([`Self::count_refusal`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn record_tool_call(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        tool_name: &str,
+        decision: &str,
+        reason: &str,
+        args: Option<&Value>,
+        response: Option<&Value>,
+    ) -> std::io::Result<()> {
+        let recorded = self
+            .audit
+            .record_tool_call(
+                session_id, user_id, tool_name, decision, reason, args, response,
+            )
+            .await;
+        self.count_refusal(session_id, decision, reason);
+        recorded
+    }
+
+    /// A refusal recorded for the visit: a policy refusal counts, and the
+    /// one past the limit ends the visit (`refusal_flood`, once; later
+    /// requests read the closing sentence). A refusal Vauban, the server
+    /// or the visit's state causes never counts. Counted whether or not
+    /// its line was recorded: the refusal happened.
+    fn count_refusal(&self, session_id: &str, decision: &str, reason: &str) {
+        match refusal_flood::classify(decision, reason) {
+            refusal_flood::Class::NotPolicy => return,
+            refusal_flood::Class::Policy => {}
+            refusal_flood::Class::Unlisted => {
+                error!(
+                    session_id,
+                    decision,
+                    reason,
+                    "MCP refusal reason not classified: counted as a policy refusal"
+                );
+            }
+        }
+        let flood = {
+            let mut g = self.lock_inner();
+            match g.sessions.get_mut(session_id) {
+                Some(sess) if !sess.terminated => {
+                    refusal_flood::note(&mut sess.policy_refusals, unix_now())
+                }
+                _ => false,
+            }
+        };
+        if flood {
+            warn!(session_id, "MCP refusal flood: visit ended");
+            self.terminate_session(session_id, refusal_flood::REFUSAL_FLOOD);
+        }
+    }
+
     fn record_alert(&self, session_id: &str, now: f64) {
         self.lock_inner()
             .alert_dedup
@@ -965,15 +1028,21 @@ fn closing_message(reason: &str) -> Option<&str> {
     if reason == mcp_recording::RECORDING_LIMIT {
         return Some(mcp_recording::RECORDING_LIMIT_SENTENCE);
     }
+    if reason == refusal_flood::REFUSAL_FLOOD {
+        return Some(refusal_flood::REFUSAL_FLOOD_SENTENCE);
+    }
     shared::access_rule_revoke::client_message(reason)
 }
 
 /// Machine code of a closing sentence (`access_rule_changed`,
-/// `tool_disapproved`, `recording_limit`). Only those sentences are
-/// stored as a close message.
+/// `tool_disapproved`, `recording_limit`, `refusal_flood`). Only those
+/// sentences are stored as a close message.
 fn close_reason_code(sentence: &str) -> &'static str {
     if sentence == mcp_recording::RECORDING_LIMIT_SENTENCE {
         return mcp_recording::RECORDING_LIMIT;
+    }
+    if sentence == refusal_flood::REFUSAL_FLOOD_SENTENCE {
+        return refusal_flood::REFUSAL_FLOOD;
     }
     shared::access_rule_revoke::reason_code(sentence).unwrap_or(shared::access_rule_revoke::REASON)
 }
@@ -1574,7 +1643,6 @@ async fn pdp_check_via_access(
             );
             let body = patch_jsonrpc_id(cached, req_id);
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -1606,7 +1674,6 @@ async fn pdp_check_via_access(
                     })),
                 );
                 if let Err(e) = state
-                    .audit
                     .record_tool_call(
                         &sess.session_id,
                         sess.user_id.as_deref(),
@@ -1636,7 +1703,6 @@ async fn pdp_check_via_access(
                     Some(json!({ "tool": name, "reason": "mission_expired" })),
                 );
                 if let Err(e) = state
-                    .audit
                     .record_tool_call(
                         &sess.session_id,
                         sess.user_id.as_deref(),
@@ -1672,7 +1738,6 @@ async fn pdp_check_via_access(
                 })),
             );
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -1867,7 +1932,6 @@ async fn handle_hitl_tools_call(
             );
             mandate_early = Some(
                 match state
-                    .audit
                     .record_tool_call(
                         &sess.session_id,
                         sess.user_id.as_deref(),
@@ -1887,7 +1951,6 @@ async fn handle_hitl_tools_call(
         MandateAudit::Replay(body) => {
             mandate_early = Some(
                 match state
-                    .audit
                     .record_tool_call(
                         &sess.session_id,
                         sess.user_id.as_deref(),
@@ -1924,7 +1987,6 @@ async fn handle_hitl_tools_call(
             );
             mandate_early = Some(
                 match state
-                    .audit
                     .record_tool_call(
                         &sess.session_id,
                         sess.user_id.as_deref(),
@@ -2181,7 +2243,6 @@ async fn handle_hitl_tools_call(
         HitlCallOutcome::ReplayCached(cached) => {
             let body = patch_jsonrpc_id(cached, req_id);
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -2205,7 +2266,6 @@ async fn handle_hitl_tools_call(
                 Some(json!({ "tool": name, "reason": "hitl_args_mismatch" })),
             );
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -2237,7 +2297,6 @@ async fn handle_hitl_tools_call(
                 Some(json!({ "tool": name, "reason": reason })),
             );
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -2289,7 +2348,6 @@ async fn handle_hitl_tools_call(
                 None,
             );
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -2357,7 +2415,6 @@ async fn handle_hitl_tools_call(
                 Some(data),
             );
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -2477,7 +2534,7 @@ async fn record_method_refusal(
     let (event, mut extra) = recorded_method(method);
     extra.insert("decision".into(), json!(decision));
     extra.insert("reason".into(), json!(reason));
-    state
+    let recorded = state
         .audit
         .record_method_refused(
             &sess.session_id,
@@ -2485,7 +2542,9 @@ async fn record_method_refusal(
             event,
             Value::Object(extra),
         )
-        .await
+        .await;
+    state.count_refusal(&sess.session_id, decision, reason);
+    recorded
 }
 
 /// `event` of a refused request's line: its method when Vauban relays
@@ -2525,7 +2584,6 @@ async fn refuse_plan(
     data: Value,
 ) -> Response {
     if let Err(e) = state
-        .audit
         .record_tool_call(
             &sess.session_id,
             sess.user_id.as_deref(),
@@ -2560,7 +2618,6 @@ async fn refuse_relay(
     reason: &str,
 ) -> Response {
     if let Err(e) = state
-        .audit
         .record_tool_call(
             &sess.session_id,
             sess.user_id.as_deref(),
@@ -2664,7 +2721,6 @@ async fn refuse_request(
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").map(mandate::strip_vauban_args);
         state
-            .audit
             .record_tool_call(
                 &sess.session_id,
                 sess.user_id.as_deref(),
@@ -2899,7 +2955,6 @@ async fn handle_mcp(
                 None,
             );
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -2934,7 +2989,6 @@ async fn handle_mcp(
             };
             warn!(session_id = %sess.session_id, tool = %name, decision, "tools/call envelope");
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -2963,7 +3017,6 @@ async fn handle_mcp(
                 })),
             );
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -2992,7 +3045,6 @@ async fn handle_mcp(
                 })),
             );
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -3017,7 +3069,6 @@ async fn handle_mcp(
                 "tools/call denied"
             );
             if let Err(e) = state
-                .audit
                 .record_tool_call(
                     &sess.session_id,
                     sess.user_id.as_deref(),
@@ -4319,6 +4370,7 @@ async fn open_with_parts(
         envelope_window: envelope_window_seconds,
         on_exceed: envelope_on_exceed,
         call_times: VecDeque::new(),
+        policy_refusals: VecDeque::new(),
         terminated: false,
         close_message: None,
         suspended: false,
@@ -5927,6 +5979,7 @@ mod gwt_tests {
             envelope_window: 60,
             on_exceed: "throttle".into(),
             call_times: VecDeque::new(),
+            policy_refusals: VecDeque::new(),
             terminated: false,
             close_message: None,
             suspended: false,

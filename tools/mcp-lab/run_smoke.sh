@@ -10,7 +10,7 @@
 #    (so an asset pinned against it keeps its pin), else this folder's
 #    .certs and mcp-ops/data;
 # 2. finds the "mcp ops" asset, unless VAUBAN_MCP_ASSET is set;
-# 3. runs the smoke scripts in smoke/: refusals (O.2, Q.1 to Q.8, V.1),
+# 3. runs the smoke scripts in smoke/: refusals (O.2, Q.1 to Q.8, V.1, W2.1 to W2.3),
 #    server cards (S.1, P.1, P.4, G.3; P.2, P.3, R.1 to R.3 on request),
 #    identity (T.2, T.3), hop 2 edges (J.3).
 #
