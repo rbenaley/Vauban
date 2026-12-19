@@ -80,8 +80,12 @@ pub(crate) const POLICY_REASONS: [&str; 16] = [
 /// verified or changed a tool (the tool is quarantined), a paused or ended visit, a throttle, a call whose rules
 /// changed while it waited, a schema Vauban cannot check, a mission past
 /// its time or interrupted by a step whose outcome is unknown, a request on the wrong door or before `initialize`, a method
-/// Vauban does not relay, a client that ends its visit by itself.
-pub(crate) const NOT_POLICY_REASONS: [&str; 19] = [
+/// Vauban does not relay, a client that ends its visit by itself, a vault
+/// that did not answer or erred (`vault_unavailable`, `vault_error`: they
+/// refuse an open, before any visit counts, and are listed so no later
+/// use can count them; a seal the vault refuses, a forgery by the web
+/// tier, is no agent's refusal and is in neither list).
+pub(crate) const NOT_POLICY_REASONS: [&str; 21] = [
     "pdp_unavailable",
     "step_inflight",
     "server_unverifiable",
@@ -101,6 +105,8 @@ pub(crate) const NOT_POLICY_REASONS: [&str; 19] = [
     "missing_client_info",
     "upstream_protocol_error",
     "tool_approval_required",
+    "vault_unavailable",
+    "vault_error",
 ];
 
 /// Where one recorded refusal stands.
@@ -185,6 +191,8 @@ mod tests {
             ("deny", "refused_while_waiting", Class::NotPolicy),
             ("deny", "unsupported_schema", Class::NotPolicy),
             ("deny", "session_terminated", Class::NotPolicy),
+            ("deny", "vault_unavailable", Class::NotPolicy),
+            ("deny", "vault_error", Class::NotPolicy),
             ("deny", REFUSAL_FLOOD_SENTENCE, Class::NotPolicy),
             ("throttle", "rate_limited", Class::NotPolicy),
             ("suspended", "session_suspended", Class::NotPolicy),
@@ -233,6 +241,7 @@ mod tests {
             include_str!("relay_recheck.rs"),
             include_str!("request_body.rs"),
             include_str!("tool_constraints.rs"),
+            include_str!("vault.rs"),
             include_str!("../../shared/src/mcp_mandate.rs"),
             include_str!("../../shared/src/access_guard.rs"),
         ]
@@ -290,6 +299,8 @@ mod tests {
             ]
             .map(String::from),
         );
+        // A vault that erred or did not answer.
+        out.extend([crate::vault::VAULT_UNAVAILABLE, crate::vault::VAULT_ERROR].map(String::from));
         // Every closing sentence a visit ended on.
         out.extend([
             crate::mcp_recording::RECORDING_LIMIT_SENTENCE.to_string(),

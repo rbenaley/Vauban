@@ -1704,9 +1704,25 @@ to another asset. That refusal is a WORM
 never the ciphertext). The header is plaintext and not authenticated: it
 only sorts out what cannot be this asset's secret. The seal itself
 (AES-GCM, bound to the asset) is checked by the vault when the proxy
-has it open the bearer and the identity key (`VaultDecryptBound`), so a
-forged secret (this asset's header over another ciphertext) is refused
-by the vault, fails the open and never reaches the upstream. Web reads
+has it open the bearer and the identity key (`VaultDecryptBound`),
+after the RBAC re-check and before the brokered upstream connection is
+claimed. A forged secret (this asset's header over another ciphertext)
+fails the AES-GCM tag: the open is refused with "Credential refused: the
+vault cannot open the secret with this asset's key (forged or damaged
+secret, refused): enter the secret again" ("Identity cannot be signed:
+…" for the seed) and the same critical WORM line with `reason`
+`vault_refused_seal`; only the vault's words for a seal that does not
+open (`crypto error: decryption failed`, `binding refused: ciphertext is
+…`) count as one. Any other vault error (a capability denied, an unknown
+key version) fails the open with "Credential decrypt failed: vault
+decrypt error: …" and an `AccessDenied` line `mcp_secret_unopened`,
+`reason` `vault_error`, never a forgery. A vault that does not answer
+(its pipe closed, or no answer within 10 s per secret, the write itself
+on a dedicated thread behind a 64-request queue so a stalled pipe never
+holds a runtime thread) fails the open promptly with "Credential decrypt
+failed: the vault is unavailable, try again: …" and an
+`mcp_secret_unopened` line with `reason` `vault_unavailable`; a late
+answer reaches no later open. Web reads
 "Credential refused: the secret is not sealed for this MCP asset (saved
 before the upgrade, or taken from another asset): run
 `vauban-supervisor migrate-mcp-secrets`, or enter the secret again"
@@ -1715,7 +1731,10 @@ for another asset's secret it ends with "the secret is sealed for
 another asset (refused)"). An administrator's discovery (`McpDiscover`)
 runs the same header check on the bearer right after its session token;
 its refusal is the same WORM line with `"discovery": true` (its
-`session_id` is the discovery id `mcp-discover-…`). A refusal the audit
+`session_id` is the discovery id `mcp-discover-…`); the vault then opens
+the bearer before the upstream connection is claimed, with the same
+lines and `"discovery": true` (a vault error or outage reads
+"credential decrypt: …"). A refusal the audit
 cannot record still refuses. Upgrading re-seals the existing rows
 offline (§14).
 
@@ -2139,6 +2158,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | HITL gate records: every refusal and answer of the HITL gate is recorded before it is sent (`gwt_hitl_answers_the_record_refuses_are_recording_sync_failed`) | `vauban-proxy-mcp/src/main.rs` |
 | Ticket never cached: the `Cache-Control` value is `no-store` (`the_ticket_page_is_sent_no_store`) | `vauban-web/src/handlers/web/mcp.rs` |
 | Review mails to supervisors: an account is a reviewer when the role it acts as (`role:superuser`, `role:staff`, `role:user`) holds `sessions:supervise` (`supervisors_are_read_from_the_role_the_account_acts_as`) | `vauban-web/src/services/mcp_mail.rs` |
+| Vault answers sorted: only the vault's seal words make a forgery (`vault_refused_seal`, the vault's words kept out of the sentence), any other error is `vault_error`; a closed, broken, silent or wedged pipe, a full or stopped send queue each fail the decrypt as `vault_unavailable` within the deadline (`only_a_seal_the_vault_cannot_open_is_a_refused_seal`, `a_closed_vault_pipe_fails_every_decrypt_instead_of_hanging`, `every_broken_vault_pipe_fails_the_decrypt`, `a_vault_that_never_answers_fails_the_decrypt_past_the_deadline`, `a_full_or_stopped_send_queue_fails_the_decrypt_at_once`, `decrypt_round_trip_names_the_mcp_domain_and_the_asset`) | `vauban-proxy-mcp/src/vault.rs` |
 
 ### 13.2 Invariants and Lint
 
@@ -2180,6 +2200,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | An overturn restores only the groups the cut kept, never a guessed group, and only the removal's own cut keeps its group (`gwt_r1_contestation_sod_and_overturn_restores_group`) | `vauban-web/tests/web/mcp_gwt_pins_test.rs` |
 | Every access test that touches rule tool names takes the crate-wide catalogue lock, so the boot prune never runs under it, held in a named guard, every source file scanned (`every_test_touching_rule_tool_names_takes_the_catalogue_lock`, `the_catalogue_lock_scan_refuses_the_regressed_forms`) | `vauban-access/src/lib.rs` |
 | Every decrypt site of an MCP secret runs the audited header check first (`every_mcp_secret_decrypt_is_preceded_by_the_audited_header_check`) | `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
+| Every vault answer is awaited under the deadline, the pipe written on the writer thread only, the forgery reason given only where the seal words guard it (`every_vault_answer_is_awaited_under_the_deadline`); the seal words are the vault's own, read from `vauban-vault`'s source (`the_seal_words_are_the_vaults_own`); `vault_unavailable` and `vault_error` are classified as never counting toward a refusal flood (`only_policy_refusals_count_towards_the_flood`, `the_lists_are_disjoint_and_each_reason_is_recorded_somewhere`) | `vauban-proxy-mcp/src/vault.rs`, `vauban-proxy-mcp/src/refusal_flood.rs` |
 
 ### 13.3 Property Tests
 
@@ -2220,6 +2241,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Ticket never cached: not applicable, the header is a constant that depends on no input | — |
 | Review mails to supervisors: for any policy and account flags, an account is a reviewer exactly when its own role holds `sessions:supervise`; a grant to another role never lets it in (`prop_a_reviewer_is_exactly_a_holder_of_its_own_role`) | `vauban-web/src/services/mcp_mail.rs` |
 | MCP secret migration: a non-string secret is never written, other secret keys are told by name (`proptest_a_non_string_secret_is_never_written`, `proptest_other_secret_keys_are_told_by_name`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
+| Whatever the vault answers, only an error starting with its seal words is a forgery, a forgery's sentence never carries the vault's words, any other error's always does (`only_the_seal_words_make_a_forgery`) | `vauban-proxy-mcp/src/vault.rs` |
 
 ### 13.4 Battle
 
@@ -2259,6 +2281,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | The decision author keys are validated while visits are written (`battle_the_author_keys_are_validated_while_visits_are_written`) | `vauban-db/tests/migrate_runner_test.rs` |
 | Ticket never cached: not applicable, a response header writes no shared row | — |
 | Review mails to supervisors: not applicable, the lookup only reads; two queues of one event are already one row (deterministic `event_id`, `Duplicate`) | — |
+| The vault pipe under stress: a wedged vault never blocks a one-thread runtime past the deadline (`battle_a_wedged_vault_pipe_never_blocks_the_runtime_past_the_deadline`); an answer after the deadline never reaches a later open (`battle_an_answer_after_the_deadline_never_reaches_a_later_open`); forged and genuine opens racing on one vault pipe each get their own verdict and secret, one critical line per forgery (`battle_forged_and_genuine_opens_on_one_vault_pipe_each_get_their_own_verdict`) | `vauban-proxy-mcp/src/vault.rs`, `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
 
 ### 13.5 End-to-End and Attack
 
@@ -2318,6 +2341,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Review mails to supervisors: with `sessions:supervise` granted to `role:staff` only, a HITL pending and a contestation mail a staff account, never a superuser, the requester or the opener; with no role holding it nobody is mailed; an access service that does not answer is a `supervisor lookup:` error for both and nothing is queued; a HITL pending reported by the proxy while access does not answer is logged at error level with its cause and pending id (`hitl_review_mail_follows_the_supervise_permission`, `contestation_review_mail_follows_the_supervise_permission`, `an_unanswered_policy_is_an_error_not_an_empty_reviewer_list`, `a_hitl_pending_whose_reviewers_cannot_be_read_is_logged_as_an_error`) | `vauban-web/tests/web/mcp_supervisor_mail_e2e_test.rs` |
 | Ticket never cached: a granted Connect (full page and HTMX) shows the `vbw_` ticket with `Cache-Control: no-store`, and so does a granted hop 1 (`connect_mcp_ticket_page_is_never_stored`, `hop1_ticket_response_is_never_stored`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | The `20261216190000` rollback never drops a kept removal author (`a_rollback_never_drops_a_kept_removal_author`); the `20261216090000` rollback never drops a kept decision author (`a_rollback_never_drops_a_kept_decision_author`) | `vauban-db/tests/migrate_runner_test.rs` |
+| A secret the vault does not open, through the real open and discovery handlers, the upstream connection never claimed: a forged bearer, a forged identity key and a forged discovery bearer are refused and audited as `vault_refused_seal` (`attack_a_forged_bearer_the_vault_refuses_is_audited_before_the_upstream`, `attack_a_forged_identity_key_the_vault_refuses_is_audited_before_the_upstream`, `attack_a_forged_bearer_in_a_discovery_is_audited_before_the_upstream`); a vault error refuses with an `mcp_secret_unopened` line, no forgery, and still refuses when the audit is down (`a_vault_error_refuses_the_open_with_a_line_that_is_no_forgery`, `a_vault_error_the_audit_cannot_record_still_refuses`); a vault that goes away or stays silent fails the open promptly, "try again", `vault_unavailable` (`a_vault_that_goes_away_fails_the_open_promptly_with_a_retryable_reason`, `a_silent_vault_fails_the_open_past_the_deadline`); a key that opens to no seed refuses (`an_identity_key_that_opens_to_no_seed_refuses_the_open`) | `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
 
 ### 13.6 Wire
 
@@ -2347,6 +2371,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | What an operator reads when reviewers were not mailed: the error prefix `supervisor lookup: ` (`an_unanswered_policy_is_an_error_not_an_empty_reviewer_list`) and the log sentence "HITL reviewers NOT mailed: failed to queue mcp.hitl_pending emails" at error level (`pending_notify_broadcasts_sidebar_badge`, `a_hitl_pending_whose_reviewers_cannot_be_read_is_logged_as_an_error`) | `vauban-web/tests/web/mcp_supervisor_mail_e2e_test.rs`, `vauban-web/src/ipc/proxy_mcp.rs` |
 | What a browser or proxy reads on a ticket response: `Cache-Control` `no-store`, literally, on Connect (full page and HTMX) and hop 1 (`connect_mcp_ticket_page_is_never_stored`, `hop1_ticket_response_is_never_stored`, `the_ticket_page_is_sent_no_store`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `vauban-web/src/handlers/web/mcp.rs` |
 | `--accept-shared` takes asset UUIDs (`accept_shared_takes_asset_uuids`); the refusal sentences (a secret left, not a string, not a secret of an MCP asset, not a 32-byte seed, an `--accept-shared` UUID naming no MCP asset) and the closing JSON line (`migration_literals_are_frozen`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
+| What an open, a discovery and an auditor read when the vault refuses, errs or does not answer: `vault_refused_seal`, `vault_error`, `vault_unavailable`, the seal sentence, "the vault is unavailable, try again", every pipe detail, the 10 s deadline, the open and discovery prefixes (`the_vault_refusal_sentences_are_frozen`); the whole `mcp_secret_refused` line of a refused seal (`the_vault_refused_seal_worm_line_is_frozen`) and the whole `mcp_secret_unopened` line, an `AccessDenied` (`the_vault_unopened_worm_lines_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 
 ### 13.7 Smoke
 
@@ -2357,6 +2382,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Secrets never reach a recording: a visit's JSONL and player show `***` in place of each secret, a refused call shows only its digest | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section K) |
 | Review mails reach supervisors only, and an unanswered policy is logged: a staff account without `sessions:supervise` gets no HITL mail; with `vauban-access` not answering, nothing is queued and the web log holds "HITL reviewers NOT mailed" | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section B, steps 5 and 6) |
 | The ticket is never cached: Connect's ticket page and the hop 1 answer carry `Cache-Control: no-store` | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section A, step 6) |
+| The vault's refusals sorted: with `vauban-vault` stopped, a Connect fails within seconds with "the vault is unavailable, try again" and an `mcp_secret_unopened` / `vault_unavailable` WORM line; restarted, the next Connect opens (manual) | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section X, step 7) |
 | A visit that fills its recording ends with `recording_limit` | `docs/runbooks/mcp_staging_gwt_acceptance.md` section H |
 | An agent probing refusals is ended with `refusal_flood`; a paused visit's retries are not (W2.1 to W2.3 also in `tools/mcp-lab/smoke/smoke_refusals.py`) | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section W2) |
 | A retry loop: forty throttled calls leave forty JSONL lines, ten WORM lines and one `mcp_throttle_coalesced` line at the end | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section W) |
@@ -2568,7 +2594,8 @@ Every down migration of this release loses something or refuses:
 
 | WORM event type | `event` or `action` in the details | Meaning |
 |---|---|---|
-| `McpPrivilegeEscalationAttempt` | `mcp_secret_refused` | An MCP open or discovery (`"discovery": true`) carried a secret whose header is not sealed for its asset (§8) |
+| `McpPrivilegeEscalationAttempt` | `mcp_secret_refused` | An MCP open or discovery (`"discovery": true`) carried a secret whose header is not sealed for its asset, or whose seal the vault refused (`reason` `vault_refused_seal`, a forgery) (§8) |
+| `AccessDenied` | `mcp_secret_unopened` | The vault did not open an MCP secret: `reason` `vault_error` (it erred) or `vault_unavailable` (it did not answer); the open or discovery failed closed, no forgery (§8) |
 | `McpContestationClaimChanged` | `change` `claimed`, `expired` or `taken_over` | A reviewer took a contestation, a claim went back to the queue after 24 hours, or an administrator took it over (§5.3) |
 | `McpContestationClaimChanged` | `change` `claimed_not_applied`, `expired_not_applied` or `take_over_not_applied` | A claim change was audited but did not land (§5.3) |
 | `McpContestationOpened`, `McpContestationResolved` | `"applied": false` | An opening or decision was audited but not written (§5.3) |

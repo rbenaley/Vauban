@@ -567,6 +567,35 @@ as the operator, never from web.
    refused with "Identity cannot be signed: …", `secret_kind`
    `identity_key`, `reason` `sealed_for_another_asset`; the server
    receives nothing. Restore the key from the backup.
+5. Forged seal. Take a second MCP asset's `password` ciphertext and put
+   this asset's 24-byte header on it: `python3 -c 'import base64,sys;
+   a=base64.b64decode(sys.argv[1][3:]); b=base64.b64decode(sys.argv[2][3:]);
+   print("v1:"+base64.b64encode(a[:24]+b[24:]).decode())' <this asset's
+   v1:...> <other asset's v1:...>`; store the result as this asset's
+   `password` and open a visit. Pass: refused with "Credential refused:
+   the vault cannot open the secret with this asset's key (forged or
+   damaged secret, refused): enter the secret again"; the WORM log has
+   one critical `McpPrivilegeEscalationAttempt`, `event`
+   `mcp_secret_refused`, `secret_kind` `bearer`, `reason`
+   `vault_refused_seal`, no ciphertext and no vault sentence; the lab's
+   `/stats` and `/lab/seen` are unchanged (the upstream is never
+   reached). **Discover tools** is refused the same way, with
+   `"discovery": true`. Restore the bearer from the backup.
+6. Vault error. Not replayable on the lab without changing the vault's
+   grants (`vauban-vault/src/authz.rs`); covered by
+   `a_vault_error_refuses_the_open_with_a_line_that_is_no_forgery`. What
+   to look for if it happens: "Credential decrypt failed: vault decrypt
+   error: …" and an `AccessDenied` WORM line, `event`
+   `mcp_secret_unopened`, `reason` `vault_error`, never a privilege
+   escalation.
+7. Vault outage. On a staging appliance with no visit in progress, stop
+   `vauban-vault`, then press **Connect** on the MCP asset.
+   Pass: the answer comes within about 10 s per secret (never a page that
+   waits until the 30 s web timeout), the proxy log reads "the vault is
+   unavailable, try again: …", and the WORM log has an `AccessDenied`
+   line, `event` `mcp_secret_unopened`, `reason` `vault_unavailable`,
+   and no `mcp_secret_refused`. Start the vault again; once the proxy
+   has a vault pipe again, the next Connect opens.
 
 ## Z -- the upstream secret reaches the server
 
