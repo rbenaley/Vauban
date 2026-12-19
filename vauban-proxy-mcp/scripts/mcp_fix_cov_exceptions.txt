@@ -302,3 +302,6 @@ vauban-web/src/handlers/websocket.rs:2989
 # queued send: a race no test can time; the closed write and flush are
 # tested (a_pipe_closed_with_a_chunk_waiting_fails_cleanly).
 vauban-proxy-mcp/src/tunnel.rs:~Poll::Ready(false) => Poll::Ready(Err(broken())),
+# The OS refusing to start the audit ack reader thread cannot be provoked
+# under `cargo test`; the reader itself is battle-tested.
+vauban-proxy-mcp/src/audit.rs:~warn!(error = %e, "MCP audit ack reader not started");

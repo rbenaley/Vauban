@@ -1523,7 +1523,21 @@ pub fn open_audit_channel() -> Option<shared::ipc::IpcChannel> {
 }
 
 /// Spawn the Audit IPC drain task; return an mpsc sender for emitters.
+///
+/// vauban-audit answers every event with `AuditAck` or `AuditNack` on the
+/// same pipe. A reader thread consumes them: left unread, they fill the pipe
+/// and vauban-audit blocks on its write, which stops the audit of every
+/// service. A Nack is logged; the WORM overflow counters already track the
+/// events this proxy could not hand over.
 pub fn spawn_audit_writer(channel: shared::ipc::IpcChannel) -> mpsc::Sender<Message> {
+    let channel = std::sync::Arc::new(channel);
+    let reader = std::sync::Arc::clone(&channel);
+    let spawned = std::thread::Builder::new()
+        .name("mcp-audit-acks".into())
+        .spawn(move || drain_audit_replies(&reader));
+    if let Err(e) = spawned {
+        warn!(error = %e, "MCP audit ack reader not started");
+    }
     let (tx, mut rx) = mpsc::channel::<Message>(512);
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
@@ -1535,6 +1549,23 @@ pub fn spawn_audit_writer(channel: shared::ipc::IpcChannel) -> mpsc::Sender<Mess
         debug!("MCP audit IPC writer task exiting");
     });
     tx
+}
+
+/// Read vauban-audit's replies until the pipe closes.
+fn drain_audit_replies(channel: &shared::ipc::IpcChannel) {
+    loop {
+        match channel.recv() {
+            Ok(Message::AuditAck { .. }) => {}
+            Ok(Message::AuditNack { timestamp, error }) => {
+                warn!(timestamp, error = %error, "vauban-audit refused an MCP audit event");
+            }
+            Ok(other) => debug!(?other, "unexpected message on the MCP audit pipe"),
+            Err(e) => {
+                debug!(error = %e, "MCP audit ack reader exiting");
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2966,6 +2997,32 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), tx.closed())
             .await
             .expect("writer exits after the peer is gone");
+    }
+
+    /// vauban-audit answers every event with an `AuditAck` on the same pipe.
+    /// Left unread, the acks fill the pipe after a few thousand events and
+    /// vauban-audit blocks on its write: the whole bastion's audit stops.
+    #[tokio::test]
+    async fn battle_twenty_thousand_audit_acks_never_block_vauban_audit() {
+        let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+        let _tx = spawn_audit_writer(proxy_side);
+        let sent = tokio::task::spawn_blocking(move || {
+            for timestamp in 0..20_000 {
+                audit_side.send(&Message::AuditAck { timestamp }).unwrap();
+            }
+            audit_side.send(&Message::Control(shared::messages::ControlMessage::Ping {
+                seq: 1,
+            }))?;
+            audit_side.send(&Message::AuditNack {
+                timestamp: 20_000,
+                error: "worm full".into(),
+            })
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), sent)
+            .await
+            .expect("vauban-audit never blocks on its acks")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
