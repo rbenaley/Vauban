@@ -2843,10 +2843,18 @@ async fn battle_refusals_racing_good_calls_end_the_visit_once() {
     for i in 0..250 {
         let e = Arc::clone(&e);
         tasks.push(tokio::spawn(async move {
-            if i % 5 == 4 {
-                (true, e.call("echo", json!({ "msg": i })).await.1)
-            } else {
-                (false, probe(&e, i).await)
+            // Past its share of the relay the agent is answered
+            // `relay_busy` (never a refusal) and retries.
+            loop {
+                let out = if i % 5 == 4 {
+                    (true, e.call("echo", json!({ "msg": i })).await.1)
+                } else {
+                    (false, probe(&e, i).await)
+                };
+                if out.1["error"]["data"]["reason"] != "relay_busy" {
+                    break out;
+                }
+                tokio::task::yield_now().await;
             }
         }));
     }
@@ -2944,4 +2952,99 @@ async fn an_unlisted_refusal_reason_counts_and_an_ended_visit_counts_nothing() {
         }
     }
     assert_eq!(ends, 1);
+}
+
+/// A second visit on `e`'s state, with its own server (as every visit
+/// has its own upstream connection).
+async fn visit_with_its_own_server(e: &E2e) -> (E2e, String) {
+    let other = E2e::start(Mode::default()).await;
+    let sess = other.state.lock_inner().sessions[&other.sid].clone_snapshot();
+    e.state
+        .audit
+        .record_session_opened(&other.sid, Some("user-other"), json!({}), other.open_unix)
+        .await
+        .unwrap();
+    let mut g = e.state.lock_inner();
+    g.by_hash.insert(sess.vbw_hash.clone(), other.sid.clone());
+    g.sessions.insert(other.sid.clone(), sess);
+    drop(g);
+    let token = other.token.clone();
+    (other, token)
+}
+
+/// Battle (M3): one visit sends thirty-two calls at once to a server that
+/// holds each a second (one at a time, on the visit's connection). Eight are in flight, the other twenty-four are answered
+/// `relay_busy` at once (recorded as a throttle, never as a policy
+/// refusal, never sent); another visit's call is answered meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_one_visit_cannot_hold_every_relay_slot() {
+    let e = Arc::new(
+        E2e::start(Mode {
+            call_delay: Some(std::time::Duration::from_secs(1)),
+            ..Mode::default()
+        })
+        .await,
+    );
+    let (_other, other_token) = visit_with_its_own_server(&e).await;
+    let mut greedy = Vec::new();
+    for i in 0..32u64 {
+        let e = Arc::clone(&e);
+        greedy.push(tokio::spawn(async move {
+            e.send(json!({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                          "params": {"name": "echo", "arguments": {"msg": i.to_string()}}}))
+                .await
+        }));
+    }
+    // The busy answers come at once, while the held calls still wait.
+    let busy = crate::test_support::wait_for("the busy answers", || {
+        let done = greedy.iter().filter(|j| j.is_finished()).count();
+        (done >= 24).then_some(done)
+    })
+    .await;
+    assert_eq!(busy, 24, "eight calls stay in flight");
+    let started = std::time::Instant::now();
+    let (status, out) = post(
+        e.state.clone(),
+        other_token,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "echo", "arguments": {"msg": "other"}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(
+        out.get("result").is_some(),
+        "another visit gets through: {out}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let mut answered = 0;
+    let mut refused = 0;
+    for j in greedy {
+        let (status, out) = j.await.unwrap();
+        if out.get("result").is_some() {
+            answered += 1;
+            continue;
+        }
+        assert_eq!(status.as_u16(), 503, "{out}");
+        assert_eq!(out["error"]["code"], rpc_codes::RATE_LIMITED, "{out}");
+        assert_eq!(out["error"]["data"]["reason"], "relay_busy", "{out}");
+        refused += 1;
+    }
+    assert_eq!((answered, refused), (8, 24));
+    assert_eq!(e.up.tool_calls(), 8, "a busy call is never sent");
+    {
+        let g = e.state.lock_inner();
+        let sess = &g.sessions[&e.sid];
+        assert!(!sess.terminated, "busy is no refusal flood");
+        assert!(sess.policy_refusals.is_empty(), "busy is no policy refusal");
+    }
+    let busy_lines = crate::test_support::wait_for("the busy lines", || {
+        let n = e
+            .tool_events()
+            .iter()
+            .filter(|v| v["decision"] == "throttle" && v["reason_code"] == "relay_busy")
+            .count();
+        (n == 24).then_some(n)
+    })
+    .await;
+    assert_eq!(busy_lines, 24, "every busy answer is recorded");
 }

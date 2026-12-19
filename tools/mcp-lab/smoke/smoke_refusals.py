@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Lab smoke: what Vauban refuses before the server (runbook sections O.2,
-Q.1 to Q.8, V and W2.1 to W2.3).
+Q.1 to Q.8, V, W2.1 to W2.3 and W3.1 to W3.2).
 
 Needs the environment of smoke_common.py, with `create_task` and
 `list_tasks` approved and granted on the asset. Each refusal is proved
@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from smoke_common import (  # noqa: E402
@@ -28,6 +30,7 @@ from smoke_common import (  # noqa: E402
     stats,
     tool_calls,
     upstream_method,
+    wait_until,
     OPS,
 )
 
@@ -341,6 +344,88 @@ def section_w2() -> None:
     v.close()
 
 
+# ---- W3: one visit cannot hold the relay ----
+
+VISIT_BUSY_SENTENCE = ("Too many requests of this session are in flight; retry once one of them"
+                       " has been answered.")
+SLOW_SECONDS = 3
+
+
+def section_w3() -> None:
+    v = Visit("W3 busy visit")
+    lab_mode({"slow_seconds": SLOW_SECONDS})
+    answers: list[dict] = []
+    lock = threading.Lock()
+
+    def slow(i: int) -> None:
+        try:
+            out = v.send({"jsonrpc": "2.0", "id": 600 + i, "method": "tools/call",
+                          "params": {"name": "slow_echo", "arguments": {"msg": f"w{i}"}}})
+        except Exception as exc:  # a transport error is an answer the check reports
+            out = {"_error": str(exc)}
+        with lock:
+            answers.append(out)
+
+    try:
+        slow_before = tool_calls("slow_echo")
+        calls_before = upstream_method("tools/call")
+        listed_before = tool_calls("list_tasks")
+        workers = [threading.Thread(target=slow, args=(i,)) for i in range(8)]
+        for w in workers:
+            w.start()
+        # The first slow call is at the server: the eight hold their slots
+        # (a visit's calls go to the server one after the other, the others
+        # wait in Vauban). A little more, for the last requests to land.
+        started = wait_until(lambda: upstream_method("tools/call") > calls_before, 20, step=0.2)
+        time.sleep(1.5)
+        asked = time.monotonic()
+        out = v.send({"jsonrpc": "2.0", "id": 699, "method": "tools/call",
+                      "params": {"name": "list_tasks", "arguments": {}}})
+        took = time.monotonic() - asked
+        http = out.pop("_http")
+        for w in workers:
+            w.join(timeout=8 * SLOW_SECONDS + 30)
+    finally:
+        lab_mode(None)
+    check(bool(started), "W3: the first of the eight slow_echo calls reached the server")
+    err = out.get("error") or {}
+    # Tunnel: the proxy answers, under the request's id. Direct: vauban-web
+    # caps one ticket before the proxy sees the ninth; it never reads the id.
+    want_id = 699 if v.mcp.transport == "tunnel" else None
+    step = "W3.1" if v.mcp.transport == "tunnel" else "W3.2"
+    check(
+        http == 503 and out.get("id") == want_id and err.get("code") == -32029
+        and err.get("message") == "rate_limited"
+        and err.get("data") == {"reason": "relay_busy", "message": VISIT_BUSY_SENTENCE}
+        and took < SLOW_SECONDS,
+        f"{step}: with eight calls in flight, a ninth gets HTTP 503, -32029 rate_limited,"
+        " data.reason relay_busy and its sentence, at once",
+        f"HTTP {http} in {took:.1f}s {json.dumps(out)[:240]}",
+    )
+    ok = [a for a in answers if "result" in a]
+    check(len(ok) == 8, f"{step}: the eight slow_echo calls are answered",
+          json.dumps([a for a in answers if "result" not in a])[:240])
+    check(
+        tool_calls("slow_echo") == slow_before + 8 and tool_calls("list_tasks") == listed_before,
+        f"{step}: the server got the eight slow_echo calls and not the ninth call",
+        f"slow_echo {slow_before} -> {tool_calls('slow_echo')},"
+        f" list_tasks {listed_before} -> {tool_calls('list_tasks')}",
+    )
+    status, out = v.call("list_tasks", {})
+    check(status == 200 and "result" in out,
+          f"{step}: once they are answered the visit is open and its next call answered",
+          json.dumps(out)[:200])
+    v.close()
+    if v.mcp.transport == "tunnel":
+        lines = jsonl(v.session_id, lambda ls: bool(events(ls, "session_end")))
+        busy = [e for e in lines if e.get("event") == "tools/call"
+                and e.get("reason_code") == "relay_busy"]
+        check(len(busy) == 1 and busy[0].get("decision") == "throttle"
+              and busy[0].get("tool_name") == "list_tasks",
+              "W3.1: the JSONL has the ninth call as a throttle, reason_code relay_busy",
+              json.dumps(busy)[:240])
+
+
 def main() -> None:
     require_env()
     lab_mode(None)
@@ -349,6 +434,7 @@ def main() -> None:
     section_q_bounds()
     section_v()
     section_w2()
+    section_w3()
     finish()
 
 

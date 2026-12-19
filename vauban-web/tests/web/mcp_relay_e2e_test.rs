@@ -679,8 +679,11 @@ async fn battle_two_xff_clients_in_parallel_keep_separate_buckets() {
         let xff = if i % 2 == 0 { "10.0.0.11" } else { "10.0.0.12" };
         joins.push(tokio::spawn(async move {
             barrier.wait().await;
+            // A visit of its own per request: the per-bearer cap is not
+            // what this battle measures.
+            let bearer = format!("Bearer vbw_ticket_{i}");
             let status = router
-                .oneshot(post(b"{}", "Bearer vbw_ticket", None, Some(xff)))
+                .oneshot(post(b"{}", &bearer, None, Some(xff)))
                 .await
                 .unwrap()
                 .status();
@@ -796,7 +799,9 @@ async fn battle_sixty_four_posts_respect_the_inflight_cap() {
                 .method("POST")
                 .uri("/mcp")
                 .header("content-type", "application/json")
-                .header("authorization", "Bearer vbw_ticket")
+                // A visit of its own per caller: this battle measures the
+                // cap every visit shares, not one bearer's.
+                .header("authorization", format!("Bearer vbw_ticket_{i}"))
                 .body(Body::from(body.clone()))
                 .unwrap();
             let response = router.oneshot(request).await.unwrap();
@@ -847,13 +852,14 @@ async fn battle_oversize_frames_and_relays_share_the_pipe() {
         }));
     }
     let mut relays = Vec::new();
-    for _ in 0..16 {
+    for i in 0..16 {
         let router = router.clone();
         let barrier = Arc::clone(&barrier);
         relays.push(tokio::spawn(async move {
+            let bearer = format!("Bearer vbw_ticket_{i}");
             barrier.wait().await;
             router
-                .oneshot(post(b"{}", "Bearer vbw_ticket", None, None))
+                .oneshot(post(b"{}", &bearer, None, None))
                 .await
                 .unwrap()
                 .status()
@@ -957,4 +963,200 @@ async fn e2e_mcp_tunnel_bytes_from_the_leaf_reach_the_client() {
     .await
     .expect("bytes arrive");
     assert_eq!(got.into_data().as_ref(), b"hello from the leaf");
+}
+
+/// The answer of a relay refused because its visit has too many in
+/// flight, exactly as the agent reads it (wire, frozen).
+const VISIT_BUSY_BODY: &str = r#"{"error":{"code":-32029,"data":{"message":"Too many requests of this session are in flight; retry once one of them has been answered.","reason":"relay_busy"},"message":"rate_limited"},"id":null,"jsonrpc":"2.0"}"#;
+
+/// The answer of a relay refused because every slot is taken (wire,
+/// frozen).
+const RELAY_BUSY_BODY: &str = r#"{"error":{"code":-32029,"data":{"message":"Vauban is relaying too many requests; retry in a moment.","reason":"relay_busy"},"message":"rate_limited"},"id":null,"jsonrpc":"2.0"}"#;
+
+/// Battle and attack (M3): one bearer sends thirty-two POSTs at once,
+/// spelled four ways the leaf reads as one ticket, against a leaf that
+/// holds them. Eight reach the leaf; the other twenty-four are answered
+/// 503 `relay_busy` at once, never queued; another bearer's single
+/// request is relayed meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_one_bearer_cannot_hold_every_relay() {
+    fn is_greedy(authorization: &str) -> bool {
+        authorization
+            .strip_prefix("Bearer ")
+            .is_some_and(|t| t.trim() == "vbw_greedy")
+    }
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    state.config.mcp.relay_max_inflight = 64;
+    state.config.mcp.relay_rate_limit_per_minute = 10_000;
+    let leaf = attach_leaf(&mut state);
+    let peer = Arc::new(leaf.peer);
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reached = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let (release, reached) = (Arc::clone(&release), Arc::clone(&reached));
+        std::thread::spawn(move || {
+            let mut auth_of = std::collections::HashMap::new();
+            let mut held = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let answer = |relay_id: u64| {
+                let _ = peer.send(&Message::McpRelayResponse {
+                    relay_id,
+                    status: 200,
+                    content_type: "application/json".into(),
+                    mcp_session_id: None,
+                    body_len: 2,
+                });
+                let _ = peer.send(&Message::McpRelayBody {
+                    relay_id,
+                    seq: 0,
+                    last: true,
+                    data: b"{}".to_vec(),
+                });
+            };
+            while std::time::Instant::now() < deadline {
+                if release.load(std::sync::atomic::Ordering::SeqCst) {
+                    for id in held.drain(..) {
+                        answer(id);
+                    }
+                }
+                match peer.try_recv() {
+                    Ok(Message::McpRelayRequest {
+                        relay_id,
+                        authorization,
+                        ..
+                    }) => {
+                        let auth = authorization.as_str().to_string();
+                        reached.lock().unwrap().push(auth.clone());
+                        auth_of.insert(relay_id, auth);
+                    }
+                    Ok(Message::McpRelayBody {
+                        relay_id,
+                        last: true,
+                        ..
+                    }) => {
+                        // The greedy bearer's relays are held; others answered.
+                        if auth_of.get(&relay_id).is_some_and(|a| is_greedy(a)) {
+                            held.push(relay_id);
+                        } else {
+                            answer(relay_id);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if would_block(&e) => std::thread::sleep(Duration::from_millis(1)),
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    let router = mcp_bare_router(&state).with_state(state);
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut joins = Vec::new();
+    // Spellings the leaf reads as one ticket (`strip_prefix("Bearer ")`
+    // then `trim()`) share one cap.
+    const GREEDY: [&str; 4] = [
+        "Bearer vbw_greedy",
+        "Bearer  vbw_greedy",
+        "Bearer vbw_greedy ",
+        "Bearer \tvbw_greedy\t",
+    ];
+    for i in 0..32 {
+        let (router, refused) = (router.clone(), Arc::clone(&refused));
+        joins.push(tokio::spawn(async move {
+            let response = router
+                .oneshot(post(b"{}", GREEDY[i % GREEDY.len()], None, None))
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            (status, body)
+        }));
+    }
+    let greedy = |r: &Mutex<Vec<String>>| r.lock().unwrap().iter().filter(|a| is_greedy(a)).count();
+    // The refused ones answer at once; the held ones wait for the leaf.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while greedy(&reached) < 8 || refused.load(std::sync::atomic::Ordering::SeqCst) < 24 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the held relays reach the leaf, the others are refused: {} reached, {} refused",
+            greedy(&reached),
+            refused.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let other = router
+        .clone()
+        .oneshot(post(b"{}", "Bearer vbw_other", None, None))
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::OK, "another bearer is relayed");
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut ok = 0;
+    for j in joins {
+        match j.await.unwrap() {
+            (StatusCode::OK, _) => ok += 1,
+            (StatusCode::SERVICE_UNAVAILABLE, body) => {
+                assert_eq!(std::str::from_utf8(&body).unwrap(), VISIT_BUSY_BODY);
+            }
+            (other, _) => panic!("unexpected status {other}"),
+        }
+    }
+    assert_eq!(ok, 8);
+    assert_eq!(
+        greedy(&reached),
+        8,
+        "a refused relay never reaches the leaf"
+    );
+}
+
+/// Wire (M3): every relay slot taken, the next POST is answered 503 with
+/// the frozen `relay_busy` body and its content type, at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_slot_taken_is_answered_relay_busy() {
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    state.config.mcp.relay_max_inflight = 1;
+    state.config.mcp.relay_rate_limit_per_minute = 10_000;
+    // A leaf that never answers: the first relay holds the only slot.
+    let leaf = attach_leaf(&mut state);
+    let router = mcp_bare_router(&state).with_state(state);
+    let held = tokio::spawn({
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(post(b"{}", "Bearer vbw_a", None, None))
+                .await
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match leaf.peer.try_recv() {
+            Ok(Message::McpRelayRequest { .. }) => break,
+            Ok(_) => {}
+            Err(e) if would_block(&e) => {
+                assert!(std::time::Instant::now() < deadline, "the first relay");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    let response = router
+        .oneshot(post(b"{}", "Bearer vbw_b", None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "application/json"
+    );
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(std::str::from_utf8(&body).unwrap(), RELAY_BUSY_BODY);
+    held.abort();
 }

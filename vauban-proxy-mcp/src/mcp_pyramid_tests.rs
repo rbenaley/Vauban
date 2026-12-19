@@ -1079,7 +1079,9 @@ async fn battle_terminate_vs_calls_and_resends() {
                 let (_, out) = crate::mcp_fix_e2e_tests::post(st.clone(), tok.clone(), body).await;
                 if out.get("error").is_none() {
                     ok += 1;
-                } else {
+                } else if out["error"]["data"]["reason"] != "relay_busy" {
+                    // Past its share of the relay a call is answered busy,
+                    // never sent; any other refusal is the cut.
                     assert_eq!(out["error"]["code"], rpc_codes::SESSION_TERMINATED, "{out}");
                 }
             }

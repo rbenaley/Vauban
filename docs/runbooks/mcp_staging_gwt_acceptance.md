@@ -238,9 +238,10 @@ contestation about a decision that cut S.
 
 Setup: an upstream tool that sleeps 5 s (`slow_echo`).
 
-1. Start ten `slow_echo` calls at once from an agent; while the first
-   runs, terminate the visit from `/sessions/mcp`. Pass: the upstream
-   log shows one call; the other nine get `-32004`; the JSONL shows
+1. Start eight `slow_echo` calls at once from an agent (a visit holds
+   at most eight in flight, section W3); while the first runs, terminate
+   the visit from `/sessions/mcp`. Pass: the upstream log shows one
+   call; the other seven get `-32004`; the JSONL shows
    their `result` lines with `reason_code` `session_terminated`.
 2. Same with a suspension instead of the terminate. The web UI has no
    Suspend or Resume control: set the lab asset's
@@ -705,6 +706,33 @@ because the server changed it) or a pause causes never count.
    `tools/call` of `list_tasks` within 60 s. Pass: each gets `-32031`;
    Resume it: the next `list_tasks` is answered (a paused visit's
    retries are no flood).
+
+## W3 -- one visit cannot hold the relay
+
+The relay slots are shared by every visit. One visit holds at most
+eight requests in flight; one more is answered at once, never queued,
+and never counts towards the refusal flood. Before: `slow_echo` and
+`list_tasks` approved and granted; `{"slow_seconds": 3}`. Also in
+`tools/mcp-lab/smoke/smoke_refusals.py` (it runs the step of the
+asset's transport).
+
+1. On a visit of an asset in tunnel mode, start eight `slow_echo` calls
+   at once and, while they run, a ninth request (`list_tasks`). Pass:
+   the ninth gets, within a second, HTTP 503, `-32029` `rate_limited`
+   under its own `id`, `data.reason` `relay_busy` and `data.message`
+   "Too many requests of this session are in flight; retry once one of
+   them has been answered."; the eight are answered; `/stats` shows
+   eight `slow_echo` calls and no new `list_tasks`; the JSONL has the
+   ninth as a `tools/call` line with `decision` `throttle` and
+   `reason_code` `relay_busy`; the visit stays open and its next
+   `list_tasks` is answered.
+2. The same on an asset in direct mode, the ninth sent with the ticket
+   spaced otherwise (two spaces after `Bearer`, or a tab after the
+   ticket: the same visit). Pass:
+   vauban-web answers it before the proxy sees it: HTTP 503, the same
+   body with `id` `null`; `/stats` shows no new `list_tasks`.
+3. While a visit holds eight calls in flight, call `list_tasks` from a
+   second visit (another agent). Pass: it is answered at once.
 
 ## H -- a visit's recording is bounded
 

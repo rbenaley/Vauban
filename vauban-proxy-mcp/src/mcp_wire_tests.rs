@@ -1911,3 +1911,62 @@ fn the_vault_refusal_sentences_are_frozen() {
         assert!(prod.contains(detail), "{detail}");
     }
 }
+
+/// What an agent reads past its visit's share of the relay, and past every
+/// slot of the data pipe, byte for byte, and the lines the refusal writes
+/// (M3). `relay_busy` is a throttle, never a policy refusal.
+#[tokio::test]
+async fn relay_busy_answers_and_lines_are_frozen() {
+    assert_eq!(crate::relay_busy::MAX_INFLIGHT_PER_VISIT, 8);
+    assert_eq!(crate::relay_busy::RELAY_BUSY, "relay_busy");
+    assert_eq!(crate::relay_busy::RELAY_BUSY_STATUS, 503);
+    let e = E2e::start(Mode::default()).await;
+    let held: Vec<_> = (0..8)
+        .map(|_| e.state.visit_slots.take(&e.sid).unwrap())
+        .collect();
+    let (status, call) = e.call("echo", json!({"msg": "x"})).await;
+    assert_eq!(status.as_u16(), 503);
+    assert_eq!(
+        call.to_string(),
+        r#"{"error":{"code":-32029,"data":{"message":"Too many requests of this session are in flight; retry once one of them has been answered.","reason":"relay_busy"},"message":"rate_limited"},"id":7,"jsonrpc":"2.0"}"#
+    );
+    let (status, list) = e
+        .send(json!({"jsonrpc": "2.0", "id": "l-1", "method": "tools/list"}))
+        .await;
+    assert_eq!(status.as_u16(), 503);
+    assert_eq!(
+        list.to_string(),
+        r#"{"error":{"code":-32029,"data":{"message":"Too many requests of this session are in flight; retry once one of them has been answered.","reason":"relay_busy"},"message":"rate_limited"},"id":"l-1","jsonrpc":"2.0"}"#
+    );
+    drop(held);
+    assert_eq!(e.up.tool_calls(), 0, "a busy call is never sent");
+    let (_, ok) = e.call("echo", json!({"msg": "y"})).await;
+    assert!(ok.get("result").is_some(), "free again: {ok}");
+    let refused: Vec<(Value, Value, Value)> = e
+        .jsonl()
+        .into_iter()
+        .filter(|v| v["decision"] == "throttle")
+        .map(|v| {
+            let reason = if v["event"] == "tools/call" {
+                v["reason_code"].clone()
+            } else {
+                v["reason"].clone()
+            };
+            (v["event"].clone(), v["decision"].clone(), reason)
+        })
+        .collect();
+    // A refused call keeps its reason as `reason_code`, a refused request
+    // as `reason`.
+    assert_eq!(
+        refused,
+        vec![
+            (json!("tools/call"), json!("throttle"), json!("relay_busy")),
+            (json!("tools/list"), json!("throttle"), json!("relay_busy")),
+        ]
+    );
+    // The data pipe's answer when every slot is taken.
+    assert_eq!(
+        crate::relay_busy::body(Value::Null, crate::relay_busy::RELAY_BUSY_SENTENCE).to_string(),
+        r#"{"error":{"code":-32029,"data":{"message":"Vauban is relaying too many requests; retry in a moment.","reason":"relay_busy"},"message":"rate_limited"},"id":null,"jsonrpc":"2.0"}"#
+    );
+}
