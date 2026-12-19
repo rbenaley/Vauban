@@ -100,6 +100,10 @@ iacs-host-key = ["dep:russh", "dep:getrandom"]
 # of asset key-pairs). Like iacs-host-key it needs russh + getrandom;
 # tokio-free crates that never generate keys stay slim.
 ssh-keygen = ["dep:russh", "dep:getrandom"]
+# Enables shared::ssh_client: the algorithms, the identification and
+# the host-key decision of every SSH client of the bastion. Pulled in
+# by vauban-proxy-ssh and vauban-proxy-db, which must not drift.
+ssh-client = ["dep:russh"]
 # Peek-based industrial wire protocol classification for the IACS
 # tunnel gate in vauban-proxy-iacs. Tokio-free pure parsing.
 iacs-protocol = []

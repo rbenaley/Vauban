@@ -135,6 +135,11 @@ pub mod db_mandate;
 #[cfg(feature = "ssh-keygen")]
 pub mod ssh_keygen;
 
+// Algorithms, identification and host-key decision common to every SSH
+// client of the bastion (terminal, file transfer, SQL gateway hop).
+#[cfg(feature = "ssh-client")]
+pub mod ssh_client;
+
 // Peek-based industrial wire protocol family classification for the
 // IACS tunnel gate. Pulled in by vauban-proxy-iacs only.
 #[cfg(feature = "iacs-protocol")]
