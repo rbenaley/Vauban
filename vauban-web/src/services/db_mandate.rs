@@ -27,7 +27,7 @@ use shared::db_mandate::{
     Engine, REVOKE_REASON_OWNER, REVOKE_REASON_POLICY, REVOKE_REASON_SUPERSEDED,
     REVOKE_REASON_SUPERVISOR, SSH_USERNAME,
 };
-use shared::messages::{AuditEventType, DbMandateDenial};
+use shared::messages::{AuditEventType, DbMandateDenial, Message};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -900,6 +900,23 @@ pub async fn broadcast_mandate(state: &AppState, mandate_uuid: &str) {
             refresh_signal(true).to_string(),
         )
         .await;
+}
+
+/// What the SQL proxy reports besides its own state: a transport was
+/// opened with a mandate, or one ended. The lists of that mandate
+/// reload, so the count of open tunnels is current.
+///
+/// The row of a transport is written by vauban-access, which the proxy
+/// tells itself; nothing is written from here. A report that names
+/// something that is not a mandate identifier reloads nothing.
+pub async fn on_proxy_event(state: &AppState, message: Message) {
+    match message {
+        Message::DbTransportOpened { mandate_uuid, .. }
+        | Message::DbTransportClosed { mandate_uuid, .. } => {
+            broadcast_mandate(state, &mandate_uuid).await;
+        }
+        _ => tracing::debug!("unhandled message from the SQL proxy"),
+    }
 }
 
 /// Signal the lists for the mandates whose opening window ended since

@@ -1325,3 +1325,73 @@ async fn session_list_filters_on_each_sql_engine() {
 
     test_db::cleanup(&mut conn).await;
 }
+
+/// A transport the SQL proxy reports makes the lists of its mandate
+/// reload: the owner's and the supervision one, and nobody else's.
+/// What travels is the reload signal, with no data.
+#[tokio::test]
+#[serial]
+async fn a_transport_reported_by_the_proxy_reloads_the_lists_of_its_mandate() {
+    use shared::messages::DbCloseCause;
+    use vauban_web::services::broadcast::WsChannel;
+
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let owner = Fixture::new(&mut conn, app, "db_evt_o", "postgres", &["postgres"]).await;
+    let other = Fixture::new(&mut conn, app, "db_evt_x", "postgres", &["postgres"]).await;
+    let mandate = owner.mandate(app).await;
+
+    let subscribe =
+        |channel: WsChannel| async move { app.app_state.broadcast.subscribe(&channel).await };
+    let mut own = subscribe(WsChannel::UserDbMandates(owner.user.user.uuid.to_string())).await;
+    let mut theirs = subscribe(WsChannel::UserDbMandates(other.user.user.uuid.to_string())).await;
+    let mut all = subscribe(WsChannel::AdminDbMandates).await;
+
+    for message in [
+        Message::DbTransportOpened {
+            transport_id: Uuid::new_v4().to_string(),
+            mandate_uuid: mandate.to_string(),
+        },
+        Message::DbTransportClosed {
+            transport_id: Uuid::new_v4().to_string(),
+            mandate_uuid: mandate.to_string(),
+            cause: DbCloseCause::ClientClosed,
+        },
+    ] {
+        db_mandate::on_proxy_event(&app.app_state, message).await;
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(2), own.recv())
+            .await
+            .expect("the owner's list is told")
+            .expect("signal");
+        assert!(signal.contains("/accounts/db-mandates/rows"));
+        assert!(
+            !signal.contains(&mandate.to_string()),
+            "no data in the signal"
+        );
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(2), all.recv())
+            .await
+            .expect("the supervision list is told")
+            .expect("signal");
+        assert!(signal.contains("scope=all"));
+    }
+    assert!(
+        theirs.try_recv().is_err(),
+        "another user's list hears nothing"
+    );
+
+    // A report that names no mandate, or another kind of message,
+    // reloads nothing.
+    db_mandate::on_proxy_event(
+        &app.app_state,
+        Message::DbTransportOpened {
+            transport_id: "t".into(),
+            mandate_uuid: "not-a-uuid".into(),
+        },
+    )
+    .await;
+    db_mandate::on_proxy_event(&app.app_state, Message::DbProxyReady { ready: true }).await;
+    assert!(own.try_recv().is_err());
+    assert!(all.try_recv().is_err());
+
+    test_db::cleanup(&mut conn).await;
+}

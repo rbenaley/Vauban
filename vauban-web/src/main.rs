@@ -191,6 +191,38 @@ fn init_rdp_proxy_client() -> Option<Arc<ProxyRdpClient>> {
 /// `VAUBAN_PROXY_IACS_IPC_READ` and `VAUBAN_PROXY_IACS_IPC_WRITE` are
 /// set by the supervisor, `None` otherwise (dev / test mode -- IACS
 /// connect is fail-closed without this client).
+/// The client of the SQL proxy, from the pipe the supervisor created.
+///
+/// `None` when the SQL listener is off or the pipe is absent (no
+/// supervisor): no SQL mandate is issued then. The variables are
+/// removed in every case. With the listener on, the service stays
+/// unavailable until the proxy says it is ready.
+fn init_db_proxy_client(enabled: bool) -> Option<Arc<vauban_web::ipc::ProxyDbClient>> {
+    use std::os::unix::io::RawFd;
+
+    let read = std::env::var("VAUBAN_PROXY_DB_IPC_READ").ok();
+    let write = std::env::var("VAUBAN_PROXY_DB_IPC_WRITE").ok();
+    unsafe {
+        std::env::remove_var("VAUBAN_PROXY_DB_IPC_READ");
+        std::env::remove_var("VAUBAN_PROXY_DB_IPC_WRITE");
+    }
+    if !enabled {
+        return None;
+    }
+    let read_fd: RawFd = read?.parse().ok()?;
+    let write_fd: RawFd = write?.parse().ok()?;
+    match vauban_web::ipc::ProxyDbClient::new(read_fd, write_fd) {
+        Ok(client) => {
+            tracing::info!("SQL proxy client initialized (running under supervisor)");
+            Some(client)
+        }
+        Err(e) => {
+            tracing::warn!("Failed to initialize SQL proxy client: {}", e);
+            None
+        }
+    }
+}
+
 fn init_mcp_proxy_client() -> Option<Arc<vauban_web::ipc::ProxyMcpClient>> {
     use std::os::unix::io::RawFd;
 
@@ -869,6 +901,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
     // Create MCP proxy client if running under supervisor (Lot 1a).
     // IPC pump starts after AppState so McpProxyReady can reap leftover rows.
     let proxy_mcp = init_mcp_proxy_client();
+    let proxy_db = init_db_proxy_client(config.ssh.database.enabled);
 
     // Create vault crypto client if running under supervisor
     let vault_client = init_vault_client();
@@ -992,9 +1025,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         rdp_proxy: rdp_proxy.clone(),
         proxy_iacs,
         proxy_mcp: proxy_mcp.clone(),
-        // The SQL proxy is not started by the supervisor yet: the
-        // service stays unavailable and no SQL mandate is issued.
-        proxy_db: None,
+        proxy_db: proxy_db.clone(),
         supervisor: supervisor_client.clone(),
         vault_client,
         audit_client,
@@ -1059,6 +1090,29 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
             pump_ctx.clone(),
         );
         tracing::info!("MCP proxy IPC processing task started");
+    }
+
+    // SQL proxy pipe: its state ("ready") and its reports. Exactly one
+    // reader. When the pipe ends the service is unavailable again and
+    // the linked restart is asked, as for the other proxies.
+    if let Some(ref client) = app_state.proxy_db {
+        let client_clone = Arc::clone(client);
+        let event_state = app_state.clone();
+        spawn_ipc_pump(
+            "db_proxy",
+            async move {
+                client_clone
+                    .process_incoming(|message| {
+                        let state = event_state.clone();
+                        async move {
+                            vauban_web::services::db_mandate::on_proxy_event(&state, message).await;
+                        }
+                    })
+                    .await
+            },
+            pump_ctx.clone(),
+        );
+        tracing::info!("SQL proxy IPC processing task started");
     }
 
     // VAU-008: periodically evict abandoned MFA enrolment candidates so the

@@ -35,6 +35,36 @@ impl ProxyDbClient {
         }))
     }
 
+    /// Read the pipe until it closes. One reader for the pipe: this
+    /// task.
+    ///
+    /// What the proxy says about its own state is applied here.
+    /// Everything else it reports (a transport opened, a transport
+    /// ended) is handed to `on_event`, which has the application state
+    /// this client does not hold. When the pipe ends, for whatever
+    /// reason, the service is unavailable again.
+    pub async fn process_incoming<F, Fut>(&self, on_event: F) -> AppResult<()>
+    where
+        F: Fn(Message) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let result = self
+            .core
+            .process_loop(|message| async {
+                match message {
+                    Message::DbProxyReady { ready } => {
+                        tracing::info!(ready, "SQL proxy reported its state");
+                        self.set_ready(ready);
+                    }
+                    other => on_event(other).await,
+                }
+            })
+            .await
+            .map_err(|e| e.into_app_ipc());
+        self.set_ready(false);
+        result
+    }
+
     /// Record what the proxy says about itself. Called when it reports
     /// that its listener is up, and again with `false` when the pipe
     /// to it ends.
@@ -102,6 +132,8 @@ pub fn is_available(proxy: Option<&Arc<ProxyDbClient>>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use super::*;
     use shared::ipc::IpcChannel;
 
@@ -125,6 +157,83 @@ mod tests {
         assert!(is_available(Some(&client)));
         client.set_ready(false);
         assert!(!is_available(Some(&client)));
+    }
+
+    /// The proxy says "ready", then reports transports, then goes
+    /// away: the state follows, the reports reach the handler, and the
+    /// end of the pipe makes the service unavailable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_pump_applies_readiness_and_forwards_the_reports() {
+        use shared::messages::DbCloseCause;
+        use std::sync::Mutex;
+
+        let (client, proxy) = pair();
+        let seen: Arc<Mutex<Vec<Message>>> = Arc::new(Mutex::new(Vec::new()));
+        let pump = {
+            let client = Arc::clone(&client);
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                client
+                    .process_incoming(|message| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock().unwrap().push(message);
+                        }
+                    })
+                    .await
+            })
+        };
+        let wait = |want: bool| {
+            let client = Arc::clone(&client);
+            async move {
+                for _ in 0..200 {
+                    if client.is_ready() == want {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("ready never became {want}");
+            }
+        };
+
+        assert!(!client.is_ready());
+        proxy.send(&Message::DbProxyReady { ready: true }).unwrap();
+        wait(true).await;
+        proxy
+            .send(&Message::DbTransportOpened {
+                transport_id: "t-1".into(),
+                mandate_uuid: "m-1".into(),
+            })
+            .unwrap();
+        proxy
+            .send(&Message::DbTransportClosed {
+                transport_id: "t-1".into(),
+                mandate_uuid: "m-1".into(),
+                cause: DbCloseCause::Idle,
+            })
+            .unwrap();
+        // The proxy stops taking connections.
+        proxy.send(&Message::DbProxyReady { ready: false }).unwrap();
+        wait(false).await;
+        proxy.send(&Message::DbProxyReady { ready: true }).unwrap();
+        wait(true).await;
+
+        // The pipe ends: unavailable, whatever was said last.
+        drop(proxy);
+        assert!(pump.await.unwrap().is_err());
+        assert!(!client.is_ready());
+
+        let seen = seen.lock().unwrap();
+        assert!(matches!(
+            seen.as_slice(),
+            [
+                Message::DbTransportOpened { .. },
+                Message::DbTransportClosed {
+                    cause: DbCloseCause::Idle,
+                    ..
+                }
+            ]
+        ));
     }
 
     #[tokio::test]
