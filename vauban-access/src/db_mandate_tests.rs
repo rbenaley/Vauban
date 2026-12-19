@@ -1830,6 +1830,127 @@ async fn every_cause_is_stored_and_a_late_clock_does_not_block_a_closure() {
     }
 }
 
+/// The SQL connections of a proxy that is gone are closed with its
+/// transports: nobody is left to report their end. One that was
+/// served is terminated, one still being established is failed; a
+/// row closed before keeps what it had, and a session that is not a
+/// SQL connection is not touched.
+#[tokio::test]
+async fn sql_connections_of_a_previous_proxy_instance_are_closed_with_its_transports() {
+    let s = Scenario::new().await;
+    let (issuer, _) = key();
+    let mut conn = s.pool.get().await.unwrap();
+    let _ = handle_close_orphan_transports(&mut conn, Utc::now()).await;
+    drop(conn);
+
+    let (hash, _mandate) = s.issue().await;
+    let transport = s.resolve(hash).await.expect("transport");
+    let served = s
+        .authorize(&issuer, &transport.transport_id)
+        .await
+        .expect("a");
+    let opening = s
+        .authorize(&issuer, &transport.transport_id)
+        .await
+        .expect("b");
+    let ended = s
+        .authorize(&issuer, &transport.transport_id)
+        .await
+        .expect("c");
+
+    let mut conn = s.pool.get().await.unwrap();
+    let set = |session: &str, status: &'static str| {
+        let uuid = Uuid::parse_str(session).unwrap();
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(uuid)))
+            .set(proxy_sessions::status.eq(status))
+    };
+    set(&served.session_id, "active")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    set(&ended.session_id, "disconnected")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    // A live session of another protocol of the same user.
+    let other = Uuid::new_v4();
+    let ip: IpNetwork = "192.0.2.10".parse().unwrap();
+    diesel::insert_into(proxy_sessions::table)
+        .values((
+            proxy_sessions::uuid.eq(other),
+            proxy_sessions::user_id.eq(s.user_id),
+            proxy_sessions::asset_id.eq(s.asset_id),
+            proxy_sessions::credential_id.eq("local"),
+            proxy_sessions::credential_username.eq("root"),
+            proxy_sessions::session_type.eq("ssh"),
+            proxy_sessions::status.eq("active"),
+            proxy_sessions::client_ip.eq(ip),
+            proxy_sessions::is_recorded.eq(false),
+            proxy_sessions::bytes_sent.eq(0i64),
+            proxy_sessions::bytes_received.eq(0i64),
+            proxy_sessions::commands_count.eq(0i32),
+            proxy_sessions::metadata.eq(serde_json::json!({})),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let answer = handle_close_orphan_transports(&mut conn, Utc::now()).await;
+    assert!(matches!(
+        answer,
+        AccessResponse::DbOrphanTransportsClosed { closed: 1 }
+    ));
+
+    let state = |session: String| {
+        let uuid = Uuid::parse_str(&session).unwrap();
+        proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(uuid))
+            .select((
+                proxy_sessions::status,
+                proxy_sessions::disconnected_at.is_not_null(),
+                proxy_sessions::termination_reason,
+            ))
+    };
+    let got: (String, bool, Option<String>) = state(served.session_id.clone())
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        (
+            "terminated".to_string(),
+            true,
+            Some(ORPHAN_SESSION_REASON.to_string())
+        )
+    );
+    let got: (String, bool, Option<String>) = state(opening.session_id.clone())
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        (
+            "failed".to_string(),
+            true,
+            Some(ORPHAN_SESSION_REASON.to_string())
+        )
+    );
+    let got: (String, bool, Option<String>) = state(ended.session_id.clone())
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(got, ("disconnected".to_string(), false, None));
+    let got: (String, bool, Option<String>) =
+        state(other.to_string()).first(&mut conn).await.unwrap();
+    assert_eq!(got, ("active".to_string(), false, None));
+
+    // Clean up the foreign row.
+    diesel::delete(proxy_sessions::table.filter(proxy_sessions::uuid.eq(other)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
 /// A proxy that starts holds nothing: what is still open in the table
 /// was held by an instance that is gone. All of it is closed, as
 /// `proxy_gone`; what was closed before keeps its own cause; the

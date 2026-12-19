@@ -1204,6 +1204,10 @@ pub async fn handle_close_transport(
     }
 }
 
+/// What is written on the row of a SQL connection whose proxy is
+/// gone. A constant: nothing of the connection is in it.
+pub const ORPHAN_SESSION_REASON: &str = "The SQL proxy that held the connection stopped.";
+
 /// `CloseOrphanDbTransports`: the SQL proxy has just started.
 ///
 /// It holds nothing yet, and it is the only process that ever holds a
@@ -1212,20 +1216,50 @@ pub async fn handle_close_transport(
 /// transport nobody serves keeps a place in the quota of its mandate
 /// or shows as an open tunnel. A row already closed keeps its date
 /// and its cause.
+///
+/// The SQL connections those transports carried are gone with them,
+/// and nobody is left to report their end: their rows are closed
+/// here, in the same transaction. One that was served is terminated;
+/// one that was still being established is failed. No other row is
+/// touched: only an open row linked to a transport is a SQL
+/// connection.
 pub async fn handle_close_orphan_transports(
     conn: &mut DbConnection,
     now: DateTime<Utc>,
 ) -> AccessResponse {
-    let result = diesel::update(db_transports::table.filter(db_transports::closed_at.is_null()))
-        .set((
-            db_transports::closed_at.eq(diesel::dsl::sql::<
-                diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
-            >("GREATEST(opened_at, ")
-            .bind::<diesel::sql_types::Timestamptz, _>(now)
-            .sql(")")),
-            db_transports::close_cause.eq(Some(DbCloseCause::ProxyGone.as_str())),
-        ))
-        .execute(conn)
+    let result = conn
+        .transaction::<usize, diesel::result::Error, _>(|c| {
+            async move {
+                for (was, becomes) in [("active", "terminated"), ("connecting", "failed")] {
+                    diesel::update(
+                        proxy_sessions::table
+                            .filter(proxy_sessions::db_transport_id.is_not_null())
+                            .filter(proxy_sessions::status.eq(was)),
+                    )
+                    .set((
+                        proxy_sessions::status.eq(becomes),
+                        proxy_sessions::disconnected_at.eq(Some(now)),
+                        proxy_sessions::termination_reason.eq(Some(ORPHAN_SESSION_REASON)),
+                    ))
+                    .execute(c)
+                    .await?;
+                }
+                diesel::update(db_transports::table.filter(db_transports::closed_at.is_null()))
+                    .set((
+                        db_transports::closed_at.eq(diesel::dsl::sql::<
+                            diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
+                        >(
+                            "GREATEST(opened_at, "
+                        )
+                        .bind::<diesel::sql_types::Timestamptz, _>(now)
+                        .sql(")")),
+                        db_transports::close_cause.eq(Some(DbCloseCause::ProxyGone.as_str())),
+                    ))
+                    .execute(c)
+                    .await
+            }
+            .scope_boxed()
+        })
         .await;
     match result {
         Ok(closed) => {

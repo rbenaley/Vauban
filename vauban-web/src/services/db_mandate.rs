@@ -27,7 +27,7 @@ use shared::db_mandate::{
     Engine, REVOKE_REASON_OWNER, REVOKE_REASON_POLICY, REVOKE_REASON_SUPERSEDED,
     REVOKE_REASON_SUPERVISOR, SSH_USERNAME,
 };
-use shared::messages::{AuditEventType, DbMandateDenial, Message};
+use shared::messages::{AuditEventType, DbMandateDenial, DbSessionEnd, Message};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -902,18 +902,170 @@ pub async fn broadcast_mandate(state: &AppState, mandate_uuid: &str) {
         .await;
 }
 
-/// What the SQL proxy reports besides its own state: a transport was
-/// opened with a mandate, or one ended. The lists of that mandate
-/// reload, so the count of open tunnels is current.
+/// The status of the row of a SQL connection that ended.
 ///
-/// The row of a transport is written by vauban-access, which the proxy
-/// tells itself; nothing is written from here. A report that names
-/// something that is not a mandate identifier reloads nothing.
+/// A connection the proxy never established (`was_active` false) is
+/// failed, whatever ended it: its row was created by vauban-access
+/// and nothing was ever served on it.
+pub fn closed_status(end: DbSessionEnd, was_active: bool) -> &'static str {
+    if !was_active || end.is_failure() {
+        return "failed";
+    }
+    match end {
+        DbSessionEnd::ClientClosed | DbSessionEnd::EngineClosed => "disconnected",
+        DbSessionEnd::Deadline => "expired",
+        DbSessionEnd::Terminated | DbSessionEnd::TransportClosed => "terminated",
+        // Failures were returned above; a closed set has no default.
+        DbSessionEnd::RouteRefused
+        | DbSessionEnd::EngineRefused
+        | DbSessionEnd::JournalLost
+        | DbSessionEnd::Internal => "failed",
+    }
+}
+
+/// The sentence shown for the end of a SQL connection. Constant per
+/// code: nothing the proxy or an engine wrote is shown.
+pub fn end_sentence(end: DbSessionEnd) -> &'static str {
+    match end {
+        DbSessionEnd::ClientClosed => "The client closed the connection.",
+        DbSessionEnd::EngineClosed => "The database closed the connection.",
+        DbSessionEnd::RouteRefused => "The route to the database could not be established.",
+        DbSessionEnd::EngineRefused => "The database connection was refused.",
+        DbSessionEnd::Deadline => "The maximum duration of the connection was reached.",
+        DbSessionEnd::Terminated => "The connection was terminated.",
+        DbSessionEnd::TransportClosed => "The tunnel that carried the connection ended.",
+        DbSessionEnd::JournalLost => "The journal of the connection could not be written.",
+        DbSessionEnd::Internal => "The connection ended on an internal error.",
+    }
+}
+
+/// The row of one SQL connection, as the proxy may name it: a row
+/// vauban-access created for a mandate, of a SQL protocol, still
+/// open. The proxy names a session identifier; it cannot touch a row
+/// of another protocol, a request, or a row already closed.
+async fn open_sql_row(
+    conn: &mut crate::db::DbConnection,
+    session_id: &str,
+) -> Option<(i32, String, Option<Uuid>)> {
+    use crate::schema::{db_mandates as m, proxy_sessions as ps};
+    let uuid = Uuid::parse_str(session_id).ok()?;
+    ps::table
+        .left_join(m::table.on(m::id.nullable().eq(ps::db_mandate_id)))
+        .filter(ps::uuid.eq(uuid))
+        .filter(ps::db_mandate_id.is_not_null())
+        .filter(ps::session_type.eq_any(Engine::ALL.map(Engine::protocol)))
+        .filter(ps::status.eq_any(["connecting", "active"]))
+        .select((ps::id, ps::status, m::uuid.nullable()))
+        .first(conn)
+        .await
+        .ok()
+}
+
+/// A SQL connection is established: its row becomes active. `true`
+/// when a row changed.
+pub async fn session_opened(state: &AppState, session_id: &str) -> bool {
+    use crate::schema::proxy_sessions as ps;
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return false;
+    };
+    let Some((row_id, status, mandate)) = open_sql_row(&mut conn, session_id).await else {
+        tracing::warn!(session_id, "sql: opened connection unknown to the database");
+        return false;
+    };
+    if status != "connecting" {
+        return false;
+    }
+    let updated = diesel::update(
+        ps::table
+            .filter(ps::id.eq(row_id))
+            .filter(ps::status.eq("connecting")),
+    )
+    .set((
+        ps::status.eq("active"),
+        ps::connected_at.eq(Some(Utc::now())),
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap_or(0);
+    drop(conn);
+    crate::services::session_termination::broadcast_session_list_updates(state).await;
+    if let Some(mandate) = mandate {
+        broadcast_mandate(state, &mandate.to_string()).await;
+    }
+    updated == 1
+}
+
+/// A SQL connection ended: its row is closed, once, with its volume
+/// and a constant sentence. `true` when a row changed.
+pub async fn session_closed(
+    state: &AppState,
+    session_id: &str,
+    end: DbSessionEnd,
+    bytes_to_engine: u64,
+    bytes_to_client: u64,
+) -> bool {
+    use crate::schema::proxy_sessions as ps;
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return false;
+    };
+    let Some((row_id, status, mandate)) = open_sql_row(&mut conn, session_id).await else {
+        // Already closed (terminated from the web tier, swept), or
+        // not a SQL connection: nothing is written.
+        tracing::debug!(session_id, "sql: closed connection has no open row");
+        return false;
+    };
+    let was_active = status == "active";
+    let updated = diesel::update(
+        ps::table
+            .filter(ps::id.eq(row_id))
+            .filter(ps::status.eq_any(["connecting", "active"])),
+    )
+    .set((
+        ps::status.eq(closed_status(end, was_active)),
+        ps::disconnected_at.eq(Some(Utc::now())),
+        ps::termination_reason.eq(Some(end_sentence(end))),
+        // Seen from the bastion: received from the client, sent to it.
+        ps::bytes_received.eq(i64::try_from(bytes_to_engine).unwrap_or(i64::MAX)),
+        ps::bytes_sent.eq(i64::try_from(bytes_to_client).unwrap_or(i64::MAX)),
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap_or(0);
+    drop(conn);
+    crate::services::session_termination::broadcast_session_list_updates(state).await;
+    if let Some(mandate) = mandate {
+        broadcast_mandate(state, &mandate.to_string()).await;
+    }
+    updated == 1
+}
+
+/// What the SQL proxy reports besides its own state.
+///
+/// A transport was opened with a mandate, or one ended: the lists of
+/// that mandate reload, so the count of open tunnels is current. The
+/// row of a transport is written by vauban-access, which the proxy
+/// tells itself; nothing is written from here for it.
+///
+/// A SQL connection was established, or ended: its row is written
+/// here, and only if it is the open row of a SQL connection. A report
+/// that names anything else writes nothing.
 pub async fn on_proxy_event(state: &AppState, message: Message) {
     match message {
         Message::DbTransportOpened { mandate_uuid, .. }
         | Message::DbTransportClosed { mandate_uuid, .. } => {
             broadcast_mandate(state, &mandate_uuid).await;
+        }
+        Message::DbSessionOpened { session_id, .. } => {
+            session_opened(state, &session_id).await;
+        }
+        Message::DbSessionClosed {
+            session_id,
+            end,
+            bytes_to_engine,
+            bytes_to_client,
+            ..
+        } => {
+            session_closed(state, &session_id, end, bytes_to_engine, bytes_to_client).await;
         }
         _ => tracing::debug!("unhandled message from the SQL proxy"),
     }
@@ -944,6 +1096,36 @@ pub async fn broadcast_closed_windows(state: &AppState, since: DateTime<Utc>, no
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_status_and_sentence_for_each_end() {
+        for end in DbSessionEnd::ALL {
+            // Never established: failed, whatever ended it.
+            assert_eq!(closed_status(end, false), "failed", "{end:?}");
+            let status = closed_status(end, true);
+            assert!(
+                ["disconnected", "expired", "terminated", "failed"].contains(&status),
+                "{end:?}"
+            );
+            assert_eq!(status == "failed", end.is_failure(), "{end:?}");
+            let sentence = end_sentence(end);
+            assert!(sentence.ends_with('.') && sentence.len() <= 80, "{end:?}");
+        }
+        assert_eq!(
+            closed_status(DbSessionEnd::ClientClosed, true),
+            "disconnected"
+        );
+        assert_eq!(
+            closed_status(DbSessionEnd::EngineClosed, true),
+            "disconnected"
+        );
+        assert_eq!(closed_status(DbSessionEnd::Deadline, true), "expired");
+        assert_eq!(closed_status(DbSessionEnd::Terminated, true), "terminated");
+        assert_eq!(
+            closed_status(DbSessionEnd::TransportClosed, true),
+            "terminated"
+        );
+    }
 
     fn row() -> MandateRow {
         let now = Utc::now();

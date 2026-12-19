@@ -1429,3 +1429,225 @@ async fn supervision_shows_the_live_state_of_the_sql_listener() {
     );
     assert_eq!(SqlListenerState::Disabled.label(), "off");
 }
+
+/// The row of a SQL connection on a tunnel, as vauban-access writes it
+/// when it authorizes a channel.
+async fn sql_connection_row(
+    conn: &mut AsyncPgConnection,
+    mandate: Uuid,
+    transport_id: i32,
+    protocol: &str,
+) -> Uuid {
+    use vauban_web::schema::{db_mandates as m, proxy_sessions as ps};
+    let (mandate_id, user_id, asset_id): (i32, i32, i32) = m::table
+        .filter(m::uuid.eq(mandate))
+        .select((m::id, m::user_id, m::asset_id))
+        .first(conn)
+        .await
+        .expect("mandate");
+    let uuid = Uuid::new_v4();
+    let ip: ipnetwork::IpNetwork = "127.0.0.1".parse().unwrap();
+    diesel::insert_into(ps::table)
+        .values((
+            ps::uuid.eq(uuid),
+            ps::user_id.eq(user_id),
+            ps::asset_id.eq(asset_id),
+            ps::credential_id.eq("local"),
+            ps::credential_username.eq("app_reader"),
+            ps::session_type.eq(SessionType::parse(protocol)),
+            ps::status.eq("connecting"),
+            ps::client_ip.eq(ip),
+            ps::is_recorded.eq(true),
+            ps::bytes_sent.eq(0i64),
+            ps::bytes_received.eq(0i64),
+            ps::commands_count.eq(0i32),
+            ps::metadata.eq(serde_json::json!({})),
+            ps::db_mandate_id.eq(Some(mandate_id)),
+            ps::db_transport_id.eq(Some(transport_id)),
+        ))
+        .execute(conn)
+        .await
+        .expect("sql connection row");
+    uuid
+}
+
+type SessionState = (
+    String,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<chrono::DateTime<chrono::Utc>>,
+    i64,
+    i64,
+    Option<String>,
+);
+
+async fn session_state(conn: &mut AsyncPgConnection, uuid: Uuid) -> SessionState {
+    use vauban_web::schema::proxy_sessions as ps;
+    ps::table
+        .filter(ps::uuid.eq(uuid))
+        .select((
+            ps::status,
+            ps::connected_at,
+            ps::disconnected_at,
+            ps::bytes_received,
+            ps::bytes_sent,
+            ps::termination_reason,
+        ))
+        .first(conn)
+        .await
+        .expect("session row")
+}
+
+fn opened(session: Uuid) -> Message {
+    Message::DbSessionOpened {
+        session_id: session.to_string(),
+        transport_id: "t".into(),
+        mandate_uuid: "m".into(),
+    }
+}
+
+fn closed(session: Uuid, end: shared::messages::DbSessionEnd, up: u64, down: u64) -> Message {
+    Message::DbSessionClosed {
+        session_id: session.to_string(),
+        mandate_uuid: "m".into(),
+        end,
+        bytes_to_engine: up,
+        bytes_to_client: down,
+    }
+}
+
+/// The proxy reports the beginning and the end of a SQL connection:
+/// the row becomes active, then is closed once, with its volume and a
+/// constant sentence.
+#[tokio::test]
+#[serial]
+async fn sql_connection_reports_are_written_on_its_row() {
+    use shared::messages::DbSessionEnd;
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_sess", "postgres", &["postgres"]).await;
+    let mandate = f.mandate(app).await;
+    let transport = open_tunnel(&mut conn, mandate).await;
+    let session = sql_connection_row(&mut conn, mandate, transport, "postgres").await;
+
+    db_mandate::on_proxy_event(&app.app_state, opened(session)).await;
+    let (status, connected_at, disconnected_at, ..) = session_state(&mut conn, session).await;
+    assert_eq!(status, "active");
+    assert!(connected_at.is_some() && disconnected_at.is_none());
+
+    db_mandate::on_proxy_event(
+        &app.app_state,
+        closed(session, DbSessionEnd::EngineClosed, 120, 4096),
+    )
+    .await;
+    let (status, _, disconnected_at, received, sent, reason) =
+        session_state(&mut conn, session).await;
+    assert_eq!(status, "disconnected");
+    assert!(disconnected_at.is_some());
+    // Seen from the bastion: received from the client, sent to it.
+    assert_eq!((received, sent), (120, 4096));
+    assert_eq!(
+        reason.as_deref(),
+        Some("The database closed the connection.")
+    );
+
+    // A second end changes nothing: the closure is written once.
+    db_mandate::on_proxy_event(
+        &app.app_state,
+        closed(session, DbSessionEnd::Internal, 1, 1),
+    )
+    .await;
+    let again = session_state(&mut conn, session).await;
+    assert_eq!(again.0, "disconnected");
+    assert_eq!((again.3, again.4), (120, 4096));
+    // And a closed connection is not opened again.
+    db_mandate::on_proxy_event(&app.app_state, opened(session)).await;
+    assert_eq!(session_state(&mut conn, session).await.0, "disconnected");
+}
+
+/// A connection the proxy never established is failed, whatever
+/// ended it; one that was served ends by its cause.
+#[tokio::test]
+#[serial]
+async fn sql_connection_end_decides_the_status_of_its_row() {
+    use shared::messages::DbSessionEnd;
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_sess_end", "mysql", &["mysql"]).await;
+    let mandate = f.mandate(app).await;
+    let transport = open_tunnel(&mut conn, mandate).await;
+
+    // Never established.
+    for end in [DbSessionEnd::RouteRefused, DbSessionEnd::TransportClosed] {
+        let session = sql_connection_row(&mut conn, mandate, transport, "mysql").await;
+        db_mandate::on_proxy_event(&app.app_state, closed(session, end, 0, 0)).await;
+        let (status, connected_at, disconnected_at, ..) = session_state(&mut conn, session).await;
+        assert_eq!(status, "failed", "{end:?}");
+        assert!(connected_at.is_none() && disconnected_at.is_some());
+    }
+    // Served, then ended.
+    for (end, expected) in [
+        (DbSessionEnd::ClientClosed, "disconnected"),
+        (DbSessionEnd::Deadline, "expired"),
+        (DbSessionEnd::Terminated, "terminated"),
+        (DbSessionEnd::TransportClosed, "terminated"),
+        (DbSessionEnd::JournalLost, "failed"),
+    ] {
+        let session = sql_connection_row(&mut conn, mandate, transport, "mysql").await;
+        db_mandate::on_proxy_event(&app.app_state, opened(session)).await;
+        db_mandate::on_proxy_event(&app.app_state, closed(session, end, 7, 9)).await;
+        assert_eq!(
+            session_state(&mut conn, session).await.0,
+            expected,
+            "{end:?}"
+        );
+    }
+}
+
+/// The proxy names a session identifier. It can only touch the open
+/// row of a SQL connection: not a session of another protocol, not an
+/// identifier that is no row, not text that is no identifier.
+#[tokio::test]
+#[serial]
+async fn attack_sql_proxy_cannot_touch_a_row_that_is_not_a_sql_connection() {
+    use shared::messages::DbSessionEnd;
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_sess_atk", "postgres", &["postgres"]).await;
+    let ssh_asset =
+        create_simple_ssh_asset(&mut conn, &unique_name("db-sess-ssh"), f.user.user.id).await;
+
+    let (_, live_ssh) =
+        create_test_session_with_uuid(&mut conn, f.user.user.id, ssh_asset, "ssh", "active").await;
+    let (_, connecting_ssh) =
+        create_test_session_with_uuid(&mut conn, f.user.user.id, ssh_asset, "ssh", "connecting")
+            .await;
+    let before_live = session_state(&mut conn, live_ssh).await;
+    let before_connecting = session_state(&mut conn, connecting_ssh).await;
+
+    for session in [live_ssh, connecting_ssh] {
+        db_mandate::on_proxy_event(&app.app_state, opened(session)).await;
+        db_mandate::on_proxy_event(
+            &app.app_state,
+            closed(session, DbSessionEnd::Terminated, 5, 5),
+        )
+        .await;
+    }
+    assert_eq!(session_state(&mut conn, live_ssh).await, before_live);
+    assert_eq!(
+        session_state(&mut conn, connecting_ssh).await,
+        before_connecting
+    );
+
+    // No row, and no identifier at all: nothing happens.
+    assert!(
+        !db_mandate::session_closed(
+            &app.app_state,
+            &Uuid::new_v4().to_string(),
+            DbSessionEnd::Terminated,
+            0,
+            0
+        )
+        .await
+    );
+    assert!(!db_mandate::session_opened(&app.app_state, "' OR 1=1 --").await);
+}
