@@ -19,7 +19,10 @@
 //!   of that same engine when the rule asks for one.
 //!
 //! Two clocks: the mandate bounds the opening of new transports; a
-//! transport has a deadline of its own, fixed when it opens.
+//! transport has a deadline of its own, fixed when it opens. A channel
+//! on a transport is one SQL connection: it is authorized on its own,
+//! also after the opening window has closed, and never lives past its
+//! transport.
 //!
 //! A resolution answers "refused" without a reason. The cause goes to
 //! the log of this service only.
@@ -38,14 +41,18 @@ use shared::db_mandate::{
     Engine, REVOKE_REASON_SUPERSEDED, Route, SECRET_FORMAT, SecretHash, parse_canonical_ip,
     same_address,
 };
-use shared::messages::{AccessResponse, DbMandateAddress, DbMandateDenial, DbTransportResolution};
+use shared::messages::{
+    AccessResponse, DbChannelResolution, DbGatewayAccess, DbMandateAddress, DbMandateDenial,
+    DbRouteMode, DbTransportResolution, Service,
+};
+use shared::session_token::{SessionToken, SessionTokenParams, TokenIssuerKey, TokenRoute};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::db::DbConnection;
 use crate::mandate::{ResolutionCounter, connection_deadline, minutes_from, revoke_actor};
 use crate::mandate_grant::{self, Grant};
-use crate::schema::{assets, db_mandates, db_transports, users};
+use crate::schema::{assets, db_mandates, db_transports, proxy_sessions, users};
 
 /// Opening window when the variable is absent or unreadable.
 pub const DEFAULT_MAX_MANDATE_MINUTES: i64 = shared::db_mandate::DEFAULT_MAX_MANDATE_MINUTES as i64;
@@ -57,6 +64,11 @@ pub const DEFAULT_MAX_TRANSPORTS: i64 =
 /// Largest number of transports per mandate the configuration may ask.
 pub const MAX_TRANSPORTS_CEILING: i64 =
     shared::db_mandate::MAX_TRANSPORTS_PER_MANDATE_CEILING as i64;
+
+/// Channels per transport when the variable is absent or unreadable.
+pub const DEFAULT_MAX_CHANNELS: i64 = shared::db_mandate::DEFAULT_MAX_CHANNELS_PER_TRANSPORT as i64;
+/// Largest number of channels per transport the configuration may ask.
+pub const MAX_CHANNELS_CEILING: i64 = shared::db_mandate::MAX_CHANNELS_PER_TRANSPORT_CEILING as i64;
 
 /// Largest answer to `ListDbMandateAddresses`.
 pub const MAX_LISTED_ADDRESSES: i64 = 10_000;
@@ -85,6 +97,19 @@ pub fn max_transports_per_mandate() -> i64 {
             .as_deref(),
         DEFAULT_MAX_TRANSPORTS,
         MAX_TRANSPORTS_CEILING,
+    )
+}
+
+/// SQL connections one transport may carry at once, from the
+/// environment. The same parser: an integer between 1 and the ceiling,
+/// or the default.
+pub fn max_channels_per_transport() -> i64 {
+    minutes_from(
+        std::env::var(shared::db_mandate::env::MAX_CHANNELS_PER_TRANSPORT)
+            .ok()
+            .as_deref(),
+        DEFAULT_MAX_CHANNELS,
+        MAX_CHANNELS_CEILING,
     )
 }
 
@@ -607,6 +632,428 @@ pub(crate) async fn resolve_transport(
         protocol,
         transport_deadline: deadline.map(|d| d.timestamp()),
     })
+}
+
+// ---------------------------------------------------------------------
+// Channel authorization
+// ---------------------------------------------------------------------
+
+/// A non-empty string of a `connection_config` document.
+fn config_text(config: &serde_json::Value, key: &str) -> Option<String> {
+    config
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// The earlier of two optional deadlines.
+fn earlier(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// `AuthorizeDbChannel` with the service's pool: the answer, with
+/// every refusal turned into the one that carries no reason.
+pub async fn handle_authorize_channel(
+    pool: &crate::db::DbPool,
+    key: &TokenIssuerKey,
+    transport_id: &str,
+) -> AccessResponse {
+    let mut conn = match pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            warn!(error = %e, "AuthorizeDbChannel: DB connection error, refuse");
+            return AccessResponse::DbChannelRefused;
+        }
+    };
+    match authorize_channel(
+        &mut conn,
+        key,
+        transport_id,
+        Utc::now(),
+        max_channels_per_transport(),
+    )
+    .await
+    {
+        Ok(resolution) => AccessResponse::DbChannelAuthorized(Box::new(resolution)),
+        Err(cause) => {
+            info!(cause, "AuthorizeDbChannel refused");
+            AccessResponse::DbChannelRefused
+        }
+    }
+}
+
+/// `AuthorizeDbChannel`: authorize one SQL connection on an
+/// authenticated transport.
+///
+/// The request names the transport and nothing else: no destination,
+/// no role, no database. What the client asked its tunnel for is not
+/// an input. Everything the answer carries is read here, now:
+///
+/// - the transport is open and inside its deadline;
+/// - its mandate was not revoked. A mandate a newer one replaced
+///   still carries its transports: its secret is dead, they are not.
+///   The opening window is not looked at: it bounds new transports,
+///   not the channels of one that is open;
+/// - the owner is active;
+/// - the asset is the SQL asset the transport was opened for, of the
+///   same engine and at the same route revision;
+/// - the rule of that engine still grants it, with its approval;
+/// - the transport carries fewer connections than its quota, counted
+///   and written under the lock of the transport row.
+///
+/// On success the session row is inserted and a session token is
+/// signed for the endpoint the supervisor must connect to: the SQL
+/// server on a direct route, the SSH gateway otherwise. The token
+/// names that gateway and the route revision.
+///
+/// Every refusal becomes the same fieldless answer at the call site;
+/// the cause returned here is a log label.
+pub(crate) async fn authorize_channel(
+    conn: &mut DbConnection,
+    key: &TokenIssuerKey,
+    transport_id: &str,
+    now: DateTime<Utc>,
+    max_channels: i64,
+) -> Result<DbChannelResolution, &'static str> {
+    let transport_uuid = Uuid::parse_str(transport_id).map_err(|_| "transport id unreadable")?;
+
+    type TransportRow = (
+        i32,
+        Option<i32>,
+        i32,
+        i32,
+        String,
+        i32,
+        IpNetwork,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+    );
+    let row: Option<TransportRow> = db_transports::table
+        .filter(db_transports::uuid.eq(transport_uuid))
+        .select((
+            db_transports::id,
+            db_transports::mandate_id,
+            db_transports::user_id,
+            db_transports::asset_id,
+            db_transports::protocol,
+            db_transports::route_revision,
+            db_transports::peer_ip,
+            db_transports::deadline_at,
+            db_transports::closed_at,
+        ))
+        .first::<TransportRow>(conn)
+        .await
+        .optional()
+        .map_err(|_| "db error loading the transport")?;
+    let (
+        transport_row_id,
+        mandate_id,
+        user_id,
+        asset_id,
+        protocol,
+        transport_revision,
+        peer_ip,
+        transport_deadline,
+        closed_at,
+    ) = row.ok_or("unknown transport")?;
+    if closed_at.is_some() {
+        return Err("transport closed");
+    }
+    if transport_deadline.is_some_and(|d| d <= now) {
+        return Err("transport deadline past");
+    }
+    let mandate_id = mandate_id.ok_or("mandate of the transport is gone")?;
+    let (mandate_uuid, revoked_at, revoke_reason): (Uuid, Option<DateTime<Utc>>, Option<String>) =
+        db_mandates::table
+            .filter(db_mandates::id.eq(mandate_id))
+            .select((
+                db_mandates::uuid,
+                db_mandates::revoked_at,
+                db_mandates::revoke_reason,
+            ))
+            .first(conn)
+            .await
+            .map_err(|_| "mandate of the transport not found")?;
+    if revoked_at.is_some() && revoke_reason.as_deref() != Some(REVOKE_REASON_SUPERSEDED) {
+        return Err("mandate revoked");
+    }
+
+    let (user_uuid, user_active, user_deleted): (Uuid, bool, bool) = users::table
+        .filter(users::id.eq(user_id))
+        .select((users::uuid, users::is_active, users::is_deleted))
+        .first(conn)
+        .await
+        .map_err(|_| "owner not found")?;
+    if !user_active || user_deleted {
+        return Err("owner inactive");
+    }
+    let target = load_target(conn, None, Some(asset_id))
+        .await
+        .map_err(|r| match r {
+            TargetRefusal::Unknown => "asset unavailable",
+            TargetRefusal::NotSql => "asset is not a SQL asset",
+            TargetRefusal::RouteInvalid => "route of the asset cannot be used",
+        })?;
+    if target.engine.protocol() != protocol {
+        return Err("engine of the asset changed since the transport opened");
+    }
+    if target.route_revision != transport_revision {
+        return Err("route of the asset changed since the transport opened");
+    }
+
+    let user_uuid_text = user_uuid.to_string();
+    let asset_uuid_text = target.uuid.to_string();
+    let grant = mandate_grant::evaluate(
+        conn,
+        user_id,
+        &user_uuid_text,
+        target.id,
+        &asset_uuid_text,
+        &protocol,
+        now,
+    )
+    .await
+    .map_err(|missing_approval| {
+        if missing_approval {
+            "approval no longer valid"
+        } else {
+            "access rule no longer grants this engine"
+        }
+    })?;
+    // A connection never outlives its transport, whose deadline was
+    // fixed when it opened.
+    let session_deadline = earlier(
+        connection_deadline(now, grant.max_session_duration, grant.approval_expires_at),
+        transport_deadline,
+    );
+    if session_deadline.is_some_and(|d| d <= now) {
+        return Err("connection deadline already past");
+    }
+
+    // What the connection needs, read from the rows as they are now.
+    let (hostname, port, sql_role, config): (String, i32, String, serde_json::Value) =
+        assets::table
+            .filter(assets::id.eq(target.id))
+            .select((
+                assets::hostname,
+                assets::port,
+                assets::connection_username,
+                assets::connection_config,
+            ))
+            .first(conn)
+            .await
+            .map_err(|_| "asset row unreadable")?;
+    let sql_port = u16::try_from(port).map_err(|_| "port of the asset out of range")?;
+    if sql_role.trim().is_empty() {
+        return Err("the asset names no SQL role");
+    }
+    let route_mode = target.route.mode();
+    let uses_tls = route_mode.uses_sql_tls();
+    let tls_server_name = target.route.tls_server_name().map(str::to_string);
+    let (tls_ca_pem, tls_cert_pin) = if uses_tls {
+        (
+            config_text(&config, shared::db_mandate::CONFIG_TLS_CA_PEM),
+            config_text(&config, shared::db_mandate::CONFIG_TLS_CERT_PIN),
+        )
+    } else {
+        (None, None)
+    };
+
+    let gateway = match target.route.gateway_asset_id() {
+        None => None,
+        Some(gateway_id) => {
+            type GatewayRow = (Uuid, String, i32, String, String, bool, serde_json::Value);
+            let (uuid, host, port, username, asset_type, deleted, gw_config): GatewayRow =
+                assets::table
+                    .filter(assets::id.eq(gateway_id))
+                    .select((
+                        assets::uuid,
+                        assets::hostname,
+                        assets::port,
+                        assets::connection_username,
+                        assets::asset_type,
+                        assets::is_deleted,
+                        assets::connection_config,
+                    ))
+                    .first(conn)
+                    .await
+                    .map_err(|_| "gateway row unreadable")?;
+            // Read a second time: `load_target` checked it a moment
+            // ago, and this is the row the answer is built from.
+            if !gateway_is_usable(&asset_type, deleted, &gw_config) {
+                return Err("gateway cannot be used");
+            }
+            let expected_host_key =
+                config_text(&gw_config, "ssh_host_key").ok_or("gateway has no approved key")?;
+            let gateway_port =
+                u16::try_from(port).map_err(|_| "port of the gateway out of range")?;
+            Some((
+                host,
+                gateway_port,
+                DbGatewayAccess {
+                    asset_uuid: uuid.to_string(),
+                    username,
+                    auth_type: config_text(&gw_config, "auth_type")
+                        .unwrap_or_else(|| "password".into()),
+                    password_ciphertext: config_text(&gw_config, "password"),
+                    private_key_ciphertext: config_text(&gw_config, "private_key"),
+                    passphrase_ciphertext: config_text(&gw_config, "passphrase"),
+                    expected_host_key,
+                },
+            ))
+        }
+    };
+    // The endpoint the supervisor connects to: the SQL server itself
+    // on a direct route, the gateway otherwise.
+    let (broker_host, broker_port, gateway) = match gateway {
+        None => (hostname.clone(), sql_port, None),
+        Some((host, port, access)) => (host, port, Some(access)),
+    };
+    if route_mode.uses_gateway() != gateway.is_some() {
+        return Err("route and gateway disagree");
+    }
+
+    let session_uuid = Uuid::new_v4();
+    let quota = max_channels.clamp(1, MAX_CHANNELS_CEILING);
+    let protocol_for_row = protocol.clone();
+    let role_for_row = sql_role.clone();
+    let max_session_duration = grant.max_session_duration;
+    let inserted: Result<bool, diesel::result::Error> = conn
+        .transaction(|c| {
+            async move {
+                // Count and insert under the lock of the transport
+                // row: two channels opened at once cannot both take
+                // the last place, and a transport closed meanwhile
+                // takes none.
+                let still_open: Option<Option<DateTime<Utc>>> = db_transports::table
+                    .filter(db_transports::id.eq(transport_row_id))
+                    .select(db_transports::closed_at)
+                    .for_update()
+                    .first(c)
+                    .await
+                    .optional()?;
+                if still_open != Some(None) {
+                    return Ok(false);
+                }
+                let open: i64 = proxy_sessions::table
+                    .filter(proxy_sessions::db_transport_id.eq(transport_row_id))
+                    .filter(proxy_sessions::status.eq_any(["connecting", "active"]))
+                    .count()
+                    .get_result(c)
+                    .await?;
+                if open >= quota {
+                    return Ok(false);
+                }
+                diesel::insert_into(proxy_sessions::table)
+                    .values((
+                        proxy_sessions::uuid.eq(session_uuid),
+                        proxy_sessions::user_id.eq(user_id),
+                        proxy_sessions::asset_id.eq(asset_id),
+                        proxy_sessions::credential_id.eq("local"),
+                        proxy_sessions::credential_username.eq(role_for_row),
+                        proxy_sessions::session_type.eq(protocol_for_row),
+                        proxy_sessions::status.eq("connecting"),
+                        proxy_sessions::client_ip.eq(peer_ip),
+                        proxy_sessions::is_recorded.eq(true),
+                        proxy_sessions::bytes_sent.eq(0i64),
+                        proxy_sessions::bytes_received.eq(0i64),
+                        proxy_sessions::commands_count.eq(0i32),
+                        proxy_sessions::metadata.eq(serde_json::json!({})),
+                        proxy_sessions::max_session_duration.eq(max_session_duration),
+                        proxy_sessions::expires_at.eq(session_deadline),
+                        proxy_sessions::db_mandate_id.eq(Some(mandate_id)),
+                        proxy_sessions::db_transport_id.eq(Some(transport_row_id)),
+                    ))
+                    .execute(c)
+                    .await?;
+                diesel::update(db_mandates::table.filter(db_mandates::id.eq(mandate_id)))
+                    .set(db_mandates::last_used_at.eq(Some(now)))
+                    .execute(c)
+                    .await?;
+                Ok(true)
+            }
+            .scope_boxed()
+        })
+        .await;
+    if !inserted.map_err(|_| "session row insert failed")? {
+        return Err("transport closed meanwhile, or channel quota reached");
+    }
+
+    let route_revision =
+        u32::try_from(target.route_revision).map_err(|_| "route revision out of range")?;
+    let token_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let session_token = SessionToken::mint_routed(
+        key,
+        token_now,
+        SessionTokenParams {
+            session_id: session_uuid.to_string(),
+            user_uuid: user_uuid_text.clone(),
+            asset_uuid: asset_uuid_text.clone(),
+            protocol: protocol.clone(),
+            host: broker_host.clone(),
+            port: broker_port,
+            target_service: Service::ProxyDb,
+        },
+        None,
+        TokenRoute {
+            gateway_asset_uuid: gateway
+                .as_ref()
+                .map(|g| g.asset_uuid.clone())
+                .unwrap_or_default(),
+            route_revision,
+        },
+    )
+    .and_then(|token| token.to_bytes())
+    .map_err(|_| "token signing failed")?;
+
+    let resolution = DbChannelResolution {
+        mandate_uuid: mandate_uuid.to_string(),
+        transport_id: transport_uuid.to_string(),
+        session_id: session_uuid.to_string(),
+        user_uuid: user_uuid_text,
+        asset_uuid: asset_uuid_text,
+        protocol,
+        route_mode,
+        route_revision,
+        broker_host,
+        broker_port,
+        sql_host: hostname,
+        sql_port,
+        tls_server_name,
+        tls_ca_pem,
+        tls_cert_pin,
+        sql_role,
+        sql_database: config_text(&config, shared::db_mandate::CONFIG_DATABASE),
+        sql_password_ciphertext: config_text(&config, "password"),
+        gateway,
+        session_token,
+        session_deadline: session_deadline.map(|d| d.timestamp()),
+    };
+    // Nothing is completed from a default downstream: an answer whose
+    // route-dependent fields disagree with its route is not sent.
+    if !resolution.is_consistent() {
+        return Err("resolution inconsistent with its route");
+    }
+    debug_assert!(matches!(
+        resolution.route_mode,
+        DbRouteMode::DirectTls | DbRouteMode::SshTls | DbRouteMode::SshLoopback
+    ));
+    info!(
+        mandate_uuid = %resolution.mandate_uuid,
+        transport_id = %resolution.transport_id,
+        session_id = %resolution.session_id,
+        user_uuid = %resolution.user_uuid,
+        asset_uuid = %resolution.asset_uuid,
+        "SQL channel authorized"
+    );
+    Ok(resolution)
 }
 
 // ---------------------------------------------------------------------

@@ -660,6 +660,28 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                             AccessResponse::SftpMandateRefused
                         }
                     },
+                    // SECURITY: AuthorizeDbChannel signs a session token
+                    // for the SQL connection it accepts; it needs the
+                    // issuer key. Without the key the answer is the
+                    // fieldless refusal (fail-closed).
+                    AccessRequest::AuthorizeDbChannel { transport_id } => {
+                        match &state.session_token_key {
+                            Some(key) => {
+                                rt.block_on(vauban_access::db_mandate::handle_authorize_channel(
+                                    pool,
+                                    key,
+                                    &transport_id,
+                                ))
+                            }
+                            None => {
+                                warn!(
+                                    "AuthorizeDbChannel request received but no \
+                                     issuer key loaded; fail-closed refusal"
+                                );
+                                AccessResponse::DbChannelRefused
+                            }
+                        }
+                    }
                     other => rt.block_on(handlers::handle_access_request(pool, other)),
                 },
                 _ => {

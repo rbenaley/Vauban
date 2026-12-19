@@ -1,6 +1,7 @@
 //! Tests of the SQL mandates, on the real database.
 //!
-//! Layers: every refusal of issuance and of transport resolution (unit),
+//! Layers: every refusal of issuance, of transport resolution and of
+//! channel authorization (unit),
 //! what an answer may carry (invariants), concurrent issuances and
 //! concurrent resolutions against the quota (battle), and the chain
 //! from issuance to an authenticated transport (end to end). The two
@@ -1188,4 +1189,527 @@ async fn battle_revocation_against_resolution() {
         drop(conn);
         assert_eq!(s.resolve(hash).await, Err("mandate revoked"));
     }
+}
+
+// ── channel authorization ─────────────────────────────────────────
+
+use shared::session_token::{TokenVerifyingKey, Verifier};
+
+/// (type, status, deadline, mandate id, transport id) of a session row.
+type SessionDbRow = (
+    String,
+    String,
+    Option<DateTime<Utc>>,
+    Option<i32>,
+    Option<i32>,
+);
+
+fn token_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+impl Scenario {
+    /// A mandate and one transport opened with it.
+    async fn open_transport(&self) -> (Uuid, String) {
+        let (hash, mandate) = self.issue().await;
+        let transport = self.resolve(hash).await.expect("transport");
+        (mandate, transport.transport_id)
+    }
+
+    async fn authorize_at(
+        &self,
+        key: &TokenIssuerKey,
+        transport_id: &str,
+        now: DateTime<Utc>,
+        quota: i64,
+    ) -> Result<DbChannelResolution, &'static str> {
+        let mut conn = self.pool.get().await.unwrap();
+        authorize_channel(&mut conn, key, transport_id, now, quota).await
+    }
+
+    async fn authorize(
+        &self,
+        key: &TokenIssuerKey,
+        transport_id: &str,
+    ) -> Result<DbChannelResolution, &'static str> {
+        self.authorize_at(key, transport_id, Utc::now(), DEFAULT_MAX_CHANNELS)
+            .await
+    }
+
+    /// (type, status, has a deadline, names the mandate, names the
+    /// transport) of the SQL sessions of the user.
+    async fn sessions(&self) -> Vec<(String, String, bool, bool, bool)> {
+        let mut conn = self.pool.get().await.unwrap();
+        let rows: Vec<SessionDbRow> = proxy_sessions::table
+            .filter(proxy_sessions::user_id.eq(self.user_id))
+            .filter(proxy_sessions::status.ne("approved"))
+            .order(proxy_sessions::id.asc())
+            .select((
+                proxy_sessions::session_type,
+                proxy_sessions::status,
+                proxy_sessions::expires_at,
+                proxy_sessions::db_mandate_id,
+                proxy_sessions::db_transport_id,
+            ))
+            .load(&mut conn)
+            .await
+            .unwrap();
+        rows.into_iter()
+            .map(|(t, s, e, m, tr)| (t, s, e.is_some(), m.is_some(), tr.is_some()))
+            .collect()
+    }
+}
+
+fn key() -> (TokenIssuerKey, TokenVerifyingKey) {
+    let issuer = TokenIssuerKey::generate().expect("random");
+    let verifying = issuer.verifying_key();
+    (issuer, verifying)
+}
+
+/// A channel on a direct route: the endpoint the supervisor connects
+/// to is the SQL server, the credential is a ciphertext, and the
+/// token is signed for the SQL proxy and for that endpoint.
+#[tokio::test]
+async fn channel_on_a_direct_route_is_authorized_for_the_sql_server() {
+    let s = Scenario::new().await;
+    let (issuer, verifying) = key();
+    let (mandate, transport) = s.open_transport().await;
+    let r = s.authorize(&issuer, &transport).await.expect("authorized");
+
+    assert!(r.is_consistent());
+    assert_eq!(r.mandate_uuid, mandate.to_string());
+    assert_eq!(r.transport_id, transport);
+    assert_eq!(r.user_uuid, s.user_uuid.to_string());
+    assert_eq!(r.asset_uuid, s.asset_uuid.to_string());
+    assert_eq!(r.protocol, "postgres");
+    assert_eq!(r.route_mode, DbRouteMode::DirectTls);
+    assert_eq!(r.route_revision, 1);
+    assert_eq!(
+        (r.broker_host.as_str(), r.broker_port),
+        ("db01.contoso.com", 5432)
+    );
+    assert_eq!(
+        (r.sql_host.as_str(), r.sql_port),
+        ("db01.contoso.com", 5432)
+    );
+    assert_eq!(r.tls_server_name.as_deref(), Some("db01.contoso.com"));
+    assert_eq!(r.sql_role, "app");
+    assert_eq!(r.sql_password_ciphertext.as_deref(), Some("v1:c"));
+    assert!(r.gateway.is_none());
+    assert!(r.session_deadline.is_none(), "the rule sets no duration");
+
+    // The token: for the SQL proxy, this session, this endpoint, and
+    // no gateway. The supervisor and the proxy each check their part.
+    let token = SessionToken::from_bytes(&r.session_token).expect("token");
+    assert_eq!(
+        token.target_service,
+        Service::ProxyDb.as_token_discriminant()
+    );
+    assert_eq!(token.gateway_asset_uuid, "");
+    assert_eq!(token.route_revision, 1);
+    SessionToken::verify_bytes(
+        &r.session_token,
+        &verifying,
+        token_now(),
+        &Verifier::Supervisor {
+            host: "db01.contoso.com".into(),
+            port: 5432,
+            target_service: Service::ProxyDb.as_token_discriminant(),
+            session_id: r.session_id.clone(),
+        },
+    )
+    .expect("the supervisor accepts it for that endpoint");
+    // Not for another endpoint, and not for another service.
+    for (host, port, service) in [
+        ("db02.contoso.com", 5432, Service::ProxyDb),
+        ("db01.contoso.com", 5433, Service::ProxyDb),
+        ("db01.contoso.com", 5432, Service::ProxySsh),
+    ] {
+        assert!(
+            SessionToken::verify_bytes(
+                &r.session_token,
+                &verifying,
+                token_now(),
+                &Verifier::Supervisor {
+                    host: host.into(),
+                    port,
+                    target_service: service.as_token_discriminant(),
+                    session_id: r.session_id.clone(),
+                },
+            )
+            .is_err(),
+            "{host}:{port} {service:?}"
+        );
+    }
+
+    // The session row: a SQL session of the engine, linked to both.
+    assert_eq!(
+        s.sessions().await,
+        vec![(
+            "postgres".to_string(),
+            "connecting".to_string(),
+            false,
+            true,
+            true
+        )]
+    );
+    // Nothing clear in the debug form.
+    let debug = format!("{r:?}");
+    assert!(!debug.contains("v1:c"));
+}
+
+/// Through a gateway the supervisor connects to the gateway, the SQL
+/// destination is carried apart, and the token names the gateway.
+#[tokio::test]
+async fn channel_through_a_gateway_is_authorized_for_the_gateway_endpoint() {
+    let pool = pool_sized(2);
+    let gateway_id = insert_gateway(&pool, gateway_config()).await;
+    let s = Scenario::in_pool(pool, RuleSpec::default(), Some(gateway_id)).await;
+    let (issuer, verifying) = key();
+    let (_, transport) = s.open_transport().await;
+    let r = s.authorize(&issuer, &transport).await.expect("authorized");
+
+    assert!(r.is_consistent());
+    assert_eq!(r.route_mode, DbRouteMode::SshTls);
+    let gateway = r.gateway.clone().expect("gateway access");
+    assert_eq!(gateway.username, "tunnel");
+    assert_eq!(gateway.auth_type, "password");
+    assert_eq!(gateway.password_ciphertext.as_deref(), Some("v1:c"));
+    assert_eq!(gateway.expected_host_key, HOST_KEY);
+    assert!(r.broker_host.ends_with(".contoso.com"));
+    assert_ne!(r.broker_host, r.sql_host, "the broker goes to the gateway");
+    assert_eq!(r.broker_port, 22);
+    assert_eq!(
+        (r.sql_host.as_str(), r.sql_port),
+        ("db01.contoso.com", 5432)
+    );
+
+    let token = SessionToken::from_bytes(&r.session_token).expect("token");
+    assert_eq!(token.gateway_asset_uuid, gateway.asset_uuid);
+    assert_eq!(token.host, r.broker_host);
+    SessionToken::verify_bytes(
+        &r.session_token,
+        &verifying,
+        token_now(),
+        &Verifier::Supervisor {
+            host: r.broker_host.clone(),
+            port: 22,
+            target_service: Service::ProxyDb.as_token_discriminant(),
+            session_id: r.session_id.clone(),
+        },
+    )
+    .expect("the supervisor accepts it for the gateway");
+    // The token does not open the SQL server directly.
+    assert!(
+        SessionToken::verify_bytes(
+            &r.session_token,
+            &verifying,
+            token_now(),
+            &Verifier::Supervisor {
+                host: r.sql_host.clone(),
+                port: r.sql_port,
+                target_service: Service::ProxyDb.as_token_discriminant(),
+                session_id: r.session_id.clone(),
+            },
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn attack_channel_on_an_unknown_or_closed_transport_is_rejected() {
+    let s = Scenario::new().await;
+    let (issuer, _) = key();
+    for bogus in ["", "not-a-uuid", &Uuid::new_v4().to_string()] {
+        assert!(s.authorize(&issuer, bogus).await.is_err(), "{bogus:?}");
+    }
+    let (_, transport) = s.open_transport().await;
+    s.sql(&format!(
+        "UPDATE db_transports SET closed_at = now(), close_cause = 'client' WHERE uuid = '{transport}'"
+    ))
+    .await;
+    assert_eq!(
+        s.authorize(&issuer, &transport).await.unwrap_err(),
+        "transport closed"
+    );
+    assert!(s.sessions().await.is_empty(), "no session row was written");
+}
+
+/// The window of the mandate bounds new transports, not the channels
+/// of an open one. A revocation ends both; a replacement does not.
+#[tokio::test]
+async fn channel_outlives_the_window_and_a_replacement_but_not_a_revocation() {
+    let s = Scenario::new().await;
+    let (issuer, _) = key();
+    let (mandate, transport) = s.open_transport().await;
+
+    // The window closed an hour ago.
+    s.sql(&format!(
+        "UPDATE db_mandates SET issued_at = now() - interval '2 hours', \
+         window_ends_at = now() - interval '1 hour' WHERE uuid = '{mandate}'"
+    ))
+    .await;
+    assert!(
+        s.authorize(&issuer, &transport).await.is_ok(),
+        "window closed"
+    );
+
+    // A newer mandate replaces the secret: the transport goes on.
+    let _ = s.issue().await;
+    assert!(s.authorize(&issuer, &transport).await.is_ok(), "replaced");
+
+    // An explicit revocation ends it.
+    let mut conn = s.pool.get().await.unwrap();
+    let revoked = handle_revoke(
+        &mut conn,
+        &mandate.to_string(),
+        &s.user_uuid.to_string(),
+        "owner",
+        Utc::now(),
+    )
+    .await;
+    drop(conn);
+    assert!(matches!(
+        revoked,
+        AccessResponse::DbMandateRevoked { revoked: true }
+    ));
+    assert_eq!(
+        s.authorize(&issuer, &transport).await.unwrap_err(),
+        "mandate revoked"
+    );
+}
+
+/// Rights, route and owner are read again for each channel: what was
+/// true when the transport opened is not enough.
+#[tokio::test]
+async fn attack_channel_after_rights_route_or_owner_changed_is_rejected() {
+    let (issuer, _) = key();
+
+    // The rule no longer names the engine.
+    let s = Scenario::new().await;
+    let (_, transport) = s.open_transport().await;
+    s.sql(&format!(
+        "UPDATE access_rules SET allowed_protocols = ARRAY['mysql'] WHERE id = {}",
+        s.rule_id
+    ))
+    .await;
+    assert_eq!(
+        s.authorize(&issuer, &transport).await.unwrap_err(),
+        "access rule no longer grants this engine"
+    );
+
+    // The route moved.
+    let s = Scenario::new().await;
+    let (_, transport) = s.open_transport().await;
+    s.sql(&format!(
+        "UPDATE assets SET db_route_revision = db_route_revision + 1 WHERE id = {}",
+        s.asset_id
+    ))
+    .await;
+    assert_eq!(
+        s.authorize(&issuer, &transport).await.unwrap_err(),
+        "route of the asset changed since the transport opened"
+    );
+
+    // The owner was disabled.
+    let s = Scenario::new().await;
+    let (_, transport) = s.open_transport().await;
+    s.sql(&format!(
+        "UPDATE users SET is_active = false WHERE id = {}",
+        s.user_id
+    ))
+    .await;
+    assert_eq!(
+        s.authorize(&issuer, &transport).await.unwrap_err(),
+        "owner inactive"
+    );
+
+    // The asset was deleted.
+    let s = Scenario::new().await;
+    let (_, transport) = s.open_transport().await;
+    s.sql(&format!(
+        "UPDATE assets SET is_deleted = true, deleted_at = NOW(), connection_config = '{{}}' WHERE id = {}",
+        s.asset_id
+    ))
+    .await;
+    assert_eq!(
+        s.authorize(&issuer, &transport).await.unwrap_err(),
+        "asset unavailable"
+    );
+    assert!(s.sessions().await.is_empty());
+}
+
+/// The gateway is read again too: a key that no longer matches, or a
+/// deleted gateway, ends the channels of an open transport.
+#[tokio::test]
+async fn attack_channel_through_a_gateway_that_stopped_being_usable_is_rejected() {
+    let (issuer, _) = key();
+    for change in [
+        "connection_config = connection_config || '{\"ssh_host_key_mismatch\": true}'::jsonb",
+        "connection_config = connection_config - 'ssh_host_key'",
+        "is_deleted = true, deleted_at = NOW(), connection_config = '{}'",
+    ] {
+        let pool = pool_sized(2);
+        let gateway_id = insert_gateway(&pool, gateway_config()).await;
+        let s = Scenario::in_pool(pool, RuleSpec::default(), Some(gateway_id)).await;
+        let (_, transport) = s.open_transport().await;
+        assert!(
+            s.authorize(&issuer, &transport).await.is_ok(),
+            "before: {change}"
+        );
+        s.sql(&format!(
+            "UPDATE assets SET {change} WHERE id = {gateway_id}"
+        ))
+        .await;
+        assert_eq!(
+            s.authorize(&issuer, &transport).await.unwrap_err(),
+            "route of the asset cannot be used",
+            "{change}"
+        );
+    }
+}
+
+/// A connection never outlives its transport: its deadline is the
+/// earlier of the rule's duration from now and the transport's own.
+#[tokio::test]
+async fn channel_deadline_is_bounded_by_the_rule_and_by_the_transport() {
+    let s = Scenario::with(
+        RuleSpec {
+            max_session_duration: Some(3600),
+            ..RuleSpec::default()
+        },
+        None,
+    )
+    .await;
+    let (issuer, _) = key();
+    let (hash, _) = s.issue().await;
+    let opened = Utc::now();
+    let transport = s
+        .resolve_at(hash, CLIENT_IP, opened, DEFAULT_MAX_TRANSPORTS)
+        .await
+        .expect("transport");
+    let transport_deadline = transport.transport_deadline.expect("deadline");
+    assert_eq!(
+        transport_deadline,
+        (opened + Duration::seconds(3600)).timestamp()
+    );
+
+    // A channel opened at once: one hour from now, which is the same.
+    let early = s
+        .authorize_at(
+            &issuer,
+            &transport.transport_id,
+            opened,
+            DEFAULT_MAX_CHANNELS,
+        )
+        .await
+        .expect("authorized");
+    assert_eq!(early.session_deadline, Some(transport_deadline));
+
+    // A channel opened 50 minutes later would run 60 more minutes by
+    // the rule: it stops with the transport, 10 minutes on.
+    let late = s
+        .authorize_at(
+            &issuer,
+            &transport.transport_id,
+            opened + Duration::minutes(50),
+            DEFAULT_MAX_CHANNELS,
+        )
+        .await
+        .expect("authorized");
+    assert_eq!(late.session_deadline, Some(transport_deadline));
+
+    // Past the deadline of the transport: nothing.
+    assert_eq!(
+        s.authorize_at(
+            &issuer,
+            &transport.transport_id,
+            opened + Duration::minutes(61),
+            DEFAULT_MAX_CHANNELS,
+        )
+        .await
+        .unwrap_err(),
+        "transport deadline past"
+    );
+}
+
+#[tokio::test]
+async fn attack_channel_beyond_the_quota_of_a_transport_is_rejected() {
+    let s = Scenario::new().await;
+    let (issuer, _) = key();
+    let (_, transport) = s.open_transport().await;
+    let now = Utc::now();
+    for _ in 0..2 {
+        assert!(s.authorize_at(&issuer, &transport, now, 2).await.is_ok());
+    }
+    assert_eq!(
+        s.authorize_at(&issuer, &transport, now, 2)
+            .await
+            .unwrap_err(),
+        "transport closed meanwhile, or channel quota reached"
+    );
+    assert_eq!(s.sessions().await.len(), 2);
+    // A connection that ended frees its place.
+    s.sql(&format!(
+        "UPDATE proxy_sessions SET status = 'disconnected', disconnected_at = now() \
+         WHERE id = (SELECT min(id) FROM proxy_sessions WHERE user_id = {})",
+        s.user_id
+    ))
+    .await;
+    assert!(s.authorize_at(&issuer, &transport, now, 2).await.is_ok());
+    // And the quota of one transport is not the quota of another.
+    let (hash, _) = s.issue().await;
+    let other = s.resolve(hash).await.expect("second transport");
+    assert!(
+        s.authorize_at(&issuer, &other.transport_id, now, 2)
+            .await
+            .is_ok()
+    );
+}
+
+/// Eight channels asked at once on one transport against a quota of
+/// three: exactly three session rows exist afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_concurrent_channels_never_exceed_the_quota() {
+    let pool = pool_sized(10);
+    let s = Scenario::in_pool(pool.clone(), RuleSpec::default(), None).await;
+    let (_, transport) = s.open_transport().await;
+    let issuer = std::sync::Arc::new(TokenIssuerKey::generate().expect("random"));
+    let now = Utc::now();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let pool = pool.clone();
+        let issuer = issuer.clone();
+        let transport = transport.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut conn = pool.get().await.unwrap();
+            authorize_channel(&mut conn, &issuer, &transport, now, 3)
+                .await
+                .is_ok()
+        }));
+    }
+    let mut accepted = 0;
+    for task in tasks {
+        if task.await.unwrap() {
+            accepted += 1;
+        }
+    }
+    assert_eq!(accepted, 3, "the quota decides, not the timing");
+    assert_eq!(s.sessions().await.len(), 3);
+}
+
+/// Each authorized channel has its own session and its own token.
+#[tokio::test]
+async fn each_channel_has_its_own_session_and_token() {
+    let s = Scenario::new().await;
+    let (issuer, _) = key();
+    let (_, transport) = s.open_transport().await;
+    let a = s.authorize(&issuer, &transport).await.expect("a");
+    let b = s.authorize(&issuer, &transport).await.expect("b");
+    assert_ne!(a.session_id, b.session_id);
+    assert_ne!(a.session_token, b.session_token);
+    assert_eq!(a.transport_id, b.transport_id);
 }

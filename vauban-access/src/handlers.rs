@@ -347,10 +347,17 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
                 AccessResponse::DbTransportRefused
             }
         },
-        // A channel needs a session token whose target service is the
-        // SQL proxy, which does not exist yet: refused, with the answer
-        // that carries no reason.
-        AccessRequest::AuthorizeDbChannel { .. } => AccessResponse::DbChannelRefused,
+        // `AuthorizeDbChannel` needs the token key: the main loop
+        // routes it to `db_mandate::handle_authorize_channel`. Reaching
+        // this arm is a routing bug; it answers the refusal that
+        // carries no reason.
+        AccessRequest::AuthorizeDbChannel { .. } => {
+            warn!(
+                "AuthorizeDbChannel reached handle_access_request dispatch; \
+                 routing bug in vauban-access main loop. Fail-closed refusal."
+            );
+            AccessResponse::DbChannelRefused
+        }
         AccessRequest::RevokeDbMandate {
             mandate_uuid,
             revoked_by_uuid,
