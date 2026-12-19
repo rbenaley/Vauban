@@ -101,6 +101,22 @@ fn is_sftp_proxy_verb(req: &AccessRequest) -> bool {
     )
 }
 
+/// Verbs of the SQL listener that only its proxy may send: it resolves
+/// the secret a client presented, authorizes each channel and reads
+/// the address list. vauban-web issues and revokes mandates; it never
+/// resolves one and never obtains a destination or a credential.
+///
+/// The SQL proxy is not a peer of vauban-access yet: until it is, no
+/// peer may send these verbs.
+fn is_db_proxy_verb(req: &AccessRequest) -> bool {
+    matches!(
+        req,
+        AccessRequest::ResolveDbTransport { .. }
+            | AccessRequest::AuthorizeDbChannel { .. }
+            | AccessRequest::ListDbMandateAddresses
+    )
+}
+
 /// The authorization decision for a `(peer, message)` couple.
 #[must_use]
 pub fn is_authorized(peer: AccessPeer, msg: &Message) -> bool {
@@ -109,7 +125,7 @@ pub fn is_authorized(peer: AccessPeer, msg: &Message) -> bool {
 
         (AccessPeer::Web, Message::RbacCheck { .. }) => true,
         (AccessPeer::Web, Message::AccessRequest { request, .. }) => {
-            !is_mcp_pep_verb(request) && !is_sftp_proxy_verb(request)
+            !is_mcp_pep_verb(request) && !is_sftp_proxy_verb(request) && !is_db_proxy_verb(request)
         }
 
         (AccessPeer::ProxySsh, Message::AccessRequest { request, .. }) => {
@@ -174,6 +190,11 @@ pub fn denied_response(msg: &Message) -> Option<Message> {
                 AccessRequest::ResolveSftpMandate { .. } => AccessResponse::SftpMandateRefused,
                 AccessRequest::IssueSftpMandate { .. } => AccessResponse::SftpMandateDenied {
                     reason: shared::messages::SftpMandateDenial::Internal,
+                },
+                AccessRequest::ResolveDbTransport { .. } => AccessResponse::DbTransportRefused,
+                AccessRequest::AuthorizeDbChannel { .. } => AccessResponse::DbChannelRefused,
+                AccessRequest::IssueDbMandate { .. } => AccessResponse::DbMandateDenied {
+                    reason: shared::messages::DbMandateDenial::Internal,
                 },
                 _ => AccessResponse::Error(REASON.to_string()),
             };
@@ -443,6 +464,125 @@ mod tests {
         AccessPeer::ProxyMcp,
         AccessPeer::Auth,
     ];
+
+    // ------------------------------------------------------------------
+    // SQL mandates
+    // ------------------------------------------------------------------
+
+    fn db_issue() -> Message {
+        req(AccessRequest::IssueDbMandate {
+            user_uuid: "u".into(),
+            asset_uuid: "a".into(),
+            secret_hash: [0; 32],
+            secret_prefix: "vbd_0000".into(),
+            client_ip: "192.0.2.10".into(),
+        })
+    }
+    fn db_resolve() -> Message {
+        req(AccessRequest::ResolveDbTransport {
+            secret_hash: [0; 32],
+            peer_ip: "192.0.2.10".into(),
+        })
+    }
+    fn db_channel() -> Message {
+        req(AccessRequest::AuthorizeDbChannel {
+            transport_id: "t".into(),
+        })
+    }
+    fn db_revoke() -> Message {
+        req(AccessRequest::RevokeDbMandate {
+            mandate_uuid: "m".into(),
+            revoked_by_uuid: "u".into(),
+            reason: "owner".into(),
+        })
+    }
+    fn db_list() -> Message {
+        req(AccessRequest::ListDbMandateAddresses)
+    }
+
+    /// Web issues and revokes. The verbs of the SQL proxy have no
+    /// authorized peer until that proxy is one.
+    #[test]
+    fn db_verbs_are_for_web_or_for_no_one_yet() {
+        for peer in ALL_PEERS {
+            for (msg, name) in [
+                (db_issue(), "IssueDbMandate"),
+                (db_revoke(), "RevokeDbMandate"),
+            ] {
+                assert_eq!(
+                    is_authorized(peer, &msg),
+                    peer == AccessPeer::Web,
+                    "{name} from {}",
+                    peer.as_str()
+                );
+            }
+            for (msg, name) in [
+                (db_resolve(), "ResolveDbTransport"),
+                (db_channel(), "AuthorizeDbChannel"),
+                (db_list(), "ListDbMandateAddresses"),
+            ] {
+                assert!(!is_authorized(peer, &msg), "{name} from {}", peer.as_str());
+            }
+        }
+    }
+
+    /// vauban-web must not be able to turn a secret hash into a
+    /// transport, nor a transport into a destination, credentials and
+    /// a session token.
+    #[test]
+    fn attack_db_resolution_from_web_channel_is_rejected() {
+        for msg in [db_resolve(), db_channel(), db_list()] {
+            assert!(!is_authorized(AccessPeer::Web, &msg));
+        }
+        // The refusals are typed and carry no reason.
+        match denied_response(&db_resolve()) {
+            Some(Message::AccessResponse { response, .. }) => {
+                assert!(matches!(response, AccessResponse::DbTransportRefused));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match denied_response(&db_channel()) {
+            Some(Message::AccessResponse { response, .. }) => {
+                assert!(matches!(response, AccessResponse::DbChannelRefused));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// No proxy can issue a SQL mandate for itself, nor revoke one;
+    /// and the SSH proxy, which resolves SFTP secrets, resolves no SQL
+    /// secret.
+    #[test]
+    fn attack_db_issue_from_proxy_channel_is_rejected() {
+        for peer in [
+            AccessPeer::ProxySsh,
+            AccessPeer::ProxyRdp,
+            AccessPeer::ProxyIacs,
+            AccessPeer::ProxyMcp,
+            AccessPeer::Auth,
+        ] {
+            for msg in [
+                db_issue(),
+                db_revoke(),
+                db_resolve(),
+                db_channel(),
+                db_list(),
+            ] {
+                assert!(!is_authorized(peer, &msg), "{}", peer.as_str());
+            }
+        }
+        match denied_response(&db_issue()) {
+            Some(Message::AccessResponse { response, .. }) => {
+                assert!(matches!(
+                    response,
+                    AccessResponse::DbMandateDenied {
+                        reason: shared::messages::DbMandateDenial::Internal
+                    }
+                ));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     /// Exactly one peer per verb: web issues and revokes, the SSH proxy
     /// resolves and lists. Every other couple is refused.

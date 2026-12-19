@@ -304,6 +304,21 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             crate::sftp_mandate::handle_list_addresses(&mut conn, Utc::now()).await
         }
 
+        // SQL mandates. The listener is not served yet: each request
+        // gets its typed refusal, and nothing is read or written. The
+        // peer check has already refused the verbs of the SQL proxy.
+        AccessRequest::IssueDbMandate { .. } => AccessResponse::DbMandateDenied {
+            reason: shared::messages::DbMandateDenial::Internal,
+        },
+        AccessRequest::ResolveDbTransport { .. } => AccessResponse::DbTransportRefused,
+        AccessRequest::AuthorizeDbChannel { .. } => AccessResponse::DbChannelRefused,
+        AccessRequest::RevokeDbMandate { .. } => {
+            AccessResponse::DbMandateRevoked { revoked: false }
+        }
+        AccessRequest::ListDbMandateAddresses => AccessResponse::DbMandateAddresses {
+            entries: Vec::new(),
+        },
+
         AccessRequest::CheckApprovalEligibility {
             actor_user_uuid,
             session_uuid,
