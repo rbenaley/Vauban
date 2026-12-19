@@ -32,6 +32,7 @@ use vauban_proxy_db::broker::Broker;
 use vauban_proxy_db::engine::Engines;
 use vauban_proxy_db::ipc::AsyncIpcChannel;
 use vauban_proxy_db::listener::{Backend, Listener, Settings};
+use vauban_proxy_db::mysql::MysqlEngine;
 use vauban_proxy_db::postgres::PostgresEngine;
 use vauban_proxy_db::route::{NoVault, ProxyGate, Routes, Secrets};
 use vauban_proxy_db::vault::VaultClient;
@@ -372,12 +373,16 @@ async fn run_service() -> Result<()> {
         secrets,
         ca_bundle,
     ));
-    // The adapters of the engines. MySQL and MariaDB have none yet:
-    // a channel for them is refused.
-    let engines = Engines::new().with(
-        shared::db_mandate::Engine::Postgres,
-        Arc::new(PostgresEngine::default()),
-    );
+    // The adapters of the engines. MariaDB assets are MySQL assets.
+    let engines = Engines::new()
+        .with(
+            shared::db_mandate::Engine::Postgres,
+            Arc::new(PostgresEngine::default()),
+        )
+        .with(
+            shared::db_mandate::Engine::Mysql,
+            Arc::new(MysqlEngine::default()),
+        );
     let listener = Listener::with_sql(
         backend,
         host_key,

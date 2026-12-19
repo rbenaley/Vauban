@@ -757,3 +757,298 @@ pub async fn relay(
         bytes_to_client: relay.to_client,
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::postgres::tracker::tests::Collect;
+    use tokio::io::DuplexStream;
+
+    struct Bench {
+        client: DuplexStream,
+        engine: DuplexStream,
+        sink: Arc<Collect>,
+        ids: Arc<ConnectionIds>,
+        relay: tokio::task::JoinHandle<Relayed>,
+    }
+
+    fn bench() -> Bench {
+        let (client, client_side) = tokio::io::duplex(1 << 20);
+        let (engine, engine_side) = tokio::io::duplex(1 << 20);
+        let sink = Arc::new(Collect::default());
+        let ids = ConnectionIds::new();
+        let relay = tokio::spawn(relay(
+            Box::new(client_side),
+            Box::new(engine_side),
+            sink.clone(),
+            Owner {
+                ids: Arc::clone(&ids),
+                user_uuid: "u-alice".into(),
+                asset_uuid: "a-sql".into(),
+            },
+            false,
+        ));
+        Bench {
+            client,
+            engine,
+            sink,
+            ids,
+            relay,
+        }
+    }
+
+    async fn send(stream: &mut DuplexStream, seq: u8, payload: &[u8]) {
+        wire::write_packet(stream, seq, payload).await.unwrap();
+    }
+
+    async fn recv(stream: &mut DuplexStream) -> (u8, Vec<u8>) {
+        wire::read_packet(stream).await.unwrap()
+    }
+
+    fn query(sql: &str) -> Vec<u8> {
+        let mut payload = vec![com::QUERY];
+        payload.extend_from_slice(sql.as_bytes());
+        payload
+    }
+
+    fn ok(status: u16) -> Vec<u8> {
+        wire::ok_packet(status)
+    }
+
+    fn eof(status: u16) -> Vec<u8> {
+        let mut out = vec![0xFE, 0, 0];
+        out.extend_from_slice(&status.to_le_bytes());
+        out
+    }
+
+    /// A query and its result set go through, and the statement is
+    /// reported once, masked, with its rows.
+    #[tokio::test]
+    async fn a_result_set_is_followed_to_its_end() {
+        let mut b = bench();
+        send(&mut b.client, 0, &query("SELECT name FROM t WHERE id = 7")).await;
+        assert_eq!(
+            recv(&mut b.engine).await.1,
+            query("SELECT name FROM t WHERE id = 7")
+        );
+        // One column, its definition, the marker, two rows, the end.
+        send(&mut b.engine, 1, &[1]).await;
+        send(&mut b.engine, 2, b"\x03def").await;
+        send(&mut b.engine, 3, &eof(status::AUTOCOMMIT)).await;
+        send(&mut b.engine, 4, b"\x03ada").await;
+        send(&mut b.engine, 5, b"\x05grace").await;
+        send(&mut b.engine, 6, &eof(status::AUTOCOMMIT)).await;
+        for seq in 1..=6 {
+            assert_eq!(recv(&mut b.client).await.0, seq);
+        }
+        send(&mut b.client, 0, &[com::QUIT]).await;
+        let relayed = b.relay.await.unwrap();
+        assert_eq!(relayed.end, DbSessionEnd::ClientClosed);
+        assert!(relayed.bytes_to_engine > 0 && relayed.bytes_to_client > 0);
+        let events = b.sink.take();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].sql,
+            Some(Ok("SELECT name FROM t WHERE id = ?".to_string()))
+        );
+        assert_eq!(events[0].rows, Some(2));
+        assert_eq!(events[0].status, Status::Ok);
+    }
+
+    /// The status flags say when a transaction began and ended; how
+    /// it ended is read from the statement that ended it, and is
+    /// unknown when that statement is neither.
+    #[tokio::test]
+    async fn transactions_follow_the_status_flags() {
+        let mut b = bench();
+        let in_tx = status::IN_TRANS;
+        for (sql, after) in [
+            ("BEGIN", in_tx),
+            ("UPDATE t SET a = 1", in_tx),
+            ("COMMIT", 0),
+            ("START TRANSACTION", in_tx),
+            ("ROLLBACK TO sp", in_tx),
+            ("rollback;", 0),
+            ("BEGIN", in_tx),
+            ("CREATE TABLE x (a int)", 0),
+            ("BEGIN", in_tx),
+        ] {
+            send(&mut b.client, 0, &query(sql)).await;
+            recv(&mut b.engine).await;
+            send(&mut b.engine, 1, &ok(after)).await;
+            recv(&mut b.client).await;
+        }
+        // The client vanishes with a transaction open.
+        drop(b.client);
+        b.relay.await.unwrap();
+        let changes: Vec<TxChange> = b.sink.take_tx().iter().map(|t| t.change).collect();
+        assert_eq!(
+            changes,
+            vec![
+                TxChange::Begin,
+                TxChange::Commit,
+                TxChange::Begin,
+                TxChange::Rollback,
+                TxChange::Begin,
+                // Ended by a statement that commits implicitly.
+                TxChange::Unknown,
+                TxChange::Begin,
+                // Cut: not guessed.
+                TxChange::Unknown,
+            ]
+        );
+    }
+
+    /// A request of the engine for a local file is never served: the
+    /// connection ends.
+    #[tokio::test]
+    async fn attack_engine_asking_for_a_local_file_ends_the_connection() {
+        let mut b = bench();
+        send(
+            &mut b.client,
+            0,
+            &query("LOAD DATA LOCAL INFILE 'x' INTO TABLE t"),
+        )
+        .await;
+        recv(&mut b.engine).await;
+        send(&mut b.engine, 1, b"\xfb/etc/passwd").await;
+        assert_eq!(b.relay.await.unwrap().end, DbSessionEnd::Internal);
+    }
+
+    /// A command that is not served is answered by the proxy; nothing
+    /// of it reaches the engine, whatever its length.
+    #[tokio::test]
+    async fn attack_unserved_command_reaches_no_engine() {
+        let mut b = bench();
+        for command in [0x11u8, 0x12, 0x0C, 0x08, 0x00, 0x1E, 0xFA, 0xFF] {
+            let mut payload = vec![command];
+            payload.extend_from_slice(&[b'x'; 300]);
+            send(&mut b.client, 0, &payload).await;
+            let (seq, answer) = recv(&mut b.client).await;
+            assert_eq!(seq, 1);
+            assert_eq!(
+                wire::err_codes(&answer).map(|c| c.0),
+                Some(1047),
+                "{command:#x}"
+            );
+        }
+        // The engine saw nothing; the next query is the first thing
+        // it reads.
+        send(&mut b.client, 0, &query("SELECT 1")).await;
+        assert_eq!(recv(&mut b.engine).await.1, query("SELECT 1"));
+        assert!(b.sink.take().is_empty());
+    }
+
+    /// `KILL` with a literal identifier: rewritten for an identifier
+    /// of this user, answered by the proxy for any other.
+    #[tokio::test]
+    async fn kill_is_rewritten_for_its_owner_and_answered_for_others() {
+        let mut b = bench();
+        let mine = b.ids.register("u-alice", "a-sql", 4242).unwrap();
+        let theirs = b.ids.register("u-bob", "a-sql", 77).unwrap();
+
+        send(
+            &mut b.client,
+            0,
+            &query(&format!("kill query {};", mine.id)),
+        )
+        .await;
+        assert_eq!(recv(&mut b.engine).await.1, query("KILL QUERY 4242"));
+        send(&mut b.engine, 1, &ok(0)).await;
+        assert_eq!(recv(&mut b.client).await.1[0], 0x00);
+
+        for foreign in [
+            theirs.id.to_string(),
+            "4242".into(),
+            "77".into(),
+            "1".into(),
+        ] {
+            send(&mut b.client, 0, &query(&format!("KILL {foreign}"))).await;
+            let (_, answer) = recv(&mut b.client).await;
+            assert_eq!(
+                wire::err_codes(&answer).map(|c| c.0),
+                Some(1094),
+                "{foreign}"
+            );
+        }
+        // Nothing of those reached the engine.
+        send(&mut b.client, 0, &query("SELECT 1")).await;
+        assert_eq!(recv(&mut b.engine).await.1, query("SELECT 1"));
+
+        let events = b.sink.take();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].sql, Some(Ok("KILL QUERY ?".to_string())));
+        assert!(events[1..].iter().all(|e| e.status == Status::Error));
+        // No identifier in what is reported.
+        assert!(!format!("{events:?}").contains("4242"));
+    }
+
+    /// A prepare names its statement; its execution and its close
+    /// name it too. A close has no answer.
+    #[tokio::test]
+    async fn prepared_statements_are_named_at_each_step() {
+        let mut b = bench();
+        let mut prepare = vec![com::STMT_PREPARE];
+        prepare.extend_from_slice(b"SELECT a FROM t WHERE id = ?");
+        send(&mut b.client, 0, &prepare).await;
+        recv(&mut b.engine).await;
+        // Statement 9, one column, one parameter.
+        send(&mut b.engine, 1, &[0, 9, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]).await;
+        send(&mut b.engine, 2, b"\x03def").await;
+        send(&mut b.engine, 3, &eof(0)).await;
+        send(&mut b.engine, 4, b"\x03def").await;
+        send(&mut b.engine, 5, &eof(0)).await;
+        for _ in 0..5 {
+            recv(&mut b.client).await;
+        }
+        let mut execute = vec![com::STMT_EXECUTE, 9, 0, 0, 0, 0, 1, 0, 0, 0];
+        execute.extend_from_slice(b"\x00\x01\x08\x00S3CR3T!!");
+        send(&mut b.client, 0, &execute).await;
+        recv(&mut b.engine).await;
+        send(&mut b.engine, 1, &ok(0)).await;
+        recv(&mut b.client).await;
+        send(&mut b.client, 0, &[com::STMT_CLOSE, 9, 0, 0, 0]).await;
+        recv(&mut b.engine).await;
+        // No answer to a close: the next command follows at once.
+        send(&mut b.client, 0, &[com::PING]).await;
+        recv(&mut b.engine).await;
+        send(&mut b.engine, 1, &ok(0)).await;
+        recv(&mut b.client).await;
+
+        let events = b.sink.take();
+        let kinds: Vec<Kind> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![Kind::Prepare, Kind::Execute, Kind::Close]);
+        assert!(events.iter().all(|e| e.statement.as_deref() == Some("9")));
+        assert_eq!(
+            events[0].sql,
+            Some(Ok("SELECT a FROM t WHERE id = ?".to_string()))
+        );
+        assert!(!format!("{events:?}").contains("S3CR3T"));
+    }
+
+    #[tokio::test]
+    async fn the_side_that_closes_names_the_end() {
+        let b = bench();
+        drop(b.engine);
+        assert_eq!(b.relay.await.unwrap().end, DbSessionEnd::EngineClosed);
+        let b = bench();
+        drop(b.client);
+        assert_eq!(b.relay.await.unwrap().end, DbSessionEnd::ClientClosed);
+        // A command out of sequence is not a command.
+        let mut b = bench();
+        send(&mut b.client, 3, &query("SELECT 1")).await;
+        assert_eq!(b.relay.await.unwrap().end, DbSessionEnd::ClientClosed);
+    }
+
+    #[test]
+    fn the_served_commands_are_a_closed_list() {
+        let served: Vec<u8> = (0u8..=255).filter(|c| shape_of(*c).is_some()).collect();
+        assert_eq!(
+            served,
+            vec![
+                0x01, 0x02, 0x03, 0x04, 0x09, 0x0E, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1F
+            ]
+        );
+    }
+}

@@ -29,6 +29,10 @@ pub const SERVER_NAME: &str = "db01.contoso.com";
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
+/// One data directory is created at a time: the tools that do it are
+/// not written to run side by side.
+static INIT: Mutex<()> = Mutex::new(());
+
 /// Which engine a cluster runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavor {
@@ -144,22 +148,34 @@ impl Cluster {
         std::fs::write(dir.join("server.crt"), leaf.pem()).unwrap();
         std::fs::write(dir.join("server.key"), leaf_key.serialize_pem()).unwrap();
 
-        let init = match flavor {
-            Flavor::Mysql => Command::new(bindir.join("mysqld"))
-                .args(["--no-defaults", "--initialize-insecure"])
-                .arg(format!("--datadir={}", data.display()))
-                .output(),
-            Flavor::Mariadb => Command::new(bindir.join("mariadb-install-db"))
-                .args(["--no-defaults", "--auth-root-authentication-method=normal"])
-                .arg(format!("--datadir={}", data.display()))
-                .output(),
+        // A temporary directory of its own: the engines put work
+        // files there, under names that are not unique across
+        // processes.
+        let tmp = dir.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let init = {
+            let _one_at_a_time = INIT.lock().unwrap_or_else(|e| e.into_inner());
+            match flavor {
+                Flavor::Mysql => Command::new(bindir.join("mysqld"))
+                    .args(["--no-defaults", "--initialize-insecure"])
+                    .arg(format!("--datadir={}", data.display()))
+                    .arg(format!("--tmpdir={}", tmp.display()))
+                    .env("TMPDIR", &tmp)
+                    .output(),
+                Flavor::Mariadb => Command::new(bindir.join("mariadb-install-db"))
+                    .args(["--no-defaults", "--auth-root-authentication-method=normal"])
+                    .arg(format!("--datadir={}", data.display()))
+                    .arg(format!("--tmpdir={}", tmp.display()))
+                    .env("TMPDIR", &tmp)
+                    .output(),
+            }
+            .unwrap()
+        };
+        if !init.status.success() {
+            // Nothing is left behind by a start that failed.
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("{flavor:?} init: {}", String::from_utf8_lossy(&init.stderr));
         }
-        .unwrap();
-        assert!(
-            init.status.success(),
-            "{flavor:?} init: {}",
-            String::from_utf8_lossy(&init.stderr)
-        );
 
         let mut command = Command::new(bindir.join(flavor.server()));
         command
@@ -174,6 +190,8 @@ impl Cluster {
             .arg(format!("--ssl-cert={}", dir.join("server.crt").display()))
             .arg(format!("--ssl-key={}", dir.join("server.key").display()))
             .arg("--max-allowed-packet=64M")
+            .arg(format!("--tmpdir={}", tmp.display()))
+            .env("TMPDIR", &tmp)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
