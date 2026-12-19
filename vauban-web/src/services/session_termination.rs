@@ -239,7 +239,6 @@ pub async fn terminate_live_session(
                     state,
                     decision_id,
                     &session_uuid_str,
-                    None,
                     shown,
                     "terminate_live_session",
                 )

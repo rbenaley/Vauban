@@ -409,6 +409,26 @@ pub async fn connect_mcp(
 mod tests {
     use super::*;
 
+    /// The operator reads the cause itself, never the error's wrapper.
+    #[test]
+    fn operator_messages_show_the_cause_not_the_wrapper() {
+        for err in [
+            AppError::Validation("cause".into()),
+            AppError::Authorization("cause".into()),
+            AppError::NotFound("cause".into()),
+            AppError::Auth("cause".into()),
+            AppError::Conflict("cause".into()),
+            AppError::NotImplemented("cause".into()),
+            AppError::Config("cause".into()),
+            AppError::Ipc("cause".into()),
+            AppError::Internal(anyhow::anyhow!("cause")),
+        ] {
+            assert_eq!(operator_message(&err), "cause", "{err:?}");
+        }
+        let other = AppError::AuthRedirect;
+        assert_eq!(operator_message(&other), other.to_string());
+    }
+
     #[test]
     fn htmx_toast_error_emits_show_toast_trigger() {
         let resp = htmx_toast_error(r#"Connection to 127.0.0.1:19001 failed: "refused""#);

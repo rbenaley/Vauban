@@ -1111,6 +1111,33 @@ pub async fn delete_mcp_access_rule_web(
 mod tests {
     use super::*;
 
+    /// A blank tool name in the posted modes is ignored; the "All assets"
+    /// group is listed first, the others by name.
+    #[test]
+    fn blank_tool_names_are_ignored_and_the_virtual_group_comes_first() {
+        let (allow, hitl, plan) = columns_from_modes(&[
+            ("  ".into(), "allow".into()),
+            ("echo".into(), "allow".into()),
+        ]);
+        assert_eq!(allow, Some(vec!["echo".to_string()]));
+        assert_eq!((hitl, plan), (None, None));
+
+        let option = |id: i32, name: &str, kind: &str| IpcGroupOption {
+            id,
+            name: name.into(),
+            uuid: String::new(),
+            kind: kind.into(),
+        };
+        let groups = map_groups(vec![
+            option(2, "zeta", "static"),
+            option(1, "All assets", ASSET_GROUP_KIND_ALL),
+            option(3, "Alpha", "static"),
+        ]);
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["All assets", "Alpha", "zeta"]);
+        assert!(groups[0].is_virtual);
+    }
+
     #[test]
     fn access_rule_data_json_defaults_mcp_drift_iam() {
         let json = r#"{

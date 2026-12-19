@@ -99,11 +99,8 @@ pub fn clamp_ttl_capped(
         .unwrap_or(appliance)
         .clamp(MCP_SESSION_TTL_FLOOR_SECS, appliance);
     if let Some(cap) = rule_cap_secs.filter(|c| *c > 0) {
-        let cap = i64::from(cap);
-        ttl = ttl.min(cap);
-        if ttl < 1 {
-            ttl = 1;
-        }
+        // `ttl` is at least the floor and `cap` at least 1: never below 1.
+        ttl = ttl.min(i64::from(cap));
     }
     ttl
 }

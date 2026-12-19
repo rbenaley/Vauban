@@ -378,20 +378,11 @@ pub async fn emit_mcp_access_decision(
     state: &AppState,
     decision_id: &str,
     session_uuid: &str,
-    user_uuid: Option<&str>,
     reason: &str,
     actor: &str,
 ) {
-    emit_mcp_access_decision_with_group(
-        state,
-        decision_id,
-        session_uuid,
-        user_uuid,
-        reason,
-        actor,
-        None,
-    )
-    .await;
+    emit_mcp_access_decision_with_group(state, decision_id, session_uuid, reason, actor, None)
+        .await;
 }
 
 /// Like [`emit_mcp_access_decision`], optionally recording the source group.
@@ -399,7 +390,6 @@ pub async fn emit_mcp_access_decision_with_group(
     state: &AppState,
     decision_id: &str,
     session_uuid: &str,
-    user_uuid: Option<&str>,
     reason: &str,
     actor: &str,
     source_group_id: Option<i32>,
@@ -412,11 +402,8 @@ pub async fn emit_mcp_access_decision_with_group(
         "source_group_id": source_group_id,
     })
     .to_string();
-    let mut event = AuditEvent::new(AuditEventType::McpAccessDecision, details)
+    let event = AuditEvent::new(AuditEventType::McpAccessDecision, details)
         .session(session_uuid.to_string());
-    if let Some(uid) = user_uuid {
-        event = event.user(uid.to_string());
-    }
     if let Err(e) = emit_audit_critical(state, event).await {
         tracing::warn!(
             decision_id,
@@ -626,6 +613,32 @@ mod tests {
             Vec::<i32>::new()
         );
         assert!(stamped_group_ids(None, None).is_empty());
+    }
+
+    /// The automatic cuts of the access and MCP rechecks each read as a
+    /// sentence on the contestation page; an unknown code reads as a
+    /// neutral sentence, never as the code. Actors other than the known
+    /// systems are named by kind, and a free-form actor is shown as is.
+    #[test]
+    fn every_recheck_reason_and_actor_kind_has_an_operator_label() {
+        assert_eq!(
+            reason_label("approval_now_required"),
+            "Approval is now required mid-session"
+        );
+        assert_eq!(
+            reason_label("mfa_now_required"),
+            "MFA is now required mid-session"
+        );
+        assert!(reason_label("mcp_proxy_restart").contains("MCP proxy restarted"));
+        assert_eq!(
+            reason_label("policy_update_failed"),
+            "Policy update did not reach the MCP proxy"
+        );
+        assert_eq!(reason_label("some_new_code"), "Session access ended");
+        assert_eq!(actor_label(ACTOR_MCP_PROXY_RESTART), "MCP proxy restart");
+        assert_eq!(actor_label("user:42"), "Named user action");
+        assert_eq!(actor_label("system:cleanup"), "System");
+        assert_eq!(actor_label("operator console"), "operator console");
     }
 
     #[test]
