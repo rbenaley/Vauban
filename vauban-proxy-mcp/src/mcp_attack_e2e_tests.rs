@@ -2593,3 +2593,45 @@ async fn attack_a_refusal_that_fills_the_recording_ends_the_visit_at_the_next_re
     assert!(e.state.lock_inner().sessions[&e.sid].terminated);
     assert_eq!(e.up.tool_calls(), 0);
 }
+
+// ---- M1: terminal controls replay as text ---------------------------------
+
+/// An agent sends, and the server echoes back, a text carrying an 8-bit
+/// CSI, DEL, an OSC and an ESC sequence: the JSONL keeps the exact text
+/// (secrets still masked), and the cast a reviewer replays shows the
+/// controls as text (`\u009b`), holding no raw control a player would obey.
+#[tokio::test]
+async fn attack_terminal_controls_in_a_call_replay_as_text() {
+    let e = E2e::start(Mode::default()).await;
+    let msg = "\u{9b}2J\u{9b}31mfake prompt$ \u{7f}\u{9d}0;t\u{7}\u{1b}[8m PGPASSWORD=Pw-M1-77";
+    let (_, out) = e.call("echo", json!({ "msg": msg })).await;
+    assert!(out.get("result").is_some(), "{out}");
+    let masked = msg.replace("Pw-M1-77", "***");
+    let ev = e.tool_events();
+    assert_eq!(ev[0]["args"]["msg"], masked.as_str(), "the JSONL is exact");
+    assert!(
+        ev[1]["response"].to_string().contains('\u{9b}'),
+        "{}",
+        ev[1]
+    );
+    let cast = std::fs::read(e.dir.join(crate::mcp_recording::compute_cast_relative_path(
+        &e.sid,
+        e.open_unix,
+    )))
+    .unwrap();
+    let payloads = crate::mcp_recording::extract_payloads_from_cast(&cast).unwrap();
+    assert!(
+        payloads
+            .iter()
+            .filter(|p| p.contains("\\u009b2J\\u009b31mfake prompt$ \\u007f\\u009d0;t"))
+            .count()
+            >= 2,
+        "the call and its answer show the controls as text"
+    );
+    for p in &payloads {
+        assert!(!p.chars().any(char::is_control), "{p:?}");
+    }
+    let all = crate::mcp_fix_e2e_tests::all_recording_text(&e.dir);
+    assert!(!all.contains("Pw-M1-77"), "the secret stays masked");
+    crate::mcp_fix_e2e_tests::assert_cast_mirrors_jsonl(&e);
+}

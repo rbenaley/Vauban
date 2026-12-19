@@ -297,6 +297,20 @@ async fn redaction_mask_and_refused_digest_are_frozen() {
     );
 }
 
+/// The cast line a player reads for an event carrying DEL and C1 controls:
+/// each is the six characters `\u009b` in the payload text (JSON-escaped
+/// as `\\u009b` on disk), so a player shows it; C0 stays a JSON escape.
+#[test]
+fn cast_frame_shows_terminal_controls_as_text() {
+    let line =
+        crate::mcp_recording::cast_frame_line(0.5, "{\"m\":\"\u{9b}2J\u{7f}\u{85}\\u001b\"}")
+            .unwrap();
+    assert_eq!(
+        line,
+        "[0.500000,\"o\",\"{\\\"m\\\":\\\"\\\\u009b2J\\\\u007f\\\\u0085\\\\u001b\\\"}\"]\n"
+    );
+}
+
 /// What an agent reads when its visit's recording reached the cap, the
 /// reason web stores, and the fields the end line, `meta.json` and the
 /// WORM seal carry for auditors.

@@ -223,14 +223,19 @@ proptest! {
     }
 }
 
-/// Every event string survives the JSONL and the cast mirror byte for byte,
-/// newlines and control characters included: one event, one line.
+/// Every event string survives the JSONL byte for byte and the cast mirror
+/// in its visible form, newlines and control characters included: one
+/// event, one line, and no cast payload holds a raw control a player could
+/// obey (DEL and C1 included).
 #[test]
 fn prop_recording_lines_survive_any_text() {
     let rt = runtime();
     runner(48)
         .run(
-            &prop::collection::vec("[\\x00-\\x1f\\n\\r\"\\\\a-z\u{2028}\u{1F642}]{0,24}", 1..8),
+            &prop::collection::vec(
+                "[\\x00-\\x1f\\n\\r\"\\\\a-z\u{7f}-\u{9f}\u{2028}\u{1F642}]{0,24}",
+                1..8,
+            ),
             |texts| {
                 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -261,6 +266,9 @@ fn prop_recording_lines_survive_any_text() {
                     prop_assert_eq!(&v["text"], &json!(t));
                 }
                 prop_assert!(crate::mcp_recording::cast_mirrors_jsonl(&jsonl, &cast).unwrap());
+                for p in crate::mcp_recording::extract_payloads_from_cast(&cast).unwrap() {
+                    prop_assert!(!p.chars().any(char::is_control), "{:?}", p);
+                }
                 let _ = std::fs::remove_dir_all(&dir);
                 Ok(())
             },
