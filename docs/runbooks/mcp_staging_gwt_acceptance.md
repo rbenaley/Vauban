@@ -744,7 +744,13 @@ asset's transport).
    body with `id` `null`; `/stats` shows no new `list_tasks`.
 3. While a visit holds eight calls in flight, call `list_tasks` from a
    second visit (another agent). Pass: it is answered at once.
-4. On a visit of an asset in tunnel mode, hold eight `slow_echo` calls
+4. On a visit of an asset in tunnel mode, send 101 `tools/call` with
+   `"id": {"x": 1}` straight to the proxy's direct door (not through the
+   tunnel) with the visit's ticket. Pass: each gets HTTP 401, `-32003`
+   `tunnel_required` with `id` `null` (never `invalid_id`, never
+   `relay_busy`); the visit stays open and its next `list_tasks` through
+   the tunnel is answered.
+5. On a visit of an asset in tunnel mode, hold eight `slow_echo` calls
    with `{"slow_seconds": 30}` and, while they run, send 2000
    `list_tasks` through the tunnel. Pass: each gets `relay_busy`; the
    visit stays open (never `recording_limit`); end it from the console:

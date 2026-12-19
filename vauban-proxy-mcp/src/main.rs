@@ -2823,6 +2823,25 @@ async fn handle_mcp(
         .unwrap_or("")
         .to_string();
     let params = body.get("params").cloned().unwrap_or(json!({}));
+    // A tunnel visit reached on the direct door is refused before
+    // anything else reads the request: no bound, no slot, no policy
+    // refusal is counted for it. Recorded (coalesced like any retryable
+    // refusal); an `id` Vauban would refuse is answered `null`.
+    if sess.transport == "tunnel" && matches!(ingress, McpIngress::Direct { .. }) {
+        warn!(session_id = %sess.session_id, method = %method, "request refused: tunnel_required");
+        let req_id = body
+            .get("id")
+            .filter(|id| request_body::bounded_token(id))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let refusal = RelayRefusal {
+            code: rpc_codes::SESSION_UNKNOWN,
+            message: "tunnel_required".into(),
+            data: None,
+        };
+        let status = StatusCode::UNAUTHORIZED;
+        return refuse_request(&state, &sess, &method, &params, req_id, status, refusal).await;
+    }
     // What the server would receive unbounded, or could not answer, is
     // refused before anything echoes it: a refused or missing `id` gets
     // `id: null`.
@@ -2851,14 +2870,7 @@ async fn handle_mcp(
 
     // Refused before any gate reads the request, and recorded like any
     // other refusal.
-    let early = if sess.transport == "tunnel" && matches!(ingress, McpIngress::Direct { .. }) {
-        Some((
-            StatusCode::UNAUTHORIZED,
-            rpc_codes::SESSION_UNKNOWN,
-            "tunnel_required",
-            None,
-        ))
-    } else if !SUPPORTED_METHODS.contains(&method.as_str()) {
+    let early = if !SUPPORTED_METHODS.contains(&method.as_str()) {
         Some((
             StatusCode::OK,
             rpc_codes::METHOD_NOT_FOUND,
