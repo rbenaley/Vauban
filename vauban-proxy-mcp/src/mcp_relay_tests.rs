@@ -1048,6 +1048,62 @@ async fn e2e_a_tunnel_visit_reached_directly_is_recorded() {
     assert!(e.up.received().is_empty());
 }
 
+/// Attack: a tunnel visit reached on the direct door is refused
+/// `tunnel_required` before anything else reads the request: an `id` or
+/// a bound Vauban would refuse never turns into a policy refusal (a
+/// hundred and one of them end nothing), a visit holding its eight slots
+/// is not answered `relay_busy` and no slot is taken. A bounded `id` is
+/// echoed, any other is answered `null`.
+#[tokio::test]
+async fn attack_the_direct_door_of_a_tunnel_visit_is_refused_before_bounds_and_slots() {
+    let e = E2e::start_with(Mode::default(), |s| s.transport = "tunnel".into()).await;
+    for i in 0..=crate::refusal_flood::REFUSAL_FLOOD_MAX {
+        let (st, out) = e
+            .send(
+                json!({"jsonrpc": "2.0", "id": {"probe": i}, "method": "tools/call",
+                         "params": {"name": "echo", "arguments": {}}}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{i}: {out}");
+        assert_eq!(out["error"]["message"], "tunnel_required", "{i}: {out}");
+        assert_eq!(out["id"], Value::Null, "{i}: {out}");
+    }
+    let (_, out) = e
+        .send(json!({"jsonrpc": "2.0", "method": "tools/call",
+                     "params": {"name": "echo", "arguments": {}}}))
+        .await;
+    assert_eq!(
+        out["error"]["message"], "tunnel_required",
+        "missing id: {out}"
+    );
+    {
+        let g = e.state.lock_inner();
+        let sess = &g.sessions[&e.sid];
+        assert!(!sess.terminated, "no refusal flood");
+        assert!(sess.policy_refusals.is_empty(), "no policy refusal");
+    }
+    let held: Vec<_> = (0..crate::relay_busy::MAX_INFLIGHT_PER_VISIT)
+        .map(|_| e.state.visit_slots.take(&e.sid).unwrap())
+        .collect();
+    let (st, out) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{out}");
+    assert_eq!(out["error"]["message"], "tunnel_required", "{out}");
+    assert_eq!(out["id"], 7, "{out}");
+    assert_eq!(
+        e.state.visit_slots.held(&e.sid),
+        crate::relay_busy::MAX_INFLIGHT_PER_VISIT
+    );
+    drop(held);
+    assert_eq!(e.state.visit_slots.held(&e.sid), 0, "no slot was taken");
+    assert!(e.up.received().is_empty());
+    assert!(
+        !e.jsonl()
+            .iter()
+            .any(|v| v["reason"] == "invalid_id" || v["reason_code"] == "invalid_id"),
+        "the bound was never read"
+    );
+}
+
 /// E2e: a method Vauban does not relay, and a request before `initialize`
 /// on a pinned visit, are recorded (JSONL and WORM). A long or
 /// unprintable method is recorded as its digest.

@@ -2028,3 +2028,28 @@ async fn the_jsonl_coalesced_refusals_line_is_frozen() {
         ]})
     );
 }
+
+/// What an agent on the direct door of a tunnel visit reads, whole: HTTP
+/// 401, `-32003` `tunnel_required`, no `data`, under its `id` when Vauban
+/// would accept it, under `id` `null` otherwise (the bound is never read
+/// first).
+#[tokio::test]
+async fn the_tunnel_required_answer_is_frozen() {
+    let e = E2e::start_with(Mode::default(), |s| s.transport = "tunnel".into()).await;
+    let (st, out) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(st.as_u16(), 401);
+    assert_eq!(
+        out,
+        json!({"jsonrpc": "2.0", "id": 7,
+               "error": {"code": -32003, "message": "tunnel_required"}})
+    );
+    let (st, out) = e
+        .send(json!({"jsonrpc": "2.0", "id": "x".repeat(129), "method": "tools/list"}))
+        .await;
+    assert_eq!(st.as_u16(), 401);
+    assert_eq!(
+        out,
+        json!({"jsonrpc": "2.0", "id": null,
+               "error": {"code": -32003, "message": "tunnel_required"}})
+    );
+}
