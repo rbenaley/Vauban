@@ -945,8 +945,9 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
             }
         }
 
-        // Proxy-DB channel: WORM AuditEvent only, as for MCP. The
-        // producer label is the channel's, never a field of the event.
+        // Proxy-DB channel: WORM AuditEvent, and the seal of a SQL
+        // journal. The producer label is the channel's, never a field
+        // of the event.
         if let Some(idx) = db_poll_idx
             && ready.contains(&idx)
         {
@@ -956,6 +957,9 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
                 Ok(msg) => {
                     let result = if matches!(msg, Message::AuditEvent { .. }) {
                         route_audit_event(db_ch, channel, fd_passing_socket, state, msg, "proxy_db")
+                    } else if matches!(msg, Message::DbRecordingEnd { .. }) {
+                        handle_db_recording_end(channel, fd_passing_socket, state, msg);
+                        Ok(())
                     } else {
                         warn!("unexpected message on Proxy-DB audit channel");
                         state.requests_failed += 1;
@@ -1735,6 +1739,111 @@ fn serialize_sftp_meta_json(
         partial,
     };
     serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// `meta.json` of a SQL connection: the seal of its journal, in the
+/// format of its engine. Same shape as the SFTP seal.
+fn serialize_db_meta_json(
+    format: &str,
+    blake3_hex: &str,
+    total_bytes: u64,
+    total_events: u64,
+    duration_ms: u64,
+    partial: bool,
+) -> String {
+    #[derive(serde::Serialize)]
+    struct Meta<'a> {
+        format: &'a str,
+        blake3_hex: &'a str,
+        total_bytes: u64,
+        total_events: u64,
+        duration_secs: f64,
+        duration_ms: u64,
+        partial: bool,
+    }
+    let meta = Meta {
+        format,
+        blake3_hex,
+        total_bytes,
+        total_events,
+        duration_secs: duration_ms as f64 / 1000.0,
+        duration_ms,
+        partial,
+    };
+    serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// The seal of a SQL journal, from the SQL proxy.
+///
+/// The engine names the format, from the one list of engines: an
+/// unknown protocol writes nothing. The path comes from the proxy and
+/// this handler writes a `meta.json`, nothing else; the supervisor
+/// leases it only for a session the SQL proxy serves.
+fn handle_db_recording_end(
+    supervisor_channel: &IpcChannel,
+    fd_passing_socket: Option<RawFd>,
+    state: &mut ServiceState,
+    msg: Message,
+) {
+    let Message::DbRecordingEnd {
+        session_id,
+        protocol,
+        blake3_hex,
+        total_bytes,
+        total_events,
+        duration_ms,
+        partial,
+        meta_json_relative_path,
+    } = msg
+    else {
+        return;
+    };
+    let Some(engine) = shared::db_mandate::Engine::from_protocol(&protocol) else {
+        error!(session_id = ?session_id, "Refused SQL recording end: unknown engine");
+        state.requests_failed += 1;
+        return;
+    };
+    if !names_meta_json(&meta_json_relative_path) {
+        error!(
+            session_id = ?session_id,
+            path = ?meta_json_relative_path,
+            "Refused SQL recording end: the metadata path is not a meta.json"
+        );
+        state.requests_failed += 1;
+        return;
+    }
+    let meta_json = serialize_db_meta_json(
+        engine.recording_format(),
+        &blake3_hex,
+        total_bytes,
+        total_events,
+        duration_ms,
+        partial,
+    );
+    match request_file_from_supervisor(
+        supervisor_channel,
+        fd_passing_socket,
+        &session_id,
+        &meta_json_relative_path,
+        Service::ProxyDb,
+    ) {
+        Ok(meta_file) => {
+            use std::io::Write;
+            let mut meta_file = meta_file;
+            if let Err(e) = meta_file
+                .write_all(meta_json.as_bytes())
+                .and_then(|_| meta_file.flush())
+            {
+                error!(session_id, error = %e, "Failed to write SQL meta.json");
+            } else {
+                info!(session_id, partial, "SQL meta.json written successfully");
+            }
+        }
+        Err(e) => {
+            error!(session_id, error = %e, "Failed to obtain SQL meta.json file from supervisor");
+        }
+    }
+    state.requests_processed += 1;
 }
 
 fn handle_ssh_recording_message(
@@ -3618,6 +3727,47 @@ mod tests {
         assert_eq!(meta["partial"], false);
         let partial = serialize_sftp_meta_json("00", 1, 1, 0, true);
         assert!(partial.contains("\"partial\": true"));
+    }
+
+    /// The seal of a SQL journal names the format of its engine, the
+    /// one the hydrator expects for that engine, and has the fields of
+    /// the SFTP seal.
+    #[test]
+    fn sql_seal_names_the_format_of_its_engine() {
+        for engine in shared::db_mandate::Engine::ALL {
+            let seal =
+                serialize_db_meta_json(engine.recording_format(), "ab12", 2048, 17, 1500, false);
+            let value: serde_json::Value = serde_json::from_str(&seal).unwrap();
+            assert_eq!(value["format"], engine.recording_format());
+            assert_eq!(value["blake3_hex"], "ab12");
+            assert_eq!(value["total_bytes"], 2048);
+            assert_eq!(value["total_events"], 17);
+            assert_eq!(value["duration_ms"], 1500);
+            assert_eq!(value["partial"], false);
+        }
+        let partial = serialize_db_meta_json("postgres-jsonl-v1", "", 0, 0, 0, true);
+        assert!(partial.contains("\"partial\": true"));
+    }
+
+    /// The handler writes a seal for a known engine and a `meta.json`
+    /// path, and refuses the rest before asking for any file.
+    #[test]
+    fn attack_forged_sql_seal_is_refused_before_any_file_is_asked() {
+        let src = include_str!("main.rs");
+        let body = src
+            .split("fn handle_db_recording_end(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .unwrap();
+        let engine = body.find("Engine::from_protocol(&protocol)").unwrap();
+        let path = body
+            .find("names_meta_json(&meta_json_relative_path)")
+            .unwrap();
+        let lease = body.find("request_file_from_supervisor(").unwrap();
+        assert!(engine < lease && path < lease);
+        assert!(body.contains("Service::ProxyDb"));
+        assert!(names_meta_json("2026/12/s-1/meta.json"));
+        assert!(!names_meta_json("2026/12/s-1/session.postgres.jsonl"));
     }
 
     #[test]

@@ -32,6 +32,7 @@ use vauban_proxy_db::broker::Broker;
 use vauban_proxy_db::engine::Engines;
 use vauban_proxy_db::ipc::AsyncIpcChannel;
 use vauban_proxy_db::listener::{Backend, Listener, Settings};
+use vauban_proxy_db::postgres::PostgresEngine;
 use vauban_proxy_db::route::{NoVault, ProxyGate, Routes, Secrets};
 use vauban_proxy_db::vault::VaultClient;
 
@@ -76,6 +77,10 @@ impl ServiceState {
 struct IpcBackend {
     access: Arc<AccessClient>,
     web_tx: mpsc::UnboundedSender<Message>,
+    /// The seals of the journals, to vauban-audit.
+    audit_tx: Option<mpsc::UnboundedSender<Message>>,
+    /// The journal files, leased by the supervisor.
+    broker: Arc<Broker>,
     state: Arc<ServiceState>,
 }
 
@@ -114,6 +119,30 @@ impl Backend for IpcBackend {
                 cause = cause.as_str(),
                 "transport closure not recorded now"
             );
+        }
+    }
+
+    async fn lease_journal(
+        &self,
+        session_id: &str,
+        relative_path: &str,
+    ) -> Option<Box<dyn vauban_proxy_db::journal::Sink>> {
+        // Without a pipe to vauban-audit the journal could not be
+        // sealed: it is not started, and the connection not served.
+        self.audit_tx.as_ref()?;
+        match self.broker.lease_file(session_id, relative_path).await {
+            Ok(file) => Some(Box::new(file)),
+            Err(e) => {
+                warn!(session_id, code = e.code(), "journal file not leased");
+                None
+            }
+        }
+    }
+
+    fn seal(&self, message: Message) {
+        match self.audit_tx.as_ref() {
+            Some(audit_tx) if audit_tx.send(message).is_ok() => {}
+            _ => warn!("journal seal dropped: no writer to vauban-audit"),
         }
     }
 
@@ -220,6 +249,17 @@ async fn run_service() -> Result<()> {
             .context("vauban-access pipe")?,
     );
 
+    // vauban-audit seals the journals.
+    let audit = match handover.audit {
+        Some(pipe) => Some(Arc::new(
+            AsyncIpcChannel::new(unsafe {
+                shared::ipc::IpcChannel::from_raw_fds(pipe.read, pipe.write)
+            })
+            .context("vauban-audit pipe")?,
+        )),
+        None => None,
+    };
+
     // The vault decrypts the credentials a SQL connection signs in
     // with.
     let vault = match handover.vault {
@@ -290,9 +330,25 @@ async fn run_service() -> Result<()> {
             }
         });
     }
+    // One writer for the pipe to vauban-audit: the seals of the
+    // journals.
+    let audit_tx = audit.map(|audit| {
+        let (audit_tx, mut audit_rx) = mpsc::unbounded_channel::<Message>();
+        tokio::spawn(async move {
+            while let Some(message) = audit_rx.recv().await {
+                if let Err(e) = audit.send(&message) {
+                    error!(error = %e, "send to vauban-audit failed");
+                    break;
+                }
+            }
+        });
+        audit_tx
+    });
     let backend = Arc::new(IpcBackend {
         access: Arc::clone(&access),
         web_tx: web_tx.clone(),
+        audit_tx,
+        broker: Arc::clone(&broker),
         state: Arc::clone(&state),
     });
     // The routes to the engines: the token gate of this process, the
@@ -308,9 +364,12 @@ async fn run_service() -> Result<()> {
         secrets,
         ca_bundle,
     ));
-    // The adapters of the engines. None is registered yet: every
-    // channel is refused before vauban-access is asked.
-    let engines = Engines::new();
+    // The adapters of the engines. MySQL and MariaDB have none yet:
+    // a channel for them is refused.
+    let engines = Engines::new().with(
+        shared::db_mandate::Engine::Postgres,
+        Arc::new(PostgresEngine::default()),
+    );
     let listener = Listener::with_sql(
         backend,
         host_key,
@@ -452,7 +511,8 @@ async fn main_loop(
                 }
                 // Awaited here, before the next answer is read: each
                 // descriptor is taken with its own answer.
-                Ok(Message::TcpConnectResponse { request_id, session_id, success, .. }) => {
+                Ok(Message::TcpConnectResponse { request_id, session_id, success, .. }
+                    | Message::RecordingFileResponse { request_id, session_id, success, .. }) => {
                     if broker.on_response(request_id, &session_id, success).await.is_err() {
                         error!("a brokered descriptor did not come with its answer; stopping");
                         return LoopEnd::Desynchronised;
@@ -581,6 +641,8 @@ mod tests {
             include_str!("postgres/tracker.rs"),
             include_str!("postgres/cancel.rs"),
             include_str!("postgres/mask.rs"),
+            include_str!("postgres/record.rs"),
+            include_str!("journal.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
@@ -618,6 +680,8 @@ mod tests {
             include_str!("postgres/tracker.rs"),
             include_str!("postgres/cancel.rs"),
             include_str!("postgres/mask.rs"),
+            include_str!("postgres/record.rs"),
+            include_str!("journal.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [

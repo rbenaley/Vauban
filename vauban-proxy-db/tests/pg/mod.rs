@@ -20,6 +20,8 @@ use shared::session_token::TokenRoute;
 use tokio::net::{TcpListener, TcpStream};
 use vauban_proxy_db::broker::BrokerError;
 use vauban_proxy_db::engine::{Engine, SessionOutcome};
+use vauban_proxy_db::journal::Recorder;
+use vauban_proxy_db::journal::testing::MemorySink;
 use vauban_proxy_db::postgres::PostgresEngine;
 use vauban_proxy_db::postgres::tracker::{Event, Sink};
 use vauban_proxy_db::route::{BoxedStream, Dialer, Routes, Secrets, TokenGate};
@@ -522,6 +524,8 @@ pub struct Proxy {
     pub dial: Arc<Dial>,
     pub vault: Arc<Vault>,
     pub outcomes: Arc<Mutex<Vec<SessionOutcome>>>,
+    /// The journal of every connection served, in order.
+    pub journals: Arc<Mutex<Vec<MemorySink>>>,
     /// Routes that were refused before the adapter ran.
     pub route_failures: Arc<AtomicUsize>,
     sessions: Arc<AtomicUsize>,
@@ -547,6 +551,7 @@ impl Proxy {
             dial,
             vault,
             outcomes: Arc::new(Mutex::new(Vec::new())),
+            journals: Arc::new(Mutex::new(Vec::new())),
             route_failures: Arc::new(AtomicUsize::new(0)),
             sessions: Arc::new(AtomicUsize::new(0)),
             doors: Mutex::new(HashMap::new()),
@@ -574,7 +579,25 @@ impl Proxy {
                     let resolution = proxy.asset.resolution(session, &user);
                     match proxy.routes.open(resolution).await {
                         Ok(upstream) => {
-                            let outcome = proxy.engine.serve(Box::new(socket), upstream).await;
+                            // The journal of the connection, in memory.
+                            let sink = MemorySink::default();
+                            let header = vauban_proxy_db::journal::header(
+                                shared::db_mandate::Engine::Postgres,
+                                upstream.resolution(),
+                                std::time::SystemTime::now(),
+                            );
+                            let recorder =
+                                Recorder::start(Box::new(sink.clone()), &header).unwrap();
+                            proxy.journals.lock().unwrap().push(sink);
+                            let outcome = proxy
+                                .engine
+                                .serve(Box::new(socket), upstream, recorder.clone())
+                                .await;
+                            recorder.finish(
+                                outcome.end,
+                                outcome.bytes_to_engine,
+                                outcome.bytes_to_client,
+                            );
                             proxy.outcomes.lock().unwrap().push(outcome);
                         }
                         Err(_) => {

@@ -5297,6 +5297,31 @@ pub enum Message {
         bytes_to_engine: u64,
         bytes_to_client: u64,
     },
+    /// The journal of a SQL connection is sealed (the SQL proxy ->
+    /// Audit). Audit persists the integrity metadata into `meta.json`,
+    /// as for `SftpRecordingEnd`. `protocol` is the engine of the
+    /// connection, `mysql` or `postgres`: it names the format of the
+    /// seal. Appended at END.
+    DbRecordingEnd {
+        session_id: String,
+        protocol: String,
+        blake3_hex: String,
+        total_bytes: u64,
+        total_events: u64,
+        duration_ms: u64,
+        /// True when the journal stopped on a write failure.
+        partial: bool,
+        meta_json_relative_path: String,
+    },
+    /// The journal of a SQL connection was opened (the SQL proxy ->
+    /// Web): where it is, relative to the recordings (`YYYY/MM/<id>`).
+    /// Sent before the connection serves anything, so the row names
+    /// its journal whatever ends the connection and whoever closes
+    /// the row. Appended at END.
+    DbSessionRecorded {
+        session_id: String,
+        recording_dir: String,
+    },
 }
 
 /// Largest payload of one [`Message::McpRelayBody`] or [`Message::McpTunnelData`].

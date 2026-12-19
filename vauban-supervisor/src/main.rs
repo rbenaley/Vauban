@@ -4056,6 +4056,7 @@ fn recorder_service_key(source: Service) -> Option<&'static str> {
         Service::ProxySsh => Some("proxy_ssh"),
         Service::ProxyRdp => Some("proxy_rdp"),
         Service::ProxyIacs => Some("proxy_iacs"),
+        Service::ProxyDb => Some("proxy_db"),
         _ => None,
     }
 }

@@ -16,7 +16,8 @@
 //!    engine reported and a cancel pair of this proxy ([`cancel`]),
 //!    never the engine's.
 //! 4. [`relay`]: the dialogue, message by message, watched by the
-//!    [`tracker`].
+//!    [`tracker`], whose reports are written in the journal of the
+//!    connection ([`record`]) with every statement masked ([`mask`]).
 //!
 //! `postgres-protocol` builds the messages the proxy sends to the
 //! engine and runs SCRAM-SHA-256. Framing, bounds and state are in
@@ -25,6 +26,7 @@
 
 pub mod cancel;
 pub mod mask;
+pub mod record;
 pub mod relay;
 pub mod startup;
 pub mod tracker;
@@ -39,6 +41,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
 
 use crate::engine::{Engine, SessionOutcome};
+use crate::journal::Recorder;
 use crate::route::{BoxedStream, Upstream};
 
 /// How long a client has to send its startup message.
@@ -48,10 +51,11 @@ pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ENGINE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The adapter. One instance serves every PostgreSQL connection of
-/// the process: it holds the cancel pairs and the sink of the events.
+/// the process: it holds the cancel pairs. Each connection writes in
+/// its own journal; `observer` sees the same reports (tests).
 pub struct PostgresEngine {
     cancel: Arc<cancel::CancelKeys>,
-    sink: Arc<dyn tracker::Sink>,
+    observer: Arc<dyn tracker::Sink>,
 }
 
 impl Default for PostgresEngine {
@@ -61,10 +65,10 @@ impl Default for PostgresEngine {
 }
 
 impl PostgresEngine {
-    pub fn new(sink: Arc<dyn tracker::Sink>) -> Self {
+    pub fn new(observer: Arc<dyn tracker::Sink>) -> Self {
         Self {
             cancel: cancel::CancelKeys::new(),
-            sink,
+            observer,
         }
     }
 
@@ -82,7 +86,12 @@ impl PostgresEngine {
 
 #[async_trait::async_trait]
 impl Engine for PostgresEngine {
-    async fn serve(&self, mut client: BoxedStream, upstream: Upstream) -> SessionOutcome {
+    async fn serve(
+        &self,
+        mut client: BoxedStream,
+        upstream: Upstream,
+        recorder: Recorder,
+    ) -> SessionOutcome {
         let resolution = upstream.resolution().clone();
         let session_id = resolution.session_id.as_str();
 
@@ -235,7 +244,11 @@ impl Engine for PostgresEngine {
         info!(session_id, "postgres: session ready");
 
         // 4. The dialogue.
-        let relayed = relay::relay(client, established.stream, Arc::clone(&self.sink)).await;
+        let sink = Arc::new(record::JournalSink {
+            recorder,
+            observer: Arc::clone(&self.observer),
+        });
+        let relayed = relay::relay(client, established.stream, sink).await;
         drop(registration);
         SessionOutcome {
             end: relayed.end,

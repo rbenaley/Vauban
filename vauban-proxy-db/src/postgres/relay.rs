@@ -39,6 +39,11 @@ pub const ENGINE_TAGS: &[u8] = b"123ACDEGHINSTVZcdnst";
 /// Engine messages the tracker reads the body of, when small.
 const READ_FOR_TRACKER: &[u8] = b"CEZ";
 
+/// Client messages the tracker reads the body of, when small: the
+/// text of a statement and the names. The tracker looks at nothing
+/// else in them.
+const READ_FROM_CLIENT: &[u8] = b"QPBDEC";
+
 const BUFFER: usize = 64 * 1024;
 
 /// How the dialogue ended, and what it carried each way.
@@ -121,17 +126,31 @@ where
             if !CLIENT_TAGS.contains(&header.tag) {
                 return Err(Stop::Violation);
             }
-            shared
-                .tracker()
-                .client(header.tag, shared.sink.as_ref(), Instant::now());
-            write_or_gone(&mut writer, &header.encode()).await?;
-            let copy = header.tag == b'd';
-            carry(&mut reader, &mut writer, header, |chunk| {
-                if copy {
-                    shared.tracker().copy_data(true, chunk);
-                }
-            })
-            .await?;
+            let read_it = READ_FROM_CLIENT.contains(&header.tag)
+                && usize::try_from(header.body).is_ok_and(|n| n <= wire::MAX_PARSED_BYTES);
+            if read_it {
+                let body = wire::read_body(&mut reader, header.body).await?;
+                shared.tracker().client(
+                    header.tag,
+                    Some(&body),
+                    shared.sink.as_ref(),
+                    Instant::now(),
+                );
+                write_or_gone(&mut writer, &header.encode()).await?;
+                write_or_gone(&mut writer, &body).await?;
+            } else {
+                shared
+                    .tracker()
+                    .client(header.tag, None, shared.sink.as_ref(), Instant::now());
+                write_or_gone(&mut writer, &header.encode()).await?;
+                let copy = header.tag == b'd';
+                carry(&mut reader, &mut writer, header, |chunk| {
+                    if copy {
+                        shared.tracker().copy_data(true, chunk);
+                    }
+                })
+                .await?;
+            }
             carried.fetch_add(header.wire_len(), Ordering::Relaxed);
             if header.tag == b'X' {
                 return Err(Stop::Closed);

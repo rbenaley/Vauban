@@ -148,6 +148,16 @@ impl Backend for Double {
         None
     }
 
+    async fn lease_journal(
+        &self,
+        _session_id: &str,
+        _relative_path: &str,
+    ) -> Option<Box<dyn vauban_proxy_db::journal::Sink>> {
+        None
+    }
+
+    fn seal(&self, _message: Message) {}
+
     async fn close_transport(&self, transport_id: &str, cause: DbCloseCause) {
         self.closures
             .lock()

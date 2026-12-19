@@ -30,6 +30,9 @@ anyhow.workspace = true
 
 tokio.workspace = true
 
+# The lines of a journal.
+serde_json.workspace = true
+
 # Clear credentials, erased when dropped.
 secrecy.workspace = true
 

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use shared::messages::DbSessionEnd;
 
+use crate::journal::Recorder;
 use crate::route::{BoxedStream, Upstream};
 
 /// How a SQL connection ended, and what it carried.
@@ -43,12 +44,20 @@ impl SessionOutcome {
 #[async_trait::async_trait]
 pub trait Engine: Send + Sync + 'static {
     /// Serve one SQL connection until it ends: `client` is the
-    /// channel of the tunnel, `upstream` the open route to the engine.
+    /// channel of the tunnel, `upstream` the open route to the engine,
+    /// `recorder` the journal of the connection, already started. The
+    /// adapter writes what the connection does in it, and nothing a
+    /// journal must not hold.
     ///
     /// The adapter is dropped when the connection is stopped from
     /// outside (its deadline, a termination, the end of its
     /// transport): both streams close with it.
-    async fn serve(&self, client: BoxedStream, upstream: Upstream) -> SessionOutcome;
+    async fn serve(
+        &self,
+        client: BoxedStream,
+        upstream: Upstream,
+        recorder: Recorder,
+    ) -> SessionOutcome;
 }
 
 /// The adapters of this process, by protocol.
@@ -89,7 +98,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Engine for Never {
-        async fn serve(&self, _client: BoxedStream, _upstream: Upstream) -> SessionOutcome {
+        async fn serve(
+            &self,
+            _client: BoxedStream,
+            _upstream: Upstream,
+            _recorder: Recorder,
+        ) -> SessionOutcome {
             SessionOutcome::ended(DbSessionEnd::EngineRefused)
         }
     }

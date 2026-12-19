@@ -40,7 +40,9 @@
 //!   supervisor;
 //! - [`gateway`]: the SSH hop of a routed connection;
 //! - [`route`]: the three routes to an engine, as one stream;
-//! - [`engine`]: what speaks SQL on an open route, by protocol.
+//! - [`engine`]: what speaks SQL on an open route, by protocol;
+//! - [`journal`]: the journal of one SQL connection;
+//! - [`postgres`]: the PostgreSQL adapter.
 
 pub mod access;
 pub mod boot;
@@ -48,6 +50,7 @@ pub mod broker;
 pub mod engine;
 pub mod gateway;
 pub mod ipc;
+pub mod journal;
 pub mod listener;
 pub mod postgres;
 pub mod registry;

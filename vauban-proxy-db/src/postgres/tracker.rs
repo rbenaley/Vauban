@@ -8,15 +8,34 @@
 //! that ends them; a `COPY` with its direction, its volume and the
 //! BLAKE3 of what it carried.
 //!
-//! What it produces is metadata only: a kind, a status, an error
-//! code, a row count, a duration. No text of a statement, no value,
-//! no row. It never decides what the relay does: when the two
+//! What it produces is metadata: a kind, a status, an error code, a
+//! row count, a duration, the name of a prepared statement, and the
+//! text of a statement **after masking** ([`super::mask`]): its
+//! shape, without a constant or a comment. A text that cannot be
+//! masked with certainty is omitted, with the reason. The values
+//! bound to a prepared statement, the rows of a result and the data
+//! of a copy are never read.
+//!
+//! It also follows the transaction: a successful statement is not a
+//! commit. The status the engine reports with each `ReadyForQuery`
+//! says when a transaction began and how it ended; one that is still
+//! open when the connection ends has an unknown outcome.
+//!
+//! It never decides what the relay does: when the two
 //! directions stop agreeing with the protocol it marks what it holds
 //! as unknown, waits for the dialogue to reach a quiet point, and
 //! starts again. It holds a bounded number of pending steps.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
+
+use super::mask::{self, Omitted};
+
+/// Portals whose statement is remembered, at most.
+pub const MAX_PORTALS: usize = 256;
+
+/// Longest name of a statement or of a portal that is kept.
+pub const MAX_NAME_CHARS: usize = 64;
 
 /// Steps waiting for their outcome, at most. A client that pipelines
 /// more than this without reading is not followed until it stops.
@@ -103,11 +122,50 @@ pub struct Event {
     pub rows: Option<u64>,
     pub duration: Duration,
     pub copy: Option<CopyStats>,
+    /// The statement, masked; or why it is not written. Absent for a
+    /// step that carries no statement text.
+    pub sql: Option<Result<String, Omitted>>,
+    /// Name of the prepared statement the step is about, when it has
+    /// one.
+    pub statement: Option<String>,
+}
+
+/// How a transaction moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TxChange {
+    Begin,
+    Commit,
+    Rollback,
+    /// It ended, or the connection did, and how cannot be told.
+    Unknown,
+}
+
+impl TxChange {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TxChange::Begin => "begin",
+            TxChange::Commit => "commit",
+            TxChange::Rollback => "rollback",
+            TxChange::Unknown => "unknown",
+        }
+    }
+}
+
+/// A transaction began or ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxEvent {
+    pub seq: u64,
+    pub change: TxChange,
+    /// The step after which it happened, when one is known.
+    pub after_seq: Option<u64>,
 }
 
 /// Who receives the events.
 pub trait Sink: Send + Sync + 'static {
     fn record(&self, event: Event);
+
+    /// A transaction began or ended. Ignored by default.
+    fn transaction(&self, _tx: TxEvent) {}
 }
 
 /// A sink that keeps nothing.
@@ -124,6 +182,32 @@ struct Unit {
     code: Option<[u8; 5]>,
     rows: Option<u64>,
     copy: Option<CopyStats>,
+    sql: Option<Result<String, Omitted>>,
+    statement: Option<String>,
+}
+
+/// The first NUL-terminated string of a body, and what follows it.
+fn cstring(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = body.iter().position(|b| *b == 0)?;
+    Some((&body[..end], &body[end + 1..]))
+}
+
+/// A name worth keeping: text, not empty (the unnamed statement has
+/// no name), and short.
+fn name(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    (!text.is_empty()
+        && text.chars().count() <= MAX_NAME_CHARS
+        && !text.chars().any(char::is_control))
+    .then(|| text.to_string())
+}
+
+/// What the last command said about its transaction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastCommand {
+    Commit,
+    Rollback,
+    Other,
 }
 
 enum Slot {
@@ -151,6 +235,13 @@ pub struct Tracker {
     seq: u64,
     /// Last transaction status the engine reported.
     transaction: u8,
+    /// The statement each open portal runs, by portal name (the
+    /// unnamed portal is the empty name).
+    portals: HashMap<String, Option<String>>,
+    /// Sequence of the last step that got an outcome.
+    last_completed: Option<u64>,
+    /// What the last completed command was, for the transaction.
+    last_command: LastCommand,
 }
 
 impl Default for Tracker {
@@ -169,6 +260,9 @@ impl Tracker {
             copy: None,
             seq: 0,
             transaction: b'I',
+            portals: HashMap::new(),
+            last_completed: None,
+            last_command: LastCommand::Other,
         }
     }
 
@@ -197,6 +291,8 @@ impl Tracker {
             rows: unit.rows,
             duration: now.saturating_duration_since(unit.started),
             copy: unit.copy,
+            sql: unit.sql,
+            statement: unit.statement,
         });
     }
 
@@ -212,7 +308,14 @@ impl Tracker {
         }
     }
 
-    fn push(&mut self, kind: Kind, sink: &dyn Sink, now: Instant) {
+    fn push(
+        &mut self,
+        kind: Kind,
+        sql: Option<Result<String, Omitted>>,
+        statement: Option<String>,
+        sink: &dyn Sink,
+        now: Instant,
+    ) {
         self.seq += 1;
         if self.lost {
             return;
@@ -228,23 +331,90 @@ impl Tracker {
             code: None,
             rows: None,
             copy: None,
+            sql,
+            statement,
         }));
     }
 
-    /// A message the client sent, by its tag.
-    pub fn client(&mut self, tag: u8, sink: &dyn Sink, now: Instant) {
+    /// Mask the text of a statement as the client sent it. A body the
+    /// relay did not read (too large to hold) is omitted as such.
+    fn masked(text: Option<&[u8]>) -> Option<Result<String, Omitted>> {
+        Some(match text {
+            Some(text) => mask::mask_bytes(text),
+            None => Err(Omitted::TooLong),
+        })
+    }
+
+    /// A message the client sent: its tag, and its body when the relay
+    /// read it. Only the statement text and the names are looked at;
+    /// the values bound to a statement are not.
+    pub fn client(&mut self, tag: u8, body: Option<&[u8]>, sink: &dyn Sink, now: Instant) {
         match tag {
             b'Q' => {
-                self.push(Kind::Query, sink, now);
+                let text = body.and_then(|b| cstring(b).map(|(text, _)| text));
+                let sql = Self::masked(body.is_some().then_some(text).flatten());
+                self.push(Kind::Query, sql, None, sink, now);
                 self.awaiting_ready += 1;
             }
-            b'P' => self.push(Kind::Prepare, sink, now),
-            b'B' => self.push(Kind::Bind, sink, now),
-            b'D' => self.push(Kind::Describe, sink, now),
-            b'E' => self.push(Kind::Execute, sink, now),
-            b'C' => self.push(Kind::Close, sink, now),
+            b'P' => {
+                // Statement name, then the text.
+                let parsed = body.and_then(cstring);
+                let statement = parsed.and_then(|(n, _)| name(n));
+                let text = parsed.and_then(|(_, rest)| cstring(rest).map(|(text, _)| text));
+                let sql = Self::masked(body.is_some().then_some(text).flatten());
+                self.push(Kind::Prepare, sql, statement, sink, now);
+            }
+            b'B' => {
+                // Portal name, then statement name; the values follow
+                // and are not read.
+                let parsed = body.and_then(cstring);
+                let statement = parsed
+                    .and_then(|(_, rest)| cstring(rest))
+                    .and_then(|(n, _)| name(n));
+                if let Some((portal, _)) = parsed
+                    && let Ok(portal) = std::str::from_utf8(portal)
+                    && portal.chars().count() <= MAX_NAME_CHARS
+                {
+                    if self.portals.len() >= MAX_PORTALS && !self.portals.contains_key(portal) {
+                        // Forgetting is safe: an execution then names
+                        // no statement.
+                        self.portals.clear();
+                    }
+                    self.portals.insert(portal.to_string(), statement.clone());
+                }
+                self.push(Kind::Bind, None, statement, sink, now);
+            }
+            b'D' => {
+                // `S` and a statement name, or `P` and a portal name.
+                let statement = match body {
+                    Some([b'S', rest @ ..]) => cstring(rest).and_then(|(n, _)| name(n)),
+                    Some([b'P', rest @ ..]) => self.statement_of_portal(rest),
+                    _ => None,
+                };
+                self.push(Kind::Describe, None, statement, sink, now);
+            }
+            b'E' => {
+                let statement = body.and_then(|b| self.statement_of_portal(b));
+                self.push(Kind::Execute, None, statement, sink, now);
+            }
+            b'C' => {
+                let statement = match body {
+                    Some([b'S', rest @ ..]) => cstring(rest).and_then(|(n, _)| name(n)),
+                    Some([b'P', rest @ ..]) => {
+                        let statement = self.statement_of_portal(rest);
+                        if let Some((portal, _)) = cstring(rest)
+                            && let Ok(portal) = std::str::from_utf8(portal)
+                        {
+                            self.portals.remove(portal);
+                        }
+                        statement
+                    }
+                    _ => None,
+                };
+                self.push(Kind::Close, None, statement, sink, now);
+            }
             b'F' => {
-                self.push(Kind::FunctionCall, sink, now);
+                self.push(Kind::FunctionCall, None, None, sink, now);
                 self.awaiting_ready += 1;
             }
             b'S' => {
@@ -260,6 +430,16 @@ impl Tracker {
             // Flush, Terminate, and the messages of a copy.
             _ => {}
         }
+    }
+
+    /// The statement a portal runs, from the body that names the
+    /// portal first.
+    fn statement_of_portal(&self, body: &[u8]) -> Option<String> {
+        let (portal, _) = cstring(body)?;
+        self.portals
+            .get(std::str::from_utf8(portal).ok()?)
+            .cloned()
+            .flatten()
     }
 
     /// Bytes of a `CopyData` body, from the side that sent it.
@@ -297,6 +477,7 @@ impl Tracker {
             return;
         }
         if let Some(Slot::Unit(unit)) = self.pending.pop_front() {
+            self.last_completed = Some(unit.seq);
             Self::emit(sink, unit, status, now);
         }
     }
@@ -320,11 +501,22 @@ impl Tracker {
     /// `ReadyForQuery`).
     pub fn server(&mut self, tag: u8, body: Option<&[u8]>, sink: &dyn Sink, now: Instant) {
         if tag == b'Z' {
+            let before = self.transaction;
             if let Some(&[status]) = body {
                 self.transaction = status;
             }
             self.ready(sink, now);
+            self.transaction_moved(before, sink);
             return;
+        }
+        if tag == b'C' {
+            // What the command was, for the transaction it is in. A
+            // commit asked in a failed transaction answers ROLLBACK.
+            self.last_command = match body.and_then(|b| b.strip_suffix(&[0])) {
+                Some(b"COMMIT") => LastCommand::Commit,
+                Some(b"ROLLBACK") => LastCommand::Rollback,
+                _ => LastCommand::Other,
+            };
         }
         if self.lost {
             return;
@@ -403,6 +595,31 @@ impl Tracker {
         }
     }
 
+    /// The status of the transaction after a `ReadyForQuery`, compared
+    /// with the one before: a transaction began, or ended. How it
+    /// ended is what the last command said, never a guess.
+    fn transaction_moved(&mut self, before: u8, sink: &dyn Sink) {
+        let open = |status: u8| matches!(status, b'T' | b'E');
+        let change = match (open(before), open(self.transaction)) {
+            (false, true) => Some(TxChange::Begin),
+            (true, false) => Some(match self.last_command {
+                LastCommand::Commit => TxChange::Commit,
+                LastCommand::Rollback => TxChange::Rollback,
+                LastCommand::Other => TxChange::Unknown,
+            }),
+            _ => None,
+        };
+        self.last_command = LastCommand::Other;
+        if let Some(change) = change {
+            self.seq += 1;
+            sink.transaction(TxEvent {
+                seq: self.seq,
+                change,
+                after_seq: self.last_completed,
+            });
+        }
+    }
+
     /// `ReadyForQuery`: the batch in front is over.
     fn ready(&mut self, sink: &dyn Sink, now: Instant) {
         self.awaiting_ready = self.awaiting_ready.saturating_sub(1);
@@ -422,6 +639,7 @@ impl Tracker {
                     } else {
                         Status::Ok
                     };
+                    self.last_completed = Some(unit.seq);
                     Self::emit(sink, unit, status, now);
                 }
             }
@@ -443,9 +661,19 @@ impl Tracker {
         }
     }
 
-    /// The connection ended: what is still pending has no outcome.
+    /// The connection ended: what is still pending has no outcome,
+    /// and neither has a transaction that was open.
     pub fn finish(&mut self, sink: &dyn Sink, now: Instant) {
         self.lose(sink, now);
+        if matches!(self.transaction, b'T' | b'E') {
+            self.transaction = b'I';
+            self.seq += 1;
+            sink.transaction(TxEvent {
+                seq: self.seq,
+                change: TxChange::Unknown,
+                after_seq: self.last_completed,
+            });
+        }
     }
 }
 
@@ -458,17 +686,25 @@ pub(crate) mod tests {
 
     /// A sink that keeps everything.
     #[derive(Default)]
-    pub(crate) struct Collect(pub(crate) Mutex<Vec<Event>>);
+    pub(crate) struct Collect(pub(crate) Mutex<Vec<Event>>, pub(crate) Mutex<Vec<TxEvent>>);
 
     impl Sink for Collect {
         fn record(&self, event: Event) {
             self.0.lock().unwrap().push(event);
+        }
+
+        fn transaction(&self, tx: TxEvent) {
+            self.1.lock().unwrap().push(tx);
         }
     }
 
     impl Collect {
         pub(crate) fn take(&self) -> Vec<Event> {
             std::mem::take(&mut self.0.lock().unwrap())
+        }
+
+        pub(crate) fn take_tx(&self) -> Vec<TxEvent> {
+            std::mem::take(&mut self.1.lock().unwrap())
         }
 
         fn summary(&self) -> Vec<(u64, Kind, Status)> {
@@ -506,8 +742,12 @@ pub(crate) mod tests {
 
         fn client(&mut self, tags: &[u8]) {
             for tag in tags {
-                self.tracker.client(*tag, &self.sink, self.now);
+                self.tracker.client(*tag, None, &self.sink, self.now);
             }
+        }
+
+        fn send(&mut self, tag: u8, body: &[u8]) {
+            self.tracker.client(tag, Some(body), &self.sink, self.now);
         }
 
         fn server(&mut self, tag: u8, body: Option<&[u8]>) {
@@ -728,6 +968,158 @@ pub(crate) mod tests {
         assert_eq!(b.tracker.pending(), 0);
     }
 
+    /// The text of a statement is written masked; the values bound to
+    /// a prepared statement are never looked at; an execution names
+    /// the statement its portal runs.
+    #[test]
+    fn statements_are_reported_masked_with_their_names() {
+        let mut b = Bench::new();
+        b.send(b'Q', b"SELECT * FROM t WHERE email = 'ada@contoso.com'\0");
+        b.server(b'C', Some(&complete("SELECT 1")));
+        b.ready(b'I');
+        let events = b.sink.take();
+        assert_eq!(
+            events[0].sql,
+            Some(Ok("SELECT * FROM t WHERE email = '?'".to_string()))
+        );
+
+        // Parse `stmt1`, bind it to the unnamed portal with a value,
+        // execute the portal.
+        b.send(b'P', b"stmt1\0SELECT label FROM t WHERE id = $1\0\0\0");
+        let mut bind = b"\0stmt1\0\0\0\0\x01\0\0\0\x07hunter2\0\0".to_vec();
+        bind.extend_from_slice(b"S3CR3T");
+        b.send(b'B', &bind);
+        b.send(b'E', b"\0\0\0\0\0");
+        b.client(b"S");
+        b.tags(b"12");
+        b.server(b'C', Some(&complete("SELECT 1")));
+        b.ready(b'I');
+        let events = b.sink.take();
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[0].sql,
+            Some(Ok("SELECT label FROM t WHERE id = $1".to_string()))
+        );
+        assert_eq!(events[0].statement.as_deref(), Some("stmt1"));
+        assert_eq!(events[1].statement.as_deref(), Some("stmt1"));
+        assert_eq!(events[1].sql, None, "a bind carries no statement text");
+        assert_eq!(events[2].statement.as_deref(), Some("stmt1"));
+        let all = format!("{events:?}");
+        assert!(!all.contains("hunter2") && !all.contains("S3CR3T"), "{all}");
+
+        // The unnamed statement has no name; a body the relay did not
+        // read, and one that cannot be masked, are omitted with why.
+        b.send(b'P', b"\0SELECT 1\0\0\0");
+        b.client(b"Q");
+        b.send(b'Q', b"SELECT 'never ends\0");
+        b.tracker.finish(&b.sink, b.now);
+        let events = b.sink.take();
+        assert_eq!(events[0].statement, None);
+        assert_eq!(events[1].sql, Some(Err(Omitted::TooLong)));
+        assert_eq!(events[2].sql, Some(Err(Omitted::Unterminated)));
+    }
+
+    /// A name that is not a short text is not kept.
+    #[test]
+    fn attack_statement_names_are_bounded_text() {
+        let mut b = Bench::new();
+        let mut long = vec![b'n'; MAX_NAME_CHARS + 1];
+        long.extend_from_slice(b"\0SELECT 1\0\0\0");
+        b.send(b'P', &long);
+        b.send(b'P', b"bad\x01name\0SELECT 1\0\0\0");
+        b.send(b'P', b"\xff\xfe\0SELECT 1\0\0\0");
+        // No terminator at all.
+        b.send(b'P', b"stmt");
+        b.send(b'E', b"");
+        b.send(b'D', b"X");
+        b.send(b'C', b"");
+        b.tracker.finish(&b.sink, b.now);
+        let events = b.sink.take();
+        assert_eq!(events.len(), 7);
+        assert!(events.iter().all(|e| e.statement.is_none()));
+        // Portals are bounded.
+        for i in 0..(MAX_PORTALS * 3) {
+            let mut bind = format!("p{i}").into_bytes();
+            bind.extend_from_slice(b"\0s\0");
+            b.send(b'B', &bind);
+            assert!(b.tracker.portals.len() <= MAX_PORTALS);
+        }
+    }
+
+    /// A successful statement is not a commit: the transaction lines
+    /// say when it began and how it ended.
+    #[test]
+    fn transactions_are_followed_by_what_the_engine_reports() {
+        let mut b = Bench::new();
+        let run = |b: &mut Bench, tag: &str, status: u8| {
+            b.client(b"Q");
+            b.server(b'C', Some(&complete(tag)));
+            b.ready(status);
+        };
+        run(&mut b, "BEGIN", b'T');
+        run(&mut b, "UPDATE 3", b'T');
+        assert_eq!(
+            b.sink.take_tx(),
+            vec![TxEvent {
+                seq: 2,
+                change: TxChange::Begin,
+                after_seq: Some(1)
+            }]
+        );
+        run(&mut b, "COMMIT", b'I');
+        let tx = b.sink.take_tx();
+        assert_eq!(tx[0].change, TxChange::Commit);
+        assert_eq!(tx[0].after_seq, Some(4));
+
+        run(&mut b, "BEGIN", b'T');
+        run(&mut b, "ROLLBACK", b'I');
+        assert_eq!(
+            b.sink
+                .take_tx()
+                .iter()
+                .map(|t| t.change)
+                .collect::<Vec<_>>(),
+            vec![TxChange::Begin, TxChange::Rollback]
+        );
+
+        // A failed transaction: COMMIT answers ROLLBACK.
+        run(&mut b, "BEGIN", b'T');
+        b.client(b"Q");
+        b.server(b'E', Some(&error("22012")));
+        b.ready(b'E');
+        run(&mut b, "ROLLBACK", b'I');
+        assert_eq!(
+            b.sink
+                .take_tx()
+                .iter()
+                .map(|t| t.change)
+                .collect::<Vec<_>>(),
+            vec![TxChange::Begin, TxChange::Rollback]
+        );
+
+        // Ended by something that is neither: not guessed.
+        run(&mut b, "BEGIN", b'T');
+        run(&mut b, "PREPARE TRANSACTION", b'I');
+        assert_eq!(b.sink.take_tx()[1].change, TxChange::Unknown);
+
+        // Open when the connection ends: unknown, once.
+        run(&mut b, "BEGIN", b'T');
+        run(&mut b, "UPDATE 1", b'T');
+        b.tracker.finish(&b.sink, b.now);
+        b.tracker.finish(&b.sink, b.now);
+        assert_eq!(
+            b.sink
+                .take_tx()
+                .iter()
+                .map(|t| t.change)
+                .collect::<Vec<_>>(),
+            vec![TxChange::Begin, TxChange::Unknown]
+        );
+        // Outside a transaction nothing is said.
+        run(&mut b, "SELECT 1", b'I');
+        assert!(b.sink.take_tx().is_empty());
+    }
+
     /// A well-formed dialogue: batches of the extended protocol and
     /// simple queries, some failing. Every step gets exactly one
     /// event, in order, and nothing is left.
@@ -834,7 +1226,11 @@ pub(crate) mod tests {
                     if matches!(tag, b'Q' | b'P' | b'B' | b'D' | b'E' | b'C' | b'F') {
                         steps += 1;
                     }
-                    b.client(&[tag]);
+                    if with_body {
+                        b.send(tag, &[tag, 0, tag, 0, 0xff]);
+                    } else {
+                        b.client(&[tag]);
+                    }
                     b.tracker.copy_data(true, &[tag]);
                 } else {
                     let body = [tag, 0];

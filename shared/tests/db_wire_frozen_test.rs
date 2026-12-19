@@ -293,6 +293,28 @@ fn db_message_indices_are_frozen() {
         },
         MSG_ANNOUNCE + 7,
     );
+    assert_frozen(
+        "DbRecordingEnd",
+        &Message::DbRecordingEnd {
+            session_id: "s".into(),
+            protocol: "postgres".into(),
+            blake3_hex: "00".into(),
+            total_bytes: 1,
+            total_events: 2,
+            duration_ms: 3,
+            partial: false,
+            meta_json_relative_path: "2026/12/s/meta.json".into(),
+        },
+        MSG_ANNOUNCE + 8,
+    );
+    assert_frozen(
+        "DbSessionRecorded",
+        &Message::DbSessionRecorded {
+            session_id: "s".into(),
+            recording_dir: "2026/12/s".into(),
+        },
+        MSG_ANNOUNCE + 9,
+    );
 }
 
 /// The closed sets are encoded by position: their order is frozen too.

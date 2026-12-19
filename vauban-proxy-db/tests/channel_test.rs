@@ -19,6 +19,8 @@ use shared::session_token::TokenRoute;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vauban_proxy_db::broker::BrokerError;
 use vauban_proxy_db::engine::{Engine, Engines, SessionOutcome};
+use vauban_proxy_db::journal::Recorder;
+use vauban_proxy_db::journal::testing::MemorySink;
 use vauban_proxy_db::listener::{Backend, Listener, Settings};
 use vauban_proxy_db::route::{BoxedStream, Dialer, Routes, Secrets, TokenGate, Upstream};
 use vauban_proxy_db::vault::VaultError;
@@ -73,6 +75,11 @@ struct Double {
     closures: Mutex<Vec<(String, DbCloseCause)>>,
     reports: Mutex<Vec<Message>>,
     next: AtomicUsize,
+    /// (session, relative path, content) of every journal leased.
+    journals: Mutex<Vec<(String, String, MemorySink)>>,
+    /// Seals sent to vauban-audit.
+    seals: Mutex<Vec<Message>>,
+    refuse_journal: AtomicBool,
 }
 
 impl Double {
@@ -174,6 +181,27 @@ impl Backend for Double {
         })
     }
 
+    async fn lease_journal(
+        &self,
+        session_id: &str,
+        relative_path: &str,
+    ) -> Option<Box<dyn vauban_proxy_db::journal::Sink>> {
+        if self.refuse_journal.load(Ordering::SeqCst) {
+            return None;
+        }
+        let sink = MemorySink::default();
+        self.journals.lock().unwrap().push((
+            session_id.to_string(),
+            relative_path.to_string(),
+            sink.clone(),
+        ));
+        Some(Box::new(sink))
+    }
+
+    fn seal(&self, message: Message) {
+        self.seals.lock().unwrap().push(message);
+    }
+
     async fn close_transport(&self, transport_id: &str, cause: DbCloseCause) {
         self.closures
             .lock()
@@ -248,7 +276,13 @@ struct Relay;
 
 #[async_trait::async_trait]
 impl Engine for Relay {
-    async fn serve(&self, mut client: BoxedStream, mut upstream: Upstream) -> SessionOutcome {
+    async fn serve(
+        &self,
+        mut client: BoxedStream,
+        mut upstream: Upstream,
+        recorder: Recorder,
+    ) -> SessionOutcome {
+        recorder.append(&serde_json::json!({"seq": 1, "kind": "query", "status": "ok"}));
         let engine = upstream.stream_mut();
         let (mut to_engine, mut to_client) = (0u64, 0u64);
         let mut from_client = [0u8; 1024];
@@ -328,6 +362,9 @@ impl Bench {
             closures: Mutex::new(Vec::new()),
             reports: Mutex::new(Vec::new()),
             next: AtomicUsize::new(0),
+            journals: Mutex::new(Vec::new()),
+            seals: Mutex::new(Vec::new()),
+            refuse_journal: AtomicBool::new(false),
         });
         let dial = Arc::new(Dial::default());
         let routes = Arc::new(Routes::new(
@@ -703,4 +740,166 @@ async fn a_tunnel_is_idle_only_without_a_connection() {
         *bench.backend.closures.lock().unwrap(),
         vec![("t-0".to_string(), DbCloseCause::Idle)]
     );
+}
+
+// ---------------------------------------------------------------------
+// The journal of a connection
+// ---------------------------------------------------------------------
+
+/// A connection is served with its journal: leased under the name of
+/// its engine in the directory of the session, started before the
+/// client is answered, named to vauban-web before the connection is
+/// reported open, and sealed at the end with the hash of what was
+/// written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_is_journaled_from_before_it_opens_to_its_seal() {
+    let bench = Bench::start().await;
+    let client = bench.login().await;
+    let mut stream = client
+        .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 40_000)
+        .await
+        .unwrap()
+        .into_stream();
+    echo(&mut stream, b"select 1").await;
+    bench.wait_sessions(1).await;
+
+    let (session, path, sink) = bench.backend.journals.lock().unwrap()[0].clone();
+    let parts: Vec<&str> = path.split('/').collect();
+    assert_eq!(parts.len(), 4, "{path}");
+    assert!(parts[0].len() == 4 && parts[1].len() == 2, "{path}");
+    assert_eq!(parts[2], session);
+    assert_eq!(parts[3], "session.postgres.jsonl");
+    let head = &sink.lines()[0];
+    assert_eq!(head["format"], "postgres-jsonl-v1");
+    assert_eq!(head["session_id"], session.as_str());
+    assert_eq!(head["user_id"], "u-1");
+    assert_eq!(head["role"], "app_ro");
+
+    // vauban-web is told where the journal is before it is told the
+    // connection is open.
+    let reports = bench.backend.reports();
+    let recorded = reports
+        .iter()
+        .position(|m| {
+            matches!(m, Message::DbSessionRecorded { session_id, recording_dir }
+            if *session_id == session && *recording_dir == parts[..3].join("/"))
+        })
+        .expect("DbSessionRecorded");
+    let opened = reports
+        .iter()
+        .position(|m| matches!(m, Message::DbSessionOpened { .. }))
+        .expect("DbSessionOpened");
+    assert!(recorded < opened);
+    assert!(
+        bench.backend.seals.lock().unwrap().is_empty(),
+        "not sealed while it lives"
+    );
+
+    drop(stream);
+    bench.backend.wait_session_ends(1).await;
+    let seals = bench.backend.seals.lock().unwrap().clone();
+    assert_eq!(seals.len(), 1);
+    let Message::DbRecordingEnd {
+        session_id,
+        protocol,
+        blake3_hex,
+        total_bytes,
+        total_events,
+        partial,
+        meta_json_relative_path,
+        ..
+    } = &seals[0]
+    else {
+        panic!("seal expected, got {:?}", seals[0]);
+    };
+    assert_eq!(
+        (session_id.as_str(), protocol.as_str()),
+        (session.as_str(), "postgres")
+    );
+    assert!(!partial);
+    assert_eq!(
+        *meta_json_relative_path,
+        format!("{}/meta.json", parts[..3].join("/"))
+    );
+    let bytes = sink.bytes.lock().unwrap().clone();
+    assert_eq!(*blake3_hex, blake3::hash(&bytes).to_hex().to_string());
+    assert_eq!(*total_bytes, bytes.len() as u64);
+    let lines = sink.lines();
+    assert_eq!(*total_events, lines.len() as u64);
+    // Header, what the adapter wrote, the end.
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2]["kind"], "end");
+    assert_eq!(lines[2]["cause"], "client_closed");
+    assert_eq!(lines[2]["bytes_to_engine"], 8);
+    // The seal precedes the report of the end.
+    let reports = bench.backend.reports();
+    assert!(
+        reports
+            .iter()
+            .any(|m| matches!(m, Message::DbSessionClosed { .. }))
+    );
+}
+
+/// No journal, no connection: the channel is refused, the row is
+/// closed as a failure and nothing is reported open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_connection_without_a_journal_is_not_served() {
+    let bench = Bench::start().await;
+    bench.backend.refuse_journal.store(true, Ordering::SeqCst);
+    let client = bench.login().await;
+    assert!(
+        client
+            .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 40_000)
+            .await
+            .is_err()
+    );
+    let ends = bench.backend.wait_session_ends(1).await;
+    assert_eq!(ends[0].1, DbSessionEnd::JournalLost);
+    assert!(bench.backend.sessions_opened().is_empty());
+    assert!(
+        bench.backend.seals.lock().unwrap().is_empty(),
+        "nothing to seal"
+    );
+    assert!(
+        bench
+            .backend
+            .reports()
+            .iter()
+            .all(|m| !matches!(m, Message::DbSessionRecorded { .. }))
+    );
+    bench.wait_sessions(0).await;
+    assert_eq!(bench.listener.transports(), 1, "the tunnel stays");
+}
+
+/// The journal can no longer be written while the connection lives:
+/// the connection is ended, and the seal says the journal is partial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_journal_lost_in_flight_ends_the_connection() {
+    let bench = Bench::start().await;
+    let client = bench.login().await;
+    let mut stream = client
+        .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 40_000)
+        .await
+        .unwrap()
+        .into_stream();
+    echo(&mut stream, b"one").await;
+    bench.wait_sessions(1).await;
+
+    // The disk goes away. The next sync, within a second, sees it.
+    let sink = bench.backend.journals.lock().unwrap()[0].2.clone();
+    sink.fail_writes.store(true, Ordering::SeqCst);
+
+    let ends = bench.backend.wait_session_ends(1).await;
+    assert_eq!(ends[0].1, DbSessionEnd::JournalLost);
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte))
+        .await
+        .expect("the connection is closed");
+    assert!(matches!(read, Ok(0) | Err(_)));
+    let seals = bench.backend.seals.lock().unwrap().clone();
+    assert!(
+        matches!(&seals[0], Message::DbRecordingEnd { partial: true, .. }),
+        "{seals:?}"
+    );
+    assert_eq!(bench.listener.transports(), 1);
 }

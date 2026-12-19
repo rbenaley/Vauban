@@ -184,9 +184,58 @@ impl Broker {
         TcpStream::from_std(socket).map_err(|_| BrokerError::Socket)
     }
 
+    /// Ask the supervisor for the journal file of a session, created
+    /// for writing. The supervisor leases it only to the proxy that
+    /// serves the session, under the name of a SQL journal, and only
+    /// if the file does not exist yet.
+    ///
+    /// The descriptor comes back on the same socket as the brokered
+    /// connections, with the same pairing: [`Broker::on_response`]
+    /// takes it with its answer.
+    pub async fn lease_file(
+        &self,
+        session_id: &str,
+        relative_path: &str,
+    ) -> Result<std::fs::File, BrokerError> {
+        if self.is_poisoned() {
+            return Err(BrokerError::Desynchronised);
+        }
+        if self.fd_socket.is_none() {
+            return Err(BrokerError::Unavailable);
+        }
+        let request_id = self.next_request_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.lock().insert(
+            request_id,
+            Waiter {
+                session_id: session_id.to_string(),
+                tx,
+            },
+        );
+        let request = Message::RecordingFileRequest {
+            request_id,
+            session_id: session_id.to_string(),
+            relative_path: relative_path.to_string(),
+            read_only: false,
+        };
+        if self.supervisor_tx.send(request).is_err() {
+            self.lock().remove(&request_id);
+            return Err(BrokerError::Unavailable);
+        }
+        match tokio::time::timeout(self.timeout, rx).await {
+            Ok(Ok(outcome)) => Ok(std::fs::File::from(outcome?)),
+            Ok(Err(_)) => Err(BrokerError::Desynchronised),
+            Err(_) => {
+                self.lock().remove(&request_id);
+                Err(BrokerError::Timeout)
+            }
+        }
+    }
+
     /// One answer of the supervisor. Called by the single reader of
-    /// the supervisor pipe, for every `TcpConnectResponse`, in the
-    /// order they arrive, and awaited before the next one is read.
+    /// the supervisor pipe, for every `TcpConnectResponse` and every
+    /// `RecordingFileResponse`, in the order they arrive, and awaited
+    /// before the next one is read.
     pub async fn on_response(
         &self,
         request_id: u64,
@@ -509,6 +558,78 @@ mod tests {
             Some(BrokerError::Unavailable)
         );
         assert_eq!(broker.pending(), 0);
+    }
+
+    /// A journal file is leased like a socket: asked for by name,
+    /// received with its answer, writable.
+    #[tokio::test]
+    async fn a_journal_file_is_leased_and_writable() {
+        use std::io::{Read, Seek, Write};
+        let mut bench = bench();
+        let broker = Arc::clone(&bench.broker);
+        let waiting = tokio::spawn(async move {
+            broker
+                .lease_file("s-1", "2026/12/s-1/session.postgres.jsonl")
+                .await
+        });
+        let (id, session, path) = match bench.requests.recv().await.expect("request") {
+            Message::RecordingFileRequest {
+                request_id,
+                session_id,
+                relative_path,
+                read_only,
+            } => {
+                assert!(!read_only, "a journal is created for writing");
+                (request_id, session_id, relative_path)
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            (session.as_str(), path.as_str()),
+            ("s-1", "2026/12/s-1/session.postgres.jsonl")
+        );
+
+        let dir = std::env::temp_dir().join(format!("vauban-db-lease-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let on_disk = dir.join("journal");
+        let mut supervisor_side = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&on_disk)
+            .unwrap();
+        shared::ipc::send_fd(
+            bench.supervisor_fd_socket.as_raw_fd(),
+            supervisor_side.as_raw_fd(),
+        )
+        .unwrap();
+        bench.broker.on_response(id, "s-1", true).await.unwrap();
+
+        let mut leased = waiting.await.unwrap().expect("file");
+        leased
+            .write_all(b"{\"format\":\"postgres-jsonl-v1\"}\n")
+            .unwrap();
+        leased.sync_data().unwrap();
+        let mut read_back = String::new();
+        supervisor_side.rewind().unwrap();
+        supervisor_side.read_to_string(&mut read_back).unwrap();
+        assert_eq!(read_back, "{\"format\":\"postgres-jsonl-v1\"}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A refused lease gives no file.
+        let broker = Arc::clone(&bench.broker);
+        let waiting =
+            tokio::spawn(
+                async move { broker.lease_file("s-2", "2026/12/s-2/x").await.map(|_| ()) },
+            );
+        let Some(Message::RecordingFileRequest { request_id: id, .. }) =
+            bench.requests.recv().await
+        else {
+            panic!("a lease request was expected");
+        };
+        bench.broker.on_response(id, "s-2", false).await.unwrap();
+        assert_eq!(waiting.await.unwrap(), Err(BrokerError::Refused));
     }
 
     /// The module never blocks on the descriptor socket and opens no

@@ -21,6 +21,7 @@ use shared::messages::{
     DbChannelResolution, DbCloseCause, DbRouteMode, DbSessionEnd, DbTransportResolution, Message,
 };
 use vauban_proxy_db::engine::Engines;
+use vauban_proxy_db::journal::testing::MemorySink;
 use vauban_proxy_db::listener::{Backend, Listener, Settings};
 use vauban_proxy_db::postgres::PostgresEngine;
 use vauban_proxy_db::postgres::tracker::Kind;
@@ -39,6 +40,8 @@ struct Double {
     asset: Asset,
     sessions: AtomicUsize,
     reports: Mutex<Vec<Message>>,
+    journals: Mutex<Vec<(String, MemorySink)>>,
+    seals: Mutex<Vec<Message>>,
 }
 
 #[async_trait::async_trait]
@@ -61,6 +64,23 @@ impl Backend for Double {
     async fn authorize_channel(&self, _transport_id: &str) -> Option<DbChannelResolution> {
         let n = self.sessions.fetch_add(1, Ordering::SeqCst);
         Some(self.asset.resolution(n, "u-alice"))
+    }
+
+    async fn lease_journal(
+        &self,
+        session_id: &str,
+        _relative_path: &str,
+    ) -> Option<Box<dyn vauban_proxy_db::journal::Sink>> {
+        let sink = MemorySink::default();
+        self.journals
+            .lock()
+            .unwrap()
+            .push((session_id.to_string(), sink.clone()));
+        Some(Box::new(sink))
+    }
+
+    fn seal(&self, message: Message) {
+        self.seals.lock().unwrap().push(message);
     }
 
     async fn close_transport(&self, _transport_id: &str, _cause: DbCloseCause) {}
@@ -95,6 +115,8 @@ async fn e2e_openssh_tunnel_then_psql_reaches_postgresql() {
         asset: Asset::of(&cluster, DbRouteMode::DirectTls, None),
         sessions: AtomicUsize::new(0),
         reports: Mutex::new(Vec::new()),
+        journals: Mutex::new(Vec::new()),
+        seals: Mutex::new(Vec::new()),
     });
     let dial = Arc::new(Dial::default());
     let events = Arc::new(Events::default());
@@ -246,6 +268,26 @@ async fn e2e_openssh_tunnel_then_psql_reaches_postgresql() {
             .count(),
         2
     );
+    // Each served connection has its journal, sealed, with the
+    // statement it ran and not its constants.
+    let journals = backend.journals.lock().unwrap().clone();
+    let served: Vec<_> = journals
+        .iter()
+        .filter(|(_, sink)| sink.lines().iter().any(|l| l["kind"] == "query"))
+        .collect();
+    assert_eq!(served.len(), 2);
+    let all: String = served.iter().map(|(_, sink)| sink.text()).collect();
+    assert!(all.contains("SELECT ? + ?;"), "{all}");
+    assert!(!all.contains("40 + 2"), "{all}");
+    let seals = backend.seals.lock().unwrap().clone();
+    assert_eq!(seals.len(), journals.len(), "every journal is sealed");
+    for (session, sink) in &journals {
+        let bytes = sink.bytes.lock().unwrap().clone();
+        assert!(seals.iter().any(
+            |m| matches!(m, Message::DbRecordingEnd { session_id, blake3_hex, partial: false, .. }
+            if session_id == session && *blake3_hex == blake3::hash(&bytes).to_hex().to_string())
+        ));
+    }
     // The tunnel outlived its connections.
     assert_eq!(listener.transports(), 1);
 

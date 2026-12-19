@@ -589,3 +589,143 @@ async fn attack_cancel_from_another_user_or_with_a_stale_pair_reaches_nothing() 
         cluster.log()
     );
 }
+
+// ---------------------------------------------------------------------
+// The journal
+// ---------------------------------------------------------------------
+
+/// What a real session leaves in its journal: every statement, masked;
+/// the transaction and how it ended; the copies with their volume and
+/// hash; and nothing of the data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_journal_holds_the_shape_of_the_session_and_none_of_its_data() {
+    let Some(cluster) = Cluster::start().map(Arc::new) else {
+        return;
+    };
+    let proxy = Proxy::new(Asset::of(&cluster, DbRouteMode::DirectTls, None));
+    let door = proxy.door("u-alice").await;
+    let script = "\
+CREATE TABLE people (id int PRIMARY KEY, email text, salary numeric);
+BEGIN;
+INSERT INTO people VALUES (1, 'ada@contoso.com', 98765.43);
+UPDATE people SET salary = 123456.78 WHERE email = 'ada@contoso.com'; -- raise for ada
+COMMIT;
+BEGIN;
+DELETE FROM people WHERE id = 1;
+ROLLBACK;
+SELECT email FROM people WHERE id = $1 \\bind 1 \\g
+SELECT 1/0;
+COPY people FROM STDIN;
+2\tgrace@contoso.com\t55555.55
+\\.
+COPY people TO STDOUT;
+DO $body$ BEGIN PERFORM 'hidden-in-dollar-quotes'; END $body$;
+";
+    let (ok, out, err) = psql(&cluster, door, &tab(), script).await;
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("ada@contoso.com"),
+        "the client got its data: {out}"
+    );
+    proxy.wait_outcomes(1).await;
+
+    let sink = proxy.journals.lock().unwrap()[0].clone();
+    let text = sink.text();
+    // None of the data, in any form: constants, comments, rows, copy.
+    for data in [
+        "ada@contoso.com",
+        "grace@contoso.com",
+        "98765",
+        "123456",
+        "55555",
+        "raise for ada",
+        "hidden-in-dollar-quotes",
+        pg::ROLE_PASSWORD,
+    ] {
+        assert!(!text.contains(data), "`{data}` is in the journal:\n{text}");
+    }
+
+    let lines = sink.lines();
+    assert_eq!(lines[0]["format"], "postgres-jsonl-v1");
+    assert_eq!(lines[0]["route"], "direct_tls");
+    assert_eq!(lines[0]["role"], pg::ROLE);
+    assert_eq!(lines[0]["database"], pg::DATABASE);
+    let sql: Vec<&str> = lines.iter().filter_map(|l| l["sql"].as_str()).collect();
+    for expected in [
+        "CREATE TABLE people (id int PRIMARY KEY, email text, salary numeric);",
+        "INSERT INTO people VALUES (?, '?', ?);",
+        "UPDATE people SET salary = ? WHERE email = '?';",
+        "DELETE FROM people WHERE id = ?;",
+        "SELECT email FROM people WHERE id = $1",
+        "SELECT ?/?;",
+        "COPY people FROM STDIN;",
+        "COPY people TO STDOUT;",
+        "DO '?';",
+    ] {
+        assert!(
+            sql.iter().any(|s| s.trim() == expected),
+            "missing `{expected}` in {sql:#?}"
+        );
+    }
+    // The transactions: a commit and a rollback, each after a begin,
+    // told by the engine and not by the statements.
+    let tx: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["kind"] == "tx")
+        .filter_map(|l| l["event"].as_str())
+        .collect();
+    assert_eq!(tx, vec!["begin", "commit", "begin", "rollback"]);
+    // The failed statement, with its code.
+    let failed: Vec<_> = lines.iter().filter(|l| l["status"] == "error").collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["code"], "22012");
+    // The copies: direction, volume, hash; never the rows.
+    let copies: Vec<_> = lines.iter().filter(|l| l["kind"] == "copy").collect();
+    assert_eq!(copies.len(), 2, "{lines:#?}");
+    assert_eq!(copies[0]["direction"], "in");
+    assert_eq!(copies[1]["direction"], "out");
+    let row = b"2\tgrace@contoso.com\t55555.55\n";
+    assert_eq!(copies[0]["bytes"], row.len() as u64);
+    assert_eq!(copies[0]["blake3"], blake3::hash(row).to_hex().to_string());
+    // Sequence numbers never go back, and the last line is the end.
+    let seqs: Vec<u64> = lines.iter().filter_map(|l| l["seq"].as_u64()).collect();
+    let mut sorted = seqs.clone();
+    sorted.sort_unstable();
+    assert_eq!(seqs, sorted);
+    let last = lines.last().unwrap();
+    assert_eq!(last["kind"], "end");
+    assert_eq!(last["cause"], "client_closed");
+}
+
+/// A session cut while a transaction is open: the journal does not
+/// invent how it ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_journal_of_a_cut_session_says_the_transaction_outcome_is_unknown() {
+    let Some(cluster) = Cluster::start().map(Arc::new) else {
+        return;
+    };
+    let proxy = Proxy::new(Asset::of(&cluster, DbRouteMode::DirectTls, None));
+    let door = proxy.door("u-alice").await;
+    let mut client = RawClient::connect(door).await;
+    client.query("BEGIN").await;
+    assert_eq!(client.outcome().await, None);
+    client.query("CREATE TABLE cut (id int)").await;
+    assert_eq!(client.outcome().await, None);
+    client.query("SELECT pg_sleep(30)").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The client vanishes in the middle of a statement.
+    drop(client);
+    proxy.wait_outcomes(1).await;
+
+    let lines = proxy.journals.lock().unwrap()[0].lines();
+    let tx: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["kind"] == "tx")
+        .filter_map(|l| l["event"].as_str())
+        .collect();
+    assert_eq!(tx, vec!["begin", "unknown"]);
+    // The statement that got no answer is there, as unknown.
+    let pending: Vec<_> = lines.iter().filter(|l| l["status"] == "unknown").collect();
+    assert_eq!(pending.len(), 1, "{lines:#?}");
+    assert_eq!(pending[0]["sql"], "SELECT pg_sleep(?)");
+}

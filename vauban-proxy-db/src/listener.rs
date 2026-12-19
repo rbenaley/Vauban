@@ -20,9 +20,17 @@
 //! kind of channel is refused, and so is every channel while no
 //! adapter is registered.
 //!
+//! A SQL connection is not served without its journal. Once its route
+//! is open and before the client is answered, the file of the journal
+//! is leased from the supervisor and its header is written; a lease
+//! or a header that fails refuses the channel. While the connection
+//! lives the journal reaches the disk at least once per second; if it
+//! can no longer be written the connection is ended. At the end the
+//! journal gets its last line and its seal goes to vauban-audit.
+//!
 //! A SQL connection ends with its client, its engine, its deadline, a
-//! termination asked by vauban-web, or its transport. Its beginning
-//! and its end are reported to vauban-web.
+//! termination asked by vauban-web, its transport, or the loss of its
+//! journal. Its beginning and its end are reported to vauban-web.
 //!
 //! Everything this file needs from the rest of the appliance goes
 //! through [`Backend`]: the tests replace it with a double.
@@ -47,6 +55,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, info, warn};
 
 use crate::engine::{Engines, SessionOutcome};
+use crate::journal::{self, Recorder};
 use crate::registry::{Closer, Refusal, Registration, Registry};
 use crate::route::{BoxedStream, Routes};
 
@@ -74,6 +83,18 @@ pub trait Backend: Send + Sync + 'static {
     /// Authorize one SQL connection on a transport. `None` for every
     /// refusal. From a `Some` on, a session row exists.
     async fn authorize_channel(&self, transport_id: &str) -> Option<DbChannelResolution>;
+
+    /// Lease the file of a journal, created for writing, from the
+    /// supervisor. `None` when it cannot be had: the connection is
+    /// then not served.
+    async fn lease_journal(
+        &self,
+        session_id: &str,
+        relative_path: &str,
+    ) -> Option<Box<dyn journal::Sink>>;
+
+    /// Send the seal of a journal to vauban-audit.
+    fn seal(&self, message: Message);
 
     /// Send a report to vauban-web.
     fn report(&self, message: Message);
@@ -604,10 +625,42 @@ struct SessionReport {
     mandate_uuid: String,
     /// What is reported at the drop. `Internal` until a step says.
     outcome: SessionOutcome,
+    /// The journal, once it is started: sealed at the drop, whatever
+    /// ends the task.
+    journal: Option<OpenJournal>,
+}
+
+/// A started journal and what its seal names.
+struct OpenJournal {
+    recorder: Recorder,
+    protocol: String,
+    recording_dir: String,
 }
 
 impl Drop for SessionReport {
     fn drop(&mut self) {
+        if let Some(open) = self.journal.take() {
+            // A journal that was lost ends its connection as such,
+            // unless something already failed before it.
+            if open.recorder.is_lost() && !self.outcome.end.is_failure() {
+                self.outcome.end = DbSessionEnd::JournalLost;
+            }
+            let stats = open.recorder.finish(
+                self.outcome.end,
+                self.outcome.bytes_to_engine,
+                self.outcome.bytes_to_client,
+            );
+            self.backend.seal(Message::DbRecordingEnd {
+                session_id: self.session_id.clone(),
+                protocol: open.protocol,
+                blake3_hex: stats.blake3_hex,
+                total_bytes: stats.total_bytes,
+                total_events: stats.total_events,
+                duration_ms: stats.duration_ms,
+                partial: stats.partial,
+                meta_json_relative_path: journal::meta_relative_path(&open.recording_dir),
+            });
+        }
         info!(
             session_id = %self.session_id,
             end = self.outcome.end.as_str(),
@@ -693,6 +746,7 @@ async fn serve_channel(request: ChannelRequest) {
         session_id: resolution.session_id.clone(),
         mandate_uuid: mandate_uuid.clone(),
         outcome: SessionOutcome::ended(DbSessionEnd::Internal),
+        journal: None,
     };
     // The answer is for this transport and this mandate, or it is
     // not an answer to this request.
@@ -710,6 +764,18 @@ async fn serve_channel(request: ChannelRequest) {
             .await;
         return;
     };
+    // The engine of the journal, from the one list of engines.
+    let Some(journal_engine) = shared::db_mandate::Engine::from_protocol(&resolution.protocol)
+    else {
+        report.outcome = SessionOutcome::ended(DbSessionEnd::EngineRefused);
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        return;
+    };
+    let started = SystemTime::now();
+    let journal_header = journal::header(journal_engine, &resolution, started);
+    let protocol = resolution.protocol.clone();
     let deadline = resolution.session_deadline;
     if deadline.is_some_and(|deadline| unix_now() >= deadline) {
         report.outcome = SessionOutcome::ended(DbSessionEnd::Deadline);
@@ -745,6 +811,37 @@ async fn serve_channel(request: ChannelRequest) {
             return;
         }
     };
+
+    // 3. The journal, before the client is answered: its file, then
+    // its header on the disk. Without it the connection is not served.
+    let recording_dir = journal::recording_dir(&session_id, started);
+    let journal_path = journal::journal_relative_path(&recording_dir, journal_engine);
+    let leased = tokio::select! {
+        biased;
+        _ = closer.closed() => None,
+        leased = backend.lease_journal(&session_id, &journal_path) => leased,
+    };
+    let recorder = match leased.map(|sink| Recorder::start(sink, &journal_header)) {
+        Some(Ok(recorder)) => recorder,
+        Some(Err(_)) | None => {
+            warn!(session_id = %session_id, "sql: no journal; the connection is not served");
+            report.outcome = SessionOutcome::ended(DbSessionEnd::JournalLost);
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            return;
+        }
+    };
+    report.journal = Some(OpenJournal {
+        recorder: recorder.clone(),
+        protocol,
+        recording_dir: recording_dir.clone(),
+    });
+    // The row names its journal from now, whatever ends the
+    // connection and whoever closes the row.
+    backend.report(Message::DbSessionRecorded {
+        session_id: session_id.clone(),
+        recording_dir,
+    });
+
     reply.accept().await;
     backend.report(Message::DbSessionOpened {
         session_id: session_id.clone(),
@@ -753,15 +850,25 @@ async fn serve_channel(request: ChannelRequest) {
     });
     info!(session_id = %session_id, transport_id = %transport_id, "sql: connection opened");
 
-    // 3. The adapter, until the connection ends. Stopped from
-    // outside, it is dropped: both streams close with it.
+    // 4. The adapter, until the connection ends. Stopped from
+    // outside, it is dropped: both streams close with it. The journal
+    // reaches the disk at least once per interval, and its loss ends
+    // the connection.
     let client: BoxedStream = Box::new(channel.into_stream());
-    report.outcome = tokio::select! {
-        biased;
-        _ = closer.closed() => SessionOutcome::ended(DbSessionEnd::TransportClosed),
-        end = stopped(&mut stop) => SessionOutcome::ended(end),
-        () = until(deadline) => SessionOutcome::ended(DbSessionEnd::Deadline),
-        outcome = engine.serve(client, upstream) => outcome,
+    let serving = engine.serve(client, upstream, recorder.clone());
+    tokio::pin!(serving);
+    let mut sync = tokio::time::interval(journal::SYNC_INTERVAL);
+    sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    report.outcome = loop {
+        tokio::select! {
+            biased;
+            _ = closer.closed() => break SessionOutcome::ended(DbSessionEnd::TransportClosed),
+            end = stopped(&mut stop) => break SessionOutcome::ended(end),
+            () = until(deadline) => break SessionOutcome::ended(DbSessionEnd::Deadline),
+            () = recorder.lost() => break SessionOutcome::ended(DbSessionEnd::JournalLost),
+            outcome = &mut serving => break outcome,
+            _ = sync.tick() => recorder.sync(),
+        }
     };
 }
 
