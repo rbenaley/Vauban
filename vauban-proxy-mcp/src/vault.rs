@@ -1133,6 +1133,47 @@ mod tests {
             .unwrap();
     }
 
+    /// A message on the vault pipe that is no decrypt answer is skipped:
+    /// the client keeps reading and the open gets the answer behind it.
+    #[tokio::test]
+    async fn a_stray_message_on_the_vault_pipe_is_skipped() {
+        let (client_ch, vault_ch) = IpcChannel::pair().unwrap();
+        let limit = crate::test_support::WAIT_LIMIT;
+        let client = VaultDecryptClient::new(client_ch)
+            .unwrap()
+            .with_deadline(limit);
+        tokio::spawn(Arc::clone(&client).process_incoming());
+        let vault = std::thread::spawn(move || {
+            let Message::VaultDecryptBound { request_id, .. } = vault_ch.recv().unwrap() else {
+                panic!("a decrypt request");
+            };
+            vault_ch
+                .send(&Message::Control(shared::messages::ControlMessage::Ping {
+                    seq: 7,
+                }))
+                .unwrap();
+            vault_ch
+                .send(&Message::VaultDecryptResponse {
+                    request_id,
+                    plaintext: Some(SensitiveString::new("the-bearer".to_string())),
+                    error: None,
+                })
+                .unwrap();
+            vault_ch
+        });
+        let got = tokio::time::timeout(
+            limit,
+            materialise_upstream_bearer(Some(&client), test_sealed_for(ASSET_A), ASSET_A),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.as_deref().map(|b| b.as_str()), Some("the-bearer"));
+        let _vault_ch = tokio::task::spawn_blocking(move || vault.join().unwrap())
+            .await
+            .unwrap();
+    }
+
     /// Invariant: the vault's answer is only awaited under the deadline,
     /// and only the vault's seal words make a forgery (source scan).
     #[test]
