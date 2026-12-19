@@ -781,3 +781,53 @@ async fn limit_kill_built_by_a_statement_is_the_engine_rule_and_is_journaled() {
         );
     }
 }
+
+/// A parameter sent ahead of its execution in pieces, then a reset of
+/// the statement: the two commands of the binary protocol that have
+/// no answer or an answer of their own. The data sent ahead is never
+/// in the journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_long_data_and_statement_reset_on_mysql_and_mariadb() {
+    for flavor in Flavor::ALL {
+        let Some(cluster) = Cluster::start(flavor).map(Arc::new) else {
+            continue;
+        };
+        let proxy = Proxy::new(Asset::of(&cluster, DbRouteMode::DirectTls, None));
+        let door = proxy.door("u-alice").await;
+        let mut raw = Raw::connect(door).await;
+        let statement = raw.prepare("SELECT LENGTH(?)").await;
+        // Two pieces for parameter 0: no answer to either.
+        for piece in ["S3CR3T-first-", "S3CR3T-second"] {
+            let mut long = vec![0x18];
+            long.extend_from_slice(&statement.to_le_bytes());
+            long.extend_from_slice(&0u16.to_le_bytes());
+            long.extend_from_slice(piece.as_bytes());
+            raw.send(0, &long).await;
+        }
+        // The execution declares the type and carries no value.
+        let mut execute = vec![0x17];
+        execute.extend_from_slice(&statement.to_le_bytes());
+        execute.push(0);
+        execute.extend_from_slice(&1u32.to_le_bytes());
+        execute.extend_from_slice(&[0, 1, 0xFB, 0x00]);
+        raw.send(0, &execute).await;
+        let Answer::Rows(rows) = raw.answer().await else {
+            panic!("{flavor:?}: a row expected");
+        };
+        // A binary row: header, null bitmap, then the integer 26.
+        assert_eq!(rows.len(), 1, "{flavor:?}");
+        assert_eq!(rows[0][2], 26, "{flavor:?}: {:?}", rows[0]);
+
+        // Reset: an OK of its own, and the statement is still there.
+        let mut reset = vec![0x1A];
+        reset.extend_from_slice(&statement.to_le_bytes());
+        raw.send(0, &reset).await;
+        assert_eq!(raw.packet().await[0], 0x00, "{flavor:?}");
+        assert!(matches!(raw.query("SELECT 1").await, Answer::Rows(r) if r.len() == 1));
+        raw.send(0, &[0x01]).await;
+        proxy.wait_outcomes(1).await;
+        let text = proxy.journals.lock().unwrap()[0].text();
+        assert!(!text.contains("S3CR3T"), "{flavor:?}: {text}");
+        assert!(text.contains("SELECT LENGTH(?)"), "{flavor:?}: {text}");
+    }
+}
