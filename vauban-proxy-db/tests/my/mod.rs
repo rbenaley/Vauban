@@ -413,6 +413,17 @@ pub struct Proxy {
 }
 
 impl Proxy {
+    /// Test the route of the asset as an administrator would from
+    /// its page: open it, sign in, close.
+    pub async fn probe(&self) -> Result<(), &'static str> {
+        let upstream = self
+            .routes
+            .open(self.asset.resolution(9_000, "u-admin"))
+            .await
+            .map_err(|e| e.code())?;
+        self.engine.probe(upstream).await
+    }
+
     pub fn new(asset: Asset) -> Arc<Self> {
         let events = Arc::new(Events::default());
         let dial = Arc::new(Dial::default());

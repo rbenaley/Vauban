@@ -280,6 +280,49 @@ open no new connection. A server certificate renewed under the same
 CA and name needs no action; with a pin, the pin must be updated
 first. The operator bundle is read again at each start of the proxy.
 
+### 5.1 Testing a route
+
+The page of a SQL asset has a **Test connection** button, for an
+administrator who has just created or changed the asset. It tests
+the asset as it is saved.
+
+```mermaid
+sequenceDiagram
+    participant B as Administrator
+    participant W as vauban-web
+    participant A as vauban-access
+    participant P as vauban-proxy-db
+    participant E as Engine
+
+    B->>W: Test connection (assets:manage, CSRF)
+    W->>A: authorize a test of this asset
+    A-->>W: route, role, signed token (30 s)
+    W->>P: test, with that answer as it came
+    P->>E: the route, verified TLS, sign-in of the role
+    P->>E: goodbye
+    P-->>W: nothing, or the code of what refused
+    W-->>B: "Connection succeeded", or a sentence and the code
+```
+
+The test opens the route exactly as a SQL connection would (the
+gateway hop, the verified TLS, the sign-in with the vault
+credential) and closes. It runs no statement, creates no session
+and writes no journal. It needs no mandate and no access rule: an
+administrator tests an asset before anyone is granted it.
+
+- `vauban-access` decides again that the caller manages assets, from
+  the row of the user, and signs the token for the stored
+  destination only. `vauban-web` relays the answer; it cannot ask
+  the supervisor for a SQL destination itself.
+- The SQL proxy cannot start a test: the verb is refused from its
+  pipe. What a compromised proxy can obtain is unchanged
+  ([§14.3](#143-what-a-compromised-proxy-sees)).
+- At most four tests run at once, each bounded to 30 seconds.
+- A failure is shown as one of the codes of [§13](#13-stable-codes)
+  with a sentence. A test does not replace the first real
+  connection: it proves the route and the credential, not the
+  rights of the role on its data.
+
 ---
 
 ## 6. Life of a Connection
@@ -470,7 +513,7 @@ start-up. From then on it can open no file and no socket by name.
 
 | From | To | What travels |
 |---|---|---|
-| `vauban-web` | `vauban-proxy-db` | The address a mandate was issued to and its window; the revocation of a mandate; the order to close one SQL connection. Back: readiness, tunnels opened and closed, connections opened, recorded and closed |
+| `vauban-web` | `vauban-proxy-db` | The address a mandate was issued to and its window; the revocation of a mandate; the order to close one SQL connection; the test of a route ([§5.1](#51-testing-a-route)). Back: readiness, tunnels opened and closed, connections opened, recorded and closed, the outcome of a test |
 | `vauban-proxy-db` | `vauban-access` | Resolve a secret; authorize a connection or a cancellation; record that a tunnel ended; close what a previous life of the proxy left open |
 | `vauban-proxy-db` | `vauban-vault` | Decrypt a credential, in the credentials domain only |
 | `vauban-proxy-db` | `vauban-audit` | Audit events; the seal of a journal |
@@ -661,6 +704,10 @@ the sentence in the session list):
 | TLS | `tls_unknown_issuer`, `tls_name_mismatch`, `tls_pin_mismatch`, `tls_not_valid_now`, `tls_certificate_refused`, `tls_handshake`, `tls_timeout`, `tls_invalid_server_name`, `tls_invalid_asset_ca`, `tls_invalid_operator_bundle`, `tls_invalid_pin`, `tls_configuration` |
 | Vault | `vault_not_an_envelope`, `vault_refused`, `vault_unavailable` |
 
+**Route test:** `probe_busy` (four tests already run),
+`probe_timeout`, `probe_proxy_unavailable`, `probe_unavailable`,
+besides the codes above.
+
 **PostgreSQL:** `pg_not_postgres`, `pg_protocol_version`,
 `pg_no_role`, `pg_role_refused`, `pg_database_refused`,
 `pg_replication_refused`, `pg_parameter_refused` for the client;
@@ -790,6 +837,7 @@ set.
 | **SQL access unavailable** | Supervisor and `vauban-proxy-db` logs | The proxy is not ready |
 | SSH authentication fails | `vauban-proxy-db` log, the mandate list | Window over, mandate replaced or revoked, another source address |
 | Tunnel up, SQL connection refused at once | The code in the client message and in the session list | A `tls_*`, `gateway_*` or `*_engine_*` code of [§13](#13-stable-codes) |
+| Any of the codes below, without a client | **Test connection** on the page of the asset | The same check, run by Vauban alone |
 | `tls_name_mismatch` | **TLS server name** of the asset against the certificate | The name configured is the routing address, not the certificate's name |
 | `tls_unknown_issuer` | **Private CA** of the asset; the operator bundle | The CA is missing; an asset CA excludes the bundle and the public roots |
 | `pg_role_refused`, `my_role_refused` | The SQL tab of the client | The client names a role other than the asset's |

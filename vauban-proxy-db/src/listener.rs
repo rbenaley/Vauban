@@ -182,6 +182,8 @@ pub struct Listener {
     sql: Option<Sql>,
     /// The live SQL connections, each with the way to stop it.
     sessions: Mutex<std::collections::HashMap<String, SessionStop>>,
+    /// The places of the tests of a route.
+    probes: tokio::sync::Semaphore,
 }
 
 /// What serves an authorized channel.
@@ -205,6 +207,14 @@ pub const MAX_CHANNELS_HELD: usize = 64;
 
 /// How long a client has to say what its channel is.
 pub const FIRST_WORD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tests of a route that may run at once. A test is asked by an
+/// administrator from a page; more than a few at a time is not use.
+pub const MAX_PROBES: usize = 4;
+
+/// How long a test of a route may take, the gateway and the sign-in
+/// included.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Listener {
     /// A listener that serves no channel: transports only.
@@ -244,6 +254,7 @@ impl Listener {
             resets: AtomicU64::new(0),
             sql,
             sessions: Mutex::new(std::collections::HashMap::new()),
+            probes: tokio::sync::Semaphore::new(MAX_PROBES),
         })
     }
 
@@ -359,6 +370,57 @@ impl Listener {
             }
             _ => false,
         }
+    }
+
+    /// Handle a request of vauban-web to test the route of an asset.
+    /// `true` when the message was one. The test runs apart from the
+    /// loop that reads the pipe, and its outcome goes back to
+    /// vauban-web as a code.
+    pub fn handle_probe(self: &Arc<Self>, message: &Message) -> bool {
+        let Message::DbProbe {
+            request_id,
+            resolution,
+        } = message
+        else {
+            return false;
+        };
+        let request_id = *request_id;
+        let resolution = (**resolution).clone();
+        let listener = Arc::clone(self);
+        tokio::spawn(async move {
+            let asset_uuid = resolution.asset_uuid.clone();
+            let code = listener.probe(resolution).await.err();
+            info!(asset_uuid = %asset_uuid, code, "sql: route test done");
+            listener.backend.report(Message::DbProbeResult {
+                request_id,
+                code: code.map(str::to_string),
+            });
+        });
+        true
+    }
+
+    /// Test a route: open it as a SQL connection would, sign in as
+    /// the role of the asset, close. Nothing is served, no journal is
+    /// written and no place of a transport is taken. At most
+    /// [`MAX_PROBES`] run at once.
+    pub async fn probe(&self, resolution: DbChannelResolution) -> Result<(), &'static str> {
+        let _permit = self.probes.try_acquire().map_err(|_| "probe_busy")?;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err("probe_proxy_stopping");
+        }
+        let sql = self.sql.as_ref().ok_or("probe_unsupported")?;
+        let engine = sql
+            .engines
+            .get(&resolution.protocol)
+            .ok_or("probe_unsupported")?;
+        let routes = Arc::clone(&sql.routes);
+        let test = async move {
+            let upstream = routes.open(resolution).await.map_err(|e| e.code())?;
+            engine.probe(upstream).await
+        };
+        tokio::time::timeout(PROBE_TIMEOUT, test)
+            .await
+            .map_err(|_| "probe_timeout")?
     }
 
     /// Accept connections on the inherited listening socket, until the

@@ -831,3 +831,69 @@ async fn e2e_long_data_and_statement_reset_on_mysql_and_mariadb() {
         assert!(text.contains("SELECT LENGTH(?)"), "{flavor:?}: {text}");
     }
 }
+
+// ---------------------------------------------------------------------
+// The test of a route, asked from the page of an asset
+// ---------------------------------------------------------------------
+
+/// The test opens the route and signs in as the role, on the three
+/// routes, and leaves nothing behind: no journal, no session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_route_test_signs_in_on_the_three_routes() {
+    for flavor in Flavor::ALL {
+        let Some(cluster) = Cluster::start(flavor).map(Arc::new) else {
+            continue;
+        };
+        for mode in DbRouteMode::ALL {
+            let gateway = match mode {
+                DbRouteMode::DirectTls => None,
+                _ => Some(Gateway::start().await),
+            };
+            let proxy = Proxy::new(Asset::of(&cluster, mode, gateway.as_ref()));
+            // Twice: the first sign-in of an account is not the second.
+            for _ in 0..2 {
+                assert_eq!(proxy.probe().await, Ok(()), "{flavor:?} {mode:?}");
+            }
+            assert!(proxy.journals.lock().unwrap().is_empty());
+            assert!(proxy.outcomes.lock().unwrap().is_empty());
+        }
+    }
+}
+
+/// What a connection would be refused for, the test says with the
+/// same code, and the password is not decrypted for an engine that
+/// was not verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn route_test_names_what_refuses() {
+    for flavor in Flavor::ALL {
+        let Some(cluster) = Cluster::start(flavor).map(Arc::new) else {
+            continue;
+        };
+        let asset = || Asset::of(&cluster, DbRouteMode::DirectTls, None);
+        let mut wrong_name = asset();
+        wrong_name.tls_server_name = "db02.contoso.com".into();
+        let mut wrong_pin = asset();
+        wrong_pin.tls_cert_pin = Some("00".repeat(32));
+        let mut no_ca = asset();
+        no_ca.tls_ca_pem = None;
+        for (asset, code) in [
+            (wrong_name, "tls_name_mismatch"),
+            (wrong_pin, "tls_pin_mismatch"),
+            (no_ca, "tls_unknown_issuer"),
+        ] {
+            let proxy = Proxy::new(asset);
+            assert_eq!(proxy.probe().await, Err(code), "{flavor:?}");
+            assert!(
+                proxy.vault.asked.lock().unwrap().is_empty(),
+                "{flavor:?} {code}"
+            );
+        }
+        let mut wrong_password = asset();
+        wrong_password.password = Some("not-the-password".into());
+        assert_eq!(
+            Proxy::new(wrong_password).probe().await,
+            Err("my_engine_refused"),
+            "{flavor:?}"
+        );
+    }
+}

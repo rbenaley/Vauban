@@ -374,6 +374,31 @@ impl AccessIpcClient {
         }
     }
 
+    /// Ask vauban-access to authorize one test of the route of a SQL
+    /// asset. `Ok(None)` when it refuses: the caller does not manage
+    /// assets, or the asset is not a SQL asset with a usable route.
+    /// vauban-access decides both again; nothing here is the decision.
+    pub async fn issue_db_probe(
+        &self,
+        user_uuid: &str,
+        asset_uuid: &str,
+    ) -> AppResult<Option<shared::messages::DbChannelResolution>> {
+        let resp = self
+            .send_access_request(AccessReq::IssueDbProbe {
+                user_uuid: user_uuid.to_string(),
+                asset_uuid: asset_uuid.to_string(),
+            })
+            .await?;
+        match resp {
+            AccessResp::DbChannelAuthorized(resolution) => Ok(Some(*resolution)),
+            AccessResp::DbChannelRefused => Ok(None),
+            AccessResp::Error(e) => Err(AppError::Ipc(e)),
+            _ => Err(AppError::Ipc(
+                "unexpected response for IssueDbProbe".to_string(),
+            )),
+        }
+    }
+
     /// Ask vauban-access to revoke a SQL mandate. `Ok(false)` when it
     /// was unknown or already revoked.
     pub async fn revoke_db_mandate(

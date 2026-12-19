@@ -206,7 +206,8 @@ pub fn denied_response(msg: &Message) -> Option<Message> {
                 },
                 AccessRequest::ResolveDbTransport { .. } => AccessResponse::DbTransportRefused,
                 AccessRequest::AuthorizeDbChannel { .. }
-                | AccessRequest::AuthorizeDbCancel { .. } => AccessResponse::DbChannelRefused,
+                | AccessRequest::AuthorizeDbCancel { .. }
+                | AccessRequest::IssueDbProbe { .. } => AccessResponse::DbChannelRefused,
                 AccessRequest::CloseDbTransport { .. } => {
                     AccessResponse::DbTransportClosed { closed: false }
                 }
@@ -517,6 +518,12 @@ mod tests {
             session_id: "s".into(),
         })
     }
+    fn db_probe() -> Message {
+        req(AccessRequest::IssueDbProbe {
+            user_uuid: "u".into(),
+            asset_uuid: "a".into(),
+        })
+    }
     fn db_revoke() -> Message {
         req(AccessRequest::RevokeDbMandate {
             mandate_uuid: "m".into(),
@@ -546,6 +553,9 @@ mod tests {
             for (msg, name) in [
                 (db_issue(), "IssueDbMandate"),
                 (db_revoke(), "RevokeDbMandate"),
+                // The test of a route: the SQL proxy cannot ask for
+                // one by itself.
+                (db_probe(), "IssueDbProbe"),
             ] {
                 assert_eq!(
                     is_authorized(peer, &msg),

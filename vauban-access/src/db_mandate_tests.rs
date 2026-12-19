@@ -2158,3 +2158,118 @@ async fn transports_of_a_previous_proxy_instance_are_closed_at_its_restart() {
     // The mandate is untouched: inside its window it opens again.
     assert!(s.resolve_at(hash, CLIENT_IP, Utc::now(), 3).await.is_ok());
 }
+
+// ---------------------------------------------------------------------
+// The test of a route, asked by an administrator
+// ---------------------------------------------------------------------
+
+/// A test needs no mandate, no transport and no rule: the answer is
+/// built from the asset as it is stored, the token is signed for the
+/// SQL proxy and that endpoint, and nothing is written.
+#[tokio::test]
+async fn probe_is_authorized_for_the_stored_route_and_writes_nothing() {
+    let s = Scenario::new().await;
+    let (issuer, verifying) = key();
+    let mut conn = s.pool.get().await.unwrap();
+    let now = Utc::now();
+    let r = authorize_probe(
+        &mut conn,
+        &issuer,
+        &s.user_uuid.to_string(),
+        &s.asset_uuid.to_string(),
+        now,
+    )
+    .await
+    .expect("authorized");
+    drop(conn);
+
+    assert!(r.is_consistent());
+    assert!(r.mandate_uuid.is_empty() && r.transport_id.is_empty());
+    assert_eq!(r.asset_uuid, s.asset_uuid.to_string());
+    assert_eq!(r.protocol, "postgres");
+    assert_eq!(
+        (r.broker_host.as_str(), r.broker_port),
+        ("db01.contoso.com", 5432)
+    );
+    assert_eq!(r.sql_password_ciphertext.as_deref(), Some("v1:c"));
+    let deadline = r.session_deadline.expect("a test is bounded");
+    assert!(deadline > now.timestamp() && deadline <= now.timestamp() + PROBE_SECONDS);
+
+    SessionToken::verify_bytes(
+        &r.session_token,
+        &verifying,
+        token_now(),
+        &Verifier::Supervisor {
+            host: "db01.contoso.com".into(),
+            port: 5432,
+            target_service: Service::ProxyDb.as_token_discriminant(),
+            session_id: r.session_id.clone(),
+        },
+    )
+    .expect("the supervisor accepts it for that endpoint");
+    // No session row, no transport, no mandate.
+    assert!(s.sessions().await.is_empty());
+    let mut conn = s.pool.get().await.unwrap();
+    let transports: i64 = db_transports::table
+        .filter(db_transports::user_id.eq(s.user_id))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(transports, 0);
+}
+
+/// What is not a SQL asset that lives, and who is not an account that
+/// lives, get no test.
+#[tokio::test]
+async fn probe_is_refused_for_an_unknown_asset_and_an_inactive_caller() {
+    let s = Scenario::new().await;
+    let (issuer, _) = key();
+    let user = s.user_uuid.to_string();
+    let asset = s.asset_uuid.to_string();
+    let mut conn = s.pool.get().await.unwrap();
+    for (u, a) in [
+        (user.as_str(), Uuid::new_v4().to_string()),
+        (Uuid::new_v4().to_string().as_str(), asset.clone()),
+        ("not-a-uuid", asset.clone()),
+    ]
+    .map(|(u, a)| (u.to_string(), a))
+    {
+        assert!(
+            authorize_probe(&mut conn, &issuer, &u, &a, Utc::now())
+                .await
+                .is_err(),
+            "{u} {a}"
+        );
+    }
+    drop(conn);
+    s.sql(&format!(
+        "UPDATE users SET is_active = false WHERE id = {}",
+        s.user_id
+    ))
+    .await;
+    let mut conn = s.pool.get().await.unwrap();
+    assert_eq!(
+        authorize_probe(&mut conn, &issuer, &user, &asset, Utc::now())
+            .await
+            .err(),
+        Some("caller inactive")
+    );
+}
+
+/// Without a policy to decide `assets:manage`, the verb refuses: the
+/// permission is never taken from what the caller says.
+#[tokio::test]
+async fn attack_probe_without_a_permission_decision_is_refused() {
+    let s = Scenario::new().await;
+    let (issuer, _) = key();
+    let answer = handle_issue_probe(
+        &s.pool,
+        None,
+        &issuer,
+        &s.user_uuid.to_string(),
+        &s.asset_uuid.to_string(),
+    )
+    .await;
+    assert!(matches!(answer, AccessResponse::DbChannelRefused));
+}

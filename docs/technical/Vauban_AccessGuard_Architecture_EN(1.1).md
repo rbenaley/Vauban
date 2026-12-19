@@ -765,7 +765,7 @@ session it already holds. No proxy asks for its neighbour's target.
 | `ProxyRdp` | `web` |
 | `ProxyIacs` | `proxy_iacs`; `web` claims the session and asks for no connection |
 | `ProxyMcp` | `web`, `proxy_mcp` (a further connection of a visit) |
-| `ProxyDb` | `proxy_db` alone; `web` never holds a token for a SQL connection |
+| `ProxyDb` | `proxy_db` alone. `web` never asks for a SQL destination: the one token it carries, for the test of a route an administrator asks from the page of an asset, it relays to `proxy_db` |
 | `Mailer` | `mailer`, without a token, behind the relay whitelist |
 | `Auth` | `auth`, without a token, behind the directory whitelist |
 

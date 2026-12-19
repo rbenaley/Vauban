@@ -499,7 +499,7 @@ async fn main_loop(
     supervisor: &AsyncIpcChannel,
     supervisor_tx: &mpsc::UnboundedSender<Message>,
     web: &AsyncIpcChannel,
-    listener: &Listener,
+    listener: &Arc<Listener>,
     state: &ServiceState,
     access: &AccessClient,
     broker: &Broker,
@@ -547,7 +547,7 @@ async fn main_loop(
             },
             result = web.recv() => match result {
                 Ok(message) => {
-                    if !listener.handle_web_message(&message) {
+                    if !listener.handle_web_message(&message) && !listener.handle_probe(&message) {
                         debug!("unhandled message from vauban-web");
                     }
                 }

@@ -1,8 +1,12 @@
 //! IPC client for the SQL proxy (`vauban-proxy-db`).
 //!
-//! The web tier tells the proxy two things, and nothing else: the
-//! address a new mandate was issued to, and that a mandate is revoked.
-//! Neither message carries a secret or a hash.
+//! The web tier tells the proxy the address a new mandate was issued
+//! to, that a mandate is revoked, and that a SQL connection must
+//! close. None of these carries a secret or a hash.
+//!
+//! It also relays the test of a route an administrator asks from the
+//! page of an asset: the authorization vauban-access wrote for it
+//! goes to the proxy as it came, and a code comes back.
 //!
 //! The service is unavailable until it says it is ready. Before that,
 //! nothing is announced: a mandate whose address the listener does not
@@ -11,11 +15,19 @@
 
 use crate::error::{AppError, AppResult};
 use crate::ipc::correlated::{CorrelatedIpcCore, CorrelatedIpcErrorExt};
-use shared::messages::Message;
+use shared::messages::{DbChannelResolution, Message};
+use std::collections::HashMap;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+/// How long the outcome of a route test is waited for. The proxy
+/// bounds the test itself at 30 seconds.
+pub const PROBE_WAIT: Duration = Duration::from_secs(40);
 
 /// The web end of the pipe to the SQL proxy.
 pub struct ProxyDbClient {
@@ -23,6 +35,8 @@ pub struct ProxyDbClient {
     /// Whether the proxy said its listener is up and synchronized.
     /// False at creation.
     ready: AtomicBool,
+    /// Route tests whose outcome is awaited.
+    pending_probes: StdMutex<HashMap<u64, oneshot::Sender<Option<String>>>>,
 }
 
 impl ProxyDbClient {
@@ -32,6 +46,7 @@ impl ProxyDbClient {
         Ok(Arc::new(Self {
             core: CorrelatedIpcCore::from_fds(read_fd, write_fd)?,
             ready: AtomicBool::new(false),
+            pending_probes: StdMutex::new(HashMap::new()),
         }))
     }
 
@@ -51,18 +66,49 @@ impl ProxyDbClient {
         let result = self
             .core
             .process_loop(|message| async {
-                match message {
-                    Message::DbProxyReady { ready } => {
-                        tracing::info!(ready, "SQL proxy reported its state");
-                        self.set_ready(ready);
-                    }
-                    other => on_event(other).await,
+                if let Some(other) = self.apply(message) {
+                    on_event(other).await;
                 }
             })
             .await
             .map_err(|e| e.into_app_ipc());
         self.set_ready(false);
         result
+    }
+
+    /// Apply what the proxy says that this client holds the state of:
+    /// its readiness, and the outcome of a route test someone waits
+    /// for. Anything else is given back.
+    fn apply(&self, message: Message) -> Option<Message> {
+        match message {
+            Message::DbProxyReady { ready } => {
+                tracing::info!(ready, "SQL proxy reported its state");
+                self.set_ready(ready);
+                None
+            }
+            Message::DbProbeResult { request_id, code } => {
+                crate::ipc::correlated::deliver_or_warn(
+                    &self.pending_probes,
+                    request_id,
+                    code,
+                    "proxy_db",
+                );
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    /// Read the pipe with a blocking receive, on a thread of its own.
+    /// For a pump that must outlive the runtime that created the
+    /// client; what the proxy reports beyond its own state is dropped.
+    pub fn process_incoming_blocking_on(&self, rt: &tokio::runtime::Runtime) -> AppResult<()> {
+        self.core
+            .process_blocking_on(rt, |message| {
+                let _ = self.apply(message);
+                async {}
+            })
+            .map_err(|e| e.into_app_ipc())
     }
 
     /// Record what the proxy says about itself. Called when it reports
@@ -110,6 +156,28 @@ impl ProxyDbClient {
             .send_fire_and_forget(&Message::DbMandateRevoke {
                 mandate_uuid: mandate_uuid.to_string(),
             })
+            .map_err(|e| e.into_app_ipc())
+    }
+
+    /// Test the route of an asset: the proxy opens it as a SQL
+    /// connection would, signs in and closes. `resolution` is the
+    /// authorization vauban-access wrote for this test.
+    ///
+    /// `Ok(None)` when the role signed in; `Ok(Some(code))` with the
+    /// stable code of what refused. Refused while the proxy is not
+    /// ready.
+    pub async fn probe(&self, resolution: DbChannelResolution) -> AppResult<Option<String>> {
+        if !self.is_ready() {
+            return Err(AppError::Ipc("the SQL proxy is not ready".to_string()));
+        }
+        let request_id = self.core.alloc_id();
+        let message = Message::DbProbe {
+            request_id,
+            resolution: Box::new(resolution),
+        };
+        self.core
+            .request(&self.pending_probes, request_id, &message, Some(PROBE_WAIT))
+            .await
             .map_err(|e| e.into_app_ipc())
     }
 

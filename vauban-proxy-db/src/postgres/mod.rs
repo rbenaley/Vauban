@@ -146,6 +146,22 @@ impl Engine for PostgresEngine {
         Self::refuse(client, &wire::error_response("FATAL", "08006", &message)).await;
     }
 
+    async fn probe(&self, upstream: Upstream) -> Result<(), &'static str> {
+        let database = upstream.resolution().sql_database.clone();
+        let established = tokio::time::timeout(
+            ENGINE_TIMEOUT,
+            upstream::establish(upstream, database.as_deref(), &[]),
+        )
+        .await
+        .map_err(|_| "pg_engine_timeout")?
+        .map_err(|e| e.code())?;
+        // Signed in: say goodbye as a client does, and close.
+        let mut stream = established.stream;
+        let _ = stream.write_all(&[b'X', 0, 0, 0, 4]).await;
+        let _ = stream.shutdown().await;
+        Ok(())
+    }
+
     async fn serve(
         &self,
         mut client: BoxedStream,

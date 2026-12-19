@@ -154,6 +154,14 @@ route.
 Vauban never falls back from one route to another, and never tries
 without TLS when a check fails.
 
+**Test the asset.** After you save the asset, its page has a
+**Test connection** button. Vauban opens the route you configured,
+checks the certificate, signs in with the role and closes; it runs
+no statement. "Connection succeeded" means the route and the
+credential are right. Otherwise the page shows a sentence and a
+code, the same codes as in the troubleshooting table below. The
+button tests the asset as saved: save a change before you test it.
+
 ### 3. Set the role
 
 In the asset, the user name and the password are those of the **SQL

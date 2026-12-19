@@ -999,7 +999,224 @@ async fn authorize(
         return Err("connection deadline already past");
     }
 
-    // What the connection needs, read from the rows as they are now.
+    let RouteParts {
+        hostname,
+        sql_port,
+        sql_role,
+        config,
+        route_mode,
+        tls_server_name,
+        tls_ca_pem,
+        tls_cert_pin,
+        broker_host,
+        broker_port,
+        gateway,
+    } = route_parts(conn, &target).await?;
+
+    let session_uuid = match origin {
+        Some(origin) => {
+            // The connection the cancel is about: live, of this user,
+            // on this asset, of this engine. Nothing is written.
+            let live: i64 = proxy_sessions::table
+                .filter(proxy_sessions::uuid.eq(origin))
+                .filter(proxy_sessions::user_id.eq(user_id))
+                .filter(proxy_sessions::asset_id.eq(asset_id))
+                .filter(proxy_sessions::session_type.eq(&protocol))
+                .filter(proxy_sessions::db_mandate_id.is_not_null())
+                .filter(proxy_sessions::status.eq_any(["connecting", "active"]))
+                .count()
+                .get_result(conn)
+                .await
+                .map_err(|_| "db error loading the session to cancel")?;
+            if live != 1 {
+                return Err("no live connection of this user on this asset to cancel");
+            }
+            origin
+        }
+        None => {
+            let session_uuid = Uuid::new_v4();
+            insert_session(
+                conn,
+                NewSession {
+                    session_uuid,
+                    transport_row_id,
+                    mandate_id,
+                    user_id,
+                    asset_id,
+                    protocol: protocol.clone(),
+                    role: sql_role.clone(),
+                    peer_ip,
+                    max_session_duration: grant.max_session_duration,
+                    session_deadline,
+                    quota: max_channels.clamp(1, MAX_CHANNELS_CEILING),
+                    now,
+                },
+            )
+            .await?;
+            session_uuid
+        }
+    };
+
+    let resolution = seal(
+        key,
+        RouteParts {
+            hostname,
+            sql_port,
+            sql_role,
+            config,
+            route_mode,
+            tls_server_name,
+            tls_ca_pem,
+            tls_cert_pin,
+            broker_host,
+            broker_port,
+            gateway,
+        },
+        target.route_revision,
+        Ids {
+            mandate_uuid: mandate_uuid.to_string(),
+            transport_id: transport_uuid.to_string(),
+            session_uuid,
+            user_uuid: user_uuid_text,
+            asset_uuid: asset_uuid_text,
+            protocol,
+        },
+        session_deadline,
+    )?;
+    info!(
+        mandate_uuid = %resolution.mandate_uuid,
+        transport_id = %resolution.transport_id,
+        session_id = %resolution.session_id,
+        user_uuid = %resolution.user_uuid,
+        asset_uuid = %resolution.asset_uuid,
+        "SQL channel authorized"
+    );
+    Ok(resolution)
+}
+
+/// How long a test of a route may take before it is cut, in seconds.
+/// The token it carries lives less; this bounds the sign-in.
+pub const PROBE_SECONDS: i64 = 30;
+
+/// `IssueDbProbe` with the service's pool: the answer, with every
+/// refusal turned into the one that carries no reason.
+pub async fn handle_issue_probe(
+    pool: &crate::db::DbPool,
+    enforcer: Option<&casbin::Enforcer>,
+    key: &TokenIssuerKey,
+    user_uuid: &str,
+    asset_uuid: &str,
+) -> AccessResponse {
+    let mut conn = match pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            warn!(error = %e, "IssueDbProbe: DB connection error, refuse");
+            return AccessResponse::DbChannelRefused;
+        }
+    };
+    if !crate::handlers::caller_manages_assets(&mut conn, enforcer, user_uuid).await {
+        info!(
+            user_uuid,
+            "IssueDbProbe refused: caller lacks assets:manage"
+        );
+        return AccessResponse::DbChannelRefused;
+    }
+    match authorize_probe(&mut conn, key, user_uuid, asset_uuid, Utc::now()).await {
+        Ok(resolution) => AccessResponse::DbChannelAuthorized(Box::new(resolution)),
+        Err(cause) => {
+            info!(cause, "IssueDbProbe refused");
+            AccessResponse::DbChannelRefused
+        }
+    }
+}
+
+/// `IssueDbProbe`: authorize one test of the route of a SQL asset.
+///
+/// The permission of the caller was decided before this is called.
+/// Here: the caller is an account that lives, and the asset is a SQL
+/// asset whose stored route can be used. No mandate, no transport and
+/// no access rule is looked at: an administrator tests an asset
+/// before anyone is granted it.
+///
+/// Nothing is written. The session the token names is an identifier
+/// made for the test, of no row. The answer carries no mandate and no
+/// transport, and a deadline a few seconds away.
+pub(crate) async fn authorize_probe(
+    conn: &mut DbConnection,
+    key: &TokenIssuerKey,
+    user_uuid: &str,
+    asset_uuid: &str,
+    now: DateTime<Utc>,
+) -> Result<DbChannelResolution, &'static str> {
+    let user = Uuid::parse_str(user_uuid).map_err(|_| "user id unreadable")?;
+    let asset = Uuid::parse_str(asset_uuid).map_err(|_| "asset id unreadable")?;
+    let (active, deleted): (bool, bool) = users::table
+        .filter(users::uuid.eq(user))
+        .select((users::is_active, users::is_deleted))
+        .first(conn)
+        .await
+        .map_err(|_| "caller not found")?;
+    if !active || deleted {
+        return Err("caller inactive");
+    }
+    let target = load_target(conn, Some(asset), None)
+        .await
+        .map_err(|r| match r {
+            TargetRefusal::Unknown => "asset unavailable",
+            TargetRefusal::NotSql => "asset is not a SQL asset",
+            TargetRefusal::RouteInvalid => "route of the asset cannot be used",
+        })?;
+    let parts = route_parts(conn, &target).await?;
+    let resolution = seal(
+        key,
+        parts,
+        target.route_revision,
+        Ids {
+            mandate_uuid: String::new(),
+            transport_id: String::new(),
+            session_uuid: Uuid::new_v4(),
+            user_uuid: user.to_string(),
+            asset_uuid: target.uuid.to_string(),
+            protocol: target.engine.protocol().to_string(),
+        },
+        Some(now + chrono::Duration::seconds(PROBE_SECONDS)),
+    )?;
+    info!(
+        session_id = %resolution.session_id,
+        user_uuid = %resolution.user_uuid,
+        asset_uuid = %resolution.asset_uuid,
+        "SQL route test authorized"
+    );
+    Ok(resolution)
+}
+/// What a connection to a SQL asset needs, read from its rows.
+struct RouteParts {
+    hostname: String,
+    sql_port: u16,
+    sql_role: String,
+    config: serde_json::Value,
+    route_mode: DbRouteMode,
+    tls_server_name: Option<String>,
+    tls_ca_pem: Option<String>,
+    tls_cert_pin: Option<String>,
+    broker_host: String,
+    broker_port: u16,
+    gateway: Option<DbGatewayAccess>,
+}
+
+/// Whom an authorization is for.
+struct Ids {
+    mandate_uuid: String,
+    transport_id: String,
+    session_uuid: Uuid,
+    user_uuid: String,
+    asset_uuid: String,
+    protocol: String,
+}
+
+/// Read the destination, the role, the trust anchors and the gateway
+/// of a target, as they are now.
+async fn route_parts(conn: &mut DbConnection, target: &Target) -> Result<RouteParts, &'static str> {
     let (hostname, port, sql_role, config): (String, i32, String, serde_json::Value) =
         assets::table
             .filter(assets::id.eq(target.id))
@@ -1081,53 +1298,45 @@ async fn authorize(
     if route_mode.uses_gateway() != gateway.is_some() {
         return Err("route and gateway disagree");
     }
+    Ok(RouteParts {
+        hostname,
+        sql_port,
+        sql_role,
+        config,
+        route_mode,
+        tls_server_name,
+        tls_ca_pem,
+        tls_cert_pin,
+        broker_host,
+        broker_port,
+        gateway,
+    })
+}
 
-    let session_uuid = match origin {
-        Some(origin) => {
-            // The connection the cancel is about: live, of this user,
-            // on this asset, of this engine. Nothing is written.
-            let live: i64 = proxy_sessions::table
-                .filter(proxy_sessions::uuid.eq(origin))
-                .filter(proxy_sessions::user_id.eq(user_id))
-                .filter(proxy_sessions::asset_id.eq(asset_id))
-                .filter(proxy_sessions::session_type.eq(&protocol))
-                .filter(proxy_sessions::db_mandate_id.is_not_null())
-                .filter(proxy_sessions::status.eq_any(["connecting", "active"]))
-                .count()
-                .get_result(conn)
-                .await
-                .map_err(|_| "db error loading the session to cancel")?;
-            if live != 1 {
-                return Err("no live connection of this user on this asset to cancel");
-            }
-            origin
-        }
-        None => {
-            let session_uuid = Uuid::new_v4();
-            insert_session(
-                conn,
-                NewSession {
-                    session_uuid,
-                    transport_row_id,
-                    mandate_id,
-                    user_id,
-                    asset_id,
-                    protocol: protocol.clone(),
-                    role: sql_role.clone(),
-                    peer_ip,
-                    max_session_duration: grant.max_session_duration,
-                    session_deadline,
-                    quota: max_channels.clamp(1, MAX_CHANNELS_CEILING),
-                    now,
-                },
-            )
-            .await?;
-            session_uuid
-        }
-    };
-
-    let route_revision =
-        u32::try_from(target.route_revision).map_err(|_| "route revision out of range")?;
+/// Sign the token for the endpoint the supervisor must connect to and
+/// build the answer. An answer whose fields disagree with its route is
+/// not built.
+fn seal(
+    key: &TokenIssuerKey,
+    parts: RouteParts,
+    revision: i32,
+    ids: Ids,
+    session_deadline: Option<DateTime<Utc>>,
+) -> Result<DbChannelResolution, &'static str> {
+    let RouteParts {
+        hostname,
+        sql_port,
+        sql_role,
+        config,
+        route_mode,
+        tls_server_name,
+        tls_ca_pem,
+        tls_cert_pin,
+        broker_host,
+        broker_port,
+        gateway,
+    } = parts;
+    let route_revision = u32::try_from(revision).map_err(|_| "route revision out of range")?;
     let token_now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1136,10 +1345,10 @@ async fn authorize(
         key,
         token_now,
         SessionTokenParams {
-            session_id: session_uuid.to_string(),
-            user_uuid: user_uuid_text.clone(),
-            asset_uuid: asset_uuid_text.clone(),
-            protocol: protocol.clone(),
+            session_id: ids.session_uuid.to_string(),
+            user_uuid: ids.user_uuid.clone(),
+            asset_uuid: ids.asset_uuid.clone(),
+            protocol: ids.protocol.clone(),
             host: broker_host.clone(),
             port: broker_port,
             target_service: Service::ProxyDb,
@@ -1157,12 +1366,12 @@ async fn authorize(
     .map_err(|_| "token signing failed")?;
 
     let resolution = DbChannelResolution {
-        mandate_uuid: mandate_uuid.to_string(),
-        transport_id: transport_uuid.to_string(),
-        session_id: session_uuid.to_string(),
-        user_uuid: user_uuid_text,
-        asset_uuid: asset_uuid_text,
-        protocol,
+        mandate_uuid: ids.mandate_uuid,
+        transport_id: ids.transport_id,
+        session_id: ids.session_uuid.to_string(),
+        user_uuid: ids.user_uuid,
+        asset_uuid: ids.asset_uuid,
+        protocol: ids.protocol,
         route_mode,
         route_revision,
         broker_host,
@@ -1188,14 +1397,6 @@ async fn authorize(
         resolution.route_mode,
         DbRouteMode::DirectTls | DbRouteMode::SshTls | DbRouteMode::SshLoopback
     ));
-    info!(
-        mandate_uuid = %resolution.mandate_uuid,
-        transport_id = %resolution.transport_id,
-        session_id = %resolution.session_id,
-        user_uuid = %resolution.user_uuid,
-        asset_uuid = %resolution.asset_uuid,
-        "SQL channel authorized"
-    );
     Ok(resolution)
 }
 

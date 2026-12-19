@@ -624,6 +624,36 @@
        (clear) public key on the target via a one-shot password; the Test
        button performs a key-based auth dry-run. Host key pinning is
        mandatory server-side for both. #}
+    {# Test of the route of a SQL asset. Lives OUTSIDE the edit form so
+       its HTMX action never submits the main form. It tests the asset
+       as it is SAVED: a change in the form above is tested after it is
+       saved. #}
+    {% if asset.asset_type == "mysql" || asset.asset_type == "postgres" %}
+    <div class="mt-6 bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden" data-testid="db-route-test-card">
+        <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-lg font-medium leading-6 text-gray-900 dark:text-white">Connection test</h3>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                Vauban opens the route of this asset as a SQL connection would (gateway, verified TLS, sign-in of the role) and closes it. No statement is run and nothing is recorded as a session.
+            </p>
+        </div>
+        <div class="px-4 py-5 sm:p-6">
+            <form hx-post="/assets/manage/{{ asset.uuid }}/test-db-route"
+                  hx-target="#db-test-result"
+                  hx-swap="outerHTML"
+                  hx-disabled-elt="find button"
+                  x-data="csrf">
+                <input type="hidden" name="csrf_token" x-model="token" />
+                <button type="submit" data-testid="db-test-button"
+                        class="px-3 py-1.5 text-sm bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 rounded-md transition-colors disabled:opacity-50">
+                    Test connection
+                </button>
+                <span class="ml-2 text-xs text-gray-500 dark:text-gray-400">Tests the asset as saved: save your changes first.</span>
+            </form>
+            <div id="db-test-result"></div>
+        </div>
+    </div>
+    {% endif %}
+
     {% if asset.asset_type == "ssh" && asset.ssh_auth_type == "ssh_key" %}
     <div class="mt-6 bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden" data-testid="ssh-key-pair-card"
          x-data="{ pushModalOpen: false }">

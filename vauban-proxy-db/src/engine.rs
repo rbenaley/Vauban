@@ -165,6 +165,14 @@ pub trait Engine: Send + Sync + 'static {
     /// connection is not served, before the channel is closed.
     async fn refuse(&self, _client: &mut BoxedStream, _end: DbSessionEnd) {}
 
+    /// Test an open route: sign in to the engine as the role of the
+    /// asset, as [`Engine::serve`] would, then close. No statement is
+    /// run and nothing is relayed. The error is the stable code of
+    /// what refused.
+    async fn probe(&self, _upstream: Upstream) -> Result<(), &'static str> {
+        Err("probe_unsupported")
+    }
+
     /// Serve one SQL connection until it ends: `client` is the
     /// channel of the tunnel, `upstream` the open route to the engine,
     /// `recorder` the journal of the connection, already started. The

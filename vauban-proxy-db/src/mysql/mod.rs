@@ -91,6 +91,27 @@ impl Engine for MysqlEngine {
         Self::refuse(client, 0, &wire::err_packet(1105, "08S01", &message)).await;
     }
 
+    async fn probe(&self, upstream: Upstream) -> Result<(), &'static str> {
+        let database = upstream.resolution().sql_database.clone();
+        let signed_in = async {
+            let greeted = handshake::greet_engine(upstream).await?;
+            let capabilities = handshake::offered(&greeted.greeting);
+            let charset = greeted.greeting.charset;
+            greeted
+                .sign_in(capabilities, charset, database.as_deref())
+                .await
+        };
+        let established = tokio::time::timeout(ENGINE_TIMEOUT, signed_in)
+            .await
+            .map_err(|_| "my_engine_timeout")?
+            .map_err(|e| e.code())?;
+        // Signed in: say goodbye as a client does, and close.
+        let mut stream = established.stream;
+        let _ = wire::write_packet(&mut stream, 0, &[relay::com::QUIT]).await;
+        let _ = stream.shutdown().await;
+        Ok(())
+    }
+
     async fn serve(
         &self,
         mut client: BoxedStream,

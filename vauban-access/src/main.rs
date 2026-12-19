@@ -714,6 +714,29 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                             AccessResponse::DbChannelRefused
                         }
                     },
+                    // SECURITY: a test of the route of a SQL asset.
+                    // Web asks, the administrator is checked here
+                    // again, and the token is signed for the stored
+                    // destination only.
+                    AccessRequest::IssueDbProbe {
+                        user_uuid,
+                        asset_uuid,
+                    } => match &state.session_token_key {
+                        Some(key) => rt.block_on(vauban_access::db_mandate::handle_issue_probe(
+                            pool,
+                            state.enforcer.as_ref(),
+                            key,
+                            &user_uuid,
+                            &asset_uuid,
+                        )),
+                        None => {
+                            warn!(
+                                "IssueDbProbe request received but no \
+                                 issuer key loaded; fail-closed refusal"
+                            );
+                            AccessResponse::DbChannelRefused
+                        }
+                    },
                     other => rt.block_on(handlers::handle_access_request(pool, other)),
                 },
                 _ => {

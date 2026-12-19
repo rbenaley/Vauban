@@ -89,6 +89,11 @@ binaries when they are not in the default place.
    the two others. Same refusals through the API.
 7. Try to delete the SSH asset used as a gateway: expect a refusal
    that names the database asset.
+8. On the page of each asset, click **Test connection**: expect
+   "Connection succeeded". Set a wrong password, save, test: expect
+   a code ending in `engine_refused`. Set a wrong TLS server name,
+   save, test: expect `tls_name_mismatch`. Expect no session and no
+   recording for any of these tests.
 
 Pass: every refusal is explicit; no fourth route can be saved.
 

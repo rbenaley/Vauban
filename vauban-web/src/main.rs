@@ -2169,6 +2169,9 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
             "/{uuid}/test-key-auth",
             post(handlers::web::test_ssh_key_auth),
         )
+        // Test of the route of a SQL asset: one-shot, no session row,
+        // no journal. `assets:manage`, decided again by vauban-access.
+        .route("/{uuid}/test-db-route", post(handlers::web::test_db_route))
         // VAU-001: admin fetch + pin of the RDP server TLS certificate
         // (TOFU). Mirrors `fetch-host-key`. Lives under `/assets/manage/*`
         // (gated by `require_assets_manage` + an in-handler re-check).

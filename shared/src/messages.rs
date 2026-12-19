@@ -2806,6 +2806,26 @@ pub enum AccessRequest {
         transport_id: String,
         session_id: String,
     },
+
+    /// Authorize one test of the route of a SQL asset, asked by an
+    /// administrator from the page of the asset. Caller = web only.
+    ///
+    /// The test opens the route as a SQL connection would (gateway,
+    /// verified TLS, sign-in of the role) and closes: no statement is
+    /// run, no session row is inserted, no journal is written. It
+    /// needs no mandate, no transport and no access rule; it needs
+    /// `assets:manage`, recomputed here from the row of the user, as
+    /// for a diagnostic token.
+    ///
+    /// Answered like `AuthorizeDbChannel`, with the identifiers of a
+    /// mandate and of a transport empty. vauban-web relays the answer
+    /// to the SQL proxy, the only service the broker serves a SQL
+    /// destination to: the proxy cannot ask for a test by itself.
+    /// Appended at END.
+    IssueDbProbe {
+        user_uuid: String,
+        asset_uuid: String,
+    },
 }
 
 /// Access control response from vauban-access.
@@ -5337,6 +5357,23 @@ pub enum Message {
         session_id: String,
         recording_dir: String,
     },
+    /// Test the route of a SQL asset (Web -> the SQL proxy): open it
+    /// as a SQL connection would, sign in, close. `resolution` is the
+    /// answer of vauban-access to `IssueDbProbe`, relayed as it came.
+    /// Appended at END.
+    DbProbe {
+        request_id: u64,
+        resolution: Box<DbChannelResolution>,
+    },
+    /// Outcome of a [`Message::DbProbe`] (the SQL proxy -> Web).
+    /// `code` is absent when the role signed in, and otherwise the
+    /// stable code of what refused (`tls_name_mismatch`,
+    /// `my_engine_refused`, ...): never the text of an engine.
+    /// Appended at END.
+    DbProbeResult {
+        request_id: u64,
+        code: Option<String>,
+    },
 }
 
 /// Largest payload of one [`Message::McpRelayBody`] or [`Message::McpTunnelData`].
@@ -5369,6 +5406,8 @@ impl Message {
             | Message::VaultMfaVerifyResponse { request_id, .. }
             | Message::VaultMfaGetSecret { request_id, .. }
             | Message::VaultMfaGetSecretResponse { request_id, .. }
+            | Message::DbProbe { request_id, .. }
+            | Message::DbProbeResult { request_id, .. }
             | Message::SshSessionOpen { request_id, .. }
             | Message::SshSessionOpened { request_id, .. }
             | Message::SshFetchHostKey { request_id, .. }

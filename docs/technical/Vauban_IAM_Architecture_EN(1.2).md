@@ -794,6 +794,7 @@ open `postgres`, and neither opens a terminal.
 | `AuthorizeDbCancel` | `vauban-proxy-db`, for a protocol cancellation | A live SQL connection of the same user on the same asset and engine. No session row, no quota |
 | `CloseDbTransport` | `vauban-proxy-db` | Records the end of a tunnel and its cause |
 | `RevokeDbMandate` | `vauban-web`, for the holder or a supervisor | Ownership or supervision right |
+| `IssueDbProbe` | `vauban-web`, for an administrator who tests the route of an asset from its page | `assets:manage`, recomputed from the row of the user; the caller is active; the asset is a SQL asset with a usable route. No mandate, no transport, no rule; nothing is written. Returns the route and a signed token, which `vauban-web` relays to the proxy |
 | Orphan close | `vauban-proxy-db`, at its start | Closes the tunnels and SQL sessions a previous life of the proxy left open |
 
 The secret is a short-lived secret displayed once, with the prefix

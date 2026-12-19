@@ -214,6 +214,10 @@ pub fn spawn_mock_proxy_ssh_recording() -> std::sync::Arc<vauban_web::ipc::Proxy
     client
 }
 
+/// The SQL role whose route test the mock SQL proxy answers with a
+/// refusal of the engine.
+pub const DB_PROBE_REFUSED_ROLE: &str = "refused_role";
+
 /// What vauban-web sent to the mock SQL proxy of the database test app.
 pub static DB_PROXY_LOG: std::sync::Mutex<Vec<shared::messages::Message>> =
     std::sync::Mutex::new(Vec::new());
@@ -252,10 +256,37 @@ pub fn spawn_mock_proxy_db_recording() -> std::sync::Arc<vauban_web::ipc::ProxyD
     let client =
         vauban_web::ipc::ProxyDbClient::new(read_fd, write_fd).expect("mock ProxyDbClient");
     client.set_ready(true);
+    // The answers of the mock are read on a thread of its own, as for
+    // the IACS mock: the test app outlives the runtime of one test.
+    let client_for_pump = std::sync::Arc::clone(&client);
+    std::thread::Builder::new()
+        .name("mock-proxy-db-pump".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("mock-proxy-db pump runtime");
+            let _ = client_for_pump.process_incoming_blocking_on(&rt);
+        })
+        .expect("spawn mock-proxy-db pump thread");
     std::thread::Builder::new()
         .name("mock-proxy-db".into())
         .spawn(move || {
             while let Ok(message) = proxy_side.recv() {
+                // A route test is answered: refused for the role a
+                // test names so, signed in for any other.
+                if let shared::messages::Message::DbProbe {
+                    request_id,
+                    resolution,
+                } = &message
+                {
+                    let code = (resolution.sql_role == DB_PROBE_REFUSED_ROLE)
+                        .then(|| "my_engine_refused".to_string());
+                    let _ = proxy_side.send(&shared::messages::Message::DbProbeResult {
+                        request_id: *request_id,
+                        code,
+                    });
+                }
                 DB_PROXY_LOG
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1336,6 +1367,7 @@ pub fn build_test_router(state: AppState) -> Router {
                     "/{uuid}/test-key-auth",
                     post(handlers::web::test_ssh_key_auth),
                 )
+                .route("/{uuid}/test-db-route", post(handlers::web::test_db_route))
                 .route(
                     "/{uuid}/discover-mcp-tools",
                     post(handlers::web::discover_mcp_tools_web),
@@ -2103,6 +2135,31 @@ pub mod ipc_test_service {
                             &session_token_key,
                             params,
                         ));
+                    let msg = Message::AccessResponse {
+                        request_id,
+                        response,
+                    };
+                    if channel.send(&msg).is_err() {
+                        break;
+                    }
+                }
+                Ok(Message::AccessRequest {
+                    request_id,
+                    request:
+                        AccessRequest::IssueDbProbe {
+                            user_uuid,
+                            asset_uuid,
+                        },
+                }) => {
+                    // Mirror vauban-access main.rs: the test of a SQL
+                    // route needs the issuer key and the policy.
+                    let response = rt.block_on(vauban_access::db_mandate::handle_issue_probe(
+                        &pool,
+                        Some(&enforcer),
+                        &session_token_key,
+                        &user_uuid,
+                        &asset_uuid,
+                    ));
                     let msg = Message::AccessResponse {
                         request_id,
                         response,

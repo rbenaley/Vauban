@@ -156,6 +156,14 @@ fn db_access_request_indices_are_frozen() {
         },
         REQ_ISSUE + 7,
     );
+    assert_frozen(
+        "IssueDbProbe",
+        &AccessRequest::IssueDbProbe {
+            user_uuid: "u".into(),
+            asset_uuid: "a".into(),
+        },
+        REQ_ISSUE + 8,
+    );
     // Appended right after the SFTP verbs, which did not move.
     assert_eq!(
         index(&AccessRequest::ListSftpMandateAddresses),
@@ -322,6 +330,22 @@ fn db_message_indices_are_frozen() {
             recording_dir: "2026/12/s".into(),
         },
         MSG_ANNOUNCE + 9,
+    );
+    assert_frozen(
+        "DbProbe",
+        &Message::DbProbe {
+            request_id: 1,
+            resolution: Box::new(channel(DbRouteMode::DirectTls)),
+        },
+        MSG_ANNOUNCE + 10,
+    );
+    assert_frozen(
+        "DbProbeResult",
+        &Message::DbProbeResult {
+            request_id: 1,
+            code: Some("tls_name_mismatch".into()),
+        },
+        MSG_ANNOUNCE + 11,
     );
 }
 

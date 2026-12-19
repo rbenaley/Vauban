@@ -701,8 +701,8 @@ host whitelist is consulted. A target gated by a session token is
 asked for by `web`, which opens the session, or by the proxy that
 serves it: `web` and `proxy_ssh` for `ProxySsh`, `web` for `ProxyRdp`,
 `proxy_iacs` for `ProxyIacs`, `web` and `proxy_mcp` for `ProxyMcp`,
-`proxy_db` alone for `ProxyDb` (`vauban-web` never holds a token for a
-SQL connection). A
+`proxy_db` alone for `ProxyDb` (`vauban-web` never asks for a SQL
+destination; the token of a route test it relays to `proxy_db`). A
 valid token presented by another service is refused before it is read
 (`TCP_CONNECT_CALLERS`, since 0.9.65). A new proxy is one row.
 

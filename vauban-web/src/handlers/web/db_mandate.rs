@@ -42,6 +42,175 @@ fn refusal(error_message: &'static str, request: Option<Engine>, asset_uuid: &st
     }
 }
 
+/// Form of the route test (CSRF only).
+#[derive(Debug, serde::Deserialize)]
+pub struct DbRouteTestForm {
+    pub csrf_token: String,
+}
+
+/// What a code of the route test means, in a sentence an
+/// administrator can act on. The code itself is shown beside it.
+fn route_test_sentence(code: &str) -> &'static str {
+    match code {
+        "tls_name_mismatch" => {
+            "The certificate of the database does not carry the TLS server name of this asset."
+        }
+        "tls_unknown_issuer" => {
+            "The certificate of the database is not signed by an authority this asset trusts. \
+             Check the private CA of the asset."
+        }
+        "tls_pin_mismatch" => {
+            "The certificate of the database is not the one pinned on this asset."
+        }
+        "tls_not_valid_now" => "The certificate of the database is expired or not valid yet.",
+        "probe_busy" => "Other tests are running. Try again in a moment.",
+        "probe_timeout" | "tls_timeout" | "gateway_timeout" | "broker_timeout"
+        | "pg_engine_timeout" | "my_engine_timeout" => {
+            "Nothing answered in time. Check the address, the port and the network path."
+        }
+        "pg_engine_tls_refused" | "my_engine_tls_refused" => {
+            "The database does not offer TLS, which this route requires."
+        }
+        "pg_engine_refused" | "my_engine_refused" => {
+            "The database refused the sign-in of the role. \
+             Check the user name, the password and the database of the asset."
+        }
+        "pg_engine_no_password" | "my_engine_no_password" => {
+            "The database asks for a password and this asset has none."
+        }
+        "pg_engine_auth_method" | "my_engine_auth_method" | "pg_engine_scram" => {
+            "The database asks for a sign-in method Vauban does not serve for this role."
+        }
+        "gateway_invalid_key" => {
+            "The SSH gateway did not present the host key pinned on its asset."
+        }
+        "gateway_authentication_rejected" | "route_gateway_credential" => {
+            "The SSH gateway refused the credential of its asset."
+        }
+        "gateway_channel_refused" => {
+            "The SSH gateway refused to open a connection to the database."
+        }
+        c if c.starts_with("tls_") => "The TLS of the database could not be established.",
+        c if c.starts_with("gateway_") => "The SSH gateway could not be reached.",
+        c if c.starts_with("broker_") => {
+            "The database, or its gateway, could not be reached at its address and port."
+        }
+        c if c.starts_with("vault_") => "The credential of the asset could not be decrypted.",
+        c if c.starts_with("route_") => "The route of this asset could not be used.",
+        _ => "The database could not be reached or did not complete the sign-in.",
+    }
+}
+
+/// A code as the proxy writes them: lower-case letters, digits and
+/// underscores. Anything else is not shown.
+fn shown_code(code: &str) -> &str {
+    let plain = !code.is_empty()
+        && code.len() <= 48
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if plain { code } else { "unknown" }
+}
+
+fn route_test_failed(code: &str) -> Response {
+    let code = shown_code(code);
+    let html = include_str!("../../../templates/assets/_db_route_test_failed_fragment.html")
+        .replace("__SENTENCE__", route_test_sentence(code))
+        .replace("__CODE__", code);
+    no_store(html)
+}
+
+/// `POST /assets/manage/{uuid}/test-db-route`: test the route of a
+/// SQL asset from its page.
+///
+/// The SQL proxy opens the route as a SQL connection would (gateway,
+/// verified TLS, sign-in of the role of the asset) and closes. No
+/// statement is run, no session is created and no journal is written.
+/// vauban-access decides again that the caller manages assets and
+/// signs the token for the stored destination; this handler relays
+/// its answer to the proxy and shows a code.
+pub async fn test_db_route(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    auth_user: AuthUser,
+    perms: crate::auth::PermissionContext,
+    axum::extract::Path(asset_uuid): axum::extract::Path<String>,
+    Form(form): Form<DbRouteTestForm>,
+) -> Response {
+    use crate::schema::assets;
+
+    if !perms.assets_manage {
+        return AppError::NotFound("Not found".to_string()).into_response();
+    }
+    if !csrf_ok(&state, &jar, &form.csrf_token) {
+        return (StatusCode::BAD_REQUEST, "Invalid CSRF token").into_response();
+    }
+    let not_found = || AppError::NotFound("Not found".to_string()).into_response();
+    let Ok(uuid) = ::uuid::Uuid::parse_str(&asset_uuid) else {
+        return not_found();
+    };
+    let Some(proxy) = state.proxy_db.as_ref().filter(|p| p.is_ready()) else {
+        return route_test_failed("probe_proxy_unavailable");
+    };
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(_) => return route_test_failed("probe_unavailable"),
+    };
+    let row = assets::table
+        .filter(assets::uuid.eq(uuid))
+        .filter(assets::is_deleted.eq(false))
+        .select((assets::asset_type, assets::connection_username))
+        .first::<(crate::models::asset::AssetType, String)>(&mut conn)
+        .await
+        .ok();
+    drop(conn);
+    let Some((asset_type, role)) = row.filter(|(t, _)| t.is_sql()) else {
+        return not_found();
+    };
+
+    let resolution = match state
+        .access_client
+        .issue_db_probe(&auth_user.uuid, &asset_uuid)
+        .await
+    {
+        Ok(Some(resolution)) => resolution,
+        Ok(None) => return route_test_failed("route_refused"),
+        Err(e) => {
+            tracing::warn!(asset_uuid = %asset_uuid, error = %e, "SQL route test: no authorization");
+            return route_test_failed("probe_unavailable");
+        }
+    };
+    match proxy.probe(resolution).await {
+        Ok(None) => {
+            tracing::info!(
+                asset_uuid = %asset_uuid,
+                user_uuid = %auth_user.uuid,
+                engine = asset_type.as_str(),
+                "SQL route test succeeded"
+            );
+            let html = include_str!("../../../templates/assets/_db_route_test_ok_fragment.html")
+                .replace(
+                    "__ROLE__",
+                    &crate::services::mail_templates::html_escape(&role),
+                );
+            no_store(html)
+        }
+        Ok(Some(code)) => {
+            tracing::info!(
+                asset_uuid = %asset_uuid,
+                user_uuid = %auth_user.uuid,
+                code = shown_code(&code),
+                "SQL route test failed"
+            );
+            route_test_failed(&code)
+        }
+        Err(e) => {
+            tracing::warn!(asset_uuid = %asset_uuid, error = %e, "SQL route test: no outcome");
+            route_test_failed("probe_timeout")
+        }
+    }
+}
+
 /// Whether the caller holds the permission of this engine. Both flags
 /// are off while `[ssh.database]` is off.
 fn may_connect(perms: &crate::auth::PermissionContext, engine: Engine) -> bool {
@@ -494,4 +663,37 @@ pub async fn db_journal(
     .render()
     .map_err(|e| AppError::Internal(anyhow::anyhow!("Template render: {}", e)))?;
     Ok(Html(html).into_response())
+}
+
+#[cfg(test)]
+mod route_test_tests {
+    use super::*;
+
+    /// Every family of codes has a sentence, and a code that is not a
+    /// code is never shown as it came.
+    #[test]
+    fn codes_have_a_sentence_and_are_shown_plain() {
+        for code in [
+            "tls_name_mismatch",
+            "tls_handshake",
+            "gateway_handshake",
+            "broker_refused",
+            "vault_refused",
+            "route_refused",
+            "my_engine_refused",
+            "pg_engine_refused",
+            "probe_timeout",
+            "something_new",
+        ] {
+            assert!(!route_test_sentence(code).is_empty());
+            assert_eq!(shown_code(code), code);
+        }
+        assert_ne!(
+            route_test_sentence("tls_name_mismatch"),
+            route_test_sentence("my_engine_refused")
+        );
+        for hostile in ["", "<script>", "a b", "A", &"x".repeat(49)] {
+            assert_eq!(shown_code(hostile), "unknown", "{hostile}");
+        }
+    }
 }

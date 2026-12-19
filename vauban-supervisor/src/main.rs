@@ -4739,8 +4739,9 @@ const TCP_CONNECT_CALLERS: &[(Service, &[&str])] = &[
     (Service::ProxyRdp, &["web"]),
     (Service::ProxyIacs, &["proxy_iacs"]),
     (Service::ProxyMcp, &["web", "proxy_mcp"]),
-    // The SQL proxy alone: vauban-web never holds a token for a SQL
-    // connection, and so never asks for its socket.
+    // The SQL proxy alone. vauban-web never asks for the socket of a
+    // SQL destination; the one token it carries, for the test of a
+    // route an administrator asks, it relays to the SQL proxy.
     (Service::ProxyDb, &["proxy_db"]),
 ];
 

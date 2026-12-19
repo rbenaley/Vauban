@@ -2040,3 +2040,192 @@ async fn sql_journal_follows_the_retention_of_recordings() {
         .await;
     assert_eq!(page.status_code(), StatusCode::NOT_FOUND);
 }
+
+// ---------------------------------------------------------------------
+// The test of a route, from the page of an asset
+// ---------------------------------------------------------------------
+
+async fn post_route_test(
+    app: &TestApp,
+    user: &TestUserWithMfa,
+    asset: &str,
+    with_csrf: bool,
+) -> axum_test::TestResponse {
+    let csrf = app.generate_csrf_token();
+    let sent = if with_csrf {
+        csrf.clone()
+    } else {
+        "forged".to_string()
+    };
+    app.server
+        .post(&format!("/assets/manage/{asset}/test-db-route"))
+        .add_header(
+            COOKIE,
+            format!("access_token={}; __vauban_csrf={}", user.token, csrf),
+        )
+        .form(&serde_json::json!({ "csrf_token": sent }))
+        .await
+}
+
+fn probes_for(asset: Uuid) -> Vec<shared::messages::DbChannelResolution> {
+    db_proxy_log()
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::DbProbe { resolution, .. } if resolution.asset_uuid == asset.to_string() => {
+                Some(*resolution)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// An administrator tests the route of a SQL asset from its page:
+/// vauban-access authorizes it without a mandate or a rule, the proxy
+/// is asked once, and the page says the role signed in. Nothing is
+/// created: no mandate, no session.
+#[tokio::test]
+#[serial]
+async fn e2e_admin_tests_the_route_of_a_sql_asset() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let admin =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_probe")).await;
+    for engine in ["postgres", "mysql"] {
+        let (_, asset) = sql_asset(&mut conn, "db_probe", engine).await;
+
+        // The page the administrator lands on after creating the asset.
+        let detail = app
+            .server
+            .get(&format!("/assets/manage/{asset}"))
+            .add_header(COOKIE, format!("access_token={}", admin.token))
+            .await
+            .text();
+        assert!(
+            detail.contains("data-testid=\"db-test-button\""),
+            "{engine}"
+        );
+        assert!(detail.contains(&format!("/assets/manage/{asset}/test-db-route")));
+
+        let response = post_route_test(app, &admin, &asset.to_string(), true).await;
+        assert_eq!(response.status_code(), StatusCode::OK, "{engine}");
+        assert_eq!(
+            response.header(CACHE_CONTROL).to_str().unwrap(),
+            "no-store",
+            "{engine}"
+        );
+        let body = response.text();
+        assert!(
+            body.contains("data-testid=\"db-test-ok\""),
+            "{engine}: {body}"
+        );
+        assert!(body.contains("app_reader"), "{body}");
+
+        let probes = probes_for(asset);
+        assert_eq!(probes.len(), 1, "{engine}");
+        let r = &probes[0];
+        assert!(r.is_consistent());
+        assert_eq!(r.protocol, engine);
+        assert_eq!(r.user_uuid, admin.user.uuid.to_string());
+        assert!(r.mandate_uuid.is_empty() && r.transport_id.is_empty());
+        assert!(!r.session_token.is_empty());
+        assert!(r.session_deadline.is_some(), "a test is bounded");
+    }
+    assert!(mandates_of(&mut conn, admin.user.id).await.is_empty());
+    test_db::cleanup(&mut conn).await;
+}
+
+/// What the proxy reports is shown as its code and a sentence, never
+/// as free text.
+#[tokio::test]
+#[serial]
+async fn a_failed_route_test_shows_its_code() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let admin =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_probe_ko")).await;
+    let (asset_id, asset) = sql_asset(&mut conn, "db_probe_ko", "mysql").await;
+    {
+        use vauban_web::schema::assets;
+        diesel::update(assets::table.filter(assets::id.eq(asset_id)))
+            .set(assets::connection_username.eq(crate::common::DB_PROBE_REFUSED_ROLE))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let body = post_route_test(app, &admin, &asset.to_string(), true)
+        .await
+        .text();
+    assert!(body.contains("data-testid=\"db-test-failed\""), "{body}");
+    assert!(body.contains(">my_engine_refused<"), "{body}");
+    assert!(body.contains("refused the sign-in of the role"), "{body}");
+
+    // The proxy is not ready: said so, and nothing is asked of it.
+    let proxy = app.app_state.proxy_db.clone().expect("mock proxy");
+    let before = probes_for(asset).len();
+    proxy.set_ready(false);
+    let body = post_route_test(app, &admin, &asset.to_string(), true)
+        .await
+        .text();
+    proxy.set_ready(true);
+    assert!(body.contains(">probe_proxy_unavailable<"), "{body}");
+    assert_eq!(probes_for(asset).len(), before);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A user who does not manage assets gets no test, even with a rule
+/// that grants the asset: the route does not exist for them and the
+/// proxy is never asked.
+#[tokio::test]
+#[serial]
+async fn attack_route_test_by_a_user_who_does_not_manage_assets_is_not_found() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_probe_user", "postgres", &["postgres"]).await;
+    let response = post_route_test(app, &f.user, &f.asset_uuid.to_string(), true).await;
+    assert_ne!(response.status_code(), StatusCode::OK);
+    assert!(!response.text().contains("db-test-ok"));
+    assert!(probes_for(f.asset_uuid).is_empty());
+
+    // vauban-access decides the same when asked directly: the web
+    // check is not the only one.
+    let direct = app
+        .app_state
+        .access_client
+        .issue_db_probe(&f.user.user.uuid.to_string(), &f.asset_uuid.to_string())
+        .await
+        .expect("vauban-access reachable");
+    assert!(direct.is_none());
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Without the CSRF token, on an asset that is not a SQL asset, and
+/// on an identifier that is no asset: nothing is tested.
+#[tokio::test]
+#[serial]
+async fn attack_route_test_without_csrf_or_on_another_asset_tests_nothing() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let admin =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_probe_x")).await;
+    let (_, asset) = sql_asset(&mut conn, "db_probe_x", "postgres").await;
+    let response = post_route_test(app, &admin, &asset.to_string(), false).await;
+    assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
+    assert!(probes_for(asset).is_empty());
+
+    let ssh_id =
+        create_simple_ssh_asset(&mut conn, &unique_name("db_probe_x"), admin.user.id).await;
+    let ssh = crate::fixtures::get_asset_uuid(&mut conn, ssh_id).await;
+    for target in [ssh.to_string(), Uuid::new_v4().to_string(), "x".into()] {
+        let response = post_route_test(app, &admin, &target, true).await;
+        assert_eq!(response.status_code(), StatusCode::NOT_FOUND, "{target}");
+    }
+    // The page of an asset that is not a SQL asset offers no test.
+    let detail = app
+        .server
+        .get(&format!("/assets/manage/{ssh}"))
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await
+        .text();
+    assert!(!detail.contains("db-test-button"));
+    test_db::cleanup(&mut conn).await;
+}
