@@ -115,8 +115,9 @@ impl LiveSession {
             "iacs_tunnel" => "IACS",
             "mcp" => "MCP",
             "sftp" => "SFTP",
-            "mysql" => "MYSQL",
-            "postgres" => "PGSQL",
+            // One label for the three engines: the tile says what kind
+            // of session it is, the row says which asset.
+            "mysql" | "postgres" => "SQL",
             _ => "OTHER",
         }
     }
