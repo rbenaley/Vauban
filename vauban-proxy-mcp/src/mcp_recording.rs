@@ -370,8 +370,6 @@ struct ActiveRecording {
     relative_jsonl: String,
     relative_cast: String,
     relative_meta: String,
-    /// Absolute dir for lab meta write when FD lease unavailable.
-    abs_dir: Option<PathBuf>,
 }
 
 /// Per-process recording hub (JSONL + cast mirror).
@@ -419,8 +417,9 @@ impl McpRecording {
 
     pub(crate) fn with_storage(storage_base: PathBuf, lease_tx: Option<RecordingLeaseTx>) -> Self {
         if let Err(e) = fs::create_dir_all(&storage_base) {
+            let dir = storage_base.display();
             warn!(
-                dir = %storage_base.display(),
+                dir = %dir,
                 error = %e,
                 "MCP recording storage create failed"
             );
@@ -478,8 +477,8 @@ impl McpRecording {
         let relative_jsonl = compute_jsonl_relative_path(session_id, open_unix);
         let relative_cast = compute_cast_relative_path(session_id, open_unix);
         let relative_meta = compute_meta_relative_path(session_id, open_unix);
-        let (jsonl, abs_dir) = self.open_write_file(session_id, &relative_jsonl).await?;
-        let (mut cast, _) = self.open_write_file(session_id, &relative_cast).await?;
+        let jsonl = self.open_write_file(session_id, &relative_jsonl).await?;
+        let mut cast = self.open_write_file(session_id, &relative_cast).await?;
 
         let header = cast_header_line(session_id);
         let header_bytes = header.as_bytes();
@@ -503,7 +502,6 @@ impl McpRecording {
             relative_jsonl,
             relative_cast,
             relative_meta,
-            abs_dir,
         };
         let mut guard = self
             .inner
@@ -525,11 +523,7 @@ impl McpRecording {
         guard.remove(session_id);
     }
 
-    async fn open_write_file(
-        &self,
-        session_id: &str,
-        relative_path: &str,
-    ) -> io::Result<(File, Option<PathBuf>)> {
+    async fn open_write_file(&self, session_id: &str, relative_path: &str) -> io::Result<File> {
         if let Some(ref tx) = self.inner.lease_tx {
             let (reply_tx, reply_rx) = oneshot::channel();
             let req = RecordingLeaseReq {
@@ -544,7 +538,7 @@ impl McpRecording {
                 ));
             }
             match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
-                Ok(Ok(Ok(file))) => return Ok((file, None)),
+                Ok(Ok(Ok(file))) => return Ok(file),
                 Ok(Ok(Err(e))) => {
                     return Err(io::Error::other(format!(
                         "FD recording lease failed (fail-closed; no local open): {e}"
@@ -564,16 +558,13 @@ impl McpRecording {
         }
         // Lab path only: no lease channel wired.
         let abs = self.inner.storage_base.join(relative_path);
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
+        create_parent_dir(&abs)?;
+        OpenOptions::new()
             .create(true)
             .truncate(true)
             .read(true)
             .write(true)
-            .open(&abs)?;
-        Ok((file, abs.parent().map(Path::to_path_buf)))
+            .open(&abs)
     }
 
     /// Append one redacted event to JSONL + cast (same payload). Maps to `-32010` on failure.
@@ -659,9 +650,7 @@ impl McpRecording {
         let rel_c = compute_cast_relative_path(session_id, unix_now_secs());
         let abs_j = self.inner.storage_base.join(&rel_j);
         let abs_c = self.inner.storage_base.join(&rel_c);
-        if let Some(parent) = abs_j.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        create_parent_dir(&abs_j)?;
 
         let mut fj = OpenOptions::new().create(true).append(true).open(&abs_j)?;
         fj.write_all(jsonl_bytes)?;
@@ -760,7 +749,6 @@ impl McpRecording {
                         &rec.relative_jsonl,
                         &rec.relative_cast,
                         &rec.relative_meta,
-                        rec.abs_dir.as_deref(),
                         rec.hasher.finalize().to_hex().to_string(),
                         rec.cast_hasher.finalize().to_hex().to_string(),
                         rec.total_bytes,
@@ -797,7 +785,6 @@ impl McpRecording {
             &rec.relative_jsonl,
             &rec.relative_cast,
             &rec.relative_meta,
-            rec.abs_dir.as_deref(),
             check.digest,
             check.cast_digest,
             check.bytes,
@@ -817,7 +804,6 @@ impl McpRecording {
         relative_jsonl: &str,
         relative_cast: &str,
         relative_meta: &str,
-        abs_dir: Option<&Path>,
         digest: String,
         cast_digest: String,
         total_bytes: u64,
@@ -841,10 +827,7 @@ impl McpRecording {
             "partial": partial,
             "refused_events": refused_events,
         });
-        if let Err(e) = self
-            .write_meta(session_id, relative_meta, abs_dir, &meta)
-            .await
-        {
+        if let Err(e) = self.write_meta(session_id, relative_meta, &meta).await {
             error!(session_id = %session_id, error = %e, "MCP meta.json write failed");
         } else {
             info!(
@@ -910,13 +893,11 @@ impl McpRecording {
         } else {
             blake3::hash(&cast_bytes).to_hex().to_string()
         };
-        let abs_dir = abs_j.parent().map(Path::to_path_buf);
         self.seal_after_read(
             session_id,
             &relative_jsonl,
             &relative_cast,
             &relative_meta,
-            abs_dir.as_deref(),
             digest,
             cast_digest,
             jsonl_bytes.len() as u64,
@@ -933,7 +914,6 @@ impl McpRecording {
         &self,
         session_id: &str,
         relative_meta: &str,
-        abs_dir: Option<&Path>,
         meta: &Value,
     ) -> io::Result<()> {
         let payload = serde_json::to_vec_pretty(meta).map_err(io::Error::other)?;
@@ -973,29 +953,18 @@ impl McpRecording {
                 }
             }
         }
-        let path = if let Some(dir) = abs_dir {
-            dir.join(META_FILE_NAME)
-        } else {
-            self.inner.storage_base.join(relative_meta)
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)?;
-        f.write_all(&payload)?;
-        f.sync_all()?;
-        Ok(())
+        write_bytes_synced(&self.inner.storage_base.join(relative_meta), &payload)
     }
 }
 
+/// Create the folder that holds `path`. Every recording path is the
+/// storage root joined with a dated relative path, so it has one.
+fn create_parent_dir(path: &Path) -> io::Result<()> {
+    path.parent().map_or(Ok(()), fs::create_dir_all)
+}
+
 fn write_bytes_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    create_parent_dir(path)?;
     let mut f = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -1021,25 +990,9 @@ pub fn rebuild_cast_from_jsonl(session_id: &str, jsonl_bytes: &[u8]) -> Result<V
         out.extend_from_slice(frame.as_bytes());
         t += CAST_EVENT_SPACING_SECS;
     }
-    // Trailing empty lines in jsonl: preserve exact bytes via extract check.
+    // A blank line or a last line without its newline has no frame: the
+    // cast would not mirror the JSONL byte for byte.
     if !cast_mirrors_jsonl(jsonl_bytes, &out).unwrap_or(false) {
-        // If jsonl ends without newline on last line, still try payloads-only rebuild.
-        let payloads: Vec<String> = text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
-        let mut out2 = Vec::new();
-        out2.extend_from_slice(cast_header_line(session_id).as_bytes());
-        let mut t = 0.0_f64;
-        for p in &payloads {
-            let frame = cast_frame_line(t, p).map_err(|e| e.to_string())?;
-            out2.extend_from_slice(frame.as_bytes());
-            t += CAST_EVENT_SPACING_SECS;
-        }
-        if cast_mirrors_jsonl(jsonl_bytes, &out2).unwrap_or(false) {
-            return Ok(out2);
-        }
         return Err("rebuild_cast_from_jsonl: equivalence check failed".into());
     }
     Ok(out)
@@ -1633,6 +1586,272 @@ mod tests {
         }
         let stats = rec.finalize(sid, "test", false).await.unwrap();
         assert!(stats.partial && !stats.equivalence_verified);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A session id is never a path: whatever it holds, the recording
+    /// stays in its dated folder under the storage root.
+    #[test]
+    fn a_session_id_never_leaves_its_dated_folder() {
+        // 2026-03-15.
+        let base = compute_base_dir("../../etc/pass wd", 1_773_532_800);
+        assert_eq!(base, "2026/03/______etc_pass_wd");
+        let jsonl = compute_jsonl_relative_path("a/b", 1_773_532_800);
+        assert_eq!(jsonl, "2026/03/a_b/session.mcp.jsonl");
+    }
+
+    /// A cast a player cannot read is never taken for a mirror of the
+    /// JSONL: another asciicast version, a short frame, a frame that is no
+    /// output.
+    #[test]
+    fn a_cast_the_player_cannot_read_never_mirrors() {
+        let jsonl = b"{\"e\":1}\n";
+        let v3 = "{\"version\":3}\n[0.0,\"o\",\"{\\\"e\\\":1}\"]\n";
+        let short = format!("{}[0.0,\"o\"]\n", cast_header_line("s"));
+        let input = format!("{}[0.0,\"i\",\"{{\\\"e\\\":1}}\"]\n", cast_header_line("s"));
+        for (cast, want) in [
+            (v3.to_string(), "cast unsupported version 3"),
+            (short, "cast event 0: short array"),
+            (input, "cast event 0: expected o, got i"),
+        ] {
+            assert_eq!(
+                cast_mirrors_jsonl(jsonl, cast.as_bytes()),
+                Err(want.to_string())
+            );
+        }
+    }
+
+    /// A JSONL a cast cannot rebuild byte for byte (a blank line, a last
+    /// line cut before its newline) gets no rebuilt cast; a whole one does.
+    #[test]
+    fn only_a_whole_jsonl_gets_a_rebuilt_cast() {
+        let whole = b"{\"e\":1}\n{\"e\":2}\n";
+        let cast = rebuild_cast_from_jsonl("s", whole).unwrap();
+        assert_eq!(cast_mirrors_jsonl(whole, &cast), Ok(true));
+        assert_eq!(extract_payloads_from_cast(&cast).unwrap().len(), 2);
+        for broken in [&b"{\"e\":1}\n\n{\"e\":2}\n"[..], b"{\"e\":1}\n{\"e\":2}"] {
+            assert_eq!(
+                rebuild_cast_from_jsonl("s", broken),
+                Err("rebuild_cast_from_jsonl: equivalence check failed".into())
+            );
+        }
+    }
+
+    /// Opening a visit's recording twice keeps what it already holds: the
+    /// second open is a no-op, never a truncation.
+    #[tokio::test]
+    async fn reopening_a_recording_keeps_what_it_holds() {
+        let dir = cap_dir("reopen");
+        let rec = McpRecording::with_storage_base(dir.clone());
+        let sid = "21212121-3434-5656-7878-909090909090";
+        rec.open_session(sid).await.unwrap();
+        rec.append_jsonl(sid, json!({"event": "initialize"}))
+            .unwrap();
+        rec.open_session(sid).await.unwrap();
+        rec.append_jsonl(sid, json!({"event": "tools/list"}))
+            .unwrap();
+        let stats = rec.finalize(sid, "test", false).await.unwrap();
+        assert!(stats.equivalence_verified && !stats.partial);
+        assert_eq!(stats.total_events, 3);
+        let jsonl = fs::read_to_string(dir.join(&stats.relative_jsonl)).unwrap();
+        assert!(jsonl.contains("\"initialize\"") && jsonl.contains("\"tools/list\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// How the stand-in supervisor answers one lease request.
+    #[derive(Clone, Copy, Debug)]
+    enum Lease {
+        /// Opens the leased path under the storage root.
+        Grant,
+        Deny,
+        /// Takes the request and drops it unanswered.
+        DropReply,
+        /// Keeps the request and never answers.
+        Hold,
+        /// Stops reading the lease channel.
+        Close,
+    }
+
+    /// A supervisor stand-in that answers lease `n` with `plan[n]`.
+    fn lease_server(base: PathBuf, plan: Vec<Lease>) -> RecordingLeaseTx {
+        let (tx, mut rx) = mpsc::channel::<RecordingLeaseReq>(8);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            for step in plan {
+                if matches!(step, Lease::Close) {
+                    return;
+                }
+                let Some(req) = rx.recv().await else { return };
+                match step {
+                    Lease::Grant => {
+                        let abs = base.join(&req.relative_path);
+                        fs::create_dir_all(abs.parent().unwrap()).unwrap();
+                        let f = OpenOptions::new()
+                            .create(true)
+                            .truncate(true)
+                            .read(true)
+                            .write(true)
+                            .open(&abs)
+                            .map_err(|e| e.to_string());
+                        let _ = req.reply.send(f);
+                    }
+                    Lease::Deny => {
+                        let _ = req.reply.send(Err("supervisor denied".into()));
+                    }
+                    Lease::DropReply => drop(req),
+                    Lease::Hold | Lease::Close => held.push(req),
+                }
+            }
+            // Keep held requests (and the channel) open until the test ends.
+            std::future::pending::<()>().await;
+            drop((held, rx));
+        });
+        tx
+    }
+
+    /// Under the FD lease a recording that cannot be leased is never
+    /// opened, whatever the supervisor does: the channel is gone, the
+    /// answer is dropped, or it never comes (3 s). Nothing is opened
+    /// locally instead.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_the_supervisor_never_leases_fails_closed() {
+        for (lease, want) in [
+            (
+                Lease::Close,
+                "recording lease channel closed (fail-closed; no local open)",
+            ),
+            (
+                Lease::DropReply,
+                "recording lease reply dropped (fail-closed; no local open)",
+            ),
+            (
+                Lease::Hold,
+                "recording lease timed out (fail-closed; no local open)",
+            ),
+        ] {
+            let dir = cap_dir("lease-open");
+            let rec = McpRecording::with_storage_base_and_lease(
+                dir.clone(),
+                lease_server(dir.clone(), vec![lease]),
+            );
+            tokio::task::yield_now().await;
+            let err = rec
+                .open_session("31313131-3434-5656-7878-909090909090")
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), want, "{lease:?}");
+            assert!(walkdir_shallow(&dir).is_empty(), "{lease:?}: no local open");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The seal's meta.json cannot be leased: the recording is still
+    /// sealed and checked, no meta.json is written locally, and the log
+    /// says why.
+    #[tokio::test(start_paused = true)]
+    async fn a_meta_the_supervisor_never_leases_is_logged_not_written() {
+        for (lease, why) in [
+            (
+                Lease::Deny,
+                "meta.json FD lease failed (fail-closed; no local open): supervisor denied",
+            ),
+            (
+                Lease::Close,
+                "meta.json lease channel closed (fail-closed; no local open)",
+            ),
+            (
+                Lease::DropReply,
+                "meta.json lease reply dropped (fail-closed; no local open)",
+            ),
+            (
+                Lease::Hold,
+                "meta.json lease timed out (fail-closed; no local open)",
+            ),
+        ] {
+            let (guard, logs) = crate::test_support::capture_logs();
+            let dir = cap_dir("lease-meta");
+            let rec = McpRecording::with_storage_base_and_lease(
+                dir.clone(),
+                lease_server(dir.clone(), vec![Lease::Grant, Lease::Grant, lease]),
+            );
+            let sid = "41414141-3434-5656-7878-909090909090";
+            rec.open_session(sid).await.unwrap();
+            rec.append_jsonl(sid, json!({"event": "initialize"}))
+                .unwrap();
+            let stats = rec.finalize(sid, "test", false).await.unwrap();
+            assert!(stats.equivalence_verified && !stats.partial, "{lease:?}");
+            assert!(!dir.join(&stats.relative_meta).exists(), "{lease:?}");
+            let text = logs.text();
+            assert!(
+                text.contains("MCP meta.json write failed") && text.contains(why),
+                "{lease:?}: {text}"
+            );
+            drop(guard);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A storage root that cannot be created is logged at start, and no
+    /// visit can open a recording there.
+    #[tokio::test]
+    async fn a_storage_root_that_cannot_be_made_refuses_every_recording() {
+        let (_guard, logs) = crate::test_support::capture_logs();
+        let dir = cap_dir("no-root");
+        let file = dir.join("a-file");
+        fs::write(&file, b"").unwrap();
+        let root = file.join("recordings");
+        let rec = McpRecording::with_storage_base(root.clone());
+        let text = logs.text();
+        assert!(
+            text.contains("MCP recording storage create failed")
+                && text.contains(&root.display().to_string()),
+            "{text}"
+        );
+        assert!(
+            rec.open_session("51515151-3434-5656-7878-909090909090")
+                .await
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A recording left on disk without its visit in memory (orphan) whose
+    /// cast cannot be rebuilt is sealed partial, never as checked, with no
+    /// cast digest: its cast path is not writable, or its JSONL is no text.
+    #[tokio::test]
+    async fn an_orphan_whose_cast_cannot_be_rebuilt_is_sealed_partial() {
+        let (_guard, logs) = crate::test_support::capture_logs();
+        let sid = "61616161-3434-5656-7878-909090909090";
+        let now = unix_now_secs();
+
+        let dir = cap_dir("orphan-cast-dir");
+        let jsonl = dir.join(compute_jsonl_relative_path(sid, now));
+        fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
+        fs::write(&jsonl, b"{\"event\":\"initialize\"}\n").unwrap();
+        fs::create_dir_all(dir.join(compute_cast_relative_path(sid, now)).join("x")).unwrap();
+        let rec = McpRecording::with_storage_base(dir.clone());
+        let stats = rec.finalize(sid, "test", false).await.unwrap();
+        assert!(stats.partial && !stats.equivalence_verified);
+        assert_eq!(stats.cast_blake3_hex, "");
+        assert!(
+            dir.join(&stats.relative_meta).exists(),
+            "the seal is written"
+        );
+        let text = logs.text();
+        assert!(text.contains("JSONL session_end write failed"), "{text}");
+        assert!(text.contains("orphan cast rebuild write failed"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = cap_dir("orphan-not-text");
+        let jsonl = dir.join(compute_jsonl_relative_path(sid, now));
+        fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
+        fs::write(&jsonl, b"\xff\xfe\n").unwrap();
+        let rec = McpRecording::with_storage_base(dir.clone());
+        let stats = rec.finalize(sid, "test", false).await.unwrap();
+        assert!(stats.partial && !stats.equivalence_verified);
+        assert_eq!(stats.cast_blake3_hex, "");
+        assert_eq!(stats.total_events, 2, "the end line is still appended");
+        assert!(logs.text().contains("orphan cast rebuild failed"));
         let _ = fs::remove_dir_all(&dir);
     }
 

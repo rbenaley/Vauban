@@ -28,6 +28,55 @@ pub(crate) async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>
     }
 }
 
+/// What the proxy logged on this thread while the guard of
+/// [`capture_logs`] lives: one line per event, its message then its
+/// fields as `name=value`.
+#[derive(Clone, Default)]
+pub(crate) struct Logs(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl Logs {
+    pub(crate) fn text(&self) -> String {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logs {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut line = event.metadata().level().to_string();
+        event.record(&mut LineFields(&mut line));
+        line.push('\n');
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_str(&line);
+    }
+}
+
+struct LineFields<'a>(&'a mut String);
+
+impl tracing::field::Visit for LineFields<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.record_debug(field, &format_args!("{value}"));
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = match field.name() {
+            "message" => write!(self.0, " {value:?}"),
+            name => write!(self.0, " {name}={value:?}"),
+        };
+    }
+}
+
+/// Record every log event of this thread, at every level, until the
+/// guard drops.
+pub(crate) fn capture_logs() -> (tracing::subscriber::DefaultGuard, Logs) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::registry().with(logs.clone());
+    (tracing::subscriber::set_default(subscriber), logs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
