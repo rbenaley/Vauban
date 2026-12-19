@@ -374,7 +374,13 @@ policy refusal and never counts towards the flood. When every slot is
 taken (`relay_max_inflight`, at web or on the data pipe) the answer is
 the same with "Vauban is relaying too many requests; retry in a
 moment."; the data pipe never waits for a slot, so its loop keeps
-carrying the tunnels and the other relays.
+carrying the tunnels and the other relays. The data pipe holds twice
+web's `relay_max_inflight` (`leaf_relay_capacity`): web frees a slot as
+soon as its client is answered or gone, the leaf only when its task
+ends (a moment later, or at the leaf's relay timeout for a relay web
+gave up on), so a healthy web never meets a busy leaf; web answers
+`relay_busy` for its global and per-bearer caps, the leaf only when web
+keeps more relays open than its cap allows.
 
 The visit's end (`expires_at`) is read as strict RFC 3339: a day the
 month does not have, an hour 24, a missing offset, anything else is
@@ -527,7 +533,7 @@ Hop-2 limits (web `[mcp]`, mirrored to the leaf by the supervisor):
 | Limit | Default | Where | Beyond the limit |
 |-------|---------|-------|------------------|
 | `relay_rate_limit_per_minute` | 600 | web, per client IP (`mcp:<ip>`) | 429 |
-| `relay_max_inflight` | 64 | web gate and leaf data pipe | 503 `relay_busy` at once, never queued |
+| `relay_max_inflight` | 64 | web gate; the leaf data pipe holds twice as many (`leaf_relay_capacity`, 128) | 503 `relay_busy` at once, never queued (the leaf answers it only when web keeps more relays open than its cap allows) |
 | Requests in flight per visit | 8 (`RELAY_MAX_INFLIGHT_PER_BEARER`, `MAX_INFLIGHT_PER_VISIT`) | web, per ticket as the leaf reads it; leaf, per visit on every transport | 503 `relay_busy` at once, recorded as a throttle by the leaf |
 | `relay_timeout_seconds` | 120 (min 40) | web; the leaf gets 30 s less, floor 10 s | leaf `McpRelayAbort` "timeout", then web 504 |
 | `max_tunnels` | 256 | web gate and leaf table | 503 / tunnel refused |
@@ -2291,7 +2297,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Redaction: not applicable, it is a pure function of one value and writes no shared row; the recording writer it feeds has its own battle (`battle_calls_racing_the_cap_never_run_unrecorded`) | — |
 | Forty-eight calls racing the recording cap on one visit: every intent has its result, every call the server ran is on record, the visit ends on `recording_limit` (`battle_calls_racing_the_cap_never_run_unrecorded`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | Two hundred policy refusals racing fifty good calls: the visit ends once, on `refusal_flood` (one web notice, one `session_end`); a good call ran (and reached the server) or was cut; every refusal is recorded (`battle_refusals_racing_good_calls_end_the_visit_once`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
-| Relay share (M3): one visit sends thirty-two calls at once to a server that holds them; eight are in flight, twenty-four are answered 503 `relay_busy` at once, recorded as throttles, never sent and never counted as policy refusals, and another visit's call is answered meanwhile (`battle_one_visit_cannot_hold_every_relay_slot`); every slot of the data pipe held, the next relays are answered busy at once and the held ones still end (`battle_full_relay_slots_answer_busy_without_stalling_the_loop`); web: one bearer spelled four ways sends thirty-two POSTs, eight reach the leaf, twenty-four get the frozen busy body, another bearer is relayed (`battle_one_bearer_cannot_hold_every_relay`). Battles racing many requests on one visit retry a `relay_busy` answer as an agent does (`battle_refusals_racing_good_calls_end_the_visit_once`, `battle_terminate_vs_calls_and_resends`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `vauban-proxy-mcp/src/data_pipe.rs`, `vauban-web/tests/web/mcp_relay_e2e_test.rs` |
+| Relay share (M3): one visit sends thirty-two calls at once to a server that holds them; eight are in flight, twenty-four are answered 503 `relay_busy` at once, recorded as throttles, never sent and never counted as policy refusals, and another visit's call is answered meanwhile (`battle_one_visit_cannot_hold_every_relay_slot`); every slot of the data pipe held, the next relays are answered busy at once and the held ones still end (`battle_full_relay_slots_answer_busy_without_stalling_the_loop`); the leaf holds twice web's cap, so web at its cap sending the next relay the moment one is answered never meets a busy leaf over two thousand relays, nor do web's cap of fresh relays after web gave up on as many still running at the leaf; past twice the cap the leaf answers busy (`battle_web_at_its_cap_never_meets_a_busy_leaf`, `battle_relays_web_gave_up_on_never_make_the_leaf_busy`, `from_env_reads_every_supervisor_key_and_keeps_defaults`); web: one bearer spelled four ways sends thirty-two POSTs, eight reach the leaf, twenty-four get the frozen busy body, another bearer is relayed (`battle_one_bearer_cannot_hold_every_relay`). Battles racing many requests on one visit retry a `relay_busy` answer as an agent does (`battle_refusals_racing_good_calls_end_the_visit_once`, `battle_terminate_vs_calls_and_resends`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `vauban-proxy-mcp/src/data_pipe.rs`, `vauban-web/tests/web/mcp_relay_e2e_test.rs` |
 | 32 writers of retried lines racing the visit's end: a late line goes to the WORM log and opens no window (`battle_a_refused_line_racing_the_end_opens_no_window`) | `vauban-proxy-mcp/src/audit.rs` |
 | A Ping queued behind sixty broker replies on the supervisor pipe is answered well inside the supervisor's 2 s heartbeat wait: the control loop reads every waiting message before it sleeps (`battle_a_ping_behind_a_burst_of_broker_replies_is_answered_in_time`). Before, it read one message per 50 ms, so a burst of visit openings made the supervisor restart the proxy group | `vauban-proxy-mcp/src/mcp_pyramid_tests.rs` |
 | Twenty thousand `AuditAck` replies from vauban-audit are read as they come: vauban-audit never blocks on the MCP audit pipe (`battle_twenty_thousand_audit_acks_never_block_vauban_audit`). Before, the proxy never read them; under sustained load the pipe filled, vauban-audit blocked on its write, the supervisor restarted it in a loop and web hung | `vauban-proxy-mcp/src/audit.rs` |

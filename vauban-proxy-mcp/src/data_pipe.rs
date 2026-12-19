@@ -21,7 +21,20 @@ use tokio::sync::{Semaphore, mpsc};
 use tower::ServiceExt;
 use tracing::{debug, info, warn};
 
+/// Web's default cap of relays in flight (`[mcp] relay_max_inflight`,
+/// emitted to the leaf as `VAUBAN_MCP_RELAY_MAX_INFLIGHT`).
 pub const RELAY_MAX_INFLIGHT: usize = 64;
+
+/// The relays the leaf holds for a web cap of `web_cap`: twice as many.
+/// Web frees a slot once its client is answered or gone, the leaf only
+/// once its task ends: a moment later for an answered relay, up to the
+/// leaf's relay timeout for one web gave up on. The margin of a whole web
+/// cap absorbs both, so a healthy web never meets a busy leaf: web
+/// answers `relay_busy` for its global and per-bearer caps, the leaf only
+/// when web keeps more relays open than it may.
+pub const fn leaf_relay_capacity(web_cap: usize) -> usize {
+    web_cap.saturating_mul(2)
+}
 
 /// Who delivered this hop-2 request. Missing on the router is fail-closed.
 #[derive(Clone, Debug)]
@@ -293,6 +306,7 @@ fn shutdown_is_ready(rx: &mut tokio::sync::broadcast::Receiver<()>) -> bool {
 /// Limits for one data loop. Values come from the supervisor env.
 #[derive(Debug, Clone, Copy)]
 pub struct DataLoopConfig {
+    /// The leaf's relay slots: [`leaf_relay_capacity`] of web's cap.
     pub max_inflight: usize,
     pub max_tunnels: usize,
     pub max_tunnels_per_ip: usize,
@@ -303,7 +317,7 @@ pub struct DataLoopConfig {
 impl Default for DataLoopConfig {
     fn default() -> Self {
         Self {
-            max_inflight: RELAY_MAX_INFLIGHT,
+            max_inflight: leaf_relay_capacity(RELAY_MAX_INFLIGHT),
             max_tunnels: 256,
             max_tunnels_per_ip: 16,
             relay_timeout: Duration::from_secs(90),
@@ -329,7 +343,10 @@ impl DataLoopConfig {
                 .map_or(fallback, |v| v as usize)
         };
         Self {
-            max_inflight: count("VAUBAN_MCP_RELAY_MAX_INFLIGHT", base.max_inflight),
+            max_inflight: leaf_relay_capacity(count(
+                "VAUBAN_MCP_RELAY_MAX_INFLIGHT",
+                RELAY_MAX_INFLIGHT,
+            )),
             max_tunnels: count("VAUBAN_MCP_MAX_TUNNELS", base.max_tunnels),
             max_tunnels_per_ip: count("VAUBAN_MCP_MAX_TUNNELS_PER_IP", base.max_tunnels_per_ip),
             relay_timeout: secs("VAUBAN_MCP_RELAY_TIMEOUT_SECS", base.relay_timeout),
@@ -985,7 +1002,10 @@ mod tests {
         .into_iter()
         .collect();
         let cfg = DataLoopConfig::from_env(|k| env.get(k).map(|v| v.to_string()));
-        assert_eq!(cfg.max_inflight, 7);
+        assert_eq!(cfg.max_inflight, 14, "twice web's cap");
+        assert_eq!(DataLoopConfig::default().max_inflight, 128);
+        assert_eq!(leaf_relay_capacity(1), 2);
+        assert_eq!(leaf_relay_capacity(usize::MAX), usize::MAX);
         assert_eq!(cfg.max_tunnels, 9);
         assert_eq!(cfg.max_tunnels_per_ip, 3);
         assert_eq!(cfg.relay_timeout, Duration::from_secs(41));
@@ -1564,6 +1584,154 @@ mod tests {
             })
         })
         .await;
+    }
+
+    /// The leaf configured as the supervisor emits it for a web cap of
+    /// `web_cap` relays in flight.
+    fn leaf_for_web_cap(web_cap: usize) -> DataLoopConfig {
+        let cap = web_cap.to_string();
+        DataLoopConfig {
+            relay_timeout: Duration::from_secs(30),
+            ..DataLoopConfig::from_env(|k| {
+                (k == "VAUBAN_MCP_RELAY_MAX_INFLIGHT").then(|| cap.clone())
+            })
+        }
+    }
+
+    /// The status of each relay answered, by relay id.
+    fn statuses(got: &[Message]) -> HashMap<u64, u16> {
+        got.iter()
+            .filter_map(|m| match m {
+                Message::McpRelayResponse {
+                    relay_id, status, ..
+                } => Some((*relay_id, *status)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Battle (M3, leaf behind web): web keeps exactly its cap of relays
+    /// in flight, sending the next one the moment one is answered. Web
+    /// frees its slot once it reads the answer; the leaf frees its own
+    /// only when its task ends, a moment later. Over two thousand relays
+    /// the leaf never answers busy: only web answers `relay_busy` for its
+    /// caps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_web_at_its_cap_never_meets_a_busy_leaf() {
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|body: axum::body::Bytes| async move { body }),
+        );
+        let web_cap = 2;
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        tokio::spawn(data_ipc_loop(leaf, router, leaf_for_web_cap(web_cap), rx));
+        let total = 2_000u64;
+        let mut next = 1u64;
+        let send = |id: u64| {
+            peer.send(&request(id, "Bearer vbw_steady", 1)).unwrap();
+            peer.send(&chunk(id, 0, true, b"x")).unwrap();
+        };
+        while next <= web_cap as u64 {
+            send(next);
+            next += 1;
+        }
+        let mut answered = 0u64;
+        let mut busy = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while answered < total {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{answered} answered"
+            );
+            match peer.try_recv() {
+                Ok(Message::McpRelayResponse {
+                    relay_id, status, ..
+                }) => {
+                    if status != 200 {
+                        busy.push(relay_id);
+                    }
+                }
+                Ok(Message::McpRelayBody { last: true, .. }) => {
+                    answered += 1;
+                    if next <= total {
+                        send(next);
+                        next += 1;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if would_block(&e) => tokio::task::yield_now().await,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(busy.is_empty(), "the leaf answered busy: {busy:?}");
+    }
+
+    /// Battle (M3, leaf behind web): web's clients gave up on as many
+    /// relays as web's cap, so web freed their slots while the leaf still
+    /// runs them; web then relays its cap of new requests. Every one is
+    /// served: the leaf holds more than web's cap, and answers busy only
+    /// past twice its cap, when web itself misbehaves.
+    #[tokio::test]
+    async fn battle_relays_web_gave_up_on_never_make_the_leaf_busy() {
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let mut release = release_rx.clone();
+                async move {
+                    if body.as_ref() == b"h" {
+                        let _ = release.wait_for(|r| *r).await;
+                    }
+                    body
+                }
+            }),
+        );
+        let web_cap = 3u64;
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        tokio::spawn(data_ipc_loop(
+            leaf,
+            router,
+            leaf_for_web_cap(web_cap as usize),
+            rx,
+        ));
+        // Abandoned by web: still held at the leaf.
+        for id in 1..=web_cap {
+            peer.send(&request(id, "Bearer vbw_gone", 1)).unwrap();
+            peer.send(&chunk(id, 0, true, b"h")).unwrap();
+        }
+        // Web's cap of fresh relays.
+        for id in web_cap + 1..=2 * web_cap {
+            peer.send(&request(id, "Bearer vbw_new", 1)).unwrap();
+            peer.send(&chunk(id, 0, true, b"f")).unwrap();
+        }
+        let mut got = Vec::new();
+        crate::test_support::wait_until("the fresh relays are answered", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            let st = statuses(&got);
+            (web_cap + 1..=2 * web_cap).all(|id| st.contains_key(&id))
+        })
+        .await;
+        let st = statuses(&got);
+        for id in web_cap + 1..=2 * web_cap {
+            assert_eq!(st[&id], 200, "relay {id}: {got:?}");
+        }
+        // Past twice web's cap, web itself misbehaves: the leaf says so.
+        for id in 2 * web_cap + 1..=4 * web_cap + 1 {
+            peer.send(&request(id, "Bearer vbw_flood", 1)).unwrap();
+            peer.send(&chunk(id, 0, true, b"h")).unwrap();
+        }
+        crate::test_support::wait_until("the leaf's busy answer", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            statuses(&got).values().any(|s| *s == 503)
+        })
+        .await;
+        release_tx.send(true).unwrap();
     }
 
     fn request(id: u64, auth: &str, body_len: u32) -> Message {
