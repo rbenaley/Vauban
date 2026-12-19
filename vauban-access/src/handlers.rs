@@ -351,7 +351,7 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
         // routes it to `db_mandate::handle_authorize_channel`. Reaching
         // this arm is a routing bug; it answers the refusal that
         // carries no reason.
-        AccessRequest::AuthorizeDbChannel { .. } => {
+        AccessRequest::AuthorizeDbChannel { .. } | AccessRequest::AuthorizeDbCancel { .. } => {
             warn!(
                 "AuthorizeDbChannel reached handle_access_request dispatch; \
                  routing bug in vauban-access main loop. Fail-closed refusal."

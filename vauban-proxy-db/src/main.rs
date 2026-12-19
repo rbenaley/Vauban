@@ -108,6 +108,14 @@ impl Backend for IpcBackend {
         self.access.authorize_channel(transport_id).await
     }
 
+    async fn authorize_cancel(
+        &self,
+        transport_id: &str,
+        session_id: &str,
+    ) -> Option<shared::messages::DbChannelResolution> {
+        self.access.authorize_cancel(transport_id, session_id).await
+    }
+
     async fn close_transport(&self, transport_id: &str, cause: DbCloseCause) {
         if !self.access.close_transport(transport_id, cause).await {
             // Already closed, or vauban-access did not answer. The

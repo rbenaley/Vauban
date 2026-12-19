@@ -692,6 +692,28 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                             }
                         }
                     }
+                    // SECURITY: same key, same fail-closed answer. The
+                    // token is signed for a session that already lives.
+                    AccessRequest::AuthorizeDbCancel {
+                        transport_id,
+                        session_id,
+                    } => match &state.session_token_key {
+                        Some(key) => {
+                            rt.block_on(vauban_access::db_mandate::handle_authorize_cancel(
+                                pool,
+                                key,
+                                &transport_id,
+                                &session_id,
+                            ))
+                        }
+                        None => {
+                            warn!(
+                                "AuthorizeDbCancel request received but no \
+                                 issuer key loaded; fail-closed refusal"
+                            );
+                            AccessResponse::DbChannelRefused
+                        }
+                    },
                     other => rt.block_on(handlers::handle_access_request(pool, other)),
                 },
                 _ => {

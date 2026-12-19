@@ -40,7 +40,7 @@ use shared::messages::DbSessionEnd;
 use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
 
-use crate::engine::{Engine, SessionOutcome};
+use crate::engine::{Engine, FirstWord, SessionOutcome, Technical, Who};
 use crate::journal::Recorder;
 use crate::route::{BoxedStream, Upstream};
 
@@ -86,6 +86,66 @@ impl PostgresEngine {
 
 #[async_trait::async_trait]
 impl Engine for PostgresEngine {
+    /// The client of a PostgreSQL connection speaks first: a startup
+    /// message, or a cancel request. A cancel request is honoured for
+    /// a live connection of the same user on the same asset; anything
+    /// else reaches nothing, and the client is told nothing either
+    /// way, as a PostgreSQL server tells nothing.
+    async fn first_word(&self, client: &mut BoxedStream, who: Who<'_>) -> FirstWord {
+        match startup::read_first_raw(client).await {
+            Ok(Ok((startup::First::Startup(_), raw))) => FirstWord::Session { replay: raw },
+            Ok(Ok((
+                startup::First::Cancel {
+                    process_id,
+                    secret_key,
+                },
+                _,
+            ))) => {
+                let target =
+                    self.cancel
+                        .target(process_id, secret_key, who.user_uuid, who.asset_uuid);
+                match target {
+                    Some((session_id, pair)) => FirstWord::Technical(Technical {
+                        session_id,
+                        kind: "cancel",
+                        ticket: Box::new(pair),
+                    }),
+                    None => {
+                        warn!("postgres: cancel request for no connection of this user; dropped");
+                        let _ = client.shutdown().await;
+                        FirstWord::Refused
+                    }
+                }
+            }
+            Ok(Err(refusal)) => {
+                info!(code = refusal.code(), "postgres: client refused");
+                Self::refuse(client, &refusal.response()).await;
+                FirstWord::Refused
+            }
+            // Closed before it said anything.
+            Err(_) => FirstWord::Refused,
+        }
+    }
+
+    /// Send the engine the cancel request of a client, with the
+    /// engine's own pair, on a connection of its own.
+    async fn technical(&self, upstream: Upstream, request: Technical) -> bool {
+        let Ok(pair) = request.ticket.downcast::<(i32, i32)>() else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(ENGINE_TIMEOUT, upstream::cancel(upstream, pair.0, pair.1)).await,
+            Ok(Ok(()))
+        )
+    }
+
+    /// The client reads why in the words of the proxy: the code of
+    /// the end, nothing of the engine.
+    async fn refuse(&self, client: &mut BoxedStream, end: DbSessionEnd) {
+        let message = format!("Vauban: this connection is not served ({})", end.as_str());
+        Self::refuse(client, &wire::error_response("FATAL", "08006", &message)).await;
+    }
+
     async fn serve(
         &self,
         mut client: BoxedStream,
@@ -113,38 +173,12 @@ impl Engine for PostgresEngine {
             };
         let startup = match first {
             startup::First::Startup(startup) => startup,
-            startup::First::Cancel {
-                process_id,
-                secret_key,
-            } => {
-                // Honoured for a live connection of the same user on
-                // the same asset; anything else reaches nothing, and
-                // the client is told nothing either way.
-                match self.cancel.engine_pair(
-                    process_id,
-                    secret_key,
-                    &resolution.user_uuid,
-                    &resolution.asset_uuid,
-                ) {
-                    Some((engine_pid, engine_key)) => {
-                        let sent = tokio::time::timeout(
-                            ENGINE_TIMEOUT,
-                            upstream::cancel(upstream, engine_pid, engine_key),
-                        )
-                        .await;
-                        info!(
-                            session_id,
-                            sent = matches!(sent, Ok(Ok(()))),
-                            "postgres: cancel request forwarded"
-                        );
-                    }
-                    None => warn!(
-                        session_id,
-                        "postgres: cancel request for no connection of this user; dropped"
-                    ),
-                }
+            // A cancel request is told apart before a connection is
+            // authorized (`first_word`): one that arrives here has no
+            // connection to be about.
+            startup::First::Cancel { .. } => {
                 let _ = client.shutdown().await;
-                return SessionOutcome::ended(DbSessionEnd::ClientClosed);
+                return SessionOutcome::ended(DbSessionEnd::EngineRefused);
             }
         };
         let accepted = match startup::accept(
@@ -215,6 +249,7 @@ impl Engine for PostgresEngine {
         let registration = self.cancel.register(
             &resolution.user_uuid,
             &resolution.asset_uuid,
+            &resolution.session_id,
             established.process_id,
             established.secret_key,
         );

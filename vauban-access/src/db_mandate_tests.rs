@@ -1830,6 +1830,148 @@ async fn every_cause_is_stored_and_a_late_clock_does_not_block_a_closure() {
     }
 }
 
+/// The socket of a cancel request: authorized for a connection that
+/// lives, with a token for that very session, and without a row or a
+/// place of the quota.
+#[tokio::test]
+async fn cancel_is_authorized_for_a_live_connection_and_inserts_nothing() {
+    let s = Scenario::new().await;
+    let (issuer, verifying) = key();
+    let (_, transport) = s.open_transport().await;
+    let origin = s.authorize(&issuer, &transport).await.expect("connection");
+    let rows_before = s.sessions().await.len();
+
+    let mut conn = s.pool.get().await.unwrap();
+    let r = authorize_cancel(
+        &mut conn,
+        &issuer,
+        &transport,
+        &origin.session_id,
+        Utc::now(),
+    )
+    .await
+    .expect("cancel authorized");
+    drop(conn);
+    assert_eq!(r.session_id, origin.session_id, "the session that lives");
+    assert_eq!(r.transport_id, transport);
+    assert_eq!(
+        (r.broker_host.as_str(), r.broker_port),
+        (origin.broker_host.as_str(), origin.broker_port)
+    );
+    assert!(r.is_consistent());
+    assert_ne!(r.session_token, origin.session_token, "a token of its own");
+    SessionToken::verify_bytes(
+        &r.session_token,
+        &verifying,
+        token_now(),
+        &Verifier::Supervisor {
+            host: r.broker_host.clone(),
+            port: r.broker_port,
+            target_service: Service::ProxyDb.as_token_discriminant(),
+            session_id: origin.session_id.clone(),
+        },
+    )
+    .expect("the supervisor accepts it for the session that lives");
+    assert_eq!(s.sessions().await.len(), rows_before, "no row is inserted");
+
+    // A full quota does not refuse a cancel: it takes no place.
+    let mut conn = s.pool.get().await.unwrap();
+    let full = authorize_channel(&mut conn, &issuer, &transport, Utc::now(), 1).await;
+    assert!(full.is_err(), "the quota of one is taken by the connection");
+    assert!(
+        authorize_cancel(
+            &mut conn,
+            &issuer,
+            &transport,
+            &origin.session_id,
+            Utc::now()
+        )
+        .await
+        .is_ok()
+    );
+}
+
+/// What a cancel request may not reach: a connection that ended, an
+/// identifier that is no row or no identifier, another user's
+/// connection; and nothing at all once the transport is closed.
+#[tokio::test]
+async fn attack_cancel_for_a_connection_that_is_not_live_or_not_yours_is_refused() {
+    let s = Scenario::new().await;
+    let other = Scenario::new().await;
+    let (issuer, _) = key();
+    let (_, transport) = s.open_transport().await;
+    let (_, foreign_transport) = other.open_transport().await;
+    let mine = s.authorize(&issuer, &transport).await.expect("mine");
+    let theirs = other
+        .authorize(&issuer, &foreign_transport)
+        .await
+        .expect("theirs");
+
+    let mut conn = s.pool.get().await.unwrap();
+    // Another user's connection, through my tunnel; mine, through
+    // theirs.
+    for (through, target) in [
+        (&transport, &theirs.session_id),
+        (&foreign_transport, &mine.session_id),
+    ] {
+        assert!(
+            authorize_cancel(&mut conn, &issuer, through, target, Utc::now())
+                .await
+                .is_err()
+        );
+    }
+    for bad in [
+        Uuid::new_v4().to_string(),
+        String::new(),
+        "' OR 1=1 --".to_string(),
+        transport.clone(),
+    ] {
+        assert!(
+            authorize_cancel(&mut conn, &issuer, &transport, &bad, Utc::now())
+                .await
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+
+    // A connection that ended.
+    let uuid = Uuid::parse_str(&mine.session_id).unwrap();
+    for ended in ["disconnected", "terminated", "failed", "expired"] {
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(uuid)))
+            .set(proxy_sessions::status.eq(ended))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(
+            authorize_cancel(&mut conn, &issuer, &transport, &mine.session_id, Utc::now())
+                .await
+                .is_err(),
+            "{ended}"
+        );
+    }
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(uuid)))
+        .set(proxy_sessions::status.eq("active"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        authorize_cancel(&mut conn, &issuer, &transport, &mine.session_id, Utc::now())
+            .await
+            .is_ok()
+    );
+    drop(conn);
+
+    // The transport the request comes through is closed: nothing.
+    s.close_at(&transport, DbCloseCause::ClientClosed, Utc::now())
+        .await;
+    let mut conn = s.pool.get().await.unwrap();
+    assert!(
+        authorize_cancel(&mut conn, &issuer, &transport, &mine.session_id, Utc::now())
+            .await
+            .is_err()
+    );
+}
+
 /// The SQL connections of a proxy that is gone are closed with its
 /// transports: nobody is left to report their end. One that was
 /// served is terminated, one still being established is failed; a

@@ -119,6 +119,7 @@ fn is_db_proxy_verb(req: &AccessRequest) -> bool {
         req,
         AccessRequest::ResolveDbTransport { .. }
             | AccessRequest::AuthorizeDbChannel { .. }
+            | AccessRequest::AuthorizeDbCancel { .. }
             | AccessRequest::ListDbMandateAddresses
             | AccessRequest::CloseDbTransport { .. }
             | AccessRequest::CloseOrphanDbTransports
@@ -204,7 +205,8 @@ pub fn denied_response(msg: &Message) -> Option<Message> {
                     reason: shared::messages::SftpMandateDenial::Internal,
                 },
                 AccessRequest::ResolveDbTransport { .. } => AccessResponse::DbTransportRefused,
-                AccessRequest::AuthorizeDbChannel { .. } => AccessResponse::DbChannelRefused,
+                AccessRequest::AuthorizeDbChannel { .. }
+                | AccessRequest::AuthorizeDbCancel { .. } => AccessResponse::DbChannelRefused,
                 AccessRequest::CloseDbTransport { .. } => {
                     AccessResponse::DbTransportClosed { closed: false }
                 }
@@ -509,6 +511,12 @@ mod tests {
             transport_id: "t".into(),
         })
     }
+    fn db_cancel() -> Message {
+        req(AccessRequest::AuthorizeDbCancel {
+            transport_id: "t".into(),
+            session_id: "s".into(),
+        })
+    }
     fn db_revoke() -> Message {
         req(AccessRequest::RevokeDbMandate {
             mandate_uuid: "m".into(),
@@ -549,6 +557,7 @@ mod tests {
             for (msg, name) in [
                 (db_resolve(), "ResolveDbTransport"),
                 (db_channel(), "AuthorizeDbChannel"),
+                (db_cancel(), "AuthorizeDbCancel"),
                 (db_list(), "ListDbMandateAddresses"),
                 (db_close(), "CloseDbTransport"),
                 (db_orphans(), "CloseOrphanDbTransports"),

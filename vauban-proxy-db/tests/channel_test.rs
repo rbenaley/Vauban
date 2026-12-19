@@ -18,7 +18,7 @@ use shared::messages::{
 use shared::session_token::TokenRoute;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vauban_proxy_db::broker::BrokerError;
-use vauban_proxy_db::engine::{Engine, Engines, SessionOutcome};
+use vauban_proxy_db::engine::{Engine, Engines, FirstWord, SessionOutcome, Technical, Who};
 use vauban_proxy_db::journal::Recorder;
 use vauban_proxy_db::journal::testing::MemorySink;
 use vauban_proxy_db::listener::{Backend, Listener, Settings};
@@ -80,6 +80,9 @@ struct Double {
     /// Seals sent to vauban-audit.
     seals: Mutex<Vec<Message>>,
     refuse_journal: AtomicBool,
+    /// (transport, session) of every cancel authorization asked.
+    cancels: Mutex<Vec<(String, String)>>,
+    refuse_cancel: AtomicBool,
 }
 
 impl Double {
@@ -179,6 +182,24 @@ impl Backend for Double {
             session_token: vec![1],
             session_deadline: answer.deadline,
         })
+    }
+
+    async fn authorize_cancel(
+        &self,
+        transport_id: &str,
+        session_id: &str,
+    ) -> Option<DbChannelResolution> {
+        self.cancels
+            .lock()
+            .unwrap()
+            .push((transport_id.to_string(), session_id.to_string()));
+        if self.refuse_cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut resolution = self.authorize_channel(transport_id).await?;
+        self.authorizations.lock().unwrap().pop();
+        resolution.session_id = session_id.to_string();
+        Some(resolution)
     }
 
     async fn lease_journal(
@@ -282,8 +303,8 @@ impl Engine for Relay {
         mut upstream: Upstream,
         recorder: Recorder,
     ) -> SessionOutcome {
-        recorder.append(&serde_json::json!({"seq": 1, "kind": "query", "status": "ok"}));
         let engine = upstream.stream_mut();
+        let mut seq = 0u64;
         let (mut to_engine, mut to_client) = (0u64, 0u64);
         let mut from_client = [0u8; 1024];
         let mut from_engine = [0u8; 1024];
@@ -292,6 +313,10 @@ impl Engine for Relay {
                 read = client.read(&mut from_client) => match read {
                     Ok(0) | Err(_) => break DbSessionEnd::ClientClosed,
                     Ok(n) => {
+                        // One line per thing the client sent, as an
+                        // adapter writes one per statement.
+                        seq += 1;
+                        recorder.append(&serde_json::json!({"seq": seq, "kind": "query", "status": "ok"}));
                         if engine.write_all(&from_client[..n]).await.is_err() {
                             break DbSessionEnd::EngineClosed;
                         }
@@ -365,6 +390,8 @@ impl Bench {
             journals: Mutex::new(Vec::new()),
             seals: Mutex::new(Vec::new()),
             refuse_journal: AtomicBool::new(false),
+            cancels: Mutex::new(Vec::new()),
+            refuse_cancel: AtomicBool::new(false),
         });
         let dial = Arc::new(Dial::default());
         let routes = Arc::new(Routes::new(
@@ -422,6 +449,25 @@ impl Bench {
         }
         panic!("expected {n} live SQL connections");
     }
+}
+
+/// A channel that is not served: it is accepted, since the client
+/// must be able to speak before anything is decided, then closed
+/// without a byte.
+async fn not_served(client: &Client, port: u32, originator_port: u32) {
+    let channel = client
+        .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", originator_port)
+        .await
+        .expect("the channel is accepted before it is decided");
+    let mut stream = channel.into_stream();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte))
+        .await
+        .expect("a channel that is not served is closed");
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "no byte comes back: {read:?}"
+    );
 }
 
 /// Send `text` on the channel and read it back from the far end.
@@ -494,12 +540,7 @@ async fn a_refused_authorization_refuses_the_channel() {
     let bench = Bench::start().await;
     bench.answer(|a| a.authorize = false);
     let client = bench.login().await;
-    assert!(
-        client
-            .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 40_000)
-            .await
-            .is_err()
-    );
+    not_served(&client, 5432, 40_000).await;
     assert!(bench.dial.asked.lock().unwrap().is_empty());
     assert!(bench.backend.session_ends().is_empty());
     assert!(bench.backend.sessions_opened().is_empty());
@@ -513,12 +554,7 @@ async fn a_route_that_fails_refuses_the_channel_and_closes_its_row() {
     let bench = Bench::start().await;
     bench.dial.refuse.store(true, Ordering::SeqCst);
     let client = bench.login().await;
-    assert!(
-        client
-            .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 40_000)
-            .await
-            .is_err()
-    );
+    not_served(&client, 5432, 40_000).await;
     let ends = bench.backend.wait_session_ends(1).await;
     assert_eq!(ends[0].1, DbSessionEnd::RouteRefused);
     assert!(DbSessionEnd::RouteRefused.is_failure());
@@ -526,33 +562,24 @@ async fn a_route_that_fails_refuses_the_channel_and_closes_its_row() {
     bench.wait_sessions(0).await;
 }
 
-/// A protocol this process has no adapter for, and an authorization
-/// that is for another transport: refused, and the row is closed.
+/// An authorization for another engine than the one the tunnel was
+/// opened for, and one for another transport: neither is an answer to
+/// this request. Not served, and the row is closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attack_unserved_protocol_and_foreign_authorization_are_refused() {
     let bench = Bench::start().await;
     let client = bench.login().await;
 
     bench.answer(|a| a.protocol = "mysql");
-    assert!(
-        client
-            .channel_open_direct_tcpip("127.0.0.1", 3306, "127.0.0.1", 40_000)
-            .await
-            .is_err()
-    );
+    not_served(&client, 3306, 40_000).await;
     let ends = bench.backend.wait_session_ends(1).await;
-    assert_eq!(ends[0].1, DbSessionEnd::EngineRefused);
+    assert_eq!(ends[0].1, DbSessionEnd::Internal);
 
     bench.answer(|a| {
         a.protocol = "postgres";
         a.foreign_transport = true;
     });
-    assert!(
-        client
-            .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 40_001)
-            .await
-            .is_err()
-    );
+    not_served(&client, 5432, 40_001).await;
     let ends = bench.backend.wait_session_ends(2).await;
     assert_eq!(ends[1].1, DbSessionEnd::Internal);
 
@@ -691,12 +718,7 @@ async fn a_connection_ends_at_its_deadline() {
     // A deadline already past: no route is opened.
     bench.answer(|a| a.deadline = Some(unix_now() - 1));
     let asked = bench.dial.asked.lock().unwrap().len();
-    assert!(
-        client
-            .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 40_001)
-            .await
-            .is_err()
-    );
+    not_served(&client, 5432, 40_001).await;
     let ends = bench.backend.wait_session_ends(2).await;
     assert_eq!(ends[1].1, DbSessionEnd::Deadline);
     assert_eq!(bench.dial.asked.lock().unwrap().len(), asked);
@@ -847,12 +869,7 @@ async fn attack_connection_without_a_journal_is_not_served() {
     let bench = Bench::start().await;
     bench.backend.refuse_journal.store(true, Ordering::SeqCst);
     let client = bench.login().await;
-    assert!(
-        client
-            .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 40_000)
-            .await
-            .is_err()
-    );
+    not_served(&client, 5432, 40_000).await;
     let ends = bench.backend.wait_session_ends(1).await;
     assert_eq!(ends[0].1, DbSessionEnd::JournalLost);
     assert!(bench.backend.sessions_opened().is_empty());
@@ -885,21 +902,269 @@ async fn attack_journal_lost_in_flight_ends_the_connection() {
     echo(&mut stream, b"one").await;
     bench.wait_sessions(1).await;
 
-    // The disk goes away. The next sync, within a second, sees it.
+    // The disk goes away. The next statement is written to a journal
+    // that cannot take it; the sync that follows, within a second,
+    // sees it.
     let sink = bench.backend.journals.lock().unwrap()[0].2.clone();
     sink.fail_writes.store(true, Ordering::SeqCst);
+    stream.write_all(b"two").await.unwrap();
 
     let ends = bench.backend.wait_session_ends(1).await;
     assert_eq!(ends[0].1, DbSessionEnd::JournalLost);
-    let mut byte = [0u8; 1];
-    let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte))
-        .await
-        .expect("the connection is closed");
-    assert!(matches!(read, Ok(0) | Err(_)));
+    // What was already on its way may still arrive; then the stream
+    // ends.
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut buf = [0u8; 64];
+        loop {
+            if matches!(stream.read(&mut buf).await, Ok(0) | Err(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the connection is closed");
     let seals = bench.backend.seals.lock().unwrap().clone();
     assert!(
         matches!(&seals[0], Message::DbRecordingEnd { partial: true, .. }),
         "{seals:?}"
     );
     assert_eq!(bench.listener.transports(), 1);
+}
+
+// ---------------------------------------------------------------------
+// A request about a live connection
+// ---------------------------------------------------------------------
+
+/// A test adapter whose client speaks first, like PostgreSQL's: a
+/// channel that starts with `!` is a request about the connection
+/// named in `target`; anything else is an ordinary connection.
+#[derive(Default)]
+struct Stoppable {
+    target: Mutex<Option<String>>,
+    carried_out: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Engine for Stoppable {
+    async fn first_word(&self, client: &mut BoxedStream, _who: Who<'_>) -> FirstWord {
+        let mut byte = [0u8; 1];
+        match client.read(&mut byte).await {
+            Ok(1) if byte[0] == b'!' => match self.target.lock().unwrap().clone() {
+                Some(session_id) => FirstWord::Technical(Technical {
+                    session_id,
+                    kind: "cancel",
+                    ticket: Box::new(()),
+                }),
+                None => FirstWord::Refused,
+            },
+            Ok(1) => FirstWord::Session {
+                replay: byte.to_vec(),
+            },
+            _ => FirstWord::Refused,
+        }
+    }
+
+    async fn technical(&self, _upstream: Upstream, _request: Technical) -> bool {
+        self.carried_out.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    async fn serve(
+        &self,
+        client: BoxedStream,
+        upstream: Upstream,
+        recorder: Recorder,
+    ) -> SessionOutcome {
+        Relay.serve(client, upstream, recorder).await
+    }
+}
+
+async fn stoppable() -> (Bench, Arc<Stoppable>) {
+    let engine = Arc::new(Stoppable::default());
+    let bench = Bench::start_with(
+        Engines::new().with(SqlEngine::Postgres, engine.clone()),
+        Duration::from_secs(600),
+    )
+    .await;
+    (bench, engine)
+}
+
+/// Open a channel, send `!`, and wait for it to be closed.
+async fn send_request(client: &Client, originator_port: u32) {
+    let mut stream = client
+        .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", originator_port)
+        .await
+        .unwrap()
+        .into_stream();
+    stream.write_all(b"!").await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte))
+        .await
+        .expect("a request is answered by the end of its channel");
+    assert!(matches!(read, Ok(0) | Err(_)));
+}
+
+/// A client stops a statement of its connection. The request is not a
+/// connection: no session row, no journal of its own, nothing
+/// reported to vauban-web. It is authorized for the connection it is
+/// about, carried out on a socket of its own, and written in the
+/// journal of that connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_is_attached_to_the_connection_it_is_about() {
+    let (bench, engine) = stoppable().await;
+    let client = bench.login().await;
+    let mut stream = client
+        .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 40_000)
+        .await
+        .unwrap()
+        .into_stream();
+    // What was read to tell the channel apart reaches the adapter.
+    echo(&mut stream, b"select pg_sleep(30)").await;
+    bench.wait_sessions(1).await;
+    let session = bench.backend.sessions_opened()[0].clone();
+    *engine.target.lock().unwrap() = Some(session.clone());
+
+    send_request(&client, 40_001).await;
+
+    assert_eq!(
+        *bench.backend.cancels.lock().unwrap(),
+        vec![("t-0".to_string(), session.clone())]
+    );
+    assert_eq!(engine.carried_out.load(Ordering::SeqCst), 1);
+    // A socket of its own was asked for, to the asset.
+    assert_eq!(bench.dial.asked.lock().unwrap().len(), 2);
+    // Still one connection, one row, one journal, no seal.
+    assert_eq!(bench.backend.authorizations.lock().unwrap().len(), 1);
+    assert_eq!(bench.backend.sessions_opened().len(), 1);
+    assert!(bench.backend.session_ends().is_empty());
+    assert_eq!(bench.backend.journals.lock().unwrap().len(), 1);
+    assert!(bench.backend.seals.lock().unwrap().is_empty());
+    assert_eq!(bench.listener.sql_sessions(), 1);
+
+    // Written in the journal of the connection it is about.
+    let sink = bench.backend.journals.lock().unwrap()[0].2.clone();
+    let mut cancel = None;
+    for _ in 0..200 {
+        cancel = sink.lines().into_iter().find(|l| l["kind"] == "cancel");
+        if cancel.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let cancel = cancel.expect("a cancel line in the journal of the connection");
+    assert_eq!(cancel["synthetic"], true);
+    assert_eq!(cancel["status"], "sent");
+    assert!(cancel["ts"].is_string());
+
+    // The connection goes on.
+    echo(&mut stream, b"select 1").await;
+}
+
+/// vauban-access refuses the request: nothing is sent to the engine,
+/// no socket is asked for, and the journal says the request was
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_cancel_that_access_refuses_reaches_no_engine() {
+    let (bench, engine) = stoppable().await;
+    let client = bench.login().await;
+    let mut stream = client
+        .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 40_000)
+        .await
+        .unwrap()
+        .into_stream();
+    echo(&mut stream, b"one").await;
+    bench.wait_sessions(1).await;
+    *engine.target.lock().unwrap() = Some(bench.backend.sessions_opened()[0].clone());
+    bench.backend.refuse_cancel.store(true, Ordering::SeqCst);
+
+    send_request(&client, 40_001).await;
+
+    assert_eq!(bench.backend.cancels.lock().unwrap().len(), 1);
+    assert_eq!(engine.carried_out.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        bench.dial.asked.lock().unwrap().len(),
+        1,
+        "no socket for it"
+    );
+    let sink = bench.backend.journals.lock().unwrap()[0].2.clone();
+    let mut refused = false;
+    for _ in 0..200 {
+        refused = sink
+            .lines()
+            .iter()
+            .any(|l| l["kind"] == "cancel" && l["status"] == "refused");
+        if refused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(refused, "{}", sink.text());
+    echo(&mut stream, b"two").await;
+}
+
+/// A request about a connection that is not live here, or that the
+/// adapter does not recognise: nothing is asked of vauban-access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_cancel_about_no_live_connection_asks_for_nothing() {
+    let (bench, engine) = stoppable().await;
+    let client = bench.login().await;
+
+    // The adapter knows no connection for it.
+    send_request(&client, 40_000).await;
+    // The adapter names a connection that does not live here.
+    *engine.target.lock().unwrap() = Some("s-of-nobody".to_string());
+    send_request(&client, 40_001).await;
+
+    assert!(bench.backend.cancels.lock().unwrap().is_empty());
+    assert!(bench.backend.authorizations.lock().unwrap().is_empty());
+    assert!(bench.dial.asked.lock().unwrap().is_empty());
+    assert_eq!(engine.carried_out.load(Ordering::SeqCst), 0);
+    assert!(bench.backend.reports().iter().all(|m| !matches!(
+        m,
+        Message::DbSessionOpened { .. }
+            | Message::DbSessionClosed { .. }
+            | Message::DbSessionRecorded { .. }
+    )));
+    assert_eq!(bench.listener.transports(), 1);
+}
+
+/// A client that opens channels and says nothing holds a bounded
+/// number of them, and no authorization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_silent_channels_are_bounded_and_authorize_nothing() {
+    use vauban_proxy_db::listener::MAX_CHANNELS_HELD;
+    let (bench, _engine) = stoppable().await;
+    let client = bench.login().await;
+    let mut held = Vec::new();
+    for i in 0..MAX_CHANNELS_HELD {
+        held.push(
+            client
+                .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 41_000 + i as u32)
+                .await
+                .expect("within the bound"),
+        );
+    }
+    assert!(
+        client
+            .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 42_000)
+            .await
+            .is_err(),
+        "one more than the bound is refused"
+    );
+    assert!(bench.backend.authorizations.lock().unwrap().is_empty());
+    // Releasing one makes room for one.
+    held.pop().unwrap().close().await.unwrap();
+    let mut opened = false;
+    for _ in 0..200 {
+        if client
+            .channel_open_direct_tcpip("127.0.0.1", 5432, "127.0.0.1", 42_001)
+            .await
+            .is_ok()
+        {
+            opened = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(opened);
 }

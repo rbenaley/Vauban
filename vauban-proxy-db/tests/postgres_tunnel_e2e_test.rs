@@ -66,6 +66,16 @@ impl Backend for Double {
         Some(self.asset.resolution(n, "u-alice"))
     }
 
+    async fn authorize_cancel(
+        &self,
+        _transport_id: &str,
+        session_id: &str,
+    ) -> Option<DbChannelResolution> {
+        let mut resolution = self.asset.resolution(0, "u-alice");
+        resolution.session_id = session_id.to_string();
+        Some(resolution)
+    }
+
     async fn lease_journal(
         &self,
         session_id: &str,
@@ -288,6 +298,68 @@ async fn e2e_openssh_tunnel_then_psql_reaches_postgresql() {
             if session_id == session && *blake3_hex == blake3::hash(&bytes).to_hex().to_string())
         ));
     }
+    // The stop button: a statement that runs, then Ctrl-C in psql,
+    // which sends its cancel request through the tunnel on a channel
+    // of its own. The statement is cancelled; the request created no
+    // session and no journal, and is written in the journal of the
+    // connection it stopped.
+    let journals_before = backend.journals.lock().unwrap().len();
+    let channels_before = backend.sessions.load(Ordering::SeqCst);
+    let mut running = cluster.spawn_psql(door, &conninfo, "SELECT pg_sleep(30);");
+    for _ in 0..200 {
+        if listener.sql_sessions() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(listener.sql_sessions(), 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // SAFETY: the process is the child started above.
+    assert_eq!(unsafe { libc::kill(running.id() as i32, libc::SIGINT) }, 0);
+    let started = std::time::Instant::now();
+    let output = tokio::task::spawn_blocking(move || {
+        let _ = running.wait();
+        running.wait_with_output()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "not the 30 seconds of the sleep"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("canceling statement due to user request"),
+        "{stderr}"
+    );
+    for _ in 0..200 {
+        if listener.sql_sessions() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        backend.sessions.load(Ordering::SeqCst),
+        channels_before + 1,
+        "one connection was authorized: the cancel is not one"
+    );
+    let journals = backend.journals.lock().unwrap().clone();
+    assert_eq!(journals.len(), journals_before + 1, "no journal of its own");
+    let lines = journals.last().unwrap().1.lines();
+    let cancel = lines
+        .iter()
+        .find(|l| l["kind"] == "cancel")
+        .unwrap_or_else(|| panic!("a cancel line: {lines:#?}"));
+    assert_eq!(cancel["status"], "sent");
+    assert_eq!(cancel["synthetic"], true);
+    let cancelled = lines
+        .iter()
+        .find(|l| l["status"] == "error")
+        .unwrap_or_else(|| panic!("the cancelled statement: {lines:#?}"));
+    assert_eq!(cancelled["code"], "57014");
+    assert_eq!(cancelled["sql"], "SELECT pg_sleep(?);");
+
     // The tunnel outlived its connections.
     assert_eq!(listener.transports(), 1);
 

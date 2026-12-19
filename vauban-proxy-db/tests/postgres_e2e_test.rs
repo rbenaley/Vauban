@@ -579,10 +579,17 @@ async fn attack_cancel_from_another_user_or_with_a_stale_pair_reaches_nothing() 
 
     // The statement ran to its end.
     assert_eq!(victim.outcome().await, None);
-    // Each of those requests opened its route (a channel is authorized
-    // before its first packet is read) and sent the engine nothing:
-    // no cancel was logged by it.
-    assert_eq!(proxy.dial.asked.lock().unwrap().len(), sockets_before + 3);
+    // None of those requests was authorized anything: no socket was
+    // asked for, no session was created, and the engine was sent
+    // nothing.
+    assert_eq!(proxy.dial.asked.lock().unwrap().len(), sockets_before);
+    assert_eq!(proxy.technical.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        proxy
+            .refused_first
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
     assert!(
         !cluster.log().contains("canceling statement"),
         "{}",

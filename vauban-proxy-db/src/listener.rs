@@ -12,10 +12,14 @@
 //! vauban-access, which writes it, and to vauban-web.
 //!
 //! On a transport the client asks for one channel per SQL connection
-//! (`direct-tcpip`). Each one is authorized by vauban-access, which
-//! checks the rights, the route and the quota again and names the
-//! asset; its route is opened; then it is handed to the adapter of
-//! its protocol. Nothing the client sends chooses a destination: the
+//! (`direct-tcpip`). The channel is accepted, then the adapter of the
+//! engine says what it is. An ordinary connection is authorized by
+//! vauban-access, which checks the rights, the route and the quota
+//! again and names the asset; its route is opened; then it is handed
+//! to the adapter. A request about a live connection (a client that
+//! cancels a statement) is not a connection: it gets an authorization
+//! of its own, no session row and no journal of its own, and a line
+//! in the journal of the connection it is about. Nothing the client sends chooses a destination: the
 //! address it names in the channel request is not read. Every other
 //! kind of channel is refused, and so is every channel while no
 //! adapter is registered.
@@ -54,7 +58,7 @@ use shared::messages::{DbCloseCause, DbMandateAddress, DbTransportResolution, Me
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, info, warn};
 
-use crate::engine::{Engines, SessionOutcome};
+use crate::engine::{self, Engines, FirstWord, SessionOutcome, Technical, Who};
 use crate::journal::{self, Recorder};
 use crate::registry::{Closer, Refusal, Registration, Registry};
 use crate::route::{BoxedStream, Routes};
@@ -83,6 +87,15 @@ pub trait Backend: Send + Sync + 'static {
     /// Authorize one SQL connection on a transport. `None` for every
     /// refusal. From a `Some` on, a session row exists.
     async fn authorize_channel(&self, transport_id: &str) -> Option<DbChannelResolution>;
+
+    /// Authorize the socket of a cancel request about the live
+    /// connection `session_id`. `None` for every refusal. No row is
+    /// created.
+    async fn authorize_cancel(
+        &self,
+        transport_id: &str,
+        session_id: &str,
+    ) -> Option<DbChannelResolution>;
 
     /// Lease the file of a journal, created for writing, from the
     /// supervisor. `None` when it cannot be had: the connection is
@@ -178,8 +191,20 @@ struct Sql {
     engines: Engines,
 }
 
-/// The way to stop one SQL connection from outside its adapter.
-type SessionStop = tokio::sync::watch::Sender<Option<DbSessionEnd>>;
+/// A live SQL connection: the way to stop it from outside its
+/// adapter, and its journal.
+struct SessionStop {
+    stop: tokio::sync::watch::Sender<Option<DbSessionEnd>>,
+    recorder: Recorder,
+}
+
+/// Channels a transport may hold at once, authorized or not. The
+/// quota of connections is vauban-access's; this bounds what a client
+/// can hold open before anything is authorized.
+pub const MAX_CHANNELS_HELD: usize = 64;
+
+/// How long a client has to say what its channel is.
+pub const FIRST_WORD_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Listener {
     /// A listener that serves no channel: transports only.
@@ -237,9 +262,9 @@ impl Listener {
     /// that carries it stays. `true` when it was live.
     pub fn close_session(&self, session_id: &str) -> bool {
         match self.sessions().get(session_id) {
-            Some(stop) => {
+            Some(live) => {
                 // First cause wins.
-                stop.send_if_modified(|end| {
+                live.stop.send_if_modified(|end| {
                     if end.is_none() {
                         *end = Some(DbSessionEnd::Terminated);
                         true
@@ -468,6 +493,10 @@ impl Listener {
 struct Established {
     transport_id: String,
     mandate_uuid: String,
+    user_uuid: String,
+    asset_uuid: String,
+    /// Engine of the asset the mandate names.
+    protocol: String,
     /// Unix seconds: the deadline fixed when the transport opened.
     deadline: Option<i64>,
     /// When the transport last carried something: the instant it
@@ -506,14 +535,23 @@ impl Connection {
 
     /// A channel is asked on this transport. `None` when the transport
     /// is not established, or is closing: no channel then.
-    fn channel_started(&self) -> Option<(String, String)> {
+    fn channel_started(&self) -> Option<Tunnel> {
         if self.closer.cause().is_some() {
             return None;
         }
         let mut guard = self.established();
         let est = guard.as_mut()?;
+        if est.channels >= MAX_CHANNELS_HELD {
+            return None;
+        }
         est.channels += 1;
-        Some((est.transport_id.clone(), est.mandate_uuid.clone()))
+        Some(Tunnel {
+            transport_id: est.transport_id.clone(),
+            mandate_uuid: est.mandate_uuid.clone(),
+            user_uuid: est.user_uuid.clone(),
+            asset_uuid: est.asset_uuid.clone(),
+            protocol: est.protocol.clone(),
+        })
     }
 
     /// A channel ended: the idle clock starts again from now.
@@ -596,13 +634,21 @@ impl Drop for OpenGuard {
     }
 }
 
+/// What a channel knows of the tunnel it was opened on.
+struct Tunnel {
+    transport_id: String,
+    mandate_uuid: String,
+    user_uuid: String,
+    asset_uuid: String,
+    protocol: String,
+}
+
 /// One channel asked on a transport.
 struct ChannelRequest {
     listener: Arc<Listener>,
     conn: Arc<Connection>,
     sql: Sql,
-    transport_id: String,
-    mandate_uuid: String,
+    tunnel: Tunnel,
     channel: Channel<Msg>,
     reply: ChannelOpenHandle,
 }
@@ -712,31 +758,122 @@ async fn until(deadline: Option<i64>) {
     }
 }
 
-/// One SQL connection, from the request of its channel to its end.
+/// A request about a live connection, carried out without a session
+/// of its own: authorized for that connection, sent on a route of its
+/// own, and written in the journal of the connection it is about.
+async fn serve_technical(
+    listener: &Listener,
+    sql: &Sql,
+    engine: Arc<dyn engine::Engine>,
+    tunnel: &Tunnel,
+    request: Technical,
+) {
+    // The connection must live here: its journal is where the request
+    // is written.
+    let Some(recorder) = listener
+        .sessions()
+        .get(&request.session_id)
+        .map(|live| live.recorder.clone())
+    else {
+        debug!("sql: technical request for a connection that is not live; dropped");
+        return;
+    };
+    let (session_id, kind) = (request.session_id.clone(), request.kind);
+    let note = |status: &str| {
+        recorder.append(&serde_json::json!({
+            "synthetic": true,
+            "kind": kind,
+            "ts": journal::rfc3339_micros(SystemTime::now()),
+            "status": status,
+        }));
+    };
+    let Some(resolution) = listener
+        .backend
+        .authorize_cancel(&tunnel.transport_id, &session_id)
+        .await
+    else {
+        info!(session_id = %session_id, kind, "sql: technical request refused");
+        note("refused");
+        return;
+    };
+    // The answer is for that connection and this tunnel, or it is not
+    // an answer to this request.
+    if resolution.session_id != session_id
+        || resolution.transport_id != tunnel.transport_id
+        || resolution.protocol != tunnel.protocol
+    {
+        warn!(session_id = %session_id, "sql: authorization for another request; refused");
+        note("refused");
+        return;
+    }
+    let sent = match sql.routes.open(resolution).await {
+        Ok(upstream) => engine.technical(upstream, request).await,
+        Err(_) => false,
+    };
+    info!(session_id = %session_id, kind, sent, "sql: technical request handled");
+    note(if sent { "sent" } else { "failed" });
+}
+
+/// One channel, from its request to its end.
 async fn serve_channel(request: ChannelRequest) {
     let ChannelRequest {
         listener,
         conn,
         sql,
-        transport_id,
-        mandate_uuid,
+        tunnel,
         channel,
         reply,
     } = request;
     let _slot = ChannelSlot(Arc::clone(&conn));
     let backend = Arc::clone(&listener.backend);
     let closer = conn.closer.clone();
+    let (transport_id, mandate_uuid) = (tunnel.transport_id.clone(), tunnel.mandate_uuid.clone());
 
-    // 1. vauban-access: rights, route and quota, read again now.
+    // The adapter of the engine the mandate names. Without one the
+    // channel is refused, and vauban-access is asked nothing.
+    let Some(engine) = sql.engines.get(&tunnel.protocol) else {
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        return;
+    };
+
+    // 1. What the channel is. The client is answered now: it must be
+    // able to speak for the adapter to tell a connection from a
+    // request about one. Nothing is authorized yet.
+    reply.accept().await;
+    let mut client: BoxedStream = Box::new(channel.into_stream());
+    let who = Who {
+        user_uuid: &tunnel.user_uuid,
+        asset_uuid: &tunnel.asset_uuid,
+    };
+    let first = tokio::select! {
+        biased;
+        _ = closer.closed() => return,
+        first = tokio::time::timeout(FIRST_WORD_TIMEOUT, engine.first_word(&mut client, who)) => first,
+    };
+    let replay = match first {
+        Ok(FirstWord::Session { replay }) => replay,
+        Ok(FirstWord::Technical(request)) => {
+            tokio::select! {
+                biased;
+                _ = closer.closed() => {}
+                () = serve_technical(&listener, &sql, Arc::clone(&engine), &tunnel, request) => {}
+            }
+            return;
+        }
+        // Refused by the adapter, or silent.
+        Ok(FirstWord::Refused) | Err(_) => return,
+    };
+
+    // 2. vauban-access: rights, route and quota, read again now.
     let authorized = tokio::select! {
         biased;
         _ = closer.closed() => None,
         authorized = backend.authorize_channel(&transport_id) => authorized,
     };
     let Some(resolution) = authorized else {
-        reply
-            .reject(ChannelOpenFailure::AdministrativelyProhibited)
-            .await;
+        engine.refuse(&mut client, DbSessionEnd::RouteRefused).await;
         return;
     };
 
@@ -748,28 +885,22 @@ async fn serve_channel(request: ChannelRequest) {
         outcome: SessionOutcome::ended(DbSessionEnd::Internal),
         journal: None,
     };
-    // The answer is for this transport and this mandate, or it is
-    // not an answer to this request.
-    if resolution.transport_id != transport_id || resolution.mandate_uuid != mandate_uuid {
+    // The answer is for this transport, this mandate and this engine,
+    // or it is not an answer to this request.
+    if resolution.transport_id != transport_id
+        || resolution.mandate_uuid != mandate_uuid
+        || resolution.protocol != tunnel.protocol
+    {
         warn!(transport_id = %transport_id, "sql: authorization for another transport; refused");
-        reply
-            .reject(ChannelOpenFailure::AdministrativelyProhibited)
-            .await;
+        engine.refuse(&mut client, DbSessionEnd::Internal).await;
         return;
     }
-    let Some(engine) = sql.engines.get(&resolution.protocol) else {
-        report.outcome = SessionOutcome::ended(DbSessionEnd::EngineRefused);
-        reply
-            .reject(ChannelOpenFailure::AdministrativelyProhibited)
-            .await;
-        return;
-    };
     // The engine of the journal, from the one list of engines.
     let Some(journal_engine) = shared::db_mandate::Engine::from_protocol(&resolution.protocol)
     else {
         report.outcome = SessionOutcome::ended(DbSessionEnd::EngineRefused);
-        reply
-            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+        engine
+            .refuse(&mut client, DbSessionEnd::EngineRefused)
             .await;
         return;
     };
@@ -779,27 +910,16 @@ async fn serve_channel(request: ChannelRequest) {
     let deadline = resolution.session_deadline;
     if deadline.is_some_and(|deadline| unix_now() >= deadline) {
         report.outcome = SessionOutcome::ended(DbSessionEnd::Deadline);
-        reply
-            .reject(ChannelOpenFailure::AdministrativelyProhibited)
-            .await;
+        engine.refuse(&mut client, DbSessionEnd::Deadline).await;
         return;
     }
-
-    let (stop_tx, mut stop) = tokio::sync::watch::channel(None);
-    listener
-        .sessions()
-        .insert(resolution.session_id.clone(), stop_tx);
-    let _live = LiveSession {
-        listener: Arc::clone(&listener),
-        session_id: resolution.session_id.clone(),
-    };
     let session_id = resolution.session_id.clone();
+    let (stop_tx, mut stop) = tokio::sync::watch::channel(None);
 
-    // 2. The route. The client is answered once it is open.
+    // 3. The route.
     let opened = tokio::select! {
         biased;
         _ = closer.closed() => Err(DbSessionEnd::TransportClosed),
-        end = stopped(&mut stop) => Err(end),
         () = until(deadline) => Err(DbSessionEnd::Deadline),
         opened = sql.routes.open(resolution) => opened.map_err(|_| DbSessionEnd::RouteRefused),
     };
@@ -807,13 +927,13 @@ async fn serve_channel(request: ChannelRequest) {
         Ok(upstream) => upstream,
         Err(end) => {
             report.outcome = SessionOutcome::ended(end);
-            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            engine.refuse(&mut client, end).await;
             return;
         }
     };
 
-    // 3. The journal, before the client is answered: its file, then
-    // its header on the disk. Without it the connection is not served.
+    // 4. The journal, before anything is served: its file, then its
+    // header on the disk. Without it the connection is not served.
     let recording_dir = journal::recording_dir(&session_id, started);
     let journal_path = journal::journal_relative_path(&recording_dir, journal_engine);
     let leased = tokio::select! {
@@ -826,7 +946,7 @@ async fn serve_channel(request: ChannelRequest) {
         Some(Err(_)) | None => {
             warn!(session_id = %session_id, "sql: no journal; the connection is not served");
             report.outcome = SessionOutcome::ended(DbSessionEnd::JournalLost);
-            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            engine.refuse(&mut client, DbSessionEnd::JournalLost).await;
             return;
         }
     };
@@ -835,14 +955,25 @@ async fn serve_channel(request: ChannelRequest) {
         protocol,
         recording_dir: recording_dir.clone(),
     });
+    // The connection lives: it can be stopped, and a request about it
+    // has a journal to be written in.
+    listener.sessions().insert(
+        session_id.clone(),
+        SessionStop {
+            stop: stop_tx,
+            recorder: recorder.clone(),
+        },
+    );
+    let _live = LiveSession {
+        listener: Arc::clone(&listener),
+        session_id: session_id.clone(),
+    };
     // The row names its journal from now, whatever ends the
     // connection and whoever closes the row.
     backend.report(Message::DbSessionRecorded {
         session_id: session_id.clone(),
         recording_dir,
     });
-
-    reply.accept().await;
     backend.report(Message::DbSessionOpened {
         session_id: session_id.clone(),
         transport_id: transport_id.clone(),
@@ -850,12 +981,11 @@ async fn serve_channel(request: ChannelRequest) {
     });
     info!(session_id = %session_id, transport_id = %transport_id, "sql: connection opened");
 
-    // 4. The adapter, until the connection ends. Stopped from
+    // 5. The adapter, until the connection ends. Stopped from
     // outside, it is dropped: both streams close with it. The journal
     // reaches the disk at least once per interval, and its loss ends
     // the connection.
-    let client: BoxedStream = Box::new(channel.into_stream());
-    let serving = engine.serve(client, upstream, recorder.clone());
+    let serving = engine.serve(engine::replayed(replay, client), upstream, recorder.clone());
     tokio::pin!(serving);
     let mut sync = tokio::time::interval(journal::SYNC_INTERVAL);
     sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -941,6 +1071,9 @@ impl TransportHandler {
         *self.conn.established() = Some(Established {
             transport_id: resolution.transport_id.clone(),
             mandate_uuid: resolution.mandate_uuid.clone(),
+            user_uuid: resolution.user_uuid.clone(),
+            asset_uuid: resolution.asset_uuid.clone(),
+            protocol: resolution.protocol.clone(),
             deadline: resolution.transport_deadline,
             last_active: tokio::time::Instant::now(),
             channels: 0,
@@ -1082,7 +1215,7 @@ impl Handler for TransportHandler {
                 return Ok(());
             }
         };
-        let Some((transport_id, mandate_uuid)) = self.conn.channel_started() else {
+        let Some(tunnel) = self.conn.channel_started() else {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
@@ -1092,8 +1225,7 @@ impl Handler for TransportHandler {
             listener: Arc::clone(&self.listener),
             conn: Arc::clone(&self.conn),
             sql,
-            transport_id,
-            mandate_uuid,
+            tunnel,
             channel,
             reply,
         }));

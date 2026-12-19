@@ -19,7 +19,7 @@ use shared::messages::{DbChannelResolution, DbGatewayAccess, DbRouteMode};
 use shared::session_token::TokenRoute;
 use tokio::net::{TcpListener, TcpStream};
 use vauban_proxy_db::broker::BrokerError;
-use vauban_proxy_db::engine::{Engine, SessionOutcome};
+use vauban_proxy_db::engine::{Engine, FirstWord, SessionOutcome, Who, replayed};
 use vauban_proxy_db::journal::Recorder;
 use vauban_proxy_db::journal::testing::MemorySink;
 use vauban_proxy_db::postgres::PostgresEngine;
@@ -249,6 +249,28 @@ impl Cluster {
             String::from_utf8_lossy(&out.stdout).to_string(),
             String::from_utf8_lossy(&out.stderr).to_string(),
         )
+    }
+}
+
+impl Cluster {
+    /// Start `psql` running one statement, without waiting for it: the
+    /// caller interrupts it, as a user presses Ctrl-C.
+    pub fn spawn_psql(&self, addr: SocketAddr, conninfo: &str, sql: &str) -> std::process::Child {
+        Command::new(self.bindir.join("psql"))
+            .env_clear()
+            .env("PGCONNECT_TIMEOUT", "20")
+            .args(["-X", "-At", "-w"])
+            .arg(format!(
+                "host={} port={} {conninfo}",
+                addr.ip(),
+                addr.port()
+            ))
+            .args(["-c", sql])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
     }
 }
 
@@ -528,6 +550,10 @@ pub struct Proxy {
     pub journals: Arc<Mutex<Vec<MemorySink>>>,
     /// Routes that were refused before the adapter ran.
     pub route_failures: Arc<AtomicUsize>,
+    /// Requests about a live connection that were carried out.
+    pub technical: Arc<AtomicUsize>,
+    /// Connections the adapter refused at their first packet.
+    pub refused_first: Arc<AtomicUsize>,
     sessions: Arc<AtomicUsize>,
     doors: Mutex<HashMap<String, SocketAddr>>,
 }
@@ -553,6 +579,8 @@ impl Proxy {
             outcomes: Arc::new(Mutex::new(Vec::new())),
             journals: Arc::new(Mutex::new(Vec::new())),
             route_failures: Arc::new(AtomicUsize::new(0)),
+            technical: Arc::new(AtomicUsize::new(0)),
+            refused_first: Arc::new(AtomicUsize::new(0)),
             sessions: Arc::new(AtomicUsize::new(0)),
             doors: Mutex::new(HashMap::new()),
         })
@@ -575,6 +603,31 @@ impl Proxy {
                 let _ = socket.set_nodelay(true);
                 let (proxy, user) = (Arc::clone(&proxy), user.clone());
                 tokio::spawn(async move {
+                    // As the listener does: the adapter says what the
+                    // connection is before anything is authorized.
+                    let mut client: BoxedStream = Box::new(socket);
+                    let who = Who {
+                        user_uuid: &user,
+                        asset_uuid: "a-sql",
+                    };
+                    let replay = match proxy.engine.first_word(&mut client, who).await {
+                        FirstWord::Session { replay } => replay,
+                        FirstWord::Technical(request) => {
+                            // Authorized for the connection it is about;
+                            // no session of its own.
+                            let mut resolution = proxy.asset.resolution(0, &user);
+                            resolution.session_id = request.session_id.clone();
+                            if let Ok(upstream) = proxy.routes.open(resolution).await {
+                                proxy.engine.technical(upstream, request).await;
+                            }
+                            proxy.technical.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                        FirstWord::Refused => {
+                            proxy.refused_first.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                    };
                     let session = proxy.sessions.fetch_add(1, Ordering::SeqCst);
                     let resolution = proxy.asset.resolution(session, &user);
                     match proxy.routes.open(resolution).await {
@@ -591,7 +644,7 @@ impl Proxy {
                             proxy.journals.lock().unwrap().push(sink);
                             let outcome = proxy
                                 .engine
-                                .serve(Box::new(socket), upstream, recorder.clone())
+                                .serve(replayed(replay, client), upstream, recorder.clone())
                                 .await;
                             recorder.finish(
                                 outcome.end,

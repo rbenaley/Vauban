@@ -2791,6 +2791,21 @@ pub enum AccessRequest {
     /// one SQL proxy: what it does not hold, nobody holds. Appended at
     /// END.
     CloseOrphanDbTransports,
+    /// Authorize the socket of a cancel request for a SQL connection
+    /// that is live. Caller = the SQL proxy only.
+    ///
+    /// A client cancels a statement on a connection of its own, which
+    /// needs a second socket to the engine. That socket is not a SQL
+    /// connection: no row is inserted and no place of the quota is
+    /// taken. The transport the request came through must be open and
+    /// its rights still granted, as for a channel; `session_id` must
+    /// be a live SQL connection of the same user on the same asset.
+    /// The token signed is for that session. Answered like
+    /// `AuthorizeDbChannel`. Appended at END.
+    AuthorizeDbCancel {
+        transport_id: String,
+        session_id: String,
+    },
 }
 
 /// Access control response from vauban-access.

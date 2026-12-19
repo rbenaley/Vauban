@@ -148,6 +148,14 @@ impl Backend for Double {
         None
     }
 
+    async fn authorize_cancel(
+        &self,
+        _transport_id: &str,
+        _session_id: &str,
+    ) -> Option<shared::messages::DbChannelResolution> {
+        None
+    }
+
     async fn lease_journal(
         &self,
         _session_id: &str,

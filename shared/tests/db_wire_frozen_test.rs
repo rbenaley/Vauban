@@ -148,6 +148,14 @@ fn db_access_request_indices_are_frozen() {
         &AccessRequest::CloseOrphanDbTransports,
         REQ_ISSUE + 6,
     );
+    assert_frozen(
+        "AuthorizeDbCancel",
+        &AccessRequest::AuthorizeDbCancel {
+            transport_id: "t".into(),
+            session_id: "s".into(),
+        },
+        REQ_ISSUE + 7,
+    );
     // Appended right after the SFTP verbs, which did not move.
     assert_eq!(
         index(&AccessRequest::ListSftpMandateAddresses),

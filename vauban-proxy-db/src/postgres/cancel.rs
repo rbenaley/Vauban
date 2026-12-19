@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 struct Target {
     user_uuid: String,
     asset_uuid: String,
+    /// The connection the pair stands for.
+    session_id: String,
     /// The engine's own pair, never shown to a client.
     engine_process_id: i32,
     engine_secret_key: i32,
@@ -71,6 +73,7 @@ impl CancelKeys {
         self: &Arc<Self>,
         user_uuid: &str,
         asset_uuid: &str,
+        session_id: &str,
         engine_process_id: i32,
         engine_secret_key: i32,
     ) -> Option<Registration> {
@@ -88,6 +91,7 @@ impl CancelKeys {
                 slot.insert(Target {
                     user_uuid: user_uuid.to_string(),
                     asset_uuid: asset_uuid.to_string(),
+                    session_id: session_id.to_string(),
                     engine_process_id,
                     engine_secret_key,
                 });
@@ -101,8 +105,27 @@ impl CancelKeys {
         None
     }
 
-    /// The engine's pair behind a pair of this proxy, when the request
-    /// comes through a tunnel of the same user to the same asset.
+    /// The connection a pair of this proxy stands for, and the
+    /// engine's pair behind it, when the request comes through a
+    /// tunnel of the same user to the same asset.
+    pub fn target(
+        &self,
+        process_id: i32,
+        secret_key: i32,
+        user_uuid: &str,
+        asset_uuid: &str,
+    ) -> Option<(String, (i32, i32))> {
+        let live = self.lock();
+        let target = live.get(&(process_id, secret_key))?;
+        (target.user_uuid == user_uuid && target.asset_uuid == asset_uuid).then(|| {
+            (
+                target.session_id.clone(),
+                (target.engine_process_id, target.engine_secret_key),
+            )
+        })
+    }
+
+    /// The engine's pair alone. See [`CancelKeys::target`].
     pub fn engine_pair(
         &self,
         process_id: i32,
@@ -110,10 +133,8 @@ impl CancelKeys {
         user_uuid: &str,
         asset_uuid: &str,
     ) -> Option<(i32, i32)> {
-        let live = self.lock();
-        let target = live.get(&(process_id, secret_key))?;
-        (target.user_uuid == user_uuid && target.asset_uuid == asset_uuid)
-            .then_some((target.engine_process_id, target.engine_secret_key))
+        self.target(process_id, secret_key, user_uuid, asset_uuid)
+            .map(|(_, pair)| pair)
     }
 }
 
@@ -125,7 +146,11 @@ mod tests {
     #[test]
     fn a_pair_reaches_the_engine_pair_of_its_owner_only() {
         let keys = CancelKeys::new();
-        let alice = keys.register("u-alice", "a-sql", 4242, 99).unwrap();
+        let alice = keys.register("u-alice", "a-sql", "s-1", 4242, 99).unwrap();
+        assert_eq!(
+            keys.target(alice.process_id, alice.secret_key, "u-alice", "a-sql"),
+            Some(("s-1".to_string(), (4242, 99)))
+        );
         assert!(alice.process_id > 0);
         assert_ne!((alice.process_id, alice.secret_key), (4242, 99));
 
@@ -160,7 +185,7 @@ mod tests {
     #[test]
     fn attack_stale_pair_reaches_nothing() {
         let keys = CancelKeys::new();
-        let registration = keys.register("u-alice", "a-sql", 1, 2).unwrap();
+        let registration = keys.register("u-alice", "a-sql", "s-1", 1, 2).unwrap();
         let (pid, key) = (registration.process_id, registration.secret_key);
         assert_eq!(keys.len(), 1);
         drop(registration);
@@ -172,7 +197,7 @@ mod tests {
     fn pairs_are_distinct_and_not_the_engine_ones() {
         let keys = CancelKeys::new();
         let held: Vec<Registration> = (0..200)
-            .map(|i| keys.register("u", "a", i, i).unwrap())
+            .map(|i| keys.register("u", "a", "s", i, i).unwrap())
             .collect();
         let mut pairs: Vec<(i32, i32)> =
             held.iter().map(|r| (r.process_id, r.secret_key)).collect();

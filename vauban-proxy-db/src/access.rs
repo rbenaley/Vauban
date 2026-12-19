@@ -163,6 +163,39 @@ impl AccessClient {
         }
     }
 
+    /// Authorize the socket of a cancel request about the live
+    /// connection `session_id`. `None` for every refusal and for every
+    /// failure. The answer must be for that very session and agree
+    /// with its route, or it is a refusal.
+    pub async fn authorize_cancel(
+        &self,
+        transport_id: &str,
+        session_id: &str,
+    ) -> Option<DbChannelResolution> {
+        match self
+            .request(AccessRequest::AuthorizeDbCancel {
+                transport_id: transport_id.to_string(),
+                session_id: session_id.to_string(),
+            })
+            .await
+        {
+            Ok(AccessResponse::DbChannelAuthorized(resolution))
+                if resolution.is_consistent() && resolution.session_id == session_id =>
+            {
+                Some(*resolution)
+            }
+            Ok(AccessResponse::DbChannelAuthorized(_)) => {
+                warn!("cancel authorization for another session or route; refused");
+                None
+            }
+            Ok(_) => None,
+            Err(e) => {
+                warn!(error = %e, "AuthorizeDbCancel failed");
+                None
+            }
+        }
+    }
+
     /// Say that this instance has just started and holds nothing:
     /// vauban-access closes every transport still open, which only a
     /// previous instance can have held. `None` when no answer came:

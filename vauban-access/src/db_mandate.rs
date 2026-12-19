@@ -655,6 +655,102 @@ fn earlier(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTim
     }
 }
 
+/// What a new session row is made of.
+struct NewSession {
+    session_uuid: Uuid,
+    transport_row_id: i32,
+    mandate_id: i32,
+    user_id: i32,
+    asset_id: i32,
+    protocol: String,
+    role: String,
+    peer_ip: IpNetwork,
+    max_session_duration: Option<i32>,
+    session_deadline: Option<DateTime<Utc>>,
+    quota: i64,
+    now: DateTime<Utc>,
+}
+
+/// Insert the row of a SQL connection, under the quota of its
+/// transport.
+async fn insert_session(conn: &mut DbConnection, new: NewSession) -> Result<(), &'static str> {
+    let NewSession {
+        session_uuid,
+        transport_row_id,
+        mandate_id,
+        user_id,
+        asset_id,
+        protocol: protocol_for_row,
+        role: role_for_row,
+        peer_ip,
+        max_session_duration,
+        session_deadline,
+        quota,
+        now,
+    } = new;
+    let inserted: Result<bool, diesel::result::Error> = conn
+        .transaction(|c| {
+            async move {
+                // Count and insert under the lock of the transport
+                // row: two channels opened at once cannot both take
+                // the last place, and a transport closed meanwhile
+                // takes none.
+                let still_open: Option<Option<DateTime<Utc>>> = db_transports::table
+                    .filter(db_transports::id.eq(transport_row_id))
+                    .select(db_transports::closed_at)
+                    .for_update()
+                    .first(c)
+                    .await
+                    .optional()?;
+                if still_open != Some(None) {
+                    return Ok(false);
+                }
+                let open: i64 = proxy_sessions::table
+                    .filter(proxy_sessions::db_transport_id.eq(transport_row_id))
+                    .filter(proxy_sessions::status.eq_any(["connecting", "active"]))
+                    .count()
+                    .get_result(c)
+                    .await?;
+                if open >= quota {
+                    return Ok(false);
+                }
+                diesel::insert_into(proxy_sessions::table)
+                    .values((
+                        proxy_sessions::uuid.eq(session_uuid),
+                        proxy_sessions::user_id.eq(user_id),
+                        proxy_sessions::asset_id.eq(asset_id),
+                        proxy_sessions::credential_id.eq("local"),
+                        proxy_sessions::credential_username.eq(role_for_row),
+                        proxy_sessions::session_type.eq(protocol_for_row),
+                        proxy_sessions::status.eq("connecting"),
+                        proxy_sessions::client_ip.eq(peer_ip),
+                        proxy_sessions::is_recorded.eq(true),
+                        proxy_sessions::bytes_sent.eq(0i64),
+                        proxy_sessions::bytes_received.eq(0i64),
+                        proxy_sessions::commands_count.eq(0i32),
+                        proxy_sessions::metadata.eq(serde_json::json!({})),
+                        proxy_sessions::max_session_duration.eq(max_session_duration),
+                        proxy_sessions::expires_at.eq(session_deadline),
+                        proxy_sessions::db_mandate_id.eq(Some(mandate_id)),
+                        proxy_sessions::db_transport_id.eq(Some(transport_row_id)),
+                    ))
+                    .execute(c)
+                    .await?;
+                diesel::update(db_mandates::table.filter(db_mandates::id.eq(mandate_id)))
+                    .set(db_mandates::last_used_at.eq(Some(now)))
+                    .execute(c)
+                    .await?;
+                Ok(true)
+            }
+            .scope_boxed()
+        })
+        .await;
+    if !inserted.map_err(|_| "session row insert failed")? {
+        return Err("transport closed meanwhile, or channel quota reached");
+    }
+    Ok(())
+}
+
 /// `AuthorizeDbChannel` with the service's pool: the answer, with
 /// every refusal turned into the one that carries no reason.
 pub async fn handle_authorize_channel(
@@ -718,6 +814,75 @@ pub(crate) async fn authorize_channel(
     transport_id: &str,
     now: DateTime<Utc>,
     max_channels: i64,
+) -> Result<DbChannelResolution, &'static str> {
+    authorize(conn, key, transport_id, now, max_channels, None).await
+}
+
+/// `AuthorizeDbCancel` with the service's pool: the answer, with
+/// every refusal turned into the one that carries no reason.
+pub async fn handle_authorize_cancel(
+    pool: &crate::db::DbPool,
+    key: &TokenIssuerKey,
+    transport_id: &str,
+    session_id: &str,
+) -> AccessResponse {
+    let mut conn = match pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            warn!(error = %e, "AuthorizeDbCancel: DB connection error, refuse");
+            return AccessResponse::DbChannelRefused;
+        }
+    };
+    match authorize_cancel(&mut conn, key, transport_id, session_id, Utc::now()).await {
+        Ok(resolution) => AccessResponse::DbChannelAuthorized(Box::new(resolution)),
+        Err(cause) => {
+            info!(cause, "AuthorizeDbCancel refused");
+            AccessResponse::DbChannelRefused
+        }
+    }
+}
+
+/// `AuthorizeDbCancel`: authorize the socket of a cancel request.
+///
+/// A client stops a statement of one of its connections by a request
+/// on a second socket. That socket is not a SQL connection: it serves
+/// nothing, no row is inserted for it and it takes no place of the
+/// quota. Everything else is checked as for a channel, now: the
+/// transport the request came through is open, its mandate is not
+/// revoked, its owner is active, the asset and its route are the
+/// ones the transport was opened for, and the rule still grants the
+/// engine.
+///
+/// `session_id` must then be a connection that lives: a row of that
+/// engine, of the same user on the same asset, linked to a mandate,
+/// connecting or active. Another user's connection, a connection to
+/// another asset, one that ended and an identifier that is no row are
+/// refused alike.
+///
+/// The token is signed for that session and for the same endpoint as
+/// its own: the supervisor already knows which proxy serves it.
+pub(crate) async fn authorize_cancel(
+    conn: &mut DbConnection,
+    key: &TokenIssuerKey,
+    transport_id: &str,
+    session_id: &str,
+    now: DateTime<Utc>,
+) -> Result<DbChannelResolution, &'static str> {
+    let origin = Uuid::parse_str(session_id).map_err(|_| "session id unreadable")?;
+    authorize(conn, key, transport_id, now, 0, Some(origin)).await
+}
+
+/// The checks and the answer shared by a channel and by the socket of
+/// a cancel request. `origin` is `None` for a channel: a session row
+/// is then inserted under the quota. With an `origin`, that live
+/// session is the one the token names, and nothing is inserted.
+async fn authorize(
+    conn: &mut DbConnection,
+    key: &TokenIssuerKey,
+    transport_id: &str,
+    now: DateTime<Utc>,
+    max_channels: i64,
+    origin: Option<Uuid>,
 ) -> Result<DbChannelResolution, &'static str> {
     let transport_uuid = Uuid::parse_str(transport_id).map_err(|_| "transport id unreadable")?;
 
@@ -917,71 +1082,49 @@ pub(crate) async fn authorize_channel(
         return Err("route and gateway disagree");
     }
 
-    let session_uuid = Uuid::new_v4();
-    let quota = max_channels.clamp(1, MAX_CHANNELS_CEILING);
-    let protocol_for_row = protocol.clone();
-    let role_for_row = sql_role.clone();
-    let max_session_duration = grant.max_session_duration;
-    let inserted: Result<bool, diesel::result::Error> = conn
-        .transaction(|c| {
-            async move {
-                // Count and insert under the lock of the transport
-                // row: two channels opened at once cannot both take
-                // the last place, and a transport closed meanwhile
-                // takes none.
-                let still_open: Option<Option<DateTime<Utc>>> = db_transports::table
-                    .filter(db_transports::id.eq(transport_row_id))
-                    .select(db_transports::closed_at)
-                    .for_update()
-                    .first(c)
-                    .await
-                    .optional()?;
-                if still_open != Some(None) {
-                    return Ok(false);
-                }
-                let open: i64 = proxy_sessions::table
-                    .filter(proxy_sessions::db_transport_id.eq(transport_row_id))
-                    .filter(proxy_sessions::status.eq_any(["connecting", "active"]))
-                    .count()
-                    .get_result(c)
-                    .await?;
-                if open >= quota {
-                    return Ok(false);
-                }
-                diesel::insert_into(proxy_sessions::table)
-                    .values((
-                        proxy_sessions::uuid.eq(session_uuid),
-                        proxy_sessions::user_id.eq(user_id),
-                        proxy_sessions::asset_id.eq(asset_id),
-                        proxy_sessions::credential_id.eq("local"),
-                        proxy_sessions::credential_username.eq(role_for_row),
-                        proxy_sessions::session_type.eq(protocol_for_row),
-                        proxy_sessions::status.eq("connecting"),
-                        proxy_sessions::client_ip.eq(peer_ip),
-                        proxy_sessions::is_recorded.eq(true),
-                        proxy_sessions::bytes_sent.eq(0i64),
-                        proxy_sessions::bytes_received.eq(0i64),
-                        proxy_sessions::commands_count.eq(0i32),
-                        proxy_sessions::metadata.eq(serde_json::json!({})),
-                        proxy_sessions::max_session_duration.eq(max_session_duration),
-                        proxy_sessions::expires_at.eq(session_deadline),
-                        proxy_sessions::db_mandate_id.eq(Some(mandate_id)),
-                        proxy_sessions::db_transport_id.eq(Some(transport_row_id)),
-                    ))
-                    .execute(c)
-                    .await?;
-                diesel::update(db_mandates::table.filter(db_mandates::id.eq(mandate_id)))
-                    .set(db_mandates::last_used_at.eq(Some(now)))
-                    .execute(c)
-                    .await?;
-                Ok(true)
+    let session_uuid = match origin {
+        Some(origin) => {
+            // The connection the cancel is about: live, of this user,
+            // on this asset, of this engine. Nothing is written.
+            let live: i64 = proxy_sessions::table
+                .filter(proxy_sessions::uuid.eq(origin))
+                .filter(proxy_sessions::user_id.eq(user_id))
+                .filter(proxy_sessions::asset_id.eq(asset_id))
+                .filter(proxy_sessions::session_type.eq(&protocol))
+                .filter(proxy_sessions::db_mandate_id.is_not_null())
+                .filter(proxy_sessions::status.eq_any(["connecting", "active"]))
+                .count()
+                .get_result(conn)
+                .await
+                .map_err(|_| "db error loading the session to cancel")?;
+            if live != 1 {
+                return Err("no live connection of this user on this asset to cancel");
             }
-            .scope_boxed()
-        })
-        .await;
-    if !inserted.map_err(|_| "session row insert failed")? {
-        return Err("transport closed meanwhile, or channel quota reached");
-    }
+            origin
+        }
+        None => {
+            let session_uuid = Uuid::new_v4();
+            insert_session(
+                conn,
+                NewSession {
+                    session_uuid,
+                    transport_row_id,
+                    mandate_id,
+                    user_id,
+                    asset_id,
+                    protocol: protocol.clone(),
+                    role: sql_role.clone(),
+                    peer_ip,
+                    max_session_duration: grant.max_session_duration,
+                    session_deadline,
+                    quota: max_channels.clamp(1, MAX_CHANNELS_CEILING),
+                    now,
+                },
+            )
+            .await?;
+            session_uuid
+        }
+    };
 
     let route_revision =
         u32::try_from(target.route_revision).map_err(|_| "route revision out of range")?;

@@ -134,6 +134,19 @@ pub async fn read_first<S>(client: &mut S) -> Result<Result<First, Refusal>, Wir
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    Ok(read_first_raw(client).await?.map(|(first, _)| first))
+}
+
+/// As [`read_first`], with the bytes of the packet that decided: the
+/// startup message or the cancel request, as sent. Whoever reads the
+/// first packet to find out what a channel is gives these bytes back
+/// to the adapter.
+pub async fn read_first_raw<S>(
+    client: &mut S,
+) -> Result<Result<(First, Vec<u8>), Refusal>, WireError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (mut asked_tls, mut asked_gss) = (false, false);
     loop {
         let (code, rest) = match wire::read_first_packet(client).await {
@@ -156,17 +169,30 @@ where
                 let Ok(body) = <[u8; 8]>::try_from(rest.as_slice()) else {
                     return Ok(Err(Refusal::NotPostgres));
                 };
-                return Ok(Ok(First::Cancel {
-                    process_id: i32::from_be_bytes([body[0], body[1], body[2], body[3]]),
-                    secret_key: i32::from_be_bytes([body[4], body[5], body[6], body[7]]),
-                }));
+                return Ok(Ok((
+                    First::Cancel {
+                        process_id: i32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+                        secret_key: i32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+                    },
+                    raw_packet(code, &rest),
+                )));
             }
             code if code >> 16 == 3 => {
-                return Ok(parse_startup(code & 0xffff, &rest).map(First::Startup));
+                return Ok(parse_startup(code & 0xffff, &rest)
+                    .map(|startup| (First::Startup(startup), raw_packet(code, &rest))));
             }
             _ => return Ok(Err(Refusal::Protocol)),
         }
     }
+}
+
+/// The bytes of a first packet as they were on the wire.
+fn raw_packet(code: u32, rest: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(rest.len() + 8);
+    raw.extend_from_slice(&u32::try_from(rest.len() + 8).unwrap_or(8).to_be_bytes());
+    raw.extend_from_slice(&code.to_be_bytes());
+    raw.extend_from_slice(rest);
+    raw
 }
 
 fn parse_startup(minor: u32, body: &[u8]) -> Result<Startup, Refusal> {
@@ -317,6 +343,27 @@ pub(crate) mod tests {
         let (outcome, answered) = first(bytes).await;
         assert_eq!(answered, b"N");
         assert_eq!(outcome.unwrap(), Err(Refusal::Protocol));
+    }
+
+    /// The bytes given back are the packet that decided, as sent:
+    /// read again, they are the same startup.
+    #[tokio::test]
+    async fn the_deciding_packet_is_given_back_as_it_was_sent() {
+        let startup = startup_packet(0, &[("user", "app_ro"), ("database", "appdb")]);
+        let mut bytes = packet(wire::SSL_REQUEST, b"");
+        bytes.extend(startup.clone());
+        let (mut near, mut far) = tokio::io::duplex(64 * 1024);
+        tokio::io::AsyncWriteExt::write_all(&mut far, &bytes)
+            .await
+            .unwrap();
+        let (first, raw) = read_first_raw(&mut near).await.unwrap().unwrap();
+        assert_eq!(raw, startup, "without the encryption request before it");
+        // Read again, through a pipe of its own.
+        let (mut near2, mut far2) = tokio::io::duplex(64 * 1024);
+        tokio::io::AsyncWriteExt::write_all(&mut far2, &raw)
+            .await
+            .unwrap();
+        assert_eq!(read_first(&mut near2).await.unwrap().unwrap(), first);
     }
 
     #[tokio::test]
