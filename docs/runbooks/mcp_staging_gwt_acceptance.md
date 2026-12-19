@@ -333,7 +333,7 @@ what it checks:
 
 | Script | Runbook steps |
 |---|---|
-| `smoke_refusals.py` | O.2, Q.1 to Q.8, V.1 |
+| `smoke_refusals.py` | O.2, Q.1 to Q.8, V.1, W2.1 to W2.3 (the WORM line and the console stay manual) |
 | `smoke_server_cards.py` | S.1, P.1, P.4, G.3; P.2 (`SMOKE_DRIFT=1`), P.3 (`SMOKE_DRIFT_P3=1`), R.1 (`SMOKE_DRIFT_R1=1`), R.2 and R.3 (`SMOKE_SLOW=1`) |
 | `smoke_recording_identity.py` | T.2; T.3 as self-checks of its verifier |
 | `smoke_hop2_edges.py` | J.3 |
@@ -649,6 +649,33 @@ proxy shares.
 3. Open a visit and call a tool that is not granted twenty times. Pass:
    the WORM log holds all twenty `McpToolCallDenied` lines (a rule's
    refusal is never coalesced).
+
+## W2 -- an agent probing refusals is ended
+
+An agent that keeps asking for what its grant refuses (tools, arguments,
+keys, a plan) is ended after a hundred such refusals within a minute.
+Refusals Vauban, the server (an unverifiable server, a tool quarantined
+because the server changed it) or a pause causes never count.
+
+1. Keep `envelope_on_exceed` at `"throttle"` (120 calls a minute). Open
+   a visit and send 100 `tools/call` of a tool that is not granted
+   (`vauban_smoke_not_a_tool`) within 60 s, then one `list_tasks`.
+   Pass: each refused call gets `-32001` `tool_not_allowed`;
+   `list_tasks` is answered.
+2. Send one more refused call, then `list_tasks`. Pass: the refused call
+   gets its `-32001`; `list_tasks` gets HTTP 401, `-32004`,
+   `data.reason` `refusal_flood` and "Session closed because too many
+   of its calls were refused. Open a new session to continue.";
+   `/sessions/mcp` shows the visit terminated (reason `refusal_flood`);
+   the lab's `/stats` shows only the one `list_tasks` call.
+3. Read the visit's `session.mcp.jsonl`. Pass: 101 `tools/call` lines
+   with `decision` `deny` and `reason_code` `tool_not_allowed`, then
+   `session_end` with `reason` `refusal_flood` and `partial` `false`;
+   the WORM `McpRecordingFinalized` line has `reason` `refusal_flood`.
+4. Open a visit, Suspend it from `/sessions/mcp`, and send 150
+   `tools/call` of `list_tasks` within 60 s. Pass: each gets `-32031`;
+   Resume it: the next `list_tasks` is answered (a paused visit's
+   retries are no flood).
 
 ## H -- a visit's recording is bounded
 

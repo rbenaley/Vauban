@@ -2635,3 +2635,313 @@ async fn attack_terminal_controls_in_a_call_replay_as_text() {
     assert!(!all.contains("Pw-M1-77"), "the secret stays masked");
     crate::mcp_fix_e2e_tests::assert_cast_mirrors_jsonl(&e);
 }
+
+// ---- M5: a refusal flood ends the visit -------------------------------------
+
+/// A visit whose envelope never slows the agent, with `echo` forbidding
+/// the key `danger` and `delete_task` still waiting for approval.
+async fn flood_session() -> E2e {
+    E2e::start_with(Mode::default(), |s| {
+        s.envelope_max = 10_000;
+        s.tool_constraints.get_mut("echo").unwrap().forbidden_keys = vec!["danger".into()];
+        s.tool_constraints.get_mut("delete_task").unwrap().status = Some("pending".into());
+    })
+    .await
+}
+
+/// The policy refusal number `i` of a probing agent: a tool not granted,
+/// a forbidden key, a key the server could read differently, an `id`
+/// Vauban refuses, a tool not approved yet, in turn.
+async fn probe(e: &E2e, i: usize) -> Value {
+    let out = match i % 5 {
+        0 => e.call("not_granted_tool", json!({ "i": i })).await,
+        1 => e.call("echo", json!({ "danger": i })).await,
+        2 => {
+            e.send(json!({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                          "params": {"name": "echo", "arguments": {}}, "extra": i}))
+                .await
+        }
+        3 => {
+            e.send(
+                json!({"jsonrpc": "2.0", "id": {"i": i}, "method": "tools/call",
+                          "params": {"name": "echo", "arguments": {}}}),
+            )
+            .await
+        }
+        _ => e.call("delete_task", json!({ "i": i })).await,
+    };
+    out.1
+}
+
+fn ended_on_flood(out: &Value) -> bool {
+    out["error"]["code"] == -32004 && out["error"]["data"]["reason"] == "refusal_flood"
+}
+
+/// An agent probing forbidden tools, keys, ids and a tool not approved:
+/// each of the first hundred is refused and recorded, the hundred and
+/// first ends the visit, and every later request reads the closing
+/// sentence. Nothing reached the server.
+#[tokio::test]
+async fn attack_a_hundred_and_one_policy_refusals_end_the_visit() {
+    let e = flood_session().await;
+    for i in 0..100 {
+        let out = probe(&e, i).await;
+        assert!(out.get("error").is_some(), "{i}: {out}");
+        assert!(!ended_on_flood(&out), "{i}: {out}");
+    }
+    assert!(!e.state.lock_inner().sessions[&e.sid].terminated);
+    let (_, out) = e.call("echo", json!({"msg": "still fine"})).await;
+    assert!(
+        out.get("result").is_some(),
+        "a good call still passes: {out}"
+    );
+    let out = probe(&e, 100).await;
+    assert!(
+        !ended_on_flood(&out),
+        "the 101st gets its own refusal: {out}"
+    );
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+    let (status, out) = e.call("echo", json!({"msg": "after"})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(ended_on_flood(&out), "{out}");
+    assert_eq!(
+        e.up.tool_calls(),
+        1,
+        "only the good call reached the server"
+    );
+    let refused = e.jsonl().iter().filter(|v| v["decision"] == "deny").count();
+    assert_eq!(refused, 101, "every refusal is recorded");
+}
+
+/// Refusals the agent is right to retry never end the visit: a paused
+/// visit, a throttled call, access without the mission, a step in
+/// flight, an unverifiable server. A hundred and fifty of each, then a
+/// hundred and one policy refusals end it.
+#[tokio::test]
+async fn attack_retryable_refusals_are_no_flood_but_policy_refusals_are() {
+    let (e, _) = crate::mcp_pyramid_tests::mission_with(false, |_, _| {
+        Some(shared::messages::AccessResponse::McpCheckStepDenied {
+            reason: "no_mandate".into(),
+        })
+    })
+    .await;
+    let set = |f: &dyn Fn(&mut Session)| {
+        f(e.state.lock_inner().sessions.get_mut(&e.sid).unwrap());
+    };
+    set(&|s| s.envelope_max = 10_000);
+    for _ in 0..150 {
+        let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert_eq!(out["error"]["data"]["reason"], "pdp_unavailable", "{out}");
+    }
+    set(&|s| s.suspended = true);
+    for _ in 0..150 {
+        let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert_eq!(out["error"]["code"], -32031, "{out}");
+    }
+    set(&|s| {
+        s.suspended = false;
+        s.envelope_max = 1;
+    });
+    for _ in 0..150 {
+        let (_, out) = e.call("not_granted_tool", json!({})).await;
+        assert_eq!(out["error"]["code"], -32029, "{out}");
+    }
+    set(&|s| {
+        s.envelope_max = 10_000;
+        s.call_times.clear();
+    });
+    assert!(e.state.asset_holds.mark_unverifiable("asset-e2e", "test"));
+    for _ in 0..150 {
+        let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert_eq!(out["error"]["data"]["status"], "unverifiable", "{out}");
+    }
+    e.state.asset_holds.verified("asset-e2e");
+    assert!(!e.state.lock_inner().sessions[&e.sid].terminated);
+    for i in 0..101 {
+        let (_, out) = e.call("not_granted_tool", json!({ "i": i })).await;
+        assert_eq!(out["error"]["code"], -32001, "{i}: {out}");
+    }
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// A hundred refusals a minute and more ago do not count: the flood is a
+/// hundred and one within one minute.
+#[tokio::test]
+async fn attack_refusals_spread_over_more_than_a_minute_are_no_flood() {
+    let e = flood_session().await;
+    for i in 0..100 {
+        probe(&e, i).await;
+    }
+    {
+        let mut g = e.state.lock_inner();
+        let s = g.sessions.get_mut(&e.sid).unwrap();
+        for t in s.policy_refusals.iter_mut() {
+            *t -= 61.0;
+        }
+    }
+    for i in 0..100 {
+        probe(&e, i).await;
+    }
+    assert!(!e.state.lock_inner().sessions[&e.sid].terminated);
+    probe(&e, 100).await;
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+}
+
+/// A tool the server changed is quarantined: its refusals are the
+/// server's doing (H7 coalesces their WORM copies), so a hundred and
+/// fifty of them never end the visit; a policy refusal flood still does.
+#[tokio::test]
+async fn attack_a_drifted_tools_refusals_are_no_flood_but_policy_refusals_are() {
+    let mut e = flood_session().await;
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .unwrap()
+        .quarantined
+        .insert("delete_task".into());
+    let (tx, mut worm) = tokio::sync::mpsc::channel(4096);
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    for i in 0..150 {
+        let (_, out) = e.call("delete_task", json!({ "i": i })).await;
+        assert_eq!(out["error"]["data"]["status"], "quarantined", "{i}: {out}");
+    }
+    assert!(!e.state.lock_inner().sessions[&e.sid].terminated);
+    let mut sent = 0;
+    while let Ok(m) = worm.try_recv() {
+        if let Message::AuditEvent { details, .. } = m
+            && details.contains("\"tool_definition_drift\"")
+            && details.contains("\"tools/call\"")
+        {
+            sent += 1;
+        }
+    }
+    assert!(sent < 150, "H7 still coalesces: {sent} WORM lines");
+    for i in 0..101 {
+        let (_, out) = e.call("not_granted_tool", json!({ "i": i })).await;
+        assert_eq!(out["error"]["code"], -32001, "{i}: {out}");
+    }
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// Battle: two hundred policy refusals race fifty good calls. The visit
+/// ends once, on the flood; a good call either ran (its intent and result
+/// recorded) or was refused without reaching the server; every refusal
+/// answered as such is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_refusals_racing_good_calls_end_the_visit_once() {
+    let mut e = flood_session().await;
+    let mut web_rx = {
+        let (tx, rx) = mpsc::unbounded_channel();
+        e.state.web_notify_tx = Some(tx);
+        rx
+    };
+    let e = Arc::new(e);
+    let mut tasks = Vec::new();
+    for i in 0..250 {
+        let e = Arc::clone(&e);
+        tasks.push(tokio::spawn(async move {
+            if i % 5 == 4 {
+                (true, e.call("echo", json!({ "msg": i })).await.1)
+            } else {
+                (false, probe(&e, i).await)
+            }
+        }));
+    }
+    let mut ran = 0;
+    for t in tasks {
+        let (good, out) = t.await.unwrap();
+        if good && out.get("result").is_some() {
+            ran += 1;
+            continue;
+        }
+        let code = out["error"]["code"].as_i64().unwrap_or_default();
+        assert!(out.get("error").is_some(), "{out}");
+        assert!(
+            !good || code == -32004 || code == -32010,
+            "a good call is answered or cut: {out}"
+        );
+    }
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+    assert_eq!(
+        e.up.tool_calls(),
+        ran,
+        "only answered calls reached the server"
+    );
+    let mut ends = Vec::new();
+    while let Ok(m) = web_rx.try_recv() {
+        if let Message::McpSessionStateNotify { status, reason, .. } = m {
+            ends.push((status, reason));
+        }
+    }
+    assert_eq!(
+        ends,
+        [("terminated".to_string(), "refusal_flood".to_string())]
+    );
+    let end = crate::test_support::wait_for("session_end", || {
+        e.jsonl().into_iter().find(|v| v["event"] == "session_end")
+    })
+    .await;
+    assert_eq!(end["reason"], "refusal_flood");
+    let lines = e.jsonl();
+    assert_eq!(
+        lines.iter().filter(|v| v["event"] == "session_end").count(),
+        1
+    );
+    assert!(lines.iter().filter(|v| v["decision"] == "deny").count() > 100);
+}
+
+/// A Require plan agent probing without a Story: each call is refused
+/// and recorded as a policy refusal, and the hundred and first ends the
+/// visit; nothing waits for a human.
+#[tokio::test]
+async fn attack_a_flood_of_plan_refusals_ends_the_visit() {
+    let e = hitl_session(true).await;
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .unwrap()
+        .envelope_max = 10_000;
+    for i in 0..101 {
+        let (_, out) = e.call("echo", json!({ "msg": i })).await;
+        assert_eq!(
+            out["error"]["data"]["reason"], "require_plan_story_for_human",
+            "{i}: {out}"
+        );
+    }
+    let (_, out) = e.call("echo", json!({"msg": "after"})).await;
+    assert!(ended_on_flood(&out), "{out}");
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// A reason in neither list counts (logged as an error): a refusal is the
+/// agent's until it is listed otherwise. A refusal on an ended or unknown
+/// visit counts nothing and ends nothing twice.
+#[tokio::test]
+async fn an_unlisted_refusal_reason_counts_and_an_ended_visit_counts_nothing() {
+    let mut e = flood_session().await;
+    for _ in 0..101 {
+        e.state
+            .count_refusal(&e.sid, "deny", "a_reason_added_later");
+    }
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+    e.state.count_refusal(&e.sid, "deny", "tool_not_allowed");
+    e.state
+        .count_refusal("s-unknown", "deny", "tool_not_allowed");
+    assert!(
+        e.state.lock_inner().sessions[&e.sid]
+            .policy_refusals
+            .is_empty()
+    );
+    let mut ends = 0;
+    while let Ok(m) = e.web_rx.try_recv() {
+        if let Message::McpSessionStateNotify { reason, .. } = m {
+            assert_eq!(reason, "refusal_flood");
+            ends += 1;
+        }
+    }
+    assert_eq!(ends, 1);
+}

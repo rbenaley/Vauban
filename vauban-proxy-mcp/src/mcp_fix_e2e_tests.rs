@@ -29,6 +29,7 @@ pub(crate) fn e2e_session(sid: &str, token: &str) -> Session {
         envelope_window: 60,
         on_exceed: "throttle".into(),
         call_times: VecDeque::new(),
+        policy_refusals: VecDeque::new(),
         terminated: false,
         close_message: None,
         suspended: false,
