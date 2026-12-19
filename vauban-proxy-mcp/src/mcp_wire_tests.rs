@@ -1624,7 +1624,10 @@ async fn forwarded_bounds_and_their_records_are_frozen() {
             "params_digest"
         ])
     );
-    assert_eq!(allowed["progress"], "p-1");
+    assert_eq!(
+        allowed["progress"], "***",
+        "a progressToken is recorded redacted"
+    );
     assert_eq!(keys(&allowed["params_digest"]), set(&["bytes", "blake3"]));
     assert_eq!(
         keys(&line(&|v| v["event"] == "notifications/initialized")),

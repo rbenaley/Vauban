@@ -865,7 +865,7 @@ async fn attack_a_call_or_initialize_without_an_id_is_refused_and_recorded() {
 }
 
 /// E2e: a `progressToken` over its bound is refused; one within it is
-/// sent and recorded in the intent line.
+/// sent, and the intent line records it redacted (`***`, a `…Token`).
 #[tokio::test]
 async fn e2e_a_progress_token_is_bounded_and_recorded() {
     let e = E2e::start(Mode::default()).await;
@@ -883,7 +883,7 @@ async fn e2e_a_progress_token_is_bounded_and_recorded() {
         .into_iter()
         .find(|ev| ev["phase"] == "intent")
         .unwrap();
-    assert_eq!(intent["progress"], "t".repeat(128));
+    assert_eq!(intent["progress"], "***");
     assert_eq!(intent["rpc_id"], 7);
     assert_eq!(
         e.up.received()[0].body["params"]["_meta"]["progressToken"],
@@ -971,6 +971,70 @@ async fn e2e_an_initialize_whose_line_fails_is_not_sent() {
     assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
     assert!(e.up.received().is_empty(), "nothing reached the server");
     assert!(live(&e, |s| s.client_info.is_none()), "not pinned");
+}
+
+/// E2e: what the server receives besides the arguments is recorded
+/// redacted like them, each field read under its wire name: a credential
+/// in `clientInfo` (by its key or its shape) or sent as the
+/// `progressToken` (a `…Token` holds a secret, whatever its shape) never
+/// reaches the visit's JSONL nor the WORM log, while the server still
+/// receives it.
+#[tokio::test]
+async fn e2e_a_token_in_client_info_or_progress_token_is_recorded_redacted() {
+    let mut e = E2e::start(Mode::default()).await;
+    let mut worm = worm_tap(&mut e);
+    let pat = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    let (_, out) = e
+        .rpc(
+            "initialize",
+            json!({"protocolVersion": "2025-03-26",
+                   "clientInfo": {"name": "agent", "version": "1",
+                                  "token": "plain-client-secret", "title": pat}}),
+        )
+        .await;
+    assert!(out.get("result").is_some(), "{out}");
+    let (_, out) = e
+        .rpc(
+            "tools/call",
+            json!({"name": "echo", "arguments": {"msg": "x"},
+                   "_meta": {"progressToken": format!("Bearer {pat}")}}),
+        )
+        .await;
+    assert!(out.get("result").is_some(), "{out}");
+    let (_, out) = e
+        .rpc(
+            "tools/call",
+            json!({"name": "echo", "arguments": {"msg": "y"},
+                   "_meta": {"progressToken": "opaque-progress-secret"}}),
+        )
+        .await;
+    assert!(out.get("result").is_some(), "{out}");
+    let rel = crate::mcp_recording::compute_jsonl_relative_path(&e.sid, e.open_unix);
+    let raw = std::fs::read_to_string(e.dir.join(rel)).unwrap();
+    let worm = format!("{:?}", worm_events(&mut worm));
+    for secret in [pat, "plain-client-secret", "opaque-progress-secret"] {
+        assert!(!raw.contains(secret), "JSONL holds {secret}: {raw}");
+        assert!(!worm.contains(secret), "WORM holds {secret}: {worm}");
+    }
+    let sent = format!("{:?}", e.up.received());
+    assert!(sent.contains(pat) && sent.contains("plain-client-secret"));
+    assert!(sent.contains("opaque-progress-secret"));
+    let intents: Vec<Value> = e
+        .tool_events()
+        .into_iter()
+        .filter(|v| v["phase"] == "intent")
+        .collect();
+    assert!(
+        intents.iter().all(|v| v["progress"] == "***"),
+        "{intents:?}"
+    );
+    let intent = e
+        .jsonl()
+        .into_iter()
+        .find(|v| v["event"] == "initialize" && v["phase"] == "intent")
+        .unwrap();
+    assert_eq!(intent["client_info"]["token"], "***", "{intent}");
+    assert_eq!(intent["client_info"]["name"], "agent", "{intent}");
 }
 
 /// E2e (M4): the line written before `initialize` is sent is its intent

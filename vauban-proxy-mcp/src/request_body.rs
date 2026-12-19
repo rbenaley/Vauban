@@ -230,14 +230,17 @@ pub fn check_bounds(method: &str, body: &Value) -> Result<(), BoundRefusal> {
 /// arguments: the `id` (`rpc_id`), the `progressToken` (`progress`), and
 /// for `initialize` the protocol version the server is asked for, its
 /// `clientInfo` and the size and BLAKE3 of all its parameters
-/// (`params_digest`). Absent values are left out.
+/// (`params_digest`). Absent values are left out. What the agent sent is
+/// redacted like its arguments, each value read under its wire name
+/// ([`redacted_as`]): a `progressToken` is a `…Token`, so it is recorded
+/// `***`; a secret in `clientInfo` is masked by its key or its shape.
 pub fn recorded_fields(method: &str, upstream: &Value) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(id) = upstream.get("id") {
-        out.insert("rpc_id".into(), id.clone());
+        out.insert("rpc_id".into(), redacted_as("id", id));
     }
     if let Some(t) = upstream.pointer("/params/_meta/progressToken") {
-        out.insert("progress".into(), t.clone());
+        out.insert("progress".into(), redacted_as("progressToken", t));
     }
     if method == "initialize"
         && let Some(params) = upstream.get("params")
@@ -246,7 +249,7 @@ pub fn recorded_fields(method: &str, upstream: &Value) -> Map<String, Value> {
             out.insert("protocol_version".into(), v.clone());
         }
         if let Some(v) = params.get("clientInfo") {
-            out.insert("client_info".into(), v.clone());
+            out.insert("client_info".into(), redacted_as("clientInfo", v));
         }
         let s = params.to_string();
         out.insert(
@@ -258,6 +261,13 @@ pub fn recorded_fields(method: &str, upstream: &Value) -> Map<String, Value> {
         );
     }
     out
+}
+
+/// `value` as the redaction reads it under its wire name `key`: the
+/// recorded name (`progress`, `client_info`) never escapes a rule the
+/// wire name falls under.
+fn redacted_as(key: &str, value: &Value) -> Value {
+    shared::json_redact::redact_sensitive_json(&serde_json::json!({ key: value }))[key].clone()
 }
 
 /// `params._meta`: an object holding `progressToken` (a string of at
@@ -642,7 +652,7 @@ mod tests {
         let params = sent["params"].to_string();
         assert_eq!(
             Value::Object(rec),
-            json!({"rpc_id": "i-1", "progress": 4, "protocol_version": "2025-03-26",
+            json!({"rpc_id": "i-1", "progress": "***", "protocol_version": "2025-03-26",
                    "client_info": {"name": "c", "version": "1"},
                    "params_digest": {"bytes": params.len(),
                                      "blake3": blake3::hash(params.as_bytes()).to_hex().to_string()}})
@@ -741,7 +751,11 @@ mod tests {
             proptest::prop_assert!(root.keys().all(|k| ROOT_KEYS.contains(&k.as_str())));
             proptest::prop_assert_eq!(&sent["jsonrpc"], &json!("2.0"));
             proptest::prop_assert_eq!(&sent["method"], &json!(method));
-            proptest::prop_assert_eq!(sent.get("id"), rec.get("rpc_id"));
+            // Recorded as the redaction reads each field under its wire name.
+            let redacted = |k: &str, v: &Value| {
+                shared::json_redact::redact_sensitive_json(&json!({ k: v }))[k].clone()
+            };
+            proptest::prop_assert_eq!(sent.get("id").map(|id| redacted("id", id)), rec.get("rpc_id").cloned());
             if ID_REQUIRED.contains(&method) {
                 proptest::prop_assert!(sent.get("id").is_some());
             }
@@ -750,8 +764,9 @@ mod tests {
             }
             let sent_params = sent["params"].as_object().unwrap();
             if let Some(meta) = sent_params.get("_meta") {
-                proptest::prop_assert_eq!(meta, &json!({"progressToken": rec["progress"]}));
-                proptest::prop_assert!(bounded_token(&rec["progress"]));
+                proptest::prop_assert!(bounded_token(&meta["progressToken"]));
+                proptest::prop_assert_eq!(meta.as_object().map(Map::len), Some(1));
+                proptest::prop_assert_eq!(&rec["progress"], &json!("***"));
             }
             match method {
                 "tools/call" => {
@@ -768,7 +783,10 @@ mod tests {
                         &rec["params_digest"]["blake3"],
                         &json!(blake3::hash(s.as_bytes()).to_hex().to_string())
                     );
-                    proptest::prop_assert_eq!(sent_params.get("clientInfo"), rec.get("client_info"));
+                    proptest::prop_assert_eq!(
+                        sent_params.get("clientInfo").map(|v| redacted("clientInfo", v)),
+                        rec.get("client_info").cloned()
+                    );
                     proptest::prop_assert_eq!(sent_params.get("protocolVersion"), rec.get("protocol_version"));
                     for (k, cap) in [("clientInfo", MAX_CLIENT_INFO_BYTES), ("capabilities", MAX_CAPABILITIES_BYTES)] {
                         proptest::prop_assert!(sent_params.get(k).is_none_or(|v| v.to_string().len() <= cap));
