@@ -1876,3 +1876,58 @@ async fn attack_sql_journal_page_is_for_auditors_and_sql_connections_only() {
         );
     }
 }
+
+/// The recording of a SQL connection leads to its journal: the detail
+/// page links to it, and so does the play link of the lists.
+#[tokio::test]
+#[serial]
+async fn sql_recording_pages_lead_to_the_journal() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_jrn_link", "postgres", &["postgres"]).await;
+    let admin =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_jrn_ladm")).await;
+    let mandate = f.mandate(app).await;
+    let transport = open_tunnel(&mut conn, mandate).await;
+    let session = sql_connection_row(&mut conn, mandate, transport, "postgres").await;
+    db_mandate::on_proxy_event(
+        &app.app_state,
+        recorded(session, &format!("2026/12/{session}")),
+    )
+    .await;
+    db_mandate::on_proxy_event(&app.app_state, opened(session)).await;
+    db_mandate::on_proxy_event(
+        &app.app_state,
+        closed(session, shared::messages::DbSessionEnd::ClientClosed, 1, 2),
+    )
+    .await;
+    let row_id: i32 = {
+        use vauban_web::schema::proxy_sessions as ps;
+        ps::table
+            .filter(ps::uuid.eq(session))
+            .select(ps::id)
+            .first(&mut conn)
+            .await
+            .unwrap()
+    };
+    let journal = format!("/sessions/recordings/{session}/sql-journal");
+
+    let detail = app
+        .server
+        .get(&format!("/sessions/recordings/{session}"))
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await;
+    assert_eq!(detail.status_code(), StatusCode::OK);
+    assert!(
+        detail.text().contains(&format!("href=\"{journal}\"")),
+        "the detail page of a SQL recording links to its journal"
+    );
+
+    let play = app
+        .server
+        .get(&format!("/sessions/recordings/{row_id}/play"))
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await;
+    assert!(play.status_code().is_redirection());
+    assert_eq!(play.header("location").to_str().unwrap(), journal);
+}
