@@ -240,7 +240,9 @@ proptest! {
         user in prop::sample::select(vec!["app", "alice", "svc", "deploy", "ops", "reader", "u", "backend"]),
         // Digits then `/` read as a port (`host:8080/@me`): kept apart.
         pass in "([A-Za-z0-9]{0,7}[A-Za-z][#/?]|[0-9]{1,8}[#?]|[0-9]{6,8}/)[A-Za-z0-9#/?]{1,12}",
-        host in "[a-z]{1,10}(\\.example)?",
+        // A bare host named like a secret (`otp:5432`) is masked itself, port
+        // included: that over-masking is safe, so keep host names neutral.
+        host in prop::sample::select(vec!["db", "cache", "api", "primary", "replica", "h", "db.example", "api.example"]),
         tail in "(:5432)?(/[a-z]{0,6})?",
     ) {
         let text = format!("dsn {scheme}://{user}:{pass}@{host}{tail} end");
