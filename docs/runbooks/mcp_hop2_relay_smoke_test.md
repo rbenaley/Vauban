@@ -63,7 +63,7 @@ Pass: the matching pin works, the mismatched pin is refused, a denied address ne
 ## C -- Linked restart keeps the data pipe
 
 1. With a direct visit open, kill `vauban-proxy-mcp`.
-2. The supervisor restarts `{web, proxy_ssh, proxy_rdp, proxy_mcp}`.
+2. The supervisor restarts `{web, proxy_ssh, proxy_rdp, proxy_mcp}` (and `proxy_db` when SQL access is enabled).
 3. In the leaf boot log after the restart, `MCP tunnel identity installed before the sandbox` comes before `MCP gateway ready`, the line `MCP seal policy` shows `require_seal=true`, and `MCP data loop limits` shows the `[mcp]` values (`relay_timeout` is `relay_timeout_seconds - 30`).
 4. Open a new hop 1. Hop 2 on `POST /mcp` works again. The leaf still has no listen socket.
 

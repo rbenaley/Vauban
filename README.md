@@ -16,7 +16,7 @@
 
 **A fortified bastion for privileged access management, built in Rust.**
 
-Vauban is an open-source security bastion, developed in Rust, designed to protect and control access to critical infrastructure across enterprise, industrial, and defense environments. Its architecture leverages proven, cutting-edge technologies: privilege separation inspired by OpenSSH and Capsicum sandboxing, a confinement mechanism developed with funding from DARPA (U.S. Department of Defense). The solution includes multi-factor authentication (MFA), role-based access control (RBAC), full session recording, sealed SMTP notifications, and real-time monitoring of SSH, RDP, IACS (industrial tunnel), and MCP connections. Free and sovereignty-friendly, Vauban meets the traceability and audit requirements of sensitive environments while offering an open-source alternative to proprietary solutions.
+Vauban is an open-source security bastion, developed in Rust, designed to protect and control access to critical infrastructure across enterprise, industrial, and defense environments. Its architecture leverages proven, cutting-edge technologies: privilege separation inspired by OpenSSH and Capsicum sandboxing, a confinement mechanism developed with funding from DARPA (U.S. Department of Defense). The solution includes multi-factor authentication (MFA), role-based access control (RBAC), full session recording, sealed SMTP notifications, and real-time monitoring of SSH, RDP, IACS (industrial tunnel), MCP, and SQL (MySQL, MariaDB, PostgreSQL) connections. Free and sovereignty-friendly, Vauban meets the traceability and audit requirements of sensitive environments while offering an open-source alternative to proprietary solutions.
 
 ## Project Structure
 
@@ -101,13 +101,13 @@ Detailed technical architecture documents are available in [`docs/technical/`](d
 
 | Document | Description |
 |----------|-------------|
-| [Privilege Separation Architecture](docs/technical/Vauban_Privsep_Architecture_EN(1.5).md) | Process model, IPC protocol, Capsicum sandboxing, supervisor design, inherited listeners (IACS, SFTP) |
+| [Privilege Separation Architecture](docs/technical/Vauban_Privsep_Architecture_EN(1.5).md) | Process model, IPC protocol, Capsicum sandboxing, supervisor design, inherited listeners (IACS, SFTP, SQL) |
 | [Vault Architecture](docs/technical/Vauban_Vault_Architecture_EN(1.2).md) | Cryptographic design, key management, threat model, Vault Secrets (org secrets manager, M2M API, asset provenance) |
 | [RDP Session Architecture](docs/technical/Vauban_RDP_Architecture_EN(1.0).md) | H.264 encoding, WebCodecs decoding, dynamic resolution, input pipeline |
 | [OpenH264 AVX2 Optimizations](docs/technical/Vauban_OpenH264_AVX2_Optimizations_EN(1.1).md) | AVX2 build flag and custom assembly for SAD and intra prediction, with measured encoder gains |
 | [ACME TLS Certificate Architecture](docs/technical/Vauban_ACME_TLS_Architecture_EN(1.0).md) | Automatic certificate renewal, TLS-ALPN-01, zero-downtime rotation |
 | [Session Recording Architecture](docs/technical/Vauban_Recording_Architecture_EN(1.11).md) | RDP segmented fMP4 + SSH asciicast v2 + SFTP request journal (`sftp-jsonl-v1`) + SQL statement journals (`postgres-jsonl-v1`, `mysql-jsonl-v1`) + IACS PCAP bundle (`pcap-bundle`) with synthetic L3/L4 (Wireshark-compatible); IACS gzip+BLAKE3 in audit; input redaction, DASH/asciinema playback, ZIP download |
-| [IAM Architecture](docs/technical/Vauban_IAM_Architecture_EN(1.2).md) | Three-layer authorization (Casbin / `PermissionContext`, role invariants, session access), Argon2id auth service, JIT approval audit & separation of duties, `sftp` protocol and SFTP mandates |
+| [IAM Architecture](docs/technical/Vauban_IAM_Architecture_EN(1.2).md) | Three-layer authorization (Casbin / `PermissionContext`, role invariants, session access), Argon2id auth service, JIT approval audit & separation of duties, `sftp` protocol and SFTP mandates, `mysql` / `postgres` protocols and SQL mandates |
 | [LDAPS Auth Architecture](docs/technical/Vauban_LDAPS_Auth_Architecture_EN(1.1).md) | Directory-backed login, LDAPS bind via vauban-auth, JIT provisioning, User Group aggregation (`resolve` / `static` / `match` mapping file), anti-downgrade |
 | [AccessGuard Architecture](docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md) | Shared `shared::access_guard` defense-in-depth RBAC re-check gate (fail-closed, 10s timeout, RAII pending-map); signed session token (Ed25519 + ML-DSA-65, issued by `vauban-access` alone) |
 | [IACS Proxy Architecture](docs/technical/Vauban_IACS_Proxy_Architecture_EN(1.1).md) | EWS-facing russh sshd, per-asset target resolution, Capsicum-aware FD passing (listener + Ed25519 host key), anti-SSRF supervisor broker, signed session-token gate, boot Snapshot resync |

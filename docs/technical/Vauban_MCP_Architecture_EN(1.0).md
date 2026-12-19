@@ -107,7 +107,8 @@ enforcement point. It:
 
 Configuration lives in `[services.proxy_mcp]` and `[mcp]`.
 `[mcp].enabled` defaults to **false**: the leaf is opt-in. The linked
-restart group is `{web, proxy_ssh, proxy_rdp, proxy_mcp}`.
+restart group is `{web, proxy_ssh, proxy_rdp, proxy_mcp}`, and
+`proxy_db` with them since crates 0.9.65 when SQL access is enabled.
 
 ### 2.2 Place in the Appliance
 

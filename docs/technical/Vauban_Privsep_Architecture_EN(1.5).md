@@ -131,7 +131,7 @@ This architecture is inspired by **OpenSSH's privilege separation model**, which
 
 ### 2.1 Component Overview
 
-Vauban consists of 10 processes (9 leaves + supervisor):
+Vauban consists of up to 12 processes (the supervisor and 11 children: 7 always started, 4 optional):
 
 | Process | Description | Privileges |
 |---------|-------------|------------|
@@ -202,6 +202,8 @@ flowchart TB
         SSH["vauban-proxy-ssh<br/>russh"]
         RDP["vauban-proxy-rdp<br/>IronRDP"]
         IACS["vauban-proxy-iacs<br/>russh (EWS tunnel)"]
+        MCP["vauban-proxy-mcp<br/>JSON-RPC (optional)"]
+        SQL["vauban-proxy-db<br/>SQL clients (optional)"]
     end
 
     subgraph sealed_leaf [Sealed leaf - no peer TOPOLOGY edges]
@@ -222,6 +224,8 @@ flowchart TB
     S --> SSH
     S --> RDP
     S --> IACS
+    S --> MCP
+    S --> SQL
     S --> Mailer
 
     Web --> DB
@@ -323,6 +327,8 @@ flowchart LR
     SSH[vauban-proxy-ssh]
     RDP[vauban-proxy-rdp]
     IACS[vauban-proxy-iacs]
+    MCP[vauban-proxy-mcp]
+    SQL[vauban-proxy-db]
 
     Web ---|pipe| Auth
     Web ---|pipe| Access
@@ -345,6 +351,16 @@ flowchart LR
 
     IACS ---|pipe| Access
     IACS ---|pipe| Audit
+
+    Web ---|"2 pipes"| MCP
+    MCP ---|pipe| Access
+    MCP ---|pipe| Vault
+    MCP ---|pipe| Audit
+
+    Web ---|pipe| SQL
+    SQL ---|pipe| Access
+    SQL ---|pipe| Vault
+    SQL ---|pipe| Audit
 
     Audit ---|pipe| Vault
 ```
@@ -943,7 +959,7 @@ After entering Capsicum capability mode, sandboxed processes cannot:
 1. **Perform DNS resolution** - Requires access to `/etc/resolv.conf` and DNS servers
 2. **Open new TCP connections** - Requires the `connect()` system call on new sockets
 
-This creates a challenge for proxy services (`vauban-proxy-ssh`, `vauban-proxy-rdp`, `vauban-proxy-iacs`) that need to connect to target hosts on demand.
+This creates a challenge for proxy services (`vauban-proxy-ssh`, `vauban-proxy-rdp`, `vauban-proxy-iacs`, `vauban-proxy-mcp`, `vauban-proxy-db`) that need to connect to target hosts on demand.
 
 #### 5.6.2 The Solution: Supervisor-Brokered Connections
 
@@ -1371,7 +1387,7 @@ pub fn get_connection_or_exit(pool: &DbPool) -> DbConnection {
 
 The `vauban-supervisor` is responsible for:
 
-1. **Pipe Creation**: Creates all 18 pipe pairs (`TOPOLOGY`) before forking
+1. **Pipe Creation**: Creates all 27 pipe pairs (`TOPOLOGY`) before forking
 2. **Process Spawning**: Forks and execs child processes with proper privileges
 3. **Privilege Dropping**: Children drop to unprivileged users
 4. **Watchdog**: Monitors children with bidirectional heartbeat
@@ -1459,7 +1475,7 @@ sequenceDiagram
     Note over P: proxy-ssh crashes
     P->>S: Exit (detected via waitpid)
 
-    S->>S: linked_closure = {web, proxy-ssh, proxy-rdp}
+    S->>S: linked_closure = {web, proxy-ssh, proxy-rdp} (+ proxy-mcp, proxy-db when started)
     S->>W: SIGTERM / SIGKILL
     S->>R: SIGTERM / SIGKILL
 
@@ -1547,7 +1563,8 @@ binary = "vauban-audit"
 name = "vauban-vault"
 binary = "vauban-vault"
 
-# ... other services (access, auth, proxy_ssh, proxy_rdp, web)
+# ... other services (access, auth, proxy_ssh, proxy_rdp, web,
+#     and the optional proxy_iacs, proxy_mcp, proxy_db, mailer)
 
 [logging]
 level = "info"
@@ -1634,12 +1651,24 @@ name = "vauban-mailer"
 binary = "vauban-mailer"
 uid = 909
 gid = 909
+
+[services.proxy_mcp]
+name = "vauban-proxy-mcp"
+binary = "vauban-proxy-mcp"
+uid = 910
+gid = 910
+
+[services.proxy_db]
+name = "vauban-proxy-db"
+binary = "vauban-proxy-db"
+uid = 911
+gid = 911
 ```
 
 ### 8.4 FreeBSD User/Group Setup
 
 Prefer the package scripts (`pkg/+PRE_INSTALL`): they create the
-canonical `vb-*` logins with fixed UIDs **901–909**. Manual creation
+canonical `vb-*` logins with fixed UIDs **901–911**. Manual creation
 (lab only) mirrors that map:
 
 ```sh
@@ -1707,6 +1736,7 @@ sequenceDiagram
 
 - **vauban-web**: Stops accepting new HTTP connections, completes pending requests
 - **vauban-proxy-ssh/rdp**: Stops accepting new sessions, waits for active sessions to complete
+- **vauban-proxy-db**: Closes its tunnels; each SQL connection ends with its journal closed and sealed
 - **Other services**: Immediately report DrainComplete (stateless)
 
 ---
@@ -1860,6 +1890,10 @@ Vauban/
 ├── vauban-audit/                 # Audit logging, session recording
 ├── vauban-proxy-ssh/             # SSH proxy (russh)
 ├── vauban-proxy-rdp/             # RDP proxy (IronRDP, H.264)
+├── vauban-proxy-iacs/            # IACS / EWS tunnel proxy
+├── vauban-proxy-mcp/             # Model Context Protocol proxy
+├── vauban-proxy-db/              # SQL proxy (MySQL, MariaDB, PostgreSQL)
+├── vauban-mailer/                # Sealed SMTP outbox drainer
 └── config/                       # TOML configuration files
 ```
 

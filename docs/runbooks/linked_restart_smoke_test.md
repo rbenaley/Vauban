@@ -53,7 +53,8 @@ expect them in the same restart and check them the same way.
    checks succeed.
 2. `kill -9` the `vauban-web` pid.
 3. Expect supervisor log `Restarting linked group` listing `web`,
-   `proxy_ssh`, and `proxy_rdp` (not SSH alone).
+   `proxy_ssh`, and `proxy_rdp` (not SSH alone), with the optional
+   proxies of the closure when they are started.
 4. After the group is back, open SSH and RDP again; host-key / cert
    checks still succeed.
 
@@ -76,8 +77,8 @@ Pass: second restart does not poison topology fds.
 
 1. `kill -9` `vauban-proxy-rdp`; wait for the linked group to return.
 2. `kill -STOP` `vauban-web` for 20 s (3 missed heartbeats at 5 s).
-3. Expect `is unresponsive` then the same `{web, proxy_ssh, proxy_rdp}`
-   restart (not SSH-only).
+3. Expect `is unresponsive` then the same closure as in A restarted
+   (not SSH-only).
 4. `kill -CONT` is unnecessary after SIGKILL/respawn; confirm SSH and
    RDP open.
 

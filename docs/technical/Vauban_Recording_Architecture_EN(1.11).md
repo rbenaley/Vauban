@@ -839,7 +839,7 @@ manifest into the database, where the page reads it cheaply.
 | `recording_size_bytes` | `BIGINT` | Sum of artefact sizes |
 | `recording_duration_ms` | `BIGINT` | Wall-clock duration |
 | `recording_event_count` | `INTEGER` | SSH only (asciicast events); NULL otherwise |
-| `recording_format` | `VARCHAR(32)` | One of `asciicast-v2`, `fmp4-dash`, `fmp4-flat`, `pcap-bundle` (DB CHECK pinned) |
+| `recording_format` | `VARCHAR(32)` | One of `asciicast-v2`, `fmp4-dash`, `fmp4-flat`, `pcap-bundle`, `mcp-jsonl-v1`, `sftp-jsonl-v1`, `mysql-jsonl-v1`, `postgres-jsonl-v1` (`recording_format_enum`) |
 | `recording_width` | `SMALLINT` | Final geometry width |
 | `recording_height` | `SMALLINT` | Final geometry height |
 | `recording_segment_count` | `INTEGER` | RDP only |

@@ -46,6 +46,9 @@ a variable that no longer exists.
    `vauban-proxy-iacs` and `vauban-proxy-mcp` (when enabled) logs
    `session-token verifying key loaded`, and `vauban-access` logs
    `Loaded session-token issuer key from environment`.
+   `vauban-proxy-db` (when enabled) receives the same verifying key
+   and logs no line for it: its proof is a SQL connection that opens
+   ([SQL access smoke test](db_mandate_smoke_test.md), section B).
 4. Pass: no log line of any service names `VAUBAN_SESSION_TOKEN_KEY`.
 
 ## B -- who holds what

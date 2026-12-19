@@ -318,7 +318,7 @@ flowchart LR
     RDP ---|pipe| Vault
 ```
 
-**Current total: 18 pipe pairs** in supervisor `TOPOLOGY` (see Privsep Architecture 1.3). Historical note: an earlier draft counted 13–14 before IACS / audit↔vault edges landed.
+**Current total: 27 pipe pairs** in supervisor `TOPOLOGY` (see Privsep Architecture 1.5), seven of which end at the vault: `web`, `auth`, `audit`, `proxy_ssh`, `proxy_rdp`, `proxy_mcp` and `proxy_db`. Historical note: an earlier draft counted 13–14 before IACS / audit↔vault edges landed.
 
 The supervisor topology constant must include:
 
@@ -506,7 +506,7 @@ sequenceDiagram
 
 ### 4.7 Multi-Pipe Polling
 
-`vauban-vault` listens on 5 IPC pipes simultaneously using `poll(2)`:
+`vauban-vault` listens on the supervisor pipe and its seven peer pipes simultaneously using `poll(2)` (the sample below shows the first of them):
 
 ```rust
 fn main_loop(

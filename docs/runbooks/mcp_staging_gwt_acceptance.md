@@ -74,6 +74,6 @@ discover rebroker recording --test-threads=1`.
 ## C -- linked restart, no reqwest
 
 1. Kill `vauban-proxy-mcp`.
-2. Pass: the supervisor restarts the linked group `{web, proxy_ssh, proxy_rdp, proxy_mcp}` and the pipes come back.
+2. Pass: the supervisor restarts the linked group `{web, proxy_ssh, proxy_rdp, proxy_mcp}` (and `proxy_db` when SQL access is enabled) and the pipes come back.
 3. `vauban-proxy-mcp` does not link `reqwest`. `bash vauban-proxy-mcp/scripts/check_mcp_no_lab_escape.sh` is clean.
 4. A `TcpConnect` aimed at the proxy's own listen port is refused.

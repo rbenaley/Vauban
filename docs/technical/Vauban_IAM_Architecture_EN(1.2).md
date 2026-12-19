@@ -168,9 +168,10 @@ Both services participate in the supervisor's pipe topology:
 | `proxy-iacs` <-> `access` | Bidirectional | **Implemented** (defense-in-depth re-check) | Session authorization re-check before IACS tunnel open — same AccessGuard path |
 | `proxy-mcp` <-> `access` | Bidirectional | **Implemented** (Mission Seal PDP) | CheckStep and mandate seal for MCP tool calls |
 
-`vauban-access` boot-pins **six** incoming TOPOLOGY peers
-(`web`, `auth`, `proxy_ssh`, `proxy_rdp`, `proxy_iacs`, `proxy_mcp`;
-`EXPECTED_PEER_COUNT = 6`). Missing peers → `bail!` at startup.
+`vauban-access` boot-pins **seven** incoming TOPOLOGY peers
+(`web`, `auth`, `proxy_ssh`, `proxy_rdp`, `proxy_iacs`, `proxy_mcp`,
+`proxy_db`; `EXPECTED_PEER_COUNT = 7`). The SQL proxy asks for SQL
+mandates, tunnels and connections (§6.8). Missing peers → `bail!` at startup.
 
 > **Defense-in-depth model.** Proxies (`vauban-proxy-ssh`, `vauban-proxy-rdp`,
 > and `vauban-proxy-iacs`) independently re-check authorization against
@@ -604,7 +605,7 @@ flowchart LR
 | `description` | text | Optional description |
 | `user_group_id` | FK -> vauban_groups | Group of users this rule applies to |
 | `asset_group_id` | FK -> asset_groups | Group of assets this rule grants access to |
-| `allowed_protocols` | text[] | List of allowed protocols: `ssh`, `rdp` |
+| `allowed_protocols` | text[] | List of allowed protocols: `ssh`, `rdp`, `sftp` (§6.7), `mysql`, `postgres` (§6.8), `mcp` and the industrial protocols |
 | `valid_from` | timestamptz | Start of validity window (NULL = no start constraint) |
 | `valid_until` | timestamptz | End of validity window (NULL = no end constraint) |
 | `require_mfa` | bool | Whether MFA is required for connections |
