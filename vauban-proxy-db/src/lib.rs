@@ -30,10 +30,13 @@
 //! - [`access`]: the requests to vauban-access;
 //! - [`ipc`]: the pipes read without a request to match;
 //! - [`boot`]: what the process reads from its environment before it
-//!   confines itself.
+//!   confines itself;
+//! - [`tls`]: who a SQL engine must prove to be before it is sent
+//!   anything.
 
 pub mod access;
 pub mod boot;
 pub mod ipc;
 pub mod listener;
 pub mod registry;
+pub mod tls;

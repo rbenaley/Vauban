@@ -472,6 +472,7 @@ mod tests {
             include_str!("access.rs"),
             include_str!("boot.rs"),
             include_str!("ipc.rs"),
+            include_str!("tls.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
@@ -495,6 +496,7 @@ mod tests {
             include_str!("registry.rs"),
             include_str!("access.rs"),
             include_str!("ipc.rs"),
+            include_str!("tls.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [

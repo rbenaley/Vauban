@@ -34,7 +34,15 @@ tokio.workspace = true
 russh.workspace = true
 async-trait.workspace = true
 
+# TLS to the SQL engines: the chain, the name and, when the asset has
+# one, the pin of the leaf certificate.
+tokio-rustls = "0.26"
+webpki-roots = "0.26"
+sha2 = "0.10"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 # Tests generate Ed25519 host keys.
 getrandom = { workspace = true }
+# Tests of the TLS verifier build a private CA and its leaves.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
