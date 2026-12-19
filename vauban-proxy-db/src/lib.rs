@@ -34,10 +34,13 @@
 //! - [`tls`]: who a SQL engine must prove to be before it is sent
 //!   anything;
 //! - [`vault`]: the clear value of a credential, for the connection
-//!   that needs it.
+//!   that needs it;
+//! - [`broker`]: the sockets this process cannot open, asked of the
+//!   supervisor.
 
 pub mod access;
 pub mod boot;
+pub mod broker;
 pub mod ipc;
 pub mod listener;
 pub mod registry;

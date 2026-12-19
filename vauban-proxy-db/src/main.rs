@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use shared::messages::{
     ControlMessage, DbCloseCause, DbTransportResolution, Message, ServiceStats,
 };
@@ -28,6 +28,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use vauban_proxy_db::access::AccessClient;
 use vauban_proxy_db::boot::{self, Handover};
+use vauban_proxy_db::broker::Broker;
 use vauban_proxy_db::ipc::AsyncIpcChannel;
 use vauban_proxy_db::listener::{Backend, Listener, Settings};
 use vauban_proxy_db::vault::VaultClient;
@@ -250,6 +251,24 @@ async fn run_service() -> Result<()> {
             }
         });
     }
+    // One writer for the supervisor pipe too: the heartbeat answers
+    // and the requests for a socket never interleave.
+    let (supervisor_tx, mut supervisor_rx) = mpsc::unbounded_channel::<Message>();
+    {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move {
+            while let Some(message) = supervisor_rx.recv().await {
+                if let Err(e) = supervisor.send(&message) {
+                    error!(error = %e, "send to the supervisor failed");
+                    break;
+                }
+            }
+        });
+    }
+    // The sockets towards the engines and the gateways. No connection
+    // is served yet; the answers are read all the same, so that a
+    // descriptor never waits for a reader.
+    let broker = Arc::new(Broker::new(supervisor_tx.clone(), handover.fd_passing));
     {
         let access = Arc::clone(&access);
         tokio::spawn(async move {
@@ -327,7 +346,16 @@ async fn run_service() -> Result<()> {
     }
 
     // === 7. Control and announcements.
-    main_loop(&supervisor, &web, &listener, &state, &access).await;
+    let end = main_loop(
+        &supervisor,
+        &supervisor_tx,
+        &web,
+        &listener,
+        &state,
+        &access,
+        &broker,
+    )
+    .await;
 
     // === 8. Stop: no new connection, every transport asked to close,
     // vauban-web told. The transports report their end on their own
@@ -346,20 +374,36 @@ async fn run_service() -> Result<()> {
     // Let the last reports leave.
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(sealed);
+    if end == LoopEnd::Desynchronised {
+        // Ending in error has the supervisor start a new instance,
+        // whose descriptor socket is new.
+        bail!("brokered descriptors and answers out of step; restart needed");
+    }
     Ok(())
+}
+
+/// Why the main loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopEnd {
+    /// Asked to stop, or a pipe ended.
+    Stopped,
+    /// The broker lost the pairing of descriptors and answers.
+    Desynchronised,
 }
 
 async fn main_loop(
     supervisor: &AsyncIpcChannel,
+    supervisor_tx: &mpsc::UnboundedSender<Message>,
     web: &AsyncIpcChannel,
     listener: &Listener,
     state: &ServiceState,
     access: &AccessClient,
-) {
+    broker: &Broker,
+) -> LoopEnd {
     info!("main loop started");
     loop {
         if state.shutdown_requested.load(Ordering::SeqCst) {
-            return;
+            return LoopEnd::Stopped;
         }
         tokio::select! {
             result = supervisor.recv() => match result {
@@ -368,13 +412,13 @@ async fn main_loop(
                         u32::try_from(listener.transports()).unwrap_or(u32::MAX),
                         u32::try_from(access.pending()).unwrap_or(u32::MAX),
                     );
-                    if let Err(e) = supervisor.send(&Message::Control(ControlMessage::Pong { seq, stats })) {
-                        warn!(error = %e, "failed to send Pong");
+                    if supervisor_tx.send(Message::Control(ControlMessage::Pong { seq, stats })).is_err() {
+                        warn!("failed to send Pong: the writer is gone");
                     }
                 }
                 Ok(Message::Control(ControlMessage::Drain)) => {
                     info!("drain requested");
-                    let _ = supervisor.send(&Message::Control(ControlMessage::DrainComplete {
+                    let _ = supervisor_tx.send(Message::Control(ControlMessage::DrainComplete {
                         pending_requests: u32::try_from(listener.transports()).unwrap_or(u32::MAX),
                     }));
                 }
@@ -382,10 +426,18 @@ async fn main_loop(
                     info!("shutdown requested");
                     state.shutdown_requested.store(true, Ordering::SeqCst);
                 }
+                // Awaited here, before the next answer is read: each
+                // descriptor is taken with its own answer.
+                Ok(Message::TcpConnectResponse { request_id, session_id, success, .. }) => {
+                    if broker.on_response(request_id, &session_id, success).await.is_err() {
+                        error!("a brokered descriptor did not come with its answer; stopping");
+                        return LoopEnd::Desynchronised;
+                    }
+                }
                 Ok(_) => debug!("unhandled supervisor message"),
                 Err(e) => {
                     warn!(error = %e, "supervisor pipe ended");
-                    return;
+                    return LoopEnd::Stopped;
                 }
             },
             result = web.recv() => match result {
@@ -396,7 +448,7 @@ async fn main_loop(
                 }
                 Err(e) => {
                     warn!(error = %e, "vauban-web pipe ended");
-                    return;
+                    return LoopEnd::Stopped;
                 }
             },
         }
@@ -493,6 +545,7 @@ mod tests {
             include_str!("ipc.rs"),
             include_str!("tls.rs"),
             include_str!("vault.rs"),
+            include_str!("broker.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
@@ -518,6 +571,7 @@ mod tests {
             include_str!("ipc.rs"),
             include_str!("tls.rs"),
             include_str!("vault.rs"),
+            include_str!("broker.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [

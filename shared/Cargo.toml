@@ -211,6 +211,10 @@ name = "mcp_replay_battle_test"
 required-features = ["session-token"]
 
 [[test]]
+name = "routed_proxy_gate_test"
+required-features = ["session-token"]
+
+[[test]]
 name = "mcp_mandate_battle"
 required-features = ["mcp-mandate"]
 

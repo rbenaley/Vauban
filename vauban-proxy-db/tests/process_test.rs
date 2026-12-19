@@ -34,6 +34,9 @@ struct Stage {
     supervisor: IpcChannel,
     access: IpcChannel,
     web: IpcChannel,
+    /// The supervisor end of the descriptor-passing socket.
+    #[allow(dead_code)]
+    fd_socket: std::os::fd::OwnedFd,
     addr: SocketAddr,
     dir: std::path::PathBuf,
 }
@@ -49,6 +52,7 @@ impl Stage {
         let (supervisor, sup_child) = IpcChannel::pair().unwrap();
         let (access, access_child) = IpcChannel::pair().unwrap();
         let (web, web_child) = IpcChannel::pair().unwrap();
+        let (fd_socket, fd_socket_child) = shared::ipc::socketpair_for_fd_passing().unwrap();
 
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
@@ -76,6 +80,7 @@ impl Stage {
             web_child.read_fd(),
             web_child.write_fd(),
             host_key.as_raw_fd(),
+            fd_socket_child.as_raw_fd(),
         ];
         let mut command = Command::new(env!("CARGO_BIN_EXE_vauban-proxy-db"));
         command
@@ -90,6 +95,10 @@ impl Stage {
             .env("VAUBAN_WEB_IPC_READ", web_child.read_fd().to_string())
             .env("VAUBAN_WEB_IPC_WRITE", web_child.write_fd().to_string())
             .env("VAUBAN_DB_HOST_KEY_FD", host_key.as_raw_fd().to_string())
+            .env(
+                "VAUBAN_FD_PASSING_SOCKET",
+                fd_socket_child.as_raw_fd().to_string(),
+            )
             .env(
                 "VAUBAN_DB_CA_BUNDLE_EXPECTED",
                 options.ca_expected.to_string(),
@@ -121,12 +130,20 @@ impl Stage {
         let child = command.spawn().expect("start vauban-proxy-db");
         // The child has its copies; the ends meant for it are closed
         // here, so that its exit is seen as the end of each pipe.
-        drop((sup_child, access_child, web_child, host_key, socket));
+        drop((
+            sup_child,
+            access_child,
+            web_child,
+            host_key,
+            socket,
+            fd_socket_child,
+        ));
         Self {
             child,
             supervisor,
             access,
             web,
+            fd_socket,
             addr,
             dir,
         }
@@ -461,6 +478,68 @@ fn a_transport_of_the_real_binary_is_resolved_reported_and_closed() {
 
 /// Without its listener the process refuses to start, and says which
 /// descriptor is missing. It does not wait, and binds nothing itself.
+/// The supervisor says a socket was passed and none was: the pairing
+/// of descriptors and answers is lost. The binary tells vauban-web it
+/// is not ready any more and ends in error, to be started anew.
+#[test]
+fn attack_success_without_descriptor_stops_the_binary_in_error() {
+    let stage = Stage::start(Options {
+        ca_expected: false,
+        with_listener: true,
+    });
+    stage.answer_address_list(Vec::new());
+    stage.expect_ready(true);
+
+    stage
+        .supervisor
+        .send(&Message::TcpConnectResponse {
+            request_id: 7,
+            session_id: "s-none".into(),
+            success: true,
+            error: None,
+        })
+        .unwrap();
+    stage.expect_ready(false);
+    let (code, log) = stage.exit(Duration::from_secs(20));
+    assert_ne!(code, Some(0), "{log}");
+    assert!(log.contains("out of step"), "{log}");
+}
+
+/// A refusal nobody waits for changes nothing: the binary goes on.
+#[test]
+fn a_stray_refusal_from_the_broker_is_ignored() {
+    let stage = Stage::start(Options {
+        ca_expected: false,
+        with_listener: true,
+    });
+    stage.answer_address_list(Vec::new());
+    stage.expect_ready(true);
+    stage
+        .supervisor
+        .send(&Message::TcpConnectResponse {
+            request_id: 7,
+            session_id: "s-none".into(),
+            success: false,
+            error: Some("Access denied".into()),
+        })
+        .unwrap();
+    stage
+        .supervisor
+        .send(&Message::Control(ControlMessage::Ping { seq: 5 }))
+        .unwrap();
+    match Stage::next(&stage.supervisor, Duration::from_secs(10)) {
+        Some(Message::Control(ControlMessage::Pong { seq, .. })) => assert_eq!(seq, 5),
+        other => panic!("expected Pong, got {other:?}"),
+    }
+    stage
+        .supervisor
+        .send(&Message::Control(ControlMessage::Shutdown))
+        .unwrap();
+    stage.expect_ready(false);
+    let (code, log) = stage.exit(Duration::from_secs(20));
+    assert_eq!(code, Some(0), "{log}");
+}
+
 #[test]
 fn attack_binary_without_its_listener_refuses_to_start() {
     let stage = Stage::start(Options {

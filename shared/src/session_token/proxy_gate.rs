@@ -25,7 +25,7 @@
 //! See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §6.
 
 use super::replay_cache::ReplayCache;
-use super::{SessionToken, TokenVerifyingKey, Verifier};
+use super::{SessionToken, TokenRoute, TokenVerifyingKey, Verifier};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
@@ -90,6 +90,48 @@ pub fn verify_proxy(
     protocol: &str,
     session_id: &str,
 ) -> bool {
+    verify_as(
+        token_bytes,
+        session_id,
+        protocol,
+        &Verifier::Proxy {
+            user_uuid: user_uuid.to_string(),
+            asset_uuid: asset_uuid.to_string(),
+            protocol: protocol.to_string(),
+            session_id: session_id.to_string(),
+        },
+    )
+}
+
+/// As [`verify_proxy`], for a proxy that reaches its asset through a
+/// route: the token must also have been signed for this gateway (or
+/// for none) and for this revision of the route. A token signed
+/// before the route changed, or for another gateway, is refused.
+pub fn verify_routed_proxy(
+    token_bytes: &[u8],
+    user_uuid: &str,
+    asset_uuid: &str,
+    protocol: &str,
+    session_id: &str,
+    route: TokenRoute,
+) -> bool {
+    verify_as(
+        token_bytes,
+        session_id,
+        protocol,
+        &Verifier::RoutedProxy {
+            user_uuid: user_uuid.to_string(),
+            asset_uuid: asset_uuid.to_string(),
+            protocol: protocol.to_string(),
+            session_id: session_id.to_string(),
+            route,
+        },
+    )
+}
+
+/// The one path of both roles: key, signature and times, fields of
+/// the role, then the replay cache.
+fn verify_as(token_bytes: &[u8], session_id: &str, protocol: &str, verifier: &Verifier) -> bool {
     let key = match TOKEN_KEY.get() {
         Some(k) => k,
         None => {
@@ -104,13 +146,7 @@ pub fn verify_proxy(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let verifier = Verifier::Proxy {
-        user_uuid: user_uuid.to_string(),
-        asset_uuid: asset_uuid.to_string(),
-        protocol: protocol.to_string(),
-        session_id: session_id.to_string(),
-    };
-    let token = match SessionToken::verify_bytes(token_bytes, key, now, &verifier) {
+    let token = match SessionToken::verify_bytes(token_bytes, key, now, verifier) {
         Ok(t) => t,
         Err(e) => {
             warn!(
