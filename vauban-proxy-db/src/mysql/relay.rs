@@ -536,6 +536,15 @@ where
                 Some(text) => mask::mask_bytes(text),
                 None => Err(Omitted::TooLong),
             }),
+            // A change of database is a command of its own, not a
+            // statement: it is written as the statement it stands
+            // for, so that a reader of the journal sees where the
+            // statements that follow ran.
+            com::INIT_DB => Some(if small {
+                use_statement(&payload[1..])
+            } else {
+                Err(Omitted::TooLong)
+            }),
             _ => None,
         };
 
@@ -655,6 +664,10 @@ where
 
         match command {
             com::QUERY => self.record(Kind::Query, sql, None, &outcome, started),
+            com::INIT_DB => {
+                self.record(Kind::Query, sql, None, &outcome, started);
+                self.end_transaction_if_over(&outcome);
+            }
             com::STMT_PREPARE => {
                 let statement = outcome.statement.map(|id| id.to_string());
                 self.record(Kind::Prepare, sql, statement, &outcome, started);
@@ -663,24 +676,41 @@ where
             com::STMT_CLOSE => self.record(Kind::Close, None, statement_id, &outcome, started),
             // A reset ends the transaction that was open: the status
             // of its answer says so.
-            com::RESET_CONNECTION | com::INIT_DB | com::STMT_RESET | com::STMT_FETCH => {
-                if let Some(flags) = outcome.status {
-                    let now = flags & status::IN_TRANS != 0;
-                    if self.in_transaction && !now {
-                        self.seq += 1;
-                        self.sink.transaction(TxEvent {
-                            seq: self.seq,
-                            change: TxChange::Unknown,
-                            after_seq: self.last_completed,
-                        });
-                    }
-                    self.in_transaction = now;
-                }
+            com::RESET_CONNECTION | com::STMT_RESET | com::STMT_FETCH => {
+                self.end_transaction_if_over(&outcome);
             }
             _ => {}
         }
         Ok(true)
     }
+
+    /// After a command that is not a statement: the status of its
+    /// answer says whether the transaction that was open still is.
+    fn end_transaction_if_over(&mut self, outcome: &Outcome) {
+        if let Some(flags) = outcome.status {
+            let now = flags & status::IN_TRANS != 0;
+            if self.in_transaction && !now {
+                self.seq += 1;
+                self.sink.transaction(TxEvent {
+                    seq: self.seq,
+                    change: TxChange::Unknown,
+                    after_seq: self.last_completed,
+                });
+            }
+            self.in_transaction = now;
+        }
+    }
+}
+
+/// The statement a change of database stands for. The name is an
+/// identifier, which the journal keeps; it is quoted so that nothing
+/// in it reads as anything else.
+fn use_statement(name: &[u8]) -> Result<String, Omitted> {
+    let name = std::str::from_utf8(name).map_err(|_| Omitted::Encoding)?;
+    if name.contains('\0') {
+        return Err(Omitted::Encoding);
+    }
+    Ok(format!("USE `{}`", name.replace('`', "``")))
 }
 
 /// Who a connection belongs to, for the stop button.
@@ -1039,6 +1069,38 @@ mod tests {
         let mut b = bench();
         send(&mut b.client, 3, &query("SELECT 1")).await;
         assert_eq!(b.relay.await.unwrap().end, DbSessionEnd::ClientClosed);
+    }
+
+    /// A change of database by its own command is in the journal,
+    /// as the statement it stands for.
+    #[tokio::test]
+    async fn a_change_of_database_is_recorded() {
+        let mut b = bench();
+        for (name, answer) in [
+            (&b"information_schema"[..], ok(0)),
+            (
+                &b"odd`name"[..],
+                wire::err_packet(1049, "42000", "Unknown database"),
+            ),
+        ] {
+            let mut payload = vec![com::INIT_DB];
+            payload.extend_from_slice(name);
+            send(&mut b.client, 0, &payload).await;
+            assert_eq!(recv(&mut b.engine).await.1, payload);
+            send(&mut b.engine, 1, &answer).await;
+            recv(&mut b.client).await;
+        }
+        let events = b.sink.take();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].sql,
+            Some(Ok("USE `information_schema`".to_string()))
+        );
+        assert_eq!(events[0].status, Status::Ok);
+        assert_eq!(events[1].sql, Some(Ok("USE `odd``name`".to_string())));
+        assert_eq!(events[1].status, Status::Error);
+        assert_eq!(events[1].code, Some(*b"42000"));
+        assert_eq!(use_statement(b"\xff"), Err(Omitted::Encoding));
     }
 
     #[test]
