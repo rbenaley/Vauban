@@ -14,10 +14,13 @@ pub fn flatten_pg_text_array(raw: Option<Vec<Option<String>>>) -> BTreeSet<Strin
 
 /// JSON-RPC methods the PEP may relay. Anything else is refused before upstream.
 pub fn mcp_method_allowed(method: &str) -> bool {
-    matches!(
-        method,
-        "initialize" | "notifications/initialized" | "tools/list" | "tools/call"
-    )
+    const RELAYED: [&str; 4] = [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "tools/call",
+    ];
+    RELAYED.contains(&method)
 }
 
 /// Intersection of per-rule Allow sets. An empty input is deny-all.

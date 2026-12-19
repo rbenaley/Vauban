@@ -1255,6 +1255,30 @@ mod tests {
         );
     }
 
+    /// A stored mandate whose memorised results are not a map is refused
+    /// with an error that says what was expected, never read as empty.
+    #[test]
+    fn mandate_state_with_malformed_results_is_refused() {
+        let contract = parse_contract(&json!({
+            "approval": "mission",
+            "steps": [{
+                "step_id": "1",
+                "intent": "Echo a sealed lab message now",
+                "operation": "echo",
+                "mode": "literal",
+                "arguments": { "message": "hi" }
+            }]
+        }))
+        .unwrap();
+        let m = seal_mandate("m1", "s1", "a1", &contract, 1_000.0).unwrap();
+        let mut v = serde_json::to_value(&m).unwrap();
+        v["results"] = json!(["1", "deadbeef"]);
+        let err = serde_json::from_value::<MandateState>(v)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("map of step_id\\x1fdigest -> JSON"), "{err}");
+    }
+
     /// Contract `backup` then `drop`, `drop` only after `backup`.
     fn backup_then_drop() -> MandateState {
         let c = Contract {

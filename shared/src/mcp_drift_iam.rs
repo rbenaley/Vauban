@@ -159,6 +159,52 @@ mod tests {
         assert_eq!(max_severity([]), McpDriftIam::SuspendGroup);
     }
 
+    /// Every knob reads back as itself (form value, stored column, log),
+    /// and the operator gets a label and a mail sentence of its own.
+    #[test]
+    fn every_knob_round_trips_with_its_own_label_and_sentence() {
+        assert_eq!(default_mcp_drift_iam(), DEFAULT_MCP_DRIFT_IAM);
+        assert_eq!(
+            parse_mcp_drift_iam(&default_mcp_drift_iam()),
+            Ok(McpDriftIam::SuspendGroup)
+        );
+        let mut labels = std::collections::BTreeSet::new();
+        let mut sentences = std::collections::BTreeSet::new();
+        for knob in McpDriftIam::ALL {
+            assert_eq!(parse_mcp_drift_iam(knob.as_str()), Ok(knob));
+            assert_eq!(knob.to_string(), knob.as_str());
+            assert!(labels.insert(knob.label()), "{knob}: label shared");
+            assert!(
+                sentences.insert(knob.mail_consequence()),
+                "{knob}: sentence shared"
+            );
+        }
+        assert_eq!(McpDriftIam::Terminate.label(), "Cut visit only");
+        assert_eq!(McpDriftIam::SuspendGroup.label(), "Suspend group");
+        assert_eq!(McpDriftIam::RevokeOpenerKey.label(), "Revoke opener key");
+        assert_eq!(McpDriftIam::SoftDeleteUser.label(), "Soft-delete user");
+        assert!(
+            McpDriftIam::Terminate
+                .mail_consequence()
+                .contains("were not changed")
+        );
+        assert!(
+            McpDriftIam::SuspendGroup
+                .mail_consequence()
+                .contains("removed from the access group")
+        );
+        assert!(
+            McpDriftIam::RevokeOpenerKey
+                .mail_consequence()
+                .contains("API key that opened this visit was deactivated")
+        );
+        assert!(
+            McpDriftIam::SoftDeleteUser
+                .mail_consequence()
+                .contains("no automatic restore")
+        );
+    }
+
     #[test]
     fn normalize_never_emits_unknown() {
         assert_eq!(normalize_mcp_drift_iam(""), "suspend_group");
