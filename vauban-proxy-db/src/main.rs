@@ -573,6 +573,13 @@ mod tests {
             include_str!("gateway.rs"),
             include_str!("route.rs"),
             include_str!("engine.rs"),
+            include_str!("postgres/mod.rs"),
+            include_str!("postgres/wire.rs"),
+            include_str!("postgres/startup.rs"),
+            include_str!("postgres/upstream.rs"),
+            include_str!("postgres/relay.rs"),
+            include_str!("postgres/tracker.rs"),
+            include_str!("postgres/cancel.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
@@ -602,6 +609,13 @@ mod tests {
             include_str!("gateway.rs"),
             include_str!("route.rs"),
             include_str!("engine.rs"),
+            include_str!("postgres/mod.rs"),
+            include_str!("postgres/wire.rs"),
+            include_str!("postgres/startup.rs"),
+            include_str!("postgres/upstream.rs"),
+            include_str!("postgres/relay.rs"),
+            include_str!("postgres/tracker.rs"),
+            include_str!("postgres/cancel.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [

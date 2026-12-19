@@ -43,9 +43,19 @@ tokio-rustls = "0.26"
 webpki-roots = "0.26"
 sha2 = "0.10"
 
+# PostgreSQL adapter. `postgres-protocol` builds the messages sent to
+# the engine and runs SCRAM-SHA-256; it works on bytes and opens
+# nothing. Pinned to an exact version (ADR 012). BLAKE3 is the hash of
+# what a COPY carried. `getrandom` draws the cancel pairs.
+postgres-protocol = "=0.6.13"
+bytes = "1"
+blake3.workspace = true
+getrandom = { workspace = true }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-# Tests generate Ed25519 host keys.
-getrandom = { workspace = true }
-# Tests of the TLS verifier build a private CA and its leaves.
+# Tests of the TLS verifier and of the PostgreSQL adapter build a
+# private CA and its leaves.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# Sequences of protocol messages.
+proptest = "1"

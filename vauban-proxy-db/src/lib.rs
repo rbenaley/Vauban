@@ -49,6 +49,7 @@ pub mod engine;
 pub mod gateway;
 pub mod ipc;
 pub mod listener;
+pub mod postgres;
 pub mod registry;
 pub mod route;
 pub mod tls;
