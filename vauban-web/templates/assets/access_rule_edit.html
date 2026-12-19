@@ -112,6 +112,18 @@
                             <span class="ml-2 text-sm text-gray-700 dark:text-gray-300">SFTP <span class="text-xs text-gray-500 dark:text-gray-400">(file transfer, native clients)</span></span>
                         </label>
                         {% endif %}
+                        {% if sql_enabled %}
+                        <label class="flex items-center">
+                            <input type="checkbox" name="allowed_mysql" value="true" {% if rule.allowed_mysql %}checked{% endif %}
+                                   class="rounded border-gray-300 text-vauban-600 focus:ring-vauban-500 dark:border-gray-600 dark:bg-gray-700">
+                            <span class="ml-2 text-sm text-gray-700 dark:text-gray-300">MySQL / MariaDB <span class="text-xs text-gray-500 dark:text-gray-400">(SQL clients)</span></span>
+                        </label>
+                        <label class="flex items-center">
+                            <input type="checkbox" name="allowed_postgres" value="true" {% if rule.allowed_postgres %}checked{% endif %}
+                                   class="rounded border-gray-300 text-vauban-600 focus:ring-vauban-500 dark:border-gray-600 dark:bg-gray-700">
+                            <span class="ml-2 text-sm text-gray-700 dark:text-gray-300">PostgreSQL <span class="text-xs text-gray-500 dark:text-gray-400">(SQL clients)</span></span>
+                        </label>
+                        {% endif %}
                         {% if industrial_enabled %}
                         <label class="flex items-center">
                             <input type="checkbox" name="allowed_iacs" value="true" {% if rule.allowed_iacs %}checked{% endif %}
@@ -122,6 +134,9 @@
                     </div>
                     {% if sftp_enabled %}
                     <p class="mt-2 text-xs text-gray-500 dark:text-gray-400"><strong>SFTP</strong> is a protocol of its own: <strong>SSH</strong> grants the terminal, not file transfer. It applies to SSH assets. A code from the authenticator app is asked each time a user requests SFTP access, whatever <em>Require MFA</em> says.</p>
+                    {% endif %}
+                    {% if sql_enabled %}
+                    <p class="mt-2 text-xs text-gray-500 dark:text-gray-400"><strong>MySQL / MariaDB</strong> and <strong>PostgreSQL</strong> are two protocols: one does not grant the other, and an approval for one is not an approval for the other. They apply to SQL assets. Users of a SQL asset share its SQL role.</p>
                     {% endif %}
                     {% if industrial_enabled %}
                     <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Ticking <strong>IACS</strong> grants every industrial protocol. Combined with the virtual <em>All assets</em> group, every IACS asset is included.</p>

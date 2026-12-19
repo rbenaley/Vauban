@@ -1025,6 +1025,8 @@ mod tests {
             ("assets", "manage"),
             ("assets", "connect_iacs"),
             ("assets", "connect_sftp"),
+            ("assets", "connect_mysql"),
+            ("assets", "connect_postgres"),
             ("sessions", "read"),
             ("sessions", "write"),
             ("sessions", "supervise"),

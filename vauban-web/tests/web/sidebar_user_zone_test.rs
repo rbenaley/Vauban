@@ -81,6 +81,8 @@ fn admin_perms() -> PermissionContext {
         assets_connect_iacs: true,
         assets_connect_mcp: true,
         assets_connect_sftp: true,
+        assets_connect_mysql: true,
+        assets_connect_postgres: true,
         vault_secrets_read: true,
         vault_secrets_manage: true,
     }

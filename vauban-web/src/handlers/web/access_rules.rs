@@ -87,6 +87,11 @@ pub struct CreateAccessRuleWebForm {
     pub allowed_rdp: Option<String>,
     /// SFTP for native clients. Not implied by `allowed_ssh`.
     pub allowed_sftp: Option<String>,
+    /// MySQL / MariaDB by mandate. A protocol of its own.
+    pub allowed_mysql: Option<String>,
+    /// PostgreSQL by mandate. A protocol of its own: ticking MySQL
+    /// never adds it.
+    pub allowed_postgres: Option<String>,
     /// Master "IACS (all industrial protocols)" checkbox -- expanded
     /// at save time to every `iacs_*` asset_type so the admin does
     /// not have to tick five protocols separately. See
@@ -118,6 +123,11 @@ pub struct UpdateAccessRuleWebForm {
     pub allowed_rdp: Option<String>,
     /// SFTP for native clients. Not implied by `allowed_ssh`.
     pub allowed_sftp: Option<String>,
+    /// MySQL / MariaDB by mandate. A protocol of its own.
+    pub allowed_mysql: Option<String>,
+    /// PostgreSQL by mandate. A protocol of its own: ticking MySQL
+    /// never adds it.
+    pub allowed_postgres: Option<String>,
     /// Master IACS checkbox; see [`CreateAccessRuleWebForm::allowed_iacs`].
     pub allowed_iacs: Option<String>,
     pub valid_from: Option<String>,
@@ -185,6 +195,37 @@ fn build_protocols(
         protocols.extend(iacs_protocols());
     }
     protocols
+}
+
+/// Add the SQL protocols ticked on the form. Each engine is a
+/// protocol of its own: one never implies the other.
+fn push_sql_protocols(
+    protocols: &mut Vec<String>,
+    mysql: &Option<String>,
+    postgres: &Option<String>,
+) {
+    for (ticked, protocol) in [
+        (mysql, shared::db_mandate::PROTOCOL_MYSQL),
+        (postgres, shared::db_mandate::PROTOCOL_POSTGRES),
+    ] {
+        if ticked.is_some() && !protocols.iter().any(|p| p == protocol) {
+            protocols.push(protocol.to_string());
+        }
+    }
+}
+
+/// The SQL protocols a rule already carries, kept across an edit made
+/// while the SQL listener is off: the checkboxes are hidden then, and
+/// an edit must not strip what it does not show.
+fn keep_hidden_sql_protocols(protocols: &mut Vec<String>, stored: &[String]) {
+    for protocol in [
+        shared::db_mandate::PROTOCOL_MYSQL,
+        shared::db_mandate::PROTOCOL_POSTGRES,
+    ] {
+        if stored.iter().any(|p| p == protocol) && !protocols.iter().any(|p| p == protocol) {
+            protocols.push(protocol.to_string());
+        }
+    }
 }
 
 /// Whether any `iacs_*` protocol appears in the rule's persisted
@@ -552,6 +593,7 @@ pub async fn access_rule_create_form(
         asset_groups,
         industrial_enabled: state.config.industrial.enabled,
         sftp_enabled: state.config.ssh.sftp.enabled,
+        sql_enabled: state.config.ssh.database.enabled,
     };
 
     match template.render() {
@@ -632,12 +674,26 @@ pub async fn create_access_rule_web(
             "/assets/access/new",
         );
     }
-    let protocols = build_protocols(
+    // Same rule for the SQL protocols: hidden while their listener is
+    // off, and a forged field is refused.
+    if (form.allowed_mysql.is_some() || form.allowed_postgres.is_some())
+        && !state.config.ssh.database.enabled
+    {
+        return flash_redirect(
+            flash.error(
+                "MySQL and PostgreSQL cannot be added to an access rule while \
+                 ssh.database.enabled = false",
+            ),
+            "/assets/access/new",
+        );
+    }
+    let mut protocols = build_protocols(
         &form.allowed_ssh,
         &form.allowed_rdp,
         &form.allowed_sftp,
         &allowed_iacs_form,
     );
+    push_sql_protocols(&mut protocols, &form.allowed_mysql, &form.allowed_postgres);
     if protocols.is_empty() {
         return flash_redirect(
             flash.error("At least one protocol must be selected"),
@@ -797,6 +853,14 @@ pub async fn access_rule_edit(
                 .allowed_protocols
                 .iter()
                 .any(|p| p == shared::access_guard::PROTOCOL_SFTP),
+            allowed_mysql: info
+                .allowed_protocols
+                .iter()
+                .any(|p| p == shared::db_mandate::PROTOCOL_MYSQL),
+            allowed_postgres: info
+                .allowed_protocols
+                .iter()
+                .any(|p| p == shared::db_mandate::PROTOCOL_POSTGRES),
             allowed_iacs: any_iacs_protocol(&info.allowed_protocols),
             valid_from: format_rfc3339_to_local(&info.valid_from, browser_tz.0),
             valid_until: format_rfc3339_to_local(&info.valid_until, browser_tz.0),
@@ -835,6 +899,7 @@ pub async fn access_rule_edit(
         asset_groups,
         industrial_enabled: state.config.industrial.enabled,
         sftp_enabled: state.config.ssh.sftp.enabled,
+        sql_enabled: state.config.ssh.database.enabled,
     };
 
     match template.render() {
@@ -934,12 +999,29 @@ pub async fn update_access_rule_web(
             &format!("/assets/access/{}/edit", uuid_str),
         );
     }
+    if (form.allowed_mysql.is_some() || form.allowed_postgres.is_some())
+        && !state.config.ssh.database.enabled
+    {
+        return flash_redirect(
+            flash.error(
+                "MySQL and PostgreSQL cannot be added to an access rule while \
+                 ssh.database.enabled = false",
+            ),
+            &format!("/assets/access/{}/edit", uuid_str),
+        );
+    }
     let mut protocols = build_protocols(
         &form.allowed_ssh,
         &form.allowed_rdp,
         &form.allowed_sftp,
         &allowed_iacs_form,
     );
+    push_sql_protocols(&mut protocols, &form.allowed_mysql, &form.allowed_postgres);
+    if !state.config.ssh.database.enabled
+        && let Ok(existing) = state.access_client.get_access_rule(&uuid_str).await
+    {
+        keep_hidden_sql_protocols(&mut protocols, &existing.allowed_protocols);
+    }
 
     // Same rule for SFTP as for IACS below: with the listener off the
     // checkbox is hidden, so an edit must not strip `sftp` from a rule
