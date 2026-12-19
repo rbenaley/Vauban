@@ -651,6 +651,8 @@ mod tests {
             include_str!("postgres/mask.rs"),
             include_str!("postgres/record.rs"),
             include_str!("journal.rs"),
+            include_str!("mysql/mod.rs"),
+            include_str!("mysql/mask.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
@@ -690,6 +692,8 @@ mod tests {
             include_str!("postgres/mask.rs"),
             include_str!("postgres/record.rs"),
             include_str!("journal.rs"),
+            include_str!("mysql/mod.rs"),
+            include_str!("mysql/mask.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [

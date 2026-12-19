@@ -52,6 +52,7 @@ pub mod gateway;
 pub mod ipc;
 pub mod journal;
 pub mod listener;
+pub mod mysql;
 pub mod postgres;
 pub mod registry;
 pub mod route;
