@@ -15,7 +15,8 @@
 #    identity (T.2, T.3), hop 2 edges (J.3).
 #
 # Prerequisites: the asset with Forward identity on (T fails otherwise),
-# every lab tool approved, and `create_task` and `list_tasks` granted.
+# every lab tool approved, and `create_task`, `list_tasks` and `slow_echo`
+# granted (checked before any section runs).
 #
 # The vbn_ key comes from the environment and is never printed. It belongs
 # to a user granted the asset; creating it is a web step (password + TOTP).
@@ -77,6 +78,12 @@ fi
 # requires a plan for it would fail them for a reason the smoke does not test.
 plan_rules="$(psql "$DB" -tAc "SELECT string_agg(DISTINCT r.name, ', ') FROM access_rules r JOIN asset_asset_groups g ON g.asset_group_id = r.asset_group_id JOIN assets a ON a.id = g.asset_id WHERE a.uuid = '$VAUBAN_MCP_ASSET' AND r.is_active AND 'create_task' = ANY(r.mcp_require_plan_tools)")"
 [[ -z "$plan_rules" ]] || die "access rule(s) $plan_rules require a plan for create_task: clear it from \"Require a plan\" for the run"
+# The sections call these tools as granted ones: a tool the catalog does not
+# approve, or that no active rule of the asset grants, would fail a dozen
+# checks with tool_not_allowed for a reason the smoke does not test.
+SMOKE_TOOLS="create_task list_tasks slow_echo"
+missing="$(psql "$DB" -tAc "SELECT string_agg(t, ', ' ORDER BY t) FROM unnest(string_to_array('$SMOKE_TOOLS', ' ')) t WHERE NOT EXISTS (SELECT 1 FROM assets a, jsonb_array_elements(a.connection_config->'mcp_tool_catalog') c WHERE a.uuid = '$VAUBAN_MCP_ASSET' AND c->>'name' = t AND c->>'status' = 'approved') OR NOT EXISTS (SELECT 1 FROM access_rules r JOIN asset_asset_groups g ON g.asset_group_id = r.asset_group_id JOIN assets a ON a.id = g.asset_id WHERE a.uuid = '$VAUBAN_MCP_ASSET' AND r.is_active AND t = ANY(r.mcp_allowed_tools))")"
+[[ -z "$missing" ]] || die "tool(s) $missing must be approved on the asset and granted by an active access rule of it (Allowed tools) for the run"
 export VAUBAN_SEED_USER VAUBAN_MCP_ASSET VAUBAN_VBN_KEY VAUBAN_DATABASE_URL="$DB"
 say "asset $VAUBAN_MCP_ASSET"
 
