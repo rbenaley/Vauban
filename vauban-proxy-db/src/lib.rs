@@ -36,11 +36,13 @@
 //! - [`vault`]: the clear value of a credential, for the connection
 //!   that needs it;
 //! - [`broker`]: the sockets this process cannot open, asked of the
-//!   supervisor.
+//!   supervisor;
+//! - [`gateway`]: the SSH hop of a routed connection.
 
 pub mod access;
 pub mod boot;
 pub mod broker;
+pub mod gateway;
 pub mod ipc;
 pub mod listener;
 pub mod registry;

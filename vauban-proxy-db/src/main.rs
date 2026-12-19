@@ -546,6 +546,7 @@ mod tests {
             include_str!("tls.rs"),
             include_str!("vault.rs"),
             include_str!("broker.rs"),
+            include_str!("gateway.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
@@ -572,6 +573,7 @@ mod tests {
             include_str!("tls.rs"),
             include_str!("vault.rs"),
             include_str!("broker.rs"),
+            include_str!("gateway.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [

@@ -20,7 +20,7 @@ workspace = true
 # `correlated-ipc`: the request/response pipe to vauban-access.
 # `iacs-host-key`: reads the host key of the listener from the
 # descriptor the supervisor prepared.
-shared = { workspace = true, features = ["db-mandate", "session-token", "correlated-ipc", "iacs-host-key"] }
+shared = { workspace = true, features = ["db-mandate", "session-token", "correlated-ipc", "iacs-host-key", "ssh-client"] }
 
 libc.workspace = true
 tracing.workspace = true
