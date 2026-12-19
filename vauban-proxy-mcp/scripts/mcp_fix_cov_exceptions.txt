@@ -331,3 +331,10 @@ vauban-proxy-mcp/src/main.rs:5295
 # 50 ms; the process exits as soon as main() returns, often first. The
 # task's run is measured (e2e_full_topology_boots_announces_itself_to_web_and_serves).
 vauban-proxy-mcp/src/main.rs:5883  # [race:});] end of the spawned web_ipc_loop task
+
+# web and access coverage
+# llvm-cov counts the closing brace of the write-through `if let (Some(pool),
+# Some(session_id))` in the PDP as never hit (its lines before and after run
+# 28 times): a gap region after the early returns. Both arms are tested
+# (persist_seal_survives_ram_evict, a_mission_the_database_cannot_store_is_refused_not_kept).
+vauban-access/src/mcp_pdp.rs:134  # closing brace of the persist block (llvm-cov gap region)
