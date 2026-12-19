@@ -37,7 +37,8 @@
 //!   that needs it;
 //! - [`broker`]: the sockets this process cannot open, asked of the
 //!   supervisor;
-//! - [`gateway`]: the SSH hop of a routed connection.
+//! - [`gateway`]: the SSH hop of a routed connection;
+//! - [`route`]: the three routes to an engine, as one stream.
 
 pub mod access;
 pub mod boot;
@@ -46,5 +47,6 @@ pub mod gateway;
 pub mod ipc;
 pub mod listener;
 pub mod registry;
+pub mod route;
 pub mod tls;
 pub mod vault;

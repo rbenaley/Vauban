@@ -258,7 +258,7 @@ where
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use russh::keys::PrivateKey;
     use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
@@ -267,7 +267,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn ed25519(seed: u8) -> PrivateKey {
+    pub(crate) fn ed25519(seed: u8) -> PrivateKey {
         let mut bytes = [seed; 32];
         bytes[0] = seed.wrapping_add(1);
         PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(
@@ -277,19 +277,19 @@ mod tests {
 
     /// What the test gateway saw.
     #[derive(Default)]
-    struct Seen {
-        auth_attempts: AtomicUsize,
-        destinations: Mutex<Vec<(String, u32)>>,
-        sessions: AtomicUsize,
-        ended: AtomicUsize,
+    pub(crate) struct Seen {
+        pub(crate) auth_attempts: AtomicUsize,
+        pub(crate) destinations: Mutex<Vec<(String, u32)>>,
+        pub(crate) sessions: AtomicUsize,
+        pub(crate) ended: AtomicUsize,
     }
 
     #[derive(Clone)]
-    struct TestGateway {
+    pub(crate) struct TestGateway {
         seen: Arc<Seen>,
-        password: &'static str,
-        authorized_key: Option<String>,
-        allow_channel: bool,
+        pub(crate) password: &'static str,
+        pub(crate) authorized_key: Option<String>,
+        pub(crate) allow_channel: bool,
     }
 
     impl server::Handler for TestGateway {
@@ -376,7 +376,7 @@ mod tests {
 
     /// Start a gateway with `host_key` on one end of a pipe; return
     /// the other end and what the gateway sees.
-    fn gateway(
+    pub(crate) fn gateway(
         host_key: PrivateKey,
         tune: impl FnOnce(&mut TestGateway),
     ) -> (tokio::io::DuplexStream, Arc<Seen>) {
@@ -404,7 +404,7 @@ mod tests {
         (near, seen)
     }
 
-    fn pin(key: &PrivateKey) -> String {
+    pub(crate) fn pin(key: &PrivateKey) -> String {
         key.public_key().to_openssh().unwrap()
     }
 

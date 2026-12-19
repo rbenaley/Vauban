@@ -299,7 +299,7 @@ where
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -307,14 +307,14 @@ mod tests {
     use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 
     /// A private CA that signs leaves.
-    struct Ca {
+    pub(crate) struct Ca {
         params: CertificateParams,
         key: KeyPair,
-        pem: String,
+        pub(crate) pem: String,
     }
 
     impl Ca {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let key = KeyPair::generate().unwrap();
             let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
             params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -326,7 +326,10 @@ mod tests {
         }
 
         /// A leaf for `names`, with its key: (certificate DER, key DER).
-        fn leaf(&self, names: &[&str]) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        pub(crate) fn leaf(
+            &self,
+            names: &[&str],
+        ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
             let key = KeyPair::generate().unwrap();
             let params =
                 CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
@@ -340,17 +343,39 @@ mod tests {
         }
     }
 
-    type Leaf = (CertificateDer<'static>, PrivateKeyDer<'static>);
+    pub(crate) type Leaf = (CertificateDer<'static>, PrivateKeyDer<'static>);
 
     fn copy(leaf: &Leaf) -> Leaf {
         (leaf.0.clone(), leaf.1.clone_key())
     }
 
-    fn pin_of(cert: &CertificateDer<'_>) -> String {
+    pub(crate) fn pin_of(cert: &CertificateDer<'_>) -> String {
         Sha256::digest(cert.as_ref())
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+
+    /// A raw TLS server with `leaf` on `server_io`: it writes `ready`
+    /// once the session is up, then closes.
+    pub(crate) fn serve_tls<S>(leaf: Leaf, server_io: S) -> tokio::task::JoinHandle<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.0], leaf.1)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        tokio::spawn(async move {
+            if let Ok(mut tls) = acceptor.accept(server_io).await {
+                let _ = tls.write_all(b"ready").await;
+                let _ = tls.shutdown().await;
+            }
+        })
     }
 
     /// Run a raw TLS server with `leaf` on one end of a pipe and the
@@ -360,21 +385,8 @@ mod tests {
         leaf: (CertificateDer<'static>, PrivateKeyDer<'static>),
         expectation: Expectation<'_>,
     ) -> Result<String, TlsError> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let server_config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf.0], leaf.1)
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(async move {
-            if let Ok(mut tls) = acceptor.accept(server_io).await {
-                let _ = tls.write_all(b"ready").await;
-                let _ = tls.shutdown().await;
-            }
-        });
+        let server = serve_tls(leaf, server_io);
         let outcome = match upgrade(client_io, &expectation).await {
             Ok(mut tls) => {
                 let mut text = String::new();
