@@ -419,6 +419,61 @@ mod tests {
         (recorder, sink)
     }
 
+    /// The adapter that reports and the listener that ends a
+    /// connection write the same journal from different tasks. Under
+    /// contention no line is cut or lost, each is whole on its own
+    /// row, and the seal is the hash of what the file holds.
+    #[test]
+    fn battle_concurrent_appends_never_cut_a_line_and_the_seal_holds() {
+        const WRITERS: usize = 8;
+        const LINES: usize = 250;
+        let (recorder, sink) = started();
+        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let (recorder, barrier) = (recorder.clone(), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for n in 0..LINES {
+                        recorder.append(&json!({
+                            "writer": writer,
+                            "n": n,
+                            "sql": "SELECT ? FROM t WHERE c = ?".repeat(1 + n % 7),
+                        }));
+                        if n % 40 == 0 {
+                            recorder.sync();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let stats = recorder.finish(DbSessionEnd::ClientClosed, 1, 2);
+        assert!(!stats.partial && !recorder.is_lost());
+
+        // Every row parses on its own: `lines` fails on a cut one.
+        let lines = sink.lines();
+        assert_eq!(lines.len(), 1 + WRITERS * LINES + 1);
+        assert_eq!(stats.total_events as usize, lines.len());
+        let mut seen = std::collections::HashSet::new();
+        let mut last = [None::<u64>; WRITERS];
+        for line in &lines[1..lines.len() - 1] {
+            let writer = line["writer"].as_u64().unwrap() as usize;
+            let n = line["n"].as_u64().unwrap();
+            assert!(seen.insert((writer, n)), "a line was written twice");
+            // The lines of one writer keep their order.
+            assert!(last[writer].is_none_or(|previous| previous < n));
+            last[writer] = Some(n);
+        }
+        assert_eq!(seen.len(), WRITERS * LINES);
+        assert_eq!(lines.last().unwrap()["kind"], "end");
+        let bytes = sink.bytes.lock().unwrap().clone();
+        assert_eq!(stats.blake3_hex, blake3::hash(&bytes).to_hex().to_string());
+        assert_eq!(stats.total_bytes, bytes.len() as u64);
+    }
+
     #[test]
     fn times_and_paths_have_the_layout_every_recorder_uses() {
         let at = UNIX_EPOCH + Duration::new(1_797_674_701, 123_456_000);

@@ -788,3 +788,47 @@ async fn route_test_names_what_refuses() {
         Err("pg_engine_refused")
     );
 }
+
+/// Many consoles at once, each with a statement of its own: every
+/// one is served, and each journal holds the statements of its own
+/// connection and of no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn battle_parallel_sessions_each_get_their_own_journal() {
+    const SESSIONS: usize = 12;
+    let Some(cluster) = Cluster::start().map(Arc::new) else {
+        return;
+    };
+    let proxy = Proxy::new(Asset::of(&cluster, DbRouteMode::DirectTls, None));
+    let conninfo = format!("user={ROLE} dbname={DATABASE} sslmode=disable");
+    let mut running = Vec::new();
+    for n in 0..SESSIONS {
+        let (proxy, cluster, conninfo) =
+            (Arc::clone(&proxy), Arc::clone(&cluster), conninfo.clone());
+        running.push(tokio::spawn(async move {
+            let door = proxy.door(&format!("u-{n}")).await;
+            let script = format!("SELECT {n} AS battle_marker_{n}, pg_sleep(0.2);\n");
+            psql(&cluster, door, &conninfo, &script).await
+        }));
+    }
+    for (n, session) in running.into_iter().enumerate() {
+        let (ok, out, err) = session.await.unwrap();
+        assert!(ok, "session {n}: {err}");
+        assert!(out.contains(&n.to_string()), "session {n}: {out}");
+    }
+    let outcomes = proxy.wait_outcomes(SESSIONS).await;
+    assert!(outcomes.iter().all(|o| o.end == DbSessionEnd::ClientClosed));
+    let journals = proxy.journals.lock().unwrap().clone();
+    assert_eq!(journals.len(), SESSIONS);
+    for n in 0..SESSIONS {
+        let marker = format!("battle_marker_{n},");
+        let holders: Vec<_> = journals
+            .iter()
+            .filter(|j| j.text().contains(&marker))
+            .collect();
+        assert_eq!(holders.len(), 1, "marker {n} is in one journal exactly");
+        let text = holders[0].text();
+        assert!(text.contains(&format!("\"user_id\":\"u-{n}\"")), "{text}");
+        assert_eq!(text.matches("battle_marker_").count(), 1, "{text}");
+    }
+    assert_eq!(proxy.live_connections(), 0);
+}

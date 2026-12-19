@@ -146,6 +146,48 @@ pub fn parse_kill(sql: &str) -> Option<Kill> {
 mod tests {
     use super::*;
 
+    /// Connections open and close from many tasks at once. No two
+    /// live connections ever share an identifier, an identifier
+    /// resolves to its own connection only, and none is left behind.
+    #[test]
+    fn battle_concurrent_registrations_are_unique_and_leave_nothing() {
+        const TASKS: u32 = 16;
+        const ROUNDS: u32 = 400;
+        let ids = ConnectionIds::new();
+        let barrier = Arc::new(std::sync::Barrier::new(TASKS as usize));
+        let live = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|task| {
+                let (ids, barrier, live) =
+                    (Arc::clone(&ids), Arc::clone(&barrier), Arc::clone(&live));
+                std::thread::spawn(move || {
+                    let user = format!("u-{task}");
+                    barrier.wait();
+                    for round in 0..ROUNDS {
+                        let engine_id = task * ROUNDS + round;
+                        let held = ids.register(&user, "a-sql", engine_id).unwrap();
+                        assert_ne!(held.id & 0x8000_0000, 0);
+                        assert!(
+                            live.lock().unwrap().insert(held.id),
+                            "an identifier was given to two live connections"
+                        );
+                        // Its owner reaches its own connection...
+                        assert_eq!(ids.engine_id(held.id, &user, "a-sql"), Some(engine_id));
+                        // ... and nobody else does.
+                        assert_eq!(ids.engine_id(held.id, "u-other", "a-sql"), None);
+                        assert_eq!(ids.engine_id(held.id, &user, "a-other"), None);
+                        live.lock().unwrap().remove(&held.id);
+                        drop(held);
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.join().unwrap();
+        }
+        assert!(ids.is_empty(), "an identifier outlived its connection");
+    }
+
     #[test]
     fn an_identifier_reaches_the_engine_one_of_its_owner_only() {
         let ids = ConnectionIds::new();
