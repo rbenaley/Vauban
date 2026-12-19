@@ -1107,6 +1107,81 @@ impl DbCloseCause {
     }
 }
 
+/// Why a SQL connection ended, as a closed set.
+///
+/// A SQL connection is one channel of a transport, with its own
+/// upstream connection. The proxy names how it ended when it reports
+/// it to vauban-web, which writes the row. The text of an error never
+/// chooses the code.
+///
+/// Wire: encoded by position. Append, never insert, never reorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DbSessionEnd {
+    /// The client closed its connection.
+    ClientClosed,
+    /// The engine closed the connection.
+    EngineClosed,
+    /// The route to the engine was not established: token, credential
+    /// of the gateway, socket, host key, TLS.
+    RouteRefused,
+    /// The engine or its adapter refused the connection: no adapter
+    /// for the protocol, sign-in refused, a request the adapter does
+    /// not serve.
+    EngineRefused,
+    /// The deadline of the connection has passed.
+    Deadline,
+    /// vauban-web asked for it: a supervisor, the policy, the sweep.
+    Terminated,
+    /// The transport that carried it ended.
+    TransportClosed,
+    /// The journal of the connection could not be written.
+    JournalLost,
+    /// Anything else. Fail closed.
+    Internal,
+}
+
+impl DbSessionEnd {
+    pub const ALL: [DbSessionEnd; 9] = [
+        DbSessionEnd::ClientClosed,
+        DbSessionEnd::EngineClosed,
+        DbSessionEnd::RouteRefused,
+        DbSessionEnd::EngineRefused,
+        DbSessionEnd::Deadline,
+        DbSessionEnd::Terminated,
+        DbSessionEnd::TransportClosed,
+        DbSessionEnd::JournalLost,
+        DbSessionEnd::Internal,
+    ];
+
+    /// Stable code, for the row and the logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DbSessionEnd::ClientClosed => "client_closed",
+            DbSessionEnd::EngineClosed => "engine_closed",
+            DbSessionEnd::RouteRefused => "route_refused",
+            DbSessionEnd::EngineRefused => "engine_refused",
+            DbSessionEnd::Deadline => "deadline",
+            DbSessionEnd::Terminated => "terminated",
+            DbSessionEnd::TransportClosed => "transport_closed",
+            DbSessionEnd::JournalLost => "journal_lost",
+            DbSessionEnd::Internal => "internal",
+        }
+    }
+
+    /// True when the connection never served, or stopped serving,
+    /// because something failed: the row is `failed`, not
+    /// `disconnected`.
+    pub const fn is_failure(self) -> bool {
+        matches!(
+            self,
+            DbSessionEnd::RouteRefused
+                | DbSessionEnd::EngineRefused
+                | DbSessionEnd::JournalLost
+                | DbSessionEnd::Internal
+        )
+    }
+}
+
 /// One address the SQL listener answers to. No secret, no hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbMandateAddress {
@@ -5203,6 +5278,24 @@ pub enum Message {
         transport_id: String,
         mandate_uuid: String,
         cause: DbCloseCause,
+    },
+    /// A SQL connection is established (the SQL proxy -> Web): its
+    /// route is open and its adapter serves it. vauban-web marks the
+    /// row active. Carries no secret. Appended at END.
+    DbSessionOpened {
+        session_id: String,
+        transport_id: String,
+        mandate_uuid: String,
+    },
+    /// A SQL connection ended, or was never established (the SQL
+    /// proxy -> Web). vauban-web closes the row. The byte counts are
+    /// those of the SQL protocol, each way. Appended at END.
+    DbSessionClosed {
+        session_id: String,
+        mandate_uuid: String,
+        end: DbSessionEnd,
+        bytes_to_engine: u64,
+        bytes_to_client: u64,
     },
 }
 

@@ -11,11 +11,18 @@
 //! the idle time when it carries nothing. Its end is reported to
 //! vauban-access, which writes it, and to vauban-web.
 //!
-//! No channel is served yet. A client that asks its tunnel for a
-//! connection is refused, whatever destination it names: the routes
-//! to the database and the SQL engines are not written. Nothing the
-//! client sends will ever choose a destination: the mandate names the
-//! asset, and vauban-access reads its route.
+//! On a transport the client asks for one channel per SQL connection
+//! (`direct-tcpip`). Each one is authorized by vauban-access, which
+//! checks the rights, the route and the quota again and names the
+//! asset; its route is opened; then it is handed to the adapter of
+//! its protocol. Nothing the client sends chooses a destination: the
+//! address it names in the channel request is not read. Every other
+//! kind of channel is refused, and so is every channel while no
+//! adapter is registered.
+//!
+//! A SQL connection ends with its client, its engine, its deadline, a
+//! termination asked by vauban-web, or its transport. Its beginning
+//! and its end are reported to vauban-web.
 //!
 //! Everything this file needs from the rest of the appliance goes
 //! through [`Backend`]: the tests replace it with a double.
@@ -34,11 +41,14 @@ use russh::server::{
 use russh::{Channel, ChannelOpenFailure, Disconnect, MethodKind, MethodSet};
 use shared::db_mandate::{SSH_USERNAME, canonical_ip, hash_secret, limits};
 use shared::mandate_listener::{AddressBook, Admission, Gate, reset_on_close};
+use shared::messages::{DbChannelResolution, DbSessionEnd};
 use shared::messages::{DbCloseCause, DbMandateAddress, DbTransportResolution, Message};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, info, warn};
 
+use crate::engine::{Engines, SessionOutcome};
 use crate::registry::{Closer, Refusal, Registration, Registry};
+use crate::route::{BoxedStream, Routes};
 
 /// Identification string sent to anyone who connects. Names neither
 /// the library nor a version (same string as the other sshd).
@@ -60,6 +70,10 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Record that a transport ended. vauban-access writes the row.
     async fn close_transport(&self, transport_id: &str, cause: DbCloseCause);
+
+    /// Authorize one SQL connection on a transport. `None` for every
+    /// refusal. From a `Some` on, a session row exists.
+    async fn authorize_channel(&self, transport_id: &str) -> Option<DbChannelResolution>;
 
     /// Send a report to vauban-web.
     fn report(&self, message: Message);
@@ -130,10 +144,46 @@ pub struct Listener {
     closing: AtomicBool,
     /// Connections refused at the TCP level, for the tests and the log.
     resets: AtomicU64,
+    /// What serves a channel. `None`: every channel is refused.
+    sql: Option<Sql>,
+    /// The live SQL connections, each with the way to stop it.
+    sessions: Mutex<std::collections::HashMap<String, SessionStop>>,
 }
 
+/// What serves an authorized channel.
+#[derive(Clone)]
+struct Sql {
+    routes: Arc<Routes>,
+    engines: Engines,
+}
+
+/// The way to stop one SQL connection from outside its adapter.
+type SessionStop = tokio::sync::watch::Sender<Option<DbSessionEnd>>;
+
 impl Listener {
+    /// A listener that serves no channel: transports only.
     pub fn new(backend: Arc<dyn Backend>, host_key: PrivateKey, settings: Settings) -> Arc<Self> {
+        Self::build(backend, host_key, settings, None)
+    }
+
+    /// A listener that hands authorized channels to `engines`, over
+    /// `routes`. With an empty table every channel is refused.
+    pub fn with_sql(
+        backend: Arc<dyn Backend>,
+        host_key: PrivateKey,
+        settings: Settings,
+        routes: Arc<Routes>,
+        engines: Engines,
+    ) -> Arc<Self> {
+        Self::build(backend, host_key, settings, Some(Sql { routes, engines }))
+    }
+
+    fn build(
+        backend: Arc<dyn Backend>,
+        host_key: PrivateKey,
+        settings: Settings,
+        sql: Option<Sql>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             backend,
             book: Mutex::new(AddressBook::new()),
@@ -146,7 +196,40 @@ impl Listener {
             settings,
             closing: AtomicBool::new(false),
             resets: AtomicU64::new(0),
+            sql,
+            sessions: Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn sessions(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, SessionStop>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Live SQL connections.
+    pub fn sql_sessions(&self) -> usize {
+        self.sessions().len()
+    }
+
+    /// Stop one SQL connection, because vauban-web asked. The tunnel
+    /// that carries it stays. `true` when it was live.
+    pub fn close_session(&self, session_id: &str) -> bool {
+        match self.sessions().get(session_id) {
+            Some(stop) => {
+                // First cause wins.
+                stop.send_if_modified(|end| {
+                    if end.is_none() {
+                        *end = Some(DbSessionEnd::Terminated);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                true
+            }
+            None => false,
+        }
     }
 
     fn book(&self) -> std::sync::MutexGuard<'_, AddressBook> {
@@ -224,10 +307,8 @@ impl Listener {
                 true
             }
             Message::DbSessionClose { session_id } => {
-                // No SQL connection is served yet: there is none to
-                // close. The message is accepted so that its sender
-                // does not see a pipe that ignores it.
-                debug!(session_id = %session_id, "SQL session close asked; none is live");
+                let live = self.close_session(session_id);
+                info!(session_id = %session_id, live, "SQL session close asked");
                 true
             }
             _ => false,
@@ -339,9 +420,8 @@ impl Listener {
                 }
                 _ = second.tick() => {
                     // The two clocks of a transport: the deadline fixed
-                    // when it opened, and the idle time. Nothing is
-                    // carried yet, so an authenticated transport is
-                    // idle from the moment it opened.
+                    // when it opened, and the idle time, which runs
+                    // only while it carries no SQL connection.
                     if let Some(cause) = conn.expired(unix_now(), self.settings.transport_idle) {
                         conn.closer.close(cause);
                     }
@@ -369,9 +449,11 @@ struct Established {
     mandate_uuid: String,
     /// Unix seconds: the deadline fixed when the transport opened.
     deadline: Option<i64>,
-    /// When the transport last carried something. It carries nothing
-    /// yet: this is the instant it opened.
+    /// When the transport last carried something: the instant it
+    /// opened, then the end of its last SQL connection.
     last_active: tokio::time::Instant,
+    /// SQL connections it carries now, being opened included.
+    channels: usize,
     /// Removes the transport from the registry when dropped.
     _registration: Registration,
 }
@@ -398,7 +480,27 @@ impl Connection {
         if est.deadline.is_some_and(|deadline| now >= deadline) {
             return Some(DbCloseCause::Deadline);
         }
-        (est.last_active.elapsed() >= idle).then_some(DbCloseCause::Idle)
+        (est.channels == 0 && est.last_active.elapsed() >= idle).then_some(DbCloseCause::Idle)
+    }
+
+    /// A channel is asked on this transport. `None` when the transport
+    /// is not established, or is closing: no channel then.
+    fn channel_started(&self) -> Option<(String, String)> {
+        if self.closer.cause().is_some() {
+            return None;
+        }
+        let mut guard = self.established();
+        let est = guard.as_mut()?;
+        est.channels += 1;
+        Some((est.transport_id.clone(), est.mandate_uuid.clone()))
+    }
+
+    /// A channel ended: the idle clock starts again from now.
+    fn channel_ended(&self) {
+        if let Some(est) = self.established().as_mut() {
+            est.channels = est.channels.saturating_sub(1);
+            est.last_active = tokio::time::Instant::now();
+        }
     }
 
     /// End of the connection: tell vauban-access, which writes the
@@ -473,6 +575,196 @@ impl Drop for OpenGuard {
     }
 }
 
+/// One channel asked on a transport.
+struct ChannelRequest {
+    listener: Arc<Listener>,
+    conn: Arc<Connection>,
+    sql: Sql,
+    transport_id: String,
+    mandate_uuid: String,
+    channel: Channel<Msg>,
+    reply: ChannelOpenHandle,
+}
+
+/// Counts the channel out of its transport when its task ends.
+struct ChannelSlot(Arc<Connection>);
+
+impl Drop for ChannelSlot {
+    fn drop(&mut self) {
+        self.0.channel_ended();
+    }
+}
+
+/// Reports the end of a SQL connection to vauban-web, once, whatever
+/// ends its task. From the moment vauban-access authorized the
+/// channel a session row exists: no path leaves it open.
+struct SessionReport {
+    backend: Arc<dyn Backend>,
+    session_id: String,
+    mandate_uuid: String,
+    /// What is reported at the drop. `Internal` until a step says.
+    outcome: SessionOutcome,
+}
+
+impl Drop for SessionReport {
+    fn drop(&mut self) {
+        info!(
+            session_id = %self.session_id,
+            end = self.outcome.end.as_str(),
+            "sql: connection ended"
+        );
+        self.backend.report(Message::DbSessionClosed {
+            session_id: std::mem::take(&mut self.session_id),
+            mandate_uuid: std::mem::take(&mut self.mandate_uuid),
+            end: self.outcome.end,
+            bytes_to_engine: self.outcome.bytes_to_engine,
+            bytes_to_client: self.outcome.bytes_to_client,
+        });
+    }
+}
+
+/// Removes a SQL connection from the live ones when its task ends.
+struct LiveSession {
+    listener: Arc<Listener>,
+    session_id: String,
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.listener.sessions().remove(&self.session_id);
+    }
+}
+
+/// Resolves when the connection is asked to stop, with why.
+async fn stopped(stop: &mut tokio::sync::watch::Receiver<Option<DbSessionEnd>>) -> DbSessionEnd {
+    loop {
+        if let Some(end) = *stop.borrow_and_update() {
+            return end;
+        }
+        if stop.changed().await.is_err() {
+            // Nobody can ask any more.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Resolves at `deadline` (Unix seconds); never without one.
+async fn until(deadline: Option<i64>) {
+    match deadline {
+        Some(deadline) => {
+            let left = u64::try_from(deadline.saturating_sub(unix_now())).unwrap_or(0);
+            tokio::time::sleep(Duration::from_secs(left)).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// One SQL connection, from the request of its channel to its end.
+async fn serve_channel(request: ChannelRequest) {
+    let ChannelRequest {
+        listener,
+        conn,
+        sql,
+        transport_id,
+        mandate_uuid,
+        channel,
+        reply,
+    } = request;
+    let _slot = ChannelSlot(Arc::clone(&conn));
+    let backend = Arc::clone(&listener.backend);
+    let closer = conn.closer.clone();
+
+    // 1. vauban-access: rights, route and quota, read again now.
+    let authorized = tokio::select! {
+        biased;
+        _ = closer.closed() => None,
+        authorized = backend.authorize_channel(&transport_id) => authorized,
+    };
+    let Some(resolution) = authorized else {
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        return;
+    };
+
+    // From here a session row exists.
+    let mut report = SessionReport {
+        backend: Arc::clone(&backend),
+        session_id: resolution.session_id.clone(),
+        mandate_uuid: mandate_uuid.clone(),
+        outcome: SessionOutcome::ended(DbSessionEnd::Internal),
+    };
+    // The answer is for this transport and this mandate, or it is
+    // not an answer to this request.
+    if resolution.transport_id != transport_id || resolution.mandate_uuid != mandate_uuid {
+        warn!(transport_id = %transport_id, "sql: authorization for another transport; refused");
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        return;
+    }
+    let Some(engine) = sql.engines.get(&resolution.protocol) else {
+        report.outcome = SessionOutcome::ended(DbSessionEnd::EngineRefused);
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        return;
+    };
+    let deadline = resolution.session_deadline;
+    if deadline.is_some_and(|deadline| unix_now() >= deadline) {
+        report.outcome = SessionOutcome::ended(DbSessionEnd::Deadline);
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        return;
+    }
+
+    let (stop_tx, mut stop) = tokio::sync::watch::channel(None);
+    listener
+        .sessions()
+        .insert(resolution.session_id.clone(), stop_tx);
+    let _live = LiveSession {
+        listener: Arc::clone(&listener),
+        session_id: resolution.session_id.clone(),
+    };
+    let session_id = resolution.session_id.clone();
+
+    // 2. The route. The client is answered once it is open.
+    let opened = tokio::select! {
+        biased;
+        _ = closer.closed() => Err(DbSessionEnd::TransportClosed),
+        end = stopped(&mut stop) => Err(end),
+        () = until(deadline) => Err(DbSessionEnd::Deadline),
+        opened = sql.routes.open(resolution) => opened.map_err(|_| DbSessionEnd::RouteRefused),
+    };
+    let upstream = match opened {
+        Ok(upstream) => upstream,
+        Err(end) => {
+            report.outcome = SessionOutcome::ended(end);
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            return;
+        }
+    };
+    reply.accept().await;
+    backend.report(Message::DbSessionOpened {
+        session_id: session_id.clone(),
+        transport_id: transport_id.clone(),
+        mandate_uuid: mandate_uuid.clone(),
+    });
+    info!(session_id = %session_id, transport_id = %transport_id, "sql: connection opened");
+
+    // 3. The adapter, until the connection ends. Stopped from
+    // outside, it is dropped: both streams close with it.
+    let client: BoxedStream = Box::new(channel.into_stream());
+    report.outcome = tokio::select! {
+        biased;
+        _ = closer.closed() => SessionOutcome::ended(DbSessionEnd::TransportClosed),
+        end = stopped(&mut stop) => SessionOutcome::ended(end),
+        () = until(deadline) => SessionOutcome::ended(DbSessionEnd::Deadline),
+        outcome = engine.serve(client, upstream) => outcome,
+    };
+}
+
 /// Per-connection russh handler.
 struct TransportHandler {
     listener: Arc<Listener>,
@@ -544,6 +836,7 @@ impl TransportHandler {
             mandate_uuid: resolution.mandate_uuid.clone(),
             deadline: resolution.transport_deadline,
             last_active: tokio::time::Instant::now(),
+            channels: 0,
             _registration: registration,
         });
         guard.armed = false;
@@ -654,13 +947,16 @@ impl Handler for TransportHandler {
         Ok(())
     }
 
-    /// What a SQL client asks its tunnel for. Refused for now: the
-    /// routes and the engines that would serve it are not written.
-    /// The destination the client names is not read, and never will
-    /// be used to route.
+    /// What a SQL client asks its tunnel for: one SQL connection.
+    ///
+    /// The destination the client names is not read: vauban-access
+    /// names the asset of the mandate and reads its route. The answer
+    /// to the client waits for the route to be open; it is given from
+    /// a task of its own, so that a slow engine does not hold the
+    /// other connections of the tunnel.
     async fn channel_open_direct_tcpip(
         &mut self,
-        _channel: Channel<Msg>,
+        channel: Channel<Msg>,
         _host_to_connect: &str,
         _port_to_connect: u32,
         _originator_address: &str,
@@ -668,9 +964,32 @@ impl Handler for TransportHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        reply
-            .reject(ChannelOpenFailure::AdministrativelyProhibited)
-            .await;
+        let sql = match self.listener.sql.as_ref() {
+            Some(sql) if !sql.engines.is_empty() => sql.clone(),
+            // Nothing serves a channel: refused before vauban-access
+            // is asked, so no session row is created for nothing.
+            _ => {
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
+        };
+        let Some((transport_id, mandate_uuid)) = self.conn.channel_started() else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        tokio::spawn(serve_channel(ChannelRequest {
+            listener: Arc::clone(&self.listener),
+            conn: Arc::clone(&self.conn),
+            sql,
+            transport_id,
+            mandate_uuid,
+            channel,
+            reply,
+        }));
         Ok(())
     }
 

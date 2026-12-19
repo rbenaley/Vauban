@@ -29,8 +29,10 @@ use tracing::{debug, error, info, warn};
 use vauban_proxy_db::access::AccessClient;
 use vauban_proxy_db::boot::{self, Handover};
 use vauban_proxy_db::broker::Broker;
+use vauban_proxy_db::engine::Engines;
 use vauban_proxy_db::ipc::AsyncIpcChannel;
 use vauban_proxy_db::listener::{Backend, Listener, Settings};
+use vauban_proxy_db::route::{NoVault, ProxyGate, Routes, Secrets};
 use vauban_proxy_db::vault::VaultClient;
 
 /// How long the address list is waited for before it is asked again.
@@ -92,6 +94,13 @@ impl Backend for IpcBackend {
         };
         counter.fetch_add(1, Ordering::SeqCst);
         resolved
+    }
+
+    async fn authorize_channel(
+        &self,
+        transport_id: &str,
+    ) -> Option<shared::messages::DbChannelResolution> {
+        self.access.authorize_channel(transport_id).await
     }
 
     async fn close_transport(&self, transport_id: &str, cause: DbCloseCause) {
@@ -183,10 +192,9 @@ async fn run_service() -> Result<()> {
         operator_ca_bundle = ca_bundle.is_some(),
         "trust anchors loaded"
     );
-    // Held for the TLS of the SQL connections, which is not written
-    // yet. Loaded and checked now so that a bad bundle stops the boot
-    // instead of the first connection.
-    let _ca_bundle = ca_bundle;
+    // Loaded and checked now, so that a bad bundle stops the boot
+    // instead of the first connection. It goes to the verifier of the
+    // TLS of the engines, for the assets without a CA of their own.
 
     // === 3. The pipes, switched to non-blocking before the sandbox:
     // it grants no right to change a descriptor's flags afterwards.
@@ -213,8 +221,7 @@ async fn run_service() -> Result<()> {
     );
 
     // The vault decrypts the credentials a SQL connection signs in
-    // with. No connection is served yet; the pipe is read all the
-    // same, so that nothing accumulates in it.
+    // with.
     let vault = match handover.vault {
         Some(pipe) => Some(Arc::new(
             VaultClient::from_fds(pipe.read, pipe.write).context("vauban-vault pipe")?,
@@ -265,9 +272,8 @@ async fn run_service() -> Result<()> {
             }
         });
     }
-    // The sockets towards the engines and the gateways. No connection
-    // is served yet; the answers are read all the same, so that a
-    // descriptor never waits for a reader.
+    // The sockets towards the engines and the gateways. Its answers
+    // are read by the main loop, in order.
     let broker = Arc::new(Broker::new(supervisor_tx.clone(), handover.fd_passing));
     {
         let access = Arc::clone(&access);
@@ -289,13 +295,31 @@ async fn run_service() -> Result<()> {
         web_tx: web_tx.clone(),
         state: Arc::clone(&state),
     });
-    let listener = Listener::new(
+    // The routes to the engines: the token gate of this process, the
+    // supervisor broker, the vault. Without a vault pipe no credential
+    // can be read and every route fails closed.
+    let secrets: Arc<dyn Secrets> = match vault.clone() {
+        Some(vault) => vault,
+        None => Arc::new(NoVault),
+    };
+    let routes = Arc::new(Routes::new(
+        Arc::new(ProxyGate),
+        Arc::clone(&broker) as Arc<dyn vauban_proxy_db::route::Dialer>,
+        secrets,
+        ca_bundle,
+    ));
+    // The adapters of the engines. None is registered yet: every
+    // channel is refused before vauban-access is asked.
+    let engines = Engines::new();
+    let listener = Listener::with_sql(
         backend,
         host_key,
         Settings {
             max_transports_per_mandate: handover.max_transports_per_mandate,
             transport_idle: handover.transport_idle,
         },
+        routes,
+        engines,
     );
 
     // SAFETY: the supervisor bound this socket for this process and
@@ -548,6 +572,7 @@ mod tests {
             include_str!("broker.rs"),
             include_str!("gateway.rs"),
             include_str!("route.rs"),
+            include_str!("engine.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
@@ -576,6 +601,7 @@ mod tests {
             include_str!("broker.rs"),
             include_str!("gateway.rs"),
             include_str!("route.rs"),
+            include_str!("engine.rs"),
         ] {
             let shipped = file.split("#[cfg(test)]").next().unwrap();
             for forbidden in [

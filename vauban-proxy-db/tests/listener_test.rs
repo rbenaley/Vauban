@@ -61,6 +61,8 @@ struct Double {
     /// (transport, cause) of every closure recorded.
     closures: Mutex<Vec<(String, DbCloseCause)>>,
     reports: Mutex<Vec<Message>>,
+    /// Channel authorizations asked.
+    authorizations: AtomicUsize,
     next_transport: AtomicUsize,
     /// When set, a resolution waits here before it answers.
     hold: Mutex<Option<Arc<Notify>>>,
@@ -136,6 +138,14 @@ impl Backend for Double {
             protocol: "postgres".into(),
             transport_deadline: issued.deadline,
         })
+    }
+
+    async fn authorize_channel(
+        &self,
+        _transport_id: &str,
+    ) -> Option<shared::messages::DbChannelResolution> {
+        self.authorizations.fetch_add(1, Ordering::SeqCst);
+        None
     }
 
     async fn close_transport(&self, transport_id: &str, cause: DbCloseCause) {
@@ -551,9 +561,11 @@ async fn attack_every_channel_is_refused_and_names_no_destination() {
             .is_err()
     );
     // The transport is still there, and nothing was asked for it
-    // beyond its own resolution.
+    // beyond its own resolution: a listener without adapters asks
+    // vauban-access for no channel, so no session row is created.
     assert_eq!(bench.listener.transports(), 1);
     assert_eq!(bench.backend.resolutions().len(), 1);
+    assert_eq!(bench.backend.authorizations.load(Ordering::SeqCst), 0);
     assert!(bench.backend.closures().is_empty());
 }
 

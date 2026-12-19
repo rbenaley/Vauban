@@ -9,8 +9,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use shared::messages::{
     AccessRequest, AccessResponse, AuditEventType, DbChannelResolution, DbCloseCause,
-    DbGatewayAccess, DbMandateAddress, DbMandateDenial, DbRouteMode, DbTransportResolution,
-    Message,
+    DbGatewayAccess, DbMandateAddress, DbMandateDenial, DbRouteMode, DbSessionEnd,
+    DbTransportResolution, Message,
 };
 
 fn encode<T: Serialize>(v: &T) -> Vec<u8> {
@@ -273,6 +273,26 @@ fn db_message_indices_are_frozen() {
         },
         MSG_ANNOUNCE + 5,
     );
+    assert_frozen(
+        "DbSessionOpened",
+        &Message::DbSessionOpened {
+            session_id: "s".into(),
+            transport_id: "t".into(),
+            mandate_uuid: "m".into(),
+        },
+        MSG_ANNOUNCE + 6,
+    );
+    assert_frozen(
+        "DbSessionClosed",
+        &Message::DbSessionClosed {
+            session_id: "s".into(),
+            mandate_uuid: "m".into(),
+            end: DbSessionEnd::EngineClosed,
+            bytes_to_engine: 1,
+            bytes_to_client: 2,
+        },
+        MSG_ANNOUNCE + 7,
+    );
 }
 
 /// The closed sets are encoded by position: their order is frozen too.
@@ -296,6 +316,31 @@ fn db_closed_set_encodings_are_frozen() {
     codes.sort_unstable();
     codes.dedup();
     assert_eq!(codes.len(), DbCloseCause::ALL.len());
+
+    // The ends of a SQL connection: nine, in this order.
+    let ends: Vec<u8> = DbSessionEnd::ALL.iter().map(index).collect();
+    assert_eq!(ends, (0u8..9).collect::<Vec<_>>());
+    assert_eq!(DbSessionEnd::ALL[2], DbSessionEnd::RouteRefused);
+    assert_eq!(DbSessionEnd::ALL[8], DbSessionEnd::Internal);
+    let mut codes: Vec<&str> = DbSessionEnd::ALL.iter().map(|e| e.as_str()).collect();
+    assert!(codes.iter().all(|c| !c.is_empty() && c.len() <= 32));
+    codes.sort_unstable();
+    codes.dedup();
+    assert_eq!(codes.len(), DbSessionEnd::ALL.len());
+    let failures: Vec<&str> = DbSessionEnd::ALL
+        .iter()
+        .filter(|e| e.is_failure())
+        .map(|e| e.as_str())
+        .collect();
+    assert_eq!(
+        failures,
+        vec![
+            "route_refused",
+            "engine_refused",
+            "journal_lost",
+            "internal"
+        ]
+    );
 
     assert_eq!(encode(&AuditEventType::DbMandateIssued), vec![84]);
     assert_eq!(encode(&AuditEventType::DbMandateRevoked), vec![85]);

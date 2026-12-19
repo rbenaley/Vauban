@@ -16,12 +16,13 @@
 //!   SQL connection it wants;
 //! - the **SQL connection** behind an authorized channel.
 //!
-//! This crate serves the first two today: it admits a connection only
-//! from an address a live mandate was issued to, authenticates it with
-//! the secret, holds the transport within its quota, its deadline and
-//! its idle time, and reports its end. A channel is refused: what
-//! serves it (the routes to the database and the engines) is not
-//! written yet.
+//! This crate admits a connection only from an address a live mandate
+//! was issued to, authenticates it with the secret, holds the
+//! transport within its quota, its deadline and its idle time, and
+//! reports its end. A channel is authorized by vauban-access, its
+//! route to the engine is opened, and it is handed to the adapter of
+//! its protocol. A protocol without an adapter is refused, and the
+//! table of adapters starts empty.
 //!
 //! Modules:
 //!
@@ -38,11 +39,13 @@
 //! - [`broker`]: the sockets this process cannot open, asked of the
 //!   supervisor;
 //! - [`gateway`]: the SSH hop of a routed connection;
-//! - [`route`]: the three routes to an engine, as one stream.
+//! - [`route`]: the three routes to an engine, as one stream;
+//! - [`engine`]: what speaks SQL on an open route, by protocol.
 
 pub mod access;
 pub mod boot;
 pub mod broker;
+pub mod engine;
 pub mod gateway;
 pub mod ipc;
 pub mod listener;
