@@ -2982,8 +2982,9 @@ async fn visit_with_its_own_server(e: &E2e) -> (E2e, String) {
 
 /// Battle (M3): one visit sends thirty-two calls at once to a server that
 /// holds each a second (one at a time, on the visit's connection). Eight are in flight, the other twenty-four are answered
-/// `relay_busy` at once (recorded as a throttle, never as a policy
-/// refusal, never sent); another visit's call is answered meanwhile.
+/// `relay_busy` at once (recorded as a throttle, ten lines then a
+/// count, never as a policy refusal, never sent); another visit's call
+/// is answered meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn battle_one_visit_cannot_hold_every_relay_slot() {
     let e = Arc::new(
@@ -3045,14 +3046,82 @@ async fn battle_one_visit_cannot_hold_every_relay_slot() {
         assert!(!sess.terminated, "busy is no refusal flood");
         assert!(sess.policy_refusals.is_empty(), "busy is no policy refusal");
     }
-    let busy_lines = crate::test_support::wait_for("the busy lines", || {
-        let n = e
-            .tool_events()
-            .iter()
-            .filter(|v| v["decision"] == "throttle" && v["reason_code"] == "relay_busy")
-            .count();
-        (n == 24).then_some(n)
+    let busy_lines = e
+        .tool_events()
+        .iter()
+        .filter(|v| v["decision"] == "throttle" && v["reason_code"] == "relay_busy")
+        .count();
+    assert_eq!(
+        busy_lines, 10,
+        "the minute's share of busy answers is written"
+    );
+    e.state.terminate_session(&e.sid, "ops");
+    let counted = crate::test_support::wait_for("the busy count", || {
+        e.jsonl()
+            .into_iter()
+            .find(|v| v["event"] == "mcp_throttle_coalesced")
     })
     .await;
-    assert_eq!(busy_lines, 24, "every busy answer is recorded");
+    assert_eq!(
+        counted["suppressed"], 14,
+        "every other busy answer is counted"
+    );
+}
+
+/// Attack (H7 on the JSONL): an agent past its eight in flight retries
+/// three thousand times on a visit whose recording holds 64 KiB. The
+/// first ten `relay_busy` lines of the minute are written, the rest are
+/// counted: the visit never ends on `recording_limit`, a good call still
+/// passes once a slot is free, and the count is on record (one
+/// `mcp_throttle_coalesced` line, before the visit's end). A policy
+/// refusal in between is written in full.
+#[tokio::test]
+async fn attack_thousands_of_busy_refusals_never_fill_the_recording() {
+    let e = E2e::start_capped(Mode::default(), |s| s.envelope_max = 100_000, 64 * 1024).await;
+    e.state.audit.clock().freeze(1_000_000.0);
+    let held: Vec<_> = (0..crate::relay_busy::MAX_INFLIGHT_PER_VISIT)
+        .map(|_| e.state.visit_slots.take(&e.sid).unwrap())
+        .collect();
+    let busy = 3_000;
+    for i in 0..busy {
+        let (_, out) = e.call("echo", json!({ "msg": i })).await;
+        assert_eq!(out["error"]["data"]["reason"], "relay_busy", "{i}: {out}");
+    }
+    drop(held);
+    let (_, out) = e.call("not_granted_tool", json!({})).await;
+    assert_eq!(out["error"]["message"], "tool_not_allowed", "{out}");
+    let (_, out) = e.call("echo", json!({"msg": "fine"})).await;
+    assert!(out.get("result").is_some(), "{out}");
+    assert!(!e.state.lock_inner().sessions[&e.sid].terminated);
+    assert!(!e.state.audit.recording_full(&e.sid));
+    e.state.terminate_session(&e.sid, "ops");
+    let end = crate::test_support::wait_for("session_end", || {
+        e.jsonl().into_iter().find(|v| v["event"] == "session_end")
+    })
+    .await;
+    assert_eq!(end["reason"], "ops");
+    let lines = e.jsonl();
+    let written = lines
+        .iter()
+        .filter(|v| v["decision"] == "throttle" && v["reason_code"] == "relay_busy")
+        .count();
+    assert_eq!(written, crate::audit::THROTTLE_WORM_PER_WINDOW as usize);
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["decision"] == "deny" && v["reason_code"] == "tool_not_allowed"),
+        "a policy refusal is written in full"
+    );
+    let summary: Vec<&Value> = lines
+        .iter()
+        .filter(|v| v["event"] == "mcp_throttle_coalesced")
+        .collect();
+    assert_eq!(summary.len(), 1, "{summary:?}");
+    assert_eq!(summary[0]["suppressed"], busy - written);
+    assert_eq!(summary[0]["window_seconds"], 60);
+    let at = |pred: &dyn Fn(&Value) -> bool| lines.iter().position(pred).unwrap();
+    assert!(
+        at(&|v| v["event"] == "mcp_throttle_coalesced") < at(&|v| v["event"] == "session_end"),
+        "the count is on record before the end"
+    );
 }
