@@ -215,6 +215,8 @@ const LINKED_RESTART_GROUPS: &[&[&str]] = &[
     // Web and RDP proxy share IPC pipes
     &["web", "proxy_rdp"],
     &["web", "proxy_mcp"],
+    // Web and the SQL proxy share IPC pipes
+    &["web", "proxy_db"],
 ];
 
 /// Transitive linked-restart set for `service_key` (empty = not linked).
@@ -376,6 +378,31 @@ const TOPOLOGY: &[PipeTopology] = &[
         to: Service::Audit,
         kind: PipeKind::Control,
     },
+    // SQL proxy connections. Web tells it which address a mandate was
+    // issued to and when one is revoked; the proxy asks vauban-access
+    // for each transport and each SQL connection, the vault for the
+    // credentials it signs in with, and reports to the audit log. No
+    // SQL byte travels on any of these pipes.
+    PipeTopology {
+        from: Service::Web,
+        to: Service::ProxyDb,
+        kind: PipeKind::Control,
+    },
+    PipeTopology {
+        from: Service::ProxyDb,
+        to: Service::Access,
+        kind: PipeKind::Control,
+    },
+    PipeTopology {
+        from: Service::ProxyDb,
+        to: Service::Vault,
+        kind: PipeKind::Control,
+    },
+    PipeTopology {
+        from: Service::ProxyDb,
+        to: Service::Audit,
+        kind: PipeKind::Control,
+    },
     // Audit connections: the audit service unseals its Ed25519 signing-key
     // seed at boot from the vault `audit` key domain (VaultDecrypt{audit}).
     // This is the only edge where audit acts as a vault CLIENT.
@@ -518,7 +545,7 @@ fn service_signs_session_tokens(service_key: &str) -> bool {
 fn service_verifies_session_tokens(service_key: &str) -> bool {
     matches!(
         service_key,
-        "proxy_ssh" | "proxy_rdp" | "proxy_iacs" | "proxy_mcp"
+        "proxy_ssh" | "proxy_rdp" | "proxy_iacs" | "proxy_mcp" | "proxy_db"
     )
 }
 
@@ -555,7 +582,214 @@ fn service_env_with_token(config: &SupervisorConfig, service_key: &str) -> Vec<(
             runtime.fingerprint.clone(),
         ));
     }
+    // The same for the host key of the SQL listener.
+    if service_key == "web"
+        && let Some(runtime) = DB_LISTENER.get()
+    {
+        env.push((
+            shared::db_mandate::env::HOST_KEY_FINGERPRINT.to_string(),
+            runtime.fingerprint.clone(),
+        ));
+    }
     env
+}
+
+/// What the supervisor prepared for the SQL listener, once, at boot.
+struct DbListenerRuntime {
+    /// The bound, non-blocking listening socket.
+    listener_fd: RawFd,
+    /// Read-only descriptor on the host key file.
+    host_key_fd: RawFd,
+    /// SHA-256 fingerprint of the host key.
+    fingerprint: String,
+    /// `[ssh.database].ca_cert_file`, empty when none is configured.
+    ca_cert_file: String,
+}
+
+/// Set once in `run_supervisor` when `[ssh.database].enabled`. Absent
+/// otherwise: no descriptor is handed out.
+static DB_LISTENER: OnceLock<DbListenerRuntime> = OnceLock::new();
+
+/// What the broker must never connect `proxy_db` to. Set with
+/// [`DB_LISTENER`], kept apart so the guard can be exercised alone.
+static DB_BROKER_GUARD: OnceLock<DbBrokerGuard> = OnceLock::new();
+
+/// The descriptor on the operator CA bundle handed to the last
+/// `proxy_db` that was started. It is opened again for each start, so
+/// that a rotated file is read; the previous one is closed here.
+static DB_CA_BUNDLE_FD: Mutex<Option<RawFd>> = Mutex::new(None);
+
+/// Guards of the TCP broker for `Service::ProxyDb`.
+///
+/// The SQL proxy asks the broker for the socket to a SQL server, or to
+/// the SSH gateway in front of it. Two things are refused whatever the
+/// asset row says:
+///
+/// - the SQL listener itself: the bastion would connect to its own
+///   sshd with a token it signed;
+/// - an address of the bastion (loopback, unspecified, link-local),
+///   unless `allow_loopback_targets` is set, which is for development
+///   and admits the loopback only. A `ssh_loopback` route does not need
+///   it: the broker connects to the gateway, and the loopback is the
+///   gateway's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DbBrokerGuard {
+    listener: SftpListenerGuard,
+    allow_loopback_targets: bool,
+}
+
+/// True when the broker must refuse to connect a `ProxyDb` target to
+/// `(ip, port)`. Without a guard the SQL listener is not enabled and
+/// nothing is served: everything is refused.
+fn db_target_refused(guard: Option<&DbBrokerGuard>, ip: std::net::IpAddr, port: u16) -> bool {
+    let Some(guard) = guard else {
+        return true;
+    };
+    let ip = ip.to_canonical();
+    if guard.listener.refuses(ip, port) {
+        return true;
+    }
+    let localish = ip.is_loopback() || ip.is_unspecified() || mcp_ip_is_link_local(ip);
+    localish && !(guard.allow_loopback_targets && ip.is_loopback())
+}
+
+/// The guard of the running supervisor, when the SQL listener is
+/// enabled.
+fn db_broker_guard() -> Option<&'static DbBrokerGuard> {
+    DB_BROKER_GUARD.get()
+}
+
+/// Descriptors of the SQL listener, for `proxy_db` and no one else:
+/// the listening socket, the host key and, when one is configured, the
+/// operator CA bundle.
+///
+/// The host key descriptor is rewound before every hand-off, as for
+/// SFTP. The CA bundle is opened again each time: the file may have
+/// been rotated since the previous start. When it is configured and
+/// cannot be opened, no descriptor is exported; the proxy, which is
+/// told a bundle is expected, then refuses to start rather than fall
+/// back on the public roots.
+fn push_db_inheritable_fds(service_key: &str, fds: &mut Vec<(&str, i32)>) {
+    if service_key != "proxy_db" {
+        return;
+    }
+    let Some(runtime) = DB_LISTENER.get() else {
+        return;
+    };
+    if let Err(e) = shared::sshd_host_key::rewind_host_key_fd(runtime.host_key_fd) {
+        warn!(
+            error = %e,
+            host_key_fd = runtime.host_key_fd,
+            "Failed to rewind SQL listener host key FD before execv (proxy_db may fail to parse it)"
+        );
+    }
+    fds.push((shared::db_mandate::env::LISTENER_FD, runtime.listener_fd));
+    fds.push((shared::db_mandate::env::HOST_KEY_FD, runtime.host_key_fd));
+
+    let mut held = DB_CA_BUNDLE_FD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(previous) = held.take() {
+        // SAFETY: the descriptor was opened by this function and is
+        // owned by the supervisor; the child that inherited it has its
+        // own copy.
+        unsafe { libc::close(previous) };
+    }
+    if runtime.ca_cert_file.is_empty() {
+        return;
+    }
+    match std::fs::File::open(&runtime.ca_cert_file) {
+        Ok(file) => {
+            let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
+            *held = Some(fd);
+            fds.push((shared::db_mandate::env::CA_BUNDLE_FD, fd));
+        }
+        Err(e) => {
+            error!(
+                ca_cert_file = %runtime.ca_cert_file,
+                error = %e,
+                "ssh.database.ca_cert_file cannot be opened; proxy_db will refuse to start \
+                 rather than trust the public roots alone"
+            );
+        }
+    }
+}
+
+/// Bind the SQL listener and prepare its host key.
+///
+/// Called before any child is spawned and before privileges are
+/// dropped. Every failure stops the boot: an enabled listener that
+/// cannot be served is a configuration error, not a degraded mode.
+fn prepare_db_listener(
+    cfg: &crate::config::DatabaseListenerConfig,
+) -> Result<(DbListenerRuntime, DbBrokerGuard)> {
+    let db_addr = cfg.bind_socket_addr()?;
+    let socket = std::net::TcpListener::bind(db_addr).with_context(|| {
+        format!("Failed to bind SQL listening socket on {db_addr} (ssh.database.bind_addr)")
+    })?;
+    // Before fork: the proxy cannot do it after `cap_enter`.
+    socket.set_nonblocking(true).with_context(|| {
+        format!("Failed to set O_NONBLOCK on SQL listener at {db_addr} before fork")
+    })?;
+
+    let key_path = std::path::PathBuf::from(&cfg.host_key_path);
+    let key_owned_fd =
+        shared::sshd_host_key::prepare_host_key_fd(&key_path).with_context(|| {
+            format!(
+                "Failed to prepare SQL listener host key at {} (ssh.database.host_key_path)",
+                key_path.display()
+            )
+        })?;
+    let fingerprint = {
+        let key =
+            shared::sshd_host_key::load_or_generate_host_key(&key_path).with_context(|| {
+                format!(
+                    "Failed to read SQL listener host key at {}",
+                    key_path.display()
+                )
+            })?;
+        shared::sshd_host_key::host_key_fingerprint(&key)
+    };
+    // A configured bundle that cannot be read stops the boot: it is
+    // the operator's statement of what the SQL servers are trusted by.
+    if !cfg.ca_cert_file.is_empty() {
+        std::fs::File::open(&cfg.ca_cert_file).with_context(|| {
+            format!(
+                "Failed to open the CA bundle {} (ssh.database.ca_cert_file)",
+                cfg.ca_cert_file
+            )
+        })?;
+    }
+
+    // Best effort: a host name that does not resolve at boot leaves the
+    // guard with the bind address alone.
+    let advertised: Vec<std::net::IpAddr> = (cfg.advertised_host.as_str(), 0u16)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .unwrap_or_else(|e| {
+            warn!(
+                advertised_host = %cfg.advertised_host,
+                error = %e,
+                "ssh.database.advertised_host does not resolve at boot; \
+                 the broker guard covers the bind address only"
+            );
+            Vec::new()
+        });
+
+    let listener_fd = socket.as_raw_fd();
+    // The child inherits the descriptor across execv.
+    std::mem::forget(socket);
+    let host_key_fd = std::os::fd::IntoRawFd::into_raw_fd(key_owned_fd);
+    Ok((
+        DbListenerRuntime {
+            listener_fd,
+            host_key_fd,
+            fingerprint,
+            ca_cert_file: cfg.ca_cert_file.clone(),
+        },
+        DbBrokerGuard {
+            listener: SftpListenerGuard::new(db_addr, &advertised),
+            allow_loopback_targets: cfg.allow_loopback_targets,
+        },
+    ))
 }
 
 /// What the supervisor prepared for the SFTP listener, once, at boot.
@@ -834,6 +1068,9 @@ fn run_supervisor() -> Result<()> {
         // the leaf exits 1 at boot ("recording FD lease required") and
         // the later heartbeat failure linked-restarts web.
         Service::ProxyMcp,
+        // Brokered TCP to the SQL server or to its SSH gateway, and
+        // the lease of the journal of each SQL connection.
+        Service::ProxyDb,
         Service::Audit,
         Service::Web,
         // vauban-auth receives a brokered TCP socket for the LDAPS bind path:
@@ -1010,6 +1247,27 @@ fn run_supervisor() -> Result<()> {
         info!("ssh.sftp.enabled = false, skipping SFTP listener pre-bind and host key pre-load");
     }
 
+    // SQL listener of vauban-proxy-db (`[ssh.database]`), the same
+    // hand-off. Nothing is bound, no key is created and the proxy is
+    // not started when the listener is disabled.
+    if config.ssh.database.enabled {
+        let (db_runtime, db_guard) = prepare_db_listener(&config.ssh.database)?;
+        info!(
+            database_bind_addr = %config.ssh.database.bind_addr,
+            database_host_key_fingerprint = %db_runtime.fingerprint,
+            "Pre-bound SQL listening socket (non-blocking) and pre-loaded its host key; \
+             the descriptors are inherited by vauban-proxy-db only"
+        );
+        if DB_LISTENER.set(db_runtime).is_err() || DB_BROKER_GUARD.set(db_guard).is_err() {
+            anyhow::bail!("SQL listener prepared twice");
+        }
+    } else {
+        info!(
+            "ssh.database.enabled = false, skipping SQL listener pre-bind, host key pre-load \
+             and proxy_db spawn"
+        );
+    }
+
     // Auto-provision the audit WORM signing key on first boot (idempotent), so
     // every environment gets a signed tamper-evident log without a manual step.
     // MUST run before the startup loop: `audit` is the first service spawned and
@@ -1035,6 +1293,10 @@ fn run_supervisor() -> Result<()> {
         }
         if service_key == "mailer" && !config.mailer.enabled {
             info!("Skipping mailer spawn: mailer.enabled = false");
+            continue;
+        }
+        if service_key == "proxy_db" && !config.ssh.database.enabled {
+            info!("Skipping proxy_db spawn: ssh.database.enabled = false");
             continue;
         }
 
@@ -1095,6 +1357,7 @@ fn run_supervisor() -> Result<()> {
         // Both are exposed only to vauban-proxy-iacs.
         let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
         push_sftp_inheritable_fds(service_key, &mut inheritable_fds);
+        push_db_inheritable_fds(service_key, &mut inheritable_fds);
         if service_key == "proxy_iacs" {
             if let Some(fd) = iacs_listener_fd {
                 inheritable_fds.push(("VAUBAN_IACS_LISTENER_FD", fd));
@@ -2470,6 +2733,7 @@ fn respawn_service(
             | "proxy_rdp"
             | "proxy_iacs"
             | "proxy_mcp"
+            | "proxy_db"
             | "audit"
             | "web"
             | "auth"
@@ -2497,6 +2761,7 @@ fn respawn_service(
     let svc_env = service_env_with_token(config, &state.service_key);
     let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
     push_sftp_inheritable_fds(&state.service_key, &mut inheritable_fds);
+    push_db_inheritable_fds(&state.service_key, &mut inheritable_fds);
     if state.service_key == "proxy_iacs" {
         if let Some(fd) = iacs_listener_fd {
             inheritable_fds.push(("VAUBAN_IACS_LISTENER_FD", fd));
@@ -2720,6 +2985,7 @@ fn respawn_linked_group(
                     | "proxy_rdp"
                     | "proxy_iacs"
                     | "proxy_mcp"
+                    | "proxy_db"
                     | "audit"
                     | "web"
                     | "auth"
@@ -2747,6 +3013,7 @@ fn respawn_linked_group(
             let svc_env = service_env_with_token(config, service_key);
             let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
             push_sftp_inheritable_fds(service_key, &mut inheritable_fds);
+            push_db_inheritable_fds(service_key, &mut inheritable_fds);
             if service_key == "proxy_iacs" {
                 if let Some(fd) = iacs_listener_fd {
                     inheritable_fds.push(("VAUBAN_IACS_LISTENER_FD", fd));
@@ -3081,6 +3348,7 @@ fn handle_tcp_connect_request(
         Service::ProxyRdp => "proxy_rdp",
         Service::ProxyIacs => "proxy_iacs",
         Service::ProxyMcp => "proxy_mcp",
+        Service::ProxyDb => "proxy_db",
         Service::Mailer => "mailer",
         Service::Auth => "auth",
         _ => {
@@ -3402,6 +3670,19 @@ fn handle_tcp_connect_request(
                     "ssh anti-SSRF: refused target == SFTP self-listener"
                 );
                 return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
+            }
+            if matches!(target_service, Service::ProxyDb) {
+                if db_target_refused(db_broker_guard(), socket_addr.ip(), socket_addr.port()) {
+                    warn!(
+                        session_id = %session_id,
+                        requested_host = %host,
+                        requested_port = port,
+                        target_resolved_ip = %socket_addr.ip(),
+                        "sql anti-SSRF: refused an address of the bastion or its own listener"
+                    );
+                    return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
+                }
+                return crate::tcp_resolve::AddrDecision::Accept;
             }
             if matches!(target_service, Service::ProxyMcp) {
                 if mcp_target_refused(socket_addr.ip(), socket_addr.port(), mcp_guards) {
@@ -4457,6 +4738,9 @@ const TCP_CONNECT_CALLERS: &[(Service, &[&str])] = &[
     (Service::ProxyRdp, &["web"]),
     (Service::ProxyIacs, &["proxy_iacs"]),
     (Service::ProxyMcp, &["web", "proxy_mcp"]),
+    // The SQL proxy alone: vauban-web never holds a token for a SQL
+    // connection, and so never asks for its socket.
+    (Service::ProxyDb, &["proxy_db"]),
 ];
 
 /// Whether `requesting_service_key` may ask for a TCP connection whose
@@ -4968,7 +5252,7 @@ fn drain_and_restart(
 
 /// Frontend services: drained in parallel (no dependencies between them)
 #[allow(dead_code)] // Will be used when graceful shutdown is fully implemented
-const FRONTEND_SERVICES: &[&str] = &["web", "proxy_rdp", "proxy_ssh", "proxy_iacs"];
+const FRONTEND_SERVICES: &[&str] = &["web", "proxy_rdp", "proxy_ssh", "proxy_iacs", "proxy_db"];
 
 /// Backend services: drained sequentially after frontend completes
 /// Order matters: audit must be last to capture all events
@@ -5137,7 +5421,33 @@ mod tests {
 
     #[test]
     fn test_topology_count() {
-        assert_eq!(TOPOLOGY.len(), 23);
+        assert_eq!(TOPOLOGY.len(), 27);
+    }
+
+    /// The SQL proxy has four pipes: one from vauban-web, three of its
+    /// own to the services it asks. None to a neighbouring proxy, none
+    /// to vauban-auth, and no data pipe: SQL bytes go from the
+    /// listener to the target, not through the mesh.
+    #[test]
+    fn test_topology_proxy_db_connections() {
+        let from: Vec<Service> = TOPOLOGY
+            .iter()
+            .filter(|conn| conn.from == Service::ProxyDb)
+            .map(|conn| conn.to)
+            .collect();
+        assert_eq!(from, [Service::Access, Service::Vault, Service::Audit]);
+        let to: Vec<Service> = TOPOLOGY
+            .iter()
+            .filter(|conn| conn.to == Service::ProxyDb)
+            .map(|conn| conn.from)
+            .collect();
+        assert_eq!(to, [Service::Web]);
+        assert!(
+            TOPOLOGY
+                .iter()
+                .filter(|c| c.from == Service::ProxyDb || c.to == Service::ProxyDb)
+                .all(|c| c.kind == PipeKind::Control)
+        );
     }
 
     #[test]
@@ -5400,8 +5710,8 @@ mod tests {
             .collect();
 
         // Web connects to: Auth, Access, Audit, ProxySsh, ProxyRdp,
-        // ProxyIacs, ProxyMcp (control + data), Vault
-        assert_eq!(web_connections.len(), 9);
+        // ProxyIacs, ProxyMcp (control + data), ProxyDb, Vault
+        assert_eq!(web_connections.len(), 10);
     }
 
     #[test]
@@ -7410,6 +7720,7 @@ mod tests {
             "proxy_rdp",
             "proxy_iacs",
             "proxy_mcp",
+            "proxy_db",
             "supervisor",
             "",
         ];
@@ -7418,6 +7729,7 @@ mod tests {
             (Service::ProxyRdp, &["web"]),
             (Service::ProxyIacs, &["proxy_iacs"]),
             (Service::ProxyMcp, &["web", "proxy_mcp"]),
+            (Service::ProxyDb, &["proxy_db"]),
         ];
         for (target, callers) in allowed {
             for service in SERVICES {
@@ -7457,6 +7769,14 @@ mod tests {
             ("proxy_ssh", Service::ProxyIacs, "iacs_tunnel"),
             ("web", Service::ProxyIacs, "iacs_tunnel"),
             ("access", Service::ProxySsh, "ssh"),
+            // A token for a SQL connection is presented by the SQL
+            // proxy and by nothing else, vauban-web included.
+            ("web", Service::ProxyDb, "postgres"),
+            ("proxy_ssh", Service::ProxyDb, "postgres"),
+            ("proxy_mcp", Service::ProxyDb, "mysql"),
+            // And the SQL proxy presents no token of a neighbour.
+            ("proxy_db", Service::ProxySsh, "ssh"),
+            ("proxy_db", Service::ProxyMcp, "mcp"),
         ] {
             let session = format!("sess-cross-{intruder}-{}", target.as_token_discriminant());
             let replies = dispatch_as(
@@ -7519,6 +7839,7 @@ mod tests {
             ("proxy_ssh", Service::ProxySsh, "sftp"),
             ("proxy_iacs", Service::ProxyIacs, "iacs_tunnel"),
             ("proxy_mcp", Service::ProxyMcp, "mcp"),
+            ("proxy_db", Service::ProxyDb, "postgres"),
         ] {
             let session = format!("sess-forged-{proxy}");
             let forged = SessionToken::mint(
@@ -8126,7 +8447,8 @@ mod tests {
     #[test]
     fn test_drain_order_frontend_services() {
         // Verify frontend services list for drain order
-        assert_eq!(FRONTEND_SERVICES.len(), 4);
+        assert_eq!(FRONTEND_SERVICES.len(), 5);
+        assert!(FRONTEND_SERVICES.contains(&"proxy_db"));
         assert!(FRONTEND_SERVICES.contains(&"web"));
         assert!(FRONTEND_SERVICES.contains(&"proxy_rdp"));
         assert!(FRONTEND_SERVICES.contains(&"proxy_ssh"));
@@ -8169,7 +8491,7 @@ mod tests {
         assert_eq!(BACKEND_SERVICES.last(), Some(&"audit"));
 
         // Web is the last frontend to start and drains with FRONTEND_SERVICES
-        assert_eq!(startup_order[8], "web");
+        assert_eq!(startup_order[9], "web");
         assert!(FRONTEND_SERVICES.contains(&"web"));
 
         // Mailer starts after web; drains as a backend leaf before audit
@@ -8403,6 +8725,154 @@ mod tests {
     #[test]
     fn test_web_needs_fd_passing() {
         assert!(matches!("web", "proxy_ssh" | "proxy_rdp" | "audit" | "web"));
+    }
+
+    /// The same three paths for the SQL proxy: the boot loop and both
+    /// respawn lists. Without the socket the proxy receives neither a
+    /// brokered TCP socket nor the lease of a journal.
+    #[test]
+    fn test_proxy_db_fd_passing_socket_on_the_three_paths() {
+        let source = supervisor_prod_source();
+        let marker = source
+            .find("Created FD passing socketpair")
+            .expect("boot FD-passing loop");
+        let list_start = source[..marker]
+            .rfind("for proxy_service in [")
+            .expect("boot FD-passing list");
+        assert!(
+            source[list_start..marker].contains("Service::ProxyDb"),
+            "boot must create an FD-passing socketpair for ProxyDb"
+        );
+        let mut rest = source;
+        let mut found = 0;
+        while let Some(idx) = rest.find("let needs_fd_passing = matches!(") {
+            let block_end = rest[idx..]
+                .find(");")
+                .expect("needs_fd_passing match must close");
+            assert!(
+                rest[idx..idx + block_end].contains("\"proxy_db\""),
+                "respawn needs_fd_passing must include proxy_db"
+            );
+            found += 1;
+            rest = &rest[idx + block_end + 2..];
+        }
+        assert_eq!(found, 2);
+        // The inherited descriptors are pushed at the same three
+        // places as those of the SFTP listener.
+        assert_eq!(
+            source.matches("push_db_inheritable_fds(").count(),
+            source.matches("push_sftp_inheritable_fds(").count()
+        );
+        assert_eq!(source.matches("push_db_inheritable_fds(").count(), 4);
+    }
+
+    /// The SQL listener hands its descriptors to `proxy_db` and to no
+    /// other service, and nothing when the listener is disabled.
+    #[test]
+    fn db_descriptors_go_to_the_sql_proxy_only() {
+        let source = supervisor_prod_source();
+        let start = source.find("fn push_db_inheritable_fds(").unwrap();
+        let body = &source[start..start + 400];
+        assert!(body.contains("if service_key != \"proxy_db\""));
+        assert!(body.contains("DB_LISTENER.get()"));
+        // In this test process the listener was never prepared: no
+        // service gets anything, the SQL proxy included.
+        for service in ["proxy_db", "proxy_ssh", "web", "access", "audit"] {
+            let mut fds: Vec<(&str, i32)> = Vec::new();
+            push_db_inheritable_fds(service, &mut fds);
+            assert!(fds.is_empty(), "{service}");
+        }
+    }
+
+    /// The broker refuses, for a SQL connection, the SQL listener
+    /// itself and every address of the bastion.
+    #[test]
+    fn attack_sql_target_on_the_bastion_is_rejected() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let guard = |bind: &str, advertised: &[&str], allow_loopback_targets| DbBrokerGuard {
+            listener: SftpListenerGuard::new(
+                bind.parse::<SocketAddr>().unwrap(),
+                &advertised.iter().map(|a| ip(a)).collect::<Vec<_>>(),
+            ),
+            allow_loopback_targets,
+        };
+
+        // Without a guard the listener is off: nothing is served.
+        assert!(db_target_refused(None, ip("198.51.100.20"), 5432));
+
+        let prod = guard("0.0.0.0:2223", &["203.0.113.5"], false);
+        // A SQL server, an SSH gateway: accepted.
+        assert!(!db_target_refused(Some(&prod), ip("198.51.100.20"), 5432));
+        assert!(!db_target_refused(Some(&prod), ip("198.51.100.21"), 22));
+        // Another service of the host the listener is advertised on,
+        // on another port: not the listener, and not a local address.
+        assert!(!db_target_refused(Some(&prod), ip("203.0.113.5"), 5432));
+        // The listener itself, by its advertised address.
+        assert!(db_target_refused(Some(&prod), ip("203.0.113.5"), 2223));
+        // Every address of the bastion, on any port.
+        for local in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 10, 1)),
+            ip("fe80::1"),
+            // The mapped form of the loopback is the loopback.
+            ip("::ffff:127.0.0.1"),
+        ] {
+            for port in [22, 2223, 3306, 5432] {
+                assert!(
+                    db_target_refused(Some(&prod), local, port),
+                    "{local}:{port}"
+                );
+            }
+        }
+
+        // Development: the loopback is admitted, and only it. The
+        // listener stays refused, and so do the other local forms.
+        let dev = guard("127.0.0.1:2223", &["127.0.0.1"], true);
+        assert!(!db_target_refused(Some(&dev), ip("127.0.0.1"), 5432));
+        assert!(!db_target_refused(Some(&dev), ip("::1"), 3306));
+        assert!(db_target_refused(Some(&dev), ip("127.0.0.1"), 2223));
+        assert!(db_target_refused(Some(&dev), ip("0.0.0.0"), 5432));
+        assert!(db_target_refused(
+            Some(&dev),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 10, 1)),
+            5432
+        ));
+    }
+
+    /// The broker applies the guard to a SQL target before it
+    /// connects, and a SQL token is single-use like an SSH one.
+    #[test]
+    fn broker_guards_a_sql_target_and_keeps_its_token_single_use() {
+        let source = supervisor_prod_source();
+        let handler = source
+            .split("fn handle_tcp_connect_request(")
+            .nth(1)
+            .expect("handler");
+        let guard = handler
+            .find("db_target_refused(db_broker_guard(), socket_addr.ip(), socket_addr.port())")
+            .expect("the SQL guard is applied per resolved address");
+        let arm = &handler[..guard];
+        assert!(
+            arm.rfind("matches!(target_service, Service::ProxyDb)")
+                .is_some(),
+            "the guard is under the SQL target"
+        );
+        // Only IACS and MCP present one token several times.
+        assert!(
+            handler
+                .contains("if !matches!(target_service, Service::ProxyIacs | Service::ProxyMcp)")
+        );
+        assert_eq!(
+            shared::session_token::token_ttl_for(Service::ProxyDb),
+            shared::session_token::TOKEN_TTL_SECONDS
+        );
+        // The verifying key goes to the SQL proxy; the issuer key does
+        // not.
+        assert!(service_verifies_session_tokens("proxy_db"));
     }
 
     /// Boot must hand ProxyMcp an FD-passing socket, same as respawn.

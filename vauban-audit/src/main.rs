@@ -324,6 +324,29 @@ fn run_service() -> Result<()> {
         None
     };
 
+    // The SQL proxy sends WORM events here. Its journal bytes go to a
+    // file the supervisor leases, not through this pipe.
+    let proxy_db_fds: Option<(RawFd, RawFd)> = if recording_enabled {
+        let r: Option<RawFd> = std::env::var("VAUBAN_PROXY_DB_IPC_READ")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        let w: Option<RawFd> = std::env::var("VAUBAN_PROXY_DB_IPC_WRITE")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        match (r, w) {
+            (Some(r), Some(w)) => {
+                info!("Proxy-DB IPC channel available for WORM events");
+                Some((r, w))
+            }
+            _ => {
+                debug!("VAUBAN_PROXY_DB_IPC_READ/WRITE not set (SQL WORM events disabled)");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let proxy_iacs_fds: Option<(RawFd, RawFd)> = if recording_enabled {
         let r: Option<RawFd> = std::env::var("VAUBAN_PROXY_IACS_IPC_READ")
             .ok()
@@ -401,6 +424,8 @@ fn run_service() -> Result<()> {
         std::env::remove_var("VAUBAN_PROXY_IACS_IPC_WRITE");
         std::env::remove_var("VAUBAN_PROXY_MCP_IPC_READ");
         std::env::remove_var("VAUBAN_PROXY_MCP_IPC_WRITE");
+        std::env::remove_var("VAUBAN_PROXY_DB_IPC_READ");
+        std::env::remove_var("VAUBAN_PROXY_DB_IPC_WRITE");
         std::env::remove_var("VAUBAN_WEB_IPC_READ");
         std::env::remove_var("VAUBAN_WEB_IPC_WRITE");
         std::env::remove_var("VAUBAN_VAULT_IPC_READ");
@@ -414,6 +439,7 @@ fn run_service() -> Result<()> {
     let proxy_ssh_channel = proxy_ssh_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
     let proxy_iacs_channel = proxy_iacs_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
     let proxy_mcp_channel = proxy_mcp_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
+    let proxy_db_channel = proxy_db_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
     let web_channel = web_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
     let vault_channel = vault_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
 
@@ -433,6 +459,10 @@ fn run_service() -> Result<()> {
         ipc_fds.push(w);
     }
     if let Some((r, w)) = proxy_mcp_fds {
+        ipc_fds.push(r);
+        ipc_fds.push(w);
+    }
+    if let Some((r, w)) = proxy_db_fds {
         ipc_fds.push(r);
         ipc_fds.push(w);
     }
@@ -517,6 +547,7 @@ fn run_service() -> Result<()> {
             proxy_ssh_channel: proxy_ssh_channel.as_ref(),
             proxy_iacs_channel: proxy_iacs_channel.as_ref(),
             proxy_mcp_channel: proxy_mcp_channel.as_ref(),
+            proxy_db_channel: proxy_db_channel.as_ref(),
             web_channel: web_channel.as_ref(),
             state: &mut state,
             recording_mgr: &mut recording_mgr,
@@ -535,6 +566,7 @@ struct MainLoopContext<'a> {
     proxy_ssh_channel: Option<&'a IpcChannel>,
     proxy_iacs_channel: Option<&'a IpcChannel>,
     proxy_mcp_channel: Option<&'a IpcChannel>,
+    proxy_db_channel: Option<&'a IpcChannel>,
     web_channel: Option<&'a IpcChannel>,
     state: &'a mut ServiceState,
     recording_mgr: &'a mut Option<RecordingManager>,
@@ -586,6 +618,7 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
         proxy_ssh_channel,
         proxy_iacs_channel,
         proxy_mcp_channel,
+        proxy_db_channel,
         web_channel,
         state,
         recording_mgr,
@@ -628,6 +661,13 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
 
     let mcp_poll_idx = if let Some(mcp_ch) = proxy_mcp_channel {
         poll_fds.push(mcp_ch.read_fd());
+        Some(poll_fds.len() - 1)
+    } else {
+        None
+    };
+
+    let db_poll_idx = if let Some(db_ch) = proxy_db_channel {
+        poll_fds.push(db_ch.read_fd());
         Some(poll_fds.len() - 1)
     } else {
         None
@@ -901,6 +941,36 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
                 }
                 Err(e) => {
                     debug!(error = %e, "Proxy-MCP IPC receive error");
+                }
+            }
+        }
+
+        // Proxy-DB channel: WORM AuditEvent only, as for MCP. The
+        // producer label is the channel's, never a field of the event.
+        if let Some(idx) = db_poll_idx
+            && ready.contains(&idx)
+        {
+            #[allow(clippy::unwrap_used)]
+            let db_ch = proxy_db_channel.unwrap();
+            match db_ch.recv() {
+                Ok(msg) => {
+                    let result = if matches!(msg, Message::AuditEvent { .. }) {
+                        route_audit_event(db_ch, channel, fd_passing_socket, state, msg, "proxy_db")
+                    } else {
+                        warn!("unexpected message on Proxy-DB audit channel");
+                        state.requests_failed += 1;
+                        Ok(())
+                    };
+                    if let Err(e) = result {
+                        warn!(error = %e, "Error handling SQL audit event");
+                        state.requests_failed += 1;
+                    }
+                }
+                Err(shared::ipc::IpcError::ConnectionClosed) => {
+                    info!("Proxy-DB IPC connection closed");
+                }
+                Err(e) => {
+                    debug!(error = %e, "Proxy-DB IPC receive error");
                 }
             }
         }
@@ -3216,6 +3286,40 @@ mod tests {
     }
 
     #[test]
+    fn test_db_worm_channel_is_polled() {
+        let source = prod_source();
+        assert!(
+            source.contains("VAUBAN_PROXY_DB_IPC_READ"),
+            "audit must open the ProxyDb -> Audit pipe"
+        );
+        for direction in ["READ", "WRITE"] {
+            assert!(
+                source.contains(&format!("remove_var(\"VAUBAN_PROXY_DB_IPC_{direction}\")")),
+                "SQL IPC env vars must be cleaned up ({direction})"
+            );
+        }
+        assert!(
+            source.contains("Proxy-DB IPC channel available for WORM events"),
+            "SQL WORM channel must be logged when attached"
+        );
+        let poll = source
+            .find("let db_poll_idx")
+            .expect("SQL audit channel must be polled");
+        let arm = &source[poll..];
+        let compact: String = arm.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("route_audit_event(db_ch,"),
+            "SQL AuditEvent must be sealed on the WORM path"
+        );
+        assert!(
+            arm.contains("\"proxy_db\""),
+            "SQL channel must stamp the proxy_db producer"
+        );
+        // Anything else on that pipe is refused, not routed.
+        assert!(arm.contains("unexpected message on Proxy-DB audit channel"));
+    }
+
+    #[test]
     fn handle_audit_event_receives_channel_label() {
         let source = prod_source();
         let start = source
@@ -3230,7 +3334,14 @@ mod tests {
             body.contains("producer: Some(producer.to_string())"),
             "the label must be stored on the WORM record"
         );
-        for label in ["proxy_rdp", "proxy_ssh", "proxy_iacs", "proxy_mcp", "web"] {
+        for label in [
+            "proxy_rdp",
+            "proxy_ssh",
+            "proxy_iacs",
+            "proxy_mcp",
+            "proxy_db",
+            "web",
+        ] {
             assert!(
                 source.contains(&format!("\"{label}\"")),
                 "route_audit_event must pass {label}"

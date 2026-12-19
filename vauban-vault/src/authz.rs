@@ -35,6 +35,9 @@
 //! - `proxy_mcp`: Decrypt{credentials} (read-only). Materialises the MCP
 //!   upstream bearer from the asset `credential_blob` at session open and at
 //!   admin Discover; web never forwards it in clear.
+//! - `proxy_db`: Decrypt{credentials} (read-only). Materialises the
+//!   password of the SQL role of an asset, and the credential of its SSH
+//!   gateway, for the connection it opens; nothing else.
 //! - `audit`: Decrypt{audit} ONLY. The audit service unseals its Ed25519
 //!   signing-key seed at boot from the dedicated `audit` key domain; it can do
 //!   nothing else (no Encrypt, no credentials/mfa, no Mfa* verb).
@@ -66,6 +69,9 @@ pub enum VaultPeer {
     ProxyRdp,
     /// vauban-proxy-mcp: read-only credential decryption (upstream bearer).
     ProxyMcp,
+    /// vauban-proxy-db: read-only credential decryption (SQL role,
+    /// SSH gateway).
+    ProxyDb,
     /// vauban-audit: read-only decryption of the `audit` domain ONLY (unseals
     /// the Ed25519 signing-key seed for the tamper-evident WORM log).
     Audit,
@@ -77,7 +83,7 @@ impl VaultPeer {
     /// Number of `VaultPeer` variants. Kept in lock-step with the enum by
     /// `count_matches_all_variants`; consumed by the drift tests.
     #[allow(dead_code)]
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     /// All variants, for table-driven tests and drift checks.
     #[allow(dead_code)]
@@ -87,6 +93,7 @@ impl VaultPeer {
         VaultPeer::ProxySsh,
         VaultPeer::ProxyRdp,
         VaultPeer::ProxyMcp,
+        VaultPeer::ProxyDb,
         VaultPeer::Audit,
         VaultPeer::Supervisor,
     ];
@@ -96,7 +103,7 @@ impl VaultPeer {
     /// Returns `None` for any unknown label (treated as a hard deny by the
     /// caller). The labels MUST match the `peer_channels` names set in
     /// `main.rs` (`"web"`, `"auth"`, `"proxy_ssh"`, `"proxy_rdp"`,
-    /// `"proxy_mcp"`, `"audit"`).
+    /// `"proxy_mcp"`, `"proxy_db"`, `"audit"`).
     /// `Supervisor` is intentionally NOT reachable from a label: it is only
     /// minted directly for the supervisor control channel.
     #[must_use]
@@ -107,6 +114,7 @@ impl VaultPeer {
             "proxy_ssh" => Some(VaultPeer::ProxySsh),
             "proxy_rdp" => Some(VaultPeer::ProxyRdp),
             "proxy_mcp" => Some(VaultPeer::ProxyMcp),
+            "proxy_db" => Some(VaultPeer::ProxyDb),
             "audit" => Some(VaultPeer::Audit),
             _ => None,
         }
@@ -121,6 +129,7 @@ impl VaultPeer {
             VaultPeer::ProxySsh => "proxy_ssh",
             VaultPeer::ProxyRdp => "proxy_rdp",
             VaultPeer::ProxyMcp => "proxy_mcp",
+            VaultPeer::ProxyDb => "proxy_db",
             VaultPeer::Audit => "audit",
             VaultPeer::Supervisor => "supervisor",
         }
@@ -164,6 +173,7 @@ pub fn is_authorized(peer: VaultPeer, msg: &Message) -> bool {
         (VaultPeer::ProxySsh, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,
         (VaultPeer::ProxyRdp, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,
         (VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,
+        (VaultPeer::ProxyDb, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,
 
         // ---- audit: read-only decryption of the audit signing-key seed ----
         (VaultPeer::Audit, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_AUDIT,
@@ -284,9 +294,10 @@ mod tests {
                 _ => false,
             },
             VaultPeer::Auth => verb == "MfaVerify",
-            VaultPeer::ProxySsh | VaultPeer::ProxyRdp | VaultPeer::ProxyMcp => {
-                verb == "Decrypt" && domain == "credentials"
-            }
+            VaultPeer::ProxySsh
+            | VaultPeer::ProxyRdp
+            | VaultPeer::ProxyMcp
+            | VaultPeer::ProxyDb => verb == "Decrypt" && domain == "credentials",
             VaultPeer::Audit => verb == "Decrypt" && domain == "audit",
             VaultPeer::Supervisor => false,
         }
@@ -357,6 +368,7 @@ mod tests {
             VaultPeer::ProxySsh,
             VaultPeer::ProxyRdp,
             VaultPeer::ProxyMcp,
+            VaultPeer::ProxyDb,
             VaultPeer::Audit,
             VaultPeer::Supervisor,
         ] {
@@ -403,6 +415,7 @@ mod tests {
             VaultPeer::ProxySsh,
             VaultPeer::ProxyRdp,
             VaultPeer::ProxyMcp,
+            VaultPeer::ProxyDb,
         ] {
             assert!(is_authorized(peer, &decrypt("credentials")));
             assert!(!is_authorized(peer, &decrypt("mfa")));
@@ -480,6 +493,7 @@ mod tests {
             VaultPeer::ProxySsh,
             VaultPeer::ProxyRdp,
             VaultPeer::ProxyMcp,
+            VaultPeer::ProxyDb,
             VaultPeer::Supervisor,
         ] {
             assert!(
@@ -487,6 +501,33 @@ mod tests {
                 "peer {peer:?} must not decrypt the audit domain"
             );
         }
+    }
+
+    /// The SQL proxy decrypts the password of the SQL role and the
+    /// credential of the gateway itself, and can do nothing else with
+    /// the vault: no other domain, no encryption, no MFA verb.
+    #[test]
+    fn proxy_db_decrypts_credentials_only() {
+        assert_eq!(
+            VaultPeer::from_channel_label("proxy_db"),
+            Some(VaultPeer::ProxyDb)
+        );
+        assert!(is_authorized(VaultPeer::ProxyDb, &decrypt("credentials")));
+        for domain in ["mfa", "audit", "secrets", "unknown", ""] {
+            assert!(
+                !is_authorized(VaultPeer::ProxyDb, &decrypt(domain)),
+                "{domain}"
+            );
+        }
+        for domain in ["credentials", "mfa", "secrets", "audit"] {
+            assert!(
+                !is_authorized(VaultPeer::ProxyDb, &encrypt(domain)),
+                "{domain}"
+            );
+        }
+        assert!(!is_authorized(VaultPeer::ProxyDb, &mfa_generate()));
+        assert!(!is_authorized(VaultPeer::ProxyDb, &mfa_verify()));
+        assert!(!is_authorized(VaultPeer::ProxyDb, &mfa_get_secret()));
     }
 
     /// The MCP proxy decrypts the upstream bearer itself: without this

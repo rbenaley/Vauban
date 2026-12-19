@@ -866,11 +866,9 @@ pub struct DatabaseListenerConfig {
     #[serde(default)]
     pub ca_cert_file: String,
     /// Development and local tests only: lets a `direct_tls` asset
-    /// target the loopback of the bastion. Parsed and checked in the
-    /// shipped files today; the TCP broker reads it once it serves
-    /// `vauban-proxy-db`, which nothing starts yet.
+    /// target the loopback of the bastion. Read by the TCP broker,
+    /// which refuses every address of the bastion otherwise.
     #[serde(default)]
-    #[allow(dead_code)]
     pub allow_loopback_targets: bool,
 }
 
@@ -1981,6 +1979,12 @@ impl SupervisorConfig {
                     shared::db_mandate::env::TRANSPORT_IDLE_MINUTES.to_string(),
                     self.ssh.database.transport_idle_minutes.to_string(),
                 ));
+                // Whether an operator CA bundle is configured. The
+                // descriptor comes apart; this says it must be there.
+                vars.push((
+                    shared::db_mandate::env::CA_BUNDLE_EXPECTED.to_string(),
+                    (!self.ssh.database.ca_cert_file.is_empty()).to_string(),
+                ));
             }
             "proxy_rdp" => {
                 vars.push((
@@ -2185,6 +2189,7 @@ impl SupervisorConfig {
             "proxy_rdp",  // Depends on access, vault, audit
             "proxy_iacs", // Depends on access, audit (no vault: no target credentials)
             "proxy_mcp",  // Depends on access, vault, audit
+            "proxy_db",   // Depends on access, vault, audit
             "web",        // Depends on auth, access, audit
             "mailer",     // Sealed leaf: outbox drain + SMTP (no TOPOLOGY peers)
         ]
@@ -2576,10 +2581,11 @@ mod tests {
         let config = test_config();
         let order = config.startup_order();
 
-        assert_eq!(order.len(), 10);
+        assert_eq!(order.len(), 11);
         assert_eq!(order[0], "audit");
-        assert_eq!(order[8], "web");
-        assert_eq!(order[9], "mailer");
+        assert_eq!(order[8], "proxy_db");
+        assert_eq!(order[9], "web");
+        assert_eq!(order[10], "mailer");
     }
 
     #[test]
@@ -3744,9 +3750,12 @@ mod tests {
         assert!(on.validate_database_listener().is_ok());
     }
 
-    /// Production: uid and gid 911, and nothing starts the service.
+    /// Production: uid and gid 911. The service has its place in the
+    /// startup order, after what it depends on and before vauban-web,
+    /// which talks to it; the listener switch decides whether it is
+    /// started.
     #[test]
-    fn proxy_db_is_declared_and_not_started() {
+    fn proxy_db_is_declared_and_starts_before_web() {
         let conf = std::fs::read_to_string(test_config_dir().join("vauban.conf")).expect("conf");
         let section = conf
             .split("\n[services.proxy_db]\n")
@@ -3763,10 +3772,15 @@ mod tests {
         ] {
             assert!(section.lines().any(|l| l == line), "{line}");
         }
-        assert!(
-            !test_config().startup_order().contains(&"proxy_db"),
-            "the service is not part of the build yet: nothing starts it"
-        );
+        let config = test_config();
+        let order = config.startup_order();
+        let at = |name: &str| order.iter().position(|s| *s == name).expect(name);
+        for dependency in ["audit", "vault", "access"] {
+            assert!(at(dependency) < at("proxy_db"), "{dependency}");
+        }
+        assert!(at("proxy_db") < at("web"));
+        // Shipped off: the supervisor skips the spawn on this switch.
+        assert!(!config.ssh.database.enabled);
     }
 
     #[test]

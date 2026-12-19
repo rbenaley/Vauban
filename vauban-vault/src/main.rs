@@ -107,6 +107,7 @@ fn run_service() -> Result<()> {
     let proxy_ssh_channel = parse_topology_channel("PROXY_SSH");
     let proxy_rdp_channel = parse_topology_channel("PROXY_RDP");
     let proxy_mcp_channel = parse_topology_channel("PROXY_MCP");
+    let proxy_db_channel = parse_topology_channel("PROXY_DB");
     let audit_channel = parse_topology_channel("AUDIT");
 
     // ── Clear ALL environment variables immediately ──
@@ -120,6 +121,7 @@ fn run_service() -> Result<()> {
             "PROXY_SSH",
             "PROXY_RDP",
             "PROXY_MCP",
+            "PROXY_DB",
             "AUDIT",
         ] {
             std::env::remove_var(format!("VAUBAN_{}_IPC_READ", suffix));
@@ -195,6 +197,11 @@ fn run_service() -> Result<()> {
         all_fds.push(ch.read_fd());
         all_fds.push(ch.write_fd());
         peer_channels.push(("proxy_mcp", ch));
+    }
+    if let Some(ref ch) = proxy_db_channel {
+        all_fds.push(ch.read_fd());
+        all_fds.push(ch.write_fd());
+        peer_channels.push(("proxy_db", ch));
     }
     if let Some(ref ch) = audit_channel {
         all_fds.push(ch.read_fd());
@@ -878,6 +885,25 @@ mod tests {
         assert!(
             source.contains("shutdown_requested"),
             "ServiceState must have a shutdown_requested flag"
+        );
+    }
+
+    #[test]
+    fn test_vault_polls_proxy_db() {
+        let source = prod_source();
+        assert!(
+            source.contains("parse_topology_channel(\"PROXY_DB\")"),
+            "vault must open the ProxyDb -> Vault pipe"
+        );
+        assert!(
+            source.contains("peer_channels.push((\"proxy_db\""),
+            "vault main loop must poll proxy_db"
+        );
+        let clear = source.find("for suffix in [").expect("peer env clear loop");
+        let block = &source[clear..clear + 320];
+        assert!(
+            block.contains("\"PROXY_DB\""),
+            "vault must clear VAUBAN_PROXY_DB_IPC_* with the other peer env vars"
         );
     }
 

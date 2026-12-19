@@ -113,6 +113,11 @@ pub mod env {
     /// To vauban-proxy-db: read-only descriptor on the operator's CA
     /// bundle, when `[ssh.database].ca_cert_file` is set.
     pub const CA_BUNDLE_FD: &str = "VAUBAN_DB_CA_BUNDLE_FD";
+    /// To vauban-proxy-db: `true` when `[ssh.database].ca_cert_file`
+    /// is set. The proxy then requires [`CA_BUNDLE_FD`] and refuses to
+    /// start without it: a bundle that could not be opened is never
+    /// replaced by the public roots.
+    pub const CA_BUNDLE_EXPECTED: &str = "VAUBAN_DB_CA_BUNDLE_EXPECTED";
     /// To vauban-proxy-db: `[ssh.database].max_transports_per_mandate`.
     pub const MAX_TRANSPORTS_PER_MANDATE: &str = "VAUBAN_DB_MAX_TRANSPORTS_PER_MANDATE";
     /// To vauban-proxy-db: `[ssh.database].max_channels_per_transport`.
@@ -1113,6 +1118,7 @@ mod tests {
             env::LISTENER_FD,
             env::HOST_KEY_FD,
             env::CA_BUNDLE_FD,
+            env::CA_BUNDLE_EXPECTED,
             env::MAX_TRANSPORTS_PER_MANDATE,
             env::MAX_CHANNELS_PER_TRANSPORT,
             env::TRANSPORT_IDLE_MINUTES,

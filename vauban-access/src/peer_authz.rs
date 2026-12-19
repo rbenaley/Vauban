@@ -19,6 +19,9 @@
 //! - `proxy_mcp`: `CheckAccessByUuid` + Mission Seal PEP verbs
 //!   (`SealMcpMandate`, `CheckStepAuthorized`, `CommitMcpMandateStep`,
 //!   `RollbackMcpMandateStep`, `ClearMcpMandate`).
+//! - `proxy_db`: `CheckAccessByUuid` + the verbs of the SQL listener
+//!   (`ResolveDbTransport`, `AuthorizeDbChannel`,
+//!   `ListDbMandateAddresses`). It issues and revokes nothing.
 //! - `auth`: nothing.
 //! - unknown label / anything else: nothing.
 
@@ -34,11 +37,14 @@ pub enum AccessPeer {
     ProxyRdp,
     ProxyIacs,
     ProxyMcp,
+    /// The SQL proxy. Appended: the order of the others is what tests
+    /// and logs rely on.
+    ProxyDb,
     Auth,
 }
 
 impl AccessPeer {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     pub const ALL: [AccessPeer; Self::COUNT] = [
         AccessPeer::Supervisor,
@@ -47,6 +53,7 @@ impl AccessPeer {
         AccessPeer::ProxyRdp,
         AccessPeer::ProxyIacs,
         AccessPeer::ProxyMcp,
+        AccessPeer::ProxyDb,
         AccessPeer::Auth,
     ];
 
@@ -60,6 +67,7 @@ impl AccessPeer {
             "proxy_rdp" => Some(AccessPeer::ProxyRdp),
             "proxy_iacs" => Some(AccessPeer::ProxyIacs),
             "proxy_mcp" => Some(AccessPeer::ProxyMcp),
+            "proxy_db" => Some(AccessPeer::ProxyDb),
             "auth" => Some(AccessPeer::Auth),
             _ => None,
         }
@@ -74,6 +82,7 @@ impl AccessPeer {
             AccessPeer::ProxyRdp => "proxy_rdp",
             AccessPeer::ProxyIacs => "proxy_iacs",
             AccessPeer::ProxyMcp => "proxy_mcp",
+            AccessPeer::ProxyDb => "proxy_db",
             AccessPeer::Auth => "auth",
         }
     }
@@ -105,9 +114,6 @@ fn is_sftp_proxy_verb(req: &AccessRequest) -> bool {
 /// the secret a client presented, authorizes each channel and reads
 /// the address list. vauban-web issues and revokes mandates; it never
 /// resolves one and never obtains a destination or a credential.
-///
-/// The SQL proxy is not a peer of vauban-access yet: until it is, no
-/// peer may send these verbs.
 fn is_db_proxy_verb(req: &AccessRequest) -> bool {
     matches!(
         req,
@@ -143,6 +149,10 @@ pub fn is_authorized(peer: AccessPeer, msg: &Message) -> bool {
 
         (AccessPeer::ProxyMcp, Message::AccessRequest { request, .. }) => {
             matches!(request, AccessRequest::CheckAccessByUuid { .. }) || is_mcp_pep_verb(request)
+        }
+
+        (AccessPeer::ProxyDb, Message::AccessRequest { request, .. }) => {
+            matches!(request, AccessRequest::CheckAccessByUuid { .. }) || is_db_proxy_verb(request)
         }
 
         _ => false,
@@ -315,6 +325,7 @@ mod tests {
                     "by_uuid"
                 )
                 | (AccessPeer::ProxyMcp, "by_uuid" | "pep")
+                | (AccessPeer::ProxyDb, "by_uuid")
         )
     }
 
@@ -455,13 +466,14 @@ mod tests {
         req(AccessRequest::ListSftpMandateAddresses)
     }
 
-    const ALL_PEERS: [AccessPeer; 7] = [
+    const ALL_PEERS: [AccessPeer; 8] = [
         AccessPeer::Supervisor,
         AccessPeer::Web,
         AccessPeer::ProxySsh,
         AccessPeer::ProxyRdp,
         AccessPeer::ProxyIacs,
         AccessPeer::ProxyMcp,
+        AccessPeer::ProxyDb,
         AccessPeer::Auth,
     ];
 
@@ -500,10 +512,11 @@ mod tests {
         req(AccessRequest::ListDbMandateAddresses)
     }
 
-    /// Web issues and revokes. The verbs of the SQL proxy have no
-    /// authorized peer until that proxy is one.
+    /// Exactly one peer per verb: web issues and revokes, the SQL
+    /// proxy resolves, authorizes and lists. Every other couple is
+    /// refused.
     #[test]
-    fn db_verbs_are_for_web_or_for_no_one_yet() {
+    fn db_verbs_have_exactly_one_authorized_peer_each() {
         for peer in ALL_PEERS {
             for (msg, name) in [
                 (db_issue(), "IssueDbMandate"),
@@ -521,8 +534,39 @@ mod tests {
                 (db_channel(), "AuthorizeDbChannel"),
                 (db_list(), "ListDbMandateAddresses"),
             ] {
-                assert!(!is_authorized(peer, &msg), "{name} from {}", peer.as_str());
+                assert_eq!(
+                    is_authorized(peer, &msg),
+                    peer == AccessPeer::ProxyDb,
+                    "{name} from {}",
+                    peer.as_str()
+                );
             }
+        }
+    }
+
+    /// The SQL proxy has the verbs of its listener and the recheck,
+    /// and nothing of anyone else: it issues and revokes no mandate,
+    /// mints no token by the web verbs, resolves no SFTP secret, seals
+    /// no MCP mandate and edits no rule.
+    #[test]
+    fn attack_sql_proxy_cannot_use_the_verbs_of_another_peer() {
+        let peer = AccessPeer::ProxyDb;
+        assert!(is_authorized(peer, &by_uuid()));
+        for msg in [
+            db_issue(),
+            db_revoke(),
+            sftp_issue(),
+            sftp_resolve(),
+            sftp_revoke(),
+            sftp_list(),
+            issue(),
+            diag(),
+            list_rules(),
+            prune_rule_tools(),
+            rbac(),
+            ping(),
+        ] {
+            assert!(!is_authorized(peer, &msg), "{}", verb_name(&msg));
         }
     }
 
