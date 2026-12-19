@@ -959,11 +959,12 @@ impl GatewayState {
     /// A refusal recorded for the visit: a policy refusal counts, and the
     /// one past the limit ends the visit (`refusal_flood`, once; later
     /// requests read the closing sentence). A refusal Vauban, the server
-    /// or the visit's state causes never counts. Counted whether or not
-    /// its line was recorded: the refusal happened.
+    /// or the visit's state causes never counts, nor does a perimeter
+    /// drift: its own sanction follows, and needs the visit live on web.
+    /// Counted whether or not its line was recorded: the refusal happened.
     fn count_refusal(&self, session_id: &str, decision: &str, reason: &str) {
         match refusal_flood::classify(decision, reason) {
-            refusal_flood::Class::NotPolicy => return,
+            refusal_flood::Class::NotPolicy | refusal_flood::Class::PerimeterDrift => return,
             refusal_flood::Class::Policy => {}
             refusal_flood::Class::Unlisted => {
                 error!(

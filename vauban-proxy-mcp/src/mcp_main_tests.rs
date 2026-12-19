@@ -524,6 +524,96 @@ async fn a_spent_missions_ticket_used_again_is_a_drift() {
     assert!(drift);
 }
 
+/// A hundred policy refusals: the visit is one refusal short of the flood.
+async fn hundred_policy_refusals(e: &E2e) {
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .unwrap()
+        .envelope_max = 10_000;
+    for i in 0..crate::refusal_flood::REFUSAL_FLOOD_MAX {
+        let (_, out) = e.call("not_granted_tool", json!({ "i": i })).await;
+        assert_eq!(out["error"]["message"], "tool_not_allowed", "{out}");
+    }
+    let g = e.state.lock_inner();
+    let sess = &g.sessions[&e.sid];
+    assert!(!sess.terminated);
+    assert_eq!(
+        sess.policy_refusals.len(),
+        crate::refusal_flood::REFUSAL_FLOOD_MAX
+    );
+}
+
+/// A perimeter drift right after a hundred policy refusals, through each
+/// way a drift is found (access's check, the proxy's own check, a spent
+/// plan ticket): web gets the drift notice alone, while the visit is
+/// still live for it, so web applies the drift sanction (group, key,
+/// decision). The flood never ends the visit first: a drift has its own,
+/// stronger sanction and never counts towards the flood.
+#[tokio::test]
+async fn a_perimeter_drift_after_a_hundred_refusals_is_never_a_refusal_flood() {
+    let mut spent = seal_ok_mission("s-spent-flood");
+    for s in &mut spent.steps {
+        s.consumed = true;
+    }
+    let cases = [
+        (
+            "access",
+            access_mission(AccessResponse::McpCheckStepDenied {
+                reason: "step_not_in_contract".into(),
+            })
+            .await,
+        ),
+        ("proxy", local_mission().await),
+        ("ticket", approved_ticket(spent).await),
+    ];
+    for (case, mut e) in cases {
+        hundred_policy_refusals(&e).await;
+        let out = if case == "ticket" {
+            call_with_ticket(&e).await
+        } else {
+            e.call("echo", json!({"msg": "outside the mission"}))
+                .await
+                .1
+        };
+        assert_eq!(
+            out["error"]["code"],
+            mandate::ERR_MANDATE_STEP_DENIED,
+            "{case}: {out}"
+        );
+        assert!(
+            mandate::is_perimeter_drift(out["error"]["data"]["reason"].as_str().unwrap()),
+            "{case}: {out}"
+        );
+        let mut notices = Vec::new();
+        while let Ok(m) = e.web_rx.try_recv() {
+            match m {
+                Message::McpMandateDriftNotify { .. } => notices.push("drift".to_string()),
+                Message::McpSessionStateNotify { reason, .. } => notices.push(reason),
+                _ => {}
+            }
+        }
+        assert_eq!(notices, ["drift"], "{case}: the drift alone reaches web");
+        let (terminated, close) = {
+            let g = e.state.lock_inner();
+            let sess = &g.sessions[&e.sid];
+            (sess.terminated, sess.close_message.clone())
+        };
+        assert!(terminated, "{case}");
+        assert_ne!(
+            close.as_deref(),
+            Some(crate::refusal_flood::REFUSAL_FLOOD_SENTENCE),
+            "{case}"
+        );
+        let end = crate::test_support::wait_for("session_end", || {
+            e.jsonl().into_iter().find(|v| v["event"] == "session_end")
+        })
+        .await;
+        assert_eq!(end["reason"], "mandate_drift", "{case}");
+    }
+}
+
 /// Battle: the call waits on the record of an expired pending (the one
 /// `.await` between the mission check and the ticket lookup); meanwhile
 /// a step of a new mission is put in flight and the plan approved. The
