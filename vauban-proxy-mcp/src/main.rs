@@ -51,6 +51,7 @@ mod mandate;
 mod mcp_recording;
 mod protocol_version;
 mod refusal_flood;
+mod relay_busy;
 mod relay_recheck;
 mod request_body;
 mod rpc_codes;
@@ -342,6 +343,8 @@ struct GatewayState {
     compare_gate: Arc<tokio::sync::Semaphore>,
     /// How long one comparison may read (tests shorten it).
     compare_deadline: Duration,
+    /// Requests of each visit in flight ([`relay_busy::MAX_INFLIGHT_PER_VISIT`]).
+    visit_slots: Arc<relay_busy::VisitSlots>,
 }
 
 /// Leaf seal policy from `VAUBAN_MCP_REQUIRE_SEAL`. Only an explicit
@@ -404,6 +407,7 @@ impl GatewayState {
                 server_compare::COMPARE_CONCURRENCY,
             )),
             compare_deadline: server_compare::COMPARE_DEADLINE,
+            visit_slots: Arc::default(),
         }
     }
 
@@ -2704,6 +2708,46 @@ async fn refuse_unknown_key(
     .await
 }
 
+/// A request of a visit already holding
+/// [`relay_busy::MAX_INFLIGHT_PER_VISIT`] in flight: recorded as a
+/// throttle (a `tools/call` as a refused call, any other method as a
+/// refused request), then answered 503 `relay_busy`, to retry.
+async fn refuse_busy_visit(
+    state: &GatewayState,
+    sess: &Session,
+    method: &str,
+    params: &Value,
+    req_id: Value,
+) -> Response {
+    warn!(session_id = %sess.session_id, method, "request refused: too many in flight");
+    let recorded = if method == "tools/call" {
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let args = params.get("arguments").map(mandate::strip_vauban_args);
+        state
+            .record_tool_call(
+                &sess.session_id,
+                sess.user_id.as_deref(),
+                name,
+                "throttle",
+                relay_busy::RELAY_BUSY,
+                args.as_ref(),
+                None,
+            )
+            .await
+    } else {
+        record_method_refusal(state, sess, method, "throttle", relay_busy::RELAY_BUSY).await
+    };
+    if let Err(e) = recorded {
+        return jsonl_sync_failed(req_id, e);
+    }
+    (
+        StatusCode::from_u16(relay_busy::RELAY_BUSY_STATUS)
+            .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+        Json(relay_busy::body(req_id, relay_busy::VISIT_BUSY_SENTENCE)),
+    )
+        .into_response()
+}
+
 /// A request refused before it is relayed, with `refusal`: recorded (a
 /// `tools/call` as a refused call, any other method as a refused
 /// request) under the refusal's message as reason, then answered.
@@ -2793,6 +2837,12 @@ async fn handle_mcp(
         return refuse_request(&state, &sess, &method, &params, req_id, status, refusal).await;
     }
     let req_id = body.get("id").cloned().unwrap_or(Value::Null);
+    // One visit holds a bounded share of the relay: past it the request is
+    // answered busy at once, recorded, and never counted as a policy
+    // refusal. The slot is given back when the request ends.
+    let Some(_slot) = state.visit_slots.take(&sess.session_id) else {
+        return refuse_busy_visit(&state, &sess, &method, &params, req_id).await;
+    };
 
     // Refused before any gate reads the request, and recorded like any
     // other refusal.

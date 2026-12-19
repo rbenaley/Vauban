@@ -84,8 +84,10 @@ pub(crate) const POLICY_REASONS: [&str; 16] = [
 /// that did not answer or erred (`vault_unavailable`, `vault_error`: they
 /// refuse an open, before any visit counts, and are listed so no later
 /// use can count them; a seal the vault refuses, a forgery by the web
-/// tier, is no agent's refusal and is in neither list).
-pub(crate) const NOT_POLICY_REASONS: [&str; 21] = [
+/// tier, is no agent's refusal and is in neither list), a request past
+/// its visit's share of the relay (`relay_busy`, to retry once one in
+/// flight is answered).
+pub(crate) const NOT_POLICY_REASONS: [&str; 22] = [
     "pdp_unavailable",
     "step_inflight",
     "server_unverifiable",
@@ -107,6 +109,7 @@ pub(crate) const NOT_POLICY_REASONS: [&str; 21] = [
     "tool_approval_required",
     "vault_unavailable",
     "vault_error",
+    "relay_busy",
 ];
 
 /// Where one recorded refusal stands.
@@ -193,6 +196,8 @@ mod tests {
             ("deny", "session_terminated", Class::NotPolicy),
             ("deny", "vault_unavailable", Class::NotPolicy),
             ("deny", "vault_error", Class::NotPolicy),
+            ("deny", "relay_busy", Class::NotPolicy),
+            ("throttle", "relay_busy", Class::NotPolicy),
             ("deny", REFUSAL_FLOOD_SENTENCE, Class::NotPolicy),
             ("throttle", "rate_limited", Class::NotPolicy),
             ("suspended", "session_suspended", Class::NotPolicy),
@@ -242,6 +247,7 @@ mod tests {
             include_str!("request_body.rs"),
             include_str!("tool_constraints.rs"),
             include_str!("vault.rs"),
+            include_str!("relay_busy.rs"),
             include_str!("../../shared/src/mcp_mandate.rs"),
             include_str!("../../shared/src/access_guard.rs"),
         ]
@@ -404,10 +410,13 @@ mod tests {
         let relay = production(include_str!("relay_recheck.rs"), "#[cfg(test)]");
         let src = format!("{main}{relay}");
         // A constant passed by name reads as its value.
-        let consts = [(
-            "REFUSED_WHILE_WAITING",
-            crate::relay_recheck::REFUSED_WHILE_WAITING,
-        )];
+        let consts = [
+            (
+                "REFUSED_WHILE_WAITING",
+                crate::relay_recheck::REFUSED_WHILE_WAITING,
+            ),
+            ("relay_busy::RELAY_BUSY", crate::relay_busy::RELAY_BUSY),
+        ];
         let lit = |a: &str| {
             a.strip_prefix('"')
                 .and_then(|a| a.strip_suffix('"'))

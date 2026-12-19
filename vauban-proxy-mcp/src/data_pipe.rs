@@ -648,9 +648,27 @@ pub async fn data_ipc_loop(
             }
             Ok(msg) => match assembler.push(&msg) {
                 Ok(Some(relay)) => {
-                    let permit = permits.clone().acquire_owned().await;
-                    let Ok(permit) = permit else {
-                        return ExitCode::from(EXIT_CODE_RESPAWN as u8);
+                    // The loop never waits for a slot: it also carries the
+                    // tunnels and every other relay. Past the cap a relay is
+                    // answered busy at once (the semaphore is never closed).
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        warn!(
+                            relay_id = relay.relay_id,
+                            "MCP relay refused: every slot busy"
+                        );
+                        let busy = crate::relay_busy::body(
+                            serde_json::Value::Null,
+                            crate::relay_busy::RELAY_BUSY_SENTENCE,
+                        );
+                        send_response(
+                            &tx,
+                            relay.relay_id,
+                            crate::relay_busy::RELAY_BUSY_STATUS,
+                            "application/json".into(),
+                            None,
+                            busy.to_string().as_bytes(),
+                        );
+                        continue;
                     };
                     let router = router.clone();
                     let tx = tx.clone();
@@ -732,14 +750,33 @@ async fn serve_one(
     } else {
         status.as_u16()
     };
+    send_response(
+        &tx,
+        relay_id,
+        http_status,
+        content_type,
+        mcp_session_id,
+        &body,
+    );
+}
+
+/// Send one relay's answer to web: its head, then its body in chunks.
+fn send_response(
+    tx: &PipeTx,
+    relay_id: u64,
+    status: u16,
+    content_type: String,
+    mcp_session_id: Option<String>,
+    body: &[u8],
+) {
     let _ = tx.send(Message::McpRelayResponse {
         relay_id,
-        status: http_status,
+        status,
         content_type,
         mcp_session_id,
         body_len: body.len() as u32,
     });
-    let chunks = chunk_bytes(&body);
+    let chunks = chunk_bytes(body);
     let last_index = chunks.len().saturating_sub(1);
     for (seq, data) in chunks.into_iter().enumerate() {
         let _ = tx.send(Message::McpRelayBody {
@@ -1433,6 +1470,100 @@ mod tests {
             matches!(&got[2], Message::McpRelayAbort { relay_id: 2, reason } if reason == "timeout"),
             "{got:?}"
         );
+    }
+
+    /// Battle (M3): every relay slot is held by a request that does not
+    /// end. The next relay is answered busy at once (the loop never waits
+    /// for a slot, it also carries the tunnels and every other relay), the
+    /// one after it too, and the held relays still end.
+    #[tokio::test]
+    async fn battle_full_relay_slots_answer_busy_without_stalling_the_loop() {
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let mut release = release_rx.clone();
+                async move {
+                    let _ = release.wait_for(|r| *r).await;
+                    body
+                }
+            }),
+        );
+        let config = DataLoopConfig {
+            max_inflight: 2,
+            relay_timeout: Duration::from_secs(30),
+            ..small_config()
+        };
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        tokio::spawn(data_ipc_loop(leaf, router, config, rx));
+        // The loop reads in order: the first two take both slots (their
+        // router waits) before the third is read.
+        for id in 1..=3u64 {
+            peer.send(&request(id, "Bearer vbw_relay", 1)).unwrap();
+            peer.send(&chunk(id, 0, true, b"x")).unwrap();
+        }
+        let mut got = Vec::new();
+        crate::test_support::wait_until("the busy answer", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            got.len() >= 2
+        })
+        .await;
+        assert!(
+            matches!(
+                &got[0],
+                Message::McpRelayResponse {
+                    relay_id: 3,
+                    status: 503,
+                    ..
+                }
+            ),
+            "{got:?}"
+        );
+        let Message::McpRelayBody {
+            relay_id: 3, data, ..
+        } = &got[1]
+        else {
+            panic!("{got:?}");
+        };
+        let busy: serde_json::Value = serde_json::from_slice(data).unwrap();
+        assert_eq!(busy["id"], serde_json::Value::Null);
+        assert_eq!(busy["error"]["code"], crate::rpc_codes::RATE_LIMITED);
+        assert_eq!(busy["error"]["data"]["reason"], "relay_busy");
+        assert!(busy["error"]["data"]["message"].is_string(), "{busy}");
+        // The loop still reads while the slots stay held.
+        peer.send(&request(4, "Bearer vbw_relay", 1)).unwrap();
+        peer.send(&chunk(4, 0, true, b"x")).unwrap();
+        crate::test_support::wait_until("the next busy answer", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            got.iter().any(|m| {
+                matches!(
+                    m,
+                    Message::McpRelayResponse {
+                        relay_id: 4,
+                        status: 503,
+                        ..
+                    }
+                )
+            })
+        })
+        .await;
+        release_tx.send(true).unwrap();
+        crate::test_support::wait_until("the held relays end", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            [1, 2].iter().all(|id| {
+                got.iter().any(|m| {
+                    matches!(m, Message::McpRelayResponse { relay_id, status: 200, .. } if relay_id == id)
+                })
+            })
+        })
+        .await;
     }
 
     fn request(id: u64, auth: &str, body_len: u32) -> Message {
