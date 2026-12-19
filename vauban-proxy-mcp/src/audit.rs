@@ -179,7 +179,8 @@ pub(crate) const RETRYABLE_DENY_REASONS: [&str; 8] = [
 /// call still waiting for approval (`hitl_pending`) or a done step
 /// answered from the cache (`mandate_replay`): the pending and the
 /// step's own line already reached the WORM log. Their WORM copies are
-/// coalesced; the JSONL keeps every line. A policy refusal never is.
+/// coalesced; the JSONL coalesces only the refusals among them
+/// ([`is_coalesced_jsonl_refusal`]). A policy refusal never is.
 pub(crate) fn is_retryable_refusal(decision: &str, reason: &str) -> bool {
     match decision {
         "throttle" | "suspended" | "hitl_pending" | "mandate_replay" => true,
@@ -2317,6 +2318,68 @@ mod tests {
                 *counted.entry(sid).or_default() += c.take(sid, now).values().sum::<u64>();
                 proptest::prop_assert_eq!(counted.get(sid), skipped.get(sid).or(Some(&0)));
             }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 16, failure_persistence: None, ..Default::default()
+        })]
+
+        /// Any sequence of refused requests on one visit's JSONL: every
+        /// policy refusal and every poll is written; at most the share per
+        /// window of retryable refusals is written; every one kept out is
+        /// counted once, in a coalesced line or at the end.
+        #[test]
+        fn the_jsonl_writes_every_policy_refusal_and_counts_every_retry(
+            steps in proptest::collection::vec((0usize..7, 0u32..40), 1..200),
+        ) {
+            const KINDS: [(&str, &str, bool); 7] = [
+                ("throttle", "rate_limited", true),
+                ("throttle", "relay_busy", true),
+                ("deny", "tunnel_required", true),
+                ("deny", "step_inflight", true),
+                ("deny", "tool_not_allowed", false),
+                ("hitl_deny", "hitl_denied", false),
+                ("hitl_pending", "tool_approval_required", false),
+            ];
+            let dir = temp_dir("jsonl-prop");
+            let audit = McpAudit::with_recording(
+                crate::mcp_recording::McpRecording::with_storage_base(dir.clone()),
+            );
+            let sid = "s-jsonl-prop";
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(audit.inner.recording.open_session_at(sid, 1_700_000_000)).unwrap();
+            audit.clock().freeze(1_000.0);
+            let mut now = 1_000.0;
+            let (mut kept_sent, mut retries) = (0u64, 0u64);
+            for (kind, gap) in &steps {
+                let step = f64::from(*gap) * 0.5;
+                audit.clock().advance(step);
+                now += step;
+                let (d, r, retry) = KINDS[*kind];
+                proptest::prop_assert_eq!(is_coalesced_jsonl_refusal(d, r), retry, "{} {}", d, r);
+                if retry { retries += 1 } else { kept_sent += 1 }
+                audit
+                    .append_refusal_jsonl(sid, d, r, json!({"event": "line", "retry": retry}))
+                    .unwrap();
+            }
+            let lines = jsonl_lines(&dir);
+            let line = |retry: bool| lines.iter()
+                .filter(|v| v["event"] == "line" && v["retry"] == retry).count() as u64;
+            proptest::prop_assert_eq!(line(false), kept_sent);
+            let counted: u64 = lines.iter()
+                .filter(|v| v["event"] == THROTTLE_COALESCED_EVENT)
+                .map(|v| v["suppressed"].as_u64().unwrap())
+                .sum::<u64>()
+                + audit.inner.jsonl_coalesced.take(sid, now).values().sum::<u64>();
+            proptest::prop_assert_eq!(line(true) + counted, retries);
+            let st = audit.inner.jsonl_coalesced.lock();
+            proptest::prop_assert!(
+                st.windows.values().all(|w| w.sent <= THROTTLE_WORM_PER_WINDOW),
+                "{:?}", st.windows
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
