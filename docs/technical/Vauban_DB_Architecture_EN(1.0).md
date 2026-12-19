@@ -516,7 +516,7 @@ that lost its end is never presented as complete.
 
 `mysql` and `postgres` are two protocols of access rules, distinct
 from each other and from `ssh` and `sftp`. In a rule they are the
-boxes **MySQL / MariaDB (SQL clients)** and **PostgreSQL (SQL
+boxes **DB - MySQL / MariaDB (SQL clients)** and **DB - PostgreSQL (SQL
 clients)**. A rule that allows one does not allow the other, and an
 approval given for one is not an approval for the other. The
 permissions are `assets:connect_mysql` and `assets:connect_postgres`.

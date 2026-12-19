@@ -169,8 +169,8 @@ each other, give them two assets with two roles.
 
 ### 4. Grant the protocol
 
-In an access rule, tick **MySQL / MariaDB (SQL clients)** or
-**PostgreSQL (SQL clients)**. They are two protocols:
+In an access rule, tick **DB - MySQL / MariaDB (SQL clients)** or
+**DB - PostgreSQL (SQL clients)**. They are two protocols:
 
 | Rule allows | The user can |
 |-------------|--------------|

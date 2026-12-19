@@ -314,9 +314,17 @@ impl AssetType {
 
     /// Exhaustive enumeration of every variant. Used by drift tests
     /// and form construction.
+    ///
+    /// The order is the order of every list a protocol is chosen
+    /// from: SSH, RDP, MCP, the databases, then the industrial
+    /// protocols, which are the longest group and the one a switch
+    /// most often hides.
     pub const ALL: &'static [AssetType] = &[
         AssetType::Ssh,
         AssetType::Rdp,
+        AssetType::Mcp,
+        AssetType::Mysql,
+        AssetType::Postgres,
         AssetType::IacsModbus,
         AssetType::IacsOpcua,
         AssetType::IacsProfinet,
@@ -326,9 +334,6 @@ impl AssetType {
         AssetType::IacsDnp3,
         AssetType::IacsIec61850,
         AssetType::IacsTcp,
-        AssetType::Mcp,
-        AssetType::Mysql,
-        AssetType::Postgres,
     ];
 
     /// Human-readable label suitable for `<select>` options. Kept on
@@ -348,8 +353,8 @@ impl AssetType {
             Self::IacsIec61850 => "IACS - IEC 61850 MMS",
             Self::IacsTcp => "IACS - Generic TCP",
             Self::Mcp => "MCP",
-            Self::Mysql => "MySQL / MariaDB",
-            Self::Postgres => "PostgreSQL",
+            Self::Mysql => "DB - MySQL / MariaDB",
+            Self::Postgres => "DB - PostgreSQL",
         }
     }
 
@@ -1982,6 +1987,53 @@ mod tests {
         }
     }
 
+    /// The order of every list a protocol is chosen from: SSH, RDP,
+    /// MCP, the databases with their prefix, then the industrial
+    /// protocols in their own order, and only when they are enabled.
+    #[test]
+    fn protocols_are_listed_in_one_order() {
+        let values = |options: Vec<(String, String)>| -> Vec<String> {
+            options.into_iter().map(|(v, _)| v).collect()
+        };
+        assert_eq!(
+            values(AssetType::select_options_with_sql(false, true)),
+            ["ssh", "rdp", "mcp", "mysql", "postgres"]
+        );
+        assert_eq!(
+            values(AssetType::select_options_with_sql(true, true)),
+            [
+                "ssh",
+                "rdp",
+                "mcp",
+                "mysql",
+                "postgres",
+                "iacs_modbus",
+                "iacs_opcua",
+                "iacs_profinet",
+                "iacs_iec104",
+                "iacs_enip",
+                "iacs_bacnet_sc",
+                "iacs_dnp3",
+                "iacs_iec61850",
+                "iacs_tcp",
+            ]
+        );
+        assert_eq!(
+            values(AssetType::select_options_with_sql(false, false)),
+            ["ssh", "rdp", "mcp"]
+        );
+        // The filter lists follow, with the entry for every
+        // industrial protocol last.
+        let filter = values(AssetType::filter_options_with_sql(true, true));
+        assert_eq!(filter[..5], ["ssh", "rdp", "mcp", "mysql", "postgres"]);
+        assert_eq!(
+            filter.last().map(String::as_str),
+            Some(IACS_ALL_FILTER_TOKEN)
+        );
+        assert_eq!(AssetType::Mysql.label(), "DB - MySQL / MariaDB");
+        assert_eq!(AssetType::Postgres.label(), "DB - PostgreSQL");
+    }
+
     /// While the SQL listener is off no form or filter offers a SQL
     /// type, whatever the industrial switch says.
     #[test]
@@ -2001,9 +2053,12 @@ mod tests {
             let on = AssetType::select_options_with_sql(industrial, true);
             assert!(
                 on.iter()
-                    .any(|(v, l)| v == "mysql" && l == "MySQL / MariaDB")
+                    .any(|(v, l)| v == "mysql" && l == "DB - MySQL / MariaDB")
             );
-            assert!(on.iter().any(|(v, l)| v == "postgres" && l == "PostgreSQL"));
+            assert!(
+                on.iter()
+                    .any(|(v, l)| v == "postgres" && l == "DB - PostgreSQL")
+            );
             assert!(has_sql(&AssetType::filter_options_with_sql(
                 industrial, true
             )));
