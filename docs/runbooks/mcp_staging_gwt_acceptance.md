@@ -477,6 +477,13 @@ Before: approve every lab tool on "mcp ops", grant `list_tasks`.
    request: `tools/call` needs an `id` (a string of at most 128 bytes or
    an integer)."; `/stats` shows no new call; the JSONL has a
    `tools/call` `deny` line with `reason_code` `missing_id`.
+9. Open a visit whose `initialize` carries `clientInfo` `{"name":
+   "smoke", "version": "1", "token": "smoke-client-secret"}`, then call
+   `list_tasks` with `_meta.progressToken` `smoke-progress-secret`.
+   Pass: both are answered; the lab's `/lab/seen` shows both values as
+   sent; the visit JSONL and the WORM log contain neither string: the
+   `initialize` intent line has `client_info.token` `***` and the call's
+   intent line `progress` `***`.
 
 ## U -- one caller's tool list says nothing about the others
 
