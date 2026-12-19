@@ -232,10 +232,8 @@ max_connections_per_mandate = 2
 
 # SQL listener for native clients. On in development, so that the SQL
 # protocols of access rules, the SQL access button and the listener can
-# be tried locally: vauban-proxy-db is started, authenticates the tunnel
-# of a client and holds it. It does not carry a SQL connection through
-# it yet.
-# Decisions: docs/adr/012-db-mandate.md
+# be tried locally.
+# Architecture: docs/technical/Vauban_DB_Architecture_EN(1.0).md
 [ssh.database]
 enabled = true
 # Address the listener binds, "ip:port". Bound by the supervisor before

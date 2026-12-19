@@ -258,11 +258,8 @@ max_connections_per_mandate = 2
 # to the session journal. Not to be confused with [database], the internal
 # database of Vauban.
 #
-# Off by default: nothing is bound, no host key is created and
-# vauban-proxy-db is not started. This build authenticates the tunnel of
-# the client and holds it within its limits; it does not carry a SQL
-# connection through it yet. Keep it off outside a lab.
-# Decisions: docs/adr/012-db-mandate.md
+# Off by default: nothing is bound and no host key is created.
+# Architecture: docs/technical/Vauban_DB_Architecture_EN(1.0).md
 
 [ssh.database]
 enabled = false
