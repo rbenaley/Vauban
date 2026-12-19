@@ -214,6 +214,58 @@ pub fn spawn_mock_proxy_ssh_recording() -> std::sync::Arc<vauban_web::ipc::Proxy
     client
 }
 
+/// What vauban-web sent to the mock SQL proxy of the database test app.
+pub static DB_PROXY_LOG: std::sync::Mutex<Vec<shared::messages::Message>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The messages the database test app sent to its proxy so far.
+pub fn db_proxy_log() -> Vec<shared::messages::Message> {
+    DB_PROXY_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Wait until the mock SQL proxy has received a message `matches`
+/// accepts.
+pub async fn wait_db_proxy_message(
+    matches: impl Fn(&shared::messages::Message) -> bool,
+) -> shared::messages::Message {
+    for _ in 0..200 {
+        if let Some(found) = db_proxy_log().into_iter().find(|m| matches(m)) {
+            return found;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the mock SQL proxy did not receive the expected message");
+}
+
+/// A `ProxyDbClient` whose other end records what it receives. Stands
+/// for vauban-proxy-db in the database test app, and says it is ready:
+/// a test that wants the service unavailable calls `set_ready(false)`
+/// and puts it back.
+pub fn spawn_mock_proxy_db_recording() -> std::sync::Arc<vauban_web::ipc::ProxyDbClient> {
+    let (web_side, proxy_side) = shared::ipc::IpcChannel::pair().expect("db mock ipc pair");
+    let read_fd = web_side.read_fd();
+    let write_fd = web_side.write_fd();
+    std::mem::forget(web_side);
+    let client =
+        vauban_web::ipc::ProxyDbClient::new(read_fd, write_fd).expect("mock ProxyDbClient");
+    client.set_ready(true);
+    std::thread::Builder::new()
+        .name("mock-proxy-db".into())
+        .spawn(move || {
+            while let Ok(message) = proxy_side.recv() {
+                DB_PROXY_LOG
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(message);
+            }
+        })
+        .expect("spawn mock-proxy-db thread");
+    client
+}
+
 /// Test application wrapper.
 pub struct TestApp {
     pub server: TestServer,
@@ -595,6 +647,13 @@ impl TestApp {
             rdp_proxy: None, // No RDP proxy in tests
             proxy_iacs,
             proxy_mcp: None,
+            // No SQL proxy in tests, except in the database variant,
+            // where a recording mock stands for it.
+            proxy_db: config
+                .ssh
+                .database
+                .enabled
+                .then(spawn_mock_proxy_db_recording),
             supervisor: None,   // No supervisor in tests
             vault_client: None, // No vault in tests (dev mode fallback)
             audit_client: None, // No audit sink in tests (emissions no-op)
@@ -1481,6 +1540,18 @@ pub fn build_test_router(state: AppState) -> Router {
             }),
         )
         .route(
+            "/accounts/db-mandates",
+            get(handlers::web::db_mandates_page),
+        )
+        .route(
+            "/accounts/db-mandates/rows",
+            get(handlers::web::db_mandate_rows),
+        )
+        .route(
+            "/accounts/db-mandates/{uuid}/revoke",
+            post(handlers::web::revoke_db_mandate),
+        )
+        .route(
             "/accounts/sftp-mandates",
             get(handlers::web::sftp_mandates_page),
         )
@@ -1551,6 +1622,10 @@ pub fn build_test_router(state: AppState) -> Router {
         .route(
             "/assets/{uuid}/sftp-mandate",
             post(handlers::web::issue_sftp_mandate_for_asset),
+        )
+        .route(
+            "/assets/{uuid}/db-mandate",
+            post(handlers::web::issue_db_mandate_for_asset),
         )
         .route(
             "/sessions/terminal/{session_id}/sftp-mandate",

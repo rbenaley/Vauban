@@ -237,6 +237,7 @@ pub(crate) fn pin_request_csrf_is_valid(
     )
 }
 
+mod db_mandate;
 mod rdp;
 mod secret_access_rules;
 mod secret_groups;
@@ -251,6 +252,7 @@ pub use asset_groups::*;
 pub use assets::*;
 pub use audit::*;
 pub use dashboard::*;
+pub use db_mandate::*;
 pub use groups::*;
 pub use iacs::*;
 pub use iacs_tunnel::*;

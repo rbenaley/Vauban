@@ -44,6 +44,13 @@ pub struct AssetListItem {
     /// rule grants the terminal, so the row offers file transfer and no
     /// Connect button.
     pub terminal_hidden: bool,
+    /// A MySQL, MariaDB or PostgreSQL asset: reached with a SQL client
+    /// through a mandate, never with a Connect button.
+    pub is_sql: bool,
+    /// What the row offers for SQL access, pre-resolved by the handler.
+    pub sql: crate::services::db_mandate::SqlButton,
+    /// `MySQL / MariaDB` or `PostgreSQL`; empty for other rows.
+    pub sql_engine_label: &'static str,
 }
 
 /// What the row offers for SFTP access with a native client.
@@ -138,6 +145,9 @@ mod tests {
             iacs_protocol_label: String::new(),
             sftp: Default::default(),
             terminal_hidden: false,
+            is_sql: false,
+            sql: Default::default(),
+            sql_engine_label: "",
         }
     }
 

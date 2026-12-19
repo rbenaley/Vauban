@@ -2422,6 +2422,16 @@ pub async fn delete_asset_web(
                 &auth_user.uuid,
             )
             .await;
+            // The same for the SQL mandates of a SQL asset, with the
+            // tunnels they opened.
+            crate::services::db_mandate::revoke_for(
+                &state,
+                &mut conn,
+                None,
+                Some(asset_id),
+                &auth_user.uuid,
+            )
+            .await;
 
             if let Err(err) = diesel::update(
                 ps::proxy_sessions

@@ -8,8 +8,8 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use shared::messages::{
-    AccessRequest, AccessResponse, DbChannelResolution, DbGatewayAccess, DbMandateAddress,
-    DbMandateDenial, DbRouteMode, DbTransportResolution, Message,
+    AccessRequest, AccessResponse, AuditEventType, DbChannelResolution, DbGatewayAccess,
+    DbMandateAddress, DbMandateDenial, DbRouteMode, DbTransportResolution, Message,
 };
 
 fn encode<T: Serialize>(v: &T) -> Vec<u8> {
@@ -220,6 +220,13 @@ fn db_message_indices_are_frozen() {
         },
         MSG_ANNOUNCE + 1,
     );
+    assert_frozen(
+        "DbSessionClose",
+        &Message::DbSessionClose {
+            session_id: "s".into(),
+        },
+        MSG_ANNOUNCE + 2,
+    );
 }
 
 /// The closed sets are encoded by position: their order is frozen too.
@@ -232,6 +239,9 @@ fn db_closed_set_encodings_are_frozen() {
     let denials: Vec<u8> = DbMandateDenial::ALL.iter().map(index).collect();
     assert_eq!(denials, (0u8..6).collect::<Vec<_>>());
     assert_eq!(DbMandateDenial::ALL[3], DbMandateDenial::RouteInvalid);
+
+    assert_eq!(encode(&AuditEventType::DbMandateIssued), vec![84]);
+    assert_eq!(encode(&AuditEventType::DbMandateRevoked), vec![85]);
 }
 
 /// A refusal is one byte: its tag. There is no room in it for a reason,

@@ -104,6 +104,14 @@ pub async fn asset_list(
         count_query =
             count_query.filter(schema_assets::asset_type.ne_all(AssetType::iacs_variants()));
     }
+    // SQL listener switch: while `[ssh.database].enabled = false`, the
+    // SQL assets are filtered out at the DB level. They have no
+    // Connect button and nothing else to offer then; listing them
+    // would show rows nobody can act on.
+    if !state.config.ssh.database.enabled {
+        count_query = count_query
+            .filter(schema_assets::asset_type.ne_all([AssetType::Mysql, AssetType::Postgres]));
+    }
     if let Some(ref search) = search_filter
         && !search.is_empty()
     {
@@ -154,6 +162,11 @@ pub async fn asset_list(
     // N IACS rows that the user cannot actually see.
     if !state.config.industrial.enabled {
         query = query.filter(schema_assets::asset_type.ne_all(AssetType::iacs_variants()));
+    }
+    // SQL listener switch: same filter as on `count_query` above.
+    if !state.config.ssh.database.enabled {
+        query =
+            query.filter(schema_assets::asset_type.ne_all([AssetType::Mysql, AssetType::Postgres]));
     }
     if let Some(ref search) = search_filter
         && !search.is_empty()
@@ -346,6 +359,37 @@ pub async fn asset_list(
         (std::collections::HashMap::new(), None)
     };
 
+    // SQL access per SQL asset, for the engines the caller holds the
+    // permission of (both off while `[ssh.database]` is off). Whether
+    // the SQL proxy is ready decides between a button and a line that
+    // says the service is unavailable.
+    let sql_buttons = {
+        use shared::db_mandate::Engine;
+        let engines: Vec<Engine> = [
+            (Engine::Mysql, perms.assets_connect_mysql),
+            (Engine::Postgres, perms.assets_connect_postgres),
+        ]
+        .into_iter()
+        .filter_map(|(engine, allowed)| allowed.then_some(engine))
+        .collect();
+        let sql_assets: Vec<(i32, Engine)> = db_assets
+            .iter()
+            .filter_map(|row| row.5.sql_engine().map(|engine| (row.0, engine)))
+            .collect();
+        if engines.is_empty() || sql_assets.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            crate::services::db_mandate::asset_buttons(
+                &mut conn,
+                user_internal_id,
+                &sql_assets,
+                &engines,
+                crate::services::db_mandate::service_available(&state),
+            )
+            .await
+        }
+    };
+
     let asset_items: Vec<AssetListItem> = db_assets
         .into_iter()
         .map(|(id, uuid, name, hostname, port, asset_type, status)| {
@@ -372,6 +416,12 @@ pub async fn asset_list(
                     && terminal_granted
                         .as_ref()
                         .is_some_and(|granted| !granted.contains(&id)),
+                is_sql: asset_type.is_sql(),
+                sql: sql_buttons.get(&id).copied().unwrap_or_default(),
+                sql_engine_label: asset_type
+                    .sql_engine()
+                    .map(super::db_mandate::engine_label)
+                    .unwrap_or_default(),
                 requires_request: approval_set.contains(&id) && !approved_set.contains(&id),
                 require_mfa: mfa_set.contains(&id),
                 id,

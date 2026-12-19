@@ -1,0 +1,335 @@
+//! SQL access: issuing mandates, listing them, revoking them.
+//!
+//! A mandate is the one-time secret a user gives to the SSH tunnel of
+//! a SQL client to reach one SQL asset through the listener of
+//! vauban-proxy-db. The decision belongs to vauban-access; these
+//! handlers authenticate the request (CSRF, permission of the engine,
+//! fresh TOTP code) and show the result.
+//!
+//! Order of an issuance: CSRF token, the asset and its engine, the
+//! permission of that engine, the availability of the service, TOTP
+//! step-up, then [`crate::services::db_mandate::issue`]. The service
+//! is checked before the code is consumed: a code is not spent on a
+//! request that cannot succeed.
+
+use super::sftp::{csrf_ok, no_store};
+use super::*;
+use crate::services::db_mandate::{self, IssueError, IssueRequest, Revoker, Scope};
+use crate::templates::accounts::db_mandates::{DbMandateListTemplate, DbMandateRowsTemplate};
+use crate::templates::sessions::db_mandate::{DbMandateErrorTemplate, DbMandateResultTemplate};
+use axum::http::StatusCode;
+use shared::db_mandate::Engine;
+use shared::messages::DbMandateDenial;
+
+/// Form of the issuance route.
+#[derive(Debug, serde::Deserialize)]
+pub struct DbMandateForm {
+    pub csrf_token: String,
+    /// Code from the authenticator app. Always required.
+    #[serde(default)]
+    pub totp_code: String,
+}
+
+fn refusal(error_message: &'static str, request: Option<Engine>, asset_uuid: &str) -> Response {
+    let template = DbMandateErrorTemplate {
+        message: error_message,
+        request_protocol: request.map(Engine::protocol),
+        asset_uuid: asset_uuid.to_string(),
+    };
+    match template.render() {
+        Ok(html) => no_store(html),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response(),
+    }
+}
+
+/// Whether the caller holds the permission of this engine. Both flags
+/// are off while `[ssh.database]` is off.
+fn may_connect(perms: &crate::auth::PermissionContext, engine: Engine) -> bool {
+    match engine {
+        Engine::Mysql => perms.assets_connect_mysql,
+        Engine::Postgres => perms.assets_connect_postgres,
+    }
+}
+
+pub(crate) const fn engine_label(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Mysql => "MySQL / MariaDB",
+        Engine::Postgres => "PostgreSQL",
+    }
+}
+
+/// `POST /assets/{uuid}/db-mandate`: SQL access from the asset list.
+///
+/// Answers 404 while the listener is off, without the permission of
+/// the engine of the asset, and for an asset that is not a SQL asset:
+/// the three look the same from outside.
+#[allow(clippy::too_many_arguments)] // one request, its extractors
+pub async fn issue_db_mandate_for_asset(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    jar: CookieJar,
+    auth_user: AuthUser,
+    perms: crate::auth::PermissionContext,
+    client_addr: crate::middleware::ClientAddr,
+    browser_tz: BrowserTz,
+    axum::extract::Path(asset_uuid): axum::extract::Path<String>,
+    Form(form): Form<DbMandateForm>,
+) -> Response {
+    use crate::schema::assets;
+
+    if !csrf_ok(&state, &jar, &form.csrf_token) {
+        return (StatusCode::BAD_REQUEST, "Invalid CSRF token").into_response();
+    }
+    let not_found = || AppError::NotFound("Not found".to_string()).into_response();
+    if !perms.assets_connect_mysql && !perms.assets_connect_postgres {
+        return not_found();
+    }
+    let Ok(uuid) = ::uuid::Uuid::parse_str(&asset_uuid) else {
+        return not_found();
+    };
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(_) => return refusal(IssueError::Unavailable.message(), None, &asset_uuid),
+    };
+    let engine = assets::table
+        .filter(assets::uuid.eq(uuid))
+        .filter(assets::is_deleted.eq(false))
+        .select(assets::asset_type)
+        .first::<crate::models::asset::AssetType>(&mut conn)
+        .await
+        .ok()
+        .and_then(|asset_type| asset_type.sql_engine());
+    let Some(engine) = engine else {
+        return not_found();
+    };
+    // The permission of this engine, not of the other one.
+    if !may_connect(&perms, engine) {
+        return not_found();
+    }
+    if !db_mandate::service_available(&state) {
+        return refusal(IssueError::ServiceUnavailable.message(), None, &asset_uuid);
+    }
+
+    // A fresh proof of the second factor, consumed here: the same code
+    // cannot create a second mandate.
+    if let Err(e) =
+        crate::auth::enforce_totp_step_up(&state, &mut conn, &auth_user.uuid, &form.totp_code).await
+    {
+        return refusal(e.flash_message(), None, &asset_uuid);
+    }
+    drop(conn);
+
+    let trusted = state.config.security.parsed_trusted_proxies();
+    let client_ip =
+        crate::middleware::extract_client_ip(&headers, client_addr.addr(), &trusted).ip();
+
+    match db_mandate::issue(
+        &state,
+        IssueRequest {
+            user_uuid: &auth_user.uuid,
+            asset_uuid: &asset_uuid,
+            client_ip,
+        },
+    )
+    .await
+    {
+        Ok(issued) => {
+            let template = DbMandateResultTemplate {
+                host: issued.host,
+                port: issued.port,
+                username: issued.username,
+                secret: issued.secret,
+                host_key_fingerprint: issued.host_key_fingerprint,
+                window_ends_at: issued.window_ends_at,
+                engine_label: engine_label(issued.engine),
+                sql_port: issued.engine.default_port(),
+                sql_role: issued.sql_role,
+                database: issued.database,
+                max_transports: issued.max_transports,
+                idle_minutes: issued.idle_minutes,
+                tz: browser_tz.0,
+            };
+            match template.render() {
+                Ok(html) => no_store(html),
+                Err(_) => {
+                    // The mandate exists and its secret was not shown:
+                    // it must not stay usable.
+                    db_mandate::revoke(
+                        &state,
+                        &issued.mandate_uuid,
+                        &auth_user.uuid,
+                        Revoker::Policy,
+                    )
+                    .await;
+                    refusal(IssueError::Unavailable.message(), None, &asset_uuid)
+                }
+            }
+        }
+        Err(error) => refusal(
+            error.message(),
+            (error == IssueError::Denied(DbMandateDenial::ApprovalRequired)).then_some(engine),
+            &asset_uuid,
+        ),
+    }
+}
+
+/// `GET /accounts/db-mandates`: the caller's SQL access, and every
+/// mandate for a holder of `sessions:supervise`.
+pub async fn db_mandates_page(
+    State(state): State<AppState>,
+    auth_user: WebAuthUser,
+    perms: crate::auth::PermissionContext,
+    browser_tz: BrowserTz,
+) -> Result<Response, AppError> {
+    let database = &state.config.ssh.database;
+    if !database.enabled {
+        return Err(AppError::NotFound("Not found".to_string()));
+    }
+    if !perms.assets_connect_mysql && !perms.assets_connect_postgres && !perms.sessions_supervise {
+        return Err(AppError::NotFound("Not found".to_string()));
+    }
+    let user = Some(user_context_from_auth(&auth_user));
+    let base = BaseTemplate::new("SQL access".to_string(), user.clone(), browser_tz.0)
+        .with_current_path("/accounts/db-mandates");
+    let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
+        apply_sidebar_rbac(&state, &auth_user, base)
+            .await
+            .into_fields();
+    let template = DbMandateListTemplate {
+        title,
+        user: user_ctx,
+        vauban,
+        messages,
+        language_code,
+        sidebar_content,
+        header_user,
+        window_minutes: database.max_mandate_minutes,
+        max_transports: database.max_transports_per_mandate,
+        idle_minutes: database.transport_idle_minutes,
+        show_all: perms.sessions_supervise,
+    };
+    let html = template
+        .render()
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Template render error: {}", e)))?;
+    Ok(Html(html).into_response())
+}
+
+/// Query of the rows route.
+#[derive(Debug, serde::Deserialize)]
+pub struct DbMandateRowsQuery {
+    /// `all` for the supervision table.
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+/// `GET /accounts/db-mandates/rows`: the rows of one table.
+///
+/// `scope=all` is the supervision table and needs `sessions:supervise`;
+/// without the permission it answers 404, not an empty table, so the
+/// existence of the view is not disclosed either. Any other value is
+/// the caller's own mandates.
+pub async fn db_mandate_rows(
+    State(state): State<AppState>,
+    auth_user: WebAuthUser,
+    perms: crate::auth::PermissionContext,
+    browser_tz: BrowserTz,
+    axum::extract::Query(query): axum::extract::Query<DbMandateRowsQuery>,
+) -> Result<Response, AppError> {
+    let not_found = || AppError::NotFound("Not found".to_string());
+    if !state.config.ssh.database.enabled {
+        return Err(not_found());
+    }
+    let all = query.scope.as_deref() == Some("all");
+    if all && !perms.sessions_supervise {
+        return Err(not_found());
+    }
+    if !all
+        && !perms.assets_connect_mysql
+        && !perms.assets_connect_postgres
+        && !perms.sessions_supervise
+    {
+        return Err(not_found());
+    }
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let scope = if all {
+        Scope::All
+    } else {
+        use crate::schema::users;
+        let caller = ::uuid::Uuid::parse_str(&auth_user.uuid).map_err(|_| not_found())?;
+        let user_id: i32 = users::table
+            .filter(users::uuid.eq(caller))
+            .select(users::id)
+            .first::<i32>(&mut conn)
+            .await
+            .map_err(|_| not_found())?;
+        Scope::Owner(user_id)
+    };
+    // Only what is still alive. History stays in the database; listing
+    // it would bury the rows that matter.
+    let mandates = db_mandate::list_usable(&mut conn, scope).await;
+    let html = DbMandateRowsTemplate {
+        mandates,
+        show_owner: all,
+        tz: browser_tz.0,
+    }
+    .render()
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Template render error: {}", e)))?;
+    Ok(no_store(html))
+}
+
+/// Form of the revoke route.
+#[derive(Debug, serde::Deserialize)]
+pub struct DbMandateRevokeForm {
+    pub csrf_token: String,
+}
+
+/// `POST /accounts/db-mandates/{uuid}/revoke`: by the owner, or by a
+/// holder of `sessions:supervise`.
+///
+/// A mandate of someone else, for a caller without the permission,
+/// answers exactly like a mandate that does not exist. The route
+/// answers whatever the listener switch says: a mandate issued before
+/// the listener was turned off must still be revocable.
+pub async fn revoke_db_mandate(
+    State(state): State<AppState>,
+    auth_user: WebAuthUser,
+    perms: crate::auth::PermissionContext,
+    jar: CookieJar,
+    axum::extract::Path(mandate_uuid): axum::extract::Path<String>,
+    Form(form): Form<DbMandateRevokeForm>,
+) -> Result<Response, AppError> {
+    if !csrf_ok(&state, &jar, &form.csrf_token) {
+        return Ok((StatusCode::BAD_REQUEST, "Invalid CSRF token").into_response());
+    }
+    let not_found = || AppError::NotFound("Not found".to_string());
+    let uuid = ::uuid::Uuid::parse_str(&mandate_uuid).map_err(|_| not_found())?;
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let owner = db_mandate::owner_of(&mut conn, uuid)
+        .await
+        .ok_or_else(not_found)?;
+    drop(conn);
+    let by = if owner.to_string() == auth_user.uuid {
+        Revoker::Owner
+    } else if perms.sessions_supervise {
+        Revoker::Supervisor
+    } else {
+        return Err(not_found());
+    };
+    // Idempotent: revoking twice changes nothing the second time. A
+    // revocation vauban-access did not record is not a success: the
+    // secret may still open a tunnel, and the user must know.
+    db_mandate::try_revoke(&state, &uuid.to_string(), &auth_user.uuid, by)
+        .await
+        .map_err(|_| {
+            AppError::Internal(anyhow::anyhow!("sql mandate revocation was not recorded"))
+        })?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}

@@ -3174,11 +3174,19 @@ pub enum AuditEventType {
     /// An SFTP mandate was revoked. Details carry the mandate id, the
     /// author and the reason.
     SftpMandateRevoked,
+    // ---- appended for the SQL listener (mandates) ----
+    /// A SQL mandate was issued after a TOTP step-up. Details carry the
+    /// asset, the engine, the mandate id and the end of its opening
+    /// window. Never the secret nor its hash.
+    DbMandateIssued,
+    /// A SQL mandate was revoked. Details carry the mandate id and the
+    /// reason.
+    DbMandateRevoked,
 }
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 84;
+    pub const COUNT: usize = 86;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -3266,6 +3274,8 @@ impl AuditEventType {
         AuditEventType::RdpAuthFailed,
         AuditEventType::SftpMandateIssued,
         AuditEventType::SftpMandateRevoked,
+        AuditEventType::DbMandateIssued,
+        AuditEventType::DbMandateRevoked,
     ];
 
     /// Coarse category, for log pivoting and the drift test. EXHAUSTIVE match
@@ -3291,7 +3301,9 @@ impl AuditEventType {
             | AuditEventType::CommandExecuted
             | AuditEventType::RdpAuthFailed
             | AuditEventType::SftpMandateIssued
-            | AuditEventType::SftpMandateRevoked => "session",
+            | AuditEventType::SftpMandateRevoked
+            | AuditEventType::DbMandateIssued
+            | AuditEventType::DbMandateRevoked => "session",
             AuditEventType::UserCreated
             | AuditEventType::UserUpdated
             | AuditEventType::UserDeleted
@@ -5075,6 +5087,13 @@ pub enum Message {
     DbMandateRevoke {
         mandate_uuid: String,
     },
+    /// Close one SQL connection (Web -> the SQL proxy), because a
+    /// supervisor terminated it, its duration ran out or the policy
+    /// no longer grants it. The tunnel that carries it stays open.
+    /// Appended at END.
+    DbSessionClose {
+        session_id: String,
+    },
 }
 
 /// Largest payload of one [`Message::McpRelayBody`] or [`Message::McpTunnelData`].
@@ -5520,7 +5539,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 84);
+        assert_eq!(AuditEventType::COUNT, 86);
     }
 
     #[test]
@@ -7276,15 +7295,26 @@ mod tests {
     }
 
     #[test]
-    fn test_sftp_audit_events_are_appended_last() {
+    fn test_sftp_audit_events_keep_their_indices() {
+        // Appended last when they were added; later variants follow
+        // them and never move them.
         assert_eq!(serialize(&AuditEventType::SftpMandateIssued), vec![82]);
         assert_eq!(serialize(&AuditEventType::SftpMandateRevoked), vec![83]);
-        assert_eq!(
-            AuditEventType::ALL.last(),
-            Some(&AuditEventType::SftpMandateRevoked)
-        );
+        assert_eq!(AuditEventType::ALL[83], AuditEventType::SftpMandateRevoked);
         assert_eq!(AuditEventType::SftpMandateIssued.category(), "session");
         assert_eq!(AuditEventType::SftpMandateRevoked.category(), "session");
+    }
+
+    #[test]
+    fn test_db_audit_events_are_appended_last() {
+        assert_eq!(serialize(&AuditEventType::DbMandateIssued), vec![84]);
+        assert_eq!(serialize(&AuditEventType::DbMandateRevoked), vec![85]);
+        assert_eq!(
+            AuditEventType::ALL.last(),
+            Some(&AuditEventType::DbMandateRevoked)
+        );
+        assert_eq!(AuditEventType::DbMandateIssued.category(), "session");
+        assert_eq!(AuditEventType::DbMandateRevoked.category(), "session");
     }
 
     // ------------------------------------------------------------------

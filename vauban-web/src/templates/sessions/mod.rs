@@ -3,6 +3,7 @@ pub mod approval_detail;
 pub mod approval_list;
 pub mod contestation_detail;
 pub mod contestation_list;
+pub mod db_mandate;
 pub mod iacs_tunnel_status;
 pub mod inspect_capture;
 pub mod mcp_hitl_list;

@@ -1,0 +1,1203 @@
+/// VAUBAN Web - SQL mandates.
+///
+/// A mandate is the one-time secret a user gives to the SSH tunnel of
+/// a SQL client. The web tier authenticates the request (CSRF, the
+/// permission of the engine, fresh TOTP code), vauban-access decides,
+/// vauban-proxy-db is told which address may connect.
+///
+/// These tests run against the database variant of the test app
+/// (`[ssh.database] enabled = true`), with the real in-process
+/// vauban-access and a recording mock in place of vauban-proxy-db.
+use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, COOKIE};
+use diesel::prelude::*;
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use serial_test::serial;
+use shared::messages::Message;
+use uuid::Uuid;
+use vauban_web::ipc::access::DbMandateIssue;
+use vauban_web::models::session::SessionType;
+use vauban_web::services::db_mandate::{self, IssueError, IssueRequest};
+
+use crate::common::{TestApp, db_proxy_log, test_db, wait_db_proxy_message};
+use crate::fixtures::{
+    TestUserWithMfa, add_user_to_vauban_group, create_admin_user_with_mfa, create_simple_ssh_asset,
+    create_test_access_rule_with_constraints, create_test_asset_group,
+    create_test_session_with_uuid, create_test_user_with_mfa, create_test_vauban_group,
+    current_totp_for, grant_user_access_to_asset, unique_name,
+};
+
+/// A SQL asset with a usable route: TLS straight to the server.
+async fn sql_asset(conn: &mut AsyncPgConnection, hint: &str, engine: &str) -> (i32, Uuid) {
+    use vauban_web::schema::assets;
+    let uuid = Uuid::new_v4();
+    diesel::insert_into(assets::table)
+        .values((
+            assets::uuid.eq(uuid),
+            assets::name.eq(format!("{}-{}", unique_name(hint), &uuid.to_string()[..8])),
+            assets::hostname.eq("db01.contoso.com"),
+            assets::port.eq(if engine == "mysql" { 3306 } else { 5432 }),
+            assets::asset_type.eq(engine),
+            assets::status.eq("online"),
+            assets::connection_config.eq(serde_json::json!({
+                "password": "v1:ciphertext",
+                "db_database": "appdb",
+            })),
+            assets::connection_username.eq("app_reader"),
+            assets::db_route_mode.eq("direct_tls"),
+            assets::db_tls_server_name.eq("db01.contoso.com"),
+            assets::db_route_revision.eq(1),
+        ))
+        .returning((assets::id, assets::uuid))
+        .get_result(conn)
+        .await
+        .expect("sql asset")
+}
+
+/// A user with MFA, a SQL asset of `engine`, and a rule that grants
+/// `protocols` to the user on the asset.
+struct Fixture {
+    user: TestUserWithMfa,
+    asset_id: i32,
+    asset_uuid: Uuid,
+}
+
+impl Fixture {
+    async fn new(
+        conn: &mut AsyncPgConnection,
+        app: &TestApp,
+        hint: &str,
+        engine: &str,
+        protocols: &[&str],
+    ) -> Self {
+        let user = create_test_user_with_mfa(conn, &app.auth_service, &unique_name(hint)).await;
+        let (asset_id, asset_uuid) = sql_asset(conn, hint, engine).await;
+        if !protocols.is_empty() {
+            grant_user_access_to_asset(conn, user.user.id, asset_id, &unique_name(hint), protocols)
+                .await;
+        }
+        Self {
+            user,
+            asset_id,
+            asset_uuid,
+        }
+    }
+
+    fn cookie(&self, csrf: &str) -> String {
+        format!("access_token={}; __vauban_csrf={}", self.user.token, csrf)
+    }
+
+    /// Ask for a mandate from the asset list, with a fresh TOTP code.
+    async fn ask(&self, app: &TestApp) -> axum_test::TestResponse {
+        self.ask_with(app, &current_totp_for(&self.user.mfa_secret))
+            .await
+    }
+
+    async fn ask_with(&self, app: &TestApp, totp: &str) -> axum_test::TestResponse {
+        ask_for(app, &self.user, self.asset_uuid, totp).await
+    }
+
+    /// Create a mandate through vauban-access directly (no TOTP), for
+    /// tests that need one as a starting point.
+    async fn mandate(&self, app: &TestApp) -> Uuid {
+        let secret = db_mandate::draw_secret();
+        let hash = shared::db_mandate::hash_secret(&secret).unwrap().to_bytes();
+        let issued = app
+            .app_state
+            .access_client
+            .issue_db_mandate(DbMandateIssue {
+                user_uuid: &self.user.user.uuid.to_string(),
+                asset_uuid: &self.asset_uuid.to_string(),
+                secret_hash: hash,
+                secret_prefix: shared::db_mandate::display_prefix(&secret),
+                client_ip: "127.0.0.1",
+            })
+            .await
+            .expect("vauban-access reachable")
+            .expect("mandate issued");
+        Uuid::parse_str(&issued.mandate_uuid).unwrap()
+    }
+}
+
+async fn ask_for(
+    app: &TestApp,
+    user: &TestUserWithMfa,
+    asset_uuid: Uuid,
+    totp: &str,
+) -> axum_test::TestResponse {
+    let csrf = app.generate_csrf_token();
+    app.server
+        .post(&format!("/assets/{asset_uuid}/db-mandate"))
+        .add_header(
+            COOKIE,
+            format!("access_token={}; __vauban_csrf={}", user.token, csrf),
+        )
+        .form(&serde_json::json!({ "csrf_token": csrf, "totp_code": totp }))
+        .await
+}
+
+/// Forget the last TOTP window the user consumed, as if 30 seconds had
+/// passed: a test that asks twice does not have to wait for them.
+async fn next_totp_window(conn: &mut AsyncPgConnection, user_id: i32) {
+    use vauban_web::schema::users;
+    diesel::update(users::table.filter(users::id.eq(user_id)))
+        .set(users::last_totp_used_window.eq(None::<i64>))
+        .execute(conn)
+        .await
+        .expect("reset totp window");
+}
+
+/// The secret a result fragment shows.
+fn secret_in(body: &str) -> Option<String> {
+    let at = body.find("vbd_")?;
+    let candidate: String = body[at..]
+        .chars()
+        .take(shared::db_mandate::SECRET_LEN)
+        .collect();
+    shared::db_mandate::is_well_formed_secret(&candidate).then_some(candidate)
+}
+
+/// (uuid, hash, prefix, protocol, revoked at, reason), oldest first.
+type MandateDbRow = (
+    Uuid,
+    String,
+    String,
+    String,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<String>,
+);
+
+async fn mandates_of(conn: &mut AsyncPgConnection, user_id: i32) -> Vec<MandateDbRow> {
+    use vauban_web::schema::db_mandates as m;
+    m::table
+        .filter(m::user_id.eq(user_id))
+        .order(m::id.asc())
+        .select((
+            m::uuid,
+            m::secret_hash,
+            m::secret_prefix,
+            m::protocol,
+            m::revoked_at,
+            m::revoke_reason,
+        ))
+        .load(conn)
+        .await
+        .expect("mandates")
+}
+
+/// An open tunnel of a mandate, as vauban-access would have written it.
+async fn open_tunnel(conn: &mut AsyncPgConnection, mandate: Uuid) -> i32 {
+    use vauban_web::schema::{db_mandates as m, db_transports as t};
+    let (mandate_id, user_id, asset_id, protocol, revision): (i32, i32, i32, String, i32) =
+        m::table
+            .filter(m::uuid.eq(mandate))
+            .select((
+                m::id,
+                m::user_id,
+                m::asset_id,
+                m::protocol,
+                m::route_revision,
+            ))
+            .first(conn)
+            .await
+            .expect("mandate");
+    let peer: ipnetwork::IpNetwork = "127.0.0.1".parse().unwrap();
+    diesel::insert_into(t::table)
+        .values((
+            t::mandate_id.eq(mandate_id),
+            t::user_id.eq(user_id),
+            t::asset_id.eq(asset_id),
+            t::protocol.eq(protocol),
+            t::route_revision.eq(revision),
+            t::peer_ip.eq(peer),
+        ))
+        .returning(t::id)
+        .get_result(conn)
+        .await
+        .expect("transport")
+}
+
+async fn asset_list(app: &TestApp, user: &TestUserWithMfa) -> String {
+    app.server
+        .get("/assets")
+        .add_header(COOKIE, format!("access_token={}", user.token))
+        .await
+        .text()
+}
+
+async fn rows(app: &TestApp, user: &TestUserWithMfa, scope_all: bool) -> axum_test::TestResponse {
+    let path = if scope_all {
+        "/accounts/db-mandates/rows?scope=all"
+    } else {
+        "/accounts/db-mandates/rows"
+    };
+    app.server
+        .get(path)
+        .add_header(COOKIE, format!("access_token={}", user.token))
+        .await
+}
+
+async fn post_revoke(app: &TestApp, user: &TestUserWithMfa, mandate: Uuid) -> StatusCode {
+    let csrf = app.generate_csrf_token();
+    app.server
+        .post(&format!("/accounts/db-mandates/{mandate}/revoke"))
+        .add_header(
+            COOKIE,
+            format!("access_token={}; __vauban_csrf={}", user.token, csrf),
+        )
+        .form(&serde_json::json!({ "csrf_token": csrf }))
+        .await
+        .status_code()
+}
+
+// =============================================================================
+// Issuance
+// =============================================================================
+
+#[tokio::test]
+#[serial]
+async fn e2e_issuance_shows_the_secret_once_and_announces_the_address() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_issue", "postgres", &["postgres"]).await;
+
+    let response = f.ask(app).await;
+    assert_eq!(response.status_code(), StatusCode::OK);
+    assert_eq!(
+        response.header(CACHE_CONTROL).to_str().unwrap(),
+        "no-store",
+        "a fragment that holds the secret is never stored"
+    );
+    let body = response.text();
+    let secret = secret_in(&body).expect("the fragment shows a mandate secret");
+    assert_eq!(body.matches(&secret).count(), 1, "shown once");
+    // The tunnel, then the database through it.
+    assert!(body.contains("bastion.contoso.com"));
+    assert!(body.contains(">2223<"));
+    assert!(body.contains("PostgreSQL"));
+    assert!(body.contains(">5432<"));
+    assert!(body.contains("app_reader"));
+    assert!(body.contains("appdb"));
+    assert!(body.contains("Leave it empty"));
+    // Never the credential of the asset, in any form.
+    assert!(!body.contains("v1:ciphertext"));
+
+    // What is stored is the hash and a prefix, never the secret.
+    let stored = mandates_of(&mut conn, f.user.user.id).await;
+    assert_eq!(stored.len(), 1);
+    let (mandate_uuid, hash, prefix, protocol, revoked_at, _) = stored[0].clone();
+    assert_eq!(
+        hash,
+        shared::db_mandate::hash_secret(&secret).unwrap().to_hex()
+    );
+    assert_ne!(hash, secret);
+    assert_eq!(prefix, shared::db_mandate::display_prefix(&secret));
+    assert!(prefix.len() < secret.len() / 4);
+    assert_eq!(protocol, "postgres");
+    assert!(revoked_at.is_none());
+
+    // The proxy was told the address, and nothing secret.
+    let wanted = mandate_uuid.to_string();
+    let announced = wait_db_proxy_message(
+        |m| matches!(m, Message::DbMandateAnnounce { mandate_uuid, .. } if *mandate_uuid == wanted),
+    )
+    .await;
+    let Message::DbMandateAnnounce {
+        ip, window_ends_at, ..
+    } = announced
+    else {
+        unreachable!()
+    };
+    assert_eq!(ip, "127.0.0.1");
+    assert!(window_ends_at > chrono::Utc::now().timestamp());
+    for message in db_proxy_log() {
+        let text = format!("{message:?}");
+        assert!(!text.contains(&secret));
+        assert!(!text.contains(&hash));
+    }
+
+    test_db::cleanup(&mut conn).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn mysql_asset_gets_the_window_of_its_engine() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_my", "mysql", &["mysql"]).await;
+    let body = f.ask(app).await.text();
+    assert!(secret_in(&body).is_some(), "{body}");
+    assert!(body.contains("MySQL / MariaDB"));
+    assert!(body.contains(">3306<"));
+    assert!(body.contains("-L 3306:127.0.0.1:3306"));
+    assert_eq!(mandates_of(&mut conn, f.user.user.id).await[0].3, "mysql");
+    test_db::cleanup(&mut conn).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn attack_mandate_without_totp_is_rejected() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_nototp", "postgres", &["postgres"]).await;
+    for code in ["", "000000", "12345", "abcdef"] {
+        let body = f.ask_with(app, code).await.text();
+        assert!(secret_in(&body).is_none(), "code {code:?}: {body}");
+    }
+    assert!(mandates_of(&mut conn, f.user.user.id).await.is_empty());
+    test_db::cleanup(&mut conn).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn attack_replayed_totp_creates_no_second_mandate() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_replay", "postgres", &["postgres"]).await;
+    let code = current_totp_for(&f.user.mfa_secret);
+    assert!(secret_in(&f.ask_with(app, &code).await.text()).is_some());
+    let again = f.ask_with(app, &code).await.text();
+    assert!(secret_in(&again).is_none(), "{again}");
+    assert_eq!(mandates_of(&mut conn, f.user.user.id).await.len(), 1);
+    test_db::cleanup(&mut conn).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn attack_mandate_without_csrf_is_rejected() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_csrf", "postgres", &["postgres"]).await;
+    let response = app
+        .server
+        .post(&format!("/assets/{}/db-mandate", f.asset_uuid))
+        .add_header(COOKIE, f.cookie(&app.generate_csrf_token()))
+        .form(&serde_json::json!({
+            "csrf_token": "not-the-token",
+            "totp_code": current_totp_for(&f.user.mfa_secret),
+        }))
+        .await;
+    assert!(response.status_code().is_client_error());
+    assert!(secret_in(&response.text()).is_none());
+    assert!(mandates_of(&mut conn, f.user.user.id).await.is_empty());
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Each engine has its own rule: a rule for one grants nothing on an
+/// asset of the other, and a rule for `ssh` grants neither.
+#[tokio::test]
+#[serial]
+async fn attack_rule_for_another_protocol_grants_no_sql_mandate() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    for (engine, rule) in [
+        ("postgres", "mysql"),
+        ("mysql", "postgres"),
+        ("postgres", "ssh"),
+        ("mysql", "sftp"),
+    ] {
+        let f = Fixture::new(&mut conn, app, "db_other", engine, &[rule]).await;
+        let body = f.ask(app).await.text();
+        assert!(secret_in(&body).is_none(), "{engine} with {rule}: {body}");
+        assert!(
+            body.contains("No access rule grants you SQL access"),
+            "{body}"
+        );
+        assert!(mandates_of(&mut conn, f.user.user.id).await.is_empty());
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// An asset that is not a SQL asset, an asset that does not exist and
+/// an identifier that is not one all answer the same: not found.
+#[tokio::test]
+#[serial]
+async fn attack_sql_mandate_on_another_kind_of_asset_is_not_found() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let user =
+        create_test_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_notsql")).await;
+    let ssh_id = create_simple_ssh_asset(&mut conn, &unique_name("db_notsql"), user.user.id).await;
+    grant_user_access_to_asset(
+        &mut conn,
+        user.user.id,
+        ssh_id,
+        &unique_name("db_notsql"),
+        &["ssh", "postgres", "mysql"],
+    )
+    .await;
+    let ssh_uuid = crate::fixtures::get_asset_uuid(&mut conn, ssh_id).await;
+    let code = current_totp_for(&user.mfa_secret);
+    for target in [ssh_uuid.to_string(), Uuid::new_v4().to_string(), "x".into()] {
+        let csrf = app.generate_csrf_token();
+        let response = app
+            .server
+            .post(&format!("/assets/{target}/db-mandate"))
+            .add_header(
+                COOKIE,
+                format!("access_token={}; __vauban_csrf={}", user.token, csrf),
+            )
+            .form(&serde_json::json!({ "csrf_token": csrf, "totp_code": code }))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::NOT_FOUND, "{target}");
+    }
+    // The code was not consumed by a request that could not succeed.
+    assert!(mandates_of(&mut conn, user.user.id).await.is_empty());
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A new mandate for the same asset replaces the previous secret.
+#[tokio::test]
+#[serial]
+async fn a_new_mandate_replaces_the_previous_one() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_super", "postgres", &["postgres"]).await;
+    let first = secret_in(&f.ask(app).await.text()).expect("first");
+    next_totp_window(&mut conn, f.user.user.id).await;
+    let second = secret_in(&f.ask(app).await.text()).expect("second");
+    assert_ne!(first, second);
+    let stored = mandates_of(&mut conn, f.user.user.id).await;
+    assert_eq!(stored.len(), 2);
+    assert!(stored[0].4.is_some());
+    assert_eq!(stored[0].5.as_deref(), Some("superseded"));
+    assert!(stored[1].4.is_none());
+    test_db::cleanup(&mut conn).await;
+}
+
+// =============================================================================
+// Listener switch and availability of the proxy
+// =============================================================================
+
+/// With `[ssh.database]` off: no route, no page, no link, no row in
+/// the asset list, and no request can be filed.
+#[tokio::test]
+#[serial]
+async fn listener_off_hides_the_routes_the_link_and_the_assets() {
+    let on = TestApp::spawn_database().await;
+    let off = TestApp::spawn().await;
+    let mut conn = on.get_conn().await;
+    let f = Fixture::new(&mut conn, on, "db_off", "postgres", &["postgres"]).await;
+    let name: String = {
+        use vauban_web::schema::assets;
+        assets::table
+            .filter(assets::id.eq(f.asset_id))
+            .select(assets::name)
+            .first(&mut conn)
+            .await
+            .unwrap()
+    };
+
+    // On: the asset is listed with its button, and the link is there.
+    let listed = asset_list(on, &f.user).await;
+    assert!(listed.contains(&name));
+    assert!(listed.contains("data-testid=\"sql-btn\""));
+    assert!(listed.contains("href=\"/accounts/db-mandates\""));
+
+    // Off, same database, same user.
+    let listed = asset_list(off, &f.user).await;
+    assert!(!listed.contains(&name), "a SQL asset is not listed");
+    assert!(!listed.contains("data-testid=\"sql-btn\""));
+    assert!(!listed.contains("href=\"/accounts/db-mandates\""));
+    assert_eq!(
+        ask_for(
+            off,
+            &f.user,
+            f.asset_uuid,
+            &current_totp_for(&f.user.mfa_secret)
+        )
+        .await
+        .status_code(),
+        StatusCode::NOT_FOUND
+    );
+    for path in ["/accounts/db-mandates", "/accounts/db-mandates/rows"] {
+        let response = off
+            .server
+            .get(path)
+            .add_header(COOKIE, format!("access_token={}", f.user.token))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let csrf = off.generate_csrf_token();
+    off.server
+        .post("/sessions/request")
+        .add_header(COOKIE, f.cookie(&csrf))
+        .add_header("HX-Request", "true")
+        .form(&serde_json::json!({
+            "csrf_token": csrf,
+            "asset_uuid": f.asset_uuid.to_string(),
+            "session_type": "postgres",
+            "justification": "Read the quarterly figures from the reporting base.",
+        }))
+        .await;
+    {
+        use vauban_web::schema::proxy_sessions;
+        let filed: i64 = proxy_sessions::table
+            .filter(proxy_sessions::user_id.eq(f.user.user.id))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(filed, 0, "no request is filed while the listener is off");
+    }
+    assert!(mandates_of(&mut conn, f.user.user.id).await.is_empty());
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The proxy is not ready: nothing is issued, the authenticator code
+/// is not spent, and the asset list says the service is unavailable
+/// instead of offering a button.
+#[tokio::test]
+#[serial]
+async fn proxy_not_ready_issues_nothing_and_spends_no_code() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_notready", "postgres", &["postgres"]).await;
+    let proxy = app.app_state.proxy_db.clone().expect("mock proxy");
+
+    proxy.set_ready(false);
+    let code = current_totp_for(&f.user.mfa_secret);
+    let body = f.ask_with(app, &code).await.text();
+    let listed = asset_list(app, &f.user).await;
+    proxy.set_ready(true);
+
+    assert!(secret_in(&body).is_none(), "{body}");
+    assert!(
+        body.contains("SQL access service is not available"),
+        "{body}"
+    );
+    assert!(mandates_of(&mut conn, f.user.user.id).await.is_empty());
+    assert!(listed.contains("data-testid=\"sql-unavailable\""));
+    assert!(!listed.contains("data-testid=\"sql-btn\""));
+
+    // The same code still works: it was not consumed.
+    let body = f.ask_with(app, &code).await.text();
+    assert!(secret_in(&body).is_some(), "{body}");
+    assert!(
+        asset_list(app, &f.user)
+            .await
+            .contains("data-testid=\"sql-btn\"")
+    );
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The mandate was created and the proxy could not be told its
+/// address: the mandate is revoked and its secret is not returned.
+#[tokio::test]
+#[serial]
+async fn e2e_failed_announcement_revokes_the_mandate_and_shows_no_secret() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_annfail", "postgres", &["postgres"]).await;
+
+    // A proxy that said it was ready and whose pipe is now closed.
+    let dead = {
+        let (web_side, proxy_side) = shared::ipc::IpcChannel::pair().expect("ipc pair");
+        let (read_fd, write_fd) = (web_side.read_fd(), web_side.write_fd());
+        std::mem::forget(web_side);
+        drop(proxy_side);
+        let client = vauban_web::ipc::ProxyDbClient::new(read_fd, write_fd).expect("client");
+        client.set_ready(true);
+        client
+    };
+    let mut state = app.app_state.clone();
+    state.proxy_db = Some(dead);
+
+    let outcome = db_mandate::issue(
+        &state,
+        IssueRequest {
+            user_uuid: &f.user.user.uuid.to_string(),
+            asset_uuid: &f.asset_uuid.to_string(),
+            client_ip: "127.0.0.1".parse().unwrap(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(IssueError::ServiceUnavailable)),
+        "no secret is returned"
+    );
+    let stored = mandates_of(&mut conn, f.user.user.id).await;
+    assert_eq!(stored.len(), 1, "vauban-access had created it");
+    assert!(stored[0].4.is_some(), "and it is revoked");
+    assert_eq!(stored[0].5.as_deref(), Some("policy"));
+    // Nothing of it is listed.
+    assert!(
+        !rows(app, &f.user, false)
+            .await
+            .text()
+            .contains(&format!("db-mandate-{}", stored[0].0))
+    );
+
+    test_db::cleanup(&mut conn).await;
+}
+
+// =============================================================================
+// Rule, approval, buttons
+// =============================================================================
+
+/// A rule that grants `protocols` and requires an approval.
+async fn approval_fixture(
+    conn: &mut AsyncPgConnection,
+    app: &TestApp,
+    hint: &str,
+    engine: &str,
+    protocols: &[&str],
+) -> Fixture {
+    let f = Fixture::new(conn, app, hint, engine, &[]).await;
+    let ug = create_test_vauban_group(conn, &unique_name(hint)).await;
+    let ag = create_test_asset_group(conn, &unique_name(hint)).await;
+    add_user_to_vauban_group(conn, f.user.user.id, &ug).await;
+    let ag_id = crate::fixtures::asset_group_id_by_uuid(conn, &ag).await;
+    crate::fixtures::add_asset_to_asset_group_by_id(conn, f.asset_id, ag_id).await;
+    create_test_access_rule_with_constraints(conn, &ug, &ag, protocols, false, true, None).await;
+    f
+}
+
+/// An approved request of `session_type` for the fixture's pair.
+async fn approve(conn: &mut AsyncPgConnection, f: &Fixture, session_type: SessionType) -> Uuid {
+    use vauban_web::schema::proxy_sessions;
+    let session =
+        crate::fixtures::create_approved_session(conn, f.user.user.id, f.asset_id, Some(3600))
+            .await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session)))
+        .set(proxy_sessions::session_type.eq(session_type))
+        .execute(conn)
+        .await
+        .expect("retype approval");
+    session
+}
+
+#[tokio::test]
+#[serial]
+async fn e2e_approval_required_then_request_then_mandate() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = approval_fixture(&mut conn, app, "db_appr", "postgres", &["postgres"]).await;
+
+    // The row offers a request, not a mandate.
+    let listed = asset_list(app, &f.user).await;
+    assert!(listed.contains("data-testid=\"request-sql-btn\""));
+    assert!(!listed.contains("data-testid=\"sql-btn\""));
+
+    // No approval: no mandate, and the way to ask for one.
+    let body = f.ask(app).await.text();
+    assert!(secret_in(&body).is_none());
+    assert!(body.contains("requires an approval"), "{body}");
+    assert!(body.contains("Request SQL access"));
+    assert!(body.contains("'postgres'"), "the request names its engine");
+
+    // The request is filed for `postgres`.
+    let csrf = app.generate_csrf_token();
+    let response = app
+        .server
+        .post("/sessions/request")
+        .add_header(COOKIE, f.cookie(&csrf))
+        .add_header("HX-Request", "true")
+        .form(&serde_json::json!({
+            "csrf_token": csrf,
+            "asset_uuid": f.asset_uuid.to_string(),
+            "session_type": "postgres",
+            "justification": "Read the quarterly figures from the reporting base.",
+        }))
+        .await;
+    assert!(response.status_code().is_success(), "{}", response.text());
+    {
+        use vauban_web::schema::proxy_sessions;
+        let pending: Vec<SessionType> = proxy_sessions::table
+            .filter(proxy_sessions::user_id.eq(f.user.user.id))
+            .filter(proxy_sessions::status.eq("pending"))
+            .select(proxy_sessions::session_type)
+            .load(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(pending, [SessionType::Postgres]);
+    }
+
+    // Once approved, for `postgres`, the mandate is issued and the row
+    // offers the button.
+    approve(&mut conn, &f, SessionType::Postgres).await;
+    next_totp_window(&mut conn, f.user.user.id).await;
+    let body = f.ask(app).await.text();
+    assert!(secret_in(&body).is_some(), "{body}");
+    assert!(
+        asset_list(app, &f.user)
+            .await
+            .contains("data-testid=\"sql-btn\"")
+    );
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A request for the other engine cannot be filed on an asset: the
+/// protocol must be the one the asset serves.
+#[tokio::test]
+#[serial]
+async fn attack_request_for_the_other_engine_is_refused() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = approval_fixture(
+        &mut conn,
+        app,
+        "db_wrongreq",
+        "postgres",
+        &["postgres", "mysql", "ssh"],
+    )
+    .await;
+    for wrong in ["mysql", "ssh", "sftp"] {
+        let csrf = app.generate_csrf_token();
+        app.server
+            .post("/sessions/request")
+            .add_header(COOKIE, f.cookie(&csrf))
+            .add_header("HX-Request", "true")
+            .form(&serde_json::json!({
+                "csrf_token": csrf,
+                "asset_uuid": f.asset_uuid.to_string(),
+                "session_type": wrong,
+                "justification": "Read the quarterly figures from the reporting base.",
+            }))
+            .await;
+    }
+    use vauban_web::schema::proxy_sessions;
+    let filed: i64 = proxy_sessions::table
+        .filter(proxy_sessions::user_id.eq(f.user.user.id))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(filed, 0);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// An approval is an approval of one protocol. One held for another
+/// protocol, the other engine included, opens nothing here.
+#[tokio::test]
+#[serial]
+async fn attack_approval_of_another_protocol_grants_no_sql_mandate() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    for other in [SessionType::Mysql, SessionType::Ssh, SessionType::Sftp] {
+        let f = approval_fixture(&mut conn, app, "db_otherappr", "postgres", &["postgres"]).await;
+        approve(&mut conn, &f, other).await;
+        let body = f.ask(app).await.text();
+        assert!(secret_in(&body).is_none(), "{other:?}: {body}");
+        assert!(body.contains("requires an approval"), "{other:?}");
+        assert!(mandates_of(&mut conn, f.user.user.id).await.is_empty());
+        // And the row still offers the request.
+        assert!(
+            asset_list(app, &f.user)
+                .await
+                .contains("data-testid=\"request-sql-btn\"")
+        );
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A SQL asset never has a Connect button, whatever the rule says, and
+/// a row listed through a rule for another protocol offers nothing.
+#[tokio::test]
+#[serial]
+async fn sql_asset_rows_offer_sql_access_and_never_a_web_session() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_rows", "postgres", &["postgres"]).await;
+    let listed = asset_list(app, &f.user).await;
+    assert!(listed.contains("data-testid=\"sql-btn\""));
+    assert!(listed.contains(&format!("/assets/{}/db-mandate", f.asset_uuid)));
+    assert!(listed.contains("SQL &middot; PostgreSQL"));
+    for connect in ["connect", "connect-rdp", "connect-mcp", "connect-iacs"] {
+        assert!(
+            !listed.contains(&format!("hx-post=\"/assets/{}/{connect}\"", f.asset_uuid)),
+            "{connect}"
+        );
+    }
+    // Nor the modal that leads to one.
+    assert!(!listed.contains(&format!(
+        "$store.justificationModal.open('{}'",
+        f.asset_uuid
+    )));
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The name of the asset reaches the modal through a data attribute,
+/// never through a script string.
+#[tokio::test]
+#[serial]
+async fn asset_name_never_reaches_a_script_string() {
+    use vauban_web::schema::assets;
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_xss", "postgres", &["postgres"]).await;
+    let hostile = format!("pg');alert(1);// {}", &f.asset_uuid.to_string()[..8]);
+    diesel::update(assets::table.filter(assets::id.eq(f.asset_id)))
+        .set(assets::name.eq(&hostile))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let listed = asset_list(app, &f.user).await;
+    assert!(listed.contains("data-testid=\"sql-btn\""));
+    assert!(!listed.contains("pg');alert(1)"), "the quote is escaped");
+    assert!(listed.contains("$el.dataset.label"));
+    test_db::cleanup(&mut conn).await;
+}
+
+// =============================================================================
+// Lists and revocation
+// =============================================================================
+
+#[tokio::test]
+#[serial]
+async fn each_user_lists_their_own_mandates_only() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let alice = Fixture::new(&mut conn, app, "db_la", "postgres", &["postgres"]).await;
+    let bob = Fixture::new(&mut conn, app, "db_lb", "mysql", &["mysql"]).await;
+    let hers = alice.mandate(app).await;
+    let his = bob.mandate(app).await;
+
+    let page = app
+        .server
+        .get("/accounts/db-mandates")
+        .add_header(COOKIE, format!("access_token={}", alice.user.token))
+        .await;
+    assert_eq!(page.status_code(), StatusCode::OK);
+    let page = page.text();
+    assert!(page.contains("How SQL Access Works"));
+    assert!(!page.contains("db-mandates-all-body"));
+
+    let response = rows(app, &alice.user, false).await;
+    assert_eq!(response.header(CACHE_CONTROL).to_str().unwrap(), "no-store");
+    let html = response.text();
+    assert!(html.contains(&format!("db-mandate-{hers}")));
+    assert!(!html.contains(&format!("db-mandate-{his}")));
+    assert!(html.contains("PostgreSQL"));
+    // No hash, anywhere in the rows.
+    let hash = &mandates_of(&mut conn, alice.user.user.id).await[0].1;
+    assert!(!html.contains(hash.as_str()));
+
+    test_db::cleanup(&mut conn).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn attack_supervision_view_without_permission_is_rejected() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_sup", "postgres", &["postgres"]).await;
+    let mandate = f.mandate(app).await;
+    let admin =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_sup_adm")).await;
+
+    assert_eq!(
+        rows(app, &f.user, true).await.status_code(),
+        StatusCode::NOT_FOUND
+    );
+    let all = rows(app, &admin, true).await;
+    assert_eq!(all.status_code(), StatusCode::OK);
+    let all = all.text();
+    assert!(all.contains(&format!("db-mandate-{mandate}-all")));
+    assert!(all.contains(&f.user.user.username));
+    let page = app
+        .server
+        .get("/accounts/db-mandates")
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await
+        .text();
+    assert!(page.contains("All SQL access (supervision)"));
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The page lists what is still alive, nothing else: an open access,
+/// one whose window closed while it still holds a tunnel, and one a
+/// newer mandate replaced while its tunnel is still open.
+#[tokio::test]
+#[serial]
+async fn only_live_mandates_are_listed_with_their_tunnels() {
+    use vauban_web::schema::db_mandates as m;
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let open = Fixture::new(&mut conn, app, "db_lu_open", "postgres", &["postgres"]).await;
+    let closed = Fixture::new(&mut conn, app, "db_lu_closed", "postgres", &["postgres"]).await;
+    let holding = Fixture::new(&mut conn, app, "db_lu_hold", "postgres", &["postgres"]).await;
+    let revoked = Fixture::new(&mut conn, app, "db_lu_rev", "postgres", &["postgres"]).await;
+    let replaced = Fixture::new(&mut conn, app, "db_lu_repl", "postgres", &["postgres"]).await;
+
+    let open_id = open.mandate(app).await;
+    let closed_id = closed.mandate(app).await;
+    let holding_id = holding.mandate(app).await;
+    let revoked_id = revoked.mandate(app).await;
+    let old_id = replaced.mandate(app).await;
+    open_tunnel(&mut conn, old_id).await;
+    let new_id = replaced.mandate(app).await;
+
+    open_tunnel(&mut conn, holding_id).await;
+    open_tunnel(&mut conn, holding_id).await;
+    let past = chrono::Utc::now() - chrono::Duration::minutes(5);
+    diesel::update(m::table.filter(m::uuid.eq_any([closed_id, holding_id])))
+        .set((
+            m::issued_at.eq(past - chrono::Duration::minutes(10)),
+            m::window_ends_at.eq(past),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        post_revoke(app, &revoked.user, revoked_id).await,
+        StatusCode::NO_CONTENT
+    );
+
+    let shown = |html: &str, id: Uuid| html.contains(&format!("db-mandate-{id}"));
+    assert!(shown(&rows(app, &open.user, false).await.text(), open_id));
+    assert!(!shown(
+        &rows(app, &closed.user, false).await.text(),
+        closed_id
+    ));
+    assert!(!shown(
+        &rows(app, &revoked.user, false).await.text(),
+        revoked_id
+    ));
+    let still = rows(app, &holding.user, false).await.text();
+    assert!(shown(&still, holding_id), "it still holds tunnels");
+    assert!(still.contains("Window closed"));
+    assert!(still.contains("2 open tunnels"));
+    assert!(still.contains(&format!("/accounts/db-mandates/{holding_id}/revoke")));
+
+    // The replaced mandate and its successor are both listed; the old
+    // one says what happened to it and can be revoked for its tunnel.
+    let both = rows(app, &replaced.user, false).await.text();
+    assert!(shown(&both, old_id) && shown(&both, new_id));
+    assert!(both.contains("Replaced"));
+    assert!(both.contains(&format!("/accounts/db-mandates/{old_id}/revoke")));
+
+    // Nothing was deleted.
+    for f in [&open, &closed, &holding, &revoked] {
+        assert_eq!(mandates_of(&mut conn, f.user.user.id).await.len(), 1);
+    }
+
+    test_db::cleanup(&mut conn).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn owner_revokes_and_the_proxy_is_told() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_revoke", "postgres", &["postgres"]).await;
+    let mandate = f.mandate(app).await;
+
+    assert_eq!(
+        post_revoke(app, &f.user, mandate).await,
+        StatusCode::NO_CONTENT
+    );
+    let stored = mandates_of(&mut conn, f.user.user.id).await;
+    assert!(stored[0].4.is_some());
+    assert_eq!(stored[0].5.as_deref(), Some("owner"));
+    let wanted = mandate.to_string();
+    wait_db_proxy_message(
+        |m| matches!(m, Message::DbMandateRevoke { mandate_uuid } if *mandate_uuid == wanted),
+    )
+    .await;
+    // Idempotent: the second time changes nothing.
+    assert_eq!(
+        post_revoke(app, &f.user, mandate).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        mandates_of(&mut conn, f.user.user.id).await[0].5.as_deref(),
+        Some("owner")
+    );
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Revoking a replaced mandate closes its tunnels: the proxy is told,
+/// and the reason of the row says who did it.
+#[tokio::test]
+#[serial]
+async fn replaced_mandate_with_a_tunnel_can_still_be_revoked() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_revrepl", "postgres", &["postgres"]).await;
+    let old = f.mandate(app).await;
+    open_tunnel(&mut conn, old).await;
+    let _new = f.mandate(app).await;
+    assert_eq!(
+        mandates_of(&mut conn, f.user.user.id).await[0].5.as_deref(),
+        Some("superseded")
+    );
+
+    assert_eq!(post_revoke(app, &f.user, old).await, StatusCode::NO_CONTENT);
+    let stored = mandates_of(&mut conn, f.user.user.id).await;
+    assert_eq!(stored[0].5.as_deref(), Some("owner"));
+    assert!(stored[1].4.is_none(), "the newer mandate is untouched");
+    let wanted = old.to_string();
+    wait_db_proxy_message(
+        |m| matches!(m, Message::DbMandateRevoke { mandate_uuid } if *mandate_uuid == wanted),
+    )
+    .await;
+
+    test_db::cleanup(&mut conn).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn attack_revoke_of_another_users_mandate_is_rejected() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let victim = Fixture::new(&mut conn, app, "db_rv", "postgres", &["postgres"]).await;
+    let attacker = Fixture::new(&mut conn, app, "db_ra", "postgres", &["postgres"]).await;
+    let mandate = victim.mandate(app).await;
+
+    // Someone else's mandate answers like one that does not exist.
+    assert_eq!(
+        post_revoke(app, &attacker.user, mandate).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post_revoke(app, &attacker.user, Uuid::new_v4()).await,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        mandates_of(&mut conn, victim.user.user.id).await[0]
+            .4
+            .is_none()
+    );
+    // Without the CSRF token, not even the owner.
+    let response = app
+        .server
+        .post(&format!("/accounts/db-mandates/{mandate}/revoke"))
+        .add_header(COOKIE, victim.cookie(&app.generate_csrf_token()))
+        .form(&serde_json::json!({ "csrf_token": "forged" }))
+        .await;
+    assert!(response.status_code().is_client_error());
+    assert!(
+        mandates_of(&mut conn, victim.user.user.id).await[0]
+            .4
+            .is_none()
+    );
+
+    // A supervisor can, and the row says so.
+    let admin =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_r_adm")).await;
+    assert_eq!(
+        post_revoke(app, &admin, mandate).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        mandates_of(&mut conn, victim.user.user.id).await[0]
+            .5
+            .as_deref(),
+        Some("supervisor")
+    );
+
+    test_db::cleanup(&mut conn).await;
+}
+
+// =============================================================================
+// Withdrawal of what a mandate rests on, and termination
+// =============================================================================
+
+#[tokio::test]
+#[serial]
+async fn disabling_an_account_revokes_its_mandates_and_their_tunnels() {
+    use vauban_web::schema::db_mandates as m;
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_cascade", "postgres", &["postgres"]).await;
+    let other = Fixture::new(&mut conn, app, "db_cascade_o", "postgres", &["postgres"]).await;
+    // A replaced mandate that holds a tunnel, a closed window without
+    // one, and a live mandate.
+    let replaced = f.mandate(app).await;
+    open_tunnel(&mut conn, replaced).await;
+    let live = f.mandate(app).await;
+    let untouched = other.mandate(app).await;
+    let history = other.mandate(app).await;
+    let _ = untouched;
+    let newest = other.mandate(app).await;
+    let past = chrono::Utc::now() - chrono::Duration::minutes(5);
+    diesel::update(m::table.filter(m::uuid.eq(newest)))
+        .set((
+            m::issued_at.eq(past - chrono::Duration::minutes(10)),
+            m::window_ends_at.eq(past),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    // What account deactivation does: every login session dies.
+    vauban_web::services::session_revocation::revoke_auth_sessions(
+        &app.app_state,
+        f.user.user.id,
+        &f.user.user.uuid.to_string(),
+        None,
+        "deactivated",
+    )
+    .await;
+    let stored = mandates_of(&mut conn, f.user.user.id).await;
+    assert_eq!(stored.len(), 2);
+    for row in &stored {
+        assert!(row.4.is_some());
+        assert_eq!(row.5.as_deref(), Some("policy"), "{}", row.0);
+    }
+    for wanted in [replaced.to_string(), live.to_string()] {
+        wait_db_proxy_message(
+            |m| matches!(m, Message::DbMandateRevoke { mandate_uuid } if *mandate_uuid == wanted),
+        )
+        .await;
+    }
+    // Another user's mandates are left as they were.
+    let theirs = mandates_of(&mut conn, other.user.user.id).await;
+    assert_eq!(theirs[1].0, history);
+    assert_eq!(theirs[1].5.as_deref(), Some("superseded"));
+    assert_eq!(theirs[2].0, newest);
+    assert!(theirs[2].4.is_none());
+
+    test_db::cleanup(&mut conn).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn terminating_a_sql_session_pushes_the_close_to_the_proxy() {
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_term", "postgres", &["postgres"]).await;
+    let (id, uuid) =
+        create_test_session_with_uuid(&mut conn, f.user.user.id, f.asset_id, "postgres", "active")
+            .await;
+    let session: vauban_web::models::session::ProxySession = {
+        use vauban_web::schema::proxy_sessions as ps;
+        ps::table
+            .filter(ps::id.eq(id))
+            .first(&mut conn)
+            .await
+            .unwrap()
+    };
+    assert_eq!(session.session_type, SessionType::Postgres);
+    vauban_web::services::session_termination::terminate_live_session(
+        &app.app_state,
+        &session,
+        "terminated",
+    )
+    .await
+    .expect("terminate");
+    let wanted = uuid.to_string();
+    wait_db_proxy_message(
+        |m| matches!(m, Message::DbSessionClose { session_id } if *session_id == wanted),
+    )
+    .await;
+    let status: String = {
+        use vauban_web::schema::proxy_sessions as ps;
+        ps::table
+            .filter(ps::id.eq(id))
+            .select(ps::status)
+            .first(&mut conn)
+            .await
+            .unwrap()
+    };
+    assert_eq!(status, "terminated");
+
+    test_db::cleanup(&mut conn).await;
+}

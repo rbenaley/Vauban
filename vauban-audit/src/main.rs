@@ -1143,6 +1143,8 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
             | AuditEventType::RdpAuthFailed
             | AuditEventType::SftpMandateIssued
             | AuditEventType::SftpMandateRevoked
+            | AuditEventType::DbMandateIssued
+            | AuditEventType::DbMandateRevoked
     )
 }
 

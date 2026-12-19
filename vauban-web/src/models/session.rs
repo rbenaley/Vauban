@@ -48,6 +48,12 @@ pub enum SessionType {
     /// A session of its own type: it is not a terminal and an approval
     /// or a rule for `ssh` does not cover it.
     Sftp,
+    /// A SQL connection to a MySQL or MariaDB asset, opened inside a
+    /// tunnel of the SQL listener with a mandate.
+    Mysql,
+    /// The same for a PostgreSQL asset. Its own type: a rule or an
+    /// approval for one engine does not cover the other.
+    Postgres,
 }
 
 impl SessionType {
@@ -58,6 +64,8 @@ impl SessionType {
             Self::IacsTunnel => "iacs_tunnel",
             Self::Mcp => "mcp",
             Self::Sftp => "sftp",
+            Self::Mysql => "mysql",
+            Self::Postgres => "postgres",
         }
     }
 
@@ -70,6 +78,8 @@ impl SessionType {
             "iacs_tunnel" => Self::IacsTunnel,
             "mcp" => Self::Mcp,
             "sftp" => Self::Sftp,
+            "mysql" => Self::Mysql,
+            "postgres" => Self::Postgres,
             _ => Self::Ssh,
         }
     }
@@ -84,6 +94,8 @@ impl SessionType {
             "iacs_tunnel" => Some(Self::IacsTunnel),
             "mcp" => Some(Self::Mcp),
             "sftp" => Some(Self::Sftp),
+            "mysql" => Some(Self::Mysql),
+            "postgres" => Some(Self::Postgres),
             _ => None,
         }
     }
@@ -103,7 +115,24 @@ impl SessionType {
             Self::Ssh | Self::Sftp => matches!(asset, AssetType::Ssh),
             Self::Rdp => matches!(asset, AssetType::Rdp),
             Self::IacsTunnel => asset.is_iacs(),
+            // One engine per asset type; MariaDB is a `mysql` asset.
+            Self::Mysql => matches!(asset, AssetType::Mysql),
+            Self::Postgres => matches!(asset, AssetType::Postgres),
         }
+    }
+
+    /// The SQL engine of this session, when it is a SQL connection.
+    pub const fn sql_engine(self) -> Option<shared::db_mandate::Engine> {
+        match self {
+            Self::Mysql => Some(shared::db_mandate::Engine::Mysql),
+            Self::Postgres => Some(shared::db_mandate::Engine::Postgres),
+            Self::Ssh | Self::Rdp | Self::IacsTunnel | Self::Mcp | Self::Sftp => None,
+        }
+    }
+
+    /// Whether this session is a SQL connection.
+    pub const fn is_sql(self) -> bool {
+        self.sql_engine().is_some()
     }
 
     /// Exhaustive enumeration of every variant.
@@ -113,6 +142,8 @@ impl SessionType {
         SessionType::IacsTunnel,
         SessionType::Mcp,
         SessionType::Sftp,
+        SessionType::Mysql,
+        SessionType::Postgres,
     ];
 }
 
@@ -606,10 +637,53 @@ mod tests {
                 | SessionType::Rdp
                 | SessionType::IacsTunnel
                 | SessionType::Mcp
-                | SessionType::Sftp => {}
+                | SessionType::Sftp
+                | SessionType::Mysql
+                | SessionType::Postgres => {}
             }
         }
-        assert_eq!(SessionType::ALL.len(), 5);
+        assert_eq!(SessionType::ALL.len(), 7);
+    }
+
+    /// Each SQL engine is a session type of its own, served by the
+    /// asset type of the same name and by no other.
+    #[test]
+    fn test_sql_session_types_are_one_per_engine() {
+        use crate::models::asset::AssetType;
+        use shared::db_mandate::Engine;
+        for (session, name, engine, asset) in [
+            (SessionType::Mysql, "mysql", Engine::Mysql, AssetType::Mysql),
+            (
+                SessionType::Postgres,
+                "postgres",
+                Engine::Postgres,
+                AssetType::Postgres,
+            ),
+        ] {
+            assert_eq!(session.as_str(), name);
+            assert_eq!(SessionType::parse(name), session);
+            assert_eq!(SessionType::try_parse(name), Some(session));
+            // The name is the protocol of the access rules.
+            assert_eq!(engine.protocol(), name);
+            assert_eq!(session.sql_engine(), Some(engine));
+            assert!(session.is_sql());
+            for other in AssetType::ALL {
+                assert_eq!(session.matches_asset(*other), *other == asset, "{other:?}");
+            }
+        }
+        for other in [
+            SessionType::Ssh,
+            SessionType::Rdp,
+            SessionType::IacsTunnel,
+            SessionType::Mcp,
+            SessionType::Sftp,
+        ] {
+            assert!(!other.is_sql());
+            assert!(!other.matches_asset(AssetType::Mysql));
+            assert!(!other.matches_asset(AssetType::Postgres));
+        }
+        // MariaDB has no type of its own.
+        assert_eq!(SessionType::try_parse("mariadb"), None);
     }
 
     #[test]

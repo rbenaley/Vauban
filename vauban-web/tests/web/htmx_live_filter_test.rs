@@ -216,6 +216,9 @@ fn one_asset() -> AssetListItem {
         iacs_protocol_label: String::new(),
         sftp: Default::default(),
         terminal_hidden: false,
+        is_sql: false,
+        sql: Default::default(),
+        sql_engine_label: "",
     }
 }
 

@@ -46,6 +46,7 @@ pub mod dashboard_isolation_test;
 pub mod dashboard_pages_test;
 pub mod db_access_rule_test;
 pub mod db_asset_form_test;
+pub mod db_mandate_test;
 pub mod delete_confirm_flow_test;
 pub mod docs_hygiene_pin_test;
 pub mod evidence_mailer_extract_battle_test;

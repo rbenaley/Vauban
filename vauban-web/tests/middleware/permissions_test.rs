@@ -759,6 +759,7 @@ async fn build_state_from(app: &TestApp) -> vauban_web::AppState {
         rdp_proxy: None,
         proxy_iacs: None,
         proxy_mcp: None,
+        proxy_db: None,
         supervisor: None,
         vault_client: None,
         audit_client: None,

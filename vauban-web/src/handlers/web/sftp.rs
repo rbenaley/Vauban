@@ -27,7 +27,7 @@ pub struct SftpMandateForm {
     pub totp_code: String,
 }
 
-fn csrf_ok(state: &AppState, jar: &CookieJar, token: &str) -> bool {
+pub(super) fn csrf_ok(state: &AppState, jar: &CookieJar, token: &str) -> bool {
     use secrecy::ExposeSecret;
     let cookie = jar.get(crate::middleware::csrf::CSRF_COOKIE_NAME);
     crate::middleware::csrf::validate_double_submit(
@@ -39,7 +39,7 @@ fn csrf_ok(state: &AppState, jar: &CookieJar, token: &str) -> bool {
 
 /// A fragment that must never be stored by a browser or a proxy: it
 /// may hold the secret.
-fn no_store(html: String) -> Response {
+pub(super) fn no_store(html: String) -> Response {
     (
         [
             (axum::http::header::CACHE_CONTROL, "no-store"),

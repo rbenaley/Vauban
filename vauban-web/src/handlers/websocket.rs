@@ -1117,6 +1117,17 @@ async fn handle_notifications_socket(
         } else {
             None
         };
+    // SQL mandates, on the same terms: a reload signal without data.
+    let mut db_mandates_rx = state
+        .broadcast
+        .subscribe(&WsChannel::UserDbMandates(user.uuid.clone()))
+        .await;
+    let mut db_mandates_all_rx =
+        if crate::auth::check_rbac(&state, &user, "sessions", "supervise").await {
+            Some(state.broadcast.subscribe(&WsChannel::AdminDbMandates).await)
+        } else {
+            None
+        };
 
     info!(
         channel = %channel,
@@ -1250,6 +1261,31 @@ async fn handle_notifications_socket(
             } => {
                 if let Ok(html) = result {
                     debug!(user = %user.username, "Sending SFTP supervision reload signal");
+                    if sender.send(Message::Text(html.into())).await.is_err() {
+                        should_close = true;
+                    }
+                }
+            }
+
+            // SQL mandates of this user (for /accounts/db-mandates)
+            result = db_mandates_rx.recv() => {
+                if let Ok(html) = result {
+                    debug!(user = %user.username, "Sending SQL mandates reload signal");
+                    if sender.send(Message::Text(html.into())).await.is_err() {
+                        should_close = true;
+                    }
+                }
+            }
+
+            // Every SQL mandate, for a holder of `sessions:supervise`.
+            result = async {
+                match db_mandates_all_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(html) = result {
+                    debug!(user = %user.username, "Sending SQL supervision reload signal");
                     if sender.send(Message::Text(html.into())).await.is_err() {
                         should_close = true;
                     }

@@ -992,6 +992,9 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         rdp_proxy: rdp_proxy.clone(),
         proxy_iacs,
         proxy_mcp: proxy_mcp.clone(),
+        // The SQL proxy is not started by the supervisor yet: the
+        // service stays unavailable and no SQL mandate is issued.
+        proxy_db: None,
         supervisor: supervisor_client.clone(),
         vault_client,
         audit_client,
@@ -1696,6 +1699,20 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
                 Redirect::permanent(&format!("/accounts/all-login-sessions/{uuid}/revoke"))
             }),
         )
+        // SQL access (`[ssh.database]`): the caller's mandates, and
+        // every mandate for a holder of `sessions:supervise`.
+        .route(
+            "/accounts/db-mandates",
+            get(handlers::web::db_mandates_page),
+        )
+        .route(
+            "/accounts/db-mandates/rows",
+            get(handlers::web::db_mandate_rows),
+        )
+        .route(
+            "/accounts/db-mandates/{uuid}/revoke",
+            post(handlers::web::revoke_db_mandate),
+        )
         .route(
             "/accounts/sftp-mandates",
             get(handlers::web::sftp_mandates_page),
@@ -1995,6 +2012,13 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
         .route(
             "/assets/{uuid}/sftp-mandate",
             post(handlers::web::issue_sftp_mandate_for_asset),
+        )
+        // SQL access for native clients (`[ssh.database]`). User zone:
+        // a mandate is for the caller. Answers 404 while the listener
+        // is off or without the permission of the engine of the asset.
+        .route(
+            "/assets/{uuid}/db-mandate",
+            post(handlers::web::issue_db_mandate_for_asset),
         )
         .route(
             "/sessions/terminal/{session_id}/sftp-mandate",
