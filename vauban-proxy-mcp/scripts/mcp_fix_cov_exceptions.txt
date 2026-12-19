@@ -305,3 +305,8 @@ vauban-proxy-mcp/src/tunnel.rs:~Poll::Ready(false) => Poll::Ready(Err(broken()))
 # The OS refusing to start the audit ack reader thread cannot be provoked
 # under `cargo test`; the reader itself is battle-tested.
 vauban-proxy-mcp/src/audit.rs:~warn!(error = %e, "MCP audit ack reader not started");
+
+# proxy modules and shared coverage
+# poll(2) on one descriptor fails only on EFAULT/ENOMEM/EINVAL (nfds over
+# RLIMIT_NOFILE); a closed descriptor comes back as POLLNVAL, not an error.
+vauban-proxy-mcp/src/fd_passing.rs:~Err(e) => warn!(attempt, error = %e, "mcp_proxy: poll_readable failed"),  # poll(2) error the OS cannot be made to return for one fd
