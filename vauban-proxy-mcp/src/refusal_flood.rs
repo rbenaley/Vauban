@@ -14,6 +14,12 @@
 //! counts, and is logged as an error. The count is of refusals, not of
 //! WORM lines; every reason H7 coalesces (`audit::RETRYABLE_DENY_REASONS`)
 //! is one that never counts.
+//!
+//! A perimeter drift (a call outside the sealed mission,
+//! `mcp_mandate::is_perimeter_drift`) is a policy refusal with its own,
+//! stronger sanction: web suspends the group, revokes the key or deletes
+//! the account. It never counts towards the flood, so the flood can
+//! never end the visit before web applies that sanction ([`Class::PerimeterDrift`]).
 
 use std::collections::VecDeque;
 
@@ -117,6 +123,8 @@ pub(crate) const NOT_POLICY_REASONS: [&str; 22] = [
 pub(crate) enum Class {
     Policy,
     NotPolicy,
+    /// A policy refusal ended by the drift sanction, never counted.
+    PerimeterDrift,
     /// In neither list: counted, and logged.
     Unlisted,
 }
@@ -136,7 +144,9 @@ pub(crate) fn classify(decision: &str, reason: &str) -> Class {
         return Class::Unlisted;
     }
     let code = code(reason);
-    if POLICY_REASONS.contains(&code) {
+    if shared::mcp_mandate::is_perimeter_drift(code) {
+        Class::PerimeterDrift
+    } else if POLICY_REASONS.contains(&code) {
         Class::Policy
     } else if NOT_POLICY_REASONS.contains(&code) {
         Class::NotPolicy
@@ -185,7 +195,14 @@ mod tests {
                 "require_plan_story_for_human: summary must be 10..200 (trimmed)",
                 Class::Policy,
             ),
-            ("deny", "step_not_in_contract", Class::Policy),
+            ("deny", "step_not_in_contract", Class::PerimeterDrift),
+            ("deny", "args_mismatch_or_precedence", Class::PerimeterDrift),
+            ("hitl_deny", "mode_not_supported", Class::PerimeterDrift),
+            (
+                "deny",
+                "call_not_in_contract_or_args_mismatch",
+                Class::Policy,
+            ),
             ("deny", "mission_interrupted", Class::NotPolicy),
             ("deny", "mission_expired", Class::NotPolicy),
             ("deny", "pdp_unavailable", Class::NotPolicy),
@@ -255,6 +272,31 @@ mod tests {
         for r in all {
             assert!(src.contains(&format!("\"{r}")), "{r} is never recorded");
         }
+    }
+
+    /// Invariant: every policy reason that is a perimeter drift is
+    /// classified as one, whatever the refused decision or detail, and
+    /// so never counts; no other policy reason is.
+    #[test]
+    fn every_perimeter_drift_is_its_own_class() {
+        for r in POLICY_REASONS {
+            let drift = shared::mcp_mandate::is_perimeter_drift(r);
+            for d in REFUSED_DECISIONS {
+                for reason in [r.to_string(), format!("{r}: detail")] {
+                    let want = if drift {
+                        Class::PerimeterDrift
+                    } else {
+                        Class::Policy
+                    };
+                    assert_eq!(classify(d, &reason), want, "{d} {reason}");
+                }
+            }
+        }
+        let drifts = POLICY_REASONS
+            .iter()
+            .filter(|r| shared::mcp_mandate::is_perimeter_drift(r))
+            .count();
+        assert_eq!(drifts, 3, "the three perimeter drifts are policy reasons");
     }
 
     /// Invariant: a refusal H7 coalesces as retryable is never a policy

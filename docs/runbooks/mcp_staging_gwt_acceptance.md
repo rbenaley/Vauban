@@ -706,6 +706,14 @@ because the server changed it) or a pause causes never count.
    `tools/call` of `list_tasks` within 60 s. Pass: each gets `-32031`;
    Resume it: the next `list_tasks` is answered (a paused visit's
    retries are no flood).
+5. On an access rule whose mission-drift action is `suspend_group`, run
+   an approved mission (section E's setup), send 100 `tools/call` of
+   `vauban_smoke_not_a_tool` within 60 s, then call a tool outside the
+   mission's contract (as in Y.1). Pass: the last call gets `-32033`
+   `mandate_step_denied`; the visit is cut (`mandate_drift`, never
+   `refusal_flood`) with a contestable `D-` decision and the subject is
+   removed from the rule's groups; the JSONL `session_end` has `reason`
+   `mandate_drift`.
 
 ## W3 -- one visit cannot hold the relay
 
