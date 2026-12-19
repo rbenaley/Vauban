@@ -728,14 +728,18 @@ impl Default for RdpProxyConfig {
     }
 }
 
-/// SSH proxy configuration.
+/// SSH listeners for native clients.
 ///
-/// The terminal needs no key here. The section exists for `[ssh.sftp]`.
+/// The terminal needs no key here. The section exists for `[ssh.sftp]`
+/// and `[ssh.database]`.
 #[derive(Debug, Default, Deserialize)]
 pub struct SshConfig {
     /// The SFTP listener served by `vauban-proxy-ssh`.
     #[serde(default)]
     pub sftp: SftpConfig,
+    /// The SQL listener served by `vauban-proxy-db`.
+    #[serde(default)]
+    pub database: DatabaseListenerConfig,
 }
 
 /// `[ssh.sftp]`: the SFTP listener for native clients.
@@ -819,6 +823,136 @@ impl SftpConfig {
     }
 }
 
+/// `[ssh.database]`: the SSH listener SQL clients tunnel through.
+///
+/// Not to be confused with `[database]`, the internal database of
+/// Vauban. The supervisor binds the socket and prepares the host key
+/// before it forks; `vauban-proxy-db` inherits both descriptors.
+/// `vauban-web` reads the same section from the same file to show the
+/// host and the port; `vauban-access` receives `max_mandate_minutes`.
+#[derive(Debug, Deserialize)]
+pub struct DatabaseListenerConfig {
+    /// Master switch. `false`: nothing is bound, no key is created, no
+    /// child is started, no mandate can be issued.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Address the listener binds, `ip:port`. Bound before privileges
+    /// are dropped.
+    #[serde(default)]
+    pub bind_addr: String,
+    /// Host name or address shown to users, the one they give to the
+    /// SSH tab of their SQL client.
+    #[serde(default)]
+    pub advertised_host: String,
+    /// Persistent path of the listener's Ed25519 host key. Distinct
+    /// from the keys of the other listeners.
+    #[serde(default = "default_database_host_key_path")]
+    pub host_key_path: String,
+    /// Minutes during which a mandate can open a new SSH transport.
+    #[serde(default = "default_database_max_mandate_minutes")]
+    pub max_mandate_minutes: u32,
+    /// SSH transports one mandate may hold open at once.
+    #[serde(default = "default_database_max_transports_per_mandate")]
+    pub max_transports_per_mandate: u32,
+    /// SQL channels one transport may carry at once.
+    #[serde(default = "default_database_max_channels_per_transport")]
+    pub max_channels_per_transport: u32,
+    /// Minutes after which a transport that carries no SQL connection
+    /// is closed.
+    #[serde(default = "default_database_transport_idle_minutes")]
+    pub transport_idle_minutes: u32,
+    /// Optional PEM bundle of extra CAs for the TLS of the SQL
+    /// engines. Empty: public roots only.
+    #[serde(default)]
+    pub ca_cert_file: String,
+    /// Development and local tests only: lets a `direct_tls` asset
+    /// target the loopback of the bastion. Parsed and checked in the
+    /// shipped files today; the TCP broker reads it once it serves
+    /// `vauban-proxy-db`, which nothing starts yet.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub allow_loopback_targets: bool,
+}
+
+fn default_database_host_key_path() -> String {
+    "/var/lib/vauban/database_host_ed25519".to_string()
+}
+
+fn default_database_max_mandate_minutes() -> u32 {
+    shared::db_mandate::DEFAULT_MAX_MANDATE_MINUTES
+}
+
+fn default_database_max_transports_per_mandate() -> u32 {
+    shared::db_mandate::DEFAULT_MAX_TRANSPORTS_PER_MANDATE
+}
+
+fn default_database_max_channels_per_transport() -> u32 {
+    shared::db_mandate::DEFAULT_MAX_CHANNELS_PER_TRANSPORT
+}
+
+fn default_database_transport_idle_minutes() -> u32 {
+    shared::db_mandate::DEFAULT_TRANSPORT_IDLE_MINUTES
+}
+
+impl Default for DatabaseListenerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: String::new(),
+            advertised_host: String::new(),
+            host_key_path: default_database_host_key_path(),
+            max_mandate_minutes: default_database_max_mandate_minutes(),
+            max_transports_per_mandate: default_database_max_transports_per_mandate(),
+            max_channels_per_transport: default_database_max_channels_per_transport(),
+            transport_idle_minutes: default_database_transport_idle_minutes(),
+            ca_cert_file: String::new(),
+            allow_loopback_targets: false,
+        }
+    }
+}
+
+impl DatabaseListenerConfig {
+    /// Fail-closed validation of the section alone. A disabled
+    /// listener is not checked: its keys may be left empty. An enabled
+    /// one with a value out of range stops the supervisor at boot.
+    /// What depends on the other sections is
+    /// [`SupervisorConfig::validate_database_listener`].
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.bind_socket_addr().map(|_| ())
+    }
+
+    /// The address to bind, for an enabled listener.
+    pub fn bind_socket_addr(&self) -> Result<std::net::SocketAddr> {
+        shared::db_mandate::ListenerSettings {
+            bind_addr: &self.bind_addr,
+            advertised_host: &self.advertised_host,
+            host_key_path: &self.host_key_path,
+            max_mandate_minutes: self.max_mandate_minutes,
+            max_transports_per_mandate: self.max_transports_per_mandate,
+            max_channels_per_transport: self.max_channels_per_transport,
+            transport_idle_minutes: self.transport_idle_minutes,
+        }
+        .validate()
+        .map_err(|e| anyhow::anyhow!(e))
+    }
+}
+
+/// True when two listening addresses cannot both be bound: the same
+/// port, and the same address or a wildcard on either side. A wildcard
+/// of one family is taken to cover the other, as a dual-stack socket
+/// does. The real `bind` has the last word; this check gives a clear
+/// message before it.
+pub fn listeners_overlap(a: std::net::SocketAddr, b: std::net::SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    let (ip_a, ip_b) = (a.ip().to_canonical(), b.ip().to_canonical());
+    ip_a.is_unspecified() || ip_b.is_unspecified() || ip_a == ip_b
+}
+
 /// Session recording configuration.
 #[derive(Debug, Deserialize)]
 pub struct RecordingConfig {
@@ -836,6 +970,9 @@ pub struct RecordingConfig {
     /// Enable recording of IACS tunnel sessions (PCAP bundle).
     #[serde(default = "default_recording_enabled")]
     pub iacs: bool,
+    /// Enable the journal of SQL sessions (`[ssh.database]`).
+    #[serde(default = "default_recording_enabled")]
+    pub database: bool,
     /// Interval (ms) between periodic `fdatasync` sweeps of the active SSH/RDP
     /// recordings in vauban-audit. 0 disables the sweep (legacy behaviour /
     /// instant rollback knob). Default 1000 ms => RPO ~1 s of media on crash.
@@ -868,6 +1005,10 @@ impl RecordingConfig {
         self.enabled && self.iacs
     }
 
+    pub fn database_recording_enabled(&self) -> bool {
+        self.enabled && self.database
+    }
+
     /// True when vauban-audit should accept recording IPC.
     pub fn audit_enabled(&self) -> bool {
         self.enabled
@@ -882,6 +1023,7 @@ impl Default for RecordingConfig {
             rdp: default_recording_enabled(),
             ssh: default_recording_enabled(),
             iacs: default_recording_enabled(),
+            database: default_recording_enabled(),
             fsync_interval_ms: default_recording_fsync_interval_ms(),
         }
     }
@@ -1503,6 +1645,81 @@ impl SupervisorConfig {
         Ok(())
     }
 
+    /// A SQL connection is never relayed without its journal. The
+    /// listener therefore needs the SQL journal on; asking for one
+    /// without the other stops the boot.
+    pub fn validate_database_recording(&self) -> Result<()> {
+        if self.ssh.database.enabled && !self.recording.database_recording_enabled() {
+            anyhow::bail!(
+                "[ssh.database] enabled = true requires [recording] enabled = true and \
+                 database = true: a SQL connection is never relayed without its journal"
+            );
+        }
+        Ok(())
+    }
+
+    /// What an enabled `[ssh.database]` needs from the rest of the
+    /// configuration. A disabled listener is not checked.
+    ///
+    /// - its service section, with the account the child runs under;
+    /// - a host key of its own: a key shared with another listener
+    ///   would let one be taken for the other;
+    /// - an address that does not overlap an active listener.
+    pub fn validate_database_listener(&self) -> Result<()> {
+        let db = &self.ssh.database;
+        if !db.enabled {
+            return Ok(());
+        }
+        let addr = db.bind_socket_addr()?;
+        if !self.services.contains_key("proxy_db") {
+            anyhow::bail!("[ssh.database] enabled = true requires a [services.proxy_db] section");
+        }
+        let key = db.host_key_path.trim();
+        for (section, other) in [
+            ("[ssh.sftp]", self.ssh.sftp.host_key_path.as_str()),
+            (
+                "[industrial.iacs_tunnel]",
+                self.industrial.iacs_tunnel.host_key_path.as_str(),
+            ),
+        ] {
+            if key == other.trim() {
+                anyhow::bail!(
+                    "[ssh.database] host_key_path must not be the host key of {section}: \
+                     each listener has a key of its own"
+                );
+            }
+        }
+        let mut active: Vec<(&str, std::net::SocketAddr)> = Vec::new();
+        if self.ssh.sftp.enabled {
+            active.push(("[ssh.sftp]", self.ssh.sftp.bind_socket_addr()?));
+        }
+        if self.industrial.enabled
+            && let Ok(iacs) = self
+                .industrial
+                .iacs_tunnel
+                .bind_addr
+                .parse::<std::net::SocketAddr>()
+        {
+            active.push(("[industrial.iacs_tunnel]", iacs));
+        }
+        let bundle = db.ca_cert_file.trim();
+        if !bundle.is_empty() && !Path::new(bundle).is_file() {
+            anyhow::bail!(
+                "[ssh.database] ca_cert_file = {bundle:?} is not a readable file: \
+                 leave it empty to trust the public roots only"
+            );
+        }
+        for (section, other) in active {
+            if listeners_overlap(addr, other) {
+                anyhow::bail!(
+                    "[ssh.database] bind_addr = {addr} overlaps the listener of {section} \
+                     ({other}): two listeners cannot share an address and a port"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Load configuration from a TOML file.
     /// Used by tests and for loading from specific paths.
     #[allow(dead_code)]
@@ -1519,6 +1736,9 @@ impl SupervisorConfig {
         config.security.validate()?;
         config.ssh.sftp.validate()?;
         config.validate_sftp_recording()?;
+        config.ssh.database.validate()?;
+        config.validate_database_recording()?;
+        config.validate_database_listener()?;
 
         Ok(config)
     }
@@ -1632,6 +1852,9 @@ impl SupervisorConfig {
         config.security.validate()?;
         config.ssh.sftp.validate()?;
         config.validate_sftp_recording()?;
+        config.ssh.database.validate()?;
+        config.validate_database_recording()?;
+        config.validate_database_listener()?;
 
         Ok(config)
     }
@@ -1720,6 +1943,31 @@ impl SupervisorConfig {
                 vars.push((
                     shared::sftp_mandate::env::MAX_MANDATE_MINUTES.to_string(),
                     self.ssh.sftp.max_mandate_minutes.to_string(),
+                ));
+                // Opening window of a SQL mandate, set the same way.
+                vars.push((
+                    shared::db_mandate::env::MAX_MANDATE_MINUTES.to_string(),
+                    self.ssh.database.max_mandate_minutes.to_string(),
+                ));
+            }
+            "proxy_db" => {
+                // The descriptors (listener, host key, CA bundle) are
+                // added by the spawn sites, which hold them.
+                vars.push((
+                    "VAUBAN_RECORDING_ENABLED".to_string(),
+                    self.recording.database_recording_enabled().to_string(),
+                ));
+                vars.push((
+                    shared::db_mandate::env::MAX_TRANSPORTS_PER_MANDATE.to_string(),
+                    self.ssh.database.max_transports_per_mandate.to_string(),
+                ));
+                vars.push((
+                    shared::db_mandate::env::MAX_CHANNELS_PER_TRANSPORT.to_string(),
+                    self.ssh.database.max_channels_per_transport.to_string(),
+                ));
+                vars.push((
+                    shared::db_mandate::env::TRANSPORT_IDLE_MINUTES.to_string(),
+                    self.ssh.database.transport_idle_minutes.to_string(),
                 ));
             }
             "proxy_rdp" => {
@@ -2115,7 +2363,9 @@ mod tests {
 
         assert!(config.environment.is_development());
         assert!(!config.supervisor.privsep);
-        assert_eq!(config.services.len(), 10);
+        // Ten services that start, and `proxy_db`, declared for the
+        // SQL listener and started by nothing yet.
+        assert_eq!(config.services.len(), 11);
     }
 
     #[test]
@@ -3110,13 +3360,476 @@ mod tests {
         )));
     }
 
+    // ==================== [ssh.database] ====================
+
+    fn database_enabled() -> DatabaseListenerConfig {
+        DatabaseListenerConfig {
+            enabled: true,
+            bind_addr: "192.0.2.10:2223".to_string(),
+            advertised_host: "bastion.contoso.com".to_string(),
+            ..DatabaseListenerConfig::default()
+        }
+    }
+
+    /// `test_config()` with the SQL listener on and nothing else in
+    /// its way.
+    fn config_with_database() -> SupervisorConfig {
+        let mut config = load_default_toml_only();
+        config.ssh.sftp.enabled = false;
+        config.industrial.enabled = false;
+        config.ssh.database = database_enabled();
+        config
+    }
+
+    #[test]
+    fn database_is_disabled_by_default_and_then_unchecked() {
+        let db = DatabaseListenerConfig::default();
+        assert!(!db.enabled);
+        assert_eq!(db.bind_addr, "");
+        assert_eq!(db.max_mandate_minutes, 15);
+        assert_eq!(db.max_transports_per_mandate, 4);
+        assert_eq!(db.max_channels_per_transport, 16);
+        assert_eq!(db.transport_idle_minutes, 30);
+        assert_eq!(db.ca_cert_file, "");
+        assert!(!db.allow_loopback_targets);
+        assert_eq!(db.host_key_path, "/var/lib/vauban/database_host_ed25519");
+        // Empty keys are fine while the listener is off.
+        assert!(db.validate().is_ok());
+        assert!(!SshConfig::default().database.enabled);
+        // An absent section is a disabled one.
+        let ssh: SshConfig = toml::from_str("").expect("empty ssh table");
+        assert!(!ssh.database.enabled);
+    }
+
+    #[test]
+    fn database_section_is_read_from_toml() {
+        let ssh: SshConfig = toml::from_str(
+            r#"
+            [database]
+            enabled = true
+            bind_addr = "192.0.2.10:2223"
+            advertised_host = "bastion.contoso.com"
+            host_key_path = "/var/lib/vauban/database_host_ed25519"
+            max_mandate_minutes = 30
+            max_transports_per_mandate = 2
+            max_channels_per_transport = 8
+            transport_idle_minutes = 10
+            ca_cert_file = "/usr/local/etc/vauban/certs/sql-ca.pem"
+            allow_loopback_targets = true
+            "#,
+        )
+        .expect("ssh table");
+        let db = &ssh.database;
+        assert!(db.enabled);
+        assert_eq!(db.max_mandate_minutes, 30);
+        assert_eq!(db.max_transports_per_mandate, 2);
+        assert_eq!(db.max_channels_per_transport, 8);
+        assert_eq!(db.transport_idle_minutes, 10);
+        assert_eq!(db.ca_cert_file, "/usr/local/etc/vauban/certs/sql-ca.pem");
+        assert!(db.allow_loopback_targets);
+        assert_eq!(
+            db.bind_socket_addr().unwrap().to_string(),
+            "192.0.2.10:2223"
+        );
+        // The SFTP section next to it is untouched.
+        assert!(!ssh.sftp.enabled);
+    }
+
+    #[test]
+    fn database_enabled_with_a_bad_value_is_refused() {
+        assert!(database_enabled().validate().is_ok());
+        let cases: Vec<(DatabaseListenerConfig, &str)> = vec![
+            (
+                DatabaseListenerConfig {
+                    bind_addr: String::new(),
+                    ..database_enabled()
+                },
+                "bind_addr",
+            ),
+            (
+                DatabaseListenerConfig {
+                    bind_addr: "192.0.2.10:0".to_string(),
+                    ..database_enabled()
+                },
+                "bind_addr",
+            ),
+            (
+                DatabaseListenerConfig {
+                    advertised_host: "mysql://bastion".to_string(),
+                    ..database_enabled()
+                },
+                "advertised_host",
+            ),
+            (
+                DatabaseListenerConfig {
+                    host_key_path: " ".to_string(),
+                    ..database_enabled()
+                },
+                "host_key_path",
+            ),
+            (
+                DatabaseListenerConfig {
+                    max_mandate_minutes: 0,
+                    ..database_enabled()
+                },
+                "max_mandate_minutes",
+            ),
+            (
+                DatabaseListenerConfig {
+                    max_mandate_minutes: 1441,
+                    ..database_enabled()
+                },
+                "max_mandate_minutes",
+            ),
+            (
+                DatabaseListenerConfig {
+                    max_transports_per_mandate: 17,
+                    ..database_enabled()
+                },
+                "max_transports_per_mandate",
+            ),
+            (
+                DatabaseListenerConfig {
+                    max_channels_per_transport: 65,
+                    ..database_enabled()
+                },
+                "max_channels_per_transport",
+            ),
+            (
+                DatabaseListenerConfig {
+                    transport_idle_minutes: 0,
+                    ..database_enabled()
+                },
+                "transport_idle_minutes",
+            ),
+        ];
+        for (cfg, key) in cases {
+            let err = cfg.validate().expect_err(key).to_string();
+            assert!(err.contains("[ssh.database]") && err.contains(key), "{err}");
+        }
+    }
+
+    #[test]
+    fn database_validation_runs_at_both_load_sites() {
+        let source = include_str!("config.rs");
+        let prod = source.split("#[cfg(test)]").next().unwrap();
+        for call in [
+            "config.ssh.database.validate()?;",
+            "config.validate_database_recording()?;",
+            "config.validate_database_listener()?;",
+        ] {
+            assert_eq!(prod.matches(call).count(), 2, "{call}");
+        }
+    }
+
+    #[test]
+    fn database_requires_its_journal() {
+        let mut config = config_with_database();
+        assert!(config.recording.database_recording_enabled());
+        assert!(config.validate_database_recording().is_ok());
+        config.recording.database = false;
+        let err = config
+            .validate_database_recording()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("[ssh.database]") && err.contains("journal"),
+            "{err}"
+        );
+        config.recording.database = true;
+        config.recording.enabled = false;
+        assert!(config.validate_database_recording().is_err());
+        // Off, the listener asks for nothing.
+        config.ssh.database.enabled = false;
+        assert!(config.validate_database_recording().is_ok());
+        // The SSH switch is another journal: turning it off does not
+        // stop the SQL listener, and the reverse.
+        let mut config = config_with_database();
+        config.recording.ssh = false;
+        assert!(config.validate_database_recording().is_ok());
+    }
+
+    #[test]
+    fn database_requires_its_service_section() {
+        let mut config = config_with_database();
+        assert!(config.validate_database_listener().is_ok());
+        config.services.remove("proxy_db");
+        let err = config.validate_database_listener().unwrap_err().to_string();
+        assert!(err.contains("[services.proxy_db]"), "{err}");
+        // Off, nothing is required.
+        config.ssh.database.enabled = false;
+        assert!(config.validate_database_listener().is_ok());
+    }
+
+    /// A key shared with another listener would let one be taken for
+    /// the other: refused even when that other listener is off.
+    #[test]
+    fn attack_database_listener_sharing_a_host_key_is_refused() {
+        let mut config = config_with_database();
+        config.ssh.database.host_key_path = config.ssh.sftp.host_key_path.clone();
+        let err = config.validate_database_listener().unwrap_err().to_string();
+        assert!(
+            err.contains("host_key_path") && err.contains("[ssh.sftp]"),
+            "{err}"
+        );
+
+        let mut config = config_with_database();
+        config.ssh.database.host_key_path =
+            format!(" {} ", config.industrial.iacs_tunnel.host_key_path);
+        let err = config.validate_database_listener().unwrap_err().to_string();
+        assert!(err.contains("[industrial.iacs_tunnel]"), "{err}");
+    }
+
+    #[test]
+    fn listeners_overlap_on_the_same_port_and_address() {
+        let a = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        // Different ports never overlap.
+        assert!(!listeners_overlap(a("0.0.0.0:2222"), a("0.0.0.0:2223")));
+        // Same port, distinct addresses: both can be bound.
+        assert!(!listeners_overlap(
+            a("192.0.2.10:2223"),
+            a("192.0.2.11:2223")
+        ));
+        assert!(!listeners_overlap(
+            a("192.0.2.10:2223"),
+            a("[2001:db8::10]:2223")
+        ));
+        // Same address.
+        assert!(listeners_overlap(
+            a("192.0.2.10:2223"),
+            a("192.0.2.10:2223")
+        ));
+        // A wildcard on either side, of either family.
+        assert!(listeners_overlap(a("0.0.0.0:2223"), a("192.0.2.10:2223")));
+        assert!(listeners_overlap(a("192.0.2.10:2223"), a("0.0.0.0:2223")));
+        assert!(listeners_overlap(a("[::]:2223"), a("192.0.2.10:2223")));
+        assert!(listeners_overlap(a("[::]:2223"), a("0.0.0.0:2223")));
+        // An IPv4-mapped address is the IPv4 address.
+        assert!(listeners_overlap(
+            a("[::ffff:192.0.2.10]:2223"),
+            a("192.0.2.10:2223")
+        ));
+    }
+
+    #[test]
+    fn attack_database_listener_on_the_port_of_another_is_refused() {
+        // The SFTP listener, when it is on.
+        let mut config = config_with_database();
+        config.ssh.sftp = sftp_enabled();
+        assert!(config.validate_database_listener().is_ok(), "2222 and 2223");
+        config.ssh.database.bind_addr = "0.0.0.0:2222".to_string();
+        let err = config.validate_database_listener().unwrap_err().to_string();
+        assert!(
+            err.contains("overlaps") && err.contains("[ssh.sftp]"),
+            "{err}"
+        );
+        // Off, the SFTP section holds nothing.
+        config.ssh.sftp.enabled = false;
+        assert!(config.validate_database_listener().is_ok());
+
+        // The IACS tunnel listener, when the industrial surface is on.
+        let mut config = config_with_database();
+        let iacs: std::net::SocketAddr = config
+            .industrial
+            .iacs_tunnel
+            .bind_addr
+            .parse()
+            .expect("iacs bind_addr");
+        config.ssh.database.bind_addr = format!("192.0.2.10:{}", iacs.port());
+        assert!(
+            config.validate_database_listener().is_ok(),
+            "industrial off"
+        );
+        config.industrial.enabled = true;
+        let overlaps = listeners_overlap(config.ssh.database.bind_socket_addr().unwrap(), iacs);
+        assert_eq!(config.validate_database_listener().is_err(), overlaps);
+        config.ssh.database.bind_addr = format!("0.0.0.0:{}", iacs.port());
+        let err = config.validate_database_listener().unwrap_err().to_string();
+        assert!(err.contains("[industrial.iacs_tunnel]"), "{err}");
+    }
+
+    #[test]
+    fn database_ca_bundle_must_be_a_file_when_set() {
+        let mut config = config_with_database();
+        assert!(
+            config.validate_database_listener().is_ok(),
+            "empty: public roots"
+        );
+        let dir = std::env::temp_dir().join(format!("vauban-db-ca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        // A directory is not a bundle, nor is a missing path.
+        for bad in [dir.clone(), dir.join("missing.pem")] {
+            config.ssh.database.ca_cert_file = bad.to_string_lossy().into_owned();
+            let err = config.validate_database_listener().unwrap_err().to_string();
+            assert!(err.contains("ca_cert_file"), "{err}");
+        }
+        let bundle = dir.join("ca.pem");
+        std::fs::write(&bundle, "-----BEGIN CERTIFICATE-----\n").expect("bundle");
+        config.ssh.database.ca_cert_file = bundle.to_string_lossy().into_owned();
+        assert!(config.validate_database_listener().is_ok());
+        // Off, the path is not looked at.
+        config.ssh.database.ca_cert_file = dir.join("missing.pem").to_string_lossy().into_owned();
+        config.ssh.database.enabled = false;
+        assert!(config.validate_database_listener().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What ships: the listener is off in every profile at this stage,
+    /// its keys are filled in, and the loopback flag is false.
+    #[test]
+    fn database_listener_ships_off_with_its_keys_filled_in() {
+        for file in [
+            "default.toml",
+            "vauban.conf",
+            "development.toml",
+            "testing.toml",
+        ] {
+            let contents = std::fs::read_to_string(test_config_dir().join(file)).expect(file);
+            let section = contents
+                .split("\n[ssh.database]\n")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{file}: [ssh.database] missing"))
+                .split("\n[")
+                .next()
+                .expect("section body");
+            for line in [
+                "enabled = false",
+                "bind_addr = \"0.0.0.0:2223\"",
+                "max_mandate_minutes = 15",
+                "max_transports_per_mandate = 4",
+                "max_channels_per_transport = 16",
+                "transport_idle_minutes = 30",
+                "ca_cert_file = \"\"",
+                "allow_loopback_targets = false",
+            ] {
+                assert!(
+                    section.lines().any(|l| l == line),
+                    "{file}: [ssh.database] must hold `{line}`"
+                );
+            }
+            assert!(section.contains("\nadvertised_host = \""), "{file}");
+            assert!(section.contains("\nhost_key_path = \""), "{file}");
+            // The block sits right after [ssh.sftp].
+            let before = contents.split("\n[ssh.database]\n").next().expect("head");
+            let last_section = before
+                .lines()
+                .rev()
+                .find(|l| l.starts_with('['))
+                .expect("a section before");
+            assert_eq!(last_section, "[ssh.sftp]", "{file}");
+        }
+        let default = load_default_toml_only();
+        assert!(!default.ssh.database.enabled);
+        assert!(!default.ssh.database.allow_loopback_targets);
+        assert!(default.services.contains_key("proxy_db"));
+        assert!(default.recording.database);
+        // With its shipped values, turning it on is one line.
+        let mut on = load_default_toml_only();
+        on.ssh.database.enabled = true;
+        assert!(on.ssh.database.validate().is_ok());
+        assert!(on.validate_database_recording().is_ok());
+        assert!(on.validate_database_listener().is_ok());
+    }
+
+    /// Production: uid and gid 911, and nothing starts the service.
+    #[test]
+    fn proxy_db_is_declared_and_not_started() {
+        let conf = std::fs::read_to_string(test_config_dir().join("vauban.conf")).expect("conf");
+        let section = conf
+            .split("\n[services.proxy_db]\n")
+            .nth(1)
+            .expect("[services.proxy_db]")
+            .split("\n[")
+            .next()
+            .expect("body");
+        for line in [
+            "name = \"vauban-proxy-db\"",
+            "binary = \"vauban-proxy-db\"",
+            "uid = 911",
+            "gid = 911",
+        ] {
+            assert!(section.lines().any(|l| l == line), "{line}");
+        }
+        assert!(
+            !test_config().startup_order().contains(&"proxy_db"),
+            "the service is not part of the build yet: nothing starts it"
+        );
+    }
+
+    #[test]
+    fn database_env_reaches_access_and_its_own_proxy_only() {
+        let mut config = config_with_database();
+        config.ssh.database.max_mandate_minutes = 45;
+        config.ssh.database.max_transports_per_mandate = 3;
+        config.ssh.database.max_channels_per_transport = 9;
+        config.ssh.database.transport_idle_minutes = 7;
+        let var = |service: &str, name: &str| {
+            config
+                .service_env_vars(service)
+                .into_iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v)
+        };
+        assert_eq!(
+            var("access", "VAUBAN_DB_MAX_MANDATE_MINUTES").as_deref(),
+            Some("45")
+        );
+        assert_eq!(
+            var("proxy_db", "VAUBAN_DB_MAX_TRANSPORTS_PER_MANDATE").as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            var("proxy_db", "VAUBAN_DB_MAX_CHANNELS_PER_TRANSPORT").as_deref(),
+            Some("9")
+        );
+        assert_eq!(
+            var("proxy_db", "VAUBAN_DB_TRANSPORT_IDLE_MINUTES").as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            var("proxy_db", "VAUBAN_RECORDING_ENABLED").as_deref(),
+            Some("true")
+        );
+        // The opening window is a matter for vauban-access alone.
+        assert_eq!(var("proxy_db", "VAUBAN_DB_MAX_MANDATE_MINUTES"), None);
+        for service in [
+            "web",
+            "auth",
+            "vault",
+            "audit",
+            "proxy_ssh",
+            "proxy_rdp",
+            "proxy_iacs",
+            "proxy_mcp",
+            "mailer",
+        ] {
+            assert!(
+                !config
+                    .service_env_vars(service)
+                    .iter()
+                    .any(|(k, _)| k.starts_with("VAUBAN_DB_")),
+                "{service}"
+            );
+        }
+        // No SFTP variable reaches the SQL proxy.
+        assert!(
+            !config
+                .service_env_vars("proxy_db")
+                .iter()
+                .any(|(k, _)| k.starts_with("VAUBAN_SFTP_"))
+        );
+    }
+
     #[test]
     fn test_service_env_vars_access() {
         let config = test_config();
         let vars = config.service_env_vars("access");
-        assert_eq!(vars.len(), 5);
+        assert_eq!(vars.len(), 6);
         assert_eq!(vars[4].0, "VAUBAN_SFTP_MAX_MANDATE_MINUTES");
         assert_eq!(vars[4].1, "15");
+        assert_eq!(vars[5].0, "VAUBAN_DB_MAX_MANDATE_MINUTES");
+        assert_eq!(vars[5].1, "15");
         assert_eq!(vars[0].0, "VAUBAN_ACCESS_MODEL_PATH");
         assert_eq!(vars[0].1, "config/access/model.conf");
         assert_eq!(vars[1].0, "VAUBAN_ACCESS_POLICY_PATH");

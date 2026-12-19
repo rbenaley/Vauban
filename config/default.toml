@@ -73,6 +73,13 @@ binary = "vauban-proxy-iacs"
 name = "vauban-proxy-mcp"
 binary = "vauban-proxy-mcp"
 
+# SQL listener for native clients. Spawned only when
+# `[ssh.database].enabled = true`. Production assigns uid/gid 911
+# (vb-db) in vauban.conf.
+[services.proxy_db]
+name = "vauban-proxy-db"
+binary = "vauban-proxy-db"
+
 [services.web]
 name = "vauban-web"
 binary = "vauban-web"
@@ -240,6 +247,54 @@ max_mandate_minutes = 15
 max_connections_per_mandate = 2
 
 # ==============================================================================
+# SSH: DATABASE LISTENER FOR SQL CLIENTS
+# ==============================================================================
+#
+# Use the SQL client's SSH tunnel or a local OpenSSH tunnel. Sign in as
+# "vauban" with a short-lived secret displayed once in the web interface
+# after a TOTP check. The mandate identifies the user, the asset and
+# the engine; the client chooses none of them. Each SQL
+# connection is opened by Vauban to the asset and its commands are written
+# to the session journal. Not to be confused with [database], the internal
+# database of Vauban.
+#
+# Off by default: nothing is bound and no host key is created. The
+# service that serves this listener is not part of this build yet: the
+# section is read and checked, and must stay off.
+# Decisions: docs/adr/012-db-mandate.md
+
+[ssh.database]
+enabled = false
+# Address the listener binds, "ip:port". Bound by the supervisor before
+# privileges are dropped. The socket must not conflict with other active
+# listeners, including [ssh.sftp] and [industrial.iacs_tunnel].
+bind_addr = "0.0.0.0:2223"
+# Host name or address shown to users with the mandate. It is the one
+# they give to the SSH tab of their SQL client.
+advertised_host = "bastion.example.com"
+# Ed25519 host key of the listener, created on first start (mode 0600).
+# Its fingerprint is shown with the mandate.
+host_key_path = "vauban-proxy-db/certs/database_host_ed25519"
+# Minutes during which a mandate can open a new SSH tunnel. An open tunnel
+# lives as long as a terminal session would. 1 to 1440.
+max_mandate_minutes = 15
+# SSH tunnels one mandate may hold open at once. 1 to 16.
+max_transports_per_mandate = 4
+# SQL channels one tunnel may carry at once. An IDE may open several
+# connections for a single console. 1 to 64.
+max_channels_per_transport = 16
+# Minutes after which a tunnel that carries no SQL connection is closed.
+# 1 to 1440.
+transport_idle_minutes = 30
+# Optional PEM bundle of extra CAs for the TLS of the SQL engines, read
+# before confinement. Empty: public roots only. An asset with its own CA
+# trusts that CA alone.
+ca_cert_file = ""
+# Development and local E2E only: lets "direct_tls" assets target the
+# loopback of the bastion. Must stay false in production.
+allow_loopback_targets = false
+
+# ==============================================================================
 # RDP CONFIGURATION
 # ==============================================================================
 
@@ -360,6 +415,7 @@ recording_daily_cron_timezone = "Europe/Brussels"
 rdp = true
 ssh = true
 iacs = true
+database = true
 
 # Hydrator
 hydration_daily_cron_hour = 4

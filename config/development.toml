@@ -230,6 +230,42 @@ max_mandate_minutes = 15
 # Connections one mandate may hold open at once. 1 to 16.
 max_connections_per_mandate = 2
 
+# SQL listener for native clients. Off here until the service that
+# serves it is part of the build; it is then turned on in development,
+# as [ssh.sftp] is, with advertised_host = "localhost" and
+# allow_loopback_targets = true for a local engine.
+# Decisions: docs/adr/012-db-mandate.md
+[ssh.database]
+enabled = false
+# Address the listener binds, "ip:port". Bound by the supervisor before
+# privileges are dropped. The socket must not conflict with other active
+# listeners, including [ssh.sftp] and [industrial.iacs_tunnel].
+bind_addr = "0.0.0.0:2223"
+# Host name or address shown to users with the mandate. It is the one
+# they give to the SSH tab of their SQL client.
+advertised_host = "localhost"
+# Ed25519 host key of the listener, created on first start (mode 0600).
+# Its fingerprint is shown with the mandate.
+host_key_path = "vauban-proxy-db/certs/database_host_ed25519"
+# Minutes during which a mandate can open a new SSH tunnel. An open tunnel
+# lives as long as a terminal session would. 1 to 1440.
+max_mandate_minutes = 15
+# SSH tunnels one mandate may hold open at once. 1 to 16.
+max_transports_per_mandate = 4
+# SQL channels one tunnel may carry at once. An IDE may open several
+# connections for a single console. 1 to 64.
+max_channels_per_transport = 16
+# Minutes after which a tunnel that carries no SQL connection is closed.
+# 1 to 1440.
+transport_idle_minutes = 30
+# Optional PEM bundle of extra CAs for the TLS of the SQL engines, read
+# before confinement. Empty: public roots only. An asset with its own CA
+# trusts that CA alone.
+ca_cert_file = ""
+# Development and local E2E only: lets "direct_tls" assets target the
+# loopback of the bastion. Must stay false in production.
+allow_loopback_targets = false
+
 [rdp]
 video_bitrate_bps = 5_000_000
 # Chroma resolution of the H.264 stream sent to the browser: "avc420"
@@ -260,6 +296,7 @@ recording_daily_cron_timezone = "Europe/Brussels"
 rdp = true
 ssh = true
 iacs = true
+database = true
 
 # Hydrator
 hydration_daily_cron_hour = 4
