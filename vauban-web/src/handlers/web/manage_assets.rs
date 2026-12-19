@@ -2074,6 +2074,34 @@ pub async fn delete_asset_web(
         );
     }
 
+    // An SSH asset that SQL assets still use as their gateway is not
+    // deleted from under them: they would be left with a route that
+    // leads nowhere. The administrator is told which ones to change
+    // first. vauban-access checks the gateway again at each use, so a
+    // SQL asset attached between this check and the deletion still
+    // opens nothing.
+    if asset_type_val == AssetType::Ssh {
+        match crate::services::db_route::dependents_of_gateway(&mut conn, asset_id).await {
+            Ok(dependents) if !dependents.is_empty() => {
+                let message = crate::services::db_route::gateway_in_use_message(&dependents);
+                return htmx_or_flash_redirect(
+                    &headers,
+                    flash.error(&message),
+                    &format!("/assets/manage/{}", asset_uuid),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(asset_id, error = %e, "asset delete: gateway dependents lookup failed");
+                return htmx_or_flash_redirect(
+                    &headers,
+                    flash.error("Failed to delete asset. Please try again."),
+                    &format!("/assets/manage/{}", asset_uuid),
+                );
+            }
+        }
+    }
+
     let now = Utc::now();
     // Issue #22 — re-stamp `updated_by_id` on soft-delete: the
     // tombstone's audit pair must reflect the operator that

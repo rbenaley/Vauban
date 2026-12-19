@@ -1273,6 +1273,14 @@ pub struct AssetDetail {
     pub is_deleted: bool,
     pub deleted_at: Option<DateTime<Utc>>,
     pub connection_username: String,
+    /// SQL assets only: `direct_tls`, `ssh_tls` or `ssh_loopback`.
+    pub db_route_mode: Option<String>,
+    /// SQL assets on an SSH route: internal id of the gateway asset.
+    pub ssh_gateway_asset_id: Option<i32>,
+    /// SQL assets under TLS: the name the certificate must carry.
+    pub db_tls_server_name: Option<String>,
+    /// SQL assets only: revision of the route.
+    pub db_route_revision: Option<i32>,
 }
 
 impl From<Asset> for AssetDetail {
@@ -1305,6 +1313,10 @@ impl From<Asset> for AssetDetail {
             is_deleted: asset.is_deleted,
             deleted_at: asset.deleted_at,
             connection_username: asset.connection_username,
+            db_route_mode: asset.db_route_mode,
+            ssh_gateway_asset_id: asset.ssh_gateway_asset_id,
+            db_tls_server_name: asset.db_tls_server_name,
+            db_route_revision: asset.db_route_revision,
         }
     }
 }
@@ -1410,6 +1422,12 @@ pub struct CreateAssetRequest {
     /// name (`corp.example.com`): it is the Kerberos realm.
     #[serde(default)]
     pub rdp_domain: Option<String>,
+    /// Route, trust anchors and role of a SQL asset (`db_route_mode`,
+    /// `db_gateway_asset_uuid`, `db_tls_server_name`, `db_tls_ca_pem`,
+    /// `db_tls_cert_pin`, `db_database`, `db_role`). Required for a
+    /// SQL asset; refused on any other.
+    #[serde(flatten)]
+    pub db: crate::services::db_route::DbRouteFields,
 }
 
 /// Asset update request.
@@ -1435,6 +1453,11 @@ pub struct UpdateAssetRequest {
     /// an empty string clears it.
     #[serde(default)]
     pub rdp_domain: Option<String>,
+    /// Route, trust anchors and role of a SQL asset. An absent field
+    /// keeps the stored value; an empty string clears an optional one.
+    /// Refused on an asset that is not a SQL asset.
+    #[serde(flatten)]
+    pub db: crate::services::db_route::DbRouteFields,
 }
 
 #[cfg(test)]
@@ -2073,6 +2096,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_ok());
@@ -2092,6 +2116,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_err());
@@ -2111,6 +2136,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_err());
@@ -2130,6 +2156,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_err());
@@ -2737,6 +2764,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         let debug_str = format!("{:?}", request);
@@ -2755,6 +2783,7 @@ mod tests {
             description: Some("Cloned".to_string()),
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         let cloned = request.clone();
@@ -2775,6 +2804,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_err());
@@ -2794,6 +2824,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_err());
@@ -2811,6 +2842,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         let debug_str = format!("{:?}", request);
@@ -2827,6 +2859,7 @@ mod tests {
             description: Some("Updated description".to_string()),
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         let cloned = request.clone();

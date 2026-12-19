@@ -22,6 +22,7 @@ pub mod broker_latency;
 pub mod connect_mfa;
 pub mod connections;
 pub mod dashboard;
+pub mod db_route;
 pub mod iacs;
 pub use vauban_web_evidence::analyzer as iacs_packet_analyzer;
 pub mod iacs_tunnel;

@@ -348,6 +348,27 @@ impl TestApp {
             .await
     }
 
+    /// Variant with `[ssh.database] enabled = true`: the SQL asset
+    /// types are offered and SQL assets can be created. Its own
+    /// singleton: the default app keeps the listener off, as the
+    /// shipped configuration does.
+    pub async fn spawn_database() -> &'static TestApp {
+        static DATABASE_APP: OnceCell<TestApp> = OnceCell::const_new();
+        DATABASE_APP
+            .get_or_init(|| async {
+                let auth_client = Self::shared_ldap_auth_client().await;
+                Self::create_inner_with(Some(auth_client), |config| {
+                    config.ssh.database.enabled = true;
+                    config.ssh.database.bind_addr = "192.0.2.10:2223".to_string();
+                    config.ssh.database.advertised_host = "bastion.contoso.com".to_string();
+                    // Its own pool, next to the others': kept small.
+                    config.database.max_connections = 8;
+                })
+                .await
+            })
+            .await
+    }
+
     /// Variant with `[rdp] ntlm_policy = "deny"`: RDP sessions in a mode
     /// that is not a Kerberos mode are refused, and the asset forms
     /// disable the NTLM option. Its own singleton, so the default app
@@ -1709,6 +1730,17 @@ pub mod test_db {
             .execute(conn)
             .await
             .ok();
+        // SQL listener: transports, then mandates. Both would go with
+        // their user or their asset; they are removed here by name so
+        // that a failure says which table it was.
+        for table in ["db_transports", "db_mandates"] {
+            if let Err(e) = diesel::sql_query(format!("DELETE FROM {table}"))
+                .execute(conn)
+                .await
+            {
+                panic!("test cleanup: DELETE FROM {table} failed: {e}");
+            }
+        }
         // Contestations reference users and vauban_groups with RESTRICT.
         diesel::sql_query("DELETE FROM access_contestations")
             .execute(conn)
