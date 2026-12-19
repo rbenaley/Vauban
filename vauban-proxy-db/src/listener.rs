@@ -696,6 +696,13 @@ impl Drop for SessionReport {
                 self.outcome.bytes_to_engine,
                 self.outcome.bytes_to_client,
             );
+            // A journal that could not be written to its end: said to
+            // vauban-web, which marks the recording of the session.
+            if stats.partial {
+                self.backend.report(Message::RecordingLossObserved {
+                    session_id: self.session_id.clone(),
+                });
+            }
             self.backend.seal(Message::DbRecordingEnd {
                 session_id: self.session_id.clone(),
                 protocol: open.protocol,

@@ -928,6 +928,11 @@ async fn attack_journal_lost_in_flight_ends_the_connection() {
         matches!(&seals[0], Message::DbRecordingEnd { partial: true, .. }),
         "{seals:?}"
     );
+    // And vauban-web is told that this recording is incomplete.
+    let session = bench.backend.sessions_opened()[0].clone();
+    assert!(bench.backend.reports().iter().any(
+        |m| matches!(m, Message::RecordingLossObserved { session_id } if *session_id == session)
+    ));
     assert_eq!(bench.listener.transports(), 1);
 }
 

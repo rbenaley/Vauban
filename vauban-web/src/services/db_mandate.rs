@@ -1038,6 +1038,28 @@ pub async fn session_recorded(state: &AppState, session_id: &str, recording_dir:
         == 1
 }
 
+/// The journal of a SQL connection could not be written to its end:
+/// its recording is marked incomplete, for good. `true` when the
+/// session is a SQL connection.
+///
+/// The SQL proxy names a session identifier; only the row of a SQL
+/// connection can be marked this way.
+pub async fn session_recording_lost(state: &AppState, session_id: &str) -> bool {
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return false;
+    };
+    if sql_row(&mut conn, session_id).await.is_none() {
+        tracing::warn!(
+            session_id,
+            "sql: journal loss of a connection unknown to the database"
+        );
+        return false;
+    }
+    drop(conn);
+    crate::services::recording_loss::mark_session_recording_lossy(&state.db_pool, session_id).await;
+    true
+}
+
 /// A SQL connection is established: its row becomes active. `true`
 /// when a row changed.
 pub async fn session_opened(state: &AppState, session_id: &str) -> bool {
@@ -1146,6 +1168,9 @@ pub async fn on_proxy_event(state: &AppState, message: Message) {
             recording_dir,
         } => {
             session_recorded(state, &session_id, &recording_dir).await;
+        }
+        Message::RecordingLossObserved { session_id } => {
+            session_recording_lost(state, &session_id).await;
         }
         Message::DbSessionOpened { session_id, .. } => {
             session_opened(state, &session_id).await;

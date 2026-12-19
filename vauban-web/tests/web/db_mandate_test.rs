@@ -1931,3 +1931,112 @@ async fn sql_recording_pages_lead_to_the_journal() {
     assert!(play.status_code().is_redirection());
     assert_eq!(play.header("location").to_str().unwrap(), journal);
 }
+
+/// A journal the proxy could not write to its end marks the recording
+/// of its session incomplete; the SQL proxy cannot mark a session of
+/// another protocol.
+#[tokio::test]
+#[serial]
+async fn sql_journal_loss_marks_the_recording_of_its_session_only() {
+    use vauban_web::schema::proxy_sessions as ps;
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_jrn_loss", "postgres", &["postgres"]).await;
+    let mandate = f.mandate(app).await;
+    let transport = open_tunnel(&mut conn, mandate).await;
+    let session = sql_connection_row(&mut conn, mandate, transport, "postgres").await;
+    let ssh_asset =
+        create_simple_ssh_asset(&mut conn, &unique_name("db-jrn-loss-ssh"), f.user.user.id).await;
+    let (_, ssh) =
+        create_test_session_with_uuid(&mut conn, f.user.user.id, ssh_asset, "ssh", "active").await;
+
+    for target in [session, ssh] {
+        db_mandate::on_proxy_event(
+            &app.app_state,
+            Message::RecordingLossObserved {
+                session_id: target.to_string(),
+            },
+        )
+        .await;
+    }
+    let lossy: Vec<(Uuid, bool)> = ps::table
+        .filter(ps::uuid.eq_any([session, ssh]))
+        .select((ps::uuid, ps::recording_lossy))
+        .load(&mut conn)
+        .await
+        .unwrap();
+    assert!(lossy.contains(&(session, true)), "{lossy:?}");
+    assert!(lossy.contains(&(ssh, false)), "{lossy:?}");
+    assert!(!db_mandate::session_recording_lost(&app.app_state, "not-an-identifier").await);
+}
+
+/// Retention treats the journal of a SQL connection as any other
+/// recording: once the connection is closed it is a candidate by its
+/// age, and when it is reaped the row gives up its journal. After
+/// that the journal page answers "not found".
+#[tokio::test]
+#[serial]
+async fn sql_journal_follows_the_retention_of_recordings() {
+    use shared::messages::DbSessionEnd;
+    use vauban_web::schema::proxy_sessions as ps;
+    use vauban_web::services::recording_reaper::{clear_recording_metadata, select_age_candidates};
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_jrn_reap", "postgres", &["postgres"]).await;
+    let admin =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_jrn_radm")).await;
+    let mandate = f.mandate(app).await;
+    let transport = open_tunnel(&mut conn, mandate).await;
+    let session = sql_connection_row(&mut conn, mandate, transport, "postgres").await;
+    db_mandate::on_proxy_event(
+        &app.app_state,
+        recorded(session, &format!("2026/12/{session}")),
+    )
+    .await;
+    db_mandate::on_proxy_event(&app.app_state, opened(session)).await;
+
+    let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
+    // Live: never a candidate, whatever its age.
+    let live = select_age_candidates(&mut conn, cutoff, 100_000)
+        .await
+        .unwrap();
+    assert!(
+        !live.iter().any(|row| row.1 == session),
+        "a live connection is not reaped"
+    );
+
+    db_mandate::on_proxy_event(
+        &app.app_state,
+        closed(session, DbSessionEnd::ClientClosed, 1, 2),
+    )
+    .await;
+    let ended = select_age_candidates(&mut conn, cutoff, 100_000)
+        .await
+        .unwrap();
+    let row_id = ended
+        .iter()
+        .find(|row| row.1 == session)
+        .map(|row| row.0)
+        .expect("a closed SQL connection is a candidate by its age");
+
+    // Reaped: the row gives up its journal, and the database accepts
+    // a SQL row without a recording format.
+    assert_eq!(
+        clear_recording_metadata(&mut conn, row_id).await.unwrap(),
+        1
+    );
+    let (is_recorded, path, format): (bool, Option<String>, Option<String>) = ps::table
+        .filter(ps::uuid.eq(session))
+        .select((ps::is_recorded, ps::recording_path, ps::recording_format))
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!((is_recorded, path, format), (false, None, None));
+
+    let page = app
+        .server
+        .get(&format!("/sessions/recordings/{session}/sql-journal"))
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await;
+    assert_eq!(page.status_code(), StatusCode::NOT_FOUND);
+}
