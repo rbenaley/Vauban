@@ -3693,8 +3693,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What ships: the listener is off in every profile at this stage,
-    /// its keys are filled in, and the loopback flag is false.
+    /// What ships: the listener is off, its keys are filled in, and
+    /// the loopback flag is false. Development alone turns both on, to
+    /// try the listener against a local engine.
     #[test]
     fn database_listener_ships_off_with_its_keys_filled_in() {
         for file in [
@@ -3711,15 +3712,24 @@ mod tests {
                 .split("\n[")
                 .next()
                 .expect("section body");
+            let development = file == "development.toml";
             for line in [
-                "enabled = false",
+                if development {
+                    "enabled = true"
+                } else {
+                    "enabled = false"
+                },
                 "bind_addr = \"0.0.0.0:2223\"",
                 "max_mandate_minutes = 15",
                 "max_transports_per_mandate = 4",
                 "max_channels_per_transport = 16",
                 "transport_idle_minutes = 30",
                 "ca_cert_file = \"\"",
-                "allow_loopback_targets = false",
+                if development {
+                    "allow_loopback_targets = true"
+                } else {
+                    "allow_loopback_targets = false"
+                },
             ] {
                 assert!(
                     section.lines().any(|l| l == line),
@@ -3772,7 +3782,7 @@ mod tests {
         ] {
             assert!(section.lines().any(|l| l == line), "{line}");
         }
-        let config = test_config();
+        let config = load_default_toml_only();
         let order = config.startup_order();
         let at = |name: &str| order.iter().position(|s| *s == name).expect(name);
         for dependency in ["audit", "vault", "access"] {
@@ -3781,6 +3791,13 @@ mod tests {
         assert!(at("proxy_db") < at("web"));
         // Shipped off: the supervisor skips the spawn on this switch.
         assert!(!config.ssh.database.enabled);
+        // Development turns it on, with a configuration that passes
+        // the checks of an enabled listener.
+        let dev = test_config();
+        assert!(dev.ssh.database.enabled);
+        assert!(dev.ssh.database.allow_loopback_targets);
+        assert!(dev.ssh.database.validate().is_ok());
+        assert!(dev.validate_database_listener().is_ok());
     }
 
     #[test]

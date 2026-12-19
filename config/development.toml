@@ -230,13 +230,14 @@ max_mandate_minutes = 15
 # Connections one mandate may hold open at once. 1 to 16.
 max_connections_per_mandate = 2
 
-# SQL listener for native clients. Off here until the service that
-# serves it is part of the build; it is then turned on in development,
-# as [ssh.sftp] is, with advertised_host = "localhost" and
-# allow_loopback_targets = true for a local engine.
+# SQL listener for native clients. On in development, so that the SQL
+# protocols of access rules, the SQL access button and the listener can
+# be tried locally: vauban-proxy-db is started, authenticates the tunnel
+# of a client and holds it. It does not carry a SQL connection through
+# it yet.
 # Decisions: docs/adr/012-db-mandate.md
 [ssh.database]
-enabled = false
+enabled = true
 # Address the listener binds, "ip:port". Bound by the supervisor before
 # privileges are dropped. The socket must not conflict with other active
 # listeners, including [ssh.sftp] and [industrial.iacs_tunnel].
@@ -263,8 +264,9 @@ transport_idle_minutes = 30
 # trusts that CA alone.
 ca_cert_file = ""
 # Development and local E2E only: lets "direct_tls" assets target the
-# loopback of the bastion. Must stay false in production.
-allow_loopback_targets = false
+# loopback of the bastion, where a local engine listens. Must stay
+# false in production.
+allow_loopback_targets = true
 
 [rdp]
 video_bitrate_bps = 5_000_000

@@ -815,3 +815,151 @@ async fn announcements_and_revocations_of_vauban_web_are_applied() {
             .handle_web_message(&Message::DbProxyReady { ready: true })
     );
 }
+
+// ---------------------------------------------------------------------
+// The real client
+// ---------------------------------------------------------------------
+
+/// `true` when an OpenSSH client is installed. The two tests below run
+/// wherever it is; where it is not they stop at once.
+fn openssh_present() -> bool {
+    std::process::Command::new("ssh")
+        .arg("-V")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A script that prints the secret it finds in its environment, for
+/// `SSH_ASKPASS`. The secret is in no file and on no command line.
+fn askpass_script() -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "vauban-db-askpass-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("askpass.sh");
+    std::fs::write(&path, "#!/bin/sh\nprintf '%s\\n' \"$VAUBAN_TEST_SECRET\"\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (dir, path)
+}
+
+fn openssh(port: u16, secret: &str, askpass: &std::path::Path) -> std::process::Command {
+    let mut ssh = std::process::Command::new("ssh");
+    ssh.args(["-v", "-N", "-F", "/dev/null", "-p", &port.to_string()]);
+    for option in [
+        "StrictHostKeyChecking=no",
+        "UserKnownHostsFile=/dev/null",
+        "PreferredAuthentications=password",
+        "NumberOfPasswordPrompts=1",
+        "ConnectTimeout=5",
+        "ExitOnForwardFailure=yes",
+    ] {
+        ssh.args(["-o", option]);
+    }
+    ssh.env("SSH_ASKPASS", askpass)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("VAUBAN_TEST_SECRET", secret)
+        .env_remove("DISPLAY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    ssh
+}
+
+/// What an SQL client does first: `ssh -N -L`, the secret at the
+/// prompt. OpenSSH sends the `none` probe before the password; the
+/// listener must accept the secret all the same, and hold the tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openssh_opens_a_tunnel_with_the_mandate_secret() {
+    if !openssh_present() {
+        // No OpenSSH client on this machine: nothing to run.
+        return;
+    }
+    let bench = Bench::start().await;
+    let secret = bench.backend.issue("m1");
+    let (dir, askpass) = askpass_script();
+    // A local port for the forwarding, free at this instant.
+    let local_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let mut command = openssh(bench.addr.port(), &secret, &askpass);
+    command.args(["-L", &format!("{local_port}:127.0.0.1:5432")]);
+    command.arg("vauban@127.0.0.1");
+    let mut child = command.spawn().expect("run ssh");
+
+    // The tunnel is up: one transport, opened with the mandate.
+    bench.wait_transports(1).await;
+    assert_eq!(bench.backend.resolutions().len(), 1);
+    assert_eq!(
+        bench.backend.resolutions()[0].0,
+        hash_secret(&secret).unwrap().to_bytes()
+    );
+
+    // A SQL client connects to the local end. The listener refuses the
+    // channel (nothing serves it yet): the local connection is closed
+    // without a byte, and the tunnel stays up.
+    let mut local = None;
+    for _ in 0..100 {
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", local_port)).await {
+            local = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut local = local.expect("the forwarding listens locally");
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(5), local.read(&mut buf))
+        .await
+        .expect("the refused channel closes the local connection");
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "no byte comes back: {read:?}"
+    );
+    assert_eq!(bench.listener.transports(), 1, "the tunnel is still up");
+
+    // The client leaves: the transport ends and its end is recorded.
+    child.kill().unwrap();
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("remote software version Vauban"), "{log}");
+    assert!(!log.contains("Too many authentication"), "{log}");
+    assert!(log.contains("Authenticated to 127.0.0.1"), "{log}");
+    assert!(
+        !log.contains(&secret),
+        "the secret is not in the client log"
+    );
+    let closures = bench.backend.wait_closures(1).await;
+    assert_eq!(closures, [("t-0".to_string(), DbCloseCause::ClientClosed)]);
+    bench.wait_transports(0).await;
+}
+
+/// The same client with a secret nobody issued gets nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_openssh_with_an_unknown_secret_is_rejected() {
+    if !openssh_present() {
+        // No OpenSSH client on this machine: nothing to run.
+        return;
+    }
+    let bench = Bench::start().await;
+    let _issued = bench.backend.issue("m1");
+    let (dir, askpass) = askpass_script();
+    let mut command = openssh(bench.addr.port(), &new_secret(), &askpass);
+    command.arg("vauban@127.0.0.1");
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .unwrap()
+        .expect("run ssh");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!output.status.success());
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("Permission denied"), "{log}");
+    assert_eq!(bench.listener.transports(), 0);
+    assert!(bench.backend.closures().is_empty());
+}
