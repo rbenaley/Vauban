@@ -2053,6 +2053,31 @@ mod tests {
         );
     }
 
+    /// A visit's last JSONL count that cannot be appended at its end (no
+    /// recording for it under the lease) is logged and counted, and the
+    /// end goes on.
+    #[tokio::test]
+    async fn a_last_jsonl_count_that_cannot_be_appended_is_logged() {
+        let audit = McpAudit::with_recording(
+            crate::mcp_fix_e2e_tests::refusing_lease_recording_at(temp_dir("jsonl-count-lost")),
+        );
+        audit.inner.jsonl_coalesced.lock().windows.insert(
+            "s-lost".into(),
+            full_window(0.0, counts(&[("throttle", "relay_busy", 4)])),
+        );
+        let before = jsonl_append_failed_total();
+        audit.finalize_recording("s-lost", None, "ops", false);
+        crate::test_support::wait_until("the count is taken and refused", || {
+            jsonl_append_failed_total() > before
+        })
+        .await;
+        assert!(
+            audit.inner.jsonl_coalesced.lock().windows["s-lost"]
+                .finished_at
+                .is_some()
+        );
+    }
+
     /// Unit + wire: the coalesced line keeps its throttle-only shape, and
     /// names each decision and reason once other refusals are counted.
     #[test]

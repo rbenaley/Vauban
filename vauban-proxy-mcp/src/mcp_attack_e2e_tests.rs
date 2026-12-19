@@ -3125,3 +3125,25 @@ async fn attack_thousands_of_busy_refusals_never_fill_the_recording() {
         "the count is on record before the end"
     );
 }
+
+/// A `relay_busy` answer whose line cannot be recorded is
+/// `recording_sync_failed`: never a refusal without its record.
+#[tokio::test]
+async fn a_busy_answer_that_cannot_be_recorded_fails_closed() {
+    let mut e = E2e::start(Mode::default()).await;
+    e.state.audit = crate::audit::McpAudit::with_recording(
+        crate::mcp_fix_e2e_tests::refusing_lease_recording_at(e.dir.clone()),
+    );
+    let _held: Vec<_> = (0..crate::relay_busy::MAX_INFLIGHT_PER_VISIT)
+        .map(|_| e.state.visit_slots.take(&e.sid).unwrap())
+        .collect();
+    for request in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "echo", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ] {
+        let (_, out) = e.send(request).await;
+        assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+    }
+    assert_eq!(e.up.tool_calls(), 0);
+}
