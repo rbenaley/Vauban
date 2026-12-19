@@ -254,7 +254,7 @@ async fn attack_seal_refusals_are_recorded() {
 // ---- 13.5 e2e / attack: params._meta ----------------------------------
 
 /// `params._meta` is outside every digest a human approves: only
-/// `progressToken` (a string or a number) reaches the server, Vauban's own
+/// `progressToken` (a string of at most 128 bytes or an integer) reaches the server, Vauban's own
 /// `_meta.vauban` stays with Vauban, and any other key is refused.
 #[tokio::test]
 async fn attack_unlisted_meta_never_reaches_the_server() {

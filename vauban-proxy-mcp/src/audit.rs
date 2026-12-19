@@ -889,6 +889,8 @@ impl McpAudit {
 
     /// Phase 1 of an allowed tools/call: synced before any upstream byte.
     /// Err → the caller must refuse without contacting the upstream.
+    /// `forwarded`: what else of the body the server receives
+    /// (`request_body::recorded_fields`).
     pub async fn record_tool_call_intent(
         &self,
         session_id: &str,
@@ -896,8 +898,9 @@ impl McpAudit {
         tool_name: &str,
         decision: &str,
         args: Option<&Value>,
+        forwarded: serde_json::Map<String, Value>,
     ) -> std::io::Result<()> {
-        let event = json!({
+        let mut event = json!({
             "ts": Self::rfc3339_now(),
             "session_id": session_id,
             "event": "tools/call",
@@ -906,6 +909,9 @@ impl McpAudit {
             "decision": decision,
             "args": args.map(redact_sensitive_json),
         });
+        if let Value::Object(m) = &mut event {
+            m.extend(forwarded);
+        }
         self.append_jsonl(session_id, event.clone())?;
         self.emit_worm(
             AuditEventType::McpToolCallAllowed,
@@ -1076,6 +1082,45 @@ impl McpAudit {
             }
         }
         self.append_jsonl(session_id, event)
+    }
+
+    /// A refused request other than `tools/call`: its line (as
+    /// [`Self::record_method`]) also reaches the WORM log, coalesced like a
+    /// refused call ([`is_retryable_refusal`]), so a refusal is never
+    /// traced in the visit's JSONL alone. `extra` carries `decision` and
+    /// `reason`.
+    pub async fn record_method_refused(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        event: &str,
+        extra: Value,
+    ) -> std::io::Result<()> {
+        let mut line = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": event,
+        });
+        if let (Value::Object(dst), Value::Object(src)) = (&mut line, extra) {
+            dst.extend(src);
+        }
+        self.append_jsonl(session_id, line.clone())?;
+        let decision = line["decision"].as_str().unwrap_or_default().to_string();
+        let reason = line["reason"].as_str().unwrap_or_default().to_string();
+        let event_type = match decision.as_str() {
+            "throttle" => AuditEventType::McpToolCallThrottled,
+            "upstream_error" => AuditEventType::McpToolCallUpstreamFailed,
+            _ => AuditEventType::McpToolCallDenied,
+        };
+        self.emit_worm_coalesced(
+            event_type,
+            user_id.map(str::to_string),
+            session_id,
+            &decision,
+            &reason,
+            line,
+        )
+        .await
     }
 
     pub async fn record_privilege_escalation(
@@ -2049,6 +2094,34 @@ mod tests {
         assert!(!body.contains("self.emit_worm("), "{body}");
     }
 
+    /// Invariant: a refused request other than `tools/call` reaches the
+    /// WORM log through the same coalescing gate as a refused call, and
+    /// every refusal of `handle_mcp` other than a call's goes through it
+    /// (never the JSONL-only `record_method` with a `deny`).
+    #[test]
+    fn refused_requests_reach_the_worm_through_the_coalescing_gate() {
+        let src = include_str!("audit.rs");
+        let body = src
+            .split("pub async fn record_method_refused(")
+            .nth(1)
+            .and_then(|b| b.split("pub async fn record_privilege_escalation(").next())
+            .unwrap();
+        assert!(body.contains("self.append_jsonl("), "{body}");
+        assert!(body.contains("self.emit_worm_coalesced("), "{body}");
+        assert!(!body.contains("self.emit_worm("), "{body}");
+        let main = include_str!("main.rs");
+        let prod = main.split("mod gwt_tests {").next().unwrap();
+        for (i, chunk) in prod.split(".record_method(").enumerate().skip(1) {
+            let call = chunk.split(';').next().unwrap_or_default();
+            assert!(
+                !call.contains("\"deny\"")
+                    && !call.contains("\"throttle\"")
+                    && !call.contains("decision, \"reason\": reason"),
+                "record_method #{i} records a refusal: use record_method_refusal: {call}"
+            );
+        }
+    }
+
     /// Invariant: only the result of a call already announced writes past
     /// the recording's cap, and every visit's request is checked against
     /// the cap before it is served.
@@ -2273,7 +2346,14 @@ mod tests {
             .unwrap();
         let args = json!({"msg": "a".repeat(200)});
         audit
-            .record_tool_call_intent(sid, Some("u1"), "echo", "allow", Some(&args))
+            .record_tool_call_intent(
+                sid,
+                Some("u1"),
+                "echo",
+                "allow",
+                Some(&args),
+                Default::default(),
+            )
             .await
             .unwrap();
         audit
@@ -2288,7 +2368,14 @@ mod tests {
             .await
             .expect("an owed result is written past the cap");
         let refused = audit
-            .record_tool_call_intent(sid, Some("u1"), "echo", "allow", Some(&args))
+            .record_tool_call_intent(
+                sid,
+                Some("u1"),
+                "echo",
+                "allow",
+                Some(&args),
+                Default::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(refused.to_string(), "recording_limit");
@@ -2363,6 +2450,7 @@ mod tests {
                 "create_task",
                 "allow",
                 Some(&json!({ "title": "x", "password": "p" })),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -2862,7 +2950,7 @@ mod tests {
             .await
             .expect_err("session_open line must be synced");
         let err = audit
-            .record_tool_call_intent("sess-ro", None, "t", "allow", None)
+            .record_tool_call_intent("sess-ro", None, "t", "allow", None, Default::default())
             .await
             .expect_err("recording aborted after failed session_open");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
@@ -3029,7 +3117,7 @@ mod tests {
     async fn intent_and_result_fail_closed_without_recording() {
         let audit = refusing_lease_audit().await;
         let err = audit
-            .record_tool_call_intent("sess-none", None, "t", "allow", None)
+            .record_tool_call_intent("sess-none", None, "t", "allow", None, Default::default())
             .await
             .expect_err("intent must fail without an open recording");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);

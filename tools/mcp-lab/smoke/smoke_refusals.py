@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Lab smoke: what Vauban refuses before the server (runbook sections O.2,
-Q.1 to Q.4 and V).
+Q.1 to Q.8 and V).
 
 Needs the environment of smoke_common.py, with `create_task` and
 `list_tasks` approved and granted on the asset. Each refusal is proved
@@ -131,6 +131,129 @@ def section_q() -> None:
     )
 
 
+# ---- Q.5 to Q.8: bounds on what the server would receive ----
+
+ID_SENTENCE = ("Vauban refused this request: `id` must be a string of at most 128 bytes"
+               " or an integer.")
+MISSING_ID_SENTENCE = ("Vauban refused this request: `tools/call` needs an `id` (a string of"
+                       " at most 128 bytes or an integer).")
+
+
+def section_q_bounds() -> None:
+    v = Visit("Q bounds")
+    try:
+        calls_before = upstream_method("tools/call")
+        init_before = upstream_method("initialize")
+        for label, bad_id in (("an array", [1]), ("a 129-byte string", "i" * 129),
+                              ("null", None)):
+            out = v.send({"jsonrpc": "2.0", "id": bad_id, "method": "tools/call",
+                          "params": {"name": "list_tasks", "arguments": {}}})
+            http = out.pop("_http")
+            check(
+                http == 400 and out == {
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32600, "message": "invalid_id",
+                              "data": {"reason": "invalid_id", "key": "id",
+                                       "message": ID_SENTENCE}}},
+                f"Q.5: an id that is {label} gets HTTP 400, -32600 invalid_id, id null,"
+                " data.key id and its sentence",
+                f"HTTP {http} {json.dumps(out)[:240]}",
+            )
+        out = v.send({"jsonrpc": "2.0", "id": 501, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "clientInfo": {"name": "a", "version": "1"},
+            "capabilities": {"pad": "p" * 4097}}})
+        http = out.pop("_http")
+        check(
+            http == 400 and out == {
+                "jsonrpc": "2.0", "id": 501,
+                "error": {"code": -32600, "message": "param_too_large",
+                          "data": {"reason": "param_too_large", "key": "params.capabilities",
+                                   "message": "Vauban refused this request:"
+                                   " `params.capabilities` is over 4096 bytes."}}},
+            "Q.6: initialize with capabilities over 4096 bytes gets HTTP 400, -32600"
+            " param_too_large, data.key params.capabilities and its sentence",
+            f"HTTP {http} {json.dumps(out)[:240]}",
+        )
+        out = v.send({"jsonrpc": "2.0", "id": 502, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "n" * 1100, "version": "1"}}})
+        http = out.pop("_http")
+        check(
+            http == 400 and (out.get("error") or {}).get("data") == {
+                "reason": "param_too_large", "key": "params.clientInfo",
+                "message": "Vauban refused this request: `params.clientInfo` is over 1024 bytes."},
+            "Q.6: initialize with clientInfo over 1024 bytes gets param_too_large,"
+            " data.key params.clientInfo",
+            f"HTTP {http} {json.dumps(out)[:240]}",
+        )
+        unknown_before = upstream_method("bogus/method")
+        out = v.send({"jsonrpc": "2.0", "id": 503, "method": "bogus/method", "params": {}})
+        http = out.pop("_http")
+        check(
+            out == {"jsonrpc": "2.0", "id": 503,
+                    "error": {"code": -32601, "message": "method_not_found",
+                              "data": {"method": "bogus/method"}}},
+            "Q.7: an unknown method gets -32601 method_not_found, data.method naming it",
+            f"HTTP {http} {json.dumps(out)[:240]}",
+        )
+        out = v.send({"jsonrpc": "2.0", "method": "tools/call",
+                      "params": {"name": "list_tasks", "arguments": {}}})
+        http = out.pop("_http")
+        check(
+            http == 400 and out == {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "missing_id",
+                          "data": {"reason": "missing_id", "key": "id",
+                                   "message": MISSING_ID_SENTENCE}}},
+            "Q.8: a tools/call without an id gets HTTP 400, -32600 missing_id, id null,"
+            " data.key id and its sentence",
+            f"HTTP {http} {json.dumps(out)[:240]}",
+        )
+        calls_after = upstream_method("tools/call")
+        init_after = upstream_method("initialize")
+        unknown_after = upstream_method("bogus/method")
+        check(
+            calls_after == calls_before and init_after == init_before
+            and unknown_after == unknown_before,
+            "Q.5 to Q.8: the server got none of these requests",
+            f"tools/call {calls_before} -> {calls_after}, initialize {init_before} -> {init_after},"
+            f" bogus/method {unknown_before} -> {unknown_after}",
+        )
+    finally:
+        v.close()
+
+    lines = jsonl(v.session_id, lambda ls: bool(events(ls, "session_end")))
+    ids = [e for e in lines if e.get("event") == "tools/call" and e.get("reason_code") == "invalid_id"]
+    check(len(ids) == 3 and all(e.get("decision") == "deny" for e in ids),
+          "Q.5: the JSONL has the three invalid_id refusals, each a deny",
+          json.dumps(ids)[:240])
+    too_large = [e for e in events(lines, "initialize") if e.get("reason") == "param_too_large"]
+    check(len(too_large) == 2 and all(e.get("decision") == "deny" for e in too_large),
+          "Q.6: the JSONL has the two initialize param_too_large refusals, each a deny",
+          json.dumps(too_large)[:240])
+    unknown = events(lines, "unknown_method")
+    check(
+        len(unknown) == 1 and unknown[0].get("method") == "bogus/method"
+        and unknown[0].get("decision") == "deny"
+        and unknown[0].get("reason") == "method_not_found",
+        "Q.7: the JSONL has one unknown_method line, method bogus/method, deny method_not_found",
+        json.dumps(unknown)[:240],
+    )
+    missing = [e for e in lines if e.get("event") == "tools/call"
+               and e.get("reason_code") == "missing_id"]
+    check(len(missing) == 1 and missing[0].get("decision") == "deny",
+          "Q.8: the JSONL has the missing_id refusal, a deny",
+          json.dumps(missing)[:240])
+    inits = [e for e in events(lines, "initialize") if e.get("decision") == "allow"]
+    check(
+        bool(inits) and all(isinstance(e.get("rpc_id"), (int, str))
+                            and set((e.get("params_digest") or {})) == {"bytes", "blake3"}
+                            and e.get("protocol_version") for e in inits),
+        "Q.5: the visit's initialize line records rpc_id, protocol_version and params_digest",
+        json.dumps(inits)[:240],
+    )
+
+
 # ---- V: an empty answer is not a result ----
 
 def section_v() -> None:
@@ -178,6 +301,7 @@ def main() -> None:
     lab_mode(None)
     section_o2()
     section_q()
+    section_q_bounds()
     section_v()
     finish()
 

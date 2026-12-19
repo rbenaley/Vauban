@@ -333,7 +333,7 @@ what it checks:
 
 | Script | Runbook steps |
 |---|---|
-| `smoke_refusals.py` | O.2, Q.1 to Q.4, V.1 |
+| `smoke_refusals.py` | O.2, Q.1 to Q.8, V.1 |
 | `smoke_server_cards.py` | S.1, P.1, P.4, G.3; P.2 (`SMOKE_DRIFT=1`), P.3 (`SMOKE_DRIFT_P3=1`), R.1 (`SMOKE_DRIFT_R1=1`), R.2 and R.3 (`SMOKE_SLOW=1`) |
 | `smoke_recording_identity.py` | T.2; T.3 as self-checks of its verifier |
 | `smoke_hop2_edges.py` | J.3 |
@@ -450,6 +450,30 @@ Before: approve every lab tool on "mcp ops", grant `list_tasks`.
 4. The same call with `_meta` `{"traceparent": "00-x"}`. Pass: HTTP 400,
    `-32600` `unknown_key`, `data.key` `_meta.traceparent`; `/stats` shows
    no new call.
+5. A `list_tasks` call whose `id` is `[1]`, then a 129-byte string, then
+   `null`. Pass: each gets HTTP 400, `"id": null`, `-32600` `invalid_id`,
+   `data.key` `id` and "Vauban refused this request: `id` must be a
+   string of at most 128 bytes or an integer."; `/stats` shows no new
+   call; the JSONL has three `tools/call` `deny` lines with `reason_code`
+   `invalid_id`, and the visit's `initialize` line has `rpc_id`,
+   `protocol_version` and `params_digest` (`bytes`, `blake3`).
+6. `initialize` with `capabilities` over 4096 bytes, then with
+   `clientInfo` over 1024 bytes. Pass: HTTP 400, `-32600`
+   `param_too_large`, `data.key` `params.capabilities` (then
+   `params.clientInfo`) and "Vauban refused this request:
+   `params.capabilities` is over 4096 bytes."; `/stats` shows no new
+   `initialize`; the JSONL has two `initialize` `deny` lines with
+   `reason` `param_too_large`.
+7. A request with the method `bogus/method`. Pass: `-32601`
+   `method_not_found`, `data.method` `bogus/method`; `/stats` shows no
+   `bogus/method`; the JSONL has one `unknown_method` line (`method`
+   `bogus/method`, `decision` `deny`, `reason` `method_not_found`),
+   and the WORM log the same refusal.
+8. A `list_tasks` call with no `id` at all. Pass: HTTP 400, `"id":
+   null`, `-32600` `missing_id`, `data.key` `id` and "Vauban refused this
+   request: `tools/call` needs an `id` (a string of at most 128 bytes or
+   an integer)."; `/stats` shows no new call; the JSONL has a
+   `tools/call` `deny` line with `reason_code` `missing_id`.
 
 ## U -- one caller's tool list says nothing about the others
 
