@@ -140,7 +140,7 @@ fn docs_point_at_the_page_that_renders_the_pin() {
     let template = include_str!("../../templates/assets/manage/detail.html");
     let handler = include_str!("../../src/handlers/web/manage_assets.rs");
     let arch =
-        std::fs::read_to_string(root.join("docs/technical/Vauban_MCP_Architecture_EN(1.0).md"))
+        std::fs::read_to_string(root.join("docs/technical/Vauban_MCP_Architecture_EN(1.1).md"))
             .expect("arch doc");
     let guide = std::fs::read_to_string(root.join("docs/user/Vauban_MCP_User_Guide_EN.md"))
         .expect("user guide");

@@ -10,7 +10,7 @@
 
 Related:
 
-- [MCP Architecture 1.0](../technical/Vauban_MCP_Architecture_EN(1.0).md) §4
+- [MCP Architecture 1.1](../technical/Vauban_MCP_Architecture_EN(1.1).md) §4
 - [ADR 009](../adr/009-mcp-no-oauth-for-now.md)
 - [MCP staging acceptance](mcp_staging_gwt_acceptance.md) (section A2:
   Discover against a server that keeps its SSE stream open)
@@ -42,7 +42,7 @@ Known limit: `leaf_identity_boot_e2e_test` boots the real leaf binary, but on a 
 ## A -- Direct hop 2 on 443
 
 1. `POST /api/v1/mcp/sessions` with the `vbn_` key. The returned `url` is `https://<bastion>/mcp` on port 443 (or the configured HTTPS port), not a dedicated MCP port.
-2. `POST` that URL with `Authorization: Bearer <vbw_>` and a JSON-RPC `tools/list`. The response is the allow-listed catalogue.
+2. `POST` that URL with `Authorization: Bearer <vbw_>`: first a JSON-RPC `initialize` (with `clientInfo`), then `tools/list`. The response is the approved catalogue (a `tools/list` sent before `initialize` gets `-32600` `initialize_required`).
 3. From an address outside `security.allowed_client_networks`, the same `POST /mcp` never reaches the leaf (the web log has no relay for that IP).
 4. `ss` / `sockstat` on the bastion shows no listen socket owned by `vauban-proxy-mcp`.
 5. Open `wss://<bastion>/mcp/tunnel` from an allowed address and send one 1 MiB binary frame (for example `websocat -b` fed by `head -c 1048576 /dev/zero`). The socket is closed by web (frames are capped at 192 KiB). Then repeat step 2: direct mode still answers. Also send step 2 with a 9 KiB `Authorization` header: the answer is `431` and the leaf log has no relay for it.

@@ -1,20 +1,25 @@
 # Runbook -- MCP staging acceptance
 
-> Manual validation after shipping the MCP leaf (crates **0.9.44**,
-> hop 2 moved onto the bastion HTTPS listener in **0.9.45**).
-> Hop 1 is `POST /api/v1/mcp/sessions` with a `vbn_` key. Hop 2 is
-> `POST /mcp` on that same HTTPS origin with the returned `vbw_` bearer.
-> The proxy has no listener, no `/health` and no `/session` control plane.
+> Manual validation of the MCP leaf (crates **0.9.66**). Hop 1 is
+> `POST /api/v1/mcp/sessions` with a `vbn_` key. Hop 2 is `POST /mcp` on
+> that same HTTPS origin with the returned `vbw_` bearer. The proxy has
+> no listener, no `/health` and no `/session` control plane. Since
+> 0.9.66 it also covers identity forwarding and signed identity (D.6,
+> T), the upstream secret (Z), **Approve all** and **Disapprove** (D),
+> argument checks (O, Q), tool cards and drift quarantine (P, R, S), the
+> protocol version offered to newer clients (V2), and the per-visit
+> limits (W, W2, W3, H).
 > The 0.9.45 transport checks are in
 > [mcp_hop2_relay_smoke_test.md](mcp_hop2_relay_smoke_test.md)
 > (section D covers leaf shutdown).
 >
 > Audience: release / staging operators.
-> Severity: **BLOCKING** for **0.9.44**.
+> Severity: **BLOCKING** for **0.9.66**.
 
 Related:
 
-- [Privsep 1.4](../technical/Vauban_Privsep_Architecture_EN(1.4).md)
+- [MCP Architecture 1.1](../technical/Vauban_MCP_Architecture_EN(1.1).md)
+- [Privsep 1.5](../technical/Vauban_Privsep_Architecture_EN(1.5).md)
 - Lint: `vauban-proxy-mcp/scripts/check_mcp_no_lab_escape.sh`
 - Packaging: `pkg/check-mcp-pkg.sh`
 
@@ -36,8 +41,8 @@ stays false.
 1. Create an MCP asset and an access rule whose tool allow-list is non-empty.
 2. `POST /api/v1/mcp/sessions` with a `vbn_` key, the asset id, and a justification of 10 to 1000 characters.
 3. Pass: the JSON contains `session_id`, `url`, and a `bearer` that starts with `vbw_`. `POST /api/v1/sessions` with the same asset does not return a `vbw_`.
-4. `POST /mcp` on the proxy with `Authorization: Bearer <vbw_>` and a JSON-RPC `initialize`. Pass: the proxy answers, and a call outside the frozen allow-list is refused before the upstream (`-32001` or `-32033`).
-5. `POST /health` and `POST /session` on the proxy are 404.
+4. `POST /mcp` on the bastion origin with `Authorization: Bearer <vbw_>` and a JSON-RPC `initialize`. Pass: the proxy answers, and a call outside the frozen allow-list is refused before the upstream (`-32001` or `-32033`).
+5. `POST /health` and `POST /session` on the bastion's MCP origin are 404.
 6. The ticket is never cached. Repeat step 2 with `curl -i`. Pass: the
    answer has `Cache-Control: no-store`. In a browser, Connect to the
    asset with the developer tools open (Network). Pass: the response
@@ -92,7 +97,7 @@ discover rebroker recording --test-threads=1`.
 1. Kill `vauban-proxy-mcp`.
 2. Pass: the supervisor restarts the linked group `{web, proxy_ssh, proxy_rdp, proxy_mcp}` (and `proxy_db` when SQL access is enabled) and the pipes come back.
 3. `vauban-proxy-mcp` does not link `reqwest`. `bash vauban-proxy-mcp/scripts/check_mcp_no_lab_escape.sh` is clean.
-4. A `TcpConnect` aimed at the proxy's own listen port is refused.
+4. A `TcpConnect` to the bastion's own HTTPS port is refused.
 
 ## D -- taking access away ends open visits
 
@@ -125,8 +130,9 @@ Each user opens a visit (A, steps 2 to 4) and calls `list_tasks` once.
    Click it. Pass: `delete_task` is `approved` again and Off in U1's
    rule until an administrator sets it.
 6. A forwarding asset and a user whose directory name has an accent
-   (`josé`): the visit opens and the upstream log shows
-   `X-Vauban-User-Name: jos%C3%A9`.
+   (`josé`): the visit opens, the clear header is sent as
+   `X-Vauban-User-Name: jos%C3%A9`, and the `name` claim of the
+   `identity` JWT in the lab's `/lab/seen` decodes to `josé`.
 
 ## E -- a sealed step runs once and in order
 
@@ -207,9 +213,10 @@ Setup: an upstream that offers `list_tasks` and a tool named
    `McpContestationResolved`, and one `McpHitlDecided` with `"event":
    "mcp_hitl_decision_requested"`, and no `_not_applied` line; the
    visit's JSONL holds `mcp_hitl_decided` before the call's result.
-4. Pause a visit, then resume it. Pass: the visit's JSONL holds
-   `mcp_session_resumed` before any later call of the visit, and no
-   `mcp_session_resume_not_applied`.
+4. A resume is written to the visit's JSONL (`mcp_session_resumed`)
+   before any later call, with no `mcp_session_resume_not_applied`. The
+   web UI has no Resume control, so this step is covered by tests only
+   (`battle_a_resume_overtaken_by_the_end_of_its_visit_is_corrected`).
 
 ## I -- contestations: separation of duties
 
@@ -287,7 +294,8 @@ Setup: an upstream tool that sleeps 5 s (`slow_echo`).
    keeps the same key.
 2. Open a visit and make one call. On the server, log the
    `X-Vauban-Identity` header and verify it with the public key
-   (the PyJWT recipe in the architecture doc, "Signed identity").
+   (the PyJWT recipe in [the architecture doc](../technical/Vauban_MCP_Architecture_EN(1.1).md),
+   "Signed identity").
    Pass: the signature verifies, `aud` is the asset UUID, `sub` and
    `name` are the caller, `exp - iat` is 60, and two calls carry two
    different `jti`.
@@ -359,7 +367,7 @@ what it checks:
 
 | Script | Runbook steps |
 |---|---|
-| `smoke_refusals.py` | O.2, Q.1 to Q.8, V.1, W2.1 to W2.3 (the WORM line and the console stay manual) |
+| `smoke_refusals.py` | O.2, Q.1 to Q.8, V.1, W2.1 to W2.3, W3.1 (tunnel) or W3.2 (direct) (the WORM line and the console stay manual) |
 | `smoke_server_cards.py` | S.1, P.1, P.4, G.3; P.2 (`SMOKE_DRIFT=1`), P.3 (`SMOKE_DRIFT_P3=1`), R.1 (`SMOKE_DRIFT_R1=1`), R.2 and R.3 (`SMOKE_SLOW=1`) |
 | `smoke_recording_identity.py` | T.2; T.3 as self-checks of its verifier |
 | `smoke_hop2_edges.py` | J.3 |
@@ -367,8 +375,10 @@ what it checks:
 What the scripts cannot see stays manual: the asset page and the mails
 (G.3's asset page, P.1's comparison with **Full definition**, P.2's
 asset page, other visits and mails, R.2's mail), and I.8, I.9, J.2,
-P.5, S.2, S.3, T.1, T.4, T.5, X.1 to X.4, Y.1, Y.2, Z.1 to Z.4. The scripts need a
-`vbn_` key of a user granted the "mcp ops" asset, never printed;
+P.5, Q.9, S.2, S.3, T.1, T.4, T.5, W3.3 to W3.5, X.1 to X.7 (X.2b
+included), Y.1, Y.2, Z.1 to Z.4. Every section not in the table above
+is manual. The scripts need a `vbn_` key of a user granted the "local
+mcp ops" asset, never printed;
 creating it is a web step:
 
 ```bash
@@ -383,8 +393,9 @@ list). `run_smoke.sh` puts the `tools/mcp-lab` server on port 19002
 (`MCP_OPS_PORT`), with the certificates and data of a local `lab/` tree
 when there is one (so the asset's pin holds), else its own; it finds the
 asset, then runs the four scripts. The asset must have Forward identity
-on (T fails otherwise), with every lab tool approved and `create_task`
-and `list_tasks` granted, and its
+on (T fails otherwise), with every lab tool approved and `create_task`,
+`list_tasks` and `slow_echo` granted (`run_smoke.sh` checks before any
+section runs), and its
 rule must not require a plan for `create_task` (`run_smoke.sh` refuses
 to start).
 `SMOKE_DRIFT=1` adds P.2, `SMOKE_DRIFT_P3=1` adds P.3 and
@@ -413,16 +424,15 @@ every line `ok`.
    cannot be approved: Vauban cannot check its input schema, because it
    uses unevaluatedProperties, which Vauban does not check."; it has no
    Approve button and "Approve all" does not count it. Reset, Discover
-   again: the row is a tombstone.
-2. On an approved tool with a bound (`list_tasks` has none: use a tool
-   whose schema has `maxLength`, `enum` or `required`), call it with
-   arguments that break the bound. Pass: `-32602` `invalid_params`,
+   again: the row shows **no longer served**.
+2. Call `create_task` without `title` (its schema requires it), as
+   `smoke_refusals.py` does. Pass: `-32602` `invalid_params`,
    `data.reason` names the argument and the rule, not the value; the
    upstream log shows no call.
 
 ## S -- a silent change is caught at open and every 5 minutes
 
-Before: approve every lab tool on "mcp ops", grant `list_tasks`.
+Before: approve every lab tool on "local mcp ops", grant `list_tasks`.
 
 1. With no visit opened on the server in the last minute, open a visit
    and send `initialize`. (A visit opened while a comparison is already
@@ -442,7 +452,7 @@ Before: approve every lab tool on "mcp ops", grant `list_tasks`.
 
 ## R -- a verdict is never lost; an unverifiable server refuses everything
 
-Before: approve every lab tool on "mcp ops", grant `list_tasks`.
+Before: approve every lab tool on "local mcp ops", grant `list_tasks`.
 
 1. Set `description_suffix` and `announce_list_changed`, call
    `create_task`, then open a **second** visit right away and send
@@ -512,7 +522,7 @@ Before: approve every lab tool on "mcp ops", grant `list_tasks`.
 
 ## U -- one caller's tool list says nothing about the others
 
-Before: Forward identity on for "mcp ops"; two users A and B granted
+Before: Forward identity on for "local mcp ops"; two users A and B granted
 `list_tasks`, each with a `vbn_` key.
 
 1. Open a visit as A and one as B. Set
@@ -528,10 +538,11 @@ Before: Forward identity on for "mcp ops"; two users A and B granted
 
 ## V -- an empty answer is not a result
 
-1. Set `{"empty_answer": true}` and call `list_tasks`. Pass: code `-32010`,
-   `error.message` `upstream_protocol_error` (the detail is in
-   `data.detail`); nothing is shown to the agent as a result;
-   the JSONL `phase:"result"` line has `outcome` `upstream_error`.
+1. Set `{"empty_answer": true}` and call `list_tasks`. Pass: HTTP 502,
+   code `-32010`, `error.message` `upstream_protocol_error` (the detail
+   is in `data.detail`); nothing is shown to the agent as a result; the
+   JSONL `phase:"result"` line has `outcome` `upstream_error` and
+   `reason_code` `upstream_protocol_error`.
 
 ## X -- secrets sealed for their asset
 
@@ -640,7 +651,10 @@ it can only be reached through Vauban. The lab server does the same with
 
 1. On the lab host: `curl -sk -X POST $OPS/lab/mode -d '{"require_bearer":
    "lab-up-secret"}'`. Open a visit and `initialize`. Pass: the agent
-   gets an upstream error (`-32010`, `upstream_http_error`), and
+   gets the server's own refusal (HTTP 401; on the lab `-32001`
+   `unauthorized`, not a Vauban refusal), the JSONL line has `outcome`
+   `upstream_error` (for a `tools/call`, also `reason_code`
+   `upstream_http_error`), and
    `/lab/seen` shows the request with `"bearer_ok": false` (the asset
    has no secret yet).
 2. Administration > Assets > the MCP asset > Edit. In the **Upstream
@@ -739,10 +753,10 @@ because the server changed it) or a pause causes never count.
    with `decision` `deny` and `reason_code` `tool_not_allowed`, then
    `session_end` with `reason` `refusal_flood` and `partial` `false`;
    the WORM `McpRecordingFinalized` line has `reason` `refusal_flood`.
-4. Open a visit, Suspend it from `/sessions/mcp`, and send 150
-   `tools/call` of `list_tasks` within 60 s. Pass: each gets `-32031`;
-   Resume it: the next `list_tasks` is answered (a paused visit's
-   retries are no flood).
+4. Pause a visit as in J.2 (the envelope set to `"suspend"`), then send
+   150 `tools/call` of `list_tasks` within 60 s. Pass: each gets
+   `-32031`, and the visit stays paused, not ended by `refusal_flood` (a
+   paused visit's retries are no flood).
 5. On an access rule whose mission-drift action is `suspend_group`, run
    an approved mission (section E's setup), send 100 `tools/call` of
    `vauban_smoke_not_a_tool` within 60 s, then call a tool outside the
@@ -791,6 +805,12 @@ asset's transport).
    the JSONL has ten `tools/call` lines with `reason_code` `relay_busy`
    in the first minute and, before `session_end`, an
    `mcp_throttle_coalesced` line whose `suppressed` counts the others.
+6. The leaf-wide cap (twice web's relay cap) is reached only when web
+   itself is past its cap, so it is covered by tests
+   (`battle_web_at_its_cap_never_meets_a_busy_leaf`). Its answer, for
+   reference: HTTP 503, `-32029`, `data.reason` `relay_busy`,
+   `data.message` "Vauban is relaying too many requests; retry in a
+   moment."
 
 ## H -- a visit's recording is bounded
 
@@ -837,18 +857,18 @@ recording (JSONL, cast, `meta.json`) holds `***` in their place.
 
 ## K2 -- terminal controls replay as text
 
-From an agent, call `echo` with `{"msg": "\u009b2J\u009b31mfake$ \u007f"}`
+From an agent, call `slow_echo` with `{"msg": "\u009b2J\u009b31mfake$ \u007f", "slow_seconds": 0}`
 (JSON escapes, so the agent sends the raw characters). Pass: on the
 player the call and its answer read `\u009b2J\u009b31mfake$ \u007f` as
 text, the screen is not cleared and nothing turns red; the visit's JSONL
 holds the raw characters (`jq -r .args.msg` shows them) and the
 recording is sealed clean (not partial).
 
-## V -- a newer MCP client connects
+## V2 -- a newer MCP client connects
 
 Claude Code (and other recent clients) ask for MCP `2025-06-18`; Vauban
 speaks `2024-11-05` and `2025-03-26`. Through `vauban-mcp` with the
-lab's API key and CA, on the "mcp ops" asset:
+lab's API key and CA, on the "local mcp ops" asset:
 
 1. Register the shim in Claude Code (`claude mcp add --scope local
    vauban-lab -- vauban-mcp --url https://localhost:8443 --asset <uuid>
@@ -863,6 +883,13 @@ lab's API key and CA, on the "mcp ops" asset:
    `curl` through the shim). Pass: `-32600`
    `unsupported_protocol_version`, the visit closes and the server saw
    nothing of it.
+4. A server that answers `initialize` with a version Vauban does not
+   speak (for example `2099-01-01`). The lab server has no switch for
+   it, so this step is covered by tests
+   (`attack_a_server_answering_another_protocol_version_ends_the_visit`).
+   Expected: HTTP 502, `-32010` `upstream_protocol_error`, `data.detail`
+   "upstream answered a protocol version Vauban does not speak", and the
+   visit is ended (`upstream_protocol_version`).
 
 ## Y -- drift notices are checked against the visit
 
@@ -887,7 +914,7 @@ lab's API key and CA, on the "mcp ops" asset:
 
 ## P -- the agent reads approved cards; a change is critical
 
-Before: approve every lab tool on the "mcp ops" asset and grant
+Before: approve every lab tool on the "local mcp ops" asset and grant
 `list_tasks` and `create_task` on the access rule.
 
 1. Open a visit and send `tools/list`. Pass: the cards match the asset

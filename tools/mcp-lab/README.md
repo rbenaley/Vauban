@@ -23,9 +23,10 @@ uses to replay its sections on a local lab. Not packaged, never deployed.
 - **Forward identity** on for the asset, saved with vauban-vault running
   so it has an identity public key (runbook T.1, a web step: T fails,
   never skips, otherwise).
-- Every lab tool approved on the asset page; `create_task` and
-  `list_tasks` granted on the access rule, which must not require a
-  plan for `create_task`.
+- Every lab tool approved on the asset page; `create_task`,
+  `list_tasks` and `slow_echo` granted on the access rule, which must
+  not require a plan for `create_task` (`run_smoke.sh` checks both
+  before any section runs).
 - A `vbn_` API key of the user that rule grants (a web step, password
   and TOTP).
 - No other visit of the asset open during the run (S.1 waits for a
@@ -44,7 +45,7 @@ SMOKE_SLOW=1 VAUBAN_VBN_KEY=... ./run_smoke.sh     # + T.3, R.2, R.3
 
 The access rule that grants the asset must not require a plan for
 `create_task` (sections O.2, G.3, P and R call it without a mission): clear it
-from "Require a plan" in the rule for the run. `run_smoke.sh` refuses to
+from "Require plan" in the rule for the run. `run_smoke.sh` refuses to
 start while it is set, and says so.
 
 The server also answers, from loopback only, `GET /lab/seen` (the last
@@ -80,7 +81,7 @@ Every variable is optional except `VAUBAN_VBN_KEY`. `run_smoke.sh` finds
 | `MCP_LAB_CERT_DIR` | `lab_tls.py` | `tools/mcp-lab/.certs` | Certificate tree. When unset, `run_smoke.sh` uses a local `lab/.certs` if it exists (so the pinned keys stay the same), else this folder's `.certs`. |
 | `MCP_OPS_DATA_DIR` | `mcp-ops/server.py` | `tools/mcp-lab/mcp-ops/data` | Data tree of the test server. When unset, `run_smoke.sh` uses a local `lab/mcp-ops/data` next to `lab/.certs`, else this folder's `mcp-ops/data`. |
 | `MCP_OPS_HOST`, `MCP_OPS_PORT` | `mcp-ops/server.py`, `mcp-ops/start.sh`, `run_smoke.sh` | `127.0.0.1`, `19002` | Where the test server listens. |
-| `MCP_OPS_URL` | `run_smoke.sh`, smoke scripts, `agent/vauban_client.py` | `https://127.0.0.1:19002` | URL of the test server, for its loopback-only lab endpoints (`/lab/mode`, `/lab/seen`, `/stats`). |
+| `MCP_OPS_URL` | `run_smoke.sh`, smoke scripts, `agent/vauban_client.py` | `https://127.0.0.1:19002` | URL of the test server, for its lab endpoints (`/lab/mode` and `/lab/seen`, loopback only; `/stats`). |
 | `MCP_UPSTREAM_URL` | `agent/vauban_client.py` | `https://127.0.0.1:19001` | URL of the other lab MCP server (health check and stats only). |
 | `VAUBAN_MCP_CLIENT_NAME`, `VAUBAN_MCP_CLIENT_VERSION` | `agent/vauban_client.py` | `vauban-ollama-agent`, `1.0.0` | `clientInfo` sent on `initialize`. |
 | `OLLAMA_HOST` | `agent/vauban_client.py` | `http://127.0.0.1:11434` | Only used by the client's `stack_health()`. |

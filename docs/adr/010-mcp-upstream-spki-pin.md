@@ -4,7 +4,7 @@
 **Date:** 2026-10-15  
 **Crate:** 0.9.47  
 **Related:**
-[MCP Architecture 1.0](../technical/Vauban_MCP_Architecture_EN(1.0).md),
+[MCP Architecture 1.1](../technical/Vauban_MCP_Architecture_EN(1.1).md),
 [ADR 009](009-mcp-no-oauth-for-now.md)
 
 ## Context

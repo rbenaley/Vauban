@@ -114,7 +114,7 @@ Detailed technical architecture documents are available in [`docs/technical/`](d
 | [AccessGuard Architecture](docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md) | Shared `shared::access_guard` defense-in-depth RBAC re-check gate (fail-closed, 10s timeout, RAII pending-map); signed session token (Ed25519 + ML-DSA-65, issued by `vauban-access` alone) |
 | [IACS Proxy Architecture](docs/technical/Vauban_IACS_Proxy_Architecture_EN(1.1).md) | EWS-facing russh sshd, per-asset target resolution, Capsicum-aware FD passing (listener + Ed25519 host key), anti-SSRF supervisor broker, signed session-token gate, boot Snapshot resync |
 | [IACS Inspect Capture](docs/technical/Vauban_IACS_Inspect_Capture_EN(1.1).md) | Admin-only inline PCAP analyzer for IACS recordings: industrial-protocol-aware dissectors (Modbus/TCP, IEC-104, OPC-UA, PROFINET, passthrough), bounded TCP reassembly, tree<->hex bidirectional highlight, server-rendered HTMX + Tailwind, no inline JavaScript |
-| [MCP Architecture](docs/technical/Vauban_MCP_Architecture_EN(1.0).md) | Fourth asset type: `vauban-proxy-mcp` L7 JSON-RPC PEP (POST `/mcp`), frozen allow-list, Mission Seal CheckStep, JSONL recording, supervisor-brokered upstream TCP |
+| [MCP Architecture](docs/technical/Vauban_MCP_Architecture_EN(1.1).md) | Fourth asset type: `vauban-proxy-mcp` L7 JSON-RPC PEP (POST `/mcp`), frozen allow-list, Mission Seal CheckStep, JSONL recording, supervisor-brokered upstream TCP |
 | [SFTP Architecture](docs/technical/Vauban_SFTP_Architecture_EN(1.1).md) | SFTP for native clients (FileZilla, WinSCP, OpenSSH): SSH listener in `vauban-proxy-ssh` limited to the `sftp` subsystem, one-time mandate issued after TOTP, `sftp` access-rule protocol, supervisor-brokered second hop, per-request journal with BLAKE3 content hashes |
 | [SQL Access Architecture](docs/technical/Vauban_DB_Architecture_EN(1.0).md) | SQL for native clients: SSH listener in `vauban-proxy-db` limited to `direct-tcpip`, mandate issued after TOTP, `mysql` and `postgres` access-rule protocols, three routes to the engine (direct TLS, SSH gateway with TLS, SSH gateway loopback), one protocol adapter per engine, per-connection statement journal with masking, stable codes and limits |
 
@@ -507,7 +507,7 @@ malformed identifier (e.g. bad UUID). Every `/api/*` response carries
 - `DELETE /api/v1/sessions/{uuid}` - Delete session (501 Not Implemented)
 
 ### MCP
-- `POST /api/v1/mcp/sessions` - Open an MCP session (hop 1). Requires a `vbn_` API key and `assets:connect_mcp`. Body: `asset_id`, `justification` (10–1000 characters), optional `requested_duration_seconds`. Returns `session_id`, the hop-2 `url` (`https://<bastion>/mcp`), a one-time `vbw_` bearer, `expires_at`, and `mcp_protocol_versions`.
+- `POST /api/v1/mcp/sessions` - Open an MCP session (hop 1). Requires a `vbn_` API key and `assets:connect_mcp`. Body: `asset_id`, `justification` (10–1000 characters), optional `requested_duration_seconds`. Returns `session_id`, the hop-2 `url` (`https://<bastion>/mcp`), a one-time `vbw_` bearer, `expires_at`, `mcp_protocol_versions`, the hop-2 `transport` (`direct` or `tunnel`) and, for a tunnel asset, `tunnel_spki`.
 
 `POST /api/v1/sessions` does not open MCP visits. Hop 2 (`POST /mcp` with `Bearer vbw_…`) is on the same HTTPS origin, relayed to `vauban-proxy-mcp`. It is not this API.
 

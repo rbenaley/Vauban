@@ -77,7 +77,7 @@ fi
 # Sections O.2, G.3, P and R call create_task without a mission: a rule that
 # requires a plan for it would fail them for a reason the smoke does not test.
 plan_rules="$(psql "$DB" -tAc "SELECT string_agg(DISTINCT r.name, ', ') FROM access_rules r JOIN asset_asset_groups g ON g.asset_group_id = r.asset_group_id JOIN assets a ON a.id = g.asset_id WHERE a.uuid = '$VAUBAN_MCP_ASSET' AND r.is_active AND 'create_task' = ANY(r.mcp_require_plan_tools)")"
-[[ -z "$plan_rules" ]] || die "access rule(s) $plan_rules require a plan for create_task: clear it from \"Require a plan\" for the run"
+[[ -z "$plan_rules" ]] || die "access rule(s) $plan_rules require a plan for create_task: clear it from \"Require plan\" for the run"
 # The sections call these tools as granted ones: a tool the catalog does not
 # approve, or that no active rule of the asset grants, would fail a dozen
 # checks with tool_not_allowed for a reason the smoke does not test.
