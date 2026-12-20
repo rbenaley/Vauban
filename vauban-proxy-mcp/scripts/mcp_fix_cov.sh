@@ -61,11 +61,13 @@ if [[ "${MCP_FIX_COV_SKIP_RUN:-0}" != "1" ]]; then
   # cutting seams. Access requests and their cancel send the escaped
   # reload signals that MCP shares with JIT. The web user delete and the
   # API rule update and delete now pass the cut's author (decided_by) on
-  # their non-MCP paths too.
+  # their non-MCP paths too. A termination keeps the journal a SQL
+  # connection named (the merged termination transaction).
   cargo llvm-cov --no-report -p vauban-web --test integration_tests -- --test-threads=1 \
     mcp jit_grant_revocation jit_revocation_pins cutting_events test_revoke_api_key delete_confirm_flow \
     test_cancel_own_pending_request an_access_request_can_be_filed_for_an_iacs_asset \
-    test_user_delete_soft_deletes test_api_update_access_rule_success test_api_delete_access_rule_success
+    test_user_delete_soft_deletes test_api_update_access_rule_success test_api_delete_access_rule_success \
+    terminating_a_recorded_sql_session_keeps_its_named_journal
   mkdir -p "$(dirname "$lcov")"
   cargo llvm-cov report --lcov --output-path "$lcov"
 fi

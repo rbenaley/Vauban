@@ -1259,6 +1259,29 @@ mod tests {
         );
     }
 
+    /// An SSE stream closed by a final chunk carrying trailers is over:
+    /// the trailers are skipped, the connection is not poisoned and the
+    /// next request is sent on it.
+    #[tokio::test]
+    async fn sse_ended_by_trailers_keeps_the_connection() {
+        let raw = format!(
+            "{SSE_CHUNKED_HEAD}{}0\r\nX-T: 1\r\n\r\n",
+            chunk(&sse_event(1))
+        );
+        let (tcp, seen) = counting_peer(raw.into_bytes()).await;
+        let up = Upstream::handshake(tcp, "h:1").await.unwrap();
+        let (status, v) = up.post(None, &rpc(1), DEFAULT_TIMEOUT).await.unwrap();
+        assert_eq!((status, &v["result"]["x"]), (200, &json!(1)));
+        // The peer answers once: the second request is written, then
+        // waits for an answer that never comes.
+        let second = up.post(None, &rpc(2), Duration::from_millis(300)).await;
+        assert!(
+            !matches!(second, Err(UpstreamError::NotSent(_))),
+            "{second:?}"
+        );
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     /// Battle: several requests after an open SSE stream are all refused
     /// before anything is written.
     #[tokio::test]

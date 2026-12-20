@@ -640,6 +640,15 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+        match denied_response(&db_orphans()) {
+            Some(Message::AccessResponse { response, .. }) => {
+                assert!(matches!(
+                    response,
+                    AccessResponse::DbOrphanTransportsClosed { closed: 0 }
+                ));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         // The refusals are typed and carry no reason.
         match denied_response(&db_resolve()) {
             Some(Message::AccessResponse { response, .. }) => {
