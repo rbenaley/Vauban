@@ -4,7 +4,7 @@
 **Date:** 2026-10-03  
 **Crate:** 0.9.45  
 **Related:**
-[MCP Architecture 1.0](../technical/Vauban_MCP_Architecture_EN(1.0).md),
+[MCP Architecture 1.1](../technical/Vauban_MCP_Architecture_EN(1.1).md),
 [IAM Architecture 1.1](../technical/Vauban_IAM_Architecture_EN(1.1).md),
 [MCP user guide](../user/Vauban_MCP_User_Guide_EN.md),
 [Runbook -- API key compromise](../runbooks/mcp_api_key_compromise.md)
@@ -41,9 +41,9 @@ The question is whether Vauban should implement MCP OAuth at hop 2 now.
 
 1. **Not now.** Hop 2 stays authenticated by the Vauban visit ticket.
    `vauban-web` does not expose authorization-server or
-   protected-resource metadata for `/mcp`, and a missing or invalid
-   bearer answers `401` with JSON-RPC `-32003` without an OAuth
-   challenge, so no client attempts a discovery flow that cannot
+   protected-resource metadata for `/mcp`; a missing bearer answers a
+   bare `401` and an invalid one `401` with JSON-RPC `-32003`, neither
+   with an OAuth challenge, so no client attempts a discovery flow that cannot
    succeed.
 
 2. **Why.**
@@ -99,8 +99,8 @@ The question is whether Vauban should implement MCP OAuth at hop 2 now.
   | HTTP client that can set a static header (scripts, server frameworks, `curl`) | direct | yes |
   | Hosted connector requiring OAuth, no static header | none | **no**, today and after this ADR |
 
-- The user guide and the hop-1 Connect page describe the two modes and
-  name the third category as unsupported. Roadmaps and sales material
+- The user guide describes the two modes and names the third category
+  as unsupported. Roadmaps and sales material
   must not claim "MCP OAuth" or "works with hosted connectors" without a
   new ADR that overturns this one.
 - The `vbw_` ticket remains the credential to protect at hop 2: short

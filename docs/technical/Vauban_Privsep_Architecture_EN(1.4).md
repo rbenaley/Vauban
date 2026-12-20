@@ -11,13 +11,6 @@
 > Supersedes
 > [Vauban_Privsep_Architecture_EN(1.3).md](Vauban_Privsep_Architecture_EN(1.3).md).
 >
-> **1.4 amended 16 December 2026 (no version bump, crates 0.9.64):** the
-> connection matrix (§3.2) lists the five `vauban-proxy-mcp` pipes that
-> were missing from it: `TOPOLOGY` is 23 pipe pairs, as the 1.3
-> amendment of 3 October 2026 already said. `vauban-web` seals MCP
-> secrets for their asset (`VaultEncryptBound`) and `vauban-proxy-mcp`
-> only opens them (`VaultDecryptBound`).
->
 > **1.4 (crates 0.9.64):** `vauban-proxy-ssh` can hold a listening
 > socket. With `[ssh.sftp].enabled`, the supervisor binds the SFTP
 > listener and opens its Ed25519 host key before it drops privileges,
@@ -268,9 +261,7 @@ Services communicate directly via Unix pipes in a partial mesh topology. This av
 | `web` | `auth` | User authentication, MFA |
 | `web` | `access` | UI permission checks / session mint |
 | `web` | `audit` | Audit log queries, critical Ack |
-| `web` | `vault` | Encrypt/decrypt secrets; MCP secrets are only sealed for their asset (`VaultEncryptBound` on `mcp_credentials` / `mcp_identity`), never opened by web |
-| `web` | `proxy-mcp` | Control: session open and terminate, cards, signing key, drift acknowledgements |
-| `web` | `proxy-mcp` (data) | Hop 2: the public `POST /mcp` relayed opaquely (`PipeKind::Data`) |
+| `web` | `vault` | Encrypt/decrypt secrets |
 | `web` | `proxy-ssh` | SSH terminal data (bidirectional) |
 | `web` | `proxy-rdp` | RDP session data (bidirectional) |
 | `web` | `proxy-iacs` | IACS tunnel open / snapshot / terminate |
@@ -284,13 +275,10 @@ Services communicate directly via Unix pipes in a partial mesh topology. This av
 | `proxy-rdp` | `audit` | Session meta (`RdpRecordingStart` / `RdpRecordingEnd`); **not** H.264 bytes |
 | `proxy-iacs` | `access` | Defense-in-depth RBAC re-check (`shared::access_guard`, see §3.5) |
 | `proxy-iacs` | `audit` | IACS PCAP / ChannelEnd media + session meta |
-| `proxy-mcp` | `access` | Defense-in-depth re-check and the Mission Seal decisions |
-| `proxy-mcp` | `vault` | Opens MCP secrets sealed for the visit's asset only (`VaultDecryptBound` on `mcp_credentials` / `mcp_identity`) |
-| `proxy-mcp` | `audit` | MCP WORM events (`McpRecordingFinalized` included) |
 | `audit` | `vault` | Unseal Ed25519 WORM signing-key seed (`audit` key domain) |
 
-**Total: 23 pipe pairs (46 file descriptors)** — pinned by
-`vauban-supervisor` `assert_eq!(TOPOLOGY.len(), 23)`.
+**Total: 18 pipe pairs (36 file descriptors)** — pinned by
+`vauban-supervisor` `assert_eq!(TOPOLOGY.len(), 18)`.
 
 `vauban-mailer` (uid **909**) is **not** in `TOPOLOGY`. It only has a
 supervisor control channel plus SMTP connect FD-passing (whitelist).
@@ -1052,7 +1040,7 @@ flowchart TB
     P -.->|"8. IacsTunnelStatusUpdate / Closed"| W
 ```
 
-The per-asset target is pinned ONCE at session creation time inside `vauban-web`'s IACS handler (using `asset.hostname:asset.port`) and travels end-to-end as the BLAKE3 token's `(host, port)` binding plus the `IacsTunnelOpenRequest` `asset_host` / `asset_port` fields. The proxy enforces the same target on every `direct-tcpip` open via `relay::validate_target`. Cross-asset swap (e.g. EWS asks for `192.0.2.2:502` while the session was minted for `192.0.2.1:502`) is rejected at the proxy layer; cross-protocol replay (a token minted for `ssh` accepted on `iacs_tunnel`) is rejected at the cryptographic gate.
+The per-asset target is pinned ONCE at session creation time inside `vauban-web`'s IACS handler (using `asset.hostname:asset.port`) and travels end-to-end as the BLAKE3 token's `(host, port)` binding plus the `IacsTunnelOpenRequest` `asset_host` / `asset_port` fields. The proxy enforces the same target on every `direct-tcpip` open via `relay::validate_target`. Cross-asset swap (e.g. EWS asks for `10.0.0.2:502` while the session was minted for `10.0.0.1:502`) is rejected at the proxy layer; cross-protocol replay (a token minted for `ssh` accepted on `iacs_tunnel`) is rejected at the cryptographic gate.
 
 #### 5.6.4 File Descriptor Passing with SCM_RIGHTS
 
@@ -1307,7 +1295,7 @@ pub fn get_connection_or_exit(pool: &DbPool) -> DbConnection {
 
 The `vauban-supervisor` is responsible for:
 
-1. **Pipe Creation**: Creates all 23 pipe pairs (`TOPOLOGY`) before forking
+1. **Pipe Creation**: Creates all 18 pipe pairs (`TOPOLOGY`) before forking
 2. **Process Spawning**: Forks and execs child processes with proper privileges
 3. **Privilege Dropping**: Children drop to unprivileged users
 4. **Watchdog**: Monitors children with bidirectional heartbeat

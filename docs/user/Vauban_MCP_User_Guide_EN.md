@@ -1,7 +1,7 @@
 # User guide — MCP in Vauban
 
 > For administrators and operators who use the UI.  
-> Date: 2026-12-16
+> Date: 2026-12-20 (crates 0.9.66)
 
 ---
 
@@ -180,7 +180,7 @@ Several rules: **Allow** is the **intersection** (empty ∩ → deny). **HITL** 
 
 1. Open the MCP asset → **Connect**.
 2. Enter a **justification** (always required, 10 to 1000 characters after trim).
-3. Success: proxy URL + ticket. Failure: an error toast, as for SSH.
+3. Success: the **Gateway URL** and the one-time **Bearer (vbw_)**. Failure: an error toast, as for SSH.
 
 During the visit:
 
@@ -297,7 +297,7 @@ The shim writes only JSON-RPC messages on stdout, one per line: nothing for a no
 
 Hosted connectors that require MCP OAuth are not supported.
 
-DTO and sequence: [`Vauban_MCP_Architecture_EN(1.0).md`, §7 The Agent View](../technical/Vauban_MCP_Architecture_EN(1.0).md#7-the-agent-view).
+DTO and sequence: [`Vauban_MCP_Architecture_EN(1.1).md`, §7 The Agent View](../technical/Vauban_MCP_Architecture_EN(1.1).md#7-the-agent-view).
 
 ---
 
@@ -343,7 +343,7 @@ When a session is cut, the session page shows an **Access decision**: `D-…`, r
 
 Opening a contestation emails reviewers; uphold / overturn emails the opener (and the subject if they are not the opener). **Claim does not mail.**
 
-Compromised `vbn_…`: **Revoke** or **Regenerate** under API keys — live MCP sessions opened with that key are cut immediately. See [`mcp_api_key_compromise.md`](../runbooks/mcp_api_key_compromise.md).
+Compromised `vbn_…`: **Revoke** it under **API keys** (user menu) and create a new key — live MCP sessions opened with that key are cut immediately. See [`mcp_api_key_compromise.md`](../runbooks/mcp_api_key_compromise.md).
 
 ---
 
@@ -438,11 +438,11 @@ checked against the rules as they are now.
 
 | Need | Document |
 |------|----------|
-| Hops, hop-2 exposure, errors, recording | [`Vauban_MCP_Architecture_EN(1.0).md`](../technical/Vauban_MCP_Architecture_EN(1.0).md) |
-| Story / Contract / drift | [`Vauban_MCP_Architecture_EN(1.0).md`, §6](../technical/Vauban_MCP_Architecture_EN(1.0).md#6-human-in-the-loop-and-mission-seal) |
-| Agent `tools/list` DTO | [`Vauban_MCP_Architecture_EN(1.0).md`, §7](../technical/Vauban_MCP_Architecture_EN(1.0).md#7-the-agent-view) |
+| Hops, hop-2 exposure, errors, recording | [`Vauban_MCP_Architecture_EN(1.1).md`](../technical/Vauban_MCP_Architecture_EN(1.1).md) |
+| Story / Contract / drift | [`Vauban_MCP_Architecture_EN(1.1).md`, §6](../technical/Vauban_MCP_Architecture_EN(1.1).md#6-human-in-the-loop-and-mission-seal) |
+| Agent `tools/list` DTO | [`Vauban_MCP_Architecture_EN(1.1).md`, §7](../technical/Vauban_MCP_Architecture_EN(1.1).md#7-the-agent-view) |
 | Why no MCP OAuth | [`009-mcp-no-oauth-for-now.md`](../adr/009-mcp-no-oauth-for-now.md) |
-| Why the upstream is always HTTPS | [`Vauban_MCP_Architecture_EN(1.0).md`](../technical/Vauban_MCP_Architecture_EN(1.0).md) |
+| Why the upstream is always HTTPS | [`Vauban_MCP_Architecture_EN(1.1).md`](../technical/Vauban_MCP_Architecture_EN(1.1).md) |
 | Compromised `vbn_` | [`mcp_api_key_compromise.md`](../runbooks/mcp_api_key_compromise.md) |
-| Tool changed upstream | [`Vauban_MCP_Architecture_EN(1.0).md`, §5.4](../technical/Vauban_MCP_Architecture_EN(1.0).md#54-approved-tool-cards-and-change-signals) |
+| Tool changed upstream | [`Vauban_MCP_Architecture_EN(1.1).md`, §5.4](../technical/Vauban_MCP_Architecture_EN(1.1).md#54-approved-tool-cards-and-change-signals) |
 | FreeBSD staging | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) |

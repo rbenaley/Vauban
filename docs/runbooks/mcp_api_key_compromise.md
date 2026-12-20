@@ -10,29 +10,29 @@ sessions** opened with that key, and leave a **sealed audit** trail.
 ## Actions (UI)
 
 1. Sign in as the key owner (or an admin with access to that user’s keys).
-2. Open **Accounts → API keys**.
-3. Choose either:
-   - **Revoke** — key stays listed but inactive forever for that secret.
-   - **Regenerate** — same key row / scopes; **new** `vbn_…` shown once; old secret dead.
+2. Open **API keys** (user menu).
+3. **Revoke** the key — it stays listed but inactive forever for that
+   secret. The UI has no Regenerate action: create a new key instead.
 4. Confirm: live MCP sessions that carried `metadata.api_key_id` for that key
-   are terminated immediately (Access decision reason: API key revoked/rotated).
-5. Issue the new secret only through a secure channel if you regenerated.
+   are terminated immediately (Access decision reason: API key revoked).
+5. Hand the new key over only through a secure channel.
 
 ## What the product does (code)
 
-On successful revoke or regenerate:
+On a successful revoke:
 
-1. Persist the key change (`is_active = false` or new hash).
+1. Persist the key change (`is_active = false`).
 2. Terminate matching live MCP sessions (`api_key_inactive`).
-3. Emit critical WORM `ApiKeyRevoked` or `ApiKeyRotated` with
-   `api_key_id`, `action`, `mcp_sessions_terminated`.
+3. Emit critical WORM `ApiKeyRevoked` with `api_key_id`, `action`,
+   `mcp_sessions_terminated`. (`ApiKeyRotated` exists in the audit
+   schema but no UI action emits it yet.)
 
 Do **not** wait for the ~30 s MCP recheck for this path.
 
 ## Verify
 
 ```sql
--- key inactive or new prefix after rotate
+-- key inactive
 SELECT uuid, key_prefix, is_active FROM api_keys WHERE uuid = '<key-uuid>';
 
 -- sessions cut with decision

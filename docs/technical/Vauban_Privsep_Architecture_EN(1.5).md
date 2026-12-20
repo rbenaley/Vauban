@@ -7,6 +7,14 @@
 > Supersedes
 > [Vauban_Privsep_Architecture_EN(1.4).md](Vauban_Privsep_Architecture_EN(1.4).md).
 >
+> **1.5 amended 20 December 2026 (no version bump, crates 0.9.66):**
+> MCP secrets are sealed for their asset. `vauban-web` seals them
+> (`VaultEncryptBound`) and `vauban-proxy-mcp` only opens them
+> (`VaultDecryptBound`, domains `mcp_credentials` and `mcp_identity`);
+> the MCP proxy no longer decrypts the shared `credentials` domain.
+> `TOPOLOGY` is unchanged. See
+> [Vauban_MCP_Architecture_EN(1.1).md](Vauban_MCP_Architecture_EN(1.1).md).
+>
 > **1.5 (crates 0.9.65):** the session token is signed. The supervisor
 > draws a hybrid key pair at start (Ed25519 and ML-DSA-65), gives the
 > issuer key to `vauban-access` alone and the verifying key to each
@@ -283,7 +291,7 @@ Services communicate directly via Unix pipes in a partial mesh topology. This av
 | `web` | `auth` | User authentication, MFA |
 | `web` | `access` | UI permission checks / session mint |
 | `web` | `audit` | Audit log queries, critical Ack |
-| `web` | `vault` | Encrypt/decrypt secrets |
+| `web` | `vault` | Encrypt/decrypt secrets; MCP secrets are only sealed for their asset (`VaultEncryptBound` on `mcp_credentials` / `mcp_identity`), never opened by web |
 | `web` | `proxy-ssh` | SSH terminal data (bidirectional) |
 | `web` | `proxy-rdp` | RDP session data (bidirectional) |
 | `web` | `proxy-iacs` | IACS tunnel open / snapshot / terminate |
@@ -298,11 +306,11 @@ Services communicate directly via Unix pipes in a partial mesh topology. This av
 | `proxy-iacs` | `access` | Defense-in-depth RBAC re-check (`shared::access_guard`, see §3.5) |
 | `proxy-iacs` | `audit` | IACS PCAP / ChannelEnd media + session meta |
 | `audit` | `vault` | Unseal Ed25519 WORM signing-key seed (`audit` key domain) |
-| `web` | `proxy-mcp` | MCP session control |
+| `web` | `proxy-mcp` | MCP session control: open and terminate, tool cards, signing key, drift acknowledgements |
 | `web` | `proxy-mcp` | MCP hop-2 bytes (a second edge, of kind `Data`) |
-| `proxy-mcp` | `access` | Authorization of each step |
-| `proxy-mcp` | `vault` | Upstream credentials |
-| `proxy-mcp` | `audit` | Session meta and events |
+| `proxy-mcp` | `access` | Defense-in-depth re-check and the Mission Seal decisions |
+| `proxy-mcp` | `vault` | Opens MCP secrets sealed for the visit's asset only (`VaultDecryptBound` on `mcp_credentials` / `mcp_identity`): the upstream secret and the identity signing key |
+| `proxy-mcp` | `audit` | MCP WORM events (`McpRecordingFinalized` included) |
 | `web` | `proxy-db` | Address and window of a SQL mandate, revocation, close of one SQL connection; back: readiness, tunnels and connections opened and closed |
 | `proxy-db` | `access` | Resolve a mandate secret; authorize each SQL connection and each cancellation |
 | `proxy-db` | `vault` | Credential of the SQL role and of the SSH gateway |
