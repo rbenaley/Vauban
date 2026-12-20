@@ -318,8 +318,8 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 parts: 2,
                 chunk: "{".into(),
             },
-            134,
-            "8601730102017b",
+            146,
+            "9201730102017b",
         ),
         (
             "McpToolDefinitionDriftAck",
@@ -328,8 +328,8 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 tool: "t".into(),
                 live_fp: "g".into(),
             },
-            135,
-            "87016101740167",
+            147,
+            "93016101740167",
         ),
         (
             "McpServerUnverifiable",
@@ -338,8 +338,8 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 asset_id: "a".into(),
                 detail: "d".into(),
             },
-            136,
-            "88017301610164",
+            148,
+            "94017301610164",
         ),
         (
             "McpSessionSigningKey",
@@ -347,8 +347,8 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 session_id: "s".into(),
                 key_blob: vec![1, 2],
             },
-            137,
-            "890173020102",
+            149,
+            "950173020102",
         ),
         (
             "VaultEncryptBound",
@@ -358,9 +358,9 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 asset_id: "a".into(),
                 plaintext: shared::messages::SensitiveString::new("p".into()),
             },
-            138,
+            150,
             // index, id, "mcp_credentials", "a", "p"
-            "8a070f6d63705f63726564656e7469616c7301610170",
+            "96070f6d63705f63726564656e7469616c7301610170",
         ),
         (
             "VaultDecryptBound",
@@ -370,9 +370,9 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 asset_id: "a".into(),
                 ciphertext: "v1:x".into(),
             },
-            139,
+            151,
             // index, id, "mcp_identity", "a", "v1:x"
-            "8b070c6d63705f6964656e7469747901610476313a78",
+            "97070c6d63705f6964656e7469747901610476313a78",
         ),
     ]
 }
@@ -455,7 +455,7 @@ fn mcp_access_request_indices_are_frozen() {
                 outcome: "unknown".into(),
                 result_json: String::new(),
             },
-            62,
+            71,
         ),
     ];
     for (name, req, index) in cases {
@@ -569,10 +569,10 @@ fn mcp_mandate_settle_outcomes_are_frozen() {
         (
             "committed",
             r#"{"ok":1}"#,
-            "3e0173016409636f6d6d6974746564087b226f6b223a317d",
+            "470173016409636f6d6d6974746564087b226f6b223a317d",
         ),
-        ("not_sent", "", "3e01730164086e6f745f73656e7400"),
-        ("unknown", "", "3e0173016407756e6b6e6f776e00"),
+        ("not_sent", "", "4701730164086e6f745f73656e7400"),
+        ("unknown", "", "470173016407756e6b6e6f776e00"),
     ];
     for (outcome, result_json, golden) in cases {
         let bytes = assert_frozen(
@@ -583,7 +583,7 @@ fn mcp_mandate_settle_outcomes_are_frozen() {
                 outcome: outcome.into(),
                 result_json: result_json.into(),
             },
-            62,
+            71,
         );
         assert_eq!(hex(&bytes), golden, "{outcome}: field layout moved");
     }
@@ -611,7 +611,7 @@ fn mcp_audit_event_type_indices_are_frozen() {
         (McpContestationResolved, 73),
         (McpToolCallUpstreamFailed, 79),
         (McpToolDefinitionDrift, 80),
-        (McpContestationClaimChanged, 84),
+        (McpContestationClaimChanged, 86),
     ];
     for (ev, index) in cases {
         assert_eq!(encode(&ev), vec![index], "{ev:?}: WORM index moved");

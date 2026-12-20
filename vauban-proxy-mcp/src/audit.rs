@@ -2068,15 +2068,18 @@ mod tests {
         );
         let before = jsonl_append_failed_total();
         audit.finalize_recording("s-lost", None, "ops", false);
+        // The failure counter is shared by every test: wait on this
+        // visit's own window, then check the counter moved.
         crate::test_support::wait_until("the count is taken and refused", || {
-            jsonl_append_failed_total() > before
-        })
-        .await;
-        assert!(
             audit.inner.jsonl_coalesced.lock().windows["s-lost"]
                 .finished_at
                 .is_some()
-        );
+        })
+        .await;
+        crate::test_support::wait_until("the refusal is counted", || {
+            jsonl_append_failed_total() > before
+        })
+        .await;
     }
 
     /// Unit + wire: the coalesced line keeps its throttle-only shape, and

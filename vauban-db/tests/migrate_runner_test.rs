@@ -1326,7 +1326,10 @@ fn battle_the_author_keys_are_validated_while_visits_are_written() {
         "NULL, NULL, NULL",
     );
     conn.batch_execute("SET lock_timeout = '3s'").unwrap();
-    let report = run(&mut conn).expect("validated alongside the writer");
+    // Only up to the validation: the later migrations (the SQL listener's
+    // columns) take their own table locks and are not under test here.
+    let (_through_tmp, through) = migrations_before(DB_VERSION);
+    let report = run_with_source(&mut conn, through).expect("validated alongside the writer");
     assert_eq!(report.applied, vec![DECISION_AUTHORS_VALIDATED.to_string()]);
     writer.batch_execute("COMMIT").unwrap();
     assert!(

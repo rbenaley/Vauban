@@ -618,14 +618,16 @@ async fn e2e_discover_on_open_sse_with_a_silent_broker_fails_closed() {
     };
     assert!(!success);
     assert!(error.unwrap().contains("rebroker open"));
-    // One request to the broker for `notifications/initialized`, one
-    // for `tools/list`: one attempt per post, not a loop.
-    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // One request to the broker, for `notifications/initialized`: after
+    // it fails the visit backs off, so `tools/list` is refused without
+    // asking again. Never a loop.
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(methods(&up), ["initialize"]);
 }
 
-/// A session: `tools/list` after an `initialize` answered in an open SSE
-/// stream goes through the re-broker that sessions already use.
+/// A session: a call after an `initialize` answered in an open SSE
+/// stream goes through the re-broker that sessions already use
+/// (`tools/list` is answered by Vauban and never reaches the server).
 #[tokio::test]
 async fn e2e_session_request_after_open_sse_goes_through_the_rebroker() {
     let e = E2e::start_with(
@@ -643,11 +645,11 @@ async fn e2e_session_request_after_open_sse_goes_through_the_rebroker() {
     let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let served = wire_reconnecting_rebroker(&e.state, pending, &e.up);
 
-    let (st, first) = e.rpc("tools/list", json!({})).await;
+    let (st, first) = e.call("echo", json!({"msg": "one"})).await;
     assert_eq!(st, StatusCode::OK, "{first}");
-    let (st, second) = e.rpc("tools/list", json!({})).await;
+    let (st, second) = e.call("echo", json!({"msg": "two"})).await;
     assert_eq!(st, StatusCode::OK, "{second}");
-    assert_eq!(second["result"]["tools"][0]["name"], "echo");
+    assert!(second["result"].is_object(), "{second}");
 
     let rx = e.up.received();
     assert_eq!(rx.len(), 2);
@@ -1258,9 +1260,10 @@ fn every_visit_request_carries_the_signed_identity() {
     );
     // A bare post (no identity) only in Discover, which serves no visit.
     let discover = body(main, "async fn handle_mcp_discover(");
+    let discover_post = body(main, "async fn discover_post(");
     assert_eq!(
         main.matches("stream.post(").count(),
-        discover.matches("stream.post(").count()
+        discover.matches("stream.post(").count() + discover_post.matches("stream.post(").count()
     );
     assert_eq!(cmp.matches(".post(").count(), 0);
     assert_eq!(main.matches(".post_as(").count(), 0);
