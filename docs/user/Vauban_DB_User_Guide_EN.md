@@ -278,7 +278,9 @@ The same, with port `3306` in the main tab.
 > DBeaver and DataGrip were not run against this version. The
 > tables are the settings Vauban expects; the names of the fields
 > may differ in your version of the client. The command line below
-> was run with the three engines.
+> was run with the three engines, and TablePlus on macOS was run
+> against PostgreSQL, with the SSH option of its connection form
+> filled with part 1 and the other fields with part 2.
 
 **Command line**
 

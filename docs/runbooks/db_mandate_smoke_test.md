@@ -254,7 +254,7 @@ remove the lab CA from `ca_cert_file` if it was added.
 | A | | | | |
 | B | | | | |
 | C | | | | |
-| D | | | | |
+| D | 2026-12-20 | 0.9.65 | Partly | TablePlus on macOS against PostgreSQL: connection through its own SSH tunnel, tree browsing, journal with masked statements. Steps 3 to 8 and the other clients not run |
 | E | | | | |
 | F | | | | |
 | Package | 2026-12-20 | 0.9.65 | Passed | FreeBSD, service enabled, native `mysql` and `psql` clients. Graphical clients not run |

@@ -481,7 +481,7 @@ MariaDB assets are MySQL assets and are served by the same adapter.
 
 | Engine | Version run | Clients run | Routes |
 |---|---|---|---|
-| PostgreSQL | 18 | `psql`, through OpenSSH | All three |
+| PostgreSQL | 18 | `psql`, through OpenSSH; TablePlus, with its own SSH tunnel | All three with `psql` |
 | MySQL | 8.4 | `mysql`, through OpenSSH | All three |
 | MariaDB | 11.4 | `mariadb`, through OpenSSH | All three |
 
@@ -788,9 +788,13 @@ ends.
 
 ### 14.6 Not qualified
 
-- Graphical clients (DBeaver, DataGrip, TablePlus, MySQL Workbench)
-  were not run. The SSH requests they send, how they cancel and how
-  they reconnect are unknown until they are.
+- Graphical clients: TablePlus on macOS was qualified on 20 December
+  2026 with crates 0.9.65, with its own SSH tunnel, against
+  PostgreSQL. Its journal shows the catalogue queries the client
+  sends to draw its tree, each with its values masked. DBeaver,
+  DataGrip and MySQL Workbench were not run: the SSH requests they
+  send, how they cancel and how they reconnect are unknown until
+  they are.
 - Engine versions other than those of [§8.3](#83-what-qualifies-an-engine).
 - A MariaDB role that uses an authentication plugin other than
   `mysql_native_password` (`ed25519`, PAM, GSSAPI) is refused at
@@ -799,7 +803,6 @@ ends.
 - Latency, memory and descriptor costs are not measured.
 - On FreeBSD, crates 0.9.65 were qualified on 20 December 2026 with
   the service enabled, with the native `mysql` and `psql` clients.
-  Graphical clients were not part of it.
 
 ### 14.7 Out of this version
 

@@ -245,8 +245,9 @@ of the same role. Both are limits.
   routes. Other server versions were not run; a MariaDB server whose
   role uses an authentication plugin other than the two above
   (`ed25519`, PAM, GSSAPI) is refused at sign-in.
-- SQL clients: DBeaver, DataGrip, TablePlus and MySQL Workbench were
-  not run. The sequence of SSH authentication requests they send, the
+- SQL clients: TablePlus on macOS was qualified on 20 December 2026
+  with crates 0.9.65, with its own SSH tunnel, against PostgreSQL.
+  DBeaver, DataGrip and MySQL Workbench were not run. The sequence of SSH authentication requests they send, the
   local port their tunnel opens, how they cancel and how they
   reconnect are unknown until they are.
 - FreeBSD: crates 0.9.65 were qualified on 20 December 2026 with
