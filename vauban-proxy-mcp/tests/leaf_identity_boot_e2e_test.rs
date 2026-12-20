@@ -584,7 +584,7 @@ fn attack_supervised_boot_without_the_token_key_is_refused() {
             no_token_key: true,
             ..Topology::default()
         },
-        "VAUBAN_SESSION_TOKEN_KEY required under supervisor",
+        "VAUBAN_SESSION_TOKEN_VERIFYING_KEY required under supervisor",
     );
 }
 

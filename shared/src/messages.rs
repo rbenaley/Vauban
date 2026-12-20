@@ -7693,9 +7693,16 @@ mod tests {
     fn test_db_audit_events_are_appended_last() {
         assert_eq!(serialize(&AuditEventType::DbMandateIssued), vec![84]);
         assert_eq!(serialize(&AuditEventType::DbMandateRevoked), vec![85]);
+        assert_eq!(AuditEventType::ALL[85], AuditEventType::DbMandateRevoked);
+        // The MCP contestation event came after the release that added
+        // them, so it follows them.
+        assert_eq!(
+            serialize(&AuditEventType::McpContestationClaimChanged),
+            vec![86]
+        );
         assert_eq!(
             AuditEventType::ALL.last(),
-            Some(&AuditEventType::DbMandateRevoked)
+            Some(&AuditEventType::McpContestationClaimChanged)
         );
         assert_eq!(AuditEventType::DbMandateIssued.category(), "session");
         assert_eq!(AuditEventType::DbMandateRevoked.category(), "session");
@@ -7811,12 +7818,6 @@ mod tests {
                 reason: "user".into(),
             },
             AccessRequest::ListSftpMandateAddresses,
-            AccessRequest::SettleMcpMandateStep {
-                session_id: "s".into(),
-                call_digest: "d".into(),
-                outcome: "not_sent".into(),
-                result_json: String::new(),
-            },
         ];
         for (offset, request) in requests.iter().enumerate() {
             assert_eq!(
@@ -7824,6 +7825,22 @@ mod tests {
                 base + 1 + u8::try_from(offset).expect("small")
             );
         }
+        // The Mission Seal settle verb follows the SQL verbs of 0.9.65,
+        // the last of them being the probe.
+        let probe = AccessRequest::IssueDbProbe {
+            user_uuid: "u".into(),
+            asset_uuid: "a".into(),
+        };
+        let settle = AccessRequest::SettleMcpMandateStep {
+            session_id: "s".into(),
+            call_digest: "d".into(),
+            outcome: "not_sent".into(),
+            result_json: String::new(),
+        };
+        assert_eq!(
+            bincode_variant_index(&serialize(&settle)),
+            bincode_variant_index(&serialize(&probe)) + 1
+        );
 
         let pruned = AccessResponse::McpRuleToolsPruned { rules_changed: 0 };
         let base = bincode_variant_index(&serialize(&pruned));
