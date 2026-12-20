@@ -11,7 +11,7 @@ license.workspace = true
 
 [dependencies]
 # Shared IPC library
-shared = { workspace = true, features = ["tasks", "session-token", "access-guard", "iacs-protocol", "ssh-keygen", "client-acl", "json-redact", "json-schema", "mcp-mandate", "sftp-mandate", "db-mandate"] }
+shared = { workspace = true, features = ["tasks", "session-token", "access-guard", "iacs-protocol", "ssh-keygen", "client-acl", "json-redact", "json-schema", "mcp-mandate", "sftp-mandate", "db-mandate", "ed25519-seed"] }
 
 # Shared Diesel schema
 vauban-db.workspace = true
@@ -53,8 +53,6 @@ validator = { version = "0.20", features = ["derive"] }
 # crate stays on rand 0.8.
 ml-kem = { version = "0.3.2", features = ["zeroize", "getrandom"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
-# Ed25519 key pair of an MCP asset (signed X-Vauban-Identity).
-ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 getrandom.workspace = true
 sha1 = "0.10"
 sha3 = "0.10"

@@ -91,6 +91,9 @@ tasks = ["dep:tokio", "tokio/time", "tokio/rt"]
 # Ed25519 + ML-DSA-65 signature with domain separation and byte
 # encodings (shared::hybrid_sig). Pulled by `session-token`.
 hybrid-sig = ["dep:ed25519-dalek", "dep:ml-dsa", "dep:getrandom"]
+# shared::ed25519_seed: the public key of an MCP asset's identity seed
+# (vauban-web draws the pair; the signature crate stays here).
+ed25519-seed = ["dep:ed25519-dalek"]
 session-token = ["hybrid-sig", "dep:base64"]
 # Enables shared::iacs_host_key (load_or_generate_host_key,
 # prepare_host_key_fd, read_host_key_from_fd). Pulled in by vauban-

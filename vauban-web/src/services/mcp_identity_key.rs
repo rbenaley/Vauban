@@ -28,10 +28,9 @@ pub const NO_SEALED_KEY: &str = "This MCP asset forwards identity but has no sea
 fn new_pair() -> (String, String) {
     let mut seed = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
-    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
     let pair = (
         STANDARD.encode(seed),
-        URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
+        URL_SAFE_NO_PAD.encode(shared::ed25519_seed::public_key(&seed)),
     );
     seed.zeroize();
     pair
@@ -299,8 +298,8 @@ mod tests {
         let public = identity_public_key(&cfg).unwrap();
         assert_eq!(STANDARD.decode(&seed).unwrap().len(), 32);
         let raw: [u8; 32] = STANDARD.decode(&seed).unwrap().try_into().unwrap();
-        let derived = ed25519_dalek::SigningKey::from_bytes(&raw).verifying_key();
-        assert_eq!(URL_SAFE_NO_PAD.encode(derived.to_bytes()), public);
+        let derived = shared::ed25519_seed::public_key(&raw);
+        assert_eq!(URL_SAFE_NO_PAD.encode(derived), public);
         // Saved again (sealed or not), turned off and on: the same pair.
         assert!(!ensure_identity_key(&mut cfg));
         cfg["forward_identity_headers"] = json!(false);

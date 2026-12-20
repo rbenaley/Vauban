@@ -77,6 +77,8 @@ pub mod access_rule_revoke;
 
 // Hybrid signature (Ed25519 + ML-DSA-65) with domain separation and
 // fixed-length encodings. Pulled in by `session-token`.
+#[cfg(feature = "ed25519-seed")]
+pub mod ed25519_seed;
 #[cfg(feature = "hybrid-sig")]
 pub mod hybrid_sig;
 
