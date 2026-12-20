@@ -2369,7 +2369,8 @@ mod tests {
                 .filter(|v| v["event"] == "line" && v["retry"] == retry).count() as u64;
             proptest::prop_assert_eq!(line(false), kept_sent);
             let counted: u64 = lines.iter()
-                .filter(|v| v["event"] == THROTTLE_COALESCED_EVENT)
+                .filter(|v| v["event"] == THROTTLE_COALESCED_EVENT
+                    || v["event"] == REFUSALS_COALESCED_EVENT)
                 .map(|v| v["suppressed"].as_u64().unwrap())
                 .sum::<u64>()
                 + audit.inner.jsonl_coalesced.take(sid, now).values().sum::<u64>();
