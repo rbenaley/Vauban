@@ -921,7 +921,7 @@ async fn a_resend_pass_whose_list_fails_resends_on_the_next_pass() {
 }
 
 /// The access recheck asks vauban-access with each visit's own protocol
-/// (RDP, SFTP, IACS): with no rule, each is cut (`access_revoked`). A
+/// (RDP, SFTP, MySQL, PostgreSQL, IACS): with no rule, each is cut (`access_revoked`). A
 /// legacy IACS visit without an end time first gets the default one. The
 /// IACS cut is logged whether proxy-iacs is missing or gone.
 #[tokio::test]
@@ -933,7 +933,7 @@ async fn policy_recheck_cuts_every_protocol_with_no_rule_left() {
     let user = create_test_user(&mut conn, &app.auth_service, &unique_name("pr_proto")).await;
     let asset = mcp_asset(&mut conn, &["echo"]).await;
     let mut visits = Vec::new();
-    for kind in ["rdp", "sftp"] {
+    for kind in ["rdp", "sftp", "mysql", "postgres"] {
         let (_, v) =
             create_test_session_with_uuid(&mut conn, user.user.id, asset.id, kind, "active").await;
         visits.push(v);
@@ -944,11 +944,11 @@ async fn policy_recheck_cuts_every_protocol_with_no_rule_left() {
     state.proxy_iacs = None;
 
     let (cut, filled, _) = recheck_tick(&state, &mut FailureTracker::default()).await;
-    assert_eq!((cut, filled), (3, 1));
+    assert_eq!((cut, filled), (5, 1));
     for v in &visits {
         assert_eq!(status_and_reason(app, *v).await.0, "terminated");
     }
-    let iacs = load(&mut conn, visits[2]).await;
+    let iacs = load(&mut conn, visits[4]).await;
     assert_eq!(iacs.max_session_duration, Some(4 * 3600));
     assert!(
         logs.text()

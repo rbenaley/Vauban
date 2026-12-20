@@ -417,6 +417,9 @@ async fn gwt_lost_terminate_is_resent_by_the_recheck() {
     let ssh = session(app, owner, &ssh_asset, "ssh", "active").await;
     let sftp = session(app, owner, &ssh_asset, "sftp", "active").await;
     let rdp = session(app, owner, &rdp_asset, "rdp", "active").await;
+    // A SQL connection rides the SSH asset's tunnel; this bench has no
+    // SQL proxy, so its close is tried and not counted as resent.
+    let sql = session(app, owner, &ssh_asset, "postgres", "active").await;
     lost.delete_asset(app, &ssh_asset).await;
     lost.delete_asset(app, &rdp_asset).await;
 
@@ -447,6 +450,7 @@ async fn gwt_lost_terminate_is_resent_by_the_recheck() {
         ssh_closed && rdp_closed,
         "SSH and RDP closes are resent too"
     );
+    assert_eq!(load(app, sql).await.status, "terminated");
 }
 
 #[tokio::test]

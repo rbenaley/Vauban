@@ -83,7 +83,9 @@ if [[ "${MCP_COV_SKIP_RUN:-0}" != "1" ]]; then
   cargo llvm-cov --no-report -p vauban-access -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-proxy-mcp -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-web --lib -- --test-threads=1
-  cargo llvm-cov --no-report -p vauban-web --test integration_tests -- --test-threads=1 mcp cutting_events jit_grant_revocation jit_revocation_pins
+  # db_mandate_test: the SQL sessions share the MCP termination and
+  # recheck code (session_termination.rs, policy_recheck.rs).
+  cargo llvm-cov --no-report -p vauban-web --test integration_tests -- --test-threads=1 mcp cutting_events jit_grant_revocation jit_revocation_pins db_mandate_test
   mkdir -p "$(dirname "$lcov")"
   cargo llvm-cov report --lcov --output-path "$lcov"
 fi
