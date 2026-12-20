@@ -19,6 +19,8 @@ Related:
 - [SQL Access Architecture 1.0](../technical/Vauban_DB_Architecture_EN(1.0).md)
 - [ADR 012](../adr/012-db-mandate.md)
 - [SQL User Guide](../user/Vauban_DB_User_Guide_EN.md)
+- [Remote Credential Guard smoke test](rdp_remote_credential_guard_smoke_test.md),
+  for the shared RDP badge on the same two catalogues
 - [Signed session tokens](signed_session_tokens_smoke_test.md),
   to replay first: 0.9.65 changes the token contract of every proxy
 - [IPC topology debugging](ipc_topology_debugging.md),
@@ -37,6 +39,7 @@ bash pkg/check-db-pkg.sh
 rtk cargo test -p shared --all-features db_
 rtk cargo test -p vauban-proxy-db --all-features
 rtk cargo test --all-features -p vauban-access -p vauban-supervisor -p vauban-web -- db_ --test-threads=1
+rtk cargo test --all-features -p vauban-web -- asset_list_identity -- --test-threads=1
 # hand-off:
 just validate
 ```
@@ -94,8 +97,15 @@ binaries when they are not in the default place.
    a code ending in `engine_refused`. Set a wrong TLS server name,
    save, test: expect `tls_name_mismatch`. Expect no session and no
    recording for any of these tests.
+9. Open `/assets` and `/assets/manage`. Expect the same SQL badge
+   on each database row (`SQL · PostgreSQL` or `SQL · MySQL / MariaDB`).
+   On the loopback asset, expect the endpoint
+   `127.0.0.1:<port> running on` followed by the hostname of `gw01`.
+   An SSH row shows neither a SQL badge nor an RDP authentication
+   badge.
 
-Pass: every refusal is explicit; no fourth route can be saved.
+Pass: every refusal is explicit; no fourth route can be saved; both
+catalogues show the same SQL identity.
 
 ## B -- A working day
 

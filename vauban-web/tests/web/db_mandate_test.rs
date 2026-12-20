@@ -821,6 +821,131 @@ async fn sql_asset_rows_offer_sql_access_and_never_a_web_session() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Loopback SQL rows show the engine badge and the gateway hostname on
+/// both `/assets` and `/assets/manage`. An SSH row shows neither badge.
+#[tokio::test]
+#[serial]
+async fn sql_loopback_rows_share_badges_and_gateway_endpoint_on_both_lists() {
+    use vauban_web::schema::assets;
+
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let admin =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("db_ident")).await;
+    let gw_id = create_simple_ssh_asset(&mut conn, "gw-ident", admin.user.id).await;
+    diesel::update(assets::table.filter(assets::id.eq(gw_id)))
+        .set(assets::hostname.eq("gw01.contoso.com"))
+        .execute(&mut conn)
+        .await
+        .expect("gateway hostname");
+
+    let asset_uuid = Uuid::new_v4();
+    let asset_name = unique_name("pg-loop-ident");
+    let asset_id: i32 = diesel::insert_into(assets::table)
+        .values((
+            assets::uuid.eq(asset_uuid),
+            assets::name.eq(&asset_name),
+            assets::hostname.eq("127.0.0.1"),
+            assets::port.eq(5432),
+            assets::asset_type.eq("postgres"),
+            assets::status.eq("online"),
+            assets::connection_config.eq(serde_json::json!({
+                "password": "v1:ciphertext",
+                "db_database": "appdb",
+            })),
+            assets::connection_username.eq("app_reader"),
+            assets::db_route_mode.eq("ssh_loopback"),
+            assets::ssh_gateway_asset_id.eq(gw_id),
+            assets::db_route_revision.eq(1),
+        ))
+        .returning(assets::id)
+        .get_result(&mut conn)
+        .await
+        .expect("loopback sql asset");
+    grant_user_access_to_asset(
+        &mut conn,
+        admin.user.id,
+        asset_id,
+        &unique_name("db_ident"),
+        &["postgres"],
+    )
+    .await;
+    grant_user_access_to_asset(
+        &mut conn,
+        admin.user.id,
+        gw_id,
+        &unique_name("gw_ident"),
+        &["ssh"],
+    )
+    .await;
+
+    let gw_name: String = assets::table
+        .filter(assets::id.eq(gw_id))
+        .select(assets::name)
+        .first(&mut conn)
+        .await
+        .expect("gateway name");
+
+    let user_list = app
+        .server
+        .get(&format!("/assets?search={asset_name}"))
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await
+        .text();
+    let manage_list = app
+        .server
+        .get(&format!("/assets/manage?search={asset_name}"))
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await
+        .text();
+
+    for (page, html) in [("/assets", &user_list), ("/assets/manage", &manage_list)] {
+        assert!(
+            html.contains("SQL &middot; PostgreSQL"),
+            "{page} must show the SQL engine badge"
+        );
+        assert!(
+            html.contains("127.0.0.1:5432 running on gw01.contoso.com"),
+            "{page} must name the gateway of a loopback SQL asset"
+        );
+        assert!(
+            !html.contains("data-rdp-auth-mode-badge"),
+            "{page} SQL rows must not carry an RDP badge"
+        );
+    }
+
+    for path in [
+        format!("/assets?search={gw_name}"),
+        format!("/assets/manage?search={gw_name}"),
+    ] {
+        let html = app
+            .server
+            .get(&path)
+            .add_header(COOKIE, format!("access_token={}", admin.token))
+            .await
+            .text();
+        assert!(
+            !html.contains("SQL &middot;"),
+            "{path} SSH row must not carry a SQL badge"
+        );
+        assert!(
+            !html.contains("data-rdp-auth-mode-badge"),
+            "{path} SSH row must not carry an RDP badge"
+        );
+    }
+
+    let detail = app
+        .server
+        .get(&format!("/assets/manage/{asset_uuid}"))
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await
+        .text();
+    assert!(detail.contains("127.0.0.1:5432 running on gw01.contoso.com"));
+    assert!(detail.contains("gw01.contoso.com"));
+
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The name of the asset reaches the modal through a data attribute,
 /// never through a script string.
 #[tokio::test]

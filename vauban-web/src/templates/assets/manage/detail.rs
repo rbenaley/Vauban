@@ -30,6 +30,9 @@ pub struct ManageAssetDetail {
     pub uuid: String,
     pub name: String,
     pub hostname: String,
+    /// Same endpoint line as the lists: `{hostname}:{port}`, plus
+    /// ` running on {gateway}` when the SQL route uses a gateway.
+    pub endpoint_label: String,
     pub port: i32,
     pub asset_type: String,
     /// Compact label for the square asset-type tile next to the

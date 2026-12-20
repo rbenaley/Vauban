@@ -145,7 +145,7 @@
             <dl class="grid grid-cols-1 gap-x-4 gap-y-6 sm:grid-cols-2 lg:grid-cols-3">
                 <div>
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Hostname</dt>
-                    <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono break-all">{{ asset.hostname }}</dd>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono break-all">{{ asset.endpoint_label }}</dd>
                 </div>
                 <div>
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Port</dt>
@@ -391,6 +391,7 @@
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">SSH gateway</dt>
                     <dd class="mt-1 text-sm text-gray-900 dark:text-white">
                         <a href="/assets/manage/{{ gateway.uuid }}" class="text-vauban-600 hover:text-vauban-500 dark:text-vauban-400 break-words">{{ gateway.name }}</a>
+                        <span class="ml-2 font-mono text-gray-500 dark:text-gray-400 break-all">{{ gateway.hostname }}</span>
                         {% if let Some(problem) = gateway.problem %}
                         <span class="ml-2 inline-flex items-center rounded-full bg-red-100 px-2 py-0.5 text-xs font-medium text-red-800 dark:bg-red-900/50 dark:text-red-300" data-testid="sql-gateway-problem">not usable</span>
                         <p class="mt-1 text-sm text-red-700 dark:text-red-300">{{ problem }} No SQL access is granted through it until this is corrected on the gateway asset.</p>

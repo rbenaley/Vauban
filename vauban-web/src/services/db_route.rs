@@ -435,6 +435,9 @@ pub async fn bump_dependents_of_gateway(
 pub struct GatewayView {
     pub uuid: Uuid,
     pub name: String,
+    /// Hostname of the gateway asset, shown next to a SQL destination
+    /// that is reached through it.
+    pub hostname: String,
     /// Why the gateway cannot carry a connection now, as a sentence;
     /// `None` when it can.
     pub problem: Option<&'static str>,
@@ -467,6 +470,7 @@ pub async fn gateway_view(
     Some(GatewayView {
         uuid: asset.uuid,
         name: asset.name,
+        hostname: asset.hostname,
         problem,
     })
 }

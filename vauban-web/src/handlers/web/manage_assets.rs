@@ -749,6 +749,8 @@ pub async fn manage_asset_list(
         AssetType,
         String,
         serde_json::Value,
+        Option<String>,
+        Option<i32>,
     )> = query
         .select((
             schema_assets::uuid,
@@ -758,6 +760,8 @@ pub async fn manage_asset_list(
             schema_assets::asset_type,
             schema_assets::status,
             schema_assets::connection_config,
+            schema_assets::db_route_mode,
+            schema_assets::ssh_gateway_asset_id,
         ))
         .order(schema_assets::name.asc())
         .limit(window.limit_i64())
@@ -765,33 +769,55 @@ pub async fn manage_asset_list(
         .load(&mut conn)
         .await?;
 
+    let gateway_ids: Vec<i32> = db_assets.iter().filter_map(|row| row.8).collect();
+    let gateway_hostnames =
+        crate::services::asset_list_identity::load_gateway_hostnames(&mut conn, &gateway_ids)
+            .await?;
+
     let assets: Vec<ManageAssetItem> = db_assets
         .into_iter()
-        .map(|(uuid, name, hostname, port, asset_type, status, config)| {
-            let iacs_protocol_label = asset_type
-                .iacs_protocol()
-                .map(|p| p.as_str().to_string())
-                .unwrap_or_default();
-            // Only the mode leaves `connection_config` for the list.
-            let rdp_auth_mode = (asset_type == AssetType::Rdp)
-                .then(|| crate::services::rdp_auth_mode::stored_mode(&config));
-            ManageAssetItem {
-                rdp_auth_label: rdp_auth_mode
-                    .map(crate::services::rdp_auth_mode::badge_label)
-                    .unwrap_or_default()
-                    .to_string(),
-                rdp_uses_kerberos: rdp_auth_mode.is_some_and(|m| m.uses_kerberos()),
+        .map(
+            |(
                 uuid,
                 name,
                 hostname,
                 port,
-                is_iacs: asset_type.is_iacs(),
-                iacs_protocol_label,
-                asset_type: asset_type.to_string(),
+                asset_type,
                 status,
-                group_name: None,
-            }
-        })
+                config,
+                db_route_mode,
+                gateway_id,
+            )| {
+                // Only the mode leaves `connection_config` for the list.
+                let identity = crate::services::asset_list_identity::identity_for(
+                    asset_type,
+                    &hostname,
+                    port,
+                    &config,
+                    db_route_mode.as_deref(),
+                    crate::services::asset_list_identity::gateway_hostname_for(
+                        db_route_mode.as_deref(),
+                        gateway_id,
+                        &gateway_hostnames,
+                    ),
+                );
+                ManageAssetItem {
+                    uuid,
+                    name,
+                    hostname,
+                    port,
+                    is_iacs: identity.is_iacs,
+                    iacs_protocol_label: identity.iacs_protocol_label.clone(),
+                    asset_type: asset_type.to_string(),
+                    status,
+                    group_name: None,
+                    rdp_auth_label: identity.rdp_auth_label.clone(),
+                    rdp_uses_kerberos: identity.rdp_uses_kerberos,
+                    identity,
+                    list_name_is_link: true,
+                }
+            },
+        )
         .collect();
 
     let pagination = (total_items > 0).then(|| window.to_pagination());
@@ -1250,6 +1276,18 @@ pub async fn asset_detail(
     );
 
     let sql_route = sql_route_view(&mut conn, &asset_model).await;
+    let gateway_hostname = sql_route
+        .as_ref()
+        .and_then(|route| route.gateway.as_ref())
+        .map(|gateway| gateway.hostname.as_str());
+    let identity = crate::services::asset_list_identity::identity_for(
+        asset_model.asset_type,
+        &asset_model.hostname,
+        asset_model.port,
+        &asset_model.connection_config,
+        asset_model.db_route_mode.as_deref(),
+        gateway_hostname,
+    );
 
     let group_rows: Vec<(String, ::uuid::Uuid)> = aag::asset_asset_groups
         .inner_join(ag::asset_groups.on(aag::asset_group_id.eq(ag::id)))
@@ -1294,6 +1332,7 @@ pub async fn asset_detail(
         uuid: asset_model.uuid.to_string(),
         name: asset_name.clone(),
         hostname: asset_model.hostname.clone(),
+        endpoint_label: identity.endpoint_label,
         port: asset_model.port,
         asset_type: asset_model.asset_type.to_string(),
         badge_label: asset_model.asset_type.badge_label().to_string(),

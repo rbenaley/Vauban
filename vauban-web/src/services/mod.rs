@@ -13,6 +13,7 @@ pub mod access_request;
 pub mod anomalies;
 pub mod api_key_lifecycle;
 pub mod api_response_invariants;
+pub mod asset_list_identity;
 pub mod asset_membership;
 pub mod audit;
 pub mod audit_authors;

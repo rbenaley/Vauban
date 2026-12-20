@@ -40,6 +40,7 @@ fn detail(asset_type: &str, pin: Option<&str>) -> ManageAssetDetail {
         uuid: Uuid::new_v4().to_string(),
         name: "Ticket MCP".to_string(),
         hostname: "mcp.example.com".to_string(),
+        endpoint_label: "mcp.example.com:443".to_string(),
         port: 443,
         asset_type: asset_type.to_string(),
         badge_label: asset_type.to_uppercase(),

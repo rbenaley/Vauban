@@ -199,7 +199,19 @@ pub async fn asset_list(
         query = query.filter(schema_assets::status.eq(status_val));
     }
 
-    let db_assets: Vec<(i32, ::uuid::Uuid, String, String, i32, AssetType, String)> = query
+    #[allow(clippy::type_complexity)]
+    let db_assets: Vec<(
+        i32,
+        ::uuid::Uuid,
+        String,
+        String,
+        i32,
+        AssetType,
+        String,
+        serde_json::Value,
+        Option<String>,
+        Option<i32>,
+    )> = query
         .select((
             schema_assets::id,
             schema_assets::uuid,
@@ -208,6 +220,9 @@ pub async fn asset_list(
             schema_assets::port,
             schema_assets::asset_type,
             schema_assets::status,
+            schema_assets::connection_config,
+            schema_assets::db_route_mode,
+            schema_assets::ssh_gateway_asset_id,
         ))
         .order(schema_assets::name.asc())
         .limit(window.limit_i64())
@@ -390,52 +405,76 @@ pub async fn asset_list(
         }
     };
 
+    let gateway_ids: Vec<i32> = db_assets.iter().filter_map(|row| row.9).collect();
+    let gateway_hostnames =
+        crate::services::asset_list_identity::load_gateway_hostnames(&mut conn, &gateway_ids)
+            .await?;
+
     let asset_items: Vec<AssetListItem> = db_assets
         .into_iter()
-        .map(|(id, uuid, name, hostname, port, asset_type, status)| {
-            // The `asset_type` column is decoded into the strict
-            // `AssetType` enum at the Diesel layer (see
-            // `models::asset::AssetType::FromSql`), so we already
-            // hold the typed value here. The DB CHECK constraint
-            // (`assets_asset_type_chk`) ensures no unknown
-            // variant can ever reach this path.
-            let is_iacs = asset_type.is_iacs();
-            let iacs_protocol_label = asset_type
-                .iacs_protocol()
-                .map(|p| p.as_str().to_string())
-                .unwrap_or_default();
-            AssetListItem {
-                // SSH assets only, and only with the permission (which
-                // is off when the listener is off).
-                sftp: if asset_type == crate::models::asset::AssetType::Ssh {
-                    sftp_buttons.get(&id).copied().unwrap_or_default()
-                } else {
-                    Default::default()
-                },
-                terminal_hidden: asset_type == crate::models::asset::AssetType::Ssh
-                    && terminal_granted
-                        .as_ref()
-                        .is_some_and(|granted| !granted.contains(&id)),
-                is_sql: asset_type.is_sql(),
-                sql: sql_buttons.get(&id).copied().unwrap_or_default(),
-                sql_engine_label: asset_type
-                    .sql_engine()
-                    .map(super::db_mandate::engine_label)
-                    .unwrap_or_default(),
-                requires_request: approval_set.contains(&id) && !approved_set.contains(&id),
-                require_mfa: mfa_set.contains(&id),
+        .map(
+            |(
                 id,
                 uuid,
                 name,
                 hostname,
                 port,
-                asset_type: asset_type.to_string(),
+                asset_type,
                 status,
-                group_name: None,
-                is_iacs,
-                iacs_protocol_label,
-            }
-        })
+                config,
+                db_route_mode,
+                gateway_id,
+            )| {
+                // The `asset_type` column is decoded into the strict
+                // `AssetType` enum at the Diesel layer (see
+                // `models::asset::AssetType::FromSql`), so we already
+                // hold the typed value here. The DB CHECK constraint
+                // (`assets_asset_type_chk`) ensures no unknown
+                // variant can ever reach this path.
+                let identity = crate::services::asset_list_identity::identity_for(
+                    asset_type,
+                    &hostname,
+                    port,
+                    &config,
+                    db_route_mode.as_deref(),
+                    crate::services::asset_list_identity::gateway_hostname_for(
+                        db_route_mode.as_deref(),
+                        gateway_id,
+                        &gateway_hostnames,
+                    ),
+                );
+                AssetListItem {
+                    // SSH assets only, and only with the permission (which
+                    // is off when the listener is off).
+                    sftp: if asset_type == crate::models::asset::AssetType::Ssh {
+                        sftp_buttons.get(&id).copied().unwrap_or_default()
+                    } else {
+                        Default::default()
+                    },
+                    terminal_hidden: asset_type == crate::models::asset::AssetType::Ssh
+                        && terminal_granted
+                            .as_ref()
+                            .is_some_and(|granted| !granted.contains(&id)),
+                    is_sql: identity.is_sql,
+                    sql: sql_buttons.get(&id).copied().unwrap_or_default(),
+                    sql_engine_label: identity.sql_engine_label,
+                    requires_request: approval_set.contains(&id) && !approved_set.contains(&id),
+                    require_mfa: mfa_set.contains(&id),
+                    id,
+                    uuid,
+                    name,
+                    hostname,
+                    port,
+                    asset_type: asset_type.to_string(),
+                    status,
+                    group_name: None,
+                    is_iacs: identity.is_iacs,
+                    iacs_protocol_label: identity.iacs_protocol_label.clone(),
+                    identity,
+                    list_name_is_link: false,
+                }
+            },
+        )
         .collect();
 
     let pagination = (total_items > 0).then(|| window.to_pagination());

@@ -1,0 +1,84 @@
+{# Shared identity of an asset row: icon, name, badges, endpoint.
+   Included by `/assets` and `/assets/manage`. Row actions stay in
+   the parent templates. The name is a link only when
+   `asset.list_name_is_link` is true (admin zone).
+   `endpoint_label` is `{hostname}:{port}`, or
+   `{hostname}:{port} running on {gateway}` when a SQL route uses
+   an SSH gateway. #}
+<div class="flex items-start space-x-3 sm:space-x-4 min-w-0">
+    <div class="flex-shrink-0">
+        <span class="inline-flex h-10 w-10 items-center justify-center rounded-full
+            {% if asset.asset_type == "ssh" %}bg-green-100 text-green-600 dark:bg-green-900/50 dark:text-green-400
+            {% elif asset.asset_type == "rdp" %}bg-blue-100 text-blue-600 dark:bg-blue-900/50 dark:text-blue-400
+            {% elif asset.asset_type == "mcp" %}bg-orange-100 text-orange-600 dark:bg-orange-900/50 dark:text-orange-400
+            {% elif asset.identity.is_sql %}bg-red-100 text-red-600 dark:bg-red-900/50 dark:text-red-400
+            {% else %}bg-purple-100 text-purple-600 dark:bg-purple-900/50 dark:text-purple-400{% endif %}">
+            {% if asset.asset_type == "ssh" %}
+            <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6.75 7.5l3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0021 18V6a2.25 2.25 0 00-2.25-2.25H5.25A2.25 2.25 0 003 6v12a2.25 2.25 0 002.25 2.25z"/>
+            </svg>
+            {% elif asset.asset_type == "rdp" %}
+            <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 17.25v1.007a3 3 0 01-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0115 18.257V17.25m6-12V15a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 15V5.25m18 0A2.25 2.25 0 0018.75 3H5.25A2.25 2.25 0 003 5.25m18 0V12a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 12V5.25"/>
+            </svg>
+            {% elif asset.identity.is_sql %}
+            <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 5.625c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125"/>
+            </svg>
+            {% elif asset.identity.is_iacs %}
+            <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M2.25 21h19.5M3 21V12l3-4v4l3-4v4l3-4v4l3-4v4l3-4v4l3-4v4V21L13.5 21V16H10.5V21H3M4.75 10.25V4.75H7.25V10.25H4.75Z"/>
+            </svg>
+            {% else %}
+            <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5.25 14.25h13.5m-13.5 0a3 3 0 01-3-3m3 3a3 3 0 100 6h13.5a3 3 0 100-6m-16.5-3a3 3 0 013-3h13.5a3 3 0 013 3m-19.5 0a4.5 4.5 0 01.9-2.7L5.737 5.1a3.375 3.375 0 012.7-1.35h7.126c1.062 0 2.062.5 2.7 1.35l2.587 3.45a4.5 4.5 0 01.9 2.7m0 0a3 3 0 01-3 3m0 3h.008v.008h-.008v-.008zm0-6h.008v.008h-.008v-.008zm-3 6h.008v.008h-.008v-.008zm0-6h.008v.008h-.008v-.008z"/>
+            </svg>
+            {% endif %}
+        </span>
+    </div>
+    <div class="flex-1 min-w-0">
+        <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+            {% if asset.list_name_is_link %}
+            <a href="/assets/manage/{{ asset.uuid }}" class="text-sm font-medium text-vauban-600 dark:text-vauban-400 hover:underline break-words">
+                {{ asset.name }}
+            </a>
+            {% else %}
+            <p class="text-sm font-medium text-gray-900 dark:text-white break-words">
+                {{ asset.name }}
+            </p>
+            {% endif %}
+            <span class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium
+                {% if asset.status == "online" %}bg-green-100 text-green-800 dark:bg-green-900/50 dark:text-green-300
+                {% elif asset.status == "offline" %}bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-300
+                {% elif asset.status == "maintenance" %}bg-yellow-100 text-yellow-800 dark:bg-yellow-900/50 dark:text-yellow-300
+                {% else %}bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300{% endif %}">
+                {{ asset.status|upper }}
+            </span>
+            {% if asset.identity.is_iacs %}
+            <span class="inline-flex items-center rounded-md bg-purple-50 dark:bg-purple-900/30 px-1.5 py-0.5 text-xs font-medium text-purple-700 dark:text-purple-300 ring-1 ring-inset ring-purple-700/10 dark:ring-purple-300/20">
+                IACS{% if !asset.identity.iacs_protocol_label.is_empty() %} &middot; {{ asset.identity.iacs_protocol_label }}{% endif %}
+            </span>
+            {% endif %}
+            {% if asset.identity.is_sql %}
+            <span class="inline-flex items-center rounded-md bg-red-50 dark:bg-red-900/30 px-1.5 py-0.5 text-xs font-medium text-red-700 dark:text-red-300 ring-1 ring-inset ring-red-700/10 dark:ring-red-300/20">
+                SQL &middot; {{ asset.identity.sql_engine_label }}
+            </span>
+            {% endif %}
+            {% if !asset.identity.rdp_auth_label.is_empty() %}
+            <span data-rdp-auth-mode-badge
+                  title="RDP authentication mode"
+                  class="inline-flex items-center rounded-md px-1.5 py-0.5 text-xs font-medium ring-1 ring-inset
+                {% if asset.identity.rdp_uses_kerberos %}bg-green-50 text-green-700 ring-green-700/10 dark:bg-green-900/30 dark:text-green-300 dark:ring-green-300/20
+                {% else %}bg-amber-50 text-amber-700 ring-amber-700/10 dark:bg-amber-900/30 dark:text-amber-300 dark:ring-amber-300/20{% endif %}">
+                {{ asset.identity.rdp_auth_label }}
+            </span>
+            {% endif %}
+        </div>
+        <p class="text-sm text-gray-500 dark:text-gray-400 break-all">
+            {{ asset.identity.endpoint_label }}
+            {% if asset.group_name.is_some() %}
+            <span class="text-gray-400">&bull; {{ asset.group_name.as_ref().unwrap() }}</span>
+            {% endif %}
+        </p>
+    </div>
+</div>
