@@ -75,11 +75,16 @@ pub mod mcp_drift_iam;
 /// Sentence shown when an MCP visit is revoked because its access rule changed.
 pub mod access_rule_revoke;
 
-// Cryptographic session-token gate (BLAKE3-keyed MAC binding every
-// session-open to a fresh access decision). Pulled in by vauban-access
-// (mints), vauban-supervisor and the protocol proxies (verify).
-// vauban-web does NOT enable this feature -- it transports the token
-// as opaque bytes.
+// Hybrid signature (Ed25519 + ML-DSA-65) with domain separation and
+// fixed-length encodings. Pulled in by `session-token`.
+#[cfg(feature = "hybrid-sig")]
+pub mod hybrid_sig;
+
+// Signed session token (hybrid signature binding every session-open
+// to a fresh access decision). Pulled in by vauban-access (signs),
+// vauban-supervisor and the protocol proxies (verify). vauban-web
+// uses the parameter types only: it receives no key and carries the
+// token as opaque bytes.
 #[cfg(feature = "session-token")]
 pub mod session_token;
 
@@ -105,12 +110,28 @@ pub mod iacs_host_key;
 #[cfg(feature = "iacs-host-key")]
 pub mod sshd_host_key;
 
-// SFTP mandate: secret shape, hash, canonical address, bounds. Pure
-// functions, no I/O. Pulled in by vauban-web (issues), vauban-access
-// (stores and resolves) and vauban-proxy-ssh (hashes what a client
-// presents).
+// Mandate primitives common to the mandate families: secret shape
+// behind a prefix, hash, canonical address, end reasons, listener
+// checks. Pure functions, no I/O.
+#[cfg(feature = "mandate")]
+pub mod mandate;
+
+// What a mandate listener holds before the SSH handshake starts: the
+// addresses it answers to and its connection counters. One
+// implementation for the SFTP and the SQL listeners.
+#[cfg(feature = "mandate")]
+pub mod mandate_listener;
+
+// SFTP mandate: its prefix, its bounds, its configuration section.
+// Pulled in by vauban-web (issues), vauban-access (stores and
+// resolves) and vauban-proxy-ssh (hashes what a client presents).
 #[cfg(feature = "sftp-mandate")]
 pub mod sftp_mandate;
+
+// SQL mandate (`vbd_` secret, bounds and validation of
+// `[ssh.database]`). Pulled in by the services of the SQL listener.
+#[cfg(feature = "db-mandate")]
+pub mod db_mandate;
 
 // Ed25519 SSH key-pair generation for the asset key-based auth flow
 // (generate_ed25519_keypair). Pulled in by vauban-web only (the sole
@@ -118,6 +139,11 @@ pub mod sftp_mandate;
 // tokio-free crates that never generate keys keep their dep tree minimal.
 #[cfg(feature = "ssh-keygen")]
 pub mod ssh_keygen;
+
+// Algorithms, identification and host-key decision common to every SSH
+// client of the bastion (terminal, file transfer, SQL gateway hop).
+#[cfg(feature = "ssh-client")]
+pub mod ssh_client;
 
 // Peek-based industrial wire protocol family classification for the
 // IACS tunnel gate. Pulled in by vauban-proxy-iacs only.

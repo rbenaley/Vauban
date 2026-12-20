@@ -17,6 +17,10 @@ pub struct AccessRuleEdit {
     pub allowed_rdp: bool,
     /// SFTP for native clients; see `AccessRuleCreateForm::allowed_sftp`.
     pub allowed_sftp: bool,
+    /// MySQL / MariaDB by mandate. A protocol of its own.
+    pub allowed_mysql: bool,
+    /// PostgreSQL by mandate. A protocol of its own.
+    pub allowed_postgres: bool,
     /// Master "IACS (all industrial protocols)" toggle, mirroring
     /// `AccessRuleCreateForm::allowed_iacs`. Pre-checked when ANY
     /// `iacs_*` value is present in the rule's persisted
@@ -55,6 +59,10 @@ pub struct AccessRuleEditTemplate {
     /// `[ssh.sftp].enabled`. When `false` the SFTP checkbox is hidden;
     /// an `sftp` protocol already on a rule is kept across edits.
     pub sftp_enabled: bool,
+    /// `[ssh.database].enabled`. When `false` the MySQL and PostgreSQL
+    /// checkboxes are hidden; a SQL protocol already on a rule is kept
+    /// across edits.
+    pub sql_enabled: bool,
 }
 
 #[cfg(test)]
@@ -71,6 +79,8 @@ mod tests {
             allowed_ssh: true,
             allowed_rdp: false,
             allowed_sftp: false,
+            allowed_mysql: false,
+            allowed_postgres: false,
             allowed_iacs: false,
             valid_from: String::new(),
             valid_until: String::new(),
@@ -127,6 +137,7 @@ mod tests {
             }],
             industrial_enabled: true,
             sftp_enabled: false,
+            sql_enabled: false,
         };
         let result = template.render();
         assert!(result.is_ok(), "AccessRuleEditTemplate should render");

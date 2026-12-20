@@ -324,6 +324,29 @@ fn run_service() -> Result<()> {
         None
     };
 
+    // The SQL proxy sends WORM events here. Its journal bytes go to a
+    // file the supervisor leases, not through this pipe.
+    let proxy_db_fds: Option<(RawFd, RawFd)> = if recording_enabled {
+        let r: Option<RawFd> = std::env::var("VAUBAN_PROXY_DB_IPC_READ")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        let w: Option<RawFd> = std::env::var("VAUBAN_PROXY_DB_IPC_WRITE")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        match (r, w) {
+            (Some(r), Some(w)) => {
+                info!("Proxy-DB IPC channel available for WORM events");
+                Some((r, w))
+            }
+            _ => {
+                debug!("VAUBAN_PROXY_DB_IPC_READ/WRITE not set (SQL WORM events disabled)");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let proxy_iacs_fds: Option<(RawFd, RawFd)> = if recording_enabled {
         let r: Option<RawFd> = std::env::var("VAUBAN_PROXY_IACS_IPC_READ")
             .ok()
@@ -401,6 +424,8 @@ fn run_service() -> Result<()> {
         std::env::remove_var("VAUBAN_PROXY_IACS_IPC_WRITE");
         std::env::remove_var("VAUBAN_PROXY_MCP_IPC_READ");
         std::env::remove_var("VAUBAN_PROXY_MCP_IPC_WRITE");
+        std::env::remove_var("VAUBAN_PROXY_DB_IPC_READ");
+        std::env::remove_var("VAUBAN_PROXY_DB_IPC_WRITE");
         std::env::remove_var("VAUBAN_WEB_IPC_READ");
         std::env::remove_var("VAUBAN_WEB_IPC_WRITE");
         std::env::remove_var("VAUBAN_VAULT_IPC_READ");
@@ -414,6 +439,7 @@ fn run_service() -> Result<()> {
     let proxy_ssh_channel = proxy_ssh_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
     let proxy_iacs_channel = proxy_iacs_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
     let proxy_mcp_channel = proxy_mcp_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
+    let proxy_db_channel = proxy_db_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
     let web_channel = web_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
     let vault_channel = vault_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
 
@@ -433,6 +459,10 @@ fn run_service() -> Result<()> {
         ipc_fds.push(w);
     }
     if let Some((r, w)) = proxy_mcp_fds {
+        ipc_fds.push(r);
+        ipc_fds.push(w);
+    }
+    if let Some((r, w)) = proxy_db_fds {
         ipc_fds.push(r);
         ipc_fds.push(w);
     }
@@ -517,6 +547,7 @@ fn run_service() -> Result<()> {
             proxy_ssh_channel: proxy_ssh_channel.as_ref(),
             proxy_iacs_channel: proxy_iacs_channel.as_ref(),
             proxy_mcp_channel: proxy_mcp_channel.as_ref(),
+            proxy_db_channel: proxy_db_channel.as_ref(),
             web_channel: web_channel.as_ref(),
             state: &mut state,
             recording_mgr: &mut recording_mgr,
@@ -535,6 +566,7 @@ struct MainLoopContext<'a> {
     proxy_ssh_channel: Option<&'a IpcChannel>,
     proxy_iacs_channel: Option<&'a IpcChannel>,
     proxy_mcp_channel: Option<&'a IpcChannel>,
+    proxy_db_channel: Option<&'a IpcChannel>,
     web_channel: Option<&'a IpcChannel>,
     state: &'a mut ServiceState,
     recording_mgr: &'a mut Option<RecordingManager>,
@@ -586,6 +618,7 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
         proxy_ssh_channel,
         proxy_iacs_channel,
         proxy_mcp_channel,
+        proxy_db_channel,
         web_channel,
         state,
         recording_mgr,
@@ -628,6 +661,13 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
 
     let mcp_poll_idx = if let Some(mcp_ch) = proxy_mcp_channel {
         poll_fds.push(mcp_ch.read_fd());
+        Some(poll_fds.len() - 1)
+    } else {
+        None
+    };
+
+    let db_poll_idx = if let Some(db_ch) = proxy_db_channel {
+        poll_fds.push(db_ch.read_fd());
         Some(poll_fds.len() - 1)
     } else {
         None
@@ -905,6 +945,40 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
             }
         }
 
+        // Proxy-DB channel: WORM AuditEvent, and the seal of a SQL
+        // journal. The producer label is the channel's, never a field
+        // of the event.
+        if let Some(idx) = db_poll_idx
+            && ready.contains(&idx)
+        {
+            #[allow(clippy::unwrap_used)]
+            let db_ch = proxy_db_channel.unwrap();
+            match db_ch.recv() {
+                Ok(msg) => {
+                    let result = if matches!(msg, Message::AuditEvent { .. }) {
+                        route_audit_event(db_ch, channel, fd_passing_socket, state, msg, "proxy_db")
+                    } else if matches!(msg, Message::DbRecordingEnd { .. }) {
+                        handle_db_recording_end(channel, fd_passing_socket, state, msg);
+                        Ok(())
+                    } else {
+                        warn!("unexpected message on Proxy-DB audit channel");
+                        state.requests_failed += 1;
+                        Ok(())
+                    };
+                    if let Err(e) = result {
+                        warn!(error = %e, "Error handling SQL audit event");
+                        state.requests_failed += 1;
+                    }
+                }
+                Err(shared::ipc::IpcError::ConnectionClosed) => {
+                    info!("Proxy-DB IPC connection closed");
+                }
+                Err(e) => {
+                    debug!(error = %e, "Proxy-DB IPC receive error");
+                }
+            }
+        }
+
         // Web AuditEvents are drained at the top of every iteration via
         // `drain_web_audit_channel` (priority over recording/IACS work).
         // `web_poll_idx` remains in `poll_fds` so traffic wakes `poll`.
@@ -1144,6 +1218,8 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
             | AuditEventType::SftpMandateIssued
             | AuditEventType::SftpMandateRevoked
             | AuditEventType::McpContestationClaimChanged
+            | AuditEventType::DbMandateIssued
+            | AuditEventType::DbMandateRevoked
     )
 }
 
@@ -1664,6 +1740,111 @@ fn serialize_sftp_meta_json(
         partial,
     };
     serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// `meta.json` of a SQL connection: the seal of its journal, in the
+/// format of its engine. Same shape as the SFTP seal.
+fn serialize_db_meta_json(
+    format: &str,
+    blake3_hex: &str,
+    total_bytes: u64,
+    total_events: u64,
+    duration_ms: u64,
+    partial: bool,
+) -> String {
+    #[derive(serde::Serialize)]
+    struct Meta<'a> {
+        format: &'a str,
+        blake3_hex: &'a str,
+        total_bytes: u64,
+        total_events: u64,
+        duration_secs: f64,
+        duration_ms: u64,
+        partial: bool,
+    }
+    let meta = Meta {
+        format,
+        blake3_hex,
+        total_bytes,
+        total_events,
+        duration_secs: duration_ms as f64 / 1000.0,
+        duration_ms,
+        partial,
+    };
+    serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// The seal of a SQL journal, from the SQL proxy.
+///
+/// The engine names the format, from the one list of engines: an
+/// unknown protocol writes nothing. The path comes from the proxy and
+/// this handler writes a `meta.json`, nothing else; the supervisor
+/// leases it only for a session the SQL proxy serves.
+fn handle_db_recording_end(
+    supervisor_channel: &IpcChannel,
+    fd_passing_socket: Option<RawFd>,
+    state: &mut ServiceState,
+    msg: Message,
+) {
+    let Message::DbRecordingEnd {
+        session_id,
+        protocol,
+        blake3_hex,
+        total_bytes,
+        total_events,
+        duration_ms,
+        partial,
+        meta_json_relative_path,
+    } = msg
+    else {
+        return;
+    };
+    let Some(engine) = shared::db_mandate::Engine::from_protocol(&protocol) else {
+        error!(session_id = ?session_id, "Refused SQL recording end: unknown engine");
+        state.requests_failed += 1;
+        return;
+    };
+    if !names_meta_json(&meta_json_relative_path) {
+        error!(
+            session_id = ?session_id,
+            path = ?meta_json_relative_path,
+            "Refused SQL recording end: the metadata path is not a meta.json"
+        );
+        state.requests_failed += 1;
+        return;
+    }
+    let meta_json = serialize_db_meta_json(
+        engine.recording_format(),
+        &blake3_hex,
+        total_bytes,
+        total_events,
+        duration_ms,
+        partial,
+    );
+    match request_file_from_supervisor(
+        supervisor_channel,
+        fd_passing_socket,
+        &session_id,
+        &meta_json_relative_path,
+        Service::ProxyDb,
+    ) {
+        Ok(meta_file) => {
+            use std::io::Write;
+            let mut meta_file = meta_file;
+            if let Err(e) = meta_file
+                .write_all(meta_json.as_bytes())
+                .and_then(|_| meta_file.flush())
+            {
+                error!(session_id, error = %e, "Failed to write SQL meta.json");
+            } else {
+                info!(session_id, partial, "SQL meta.json written successfully");
+            }
+        }
+        Err(e) => {
+            error!(session_id, error = %e, "Failed to obtain SQL meta.json file from supervisor");
+        }
+    }
+    state.requests_processed += 1;
 }
 
 fn handle_ssh_recording_message(
@@ -3215,6 +3396,40 @@ mod tests {
     }
 
     #[test]
+    fn test_db_worm_channel_is_polled() {
+        let source = prod_source();
+        assert!(
+            source.contains("VAUBAN_PROXY_DB_IPC_READ"),
+            "audit must open the ProxyDb -> Audit pipe"
+        );
+        for direction in ["READ", "WRITE"] {
+            assert!(
+                source.contains(&format!("remove_var(\"VAUBAN_PROXY_DB_IPC_{direction}\")")),
+                "SQL IPC env vars must be cleaned up ({direction})"
+            );
+        }
+        assert!(
+            source.contains("Proxy-DB IPC channel available for WORM events"),
+            "SQL WORM channel must be logged when attached"
+        );
+        let poll = source
+            .find("let db_poll_idx")
+            .expect("SQL audit channel must be polled");
+        let arm = &source[poll..];
+        let compact: String = arm.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("route_audit_event(db_ch,"),
+            "SQL AuditEvent must be sealed on the WORM path"
+        );
+        assert!(
+            arm.contains("\"proxy_db\""),
+            "SQL channel must stamp the proxy_db producer"
+        );
+        // Anything else on that pipe is refused, not routed.
+        assert!(arm.contains("unexpected message on Proxy-DB audit channel"));
+    }
+
+    #[test]
     fn handle_audit_event_receives_channel_label() {
         let source = prod_source();
         let start = source
@@ -3229,7 +3444,14 @@ mod tests {
             body.contains("producer: Some(producer.to_string())"),
             "the label must be stored on the WORM record"
         );
-        for label in ["proxy_rdp", "proxy_ssh", "proxy_iacs", "proxy_mcp", "web"] {
+        for label in [
+            "proxy_rdp",
+            "proxy_ssh",
+            "proxy_iacs",
+            "proxy_mcp",
+            "proxy_db",
+            "web",
+        ] {
             assert!(
                 source.contains(&format!("\"{label}\"")),
                 "route_audit_event must pass {label}"
@@ -3506,6 +3728,47 @@ mod tests {
         assert_eq!(meta["partial"], false);
         let partial = serialize_sftp_meta_json("00", 1, 1, 0, true);
         assert!(partial.contains("\"partial\": true"));
+    }
+
+    /// The seal of a SQL journal names the format of its engine, the
+    /// one the hydrator expects for that engine, and has the fields of
+    /// the SFTP seal.
+    #[test]
+    fn sql_seal_names_the_format_of_its_engine() {
+        for engine in shared::db_mandate::Engine::ALL {
+            let seal =
+                serialize_db_meta_json(engine.recording_format(), "ab12", 2048, 17, 1500, false);
+            let value: serde_json::Value = serde_json::from_str(&seal).unwrap();
+            assert_eq!(value["format"], engine.recording_format());
+            assert_eq!(value["blake3_hex"], "ab12");
+            assert_eq!(value["total_bytes"], 2048);
+            assert_eq!(value["total_events"], 17);
+            assert_eq!(value["duration_ms"], 1500);
+            assert_eq!(value["partial"], false);
+        }
+        let partial = serialize_db_meta_json("postgres-jsonl-v1", "", 0, 0, 0, true);
+        assert!(partial.contains("\"partial\": true"));
+    }
+
+    /// The handler writes a seal for a known engine and a `meta.json`
+    /// path, and refuses the rest before asking for any file.
+    #[test]
+    fn attack_forged_sql_seal_is_refused_before_any_file_is_asked() {
+        let src = include_str!("main.rs");
+        let body = src
+            .split("fn handle_db_recording_end(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .unwrap();
+        let engine = body.find("Engine::from_protocol(&protocol)").unwrap();
+        let path = body
+            .find("names_meta_json(&meta_json_relative_path)")
+            .unwrap();
+        let lease = body.find("request_file_from_supervisor(").unwrap();
+        assert!(engine < lease && path < lease);
+        assert!(body.contains("Service::ProxyDb"));
+        assert!(names_meta_json("2026/12/s-1/meta.json"));
+        assert!(!names_meta_json("2026/12/s-1/session.postgres.jsonl"));
     }
 
     #[test]

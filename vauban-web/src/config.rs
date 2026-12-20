@@ -394,6 +394,9 @@ pub struct SshSettings {
     /// The SFTP listener served by `vauban-proxy-ssh`.
     #[serde(default)]
     pub sftp: SftpSettings,
+    /// The SQL listener served by `vauban-proxy-db`.
+    #[serde(default)]
+    pub database: DatabaseListenerSettings,
 }
 
 /// Web-side view of `[ssh.sftp]`.
@@ -468,6 +471,114 @@ impl SftpSettings {
             host_key_path: &self.host_key_path,
             max_mandate_minutes: self.max_mandate_minutes,
             max_connections_per_mandate: self.max_connections_per_mandate,
+        }
+        .validate()
+        .map(|addr| addr.port())
+    }
+}
+
+/// Web-side view of `[ssh.database]`, the SSH listener SQL clients
+/// tunnel through. Not `[database]`, the internal database of Vauban.
+///
+/// The supervisor reads the same section, binds the socket and hands it
+/// to the proxy. The web tier needs it to decide whether mandates can be
+/// issued and to show the developer what to put in the SSH tab of the
+/// SQL client.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DatabaseListenerSettings {
+    /// Master switch. `false`: no button, no protocol in the rule
+    /// forms, and the issuance routes answer as if they did not exist.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Address the listener binds, `ip:port`. The web tier shows its
+    /// port.
+    #[serde(default)]
+    pub bind_addr: String,
+    /// Host name or address developers give to their SQL client.
+    #[serde(default)]
+    pub advertised_host: String,
+    /// Read by the supervisor; kept here so both validate the same set.
+    #[serde(default = "DatabaseListenerSettings::default_host_key_path")]
+    pub host_key_path: String,
+    /// Minutes during which a mandate can open a new SSH tunnel.
+    #[serde(default = "DatabaseListenerSettings::default_max_mandate_minutes")]
+    pub max_mandate_minutes: u32,
+    /// SSH tunnels one mandate may hold open at once.
+    #[serde(default = "DatabaseListenerSettings::default_max_transports_per_mandate")]
+    pub max_transports_per_mandate: u32,
+    /// SQL channels one tunnel may carry at once.
+    #[serde(default = "DatabaseListenerSettings::default_max_channels_per_transport")]
+    pub max_channels_per_transport: u32,
+    /// Minutes after which a tunnel without a SQL connection is closed.
+    #[serde(default = "DatabaseListenerSettings::default_transport_idle_minutes")]
+    pub transport_idle_minutes: u32,
+    /// Read by the supervisor; kept here so the section parses the
+    /// same way on both sides.
+    #[serde(default)]
+    pub ca_cert_file: String,
+    /// Read by the supervisor's broker. The asset form uses it to say
+    /// whether a loopback target can be saved.
+    #[serde(default)]
+    pub allow_loopback_targets: bool,
+}
+
+impl Default for DatabaseListenerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: String::new(),
+            advertised_host: String::new(),
+            host_key_path: Self::default_host_key_path(),
+            max_mandate_minutes: Self::default_max_mandate_minutes(),
+            max_transports_per_mandate: Self::default_max_transports_per_mandate(),
+            max_channels_per_transport: Self::default_max_channels_per_transport(),
+            transport_idle_minutes: Self::default_transport_idle_minutes(),
+            ca_cert_file: String::new(),
+            allow_loopback_targets: false,
+        }
+    }
+}
+
+impl DatabaseListenerSettings {
+    fn default_host_key_path() -> String {
+        "/var/lib/vauban/database_host_ed25519".to_string()
+    }
+
+    fn default_max_mandate_minutes() -> u32 {
+        shared::db_mandate::DEFAULT_MAX_MANDATE_MINUTES
+    }
+
+    fn default_max_transports_per_mandate() -> u32 {
+        shared::db_mandate::DEFAULT_MAX_TRANSPORTS_PER_MANDATE
+    }
+
+    fn default_max_channels_per_transport() -> u32 {
+        shared::db_mandate::DEFAULT_MAX_CHANNELS_PER_TRANSPORT
+    }
+
+    fn default_transport_idle_minutes() -> u32 {
+        shared::db_mandate::DEFAULT_TRANSPORT_IDLE_MINUTES
+    }
+
+    /// Fail-closed validation, with the checker the supervisor uses. A
+    /// disabled listener is not checked.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.listen_port().map(|_| ())
+    }
+
+    /// Port developers connect to, for an enabled listener.
+    pub fn listen_port(&self) -> Result<u16, String> {
+        shared::db_mandate::ListenerSettings {
+            bind_addr: &self.bind_addr,
+            advertised_host: &self.advertised_host,
+            host_key_path: &self.host_key_path,
+            max_mandate_minutes: self.max_mandate_minutes,
+            max_transports_per_mandate: self.max_transports_per_mandate,
+            max_channels_per_transport: self.max_channels_per_transport,
+            transport_idle_minutes: self.transport_idle_minutes,
         }
         .validate()
         .map(|addr| addr.port())
@@ -937,6 +1048,9 @@ pub struct RecordingConfig {
     /// Enable MCP JSONL recording.
     #[serde(default = "default_recording_enabled")]
     pub mcp: bool,
+    /// Enable the journal of SQL sessions (`[ssh.database]`).
+    #[serde(default = "default_recording_enabled")]
+    pub database: bool,
     /// Enable the recording integrity hydrator (bootstrap at boot +
     /// per-call-site enqueue + daily reconciliation cron). Default
     /// true. When false, the Recording Details page falls back to
@@ -1067,6 +1181,12 @@ impl RecordingConfig {
         self.enabled && self.mcp
     }
 
+    /// True when the journal of SQL sessions is on. The SQL listener
+    /// refuses to start without it.
+    pub fn database_recording_enabled(&self) -> bool {
+        self.enabled && self.database
+    }
+
     /// Resolve [`recording_daily_cron_timezone`] into a typed IANA zone.
     pub fn daily_cron_timezone(&self) -> Result<chrono_tz::Tz, String> {
         crate::middleware::browser_tz::parse_browser_tz(&self.recording_daily_cron_timezone)
@@ -1133,6 +1253,7 @@ impl Default for RecordingConfig {
             ssh: default_recording_enabled(),
             iacs: default_recording_enabled(),
             mcp: default_recording_enabled(),
+            database: default_recording_enabled(),
             hydration_enabled: default_recording_enabled(),
             hydration_batch_size: default_hydration_batch_size(),
             hydration_missing_meta_grace_secs: default_hydration_missing_meta_grace_secs(),
@@ -2009,6 +2130,13 @@ impl Config {
             .validate()
             .map_err(crate::error::AppError::Config)?;
 
+        // `[ssh.database]`: same rule, same checker as the supervisor.
+        config
+            .ssh
+            .database
+            .validate()
+            .map_err(crate::error::AppError::Config)?;
+
         // LDAPS login-form length floors (absolute mins 3 / 12); fail-closed
         // even when LDAP is disabled so enabling later cannot start illegal.
         config
@@ -2106,6 +2234,148 @@ mod tests {
             .get("mcp")
             .expect("mcp table");
         assert!(stale.reject_obsolete().is_err());
+    }
+
+    fn database_listener_on() -> DatabaseListenerSettings {
+        DatabaseListenerSettings {
+            enabled: true,
+            bind_addr: "192.0.2.10:2223".to_string(),
+            advertised_host: "bastion.contoso.com".to_string(),
+            ..DatabaseListenerSettings::default()
+        }
+    }
+
+    #[test]
+    fn database_listener_is_off_by_default_and_then_unchecked() {
+        let db = DatabaseListenerSettings::default();
+        assert!(!db.enabled);
+        assert_eq!(db.max_mandate_minutes, 15);
+        assert_eq!(db.max_transports_per_mandate, 4);
+        assert_eq!(db.max_channels_per_transport, 16);
+        assert_eq!(db.transport_idle_minutes, 30);
+        assert!(!db.allow_loopback_targets);
+        assert_eq!(db.ca_cert_file, "");
+        // Empty keys are fine while the listener is off.
+        assert!(db.validate().is_ok());
+        assert!(!SshSettings::default().database.enabled);
+        assert_eq!(database_listener_on().listen_port(), Ok(2223));
+    }
+
+    /// The web tier refuses what the supervisor refuses: both call the
+    /// checker of `shared::db_mandate`.
+    #[test]
+    fn database_listener_on_with_a_bad_value_is_refused() {
+        assert!(database_listener_on().validate().is_ok());
+        let cases: Vec<(DatabaseListenerSettings, &str)> = vec![
+            (
+                DatabaseListenerSettings {
+                    bind_addr: "bastion.contoso.com:2223".to_string(),
+                    ..database_listener_on()
+                },
+                "bind_addr",
+            ),
+            (
+                DatabaseListenerSettings {
+                    advertised_host: "bastion.contoso.com:2223".to_string(),
+                    ..database_listener_on()
+                },
+                "advertised_host",
+            ),
+            (
+                DatabaseListenerSettings {
+                    host_key_path: String::new(),
+                    ..database_listener_on()
+                },
+                "host_key_path",
+            ),
+            (
+                DatabaseListenerSettings {
+                    max_mandate_minutes: 0,
+                    ..database_listener_on()
+                },
+                "max_mandate_minutes",
+            ),
+            (
+                DatabaseListenerSettings {
+                    max_transports_per_mandate: 17,
+                    ..database_listener_on()
+                },
+                "max_transports_per_mandate",
+            ),
+            (
+                DatabaseListenerSettings {
+                    max_channels_per_transport: 0,
+                    ..database_listener_on()
+                },
+                "max_channels_per_transport",
+            ),
+            (
+                DatabaseListenerSettings {
+                    transport_idle_minutes: 1441,
+                    ..database_listener_on()
+                },
+                "transport_idle_minutes",
+            ),
+        ];
+        for (settings, key) in cases {
+            let err = settings.validate().expect_err(key);
+            assert!(err.contains("[ssh.database]") && err.contains(key), "{err}");
+        }
+    }
+
+    #[test]
+    fn database_listener_section_is_read_next_to_sftp() {
+        let ssh: SshSettings = config::Config::builder()
+            .add_source(config::File::from_str(
+                "[ssh.sftp]\nenabled = false\n\n[ssh.database]\nenabled = true\n\
+                 bind_addr = \"192.0.2.10:2223\"\nadvertised_host = \"bastion.contoso.com\"\n\
+                 max_transports_per_mandate = 2\nallow_loopback_targets = true\n",
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .expect("ssh snippet")
+            .get("ssh")
+            .expect("ssh table");
+        assert!(!ssh.sftp.enabled);
+        assert!(ssh.database.enabled);
+        assert_eq!(ssh.database.max_transports_per_mandate, 2);
+        assert_eq!(ssh.database.max_channels_per_transport, 16, "default kept");
+        assert!(ssh.database.allow_loopback_targets);
+        assert_eq!(ssh.database.listen_port(), Ok(2223));
+    }
+
+    /// The profile of the test suite, with no personal override: the
+    /// listener is off, and the SQL journal is on.
+    #[test]
+    fn database_listener_is_off_in_the_test_profile() {
+        let config = unwrap_ok!(Config::load_with_environment(
+            test_fixtures::config_dir(),
+            Environment::Testing
+        ));
+        assert!(!config.ssh.database.enabled);
+        assert!(!config.ssh.database.allow_loopback_targets);
+        assert_eq!(config.ssh.database.bind_addr, "0.0.0.0:2223");
+        assert!(config.recording.database_recording_enabled());
+        // Turning it on is one line: the shipped keys pass the check.
+        let mut on = config.ssh.database.clone();
+        on.enabled = true;
+        assert!(on.validate().is_ok());
+    }
+
+    #[test]
+    fn database_listener_validation_is_wired_at_load() {
+        let source = include_str!("config.rs");
+        let prod = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production half");
+        let sftp = prod
+            .find(".sftp\n            .validate()")
+            .expect("sftp check");
+        let db = prod
+            .find(".database\n            .validate()")
+            .expect("database check");
+        assert!(sftp < db, "checked at load, after [ssh.sftp]");
     }
 
     #[test]

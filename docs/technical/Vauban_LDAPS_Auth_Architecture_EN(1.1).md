@@ -940,7 +940,7 @@ Phase 2:
 - [ADR 004 -- Flat `Message` enum](../adr/004-flat-message-enum.md)
 - [IAM Architecture 1.1](Vauban_IAM_Architecture_EN(1.1).md)
 - [Privilege Separation Architecture 1.3](Vauban_Privsep_Architecture_EN(1.3).md)
-- [AccessGuard Architecture 1.0](Vauban_AccessGuard_Architecture_EN(1.0).md)
+- [AccessGuard Architecture 1.1](Vauban_AccessGuard_Architecture_EN(1.1).md)
 - [Vault Architecture 1.2](Vauban_Vault_Architecture_EN(1.2).md)
 - [LDAPS bind-DN smoke runbook](../runbooks/ldaps_bind_dn_smoke_test.md)
 - Shipped mapping catalogue: [`config/access/ldaps_mapping.conf`](../../config/access/ldaps_mapping.conf)

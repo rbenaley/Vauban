@@ -23,6 +23,9 @@ pub struct SftpJournalView {
     pub format: Option<String>,
     /// The journal does not end with a complete line.
     pub cut_short: bool,
+    /// Lines of the file, header included: the count its seal gives.
+    pub file_lines: usize,
+    /// Lines after the header.
     pub total: usize,
     pub entries: Vec<JournalEntry>,
     pub page: usize,
@@ -44,6 +47,7 @@ impl SftpJournalView {
     ) -> Self {
         let (slice, page, pages) = page_of(&journal.entries, page);
         let entries = slice.to_vec();
+        let file_lines = journal.entries.len() + usize::from(journal.header.is_some());
         Self {
             session_uuid: session_uuid.to_string(),
             username,
@@ -52,6 +56,7 @@ impl SftpJournalView {
             integrity,
             format: journal.header.map(|h| h.format),
             cut_short: !journal.ends_cleanly,
+            file_lines,
             total: journal.entries.len(),
             entries,
             page,
@@ -139,6 +144,27 @@ mod tests {
             "status": status,
         })
         .to_string()
+    }
+
+    /// The page counts the lines of the file, header included: the
+    /// same number as in the seal of the journal.
+    #[test]
+    fn the_line_count_is_the_one_of_the_seal() {
+        let text = format!(
+            "{HEADER}\n{}\n{}\n",
+            line("SSH_FXP_OPEN", "/data.txt", "SSH_FX_OK"),
+            line("SSH_FXP_CLOSE", "/data.txt", "SSH_FX_OK")
+        );
+        let html = render(&text, None, 1);
+        assert!(html.contains("3 lines"), "header and two requests");
+        assert!(!html.contains("2 lines"));
+        // Without a header, every line is a request.
+        let html = render(
+            &format!("{}\n", line("SSH_FXP_OPEN", "/a", "SSH_FX_OK")),
+            None,
+            1,
+        );
+        assert!(html.contains("1 lines"));
     }
 
     #[test]

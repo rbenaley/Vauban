@@ -13,6 +13,7 @@
 use super::*;
 use crate::handlers::handle_access_request;
 use crate::schema::{access_rules, asset_asset_groups, asset_groups, user_groups, vauban_groups};
+use chrono::Duration;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::deadpool::Pool;
@@ -22,6 +23,7 @@ use shared::session_token::Verifier;
 use shared::sftp_mandate::{
     REVOKE_REASON_OWNER, REVOKE_REASON_SUPERVISOR, format_secret, hash_secret,
 };
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -235,7 +237,7 @@ struct Scenario {
     asset_id: i32,
     asset_uuid: Uuid,
     rule_id: i32,
-    key: TokenKey,
+    key: TokenIssuerKey,
 }
 
 impl Scenario {
@@ -255,7 +257,7 @@ impl Scenario {
             asset_id,
             asset_uuid,
             rule_id,
-            key: TokenKey::generate(),
+            key: TokenIssuerKey::generate().expect("random"),
         }
     }
 
@@ -558,15 +560,30 @@ fn address_list_query_selects_no_hash() {
     assert!(!body.contains("secret_prefix"));
 }
 
+/// An approval counts only when it is an approval of `sftp`. The
+/// lookup is shared by the mandate families and filters on the
+/// protocol it is given; this module gives it `sftp` and nothing else.
 #[test]
 fn approval_lookup_filters_on_the_sftp_session_type() {
-    let src = include_str!("sftp_mandate.rs");
-    let body = src
-        .split("async fn find_sftp_approval")
+    let lookup = include_str!("mandate_grant.rs");
+    let body = lookup
+        .split("async fn find_approval")
         .nth(1)
         .and_then(|rest| rest.split("\n}\n").next())
-        .expect("find_sftp_approval body");
-    assert!(body.contains("proxy_sessions::session_type.eq(PROTOCOL_SFTP)"));
+        .expect("find_approval body");
+    assert!(body.contains("proxy_sessions::session_type.eq(protocol)"));
+
+    let src = include_str!("sftp_mandate.rs");
+    let prod = src.split("#[cfg(test)]").next().expect("production half");
+    let grant = prod
+        .split("async fn evaluate_grant")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("evaluate_grant body");
+    assert!(grant.contains("crate::mandate_grant::evaluate("));
+    assert!(grant.contains("PROTOCOL_SFTP,"));
+    // No other protocol is ever handed to the lookup from here.
+    assert_eq!(prod.matches("mandate_grant::evaluate(").count(), 1);
 }
 
 // =====================================================================
@@ -1487,7 +1504,7 @@ async fn e2e_issue_resolve_and_verify_the_token() {
         .as_secs();
     SessionToken::verify_bytes(
         &resolution.session_token,
-        &s.key,
+        &s.key.verifying_key(),
         now,
         &Verifier::Supervisor {
             host: resolution.asset_host.clone(),
@@ -1499,7 +1516,7 @@ async fn e2e_issue_resolve_and_verify_the_token() {
     .expect("supervisor verifier accepts the token");
     SessionToken::verify_bytes(
         &resolution.session_token,
-        &s.key,
+        &s.key.verifying_key(),
         now,
         &Verifier::Proxy {
             user_uuid: resolution.user_uuid.clone(),
@@ -1513,7 +1530,7 @@ async fn e2e_issue_resolve_and_verify_the_token() {
     assert!(
         SessionToken::verify_bytes(
             &resolution.session_token,
-            &s.key,
+            &s.key.verifying_key(),
             now,
             &Verifier::Proxy {
                 user_uuid: resolution.user_uuid.clone(),
@@ -1528,7 +1545,7 @@ async fn e2e_issue_resolve_and_verify_the_token() {
     assert!(
         SessionToken::verify_bytes(
             &resolution.session_token,
-            &TokenKey::generate(),
+            &TokenIssuerKey::generate().expect("random").verifying_key(),
             now,
             &Verifier::Supervisor {
                 host: resolution.asset_host.clone(),
@@ -1606,7 +1623,7 @@ async fn e2e_key_authentication_material_is_forwarded_as_ciphertext() {
         issue_for(&pool, user_uuid, asset_uuid, hash, Utc::now()).await,
         AccessResponse::SftpMandateIssued { .. }
     ));
-    let key = TokenKey::generate();
+    let key = TokenIssuerKey::generate().expect("random");
     let mut conn = pool.get().await.unwrap();
     let resolution = resolve(&mut conn, &key, hash, CLIENT_IP, Utc::now())
         .await

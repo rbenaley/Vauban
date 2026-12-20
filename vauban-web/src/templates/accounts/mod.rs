@@ -2,6 +2,7 @@
 pub mod apikey_create_form;
 pub mod apikey_created;
 pub mod apikey_list;
+pub mod db_mandates;
 pub mod group_add_member;
 pub mod group_create;
 pub mod group_detail;

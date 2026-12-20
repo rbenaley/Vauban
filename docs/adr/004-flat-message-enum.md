@@ -4,7 +4,7 @@
 **Date:** 2026-07-24  
 **Related:**
 [Privilege Separation Architecture 1.3](../technical/Vauban_Privsep_Architecture_EN(1.3).md),
-[AccessGuard Architecture 1.0](../technical/Vauban_AccessGuard_Architecture_EN(1.0).md),
+[AccessGuard Architecture 1.1](../technical/Vauban_AccessGuard_Architecture_EN(1.1).md),
 [Vault Architecture 1.2](../technical/Vauban_Vault_Architecture_EN(1.2).md)
 
 ## Context

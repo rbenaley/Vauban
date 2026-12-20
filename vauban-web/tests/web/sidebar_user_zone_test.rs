@@ -81,6 +81,8 @@ fn admin_perms() -> PermissionContext {
         assets_connect_iacs: true,
         assets_connect_mcp: true,
         assets_connect_sftp: true,
+        assets_connect_mysql: true,
+        assets_connect_postgres: true,
         vault_secrets_read: true,
         vault_secrets_manage: true,
     }
@@ -135,6 +137,7 @@ fn render_with(sidebar: SidebarContentTemplate) -> String {
             uuid: Uuid::new_v4().to_string(),
             name: "host01".to_string(),
             hostname: "host01.example.com".to_string(),
+            endpoint_label: "host01.example.com:22".to_string(),
             port: 22,
             asset_type: "ssh".to_string(),
             badge_label: "SSH".to_string(),
@@ -154,6 +157,7 @@ fn render_with(sidebar: SidebarContentTemplate) -> String {
             rdp_server_cert_fingerprint: None,
             rdp_server_cert_mismatch: false,
             mcp_tunnel_spki: None,
+            sql_route: None,
         },
     };
     template.render().expect("template renders")

@@ -89,6 +89,8 @@ impl RecordingListItem {
             "iacs_tunnel" => "IACS",
             "mcp" => "MCP",
             "sftp" => "SFTP",
+            "mysql" => "MYSQL",
+            "postgres" => "PGSQL",
             _ => &self.session_type,
         }
     }
@@ -100,6 +102,8 @@ impl RecordingListItem {
             "rdp" => "h264-avc",
             "iacs_tunnel" => "pcap-bundle",
             "sftp" => "sftp-jsonl-v1",
+            "mysql" => "mysql-jsonl-v1",
+            "postgres" => "postgres-jsonl-v1",
             _ => "raw",
         }
     }
@@ -111,6 +115,7 @@ impl RecordingListItem {
             "rdp" => "H.264/AVC",
             "iacs_tunnel" => "PCAP bundle",
             "sftp" => "SFTP journal",
+            "mysql" | "postgres" => "SQL journal",
             _ => "Raw",
         }
     }

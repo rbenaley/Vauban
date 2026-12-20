@@ -1128,6 +1128,16 @@ async fn handle_notifications_socket(
     } else {
         None
     };
+    // SQL mandates, on the same terms: a reload signal without data.
+    let mut db_mandates_rx = state
+        .broadcast
+        .subscribe(&WsChannel::UserDbMandates(user.uuid.clone()))
+        .await;
+    let mut db_mandates_all_rx = if supervises {
+        Some(state.broadcast.subscribe(&WsChannel::AdminDbMandates).await)
+    } else {
+        None
+    };
 
     info!(
         channel = %channel,
@@ -1281,6 +1291,31 @@ async fn handle_notifications_socket(
                     }
                 }
             }
+
+            // SQL mandates of this user (for /accounts/db-mandates)
+            result = db_mandates_rx.recv() => {
+                if let Ok(html) = result {
+                    debug!(user = %user.username, "Sending SQL mandates reload signal");
+                    if sender.send(Message::Text(html.into())).await.is_err() {
+                        should_close = true;
+                    }
+                }
+            }
+
+            // Every SQL mandate, for a holder of `sessions:supervise`.
+            result = async {
+                match db_mandates_all_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(html) = result {
+                    debug!(user = %user.username, "Sending SQL supervision reload signal");
+                    if sender.send(Message::Text(html.into())).await.is_err() {
+                        should_close = true;
+                    }
+                }
+            }
         }
 
         if should_close {
@@ -1352,6 +1387,7 @@ fn render_active_list_oob(
     json: &str,
     tz: chrono_tz::Tz,
     sftp_enabled: bool,
+    sql_enabled: bool,
     mcp_enabled: bool,
 ) -> Option<Vec<String>> {
     use crate::services::broadcast::WsMessage;
@@ -1364,6 +1400,7 @@ fn render_active_list_oob(
         sessions: payload.sessions.clone(),
         industrial_enabled: payload.industrial_enabled,
         sftp_enabled,
+        sql_enabled,
         mcp_enabled,
     };
     if let Ok(html) = stats.render() {
@@ -1466,6 +1503,7 @@ async fn handle_active_sessions_socket(
                         &json,
                         tz,
                         state.config.ssh.sftp.enabled,
+                        state.config.ssh.database.enabled,
                         state.config.mcp.enabled,
                     )
                 {
@@ -1508,6 +1546,7 @@ async fn send_initial_active_sessions_data(
         sessions: sessions.clone(),
         industrial_enabled: state.config.industrial.enabled,
         sftp_enabled: state.config.ssh.sftp.enabled,
+        sql_enabled: state.config.ssh.database.enabled,
         mcp_enabled: state.config.mcp.enabled,
     };
     if let Ok(html) = stats_widget.render() {

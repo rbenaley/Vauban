@@ -16,7 +16,7 @@
 
 Related architecture:
 
-- [AccessGuard Architecture 1.0](../technical/Vauban_AccessGuard_Architecture_EN(1.0).md) §1 / §2 / §6.4
+- [AccessGuard Architecture 1.1](../technical/Vauban_AccessGuard_Architecture_EN(1.1).md) §1 / §2 / §6.4
 - Architecture analysis §2.4 / §7.2 / §10.10 / §16.5
 - Lint: `vauban-web/scripts/check_policy_eval_session_open.sh`
 

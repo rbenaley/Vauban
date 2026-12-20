@@ -25,7 +25,7 @@
 //! 2. Read the pre-bound IACS listener FD from
 //!    `VAUBAN_IACS_LISTENER_FD` (the supervisor `bind()`s in
 //!    privileged mode and inherits the FD across fork+exec).
-//! 3. Load the BLAKE3 session-token MAC key.
+//! 3. Load the session-token verifying key.
 //! 4. Wire `AccessGuard` (defense-in-depth re-check on every
 //!    `direct-tcpip`).
 //! 5. Enter Capsicum capability mode -- after this point, no new
@@ -307,13 +307,14 @@ async fn run_service() -> Result<()> {
         info!(networks = client_acl.len(), "client IP ACL enabled");
     }
 
-    // === 3. Load and clear the BLAKE3 session-token MAC key.
+    // === 3. Load and clear the session-token verifying key. This
+    // process holds no key that signs a token.
     session_token_gate::init_from_env().context(
-        "Failed to load VAUBAN_SESSION_TOKEN_KEY - vauban-proxy-iacs \
-         requires the cryptographic session-token key (refusing to \
+        "Failed to load VAUBAN_SESSION_TOKEN_VERIFYING_KEY - vauban-proxy-iacs \
+         requires the session-token verifying key (refusing to \
          start; tunnels cannot be cryptographically gated without it)",
     )?;
-    info!("session-token MAC key loaded (BLAKE3-keyed)");
+    info!("session-token verifying key loaded");
 
     // SAFETY: We are single-threaded at this point; clear env vars
     // so they do not leak into descendants (defence-in-depth).
@@ -870,11 +871,11 @@ async fn handle_web_message(
             session_token,
         } => {
             // SECURITY: cryptographic session-token gate. Verify the
-            // BLAKE3-keyed MAC bound to (user_uuid, asset_uuid,
-            // "iacs_tunnel", session_id) against the local
-            // proxy MAC key. A compromised vauban-web cannot synth
-            // a token for another user / asset / protocol because
-            // it has no access to the MAC key. Fail-closed deny.
+            // signature bound to (user_uuid, asset_uuid,
+            // "iacs_tunnel", session_id) with the verifying key.
+            // A compromised vauban-web cannot make a token for
+            // another user / asset / protocol: it holds no key, and
+            // only vauban-access signs. Fail-closed deny.
             if !session_token_gate::verify_proxy(
                 &session_token,
                 &user_uuid,

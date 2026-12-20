@@ -27,6 +27,8 @@ pub fn session_kind_from_session_type(session_type: SessionType) -> SessionKind 
         SessionType::IacsTunnel => SessionKind::Iacs,
         SessionType::Mcp => SessionKind::Mcp,
         SessionType::Sftp => SessionKind::Sftp,
+        SessionType::Mysql => SessionKind::Mysql,
+        SessionType::Postgres => SessionKind::Postgres,
     }
 }
 

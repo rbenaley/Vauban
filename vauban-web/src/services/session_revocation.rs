@@ -80,6 +80,23 @@ pub async fn revoke_auth_sessions(
                 "SFTP mandates revoked with the login sessions"
             );
         }
+        // And its SQL mandates, with the tunnels they opened.
+        let revoked = crate::services::db_mandate::revoke_for(
+            state,
+            &mut conn,
+            Some(user_id),
+            None,
+            user_uuid,
+        )
+        .await;
+        if revoked > 0 {
+            tracing::info!(
+                user_uuid = %user_uuid,
+                reason = %reason,
+                revoked,
+                "SQL mandates revoked with the login sessions"
+            );
+        }
     }
 
     let deleted: usize;

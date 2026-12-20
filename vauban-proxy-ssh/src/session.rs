@@ -3,72 +3,19 @@
 use crate::error::{SessionError, SessionResult};
 use russh::client::{self, Handle};
 use russh::keys::decode_secret_key;
-use russh::{Channel, ChannelMsg, Disconnect, Preferred};
+use russh::{Channel, ChannelMsg, Disconnect};
 use secrecy::{ExposeSecret, SecretString};
-use std::borrow::Cow;
+use shared::ssh_client::{HostKeyRefusal, plain_host_key};
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tracing::{debug, error, info, warn};
 
-/// Supported key exchange algorithms, ordered from most secure to legacy.
-///
-/// This list is shared by `SshSession::connect` and `fetch_host_key` to
-/// guarantee identical algorithm negotiation for both session establishment
-/// and host-key-only probes.  Legacy algorithms (DH group exchange, DH G1)
-/// are included for compatibility with older SSH servers.
-const PREFERRED_KEX: &[russh::kex::Name] = &[
-    russh::kex::CURVE25519,
-    russh::kex::CURVE25519_PRE_RFC_8731,
-    russh::kex::ECDH_SHA2_NISTP256,
-    russh::kex::ECDH_SHA2_NISTP384,
-    russh::kex::ECDH_SHA2_NISTP521,
-    russh::kex::DH_G16_SHA512,
-    russh::kex::DH_G14_SHA256,
-    russh::kex::DH_GEX_SHA256, // diffie-hellman-group-exchange-sha256
-    russh::kex::DH_GEX_SHA1,   // diffie-hellman-group-exchange-sha1
-    russh::kex::DH_G14_SHA1,
-    russh::kex::DH_G1_SHA1,
-];
-
-/// Supported cipher algorithms, ordered from most secure to legacy.
-///
-/// See [`PREFERRED_KEX`] -- same rationale.  CBC ciphers are included for
-/// compatibility with servers that do not advertise CTR/GCM modes.
-const PREFERRED_CIPHER: &[russh::cipher::Name] = &[
-    russh::cipher::CHACHA20_POLY1305,
-    russh::cipher::AES_256_GCM,
-    russh::cipher::AES_128_GCM,
-    russh::cipher::AES_256_CTR,
-    russh::cipher::AES_192_CTR,
-    russh::cipher::AES_128_CTR,
-    russh::cipher::AES_256_CBC,
-    russh::cipher::AES_192_CBC,
-    russh::cipher::AES_128_CBC,
-];
-
-/// Identification string sent to every target (RFC 4253, section 4.2).
-///
-/// The library's default is `SSH-2.0-russh_<version>`: every target, and
-/// anyone who can read its logs or the network in between, would learn
-/// which library the bastion runs and its exact release. This one names
-/// neither the library nor a version, of it or of Vauban.
-pub const SSH_CLIENT_ID: &str = "SSH-2.0-Vauban";
-
-/// Build an `Arc<client::Config>` with the project-wide algorithm preferences.
-///
-/// Called by `SshSession::connect` and `fetch_host_key` so that every SSH
-/// handshake (session or host-key probe) uses the exact same configuration.
+/// The client configuration of every handshake: sessions and host-key
+/// probes negotiate the same algorithms, and so does every other SSH
+/// client of the bastion (`shared::ssh_client`).
 fn make_ssh_config() -> Arc<client::Config> {
-    Arc::new(client::Config {
-        client_id: russh::SshId::Standard(Cow::Borrowed(SSH_CLIENT_ID)),
-        preferred: Preferred {
-            kex: Cow::Borrowed(PREFERRED_KEX),
-            cipher: Cow::Borrowed(PREFERRED_CIPHER),
-            ..Preferred::default()
-        },
-        ..client::Config::default()
-    })
+    shared::ssh_client::config()
 }
 
 /// SSH credential types supported by the proxy.
@@ -817,18 +764,10 @@ pub async fn test_key_auth(
     }
 }
 
-/// Why `check_server_key` refused the server. russh turns a refusal into
-/// one error whatever the reason; the handler notes the reason here so
-/// the caller can report it as a code instead of reading error text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum HostKeyRefusal {
-    Mismatch = 1,
-    NoPin = 2,
-    Certificate = 3,
-}
-
-/// Shared between the handler (moved into russh) and the caller.
+/// Shared between the handler (moved into russh) and the caller. russh
+/// turns a refusal into one error whatever the reason; the handler
+/// notes the reason here so the caller can report it as a code instead
+/// of reading error text.
 #[derive(Debug, Clone, Default)]
 struct HostKeyVerdict(Arc<std::sync::atomic::AtomicU8>);
 
@@ -841,15 +780,12 @@ impl HostKeyVerdict {
     /// The error for a failed connect: the refusal the handler noted, or
     /// a plain connection failure carrying the transport error text.
     fn connect_error(&self, transport: impl std::fmt::Display) -> SessionError {
-        const MISMATCH: u8 = HostKeyRefusal::Mismatch as u8;
-        const NO_PIN: u8 = HostKeyRefusal::NoPin as u8;
-        const CERTIFICATE: u8 = HostKeyRefusal::Certificate as u8;
         // Zero, the initial value, means the handler refused nothing.
-        match self.0.load(std::sync::atomic::Ordering::SeqCst) {
-            MISMATCH => SessionError::HostKeyMismatch,
-            NO_PIN => SessionError::NoPinnedHostKey,
-            CERTIFICATE => SessionError::HostCertificateRefused,
-            _ => SessionError::ConnectionFailed(transport.to_string()),
+        match HostKeyRefusal::from_u8(self.0.load(std::sync::atomic::Ordering::SeqCst)) {
+            Some(HostKeyRefusal::Mismatch) => SessionError::HostKeyMismatch,
+            Some(HostKeyRefusal::NoPin) => SessionError::NoPinnedHostKey,
+            Some(HostKeyRefusal::Certificate) => SessionError::HostCertificateRefused,
+            None => SessionError::ConnectionFailed(transport.to_string()),
         }
     }
 }
@@ -883,79 +819,53 @@ impl client::Handler for SshHandler {
         &mut self,
         server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        // The pin is a plain host key: a host certificate cannot match
-        // it and is refused before any comparison.
-        let Some(server_public_key) = plain_host_key(server_public_key) else {
-            warn!(
+        // One decision for every SSH client of the bastion: a host
+        // certificate is refused before any comparison, then a missing
+        // pin, then a key that is not the pinned one.
+        let refusal = match shared::ssh_client::judge_host_key(
+            server_public_key,
+            self.expected_host_key.as_deref(),
+        ) {
+            Ok(()) => {
+                info!(
+                    session_id = %self.session_id,
+                    "SSH host key verified successfully"
+                );
+                return Ok(true);
+            }
+            Err(refusal) => refusal,
+        };
+        match refusal {
+            HostKeyRefusal::Certificate => warn!(
                 session_id = %self.session_id,
                 "SSH session refused: server presented a host certificate"
-            );
-            self.verdict.refuse(HostKeyRefusal::Certificate);
-            return Ok(false);
-        };
-        let received_key = server_public_key
-            .to_openssh()
-            .unwrap_or_else(|_| format!("{:?}", server_public_key.algorithm()));
-
-        if !host_key_pin_present(self.expected_host_key.as_deref()) {
-            warn!(
+            ),
+            HostKeyRefusal::NoPin => warn!(
                 session_id = %self.session_id,
-                key_type = ?server_public_key.algorithm(),
                 "SSH session refused: no pinned host key"
-            );
-            self.verdict.refuse(HostKeyRefusal::NoPin);
-            return Ok(false);
+            ),
+            HostKeyRefusal::Mismatch => {
+                let received_fp = plain_host_key(server_public_key)
+                    .map(|key| key.fingerprint(russh::keys::HashAlg::Sha256).to_string())
+                    .unwrap_or_default();
+                error!(
+                    session_id = %self.session_id,
+                    received_fingerprint = %received_fp,
+                    "SSH host key MISMATCH - possible MITM attack. \
+                     Connection refused. Update the stored host key if \
+                     the server key was intentionally changed."
+                );
+            }
         }
-
-        let expected = self.expected_host_key.as_deref().unwrap_or("");
-        let received_trimmed = received_key.trim();
-        let expected_trimmed = expected.trim();
-        if received_trimmed == expected_trimmed {
-            info!(
-                session_id = %self.session_id,
-                key_type = ?server_public_key.algorithm(),
-                "SSH host key verified successfully"
-            );
-            return Ok(true);
-        }
-        let received_fp = server_public_key.fingerprint(russh::keys::HashAlg::Sha256);
-        error!(
-            session_id = %self.session_id,
-            received_fingerprint = %received_fp,
-            "SSH host key MISMATCH - possible MITM attack. \
-             Connection refused. Update the stored host key if \
-             the server key was intentionally changed."
-        );
-        self.verdict.refuse(HostKeyRefusal::Mismatch);
+        self.verdict.refuse(refusal);
         Ok(false)
     }
-}
-
-/// The plain host key the server proved possession of, or `None` when
-/// it presented an OpenSSH host certificate instead.
-///
-/// Vauban pins plain host keys only and has no host CA to verify a
-/// certificate against, so a certificate is refused by both
-/// `check_server_key` implementations. `make_ssh_config` leaves
-/// `Preferred::host_key_certificates` empty, so the client never
-/// advertises a certificate algorithm and a compliant server never
-/// sends one; this refusal is the backstop if that ever changes.
-fn plain_host_key(
-    presented: &russh::keys::PublicKeyOrCertificate,
-) -> Option<&russh::keys::PublicKey> {
-    match presented {
-        russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => Some(key),
-        russh::keys::PublicKeyOrCertificate::Certificate(_) => None,
-    }
-}
-
-fn host_key_pin_present(expected: Option<&str>) -> bool {
-    expected.is_some_and(|value| !value.trim().is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::ssh_client::pin_present as host_key_pin_present;
 
     // ==================== SshCredential Tests ====================
 
@@ -1534,8 +1444,8 @@ mod host_key_behavioural_tests {
         let russh::SshId::Standard(id) = &config.client_id else {
             panic!("the identification must be a standard one (CR LF appended)");
         };
-        assert_eq!(id.as_ref(), SSH_CLIENT_ID);
-        assert_identification_is_neutral(SSH_CLIENT_ID);
+        assert_eq!(id.as_ref(), shared::ssh_client::CLIENT_ID);
+        assert_identification_is_neutral(shared::ssh_client::CLIENT_ID);
         // What is being replaced does disclose both.
         let russh::SshId::Standard(default_id) = client::Config::default().client_id else {
             panic!("default id");

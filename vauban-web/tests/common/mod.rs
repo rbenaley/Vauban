@@ -214,6 +214,89 @@ pub fn spawn_mock_proxy_ssh_recording() -> std::sync::Arc<vauban_web::ipc::Proxy
     client
 }
 
+/// The SQL role whose route test the mock SQL proxy answers with a
+/// refusal of the engine.
+pub const DB_PROBE_REFUSED_ROLE: &str = "refused_role";
+
+/// What vauban-web sent to the mock SQL proxy of the database test app.
+pub static DB_PROXY_LOG: std::sync::Mutex<Vec<shared::messages::Message>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The messages the database test app sent to its proxy so far.
+pub fn db_proxy_log() -> Vec<shared::messages::Message> {
+    DB_PROXY_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Wait until the mock SQL proxy has received a message `matches`
+/// accepts.
+pub async fn wait_db_proxy_message(
+    matches: impl Fn(&shared::messages::Message) -> bool,
+) -> shared::messages::Message {
+    for _ in 0..200 {
+        if let Some(found) = db_proxy_log().into_iter().find(|m| matches(m)) {
+            return found;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the mock SQL proxy did not receive the expected message");
+}
+
+/// A `ProxyDbClient` whose other end records what it receives. Stands
+/// for vauban-proxy-db in the database test app, and says it is ready:
+/// a test that wants the service unavailable calls `set_ready(false)`
+/// and puts it back.
+pub fn spawn_mock_proxy_db_recording() -> std::sync::Arc<vauban_web::ipc::ProxyDbClient> {
+    let (web_side, proxy_side) = shared::ipc::IpcChannel::pair().expect("db mock ipc pair");
+    let read_fd = web_side.read_fd();
+    let write_fd = web_side.write_fd();
+    std::mem::forget(web_side);
+    let client =
+        vauban_web::ipc::ProxyDbClient::new(read_fd, write_fd).expect("mock ProxyDbClient");
+    client.set_ready(true);
+    // The answers of the mock are read on a thread of its own, as for
+    // the IACS mock: the test app outlives the runtime of one test.
+    let client_for_pump = std::sync::Arc::clone(&client);
+    std::thread::Builder::new()
+        .name("mock-proxy-db-pump".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("mock-proxy-db pump runtime");
+            let _ = client_for_pump.process_incoming_blocking_on(&rt);
+        })
+        .expect("spawn mock-proxy-db pump thread");
+    std::thread::Builder::new()
+        .name("mock-proxy-db".into())
+        .spawn(move || {
+            while let Ok(message) = proxy_side.recv() {
+                // A route test is answered: refused for the role a
+                // test names so, signed in for any other.
+                if let shared::messages::Message::DbProbe {
+                    request_id,
+                    resolution,
+                } = &message
+                {
+                    let code = (resolution.sql_role == DB_PROBE_REFUSED_ROLE)
+                        .then(|| "my_engine_refused".to_string());
+                    let _ = proxy_side.send(&shared::messages::Message::DbProbeResult {
+                        request_id: *request_id,
+                        code,
+                    });
+                }
+                DB_PROXY_LOG
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(message);
+            }
+        })
+        .expect("spawn mock-proxy-db thread");
+    client
+}
+
 /// Test application wrapper.
 /// Events a fake audit service received: type and details.
 pub type AuditLog =
@@ -654,6 +737,27 @@ impl TestApp {
             .await
     }
 
+    /// Variant with `[ssh.database] enabled = true`: the SQL asset
+    /// types are offered and SQL assets can be created. Its own
+    /// singleton: the default app keeps the listener off, as the
+    /// shipped configuration does.
+    pub async fn spawn_database() -> &'static TestApp {
+        static DATABASE_APP: OnceCell<TestApp> = OnceCell::const_new();
+        DATABASE_APP
+            .get_or_init(|| async {
+                let auth_client = Self::shared_ldap_auth_client().await;
+                Self::create_inner_with(Some(auth_client), |config| {
+                    config.ssh.database.enabled = true;
+                    config.ssh.database.bind_addr = "192.0.2.10:2223".to_string();
+                    config.ssh.database.advertised_host = "bastion.contoso.com".to_string();
+                    // Its own pool, next to the others': kept small.
+                    config.database.max_connections = 8;
+                })
+                .await
+            })
+            .await
+    }
+
     /// Variant with `[rdp] ntlm_policy = "deny"`: RDP sessions in a mode
     /// that is not a Kerberos mode are refused, and the asset forms
     /// disable the NTLM option. Its own singleton, so the default app
@@ -864,6 +968,14 @@ impl TestApp {
         // countdown tests exercise the real handler path.
         let proxy_iacs = Some(spawn_mock_proxy_iacs_always_open());
 
+        // No SQL proxy in tests, except in the database variant, where
+        // a recording mock stands for it and says it is ready.
+        let proxy_db = config
+            .ssh
+            .database
+            .enabled
+            .then(spawn_mock_proxy_db_recording);
+
         // Create app state
         let state = AppState {
             config: config.clone(),
@@ -880,6 +992,7 @@ impl TestApp {
             rdp_proxy: None, // No RDP proxy in tests
             proxy_iacs,
             proxy_mcp: None,
+            proxy_db: proxy_db.clone(),
             supervisor: None,   // No supervisor in tests
             vault_client: None, // No vault in tests (dev mode fallback)
             audit_client: None, // No audit sink in tests (emissions no-op)
@@ -897,16 +1010,20 @@ impl TestApp {
                 vauban_web::services::system_health::LiveSessionHistory::default(),
             ),
             iacs_recording_telemetry: iacs_recording_telemetry.clone(),
-            system_health_cache: std::sync::Arc::new(
-                vauban_web::services::system_health::SystemHealthCache::new(
-                    db_pool.clone(),
-                    std::sync::Arc::new(
-                        vauban_web::services::broker_latency::BrokerLatencyTracker::default(),
-                    ),
-                    std::sync::Arc::new(vauban_web::services::system_health::HttpRateTracker::new()),
-                    Some(iacs_recording_telemetry),
+            system_health_cache:
+                std::sync::Arc::new(
+                    vauban_web::services::system_health::SystemHealthCache::new(
+                        db_pool.clone(),
+                        std::sync::Arc::new(
+                            vauban_web::services::broker_latency::BrokerLatencyTracker::default(),
+                        ),
+                        std::sync::Arc::new(
+                            vauban_web::services::system_health::HttpRateTracker::new(),
+                        ),
+                        Some(iacs_recording_telemetry),
+                    )
+                    .with_sql_listener(config.ssh.database.enabled, proxy_db),
                 ),
-            ),
             pending_mfa: vauban_web::services::pending_mfa::PendingMfaStore::new(),
             client_acl: std::sync::Arc::new(unwrap_ok!(shared::client_acl::ClientAcl::parse(
                 &config.security.allowed_client_networks
@@ -1367,6 +1484,12 @@ pub fn build_test_router(state: AppState) -> Router {
             "/sessions/recordings/{uuid}/journal",
             get(handlers::web::sftp_journal),
         )
+        // Journal of a SQL connection, as a table. `admin_view`, 404
+        // otherwise.
+        .route(
+            "/sessions/recordings/{uuid}/sql-journal",
+            get(handlers::web::db_journal),
+        )
         // IACS Inspect Capture: mounted so the suite can pin the
         // zero-channel 404 contract of `resolve_inspect_target`.
         .route(
@@ -1558,6 +1681,7 @@ pub fn build_test_router(state: AppState) -> Router {
                     "/{uuid}/test-key-auth",
                     post(handlers::web::test_ssh_key_auth),
                 )
+                .route("/{uuid}/test-db-route", post(handlers::web::test_db_route))
                 .route(
                     "/{uuid}/discover-mcp-tools",
                     post(handlers::web::discover_mcp_tools_web),
@@ -1778,6 +1902,18 @@ pub fn build_test_router(state: AppState) -> Router {
             }),
         )
         .route(
+            "/accounts/db-mandates",
+            get(handlers::web::db_mandates_page),
+        )
+        .route(
+            "/accounts/db-mandates/rows",
+            get(handlers::web::db_mandate_rows),
+        )
+        .route(
+            "/accounts/db-mandates/{uuid}/revoke",
+            post(handlers::web::revoke_db_mandate),
+        )
+        .route(
             "/accounts/sftp-mandates",
             get(handlers::web::sftp_mandates_page),
         )
@@ -1848,6 +1984,10 @@ pub fn build_test_router(state: AppState) -> Router {
         .route(
             "/assets/{uuid}/sftp-mandate",
             post(handlers::web::issue_sftp_mandate_for_asset),
+        )
+        .route(
+            "/assets/{uuid}/db-mandate",
+            post(handlers::web::issue_db_mandate_for_asset),
         )
         .route(
             "/sessions/terminal/{session_id}/sftp-mandate",
@@ -2027,6 +2167,17 @@ pub mod test_db {
             .execute(conn)
             .await
             .ok();
+        // SQL listener: transports, then mandates. Both would go with
+        // their user or their asset; they are removed here by name so
+        // that a failure says which table it was.
+        for table in ["db_transports", "db_mandates"] {
+            if let Err(e) = diesel::sql_query(format!("DELETE FROM {table}"))
+                .execute(conn)
+                .await
+            {
+                panic!("test cleanup: DELETE FROM {table} failed: {e}");
+            }
+        }
         // Contestations reference users and vauban_groups with RESTRICT.
         diesel::sql_query("DELETE FROM access_contestations")
             .execute(conn)
@@ -2149,7 +2300,7 @@ pub mod ipc_test_service {
     use casbin::prelude::*;
     use shared::ipc::{IpcChannel, IpcError};
     use shared::messages::{AccessRequest, AccessResponse, Message, RbacResult};
-    use shared::session_token::{SessionTokenParams, TokenKey};
+    use shared::session_token::{SessionTokenParams, TokenIssuerKey};
     use vauban_web::ipc::AccessIpcClient;
 
     pub struct InProcessAccessService {
@@ -2248,10 +2399,10 @@ pub mod ipc_test_service {
 
         let enforcer = load_test_enforcer(&rt);
 
-        // Test-only MAC key (production loads VAUBAN_SESSION_TOKEN_KEY
-        // from the supervisor). Required so IssueSessionToken can mint
-        // for IACS connect-iacs (proxy-only path).
-        let session_token_key = TokenKey::from_bytes([0xABu8; 32]);
+        // Test-only issuer key (production loads it from the
+        // supervisor, in vauban-access alone). Required so
+        // IssueSessionToken can sign for IACS connect-iacs.
+        let session_token_key = TokenIssuerKey::generate().expect("random");
 
         // Initialize vauban-access's virtual-group OnceLock from the test
         // database. The handlers that special-case the "All assets"
@@ -2302,6 +2453,31 @@ pub mod ipc_test_service {
                             &session_token_key,
                             params,
                         ));
+                    let msg = Message::AccessResponse {
+                        request_id,
+                        response,
+                    };
+                    if channel.send(&msg).is_err() {
+                        break;
+                    }
+                }
+                Ok(Message::AccessRequest {
+                    request_id,
+                    request:
+                        AccessRequest::IssueDbProbe {
+                            user_uuid,
+                            asset_uuid,
+                        },
+                }) => {
+                    // Mirror vauban-access main.rs: the test of a SQL
+                    // route needs the issuer key and the policy.
+                    let response = rt.block_on(vauban_access::db_mandate::handle_issue_probe(
+                        &pool,
+                        Some(&enforcer),
+                        &session_token_key,
+                        &user_uuid,
+                        &asset_uuid,
+                    ));
                     let msg = Message::AccessResponse {
                         request_id,
                         response,

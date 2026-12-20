@@ -23,12 +23,11 @@
 //! either clock: it is evaluated at every resolution and by the periodic
 //! recheck of the proxy, through `CheckAccessByUuid`.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use diesel::OptionalExtension;
 use diesel::prelude::*;
 use diesel_async::AsyncConnection;
@@ -37,19 +36,18 @@ use diesel_async::scoped_futures::ScopedFutureExt;
 use ipnetwork::IpNetwork;
 use shared::access_guard::PROTOCOL_SFTP;
 use shared::messages::{
-    AccessCheckResult, AccessResponse, Service, SftpIssuedFrom, SftpMandateAddress,
-    SftpMandateDenial, SftpMandateResolution,
+    AccessResponse, Service, SftpIssuedFrom, SftpMandateAddress, SftpMandateDenial,
+    SftpMandateResolution,
 };
-use shared::session_token::{SessionToken, SessionTokenParams, TokenKey};
+use shared::session_token::{SessionToken, SessionTokenParams, TokenIssuerKey};
 use shared::sftp_mandate::{
-    DISPLAY_PREFIX_LEN, REVOKE_REASON_SUPERSEDED, SECRET_PREFIX, SecretHash,
-    is_requestable_revoke_reason, parse_canonical_ip,
+    REVOKE_REASON_SUPERSEDED, SecretHash, is_requestable_revoke_reason, parse_canonical_ip,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::db::{DbConnection, DbPool};
-use crate::handlers::handle_check_access_by_uuid;
+use crate::mandate_grant::Grant;
 use crate::schema::{assets, proxy_sessions, sftp_mandates, users};
 
 /// Environment variable set by the supervisor from
@@ -64,12 +62,9 @@ pub const DEFAULT_MAX_MANDATE_MINUTES: i64 =
 pub const MAX_MANDATE_MINUTES_CEILING: i64 =
     shared::sftp_mandate::MAX_MANDATE_MINUTES_CEILING as i64;
 
-/// Resolutions accepted per mandate and per minute. A proxy that asks in
-/// a loop is slowed down; a client reconnecting by hand never gets near.
-pub const MAX_RESOLUTIONS_PER_MINUTE: u32 = 20;
-
-/// Mandates the resolution counter remembers at once.
-pub const RESOLUTION_COUNTER_CAPACITY: usize = 4096;
+pub use crate::mandate::{
+    MAX_RESOLUTIONS_PER_MINUTE, RESOLUTION_COUNTER_CAPACITY, ResolutionCounter, connection_deadline,
+};
 
 /// Largest answer to `ListSftpMandateAddresses`.
 pub const MAX_LISTED_ADDRESSES: i64 = 10_000;
@@ -86,9 +81,11 @@ pub fn max_mandate_minutes() -> i64 {
 /// between one minute and one day gives the default: the supervisor has
 /// already refused such a value, this is the second line.
 pub fn max_mandate_minutes_from(raw: Option<&str>) -> i64 {
-    raw.and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|m| (1..=MAX_MANDATE_MINUTES_CEILING).contains(m))
-        .unwrap_or(DEFAULT_MAX_MANDATE_MINUTES)
+    crate::mandate::minutes_from(
+        raw,
+        DEFAULT_MAX_MANDATE_MINUTES,
+        MAX_MANDATE_MINUTES_CEILING,
+    )
 }
 
 /// End of the opening window.
@@ -100,73 +97,12 @@ pub fn opening_window_end(
     max_minutes: i64,
     approval_expires_at: Option<DateTime<Utc>>,
 ) -> Option<DateTime<Utc>> {
-    let minutes = max_minutes.clamp(1, MAX_MANDATE_MINUTES_CEILING);
-    let by_config = issued_at.checked_add_signed(Duration::minutes(minutes))?;
-    let end = match approval_expires_at {
-        Some(expiry) => by_config.min(expiry),
-        None => by_config,
-    };
-    (end > issued_at).then_some(end)
-}
-
-/// Deadline of a connection opened at `opened_at`.
-///
-/// `min(opened + max session duration, approval expiry)`; absent when
-/// neither term exists, as for a terminal under a rule without duration.
-pub fn connection_deadline(
-    opened_at: DateTime<Utc>,
-    max_session_duration: Option<i32>,
-    approval_expires_at: Option<DateTime<Utc>>,
-) -> Option<DateTime<Utc>> {
-    let by_duration = max_session_duration
-        .filter(|d| *d > 0)
-        .and_then(|d| opened_at.checked_add_signed(Duration::seconds(i64::from(d))));
-    match (by_duration, approval_expires_at) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
-}
-
-/// A valid approval of the protocol `sftp`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SftpApproval {
-    expires_at: Option<DateTime<Utc>>,
-    max_session_duration: Option<i32>,
-}
-
-/// The live approval of `user_id` on `asset_id` **for SFTP**.
-///
-/// The filter on `session_type` is the point: an approval granted for a
-/// terminal says nothing about file transfer. A database error is no
-/// approval (fail-closed).
-async fn find_sftp_approval(
-    conn: &mut DbConnection,
-    user_id: i32,
-    asset_id: i32,
-    now: DateTime<Utc>,
-) -> Option<SftpApproval> {
-    proxy_sessions::table
-        .filter(proxy_sessions::user_id.eq(user_id))
-        .filter(proxy_sessions::asset_id.eq(asset_id))
-        .filter(proxy_sessions::session_type.eq(PROTOCOL_SFTP))
-        .filter(proxy_sessions::status.eq("approved"))
-        .filter(
-            proxy_sessions::expires_at
-                .is_null()
-                .or(proxy_sessions::expires_at.gt(now)),
-        )
-        .order(proxy_sessions::approved_at.desc())
-        .select((
-            proxy_sessions::expires_at,
-            proxy_sessions::max_session_duration,
-        ))
-        .first::<(Option<DateTime<Utc>>, Option<i32>)>(conn)
-        .await
-        .ok()
-        .map(|(expires_at, max_session_duration)| SftpApproval {
-            expires_at,
-            max_session_duration,
-        })
+    crate::mandate::opening_window_end(
+        issued_at,
+        max_minutes,
+        MAX_MANDATE_MINUTES_CEILING,
+        approval_expires_at,
+    )
 }
 
 /// What the target row must provide before a mandate may point at it.
@@ -252,11 +188,6 @@ async fn load_target(
 
 /// The grant of the rule for `sftp`, with the approval when one is
 /// required. `Err(true)` = an approval is missing; `Err(false)` = no rule.
-struct Grant {
-    max_session_duration: Option<i32>,
-    approval_expires_at: Option<DateTime<Utc>>,
-}
-
 async fn evaluate_grant(
     conn: &mut DbConnection,
     user_id: i32,
@@ -265,31 +196,16 @@ async fn evaluate_grant(
     asset_uuid: &str,
     now: DateTime<Utc>,
 ) -> Result<Grant, bool> {
-    let check = handle_check_access_by_uuid(conn, user_uuid, asset_uuid, PROTOCOL_SFTP).await;
-    let AccessResponse::AccessChecked(AccessCheckResult {
-        allowed: true,
-        require_approval,
-        max_session_duration,
-        ..
-    }) = check
-    else {
-        return Err(false);
-    };
-    if !require_approval {
-        return Ok(Grant {
-            max_session_duration,
-            approval_expires_at: None,
-        });
-    }
-    match find_sftp_approval(conn, user_id, asset_id, now).await {
-        Some(approval) => Ok(Grant {
-            // The approver's duration wins over the rule's, as for a
-            // terminal opened under an approval.
-            max_session_duration: approval.max_session_duration.or(max_session_duration),
-            approval_expires_at: approval.expires_at,
-        }),
-        None => Err(true),
-    }
+    crate::mandate_grant::evaluate(
+        conn,
+        user_id,
+        user_uuid,
+        asset_id,
+        asset_uuid,
+        PROTOCOL_SFTP,
+        now,
+    )
+    .await
 }
 
 /// Fields of `AccessRequest::IssueSftpMandate`.
@@ -310,22 +226,11 @@ fn denied(reason: SftpMandateDenial) -> AccessResponse {
 /// The display prefix is the head of a secret: `vbs_` then hexadecimal.
 /// Anything else is refused so that the column never holds free text.
 fn is_valid_display_prefix(prefix: &str) -> bool {
-    prefix.len() == DISPLAY_PREFIX_LEN
-        && prefix.starts_with(SECRET_PREFIX)
-        && prefix[SECRET_PREFIX.len()..]
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    shared::sftp_mandate::SECRET_FORMAT.is_valid_display_prefix(prefix)
 }
 
 async fn active_user_id(conn: &mut DbConnection, user_uuid: Uuid) -> Option<i32> {
-    users::table
-        .filter(users::uuid.eq(user_uuid))
-        .filter(users::is_active.eq(true))
-        .filter(users::is_deleted.eq(false))
-        .select(users::id)
-        .first::<i32>(conn)
-        .await
-        .ok()
+    crate::mandate_grant::active_user_id(conn, user_uuid).await
 }
 
 /// `IssueSftpMandate`: create the mandate of a user for an asset.
@@ -466,52 +371,8 @@ pub async fn handle_issue(
 // Resolution counter
 // ---------------------------------------------------------------------
 
-/// Per-mandate count of resolutions in the current minute.
-#[derive(Debug, Default)]
-pub struct ResolutionCounter {
-    /// mandate id -> (minute, count)
-    entries: HashMap<i32, (i64, u32)>,
-}
-
-impl ResolutionCounter {
-    /// Count one resolution of `mandate_id` at `now_unix`. `false` when
-    /// the mandate has used its allowance for this minute, or when the
-    /// table is full of mandates active in this very minute.
-    pub fn admit(&mut self, mandate_id: i32, now_unix: i64) -> bool {
-        let minute = now_unix.div_euclid(60);
-        if let Some((seen_minute, count)) = self.entries.get_mut(&mandate_id) {
-            if *seen_minute != minute {
-                *seen_minute = minute;
-                *count = 1;
-                return true;
-            }
-            if *count >= MAX_RESOLUTIONS_PER_MINUTE {
-                return false;
-            }
-            *count += 1;
-            return true;
-        }
-        if self.entries.len() >= RESOLUTION_COUNTER_CAPACITY {
-            self.entries.retain(|_, (m, _)| *m == minute);
-            if self.entries.len() >= RESOLUTION_COUNTER_CAPACITY {
-                return false;
-            }
-        }
-        self.entries.insert(mandate_id, (minute, 1));
-        true
-    }
-
-    /// Number of mandates remembered.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// True when nothing is remembered.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
-
+/// The counter of this family: mandate ids are those of
+/// `sftp_mandates`.
 static COUNTER: OnceLock<Mutex<ResolutionCounter>> = OnceLock::new();
 
 fn admit_resolution(mandate_id: i32, now_unix: i64) -> bool {
@@ -532,7 +393,7 @@ fn admit_resolution(mandate_id: i32, now_unix: i64) -> bool {
 /// of vauban-access only.
 pub async fn handle_resolve(
     pool: &DbPool,
-    key: &TokenKey,
+    key: &TokenIssuerKey,
     secret_hash: [u8; 32],
     peer_ip: &str,
 ) -> AccessResponse {
@@ -556,7 +417,7 @@ pub async fn handle_resolve(
 /// log label, never sent to the caller.
 pub(crate) async fn resolve(
     conn: &mut DbConnection,
-    key: &TokenKey,
+    key: &TokenIssuerKey,
     secret_hash: [u8; 32],
     peer_ip: &str,
     now: DateTime<Utc>,
@@ -721,7 +582,9 @@ pub(crate) async fn resolve(
         },
         None,
     );
-    let session_token = token.to_bytes().map_err(|_| "token serialization failed")?;
+    let session_token = token
+        .and_then(|token| token.to_bytes())
+        .map_err(|_| "token signing failed")?;
 
     let auth_type = config_text(&target.config, "auth_type").unwrap_or_else(|| "password".into());
     info!(
@@ -780,11 +643,11 @@ pub async fn handle_revoke(
     // A person who revokes must be an active account. A revocation by
     // policy (account disabled, asset deleted) is the appliance acting:
     // the account it is attributed to may be the one just disabled.
-    let actor_id = match active_user_id(conn, actor_uuid).await {
-        Some(id) => Some(id),
-        None if reason == shared::sftp_mandate::REVOKE_REASON_POLICY => None,
-        None => return not_revoked,
+    let active_actor = active_user_id(conn, actor_uuid).await;
+    let Some(actor) = crate::mandate::revoke_actor(reason, active_actor) else {
+        return not_revoked;
     };
+    let actor_id = actor.user_id();
     let updated = diesel::update(
         sftp_mandates::table
             .filter(sftp_mandates::uuid.eq(mandate_uuid))

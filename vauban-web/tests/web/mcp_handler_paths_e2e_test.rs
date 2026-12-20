@@ -112,7 +112,7 @@ fn access_failing(app: &TestApp, fails: fn(&AccessRequest) -> bool) -> Arc<Acces
             .max_size(1)
             .build()
             .unwrap();
-        let key = shared::session_token::TokenKey::from_bytes([0xABu8; 32]);
+        let key = shared::session_token::TokenIssuerKey::generate().expect("random");
         while let Ok(msg) = peer.recv() {
             let Message::AccessRequest {
                 request_id,

@@ -52,26 +52,34 @@ pub fn mcp_transport(asset: &Asset) -> String {
     }
 }
 
-pub fn bearer_from_session_token(token: &[u8]) -> String {
-    format!(
-        "vbw_{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token)
-    )
-}
+/// Prefix of a visit ticket.
+pub const TICKET_PREFIX: &str = "vbw_";
 
-/// Legacy random mint — kept only for HTTP-fallback lab when Access mint
-/// is unavailable. Prefer [`bearer_from_session_token`].
-#[cfg(test)]
-pub fn mint_bearer() -> String {
+/// Random bytes in a visit ticket: 256 bits from the system generator.
+pub const TICKET_RANDOM_BYTES: usize = 32;
+
+/// Draw the ticket of a visit: `vbw_` and 256 random bits, base64url.
+///
+/// The ticket is what the agent presents as `Authorization: Bearer` at
+/// hop 2. It is opaque and carries nothing: the leaf finds the visit by
+/// the BLAKE3 of the ticket, which is sent to it over IPC next to the
+/// session token.
+///
+/// It is NOT derived from the session token. It used to be the token
+/// itself, encoded: an internal authorization object then left the
+/// bastion in an HTTP header on every tool call, sat in the agent's
+/// configuration and logs, and its length followed the token's
+/// signature. The token now travels over IPC only.
+pub fn draw_ticket() -> String {
     use rand::RngCore;
-    let mut raw = [0u8; 32];
+    let mut raw = [0u8; TICKET_RANDOM_BYTES];
     rand::rngs::OsRng.fill_bytes(&mut raw);
-    format!("vbw_{}", hex_encode(&raw))
-}
-
-#[cfg(test)]
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let ticket = format!(
+        "{TICKET_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    );
+    raw.fill(0);
+    ticket
 }
 
 /// Clamp `[mcp].session_ttl_seconds` to `[30s, 8h]`.
@@ -441,7 +449,9 @@ async fn open_via_ipc(
         }
     };
     let session_token = issued.token;
-    let bearer = bearer_from_session_token(&session_token);
+    // The ticket is drawn, not derived: nothing of the session token
+    // reaches the agent.
+    let bearer = draw_ticket();
     let vbw_hash: [u8; 32] = *blake3::hash(bearer.as_bytes()).as_bytes();
 
     // ADR 010: refuse before brokering an FD that could only carry plaintext.
@@ -671,6 +681,10 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             connection_username: String::new(),
+            db_route_mode: None,
+            ssh_gateway_asset_id: None,
+            db_tls_server_name: None,
+            db_route_revision: None,
         };
         for (cfg, want) in [
             (json!({}), "direct"),
@@ -702,6 +716,10 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             connection_username: String::new(),
+            db_route_mode: None,
+            ssh_gateway_asset_id: None,
+            db_tls_server_name: None,
+            db_route_revision: None,
         }
     }
 
@@ -786,32 +804,119 @@ mod tests {
     }
 
     #[test]
-    fn test_bearer_from_session_token_shape() {
-        let token = b"wire-token-bytes-example!!!!";
-        let b = bearer_from_session_token(token);
-        assert!(b.starts_with("vbw_"));
-        assert!(!b.contains('+') && !b.contains('/'));
-    }
-
-    #[test]
-    fn test_bearer_from_session_token_stable() {
-        let token = b"same-bytes";
-        assert_eq!(
-            bearer_from_session_token(token),
-            bearer_from_session_token(token)
+    fn ticket_is_the_prefix_and_256_random_bits_in_base64url() {
+        let ticket = draw_ticket();
+        let body = ticket.strip_prefix(TICKET_PREFIX).expect("vbw_ prefix");
+        // 32 bytes in unpadded base64url: 43 characters.
+        assert_eq!(body.len(), 43);
+        assert_eq!(ticket.len(), 47);
+        assert!(
+            body.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         );
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(body)
+            .expect("base64url");
+        assert_eq!(raw.len(), TICKET_RANDOM_BYTES);
     }
 
     #[test]
-    fn test_mint_bearer_shape() {
-        let b = mint_bearer();
-        assert!(b.starts_with("vbw_"));
-        assert_eq!(b.len(), "vbw_".len() + 64);
+    fn two_visits_never_share_a_ticket() {
+        let drawn: std::collections::HashSet<String> = (0..2_000).map(|_| draw_ticket()).collect();
+        assert_eq!(drawn.len(), 2_000);
     }
 
+    /// The ticket no longer grows with the session token: its length is
+    /// a constant, whatever the token weighs.
     #[test]
-    fn test_mint_bearer_unique() {
-        assert_ne!(mint_bearer(), mint_bearer());
+    fn ticket_length_does_not_depend_on_the_session_token() {
+        assert_eq!(draw_ticket().len(), TICKET_PREFIX.len() + 43);
+    }
+
+    /// A ticket of the former shape, built from a valid session token,
+    /// hashes to something the leaf was never given: it names no visit.
+    #[test]
+    fn attack_ticket_derived_from_a_token_is_not_accepted() {
+        let token_wire = b"session-token-wire-bytes-of-a-live-visit";
+        let former = format!(
+            "{TICKET_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_wire)
+        );
+        for _ in 0..200 {
+            let ticket = draw_ticket();
+            let sent_to_leaf = blake3::hash(ticket.as_bytes());
+            assert_ne!(blake3::hash(former.as_bytes()), sent_to_leaf);
+            // And the ticket holds no byte run of the token.
+            let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(ticket.strip_prefix(TICKET_PREFIX).unwrap())
+                .unwrap();
+            assert!(
+                !token_wire
+                    .windows(8)
+                    .any(|w| raw.windows(8).any(|r| r == w))
+            );
+        }
+    }
+
+    /// Battle: tickets drawn from many threads at once stay distinct.
+    #[test]
+    fn battle_concurrent_draws_never_collide() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| (0..500).map(|_| draw_ticket()).collect::<Vec<_>>()))
+            .collect();
+        let mut all = std::collections::HashSet::new();
+        for handle in handles {
+            for ticket in handle.join().expect("draw thread") {
+                assert!(all.insert(ticket), "two visits drew the same ticket");
+            }
+        }
+        assert_eq!(all.len(), 4_000);
+    }
+
+    proptest::proptest! {
+        /// Whatever the bytes of a session token, the ticket of the
+        /// former shape built from them is not the ticket that was
+        /// drawn, and does not hash to what the leaf is given.
+        #[test]
+        fn former_shape_ticket_never_matches_a_drawn_one(
+            token in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)
+        ) {
+            let former = format!(
+                "{TICKET_PREFIX}{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&token)
+            );
+            let ticket = draw_ticket();
+            proptest::prop_assert_ne!(&former, &ticket);
+            proptest::prop_assert_ne!(
+                blake3::hash(former.as_bytes()),
+                blake3::hash(ticket.as_bytes())
+            );
+            proptest::prop_assert_eq!(ticket.len(), 47);
+        }
+    }
+
+    /// No code builds a ticket from a session token any more, and the
+    /// opening of a visit draws its ticket without looking at the token.
+    #[test]
+    fn no_ticket_is_built_from_a_session_token() {
+        let source = include_str!("mcp_session.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(!production.contains("fn bearer_from_session_token"));
+        assert!(production.contains("let bearer = draw_ticket();"));
+        let body = production
+            .split("pub fn draw_ticket() -> String {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("draw_ticket body");
+        assert!(
+            !body.contains("token"),
+            "draw_ticket takes nothing from a token"
+        );
+        assert!(body.contains("OsRng"));
+        // The token still reaches the leaf, over IPC, next to the hash
+        // of the ticket.
+        assert!(production.contains("vbw_hash,"));
+        assert!(production.contains("session_token,"));
     }
 
     #[test]

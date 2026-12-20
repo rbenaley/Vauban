@@ -4,7 +4,8 @@
 #
 # The admin handlers under `src/handlers/web/manage_assets.rs`,
 # `src/handlers/api/manage_assets.rs` and the admin Askama templates
-# under `templates/assets/manage/` MUST NEVER reference any path that
+# under `templates/assets/manage/` and the shared identity partial
+# `templates/assets/_list_identity.html` MUST NEVER reference any path that
 # opens or links to a session: `connect-rdp`, `connect_ssh`,
 # `submit_access_request`, `request-access`, `/sessions/request`,
 # WebSocket upgrade tokens, etc. The whole point of the asset zone
@@ -33,6 +34,7 @@ SCOPED=(
     "${ROOT}/src/handlers/api/manage_assets.rs:rust"
     "${ROOT}/src/handlers/web/asset_groups.rs:rust"
     "${ROOT}/templates/assets/manage/list.html:template"
+    "${ROOT}/templates/assets/_list_identity.html:template"
     "${ROOT}/templates/assets/manage/detail.html:template"
     "${ROOT}/templates/assets/manage/groups/list.html:template"
     "${ROOT}/templates/assets/manage/groups/create.html:template"

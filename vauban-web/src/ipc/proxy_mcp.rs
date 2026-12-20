@@ -71,7 +71,7 @@ pub struct McpSessionOpenRequest {
     pub credential_blob: Vec<u8>,
     pub justification: String,
     pub max_body_bytes: u64,
-    /// Cryptographic session token (BLAKE3-keyed MAC) issued by
+    /// Signed session token (Ed25519 + ML-DSA-65) issued by
     /// vauban-access, verified by vauban-proxy-mcp BEFORE trusting
     /// the rest of this payload -- same invariant as SSH/RDP/IACS.
     pub session_token: Vec<u8>,

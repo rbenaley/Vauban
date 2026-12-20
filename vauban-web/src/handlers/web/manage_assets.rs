@@ -71,6 +71,20 @@ pub async fn asset_create_form(
         .map(|c| c.value().to_string())
         .unwrap_or_default();
 
+    // Gateways are listed only when a SQL asset can be created.
+    let sql_gateways = if state.config.ssh.database.enabled {
+        let mut conn = state
+            .db_pool
+            .get()
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+        crate::services::db_route::gateway_options(&mut conn)
+            .await
+            .map_err(AppError::Database)?
+    } else {
+        Vec::new()
+    };
+
     let q = &query.0;
     let form = AssetCreateForm {
         name: q.get("name").cloned().unwrap_or_default(),
@@ -98,13 +112,17 @@ pub async fn asset_create_form(
         header_user,
         form,
         csrf_token,
-        asset_types: AssetType::select_options(state.config.industrial.enabled),
+        asset_types: AssetType::select_options_with_sql(
+            state.config.industrial.enabled,
+            state.config.ssh.database.enabled,
+        ),
         ntlm_denied: state.config.rdp.ntlm_policy == shared::messages::NtlmPolicy::Deny,
         remote_guard_outbound_identity_allowed: state
             .config
             .rdp
             .remote_guard_outbound_identity
             .grants_outbound_identity(),
+        sql_gateways,
     };
 
     let html = template
@@ -172,6 +190,20 @@ pub struct CreateAssetWebForm {
     /// as `connection_config.password`, sealed for the asset. Ignored for
     /// non-MCP assets (see `form_password`).
     pub mcp_upstream_secret: Option<String>,
+    /// Route of a SQL asset: `direct_tls`, `ssh_tls` or `ssh_loopback`.
+    /// With the five fields below, checked by `services::db_route`;
+    /// refused on an asset that is not MySQL or PostgreSQL.
+    pub db_route_mode: Option<String>,
+    /// UUID of the SSH asset used as a gateway.
+    pub db_gateway_asset_uuid: Option<String>,
+    /// Name the certificate of the engine must carry.
+    pub db_tls_server_name: Option<String>,
+    /// Private CA of the asset, PEM.
+    pub db_tls_ca_pem: Option<String>,
+    /// SHA-256 of the engine's leaf certificate.
+    pub db_tls_cert_pin: Option<String>,
+    /// Initial database.
+    pub db_database: Option<String>,
 }
 
 /// `on` turns identity forwarding on and any other answer turns it off.
@@ -482,6 +514,65 @@ pub async fn create_asset_web(
     let minted = state.vault_client.is_some()
         && crate::services::mcp_identity_key::ensure_identity_key(&mut connection_config);
 
+    // Route of a SQL asset. Same service as the API: the gateway is
+    // looked up and checked, the route validated, the anchors written
+    // next to the sealed password. Route fields on any other asset
+    // are refused.
+    let db_fields = crate::services::db_route::fields_from_form(
+        form.db_route_mode.as_deref(),
+        form.db_gateway_asset_uuid.as_deref(),
+        form.db_tls_server_name.as_deref(),
+        form.db_tls_ca_pem.as_deref(),
+        form.db_tls_cert_pin.as_deref(),
+        form.db_database.as_deref(),
+        // The role as typed: a blank account is not turned into
+        // `root` for a SQL asset, it is asked for.
+        if parsed_asset_type.is_sql() {
+            form.ssh_username.as_deref()
+        } else {
+            None
+        },
+    );
+    let db_route = if parsed_asset_type.is_sql() {
+        if !state.config.ssh.database.enabled {
+            return flash_redirect(
+                flash.error(crate::services::db_route::DbRouteRefusal::ListenerOff.to_string()),
+                "/assets/manage/new",
+            );
+        }
+        let gateway_id = match db_fields.db_gateway_asset_uuid.as_deref() {
+            Some(named) => match crate::services::db_route::load_gateway(&mut conn, named).await {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    return flash_redirect(
+                        flash.error(e.to_string()),
+                        &create_form_draft_path(&form),
+                    );
+                }
+            },
+            None => None,
+        };
+        match crate::services::db_route::resolve(
+            &db_fields,
+            form.hostname.trim(),
+            gateway_id,
+            state.config.ssh.database.allow_loopback_targets,
+        ) {
+            Ok(resolved) => {
+                crate::services::db_route::apply_config(&mut connection_config, &resolved);
+                Some(resolved)
+            }
+            Err(e) => {
+                return flash_redirect(flash.error(e.to_string()), &create_form_draft_path(&form));
+            }
+        }
+    } else {
+        if let Err(e) = crate::services::db_route::refuse_on_non_sql(&db_fields) {
+            return flash_redirect(flash.error(e.to_string()), &create_form_draft_path(&form));
+        }
+        None
+    };
+
     // Issue #17: every create produces a fresh UUID. Soft-deleted rows
     // are tombstones (audit-only) and must NEVER be reactivated -- the
     // `assets_no_resurrection_trg` trigger and the irreversible-delete
@@ -545,12 +636,21 @@ pub async fn create_asset_web(
             a::status.eq(&form.status),
             a::description.eq(&sanitized_description),
             a::connection_config.eq(connection_config),
-            a::connection_username.eq(connection_username),
+            a::connection_username.eq(db_route
+                .as_ref()
+                .map_or(connection_username, |r| r.sql_role.as_str())),
             a::is_deleted.eq(false),
             a::created_by_id.eq(actor_id),
             a::updated_by_id.eq(actor_id),
             a::created_at.eq(now),
             a::updated_at.eq(now),
+            a::db_route_mode.eq(db_route.as_ref().map(|r| r.route.mode().as_str())),
+            a::ssh_gateway_asset_id.eq(db_route.as_ref().and_then(|r| r.route.gateway_asset_id())),
+            a::db_tls_server_name.eq(db_route
+                .as_ref()
+                .and_then(|r| r.route.tls_server_name().map(str::to_string))),
+            // A new route starts at revision 1.
+            a::db_route_revision.eq(db_route.as_ref().map(|_| 1)),
         ))
         .execute(&mut conn)
         .await;
@@ -741,6 +841,8 @@ pub async fn manage_asset_list(
         AssetType,
         String,
         serde_json::Value,
+        Option<String>,
+        Option<i32>,
     )> = query
         .select((
             schema_assets::uuid,
@@ -750,6 +852,8 @@ pub async fn manage_asset_list(
             schema_assets::asset_type,
             schema_assets::status,
             schema_assets::connection_config,
+            schema_assets::db_route_mode,
+            schema_assets::ssh_gateway_asset_id,
         ))
         .order(schema_assets::name.asc())
         .limit(window.limit_i64())
@@ -757,33 +861,55 @@ pub async fn manage_asset_list(
         .load(&mut conn)
         .await?;
 
+    let gateway_ids: Vec<i32> = db_assets.iter().filter_map(|row| row.8).collect();
+    let gateway_hostnames =
+        crate::services::asset_list_identity::load_gateway_hostnames(&mut conn, &gateway_ids)
+            .await?;
+
     let assets: Vec<ManageAssetItem> = db_assets
         .into_iter()
-        .map(|(uuid, name, hostname, port, asset_type, status, config)| {
-            let iacs_protocol_label = asset_type
-                .iacs_protocol()
-                .map(|p| p.as_str().to_string())
-                .unwrap_or_default();
-            // Only the mode leaves `connection_config` for the list.
-            let rdp_auth_mode = (asset_type == AssetType::Rdp)
-                .then(|| crate::services::rdp_auth_mode::stored_mode(&config));
-            ManageAssetItem {
-                rdp_auth_label: rdp_auth_mode
-                    .map(crate::services::rdp_auth_mode::badge_label)
-                    .unwrap_or_default()
-                    .to_string(),
-                rdp_uses_kerberos: rdp_auth_mode.is_some_and(|m| m.uses_kerberos()),
+        .map(
+            |(
                 uuid,
                 name,
                 hostname,
                 port,
-                is_iacs: asset_type.is_iacs(),
-                iacs_protocol_label,
-                asset_type: asset_type.to_string(),
+                asset_type,
                 status,
-                group_name: None,
-            }
-        })
+                config,
+                db_route_mode,
+                gateway_id,
+            )| {
+                // Only the mode leaves `connection_config` for the list.
+                let identity = crate::services::asset_list_identity::identity_for(
+                    asset_type,
+                    &hostname,
+                    port,
+                    &config,
+                    db_route_mode.as_deref(),
+                    crate::services::asset_list_identity::gateway_hostname_for(
+                        db_route_mode.as_deref(),
+                        gateway_id,
+                        &gateway_hostnames,
+                    ),
+                );
+                ManageAssetItem {
+                    uuid,
+                    name,
+                    hostname,
+                    port,
+                    is_iacs: identity.is_iacs,
+                    iacs_protocol_label: identity.iacs_protocol_label.clone(),
+                    asset_type: asset_type.to_string(),
+                    status,
+                    group_name: None,
+                    rdp_auth_label: identity.rdp_auth_label.clone(),
+                    rdp_uses_kerberos: identity.rdp_uses_kerberos,
+                    identity,
+                    list_name_is_link: true,
+                }
+            },
+        )
         .collect();
 
     let pagination = (total_items > 0).then(|| window.to_pagination());
@@ -801,7 +927,10 @@ pub async fn manage_asset_list(
         search: search_filter,
         type_filter,
         status_filter,
-        asset_types: AssetType::filter_options(state.config.industrial.enabled),
+        asset_types: AssetType::filter_options_with_sql(
+            state.config.industrial.enabled,
+            state.config.ssh.database.enabled,
+        ),
         statuses: crate::models::asset::AssetStatus::filter_options(),
     };
 
@@ -1076,6 +1205,52 @@ pub async fn asset_search(
 }
 
 /// The hop-2 tunnel pin is one per appliance; only MCP assets show it.
+/// What the detail page says about the route of a SQL asset. `None`
+/// for an asset that is not one. A helper of the detail handler, which
+/// holds the permission gate: not a handler, and not public.
+async fn sql_route_view(
+    conn: &mut diesel_async::AsyncPgConnection,
+    asset: &crate::models::asset::Asset,
+) -> Option<crate::templates::assets::manage::SqlRouteView> {
+    use shared::db_mandate::{CONFIG_DATABASE, CONFIG_TLS_CA_PEM, CONFIG_TLS_CERT_PIN};
+    use shared::messages::DbRouteMode;
+
+    let stored = crate::services::db_route::stored(asset)?;
+    let set = |key: &str| {
+        asset
+            .connection_config
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let mode = asset.db_route_mode.as_deref().unwrap_or_default();
+    let parsed = DbRouteMode::parse(mode);
+    let mode_label = match parsed {
+        Some(DbRouteMode::DirectTls) => "Direct, verified TLS".to_string(),
+        Some(DbRouteMode::SshTls) => "Through an SSH gateway, verified TLS".to_string(),
+        Some(DbRouteMode::SshLoopback) => {
+            "Through an SSH gateway to its own loopback, no SQL TLS".to_string()
+        }
+        None => mode.to_string(),
+    };
+    let gateway = crate::services::db_route::gateway_view(conn, asset.ssh_gateway_asset_id).await;
+    let uses_gateway = parsed.is_some_and(DbRouteMode::uses_gateway);
+    Some(crate::templates::assets::manage::SqlRouteView {
+        mode_label,
+        gateway_missing: uses_gateway && gateway.is_none(),
+        gateway,
+        tls_server_name: asset.db_tls_server_name.clone(),
+        has_ca_bundle: set(CONFIG_TLS_CA_PEM).is_some(),
+        has_cert_pin: set(CONFIG_TLS_CERT_PIN).is_some(),
+        sql_role: asset.connection_username.clone(),
+        database: set(CONFIG_DATABASE),
+        revision: asset.db_route_revision,
+        problem: stored.err().map(|e| e.to_string()),
+    })
+}
+
 pub fn mcp_tunnel_spki_for(asset_type: &AssetType, pin: Option<String>) -> Option<String> {
     if matches!(asset_type, AssetType::Mcp) {
         pin
@@ -1192,6 +1367,20 @@ pub async fn asset_detail(
         state.supervisor.as_ref().and_then(|s| s.tunnel_spki()),
     );
 
+    let sql_route = sql_route_view(&mut conn, &asset_model).await;
+    let gateway_hostname = sql_route
+        .as_ref()
+        .and_then(|route| route.gateway.as_ref())
+        .map(|gateway| gateway.hostname.as_str());
+    let identity = crate::services::asset_list_identity::identity_for(
+        asset_model.asset_type,
+        &asset_model.hostname,
+        asset_model.port,
+        &asset_model.connection_config,
+        asset_model.db_route_mode.as_deref(),
+        gateway_hostname,
+    );
+
     let group_rows: Vec<(String, ::uuid::Uuid)> = aag::asset_asset_groups
         .inner_join(ag::asset_groups.on(aag::asset_group_id.eq(ag::id)))
         .filter(aag::asset_id.eq(asset_model.id))
@@ -1235,6 +1424,7 @@ pub async fn asset_detail(
         uuid: asset_model.uuid.to_string(),
         name: asset_name.clone(),
         hostname: asset_model.hostname.clone(),
+        endpoint_label: identity.endpoint_label,
         port: asset_model.port,
         asset_type: asset_model.asset_type.to_string(),
         badge_label: asset_model.asset_type.badge_label().to_string(),
@@ -1254,6 +1444,7 @@ pub async fn asset_detail(
         rdp_server_cert_fingerprint,
         rdp_server_cert_mismatch,
         mcp_tunnel_spki,
+        sql_route,
     };
 
     let flash_messages: Vec<crate::templates::base::FlashMessage> = incoming_flash
@@ -1353,6 +1544,7 @@ pub async fn asset_edit(
         Option<String>,
         serde_json::Value,
         String,
+        (Option<String>, Option<i32>, Option<String>, Option<i32>),
     ) = match a::assets
         .filter(a::uuid.eq(asset_uuid))
         .filter(a::is_deleted.eq(false))
@@ -1366,6 +1558,12 @@ pub async fn asset_edit(
             a::description,
             a::connection_config,
             a::connection_username,
+            (
+                a::db_route_mode,
+                a::ssh_gateway_asset_id,
+                a::db_tls_server_name,
+                a::db_route_revision,
+            ),
         ))
         .first(&mut conn)
         .await
@@ -1392,7 +1590,49 @@ pub async fn asset_edit(
         asset_description,
         asset_connection_config,
         ssh_username,
+        (db_route_mode, db_gateway_id, db_tls_server_name, db_route_revision),
     ) = asset_row;
+
+    // Route of a SQL asset, as stored. The gateway is shown by UUID,
+    // the way the form names it.
+    let (sql_route, sql_gateways) = if asset_type_val.is_sql() {
+        let gateway_uuid = match db_gateway_id {
+            Some(id) => a::assets
+                .filter(a::id.eq(id))
+                .select(a::uuid)
+                .first::<::uuid::Uuid>(&mut conn)
+                .await
+                .map(|u| u.to_string())
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let text = |key: &str| {
+            asset_connection_config
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let route = crate::templates::assets::asset_edit::SqlRouteEdit {
+            mode: db_route_mode
+                .as_deref()
+                .and_then(shared::db_mandate::DbRouteMode::parse)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default(),
+            gateway_uuid,
+            tls_server_name: db_tls_server_name.unwrap_or_default(),
+            tls_ca_pem: text(shared::db_mandate::CONFIG_TLS_CA_PEM),
+            tls_cert_pin: text(shared::db_mandate::CONFIG_TLS_CERT_PIN),
+            database: text(shared::db_mandate::CONFIG_DATABASE),
+            revision: db_route_revision.unwrap_or(0),
+        };
+        let gateways = crate::services::db_route::gateway_options(&mut conn)
+            .await
+            .unwrap_or_default();
+        (Some(route), gateways)
+    } else {
+        (None, Vec::new())
+    };
 
     // Industrial kill-switch (layer 4 of 4): anti-enumeration on
     // IACS asset edit. Same flash as a missing UUID; the caller
@@ -1512,6 +1752,7 @@ pub async fn asset_edit(
         mcp_approve_all_count: crate::services::mcp_discover::approvable_count(
             &asset_connection_config,
         ),
+        sql_route,
     };
 
     let base = BaseTemplate::new(
@@ -1542,6 +1783,7 @@ pub async fn asset_edit(
             .rdp
             .remote_guard_outbound_identity
             .grants_outbound_identity(),
+        sql_gateways,
     };
 
     match template.render() {
@@ -1592,6 +1834,15 @@ pub struct UpdateAssetForm {
     pub mcp_upstream_secret: Option<String>,
     /// `on` removes the stored upstream secret (MCP only).
     pub mcp_upstream_secret_remove: Option<String>,
+    /// Route of a SQL asset (see `CreateAssetWebForm::db_route_mode`).
+    /// The edit form sends the whole route: a field it sends blank is
+    /// an absent field, not "keep the stored one".
+    pub db_route_mode: Option<String>,
+    pub db_gateway_asset_uuid: Option<String>,
+    pub db_tls_server_name: Option<String>,
+    pub db_tls_ca_pem: Option<String>,
+    pub db_tls_cert_pin: Option<String>,
+    pub db_database: Option<String>,
 }
 
 /// Form data for deleting an asset (admin web form).
@@ -2038,6 +2289,86 @@ pub async fn update_asset_web(
     let sanitized_name = sanitize(&form.name);
     let sanitized_description = sanitize_opt(form.description.clone());
 
+    // Route of a SQL asset: the form carries the whole route. Checked
+    // by the service the API uses; the revision moves when anything a
+    // connection is routed by or trusts has changed.
+    let edit_path = format!("/assets/manage/{asset_uuid}/edit");
+    let db_fields = crate::services::db_route::fields_from_form(
+        form.db_route_mode.as_deref(),
+        form.db_gateway_asset_uuid.as_deref(),
+        form.db_tls_server_name.as_deref(),
+        form.db_tls_ca_pem.as_deref(),
+        form.db_tls_cert_pin.as_deref(),
+        form.db_database.as_deref(),
+        if effective_asset_type.is_sql() {
+            // A blank account keeps the stored role.
+            form.ssh_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(Some(existing.connection_username.as_str()))
+        } else {
+            None
+        },
+    );
+    let mut new_route_columns: Option<(String, Option<i32>, Option<String>, i32)> = None;
+    if effective_asset_type.is_sql() {
+        let gateway_id = match db_fields.db_gateway_asset_uuid.as_deref() {
+            Some(named) => match crate::services::db_route::load_gateway(&mut conn, named).await {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    return htmx_or_flash_redirect(
+                        &headers,
+                        flash.error(e.to_string()),
+                        &edit_path,
+                    );
+                }
+            },
+            None => None,
+        };
+        let resolved = match crate::services::db_route::resolve(
+            &db_fields,
+            form.hostname.trim(),
+            gateway_id,
+            state.config.ssh.database.allow_loopback_targets,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return htmx_or_flash_redirect(&headers, flash.error(e.to_string()), &edit_path);
+            }
+        };
+        crate::services::db_route::apply_config(&mut connection_config, &resolved);
+        let stored = crate::services::db_route::stored(&existing).and_then(Result::ok);
+        let revision = match &stored {
+            Some(old) => crate::services::db_route::next_revision(
+                Some((
+                    old,
+                    &existing.hostname,
+                    existing.port,
+                    existing.db_route_revision.unwrap_or(0),
+                )),
+                &resolved,
+                form.hostname.trim(),
+                form.port,
+            ),
+            // The stored columns were not a route: this one replaces
+            // them, and nothing bound to the earlier revision stands.
+            None => existing.db_route_revision.unwrap_or(0).max(0) + 1,
+        };
+        new_route_columns = Some((
+            resolved.route.mode().as_str().to_string(),
+            resolved.route.gateway_asset_id(),
+            resolved.route.tls_server_name().map(str::to_string),
+            revision,
+        ));
+    } else if let Err(e) = crate::services::db_route::refuse_on_non_sql(&db_fields) {
+        return htmx_or_flash_redirect(&headers, flash.error(e.to_string()), &edit_path);
+    }
+    // An SSH asset used as a gateway: when its address or its port
+    // changes, the SQL assets behind it are re-versioned.
+    let gateway_moved = existing.asset_type == AssetType::Ssh
+        && (form.hostname.trim() != existing.hostname || form.port != existing.port);
+
     let updated_username = form
         .ssh_username
         .as_deref()
@@ -2088,6 +2419,10 @@ pub async fn update_asset_web(
         a::connection_username.eq(updated_username),
         a::updated_at.eq(Utc::now()),
         a::updated_by_id.eq(actor_id),
+        a::db_route_mode.eq(new_route_columns.as_ref().map(|c| c.0.clone())),
+        a::ssh_gateway_asset_id.eq(new_route_columns.as_ref().and_then(|c| c.1)),
+        a::db_tls_server_name.eq(new_route_columns.as_ref().and_then(|c| c.2.clone())),
+        a::db_route_revision.eq(new_route_columns.as_ref().map(|c| c.3)),
     ))
     .execute(&mut conn)
     .await;
@@ -2132,6 +2467,21 @@ pub async fn update_asset_web(
                     actor_id,
                 )
                 .await;
+            }
+            if gateway_moved
+                && let Err(e) =
+                    crate::services::db_route::bump_dependents_of_gateway(&mut conn, existing.id)
+                        .await
+            {
+                tracing::error!(asset = %asset_uuid, error = %e, "route revision of dependent SQL assets not moved");
+                return htmx_or_flash_redirect(
+                    &headers,
+                    flash.error(
+                        "The asset was updated, but the SQL assets that use it as a gateway \
+                         were not re-versioned. Save it again.",
+                    ),
+                    &edit_path,
+                );
             }
             crate::services::mcp_rule_prune::prune_after_asset_change(
                 &state,
@@ -2271,6 +2621,34 @@ pub async fn delete_asset_web(
         );
     }
 
+    // An SSH asset that SQL assets still use as their gateway is not
+    // deleted from under them: they would be left with a route that
+    // leads nowhere. The administrator is told which ones to change
+    // first. vauban-access checks the gateway again at each use, so a
+    // SQL asset attached between this check and the deletion still
+    // opens nothing.
+    if asset_type_val == AssetType::Ssh {
+        match crate::services::db_route::dependents_of_gateway(&mut conn, asset_id).await {
+            Ok(dependents) if !dependents.is_empty() => {
+                let message = crate::services::db_route::gateway_in_use_message(&dependents);
+                return htmx_or_flash_redirect(
+                    &headers,
+                    flash.error(&message),
+                    &format!("/assets/manage/{}", asset_uuid),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(asset_id, error = %e, "asset delete: gateway dependents lookup failed");
+                return htmx_or_flash_redirect(
+                    &headers,
+                    flash.error("Failed to delete asset. Please try again."),
+                    &format!("/assets/manage/{}", asset_uuid),
+                );
+            }
+        }
+    }
+
     let now = Utc::now();
     // Issue #22 — re-stamp `updated_by_id` on soft-delete: the
     // tombstone's audit pair must reflect the operator that
@@ -2329,6 +2707,16 @@ pub async fn delete_asset_web(
             // SFTP mandates that point at the asset: revoked, so the
             // lists stop offering a secret vauban-access would refuse.
             crate::services::sftp_mandate::revoke_for(
+                &state,
+                &mut conn,
+                None,
+                Some(asset_id),
+                &auth_user.uuid,
+            )
+            .await;
+            // The same for the SQL mandates of a SQL asset, with the
+            // tunnels they opened.
+            crate::services::db_mandate::revoke_for(
                 &state,
                 &mut conn,
                 None,

@@ -66,7 +66,8 @@ journalctl -u vauban-supervisor -n 100 --no-pager | grep -E 'unresponsive|Restar
 
 # 2. Look at the access tier's boot line to confirm peer wiring
 journalctl -u vauban-supervisor -n 200 --no-pager | grep -E 'vauban-access.*peers='
-# Expected:  peers=["web", "auth", "proxy_ssh", "proxy_rdp", "proxy_iacs"]  peer_count=5
+# Expected: the seven peers web, proxy_ssh, proxy_rdp, proxy_iacs,
+# proxy_mcp, proxy_db and auth, and  peer_count=7 expected_peer_count=7
 
 # 3. Look at the proxy_ssh AND proxy_rdp RBAC timeout counters.
 # Both proxies share the same shared::access_guard module, so the
@@ -75,11 +76,26 @@ journalctl -u vauban-supervisor -n 200 --no-pager \
     | grep -E 'rbac_recheck_timeouts|RBAC re-check'
 ```
 
-If `peers=` is missing one of the 6 entries OR `peer_count != 6`,
+If `peers=` is missing one of the 7 entries OR `peer_count != 7`,
 **that is the bug**. `vauban-access` should now refuse to start in
-this state and emit `TOPOLOGY mismatch: expected 6 incoming peers ...`
+this state and emit `TOPOLOGY mismatch: expected 7 incoming peers ...`
 -- if you see it actually running with fewer peers, you are on a
 build older than the post-incident hardening; re-deploy.
+
+The count is the same whether or not an optional proxy is enabled:
+the supervisor creates the pipes of every TOPOLOGY edge, and a
+service that is not started leaves its pipes unused. The peers of
+the three services every proxy depends on, as of 0.9.65:
+
+| Service | Incoming peers | Count |
+| ------- | -------------- | ----- |
+| `vauban-access` | web, auth, proxy_ssh, proxy_rdp, proxy_iacs, proxy_mcp, proxy_db | 7 |
+| `vauban-vault` | web, auth, audit, proxy_ssh, proxy_rdp, proxy_mcp, proxy_db | 7 |
+| `vauban-audit` | web, proxy_ssh, proxy_rdp, proxy_iacs, proxy_mcp, proxy_db | 6 |
+
+`vauban-mailer` has no TOPOLOGY peer. `vauban-web` also holds a pipe
+to each proxy (to proxy_db: the address of a SQL mandate, its
+revocation, the order to close one SQL connection).
 
 ---
 
@@ -219,6 +235,13 @@ bootstrap rule, or do it manually as above.
 - `shared/src/access_guard.rs::AccessGuard::authorize` - single fail-closed entry point
 - `vauban-proxy-ssh/src/main.rs` (PROTOCOL_SSH wiring) - SSH consumer of AccessGuard
 - `vauban-proxy-rdp/src/main.rs` (PROTOCOL_RDP wiring) - RDP consumer of AccessGuard
+
+For the SQL proxy (`vauban-proxy-db`), which asks `vauban-access`
+for each tunnel and each SQL connection instead of using
+`AccessGuard`, see the
+[SQL access smoke test](db_mandate_smoke_test.md), section F, and
+[SQL Access Architecture](../technical/Vauban_DB_Architecture_EN(1.0).md),
+section 9.
 
 If you are wiring a new proxy (VNC, Modbus, ...): add it to TOPOLOGY,
 bump `EXPECTED_PEER_COUNT` in `vauban-access`, then in the new proxy

@@ -19,6 +19,10 @@ unchanged (vauban-vault keyring only). Shipped with crate version 0.9.21.
 loop documents all four keyrings (`mfa`, `credentials`, `audit`, `secrets`).
 Factual repayment for architecture scorecard §9.2 / §10.15 (no 1.3 bump).
 
+**Amended:** 19 December 2026 (crates 0.9.65) — §7 lists a new peer,
+`proxy_db` (the SQL proxy), with `Decrypt{credentials}` only. No
+change of wire format, domain or key.
+
 ---
 
 ## Table of Contents
@@ -314,7 +318,12 @@ flowchart LR
     RDP ---|pipe| Vault
 ```
 
-**Current total: 18 pipe pairs** in supervisor `TOPOLOGY` (see Privsep Architecture 1.3). Historical note: an earlier draft counted 13–14 before IACS / audit↔vault edges landed.
+The diagram is the topology as this change introduced it. Three
+edges were added since: `proxy_mcp -> vault`, `proxy_db -> vault`
+(the SQL proxy, crates 0.9.65) and `audit -> vault`. The vault has
+seven peers today.
+
+**Current total: 27 pipe pairs** in supervisor `TOPOLOGY` (see Privsep Architecture 1.5), seven of which end at the vault: `web`, `auth`, `audit`, `proxy_ssh`, `proxy_rdp`, `proxy_mcp` and `proxy_db`. Historical note: an earlier draft counted 13–14 before IACS / audit↔vault edges landed.
 
 The supervisor topology constant must include:
 
@@ -502,7 +511,7 @@ sequenceDiagram
 
 ### 4.7 Multi-Pipe Polling
 
-`vauban-vault` listens on 5 IPC pipes simultaneously using `poll(2)`:
+`vauban-vault` listens on the supervisor pipe and its seven peer pipes simultaneously using `poll(2)` (the sample below shows the first of them):
 
 ```rust
 fn main_loop(
@@ -556,7 +565,8 @@ against a per-peer capability matrix.
 No on-wire identity token is needed. Each peer reaches the vault on a
 **dedicated pipe pair** created by the supervisor at fork time (one
 `IpcChannel::pair()` per `TOPOLOGY` edge), and the vault labels each incoming
-channel `"web"` / `"auth"` / `"proxy_ssh"` / `"proxy_rdp"` at init from the
+channel `"web"` / `"auth"` / `"proxy_ssh"` / `"proxy_rdp"` / `"proxy_mcp"` /
+`"proxy_db"` / `"audit"` at init from the
 env-var suffix the supervisor set (`parse_topology_channel`, `peer_channels`).
 That label is therefore **supervisor-attested and kernel-backed**: a peer
 cannot claim "I am web" on the wire -- it can only write into the pipe the
@@ -579,6 +589,11 @@ supervisor handed it. Authorization is thus a pure function of
 - `proxy_mcp`: `Decrypt{credentials}` only. This peer is a live client:
   the leaf asks the vault to materialise the upstream bearer for a visit.
   It cannot encrypt, and it cannot touch `mfa`, `secrets`, or `audit`.
+- `proxy_db`: `Decrypt{credentials}` only. The SQL proxy asks for the
+  password of the SQL role of an asset, and for the credential of the
+  SSH gateway in front of it, at the moment it signs in. It requires
+  a vault envelope: a value stored in clear is refused, not used. It
+  cannot encrypt, and it cannot touch `mfa`, `secrets`, or `audit`.
 - `audit`: `Decrypt{audit}` only. The audit service unseals its Ed25519
   signing-key seed (sealed with the dedicated `audit` keyring) exactly once at
   boot, then signs WORM segment seals locally. It can do nothing else: it
@@ -601,8 +616,10 @@ handler bug routes a ciphertext to the wrong surface.
 `auth`, `proxy_ssh` and `proxy_rdp` do not emit vault traffic yet (web
 decrypts and forwards plaintext over its own peer pipe). Their
 least-privilege grants are pre-declared so wiring them later never
-requires relaxing the vault. `proxy_mcp` is not in that set: it already
-sends `Decrypt{credentials}`.
+requires relaxing the vault. `proxy_mcp` and `proxy_db` are not in that
+set: they already send `Decrypt{credentials}`. The SQL proxy receives
+the credential of an asset as a vault envelope and decrypts it itself;
+`vauban-web` never forwards it a plaintext.
 
 #### Enforcement and observability
 
@@ -855,6 +872,11 @@ Updated startup order (unchanged -- vault already starts in Phase 2):
 5. `vauban-proxy-ssh` -- Depends on access, vault, audit
 6. `vauban-proxy-rdp` -- Depends on access, vault, audit
 7. `vauban-web` -- Depends on auth, access, audit, **vault**
+
+This is the order at the time of this change. Today the optional
+`vauban-proxy-iacs`, `vauban-proxy-mcp` and `vauban-proxy-db` start
+between the RDP proxy and `vauban-web`, and `vauban-mailer` last
+(Privsep Architecture 1.5, §10.1).
 
 #### 7.1.2 vauban-web: MFA Handlers
 

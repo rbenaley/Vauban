@@ -214,8 +214,16 @@ fn one_asset() -> AssetListItem {
         require_mfa: false,
         is_iacs: false,
         iacs_protocol_label: String::new(),
+        identity: vauban_web::services::asset_list_identity::AssetListIdentity::plain(
+            "prod-web-01.example.com",
+            22,
+        ),
+        list_name_is_link: false,
         sftp: Default::default(),
         terminal_hidden: false,
+        is_sql: false,
+        sql: Default::default(),
+        sql_engine_label: "",
     }
 }
 
@@ -299,6 +307,11 @@ fn one_manage_asset() -> ManageAssetItem {
         group_name: Some("DB".to_string()),
         rdp_auth_label: String::new(),
         rdp_uses_kerberos: false,
+        identity: vauban_web::services::asset_list_identity::AssetListIdentity::plain(
+            "db-prod-01.example.com",
+            22,
+        ),
+        list_name_is_link: true,
     }
 }
 

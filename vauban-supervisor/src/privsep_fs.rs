@@ -26,6 +26,7 @@ pub const SVC_USERS: &[&str] = &[
     "vb-iacs",
     "vb-mailer",
     "vb-mcp",
+    "vb-db",
 ];
 
 /// Directory vs regular file.
@@ -395,8 +396,8 @@ mod tests {
     #[test]
     fn parse_shipped_catalogue() {
         let entries = shipped();
-        assert_eq!(entries.len(), 10);
-        for name in ["mcp-tunnel.crt", "mcp-tunnel.key"] {
+        assert_eq!(entries.len(), 11);
+        for name in ["mcp-tunnel.crt", "mcp-tunnel.key", "database_ca.pem"] {
             let entry = entries.iter().find(|e| e.path.ends_with(name)).expect(name);
             assert_eq!(entry.mode, 0o600, "{name}");
             assert_eq!(entry.flags, EntryFlags::IfExists, "{name}");
@@ -413,6 +414,21 @@ mod tests {
             .expect("conf");
         assert_eq!(conf.acl_users().len(), SVC_USERS.len());
         assert_eq!(conf.flags, EntryFlags::Required);
+        // The SQL proxy reads the configuration like every service and
+        // holds no entry of its own: its CA bundle and its journal
+        // reach it as descriptors.
+        assert!(SVC_USERS.contains(&"vb-db"));
+        assert!(conf.acl_users().iter().any(|u| u == "vb-db"));
+        let named: Vec<&LayoutEntry> = entries
+            .iter()
+            .filter(|e| {
+                !e.path.ends_with("vauban.conf") && e.acl_users().iter().any(|u| u == "vb-db")
+            })
+            .collect();
+        assert!(
+            named.iter().all(|e| e.acl_users().len() == SVC_USERS.len()),
+            "vb-db is named only where every service is"
+        );
     }
 
     #[test]

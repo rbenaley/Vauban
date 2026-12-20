@@ -90,6 +90,11 @@ pub async fn terminate_live_session(
         // The SFTP journal is written by the SSH proxy and sealed over
         // the SSH recording channel.
         SessionType::Sftp => state.config.recording.ssh_recording_enabled(),
+        // The SQL journal is written by the SQL proxy; the listener
+        // does not start without it.
+        SessionType::Mysql | SessionType::Postgres => {
+            state.config.recording.database_recording_enabled()
+        }
     };
 
     // The flip and, for an MCP visit, its decision are one transaction:
@@ -103,11 +108,18 @@ pub async fn terminate_live_session(
             Box::pin(async move {
                 let updated: ProxySession = if is_recording {
                     let path_anchor = session.connected_at.unwrap_or(now);
-                    let rec_path = crate::services::recording_hydrator::recording_dir_for_session(
+                    let computed = crate::services::recording_hydrator::recording_dir_for_session(
                         &state.config.recording.storage_path,
                         &session.uuid.to_string(),
                         path_anchor,
                     );
+                    // A SQL connection names its journal when the proxy starts it
+                    // (`DbSessionRecorded`): that location is the one that holds
+                    // the file, and it is kept.
+                    let rec_path = match (&session.recording_path, session.session_type.is_sql()) {
+                        (Some(named), true) => named.clone(),
+                        _ => computed,
+                    };
                     diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(session.id)))
                         .set((
                             proxy_sessions::status.eq("terminated"),
@@ -174,6 +186,13 @@ pub async fn terminate_live_session(
         SessionType::Sftp => {
             if let Some(ref proxy) = state.ssh_proxy {
                 let _ = proxy.close_sftp_session(&session_uuid_str);
+            }
+        }
+        // A SQL connection lives in vauban-proxy-db, inside a tunnel.
+        // The close ends that connection and leaves the tunnel.
+        SessionType::Mysql | SessionType::Postgres => {
+            if let Some(ref proxy) = state.proxy_db {
+                let _ = proxy.close_session(&session_uuid_str);
             }
         }
         // IACS tunnels live exclusively in `vauban-proxy-iacs`.
@@ -444,6 +463,10 @@ pub async fn resend_lost_terminates(state: &AppState) -> usize {
                 .ssh_proxy
                 .as_ref()
                 .is_some_and(|p| p.close_sftp_session(&sid).is_ok()),
+            SessionType::Mysql | SessionType::Postgres => state
+                .proxy_db
+                .as_ref()
+                .is_some_and(|p| p.close_session(&sid).is_ok()),
             SessionType::IacsTunnel => state
                 .proxy_iacs
                 .as_ref()

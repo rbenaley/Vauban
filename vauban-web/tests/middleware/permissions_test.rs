@@ -113,6 +113,8 @@ async fn check_rbac_staff_grants_admin_set_only() {
         ("assets", "connect_iacs"),
         ("assets", "connect_mcp"),
         ("assets", "connect_sftp"),
+        ("assets", "connect_mysql"),
+        ("assets", "connect_postgres"),
         ("sessions", "read"),
         ("sessions", "write"),
         ("sessions", "supervise"),
@@ -164,6 +166,8 @@ async fn check_rbac_user_grants_only_self_serve_set() {
         ("assets", "connect_iacs"),
         ("assets", "connect_mcp"),
         ("assets", "connect_sftp"),
+        ("assets", "connect_mysql"),
+        ("assets", "connect_postgres"),
         ("profile", "read"),
         ("profile", "write"),
         ("sessions", "read"),
@@ -364,6 +368,38 @@ async fn connect_sftp_is_folded_on_the_listener_switch() {
                 .await
                 .assets_connect_sftp
         );
+    }
+}
+
+/// The two SQL permissions are granted by the policy to every role
+/// that connects, each under its own name, and both loaded flags are
+/// false while the SQL listener is off. Turning SFTP on does not turn
+/// them on: each listener has its own switch.
+#[tokio::test]
+#[serial]
+async fn connect_sql_permissions_are_folded_on_the_database_listener_switch() {
+    let off = build_state_from(TestApp::spawn().await).await;
+    let sftp_only = build_state_from(TestApp::spawn_sftp().await).await;
+    let on = build_state_from(TestApp::spawn_database().await).await;
+    for user in [
+        make_user(true, false),
+        make_user(false, true),
+        make_user(false, false),
+    ] {
+        for action in ["connect_mysql", "connect_postgres"] {
+            assert!(
+                check_rbac(&off, &user, "assets", action).await,
+                "the policy grants {action}"
+            );
+        }
+        for state in [&off, &sftp_only] {
+            let perms = PermissionContext::load(state, &user).await;
+            assert!(!perms.assets_connect_mysql && !perms.assets_connect_postgres);
+        }
+        let perms = PermissionContext::load(&on, &user).await;
+        assert!(perms.assets_connect_mysql && perms.assets_connect_postgres);
+        // And the SQL switch does not turn SFTP on.
+        assert!(!perms.assets_connect_sftp);
     }
 }
 
@@ -653,6 +689,8 @@ const TRACKED_PERMS: &[(&str, &str)] = &[
     ("assets", "connect_iacs"),
     ("assets", "connect_mcp"),
     ("assets", "connect_sftp"),
+    ("assets", "connect_mysql"),
+    ("assets", "connect_postgres"),
     ("vault_secrets", "read"),
     ("vault_secrets", "manage"),
 ];
@@ -689,6 +727,11 @@ async fn manual_load(state: &vauban_web::AppState, user: &AuthUser) -> Permissio
         // off in the default test configuration, as it ships.
         assets_connect_sftp: check_rbac(state, user, "assets", "connect_sftp").await
             && state.config.ssh.sftp.enabled,
+        // Folded on `[ssh.database].enabled`, off as it ships.
+        assets_connect_mysql: check_rbac(state, user, "assets", "connect_mysql").await
+            && state.config.ssh.database.enabled,
+        assets_connect_postgres: check_rbac(state, user, "assets", "connect_postgres").await
+            && state.config.ssh.database.enabled,
         vault_secrets_read: check_rbac(state, user, "vault_secrets", "read").await,
         vault_secrets_manage: check_rbac(state, user, "vault_secrets", "manage").await,
     }
@@ -716,6 +759,7 @@ async fn build_state_from(app: &TestApp) -> vauban_web::AppState {
         rdp_proxy: None,
         proxy_iacs: None,
         proxy_mcp: None,
+        proxy_db: None,
         supervisor: None,
         vault_client: None,
         audit_client: None,

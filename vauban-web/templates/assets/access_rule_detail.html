@@ -93,6 +93,11 @@
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Priority</dt>
                     <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ rule.priority }}</dd>
                 </div>
+                {% if rule.grants_sql() %}
+                <div class="sm:col-span-2">
+                    <p class="rounded-md bg-amber-50 dark:bg-amber-900/30 p-3 text-sm text-amber-800 dark:text-amber-200" data-testid="sql-shared-role-notice"><strong>Shared role.</strong> This rule grants a SQL protocol. The members of {{ rule.user_group_name }} share the SQL role of each asset it covers: those connected at the same time can see and stop each other's statements in the database. Each statement stays recorded under the name of the user who sent it.</p>
+                </div>
+                {% endif %}
                 {% if let Some(desc) = rule.description %}
                 <div class="sm:col-span-2">
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Description</dt>

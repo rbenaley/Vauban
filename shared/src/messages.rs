@@ -796,6 +796,402 @@ pub struct SftpMandateAddress {
     pub window_ends_at: i64,
 }
 
+// ---------------------------------------------------------------------------
+// SQL listener (mandates, transports, channels)
+// ---------------------------------------------------------------------------
+
+/// How a SQL asset is reached. A closed set: the same three values for
+/// the web interface, the API, the stored rows and the pipes. Nothing
+/// falls back from one to another, and there is no plain TCP route.
+///
+/// Wire: encoded by position. Append, never insert, never reorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DbRouteMode {
+    /// TCP from the bastion to the engine, then verified TLS.
+    DirectTls,
+    /// Through an SSH gateway asset, then verified TLS to the engine
+    /// inside the channel.
+    SshTls,
+    /// Through an SSH gateway asset to `127.0.0.1` or `::1` of that
+    /// host, without SQL TLS. The gateway is the trust boundary.
+    SshLoopback,
+}
+
+impl DbRouteMode {
+    pub const ALL: [DbRouteMode; 3] = [
+        DbRouteMode::DirectTls,
+        DbRouteMode::SshTls,
+        DbRouteMode::SshLoopback,
+    ];
+
+    /// The value stored in `assets.db_route_mode`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DbRouteMode::DirectTls => "direct_tls",
+            DbRouteMode::SshTls => "ssh_tls",
+            DbRouteMode::SshLoopback => "ssh_loopback",
+        }
+    }
+
+    /// Exact match only. An unknown mode is no mode: the route is
+    /// invalid, it is not read as another one.
+    pub fn parse(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == code)
+    }
+
+    /// True when the route goes through an SSH gateway asset.
+    pub const fn uses_gateway(self) -> bool {
+        !matches!(self, DbRouteMode::DirectTls)
+    }
+
+    /// True when the connection to the engine is under verified TLS.
+    pub const fn uses_sql_tls(self) -> bool {
+        !matches!(self, DbRouteMode::SshLoopback)
+    }
+}
+
+/// Why vauban-access refused to issue a SQL mandate. A closed set: the
+/// web interface maps each value to a message; nothing else leaves
+/// vauban-access.
+///
+/// Wire: encoded by position. Append, never insert, never reorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DbMandateDenial {
+    /// No active access rule grants this engine to this user for this
+    /// asset.
+    NotAllowed,
+    /// The rule requires an approval and none is valid for this engine.
+    ApprovalRequired,
+    /// The asset is not a SQL asset of a served engine.
+    AssetNotSql,
+    /// The route of the asset cannot be used: unknown mode, missing or
+    /// deleted gateway, gateway without a pinned host key, missing TLS
+    /// name.
+    RouteInvalid,
+    /// The request itself is malformed (identifier, address, prefix).
+    BadRequest,
+    /// vauban-access could not decide. Nothing was issued.
+    Internal,
+}
+
+impl DbMandateDenial {
+    pub const ALL: [DbMandateDenial; 6] = [
+        DbMandateDenial::NotAllowed,
+        DbMandateDenial::ApprovalRequired,
+        DbMandateDenial::AssetNotSql,
+        DbMandateDenial::RouteInvalid,
+        DbMandateDenial::BadRequest,
+        DbMandateDenial::Internal,
+    ];
+
+    /// Stable code, for the logs and the audit trail.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DbMandateDenial::NotAllowed => "not_allowed",
+            DbMandateDenial::ApprovalRequired => "approval_required",
+            DbMandateDenial::AssetNotSql => "asset_not_sql",
+            DbMandateDenial::RouteInvalid => "route_invalid",
+            DbMandateDenial::BadRequest => "bad_request",
+            DbMandateDenial::Internal => "internal",
+        }
+    }
+}
+
+/// What vauban-access returns to the proxy for an accepted SQL mandate
+/// secret: one SSH transport is authenticated. It names no destination
+/// and carries no credential; each channel is authorized on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbTransportResolution {
+    /// Public identifier of the mandate.
+    pub mandate_uuid: String,
+    /// Identifier of this transport (the `db_transports` row inserted
+    /// by vauban-access).
+    pub transport_id: String,
+    /// Owner of the mandate.
+    pub user_uuid: String,
+    /// SQL asset the mandate names.
+    pub asset_uuid: String,
+    /// `mysql` or `postgres`.
+    pub protocol: String,
+    /// Unix seconds after which the transport must be closed, if any.
+    /// Fixed when the transport opens: a channel opened later never
+    /// moves it.
+    pub transport_deadline: Option<i64>,
+}
+
+/// The SSH gateway of a routed SQL asset, as the proxy needs it to
+/// open the hop. Carries no clear credential: vault ciphertexts only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbGatewayAccess {
+    /// The SSH asset used as a gateway.
+    pub asset_uuid: String,
+    /// SSH username on the gateway.
+    pub username: String,
+    /// `"password"` or `"ssh_key"`.
+    pub auth_type: String,
+    pub password_ciphertext: Option<String>,
+    pub private_key_ciphertext: Option<String>,
+    pub passphrase_ciphertext: Option<String>,
+    /// Pinned host key of the gateway, OpenSSH format. Never learned
+    /// from what the gateway presents.
+    pub expected_host_key: String,
+}
+
+impl std::fmt::Debug for DbGatewayAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbGatewayAccess")
+            .field("asset_uuid", &self.asset_uuid)
+            .field("username", &self.username)
+            .field("auth_type", &self.auth_type)
+            .field("ciphertexts", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// What vauban-access returns to the proxy for one authorized SQL
+/// channel: everything needed to open one connection to the engine,
+/// and nothing the client chose.
+///
+/// `broker_host` and `broker_port` are where the supervisor connects:
+/// the engine itself on a direct route, the SSH gateway otherwise.
+/// `sql_host` and `sql_port` are the destination as the last hop sees
+/// it. On a direct route the two pairs are equal.
+///
+/// Carries no clear credential: vault ciphertexts only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbChannelResolution {
+    pub mandate_uuid: String,
+    pub transport_id: String,
+    /// Session identifier of this SQL connection (the `proxy_sessions`
+    /// row inserted by vauban-access).
+    pub session_id: String,
+    pub user_uuid: String,
+    pub asset_uuid: String,
+    /// `mysql` or `postgres`.
+    pub protocol: String,
+    pub route_mode: DbRouteMode,
+    /// Revision of the asset's route this authorization was read at.
+    pub route_revision: u32,
+    /// TCP endpoint the supervisor connects to.
+    pub broker_host: String,
+    pub broker_port: u16,
+    /// Destination of the SQL connection, from the last hop.
+    pub sql_host: String,
+    pub sql_port: u16,
+    /// Name the engine's certificate must carry. Absent on
+    /// [`DbRouteMode::SshLoopback`], which has no SQL TLS.
+    pub tls_server_name: Option<String>,
+    /// CA of the asset, PEM. When present it is the only trust root.
+    pub tls_ca_pem: Option<String>,
+    /// SHA-256 of the leaf certificate, an extra condition, never a
+    /// substitute for the chain or the name.
+    pub tls_cert_pin: Option<String>,
+    /// SQL role of the asset. The role a client names is compared with
+    /// it; another one is refused.
+    pub sql_role: String,
+    /// Initial database, when the asset names one.
+    pub sql_database: Option<String>,
+    /// Password of the SQL role, vault ciphertext.
+    pub sql_password_ciphertext: Option<String>,
+    /// The SSH gateway. Present exactly when the route uses one.
+    pub gateway: Option<DbGatewayAccess>,
+    /// One-shot `SessionToken` for the supervisor broker.
+    pub session_token: Vec<u8>,
+    /// Unix seconds after which the connection must be closed, if any.
+    pub session_deadline: Option<i64>,
+}
+
+impl DbChannelResolution {
+    /// True when the fields that depend on the route are present and
+    /// absent as that route requires. A resolution that fails this is
+    /// refused by the proxy: nothing is completed from a default.
+    pub fn is_consistent(&self) -> bool {
+        let gateway_ok = self.gateway.is_some() == self.route_mode.uses_gateway();
+        let tls_ok = if self.route_mode.uses_sql_tls() {
+            self.tls_server_name
+                .as_deref()
+                .is_some_and(|n| !n.is_empty())
+        } else {
+            self.tls_server_name.is_none()
+                && self.tls_ca_pem.is_none()
+                && self.tls_cert_pin.is_none()
+        };
+        let endpoints_ok = match self.route_mode {
+            DbRouteMode::DirectTls => {
+                self.broker_host == self.sql_host && self.broker_port == self.sql_port
+            }
+            DbRouteMode::SshTls => true,
+            DbRouteMode::SshLoopback => self.sql_host == "127.0.0.1" || self.sql_host == "::1",
+        };
+        gateway_ok && tls_ok && endpoints_ok
+    }
+}
+
+impl std::fmt::Debug for DbChannelResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbChannelResolution")
+            .field("mandate_uuid", &self.mandate_uuid)
+            .field("transport_id", &self.transport_id)
+            .field("session_id", &self.session_id)
+            .field("user_uuid", &self.user_uuid)
+            .field("asset_uuid", &self.asset_uuid)
+            .field("protocol", &self.protocol)
+            .field("route_mode", &self.route_mode)
+            .field("route_revision", &self.route_revision)
+            .field("broker_host", &self.broker_host)
+            .field("broker_port", &self.broker_port)
+            .field("sql_host", &self.sql_host)
+            .field("sql_port", &self.sql_port)
+            .field("tls_server_name", &self.tls_server_name)
+            .field("sql_role", &self.sql_role)
+            .field("gateway", &self.gateway)
+            .field("ciphertexts", &"[REDACTED]")
+            .field("session_token", &"[REDACTED]")
+            .field("session_deadline", &self.session_deadline)
+            .finish()
+    }
+}
+
+/// Why a transport of the SQL listener ended, as a closed set.
+///
+/// A transport is one SSH connection of a SQL client. The proxy names
+/// the cause when it reports the closure to vauban-access, which
+/// writes it on the row, and to vauban-web. The text of an error never
+/// chooses the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DbCloseCause {
+    /// The client closed its SSH connection.
+    ClientClosed,
+    /// The transport carried no SQL connection for longer than
+    /// `[ssh.database].transport_idle_minutes`.
+    Idle,
+    /// The deadline fixed when the transport opened has passed.
+    Deadline,
+    /// Its mandate was revoked.
+    MandateRevoked,
+    /// A bound of the listener was reached, or the client asked for
+    /// something the listener does not serve.
+    BoundExceeded,
+    /// The proxy is shutting down.
+    ProxyShutdown,
+    /// The proxy that held it is gone: closed on its behalf.
+    ProxyGone,
+    /// Anything else. Fail closed.
+    Internal,
+}
+
+impl DbCloseCause {
+    pub const ALL: [DbCloseCause; 8] = [
+        DbCloseCause::ClientClosed,
+        DbCloseCause::Idle,
+        DbCloseCause::Deadline,
+        DbCloseCause::MandateRevoked,
+        DbCloseCause::BoundExceeded,
+        DbCloseCause::ProxyShutdown,
+        DbCloseCause::ProxyGone,
+        DbCloseCause::Internal,
+    ];
+
+    /// Stable code, as stored in `db_transports.close_cause`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DbCloseCause::ClientClosed => "client_closed",
+            DbCloseCause::Idle => "idle",
+            DbCloseCause::Deadline => "deadline",
+            DbCloseCause::MandateRevoked => "mandate_revoked",
+            DbCloseCause::BoundExceeded => "bound_exceeded",
+            DbCloseCause::ProxyShutdown => "proxy_shutdown",
+            DbCloseCause::ProxyGone => "proxy_gone",
+            DbCloseCause::Internal => "internal",
+        }
+    }
+}
+
+/// Why a SQL connection ended, as a closed set.
+///
+/// A SQL connection is one channel of a transport, with its own
+/// upstream connection. The proxy names how it ended when it reports
+/// it to vauban-web, which writes the row. The text of an error never
+/// chooses the code.
+///
+/// Wire: encoded by position. Append, never insert, never reorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DbSessionEnd {
+    /// The client closed its connection.
+    ClientClosed,
+    /// The engine closed the connection.
+    EngineClosed,
+    /// The route to the engine was not established: token, credential
+    /// of the gateway, socket, host key, TLS.
+    RouteRefused,
+    /// The engine or its adapter refused the connection: no adapter
+    /// for the protocol, sign-in refused, a request the adapter does
+    /// not serve.
+    EngineRefused,
+    /// The deadline of the connection has passed.
+    Deadline,
+    /// vauban-web asked for it: a supervisor, the policy, the sweep.
+    Terminated,
+    /// The transport that carried it ended.
+    TransportClosed,
+    /// The journal of the connection could not be written.
+    JournalLost,
+    /// Anything else. Fail closed.
+    Internal,
+}
+
+impl DbSessionEnd {
+    pub const ALL: [DbSessionEnd; 9] = [
+        DbSessionEnd::ClientClosed,
+        DbSessionEnd::EngineClosed,
+        DbSessionEnd::RouteRefused,
+        DbSessionEnd::EngineRefused,
+        DbSessionEnd::Deadline,
+        DbSessionEnd::Terminated,
+        DbSessionEnd::TransportClosed,
+        DbSessionEnd::JournalLost,
+        DbSessionEnd::Internal,
+    ];
+
+    /// Stable code, for the row and the logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DbSessionEnd::ClientClosed => "client_closed",
+            DbSessionEnd::EngineClosed => "engine_closed",
+            DbSessionEnd::RouteRefused => "route_refused",
+            DbSessionEnd::EngineRefused => "engine_refused",
+            DbSessionEnd::Deadline => "deadline",
+            DbSessionEnd::Terminated => "terminated",
+            DbSessionEnd::TransportClosed => "transport_closed",
+            DbSessionEnd::JournalLost => "journal_lost",
+            DbSessionEnd::Internal => "internal",
+        }
+    }
+
+    /// True when the connection never served, or stopped serving,
+    /// because something failed: the row is `failed`, not
+    /// `disconnected`.
+    pub const fn is_failure(self) -> bool {
+        matches!(
+            self,
+            DbSessionEnd::RouteRefused
+                | DbSessionEnd::EngineRefused
+                | DbSessionEnd::JournalLost
+                | DbSessionEnd::Internal
+        )
+    }
+}
+
+/// One address the SQL listener answers to. No secret, no hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbMandateAddress {
+    pub mandate_uuid: String,
+    /// Canonical textual form of the address.
+    pub ip: String,
+    /// Unix seconds: end of the opening window.
+    pub window_ends_at: i64,
+}
+
 /// Why the NLA leg of an RDP session failed, as a closed set.
 ///
 /// The proxy classifies a failure into one of these and sends it in
@@ -1046,6 +1442,11 @@ pub enum Service {
     Mailer,
     /// MCP L7 proxy (Streamable HTTP). Discriminant 10 — append only.
     ProxyMcp,
+    /// SQL proxy. Hosts the russh sshd that SQL clients open their
+    /// tunnel on, speaks MySQL and PostgreSQL to them, and reaches the
+    /// database over a socket the supervisor brokers. Discriminant 11
+    /// — append only.
+    ProxyDb,
 }
 
 impl Service {
@@ -1067,6 +1468,7 @@ impl Service {
             Service::ProxyIacs => 8,
             Service::Mailer => 9,
             Service::ProxyMcp => 10,
+            Service::ProxyDb => 11,
         }
     }
 }
@@ -2015,7 +2417,7 @@ pub enum AccessRequest {
     ///   Pre-issue #34 the host-key verify/fetch path used the
     ///   session-token verb, which silently denied admins that did
     ///   not happen to have an explicit access rule for the asset.
-    ///   See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md`
+    ///   See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md`
     ///   §3 for the contract.
     ///
     /// Wire compatibility: appended after `VerifySessionAccess`. New
@@ -2325,6 +2727,105 @@ pub enum AccessRequest {
     /// Caller = proxy_ssh only, at boot. Appended at END.
     ListSftpMandateAddresses,
 
+    // ---- appended for the SQL listener (mandates, transports, channels) ----
+    /// Issue a SQL mandate. Caller = web only.
+    ///
+    /// vauban-access re-reads the user, the asset and its route,
+    /// evaluates the access rule for the engine of the asset by itself,
+    /// and requires a valid approval of that engine when the rule asks
+    /// for one. It receives the SHA3-256 of the secret, never the
+    /// secret. Appended at END.
+    IssueDbMandate {
+        user_uuid: String,
+        asset_uuid: String,
+        secret_hash: [u8; 32],
+        /// First characters of the secret, for the mandate list.
+        secret_prefix: String,
+        /// Address of the HTTPS peer at the step-up.
+        client_ip: String,
+    },
+    /// Resolve the secret a client just presented as its SSH password.
+    /// Caller = the SQL proxy only.
+    ///
+    /// On success vauban-access inserts the transport row. It opens
+    /// nothing and returns no destination. Appended at END.
+    ResolveDbTransport {
+        secret_hash: [u8; 32],
+        /// TCP peer of the SSH connection, canonical form.
+        peer_ip: String,
+    },
+    /// Authorize one channel on an authenticated transport. Caller =
+    /// the SQL proxy only.
+    ///
+    /// Rights, route and quotas are checked again for each channel,
+    /// also after the opening window of the mandate has closed. On
+    /// success vauban-access inserts the `proxy_sessions` row and
+    /// mints a one-shot `SessionToken`. The request names no
+    /// destination: what the client asked for is never used to route.
+    /// Appended at END.
+    AuthorizeDbChannel {
+        transport_id: String,
+    },
+    /// Revoke a mandate. Caller = web only. Appended at END.
+    RevokeDbMandate {
+        mandate_uuid: String,
+        revoked_by_uuid: String,
+        reason: String,
+    },
+    /// Addresses of the mandates whose opening window is running.
+    /// Caller = the SQL proxy only, at boot. Appended at END.
+    ListDbMandateAddresses,
+    /// A transport ended: record its closure. Caller = the SQL proxy
+    /// only. vauban-access is the only writer of `db_transports`; the
+    /// proxy, which sees the connection end, cannot write the row.
+    /// Idempotent: closing a closed transport changes nothing.
+    /// Appended at END.
+    CloseDbTransport {
+        transport_id: String,
+        cause: DbCloseCause,
+    },
+    /// The SQL proxy has just started and holds no transport: every
+    /// transport still open in the table was held by an instance that
+    /// is gone. Close them all, with the cause `ProxyGone`. Caller =
+    /// the SQL proxy only, once, before it says it is ready. There is
+    /// one SQL proxy: what it does not hold, nobody holds. Appended at
+    /// END.
+    CloseOrphanDbTransports,
+    /// Authorize the socket of a cancel request for a SQL connection
+    /// that is live. Caller = the SQL proxy only.
+    ///
+    /// A client cancels a statement on a connection of its own, which
+    /// needs a second socket to the engine. That socket is not a SQL
+    /// connection: no row is inserted and no place of the quota is
+    /// taken. The transport the request came through must be open and
+    /// its rights still granted, as for a channel; `session_id` must
+    /// be a live SQL connection of the same user on the same asset.
+    /// The token signed is for that session. Answered like
+    /// `AuthorizeDbChannel`. Appended at END.
+    AuthorizeDbCancel {
+        transport_id: String,
+        session_id: String,
+    },
+
+    /// Authorize one test of the route of a SQL asset, asked by an
+    /// administrator from the page of the asset. Caller = web only.
+    ///
+    /// The test opens the route as a SQL connection would (gateway,
+    /// verified TLS, sign-in of the role) and closes: no statement is
+    /// run, no session row is inserted, no journal is written. It
+    /// needs no mandate, no transport and no access rule; it needs
+    /// `assets:manage`, recomputed here from the row of the user, as
+    /// for a diagnostic token.
+    ///
+    /// Answered like `AuthorizeDbChannel`, with the identifiers of a
+    /// mandate and of a transport empty. vauban-web relays the answer
+    /// to the SQL proxy, the only service the broker serves a SQL
+    /// destination to: the proxy cannot ask for a test by itself.
+    /// Appended at END.
+    IssueDbProbe {
+        user_uuid: String,
+        asset_uuid: String,
+    },
     /// Mission Seal: settle the step in flight named by `call_digest`.
     /// `outcome` is `committed` (with `result_json`), `not_sent` or
     /// `unknown` (the call left Vauban, result unknown: the mission is
@@ -2558,6 +3059,46 @@ pub enum AccessResponse {
     /// Reply to `ListSftpMandateAddresses`. Carries no hash.
     SftpMandateAddresses {
         entries: Vec<SftpMandateAddress>,
+    },
+
+    // ---- appended for the SQL listener (mandates, transports, channels) ----
+    /// Reply to `IssueDbMandate`: the mandate exists.
+    DbMandateIssued {
+        mandate_uuid: String,
+        /// Unix seconds: end of the opening window.
+        window_ends_at: i64,
+    },
+    /// Reply to `IssueDbMandate`: refused, with a closed code.
+    DbMandateDenied {
+        reason: DbMandateDenial,
+    },
+    /// Reply to `ResolveDbTransport`: accepted.
+    DbTransportResolved(Box<DbTransportResolution>),
+    /// Reply to `ResolveDbTransport`: refused. No field on purpose: the
+    /// proxy cannot tell an unknown secret from an expired mandate.
+    DbTransportRefused,
+    /// Reply to `AuthorizeDbChannel`: accepted.
+    DbChannelAuthorized(Box<DbChannelResolution>),
+    /// Reply to `AuthorizeDbChannel`: refused. No field on purpose.
+    DbChannelRefused,
+    /// Reply to `RevokeDbMandate`. `revoked` is false when the mandate
+    /// was unknown or already revoked.
+    DbMandateRevoked {
+        revoked: bool,
+    },
+    /// Reply to `ListDbMandateAddresses`. Carries no hash.
+    DbMandateAddresses {
+        entries: Vec<DbMandateAddress>,
+    },
+    /// Reply to `CloseDbTransport`. `closed` is false when the
+    /// transport was unknown or already closed. Appended at END.
+    DbTransportClosed {
+        closed: bool,
+    },
+    /// Reply to `CloseOrphanDbTransports`: how many were closed.
+    /// Appended at END.
+    DbOrphanTransportsClosed {
+        closed: u32,
     },
 }
 
@@ -2840,6 +3381,14 @@ pub enum AuditEventType {
     /// An SFTP mandate was revoked. Details carry the mandate id, the
     /// author and the reason.
     SftpMandateRevoked,
+    // ---- appended for the SQL listener (mandates) ----
+    /// A SQL mandate was issued after a TOTP step-up. Details carry the
+    /// asset, the engine, the mandate id and the end of its opening
+    /// window. Never the secret nor its hash.
+    DbMandateIssued,
+    /// A SQL mandate was revoked. Details carry the mandate id and the
+    /// reason.
+    DbMandateRevoked,
     // ---- appended for contestation claims ----
     /// A contestation's claim changed hands without a decision: released
     /// after 24 h (`change: "expired"`) or taken over by an administrator
@@ -2850,7 +3399,7 @@ pub enum AuditEventType {
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 85;
+    pub const COUNT: usize = 87;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -2938,6 +3487,8 @@ impl AuditEventType {
         AuditEventType::RdpAuthFailed,
         AuditEventType::SftpMandateIssued,
         AuditEventType::SftpMandateRevoked,
+        AuditEventType::DbMandateIssued,
+        AuditEventType::DbMandateRevoked,
         AuditEventType::McpContestationClaimChanged,
     ];
 
@@ -2964,7 +3515,9 @@ impl AuditEventType {
             | AuditEventType::CommandExecuted
             | AuditEventType::RdpAuthFailed
             | AuditEventType::SftpMandateIssued
-            | AuditEventType::SftpMandateRevoked => "session",
+            | AuditEventType::SftpMandateRevoked
+            | AuditEventType::DbMandateIssued
+            | AuditEventType::DbMandateRevoked => "session",
             AuditEventType::UserCreated
             | AuditEventType::UserUpdated
             | AuditEventType::UserDeleted
@@ -3386,7 +3939,7 @@ pub enum Message {
         /// (user_uuid, asset_uuid, protocol = "ssh", session_id) before
         /// invoking `AccessGuard::authorize`. Empty vector or any
         /// verification failure MUST collapse to a fail-closed denial.
-        /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+        /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
         session_token: Vec<u8>,
     },
 
@@ -3479,7 +4032,7 @@ pub enum Message {
         /// (user_uuid, asset_uuid, protocol = "rdp", session_id) before
         /// invoking `AccessGuard::authorize`. Empty vector or any
         /// verification failure MUST collapse to a fail-closed denial.
-        /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+        /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
         session_token: Vec<u8>,
         /// NLA authentication mode for the CredSSP leg (fail-closed: in
         /// `KerberosRestrictedAdmin` mode the proxy NEVER falls back to
@@ -4157,7 +4710,7 @@ pub enum Message {
         /// session_id) before performing DNS resolution and `connect()`. An
         /// empty vector or any verification failure MUST collapse to a
         /// fail-closed denial in `handle_tcp_connect_request`. See
-        /// `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+        /// `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
         session_token: Vec<u8>,
     },
 
@@ -4733,6 +5286,115 @@ pub enum Message {
         partial: bool,
         meta_json_relative_path: String,
     },
+
+    // ========== SQL listener (appended at END) ==========
+    /// An address the SQL listener may answer to (Web -> the SQL
+    /// proxy).
+    ///
+    /// Sent when a mandate is issued. The proxy drops the entry by
+    /// itself at `window_ends_at`. Carries no secret and no hash.
+    /// Appended at END.
+    DbMandateAnnounce {
+        mandate_uuid: String,
+        ip: String,
+        window_ends_at: i64,
+    },
+    /// A mandate is revoked (Web -> the SQL proxy): forget its
+    /// address, and close every transport it opened and their SQL
+    /// connections. Appended at END.
+    DbMandateRevoke {
+        mandate_uuid: String,
+    },
+    /// Close one SQL connection (Web -> the SQL proxy), because a
+    /// supervisor terminated it, its duration ran out or the policy
+    /// no longer grants it. The tunnel that carries it stays open.
+    /// Appended at END.
+    DbSessionClose {
+        session_id: String,
+    },
+    /// The SQL proxy says whether it can take connections (the SQL
+    /// proxy -> Web). `true` once its listener is up and the addresses
+    /// of the live mandates were read from vauban-access; `false` when
+    /// it stops taking them. vauban-web issues no SQL mandate while it
+    /// has not read `true`. Appended at END.
+    DbProxyReady {
+        ready: bool,
+    },
+    /// A transport was opened with a mandate (the SQL proxy -> Web):
+    /// the lists of mandates reload. Carries no secret. Appended at
+    /// END.
+    DbTransportOpened {
+        transport_id: String,
+        mandate_uuid: String,
+    },
+    /// A transport ended (the SQL proxy -> Web): the lists reload. The
+    /// row is closed by vauban-access, on `CloseDbTransport`.
+    /// Appended at END.
+    DbTransportClosed {
+        transport_id: String,
+        mandate_uuid: String,
+        cause: DbCloseCause,
+    },
+    /// A SQL connection is established (the SQL proxy -> Web): its
+    /// route is open and its adapter serves it. vauban-web marks the
+    /// row active. Carries no secret. Appended at END.
+    DbSessionOpened {
+        session_id: String,
+        transport_id: String,
+        mandate_uuid: String,
+    },
+    /// A SQL connection ended, or was never established (the SQL
+    /// proxy -> Web). vauban-web closes the row. The byte counts are
+    /// those of the SQL protocol, each way. Appended at END.
+    DbSessionClosed {
+        session_id: String,
+        mandate_uuid: String,
+        end: DbSessionEnd,
+        bytes_to_engine: u64,
+        bytes_to_client: u64,
+    },
+    /// The journal of a SQL connection is sealed (the SQL proxy ->
+    /// Audit). Audit persists the integrity metadata into `meta.json`,
+    /// as for `SftpRecordingEnd`. `protocol` is the engine of the
+    /// connection, `mysql` or `postgres`: it names the format of the
+    /// seal. Appended at END.
+    DbRecordingEnd {
+        session_id: String,
+        protocol: String,
+        blake3_hex: String,
+        total_bytes: u64,
+        total_events: u64,
+        duration_ms: u64,
+        /// True when the journal stopped on a write failure.
+        partial: bool,
+        meta_json_relative_path: String,
+    },
+    /// The journal of a SQL connection was opened (the SQL proxy ->
+    /// Web): where it is, relative to the recordings (`YYYY/MM/<id>`).
+    /// Sent before the connection serves anything, so the row names
+    /// its journal whatever ends the connection and whoever closes
+    /// the row. Appended at END.
+    DbSessionRecorded {
+        session_id: String,
+        recording_dir: String,
+    },
+    /// Test the route of a SQL asset (Web -> the SQL proxy): open it
+    /// as a SQL connection would, sign in, close. `resolution` is the
+    /// answer of vauban-access to `IssueDbProbe`, relayed as it came.
+    /// Appended at END.
+    DbProbe {
+        request_id: u64,
+        resolution: Box<DbChannelResolution>,
+    },
+    /// Outcome of a [`Message::DbProbe`] (the SQL proxy -> Web).
+    /// `code` is absent when the role signed in, and otherwise the
+    /// stable code of what refused (`tls_name_mismatch`,
+    /// `my_engine_refused`, ...): never the text of an engine.
+    /// Appended at END.
+    DbProbeResult {
+        request_id: u64,
+        code: Option<String>,
+    },
     /// One part of a `tool_constraints_json` too large for one message
     /// (Web -> ProxyMcp), sent before the `McpSessionOpen` that names it
     /// under `__vauban_constraints_parts`. The proxy joins the parts,
@@ -4824,6 +5486,8 @@ impl Message {
             | Message::VaultMfaVerifyResponse { request_id, .. }
             | Message::VaultMfaGetSecret { request_id, .. }
             | Message::VaultMfaGetSecretResponse { request_id, .. }
+            | Message::DbProbe { request_id, .. }
+            | Message::DbProbeResult { request_id, .. }
             | Message::SshSessionOpen { request_id, .. }
             | Message::SshSessionOpened { request_id, .. }
             | Message::SshFetchHostKey { request_id, .. }
@@ -4930,8 +5594,9 @@ mod tests {
             Service::ProxyIacs,
             Service::Mailer,
             Service::ProxyMcp,
+            Service::ProxyDb,
         ];
-        assert_eq!(services.len(), 11);
+        assert_eq!(services.len(), 12);
     }
 
     /// Drift pin: the wire discriminants are an immutable contract
@@ -4953,6 +5618,7 @@ mod tests {
         assert_eq!(Service::ProxyIacs.as_token_discriminant(), 8);
         assert_eq!(Service::Mailer.as_token_discriminant(), 9);
         assert_eq!(Service::ProxyMcp.as_token_discriminant(), 10);
+        assert_eq!(Service::ProxyDb.as_token_discriminant(), 11);
     }
 
     /// Pinned variant count -- adding a new Service MUST update this
@@ -4972,10 +5638,11 @@ mod tests {
             Service::ProxyIacs,
             Service::Mailer,
             Service::ProxyMcp,
+            Service::ProxyDb,
         ];
         assert_eq!(
             all.len(),
-            11,
+            12,
             "Service enum has changed -- update topology, mailer whitelist, broker gate, and proxy_*::env_suffix"
         );
     }
@@ -5255,7 +5922,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 85);
+        assert_eq!(AuditEventType::COUNT, 87);
     }
 
     #[test]
@@ -7012,12 +7679,26 @@ mod tests {
     }
 
     #[test]
-    fn test_sftp_audit_events_are_appended_last() {
+    fn test_sftp_audit_events_keep_their_indices() {
+        // Appended last when they were added; later variants follow
+        // them and never move them.
         assert_eq!(serialize(&AuditEventType::SftpMandateIssued), vec![82]);
         assert_eq!(serialize(&AuditEventType::SftpMandateRevoked), vec![83]);
         assert_eq!(AuditEventType::ALL[83], AuditEventType::SftpMandateRevoked);
         assert_eq!(AuditEventType::SftpMandateIssued.category(), "session");
         assert_eq!(AuditEventType::SftpMandateRevoked.category(), "session");
+    }
+
+    #[test]
+    fn test_db_audit_events_are_appended_last() {
+        assert_eq!(serialize(&AuditEventType::DbMandateIssued), vec![84]);
+        assert_eq!(serialize(&AuditEventType::DbMandateRevoked), vec![85]);
+        assert_eq!(
+            AuditEventType::ALL.last(),
+            Some(&AuditEventType::DbMandateRevoked)
+        );
+        assert_eq!(AuditEventType::DbMandateIssued.category(), "session");
+        assert_eq!(AuditEventType::DbMandateRevoked.category(), "session");
     }
 
     // ------------------------------------------------------------------

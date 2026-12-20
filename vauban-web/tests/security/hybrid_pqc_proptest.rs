@@ -1,22 +1,10 @@
-//! Property tests for the hybrid KEM / signature public API.
+//! Property tests for the hybrid KEM public API. The hybrid signature
+//! has its own in `shared/tests/hybrid_sig_proptest.rs`.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use proptest::prelude::*;
-use vauban_web::crypto::{
-    HybridKemSecretKey, HybridSigSecretKey, combine_shared_secrets, constant_time_compare,
-};
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(16))]
-
-    #[test]
-    fn prop_hybrid_sign_verify_roundtrip(msg in prop::collection::vec(any::<u8>(), 0..256)) {
-        let (pk, sk) = HybridSigSecretKey::generate();
-        let sig = sk.sign(&msg);
-        prop_assert!(pk.verify(&msg, &sig).is_ok());
-    }
-}
+use vauban_web::crypto::{HybridKemSecretKey, combine_shared_secrets, constant_time_compare};
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]

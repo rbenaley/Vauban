@@ -64,11 +64,13 @@
                     {% if asset.asset_type == "ssh" %}bg-green-100 dark:bg-green-900/50
                     {% else if asset.asset_type == "rdp" %}bg-blue-100 dark:bg-blue-900/50
                     {% else if asset.asset_type == "mcp" %}bg-orange-100 dark:bg-orange-900/50
+                    {% else if asset.asset_type == "mysql" || asset.asset_type == "postgres" %}bg-red-100 dark:bg-red-900/50
                     {% else %}bg-purple-100 dark:bg-purple-900/50{% endif %}">
                     <span class="text-xs font-bold tracking-tight
                         {% if asset.asset_type == "ssh" %}text-green-600 dark:text-green-400
                         {% else if asset.asset_type == "rdp" %}text-blue-600 dark:text-blue-400
                         {% else if asset.asset_type == "mcp" %}text-orange-600 dark:text-orange-400
+                        {% else if asset.asset_type == "mysql" || asset.asset_type == "postgres" %}text-red-600 dark:text-red-400
                         {% else %}text-purple-600 dark:text-purple-400{% endif %}">
                         {{ asset.badge_label }}
                     </span>
@@ -143,7 +145,7 @@
             <dl class="grid grid-cols-1 gap-x-4 gap-y-6 sm:grid-cols-2 lg:grid-cols-3">
                 <div>
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Hostname</dt>
-                    <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono break-all">{{ asset.hostname }}</dd>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono break-all">{{ asset.endpoint_label }}</dd>
                 </div>
                 <div>
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Port</dt>
@@ -156,6 +158,7 @@
                             {% if asset.asset_type == "ssh" %}bg-green-100 text-green-800 dark:bg-green-900/50 dark:text-green-300
                             {% else if asset.asset_type == "rdp" %}bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300
                             {% else if asset.asset_type == "mcp" %}bg-orange-100 text-orange-800 dark:bg-orange-900/50 dark:text-orange-300
+                            {% else if asset.asset_type == "mysql" || asset.asset_type == "postgres" %}bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-300
                             {% else %}bg-purple-100 text-purple-800 dark:bg-purple-900/50 dark:text-purple-300{% endif %}">
                             {{ asset.type_label }}
                         </span>
@@ -358,6 +361,101 @@
             {% else %}
             <p class="text-sm text-amber-700 dark:text-amber-400">The tunnel identity is not provisioned yet. Check that the MCP leaf is running.</p>
             {% endif %}
+        </div>
+    </div>
+    {% endif %}
+
+    <!-- Route of a SQL asset: how the proxy reaches it and what it
+         trusts on the way. No credential and no anchor value. -->
+    {% if let Some(route) = asset.sql_route %}
+    <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden" data-testid="sql-route">
+        <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-lg font-medium leading-6 text-gray-900 dark:text-white">SQL Route</h3>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                How Vauban reaches this database, and what it checks before it sends the credential.
+            </p>
+        </div>
+        <div class="px-4 py-5 sm:p-6">
+            {% if let Some(problem) = route.problem %}
+            <div class="mb-4 rounded-md bg-red-50 dark:bg-red-900/30 p-3 text-sm text-red-800 dark:text-red-200" role="alert" data-testid="sql-route-problem">
+                This route cannot be used: {{ problem }}. No SQL access is granted until it is corrected.
+            </div>
+            {% endif %}
+            <dl class="grid grid-cols-1 gap-x-4 gap-y-4 sm:grid-cols-2">
+                <div class="sm:col-span-2">
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Route</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ route.mode_label }}</dd>
+                </div>
+                {% if let Some(gateway) = route.gateway %}
+                <div class="sm:col-span-2">
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">SSH gateway</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">
+                        <a href="/assets/manage/{{ gateway.uuid }}" class="text-vauban-600 hover:text-vauban-500 dark:text-vauban-400 break-words">{{ gateway.name }}</a>
+                        <span class="ml-2 font-mono text-gray-500 dark:text-gray-400 break-all">{{ gateway.hostname }}</span>
+                        {% if let Some(problem) = gateway.problem %}
+                        <span class="ml-2 inline-flex items-center rounded-full bg-red-100 px-2 py-0.5 text-xs font-medium text-red-800 dark:bg-red-900/50 dark:text-red-300" data-testid="sql-gateway-problem">not usable</span>
+                        <p class="mt-1 text-sm text-red-700 dark:text-red-300">{{ problem }} No SQL access is granted through it until this is corrected on the gateway asset.</p>
+                        {% else %}
+                        <span class="ml-2 inline-flex items-center rounded-full bg-green-100 px-2 py-0.5 text-xs font-medium text-green-800 dark:bg-green-900/50 dark:text-green-300">host key approved</span>
+                        {% endif %}
+                    </dd>
+                </div>
+                {% else if route.gateway_missing %}
+                <div class="sm:col-span-2">
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">SSH gateway</dt>
+                    <dd class="mt-1 text-sm text-red-700 dark:text-red-300" data-testid="sql-gateway-problem">The gateway asset of this route no longer exists. Edit the asset and choose another one.</dd>
+                </div>
+                {% endif %}
+                {% if let Some(name) = route.tls_server_name %}
+                <div>
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">TLS server name</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono break-all">{{ name }}</dd>
+                </div>
+                <div>
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Certificate trust</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">
+                        {% if route.has_ca_bundle %}CA bundle of this asset{% else %}Public roots of the appliance{% endif %}{% if route.has_cert_pin %}, and a pinned certificate{% endif %}
+                    </dd>
+                </div>
+                {% else %}
+                <div class="sm:col-span-2">
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">SQL TLS</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">None: the SQL leg stays inside the SSH connection to the gateway and ends on its loopback.</dd>
+                </div>
+                {% endif %}
+                <div>
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">SQL role</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono break-all">{{ route.sql_role }}</dd>
+                </div>
+                <div>
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Initial database</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono break-all">{% if let Some(name) = route.database %}{{ name }}{% else %}<span class="font-sans text-gray-500 dark:text-gray-400">Not set</span>{% endif %}</dd>
+                </div>
+                {% if let Some(revision) = route.revision %}
+                <div class="sm:col-span-2">
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Route revision</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ revision }} <span class="text-gray-500 dark:text-gray-400">&mdash; it moves when the address, the gateway or what is trusted changes; SQL access issued before then stops working.</span></dd>
+                </div>
+                {% endif %}
+            </dl>
+            <p class="mt-4 text-xs text-gray-500 dark:text-gray-400">Users of this asset share its SQL role: two of them connected at once can see and cancel each other's queries in the database.</p>
+            {# Test of the route, on the asset as it is saved. An
+               administrator lands here after creating the asset. #}
+            <div class="mt-4 pt-4 border-t border-gray-200 dark:border-gray-700" data-testid="db-route-test">
+                <form hx-post="/assets/manage/{{ asset.uuid }}/test-db-route"
+                      hx-target="#db-test-result"
+                      hx-swap="outerHTML"
+                      hx-disabled-elt="find button"
+                      x-data="csrf">
+                    <input type="hidden" name="csrf_token" x-model="token" />
+                    <button type="submit" data-testid="db-test-button"
+                            class="px-3 py-1.5 text-sm bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 rounded-md transition-colors disabled:opacity-50">
+                        Test connection
+                    </button>
+                    <span class="ml-2 text-xs text-gray-500 dark:text-gray-400">Opens the route and signs in as the role, then closes. No statement is run.</span>
+                </form>
+                <div id="db-test-result"></div>
+            </div>
         </div>
     </div>
     {% endif %}

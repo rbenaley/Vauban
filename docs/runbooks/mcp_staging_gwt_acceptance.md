@@ -43,6 +43,31 @@ stays false.
    asset with the developer tools open (Network). Pass: the response
    that shows the `vbw_` ticket has `Cache-Control: no-store`.
 
+## A2 -- Discover against a server that keeps its SSE stream open
+
+Some MCP servers answer `initialize` with `Content-Type:
+text/event-stream`, `Transfer-Encoding: chunked` and
+`Connection: keep-alive`, and never end the stream. Discover used to
+fail on them with a `Validation error` (`tools/list: ... channel
+closed`): the second request was sent on a connection the first answer
+had left unusable.
+
+1. Register an MCP asset whose server answers `initialize` that way
+   (check with `curl -N -i` and a JSON-RPC `initialize`: the response
+   headers show `text/event-stream` and the command does not return).
+2. Asset page, **Edit**, **Discovered tools**, **Discover tools**.
+3. Pass: the catalogue is recorded and the tools appear as pending.
+4. In the logs of `vauban-proxy-mcp`, expect one line
+   `mcp discover: upstream connection dead; supervisor TcpConnect retry`
+   and, in the supervisor, a second `TcpConnectRequest` for the same
+   session. No `Permission denied` on a `recordings` directory at the
+   start of the proxy.
+5. Open a visit on the same asset (section A) and call `tools/list`
+   twice. Pass: both answer.
+
+Automated counterpart: `rtk cargo test -p vauban-proxy-mcp -- sse
+discover rebroker recording --test-threads=1`.
+
 ## B -- HITL by a second human
 
 1. Put one tool in HITL on the access rule and repeat A.
@@ -65,7 +90,7 @@ stays false.
 ## C -- linked restart, no reqwest
 
 1. Kill `vauban-proxy-mcp`.
-2. Pass: the supervisor restarts the linked group `{web, proxy_ssh, proxy_rdp, proxy_mcp}` and the pipes come back.
+2. Pass: the supervisor restarts the linked group `{web, proxy_ssh, proxy_rdp, proxy_mcp}` (and `proxy_db` when SQL access is enabled) and the pipes come back.
 3. `vauban-proxy-mcp` does not link `reqwest`. `bash vauban-proxy-mcp/scripts/check_mcp_no_lab_escape.sh` is clean.
 4. A `TcpConnect` aimed at the proxy's own listen port is refused.
 

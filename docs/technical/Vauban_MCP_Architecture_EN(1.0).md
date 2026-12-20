@@ -13,6 +13,11 @@
 > cards and live drift, two-phase `tools/call` recording, MCP secrets
 > sealed for their asset), the MCP test pyramid (§13) and the upgrade
 > steps (§14).
+>
+> **1.0 amended 18 December 2026 (crates 0.9.65):** the visit ticket
+> `vbw_` is an opaque random value. It used to be the session token
+> itself, encoded; the token now stays inside the bastion and travels
+> over IPC only. See §1.3 and §3.4.
 
 ---
 
@@ -73,15 +78,15 @@ enforcement point. It:
 | **Hop 2** | The MCP traffic itself: `POST /mcp`, JSON-RPC, authenticated by the visit ticket. |
 | **Hop 3** | The relay from `vauban-proxy-mcp` to the upstream MCP server. |
 | `vbn_` | Long-lived API key of a Vauban user. Used at hop 1 only. |
-| `vbw_` | Visit ticket. Minted at hop 1, presented as `Authorization: Bearer` at hop 2, dies with the visit. |
+| `vbw_` | Visit ticket. Drawn at hop 1, presented as `Authorization: Bearer` at hop 2, dies with the visit. Opaque: `vbw_` and 256 random bits in base64url, 47 characters. It carries no session data and is not the session token. |
 | **PEP / PDP** | `vauban-proxy-mcp` enforces (policy enforcement point); `vauban-access` decides (policy decision point). |
 | **Story / Contract** | What the agent tells the human (Story) and what the agent commits to do (Contract). Only the Contract is authority. |
 
 ### 1.4 Related documents
 
-- [Vauban_Privsep_Architecture_EN(1.4).md](Vauban_Privsep_Architecture_EN(1.4).md) -- processes, pipes, sandbox, brokered TCP
-- [Vauban_Recording_Architecture_EN(1.10).md](Vauban_Recording_Architecture_EN(1.10).md) -- recording FD lease, durability, hydration; the MCP format (`mcp-jsonl-v1`) is described in §8 of this document
-- [Vauban_AccessGuard_Architecture_EN(1.0).md](Vauban_AccessGuard_Architecture_EN(1.0).md) -- the proxy-side RBAC re-check and anti-replay
+- [Vauban_Privsep_Architecture_EN(1.5).md](Vauban_Privsep_Architecture_EN(1.5).md) -- processes, pipes, sandbox, brokered TCP
+- [Vauban_Recording_Architecture_EN(1.11).md](Vauban_Recording_Architecture_EN(1.11).md) -- recording FD lease, durability, hydration; the MCP format (`mcp-jsonl-v1`) is described in §8 of this document
+- [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md) -- the proxy-side RBAC re-check and anti-replay
 - [Vauban_IAM_Architecture_EN(1.2).md](Vauban_IAM_Architecture_EN(1.2).md) -- Casbin, access rules, API keys
 - [Vauban_ACME_TLS_Architecture_EN(1.0).md](Vauban_ACME_TLS_Architecture_EN(1.0).md) -- the single public certificate hop 2 rides on
 - [ADR 009 -- No MCP OAuth for now](../adr/009-mcp-no-oauth-for-now.md)
@@ -106,7 +111,8 @@ enforcement point. It:
 
 Configuration lives in `[services.proxy_mcp]` and `[mcp]`.
 `[mcp].enabled` defaults to **false**: the leaf is opt-in. The linked
-restart group is `{web, proxy_ssh, proxy_rdp, proxy_mcp}`.
+restart group is `{web, proxy_ssh, proxy_rdp, proxy_mcp}`, and
+`proxy_db` with them since crates 0.9.65 when SQL access is enabled.
 
 ### 2.2 Place in the Appliance
 
@@ -211,6 +217,17 @@ Casbin (assets:connect_mcp) -> access rules -> IssueSessionToken
 There is no superuser bypass of access rules on connect.
 
 ### 3.4 The Visit Outlives the TCP Connection
+
+**Ticket and session token are two objects.** `vauban-web` draws the
+ticket from the system random generator and gives it to the agent. It
+sends the leaf the BLAKE3 of the ticket and, in a separate field, the
+session token issued by `vauban-access`. The leaf finds the visit by
+that hash and verifies the token it received over IPC. The session
+token is never sent to the agent: it does not appear in an HTTP
+header, in the agent's configuration or in its logs. A ticket built
+from a session token names no visit
+(`attack_ticket_built_from_the_session_token_is_rejected`,
+`attack_ticket_derived_from_a_token_is_not_accepted`).
 
 The visit (`session_id`, `vbw_`, allow-list, Mission Seal state, HITL
 queue, recording) is not tied to one upstream TCP connection. If the

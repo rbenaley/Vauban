@@ -15,6 +15,11 @@ pub enum SessionKind {
     Mcp,
     /// SFTP connection: `session.sftp.jsonl`, sealed in `meta.json`.
     Sftp,
+    /// SQL connection to a MySQL or MariaDB asset:
+    /// `session.mysql.jsonl`, sealed in `meta.json`.
+    Mysql,
+    /// SQL connection to a PostgreSQL asset: `session.postgres.jsonl`.
+    Postgres,
 }
 
 /// Row selected for hydration (`recording_finalized_at IS NULL`).

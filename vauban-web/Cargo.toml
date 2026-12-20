@@ -11,7 +11,7 @@ license.workspace = true
 
 [dependencies]
 # Shared IPC library
-shared = { workspace = true, features = ["tasks", "session-token", "access-guard", "iacs-protocol", "ssh-keygen", "client-acl", "json-redact", "json-schema", "mcp-mandate", "sftp-mandate"] }
+shared = { workspace = true, features = ["tasks", "session-token", "access-guard", "iacs-protocol", "ssh-keygen", "client-acl", "json-redact", "json-schema", "mcp-mandate", "sftp-mandate", "db-mandate"] }
 
 # Shared Diesel schema
 vauban-db.workspace = true
@@ -44,15 +44,16 @@ zeroize = { version = "1.8", features = ["derive"] }
 # Validation
 validator = { version = "0.20", features = ["derive"] }
 
-# Cryptography (Post-Quantum hybrid: X25519+ML-KEM-768, Ed25519+ML-DSA-65).
+# Cryptography (Post-Quantum hybrid KEM: X25519+ML-KEM-768). The hybrid
+# signature (Ed25519+ML-DSA-65) is in shared::hybrid_sig.
 # ml-kem 0.3 matches russh 0.65 (ml-kem 0.3, kem 0.3). PQC generate/encapsulate use
-# the crates' `getrandom` feature (rand_core 0.10). Dalek 3 (X25519 and Ed25519)
+# the crates' `getrandom` feature (rand_core 0.10). Dalek 3 (X25519)
 # pulls curve25519-dalek ^5, which resolves to >=5.1 (RUSTSEC-2026-0620). Its
 # keygen speaks rand_core 0.10 via workspace getrandom 0.4. The rest of this
 # crate stays on rand 0.8.
 ml-kem = { version = "0.3.2", features = ["zeroize", "getrandom"] }
-ml-dsa = { version = "0.1.1", features = ["zeroize"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
+# Ed25519 key pair of an MCP asset (signed X-Vauban-Identity).
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 getrandom.workspace = true
 sha1 = "0.10"

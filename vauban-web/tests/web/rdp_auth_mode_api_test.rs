@@ -11,7 +11,7 @@
 //! - the fields are refused on an asset that is not RDP.
 
 use crate::common::{TestApp, assertions::*, test_db};
-use crate::fixtures::{create_admin_user, unique_name};
+use crate::fixtures::{create_admin_user, grant_user_access_to_asset, unique_name};
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
@@ -363,14 +363,18 @@ async fn test_manage_list_shows_the_mode_badge_for_rdp_only() {
     };
 
     for (extra, label) in [
-        (json!({}), ">\n                                    NTLM\n"),
+        (json!({}), "NTLM"),
         (
             json!({"rdp_auth_mode": "kerberos", "rdp_domain": REALM}),
-            ">\n                                    Kerberos\n",
+            "Kerberos",
         ),
         (
             json!({"rdp_auth_mode": "kerberos_restricted_admin", "rdp_domain": REALM}),
-            ">\n                                    Kerberos RA\n",
+            "Kerberos RA",
+        ),
+        (
+            json!({"rdp_auth_mode": "kerberos_remote_guard", "rdp_domain": REALM}),
+            "Kerberos RCG",
         ),
     ] {
         let (name, response) = api_create(app, &admin.api_key, &fqdn(), extra).await;
@@ -384,6 +388,38 @@ async fn test_manage_list_shows_the_mode_badge_for_rdp_only() {
             "{name}"
         );
         assert!(body.contains(label), "badge {label:?} missing for {name}");
+
+        let asset = read_asset_by_name(&mut conn, &name)
+            .await
+            .expect("created rdp asset");
+        grant_user_access_to_asset(
+            &mut conn,
+            admin.user.id,
+            asset.id,
+            &unique_name("rdp_badge"),
+            &["rdp"],
+        )
+        .await;
+        let user_page = app
+            .server
+            .get(&format!("/assets?search={name}"))
+            .add_header(COOKIE, format!("access_token={}", admin.token))
+            .await;
+        assert_status(&user_page, 200);
+        let user_body = user_page.text();
+        assert_eq!(
+            user_body.matches("data-rdp-auth-mode-badge").count(),
+            1,
+            "{name} user zone"
+        );
+        assert!(
+            user_body.contains(label),
+            "user-zone badge {label:?} missing for {name}"
+        );
+        assert!(
+            !user_body.contains("SQL &middot;"),
+            "{name} must not carry a SQL badge"
+        );
     }
 
     let ssh_name = unique_name("ssh-badge");

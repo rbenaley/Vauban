@@ -38,12 +38,24 @@ pub struct AssetListItem {
     /// (Modbus, OPC-UA, ...). Empty string for non-IACS rows. Drives
     /// the small grey badge displayed on every IACS row.
     pub iacs_protocol_label: String,
+    /// Shared badges and endpoint line, identical to the admin list.
+    pub identity: crate::services::asset_list_identity::AssetListIdentity,
+    /// Admin list only: the name links to `/assets/manage/{uuid}`.
+    /// Always false in the user zone.
+    pub list_name_is_link: bool,
     /// The SFTP button of this row, pre-resolved by the handler.
     pub sftp: SftpButton,
     /// An SSH asset the user sees only through a rule for `sftp`: no
     /// rule grants the terminal, so the row offers file transfer and no
     /// Connect button.
     pub terminal_hidden: bool,
+    /// A MySQL, MariaDB or PostgreSQL asset: reached with a SQL client
+    /// through a mandate, never with a Connect button.
+    pub is_sql: bool,
+    /// What the row offers for SQL access, pre-resolved by the handler.
+    pub sql: crate::services::db_mandate::SqlButton,
+    /// `MySQL / MariaDB` or `PostgreSQL`; empty for other rows.
+    pub sql_engine_label: &'static str,
 }
 
 /// What the row offers for SFTP access with a native client.
@@ -136,8 +148,16 @@ mod tests {
             require_mfa: false,
             is_iacs: false,
             iacs_protocol_label: String::new(),
+            identity: crate::services::asset_list_identity::AssetListIdentity::plain(
+                "test.example.com",
+                22,
+            ),
+            list_name_is_link: false,
             sftp: Default::default(),
             terminal_hidden: false,
+            is_sql: false,
+            sql: Default::default(),
+            sql_engine_label: "",
         }
     }
 

@@ -50,7 +50,7 @@ This document covers the internal architecture of the RDP session subsystem span
 
 - [Privilege Separation Architecture](Vauban_Privsep_Architecture_EN(1.3).md) — overall system design (pipe topology, Capsicum sandboxing, supervisor)
 - [IAM Architecture](Vauban_IAM_Architecture_EN(1.1).md) — Casbin RBAC, instance-level access rules, JIT approval workflow
-- [AccessGuard Architecture](Vauban_AccessGuard_Architecture_EN(1.0).md) — defense-in-depth RBAC re-check module (`shared::access_guard`) consumed by `vauban-proxy-rdp` on every `RdpSessionOpen` (see §4.1 and §11.5)
+- [AccessGuard Architecture](Vauban_AccessGuard_Architecture_EN(1.1).md) — defense-in-depth RBAC re-check module (`shared::access_guard`) consumed by `vauban-proxy-rdp` on every `RdpSessionOpen` (see §4.1 and §11.5)
 - [Runbook: Debugging the IPC Pipe Topology](../runbooks/ipc_topology_debugging.md) — operational triage for `rbac_recheck_timeouts` and `proxy-rdp <-> access` failures
 
 ---
@@ -216,7 +216,7 @@ flowchart LR
 > proxy. A verdict from `vauban-web` is necessary but not sufficient
 > for the proxy to open the upstream session. Full module
 > documentation:
-> [Vauban_AccessGuard_Architecture_EN(1.0).md](Vauban_AccessGuard_Architecture_EN(1.0).md).
+> [Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md).
 
 ```mermaid
 sequenceDiagram
@@ -1235,7 +1235,7 @@ vs `SshSessionOpened`).
 The full module API, threat model, the RAII pending-map fix that
 prevents resource leaks under timeout / cancellation, the type-system
 invariants, and the 30+ test inventory are documented in
-[Vauban_AccessGuard_Architecture_EN(1.0).md](Vauban_AccessGuard_Architecture_EN(1.0).md).
+[Vauban_AccessGuard_Architecture_EN(1.1).md](Vauban_AccessGuard_Architecture_EN(1.1).md).
 Operational triage of `rbac_recheck_timeouts` and the `proxy-rdp <->
 access` pipe is in
 [docs/runbooks/ipc_topology_debugging.md](../runbooks/ipc_topology_debugging.md).

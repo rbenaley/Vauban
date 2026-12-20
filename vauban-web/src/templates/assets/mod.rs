@@ -35,19 +35,32 @@ pub use group_list::AssetGroupListTemplate;
 mod mcp_color_pins {
     #[test]
     fn mcp_asset_badges_are_orange_and_iacs_stays_purple() {
-        for path in [
+        let identity = include_str!("../../../templates/assets/_list_identity.html");
+        assert!(
+            identity.contains("asset_type == \"mcp\"") && identity.contains("bg-orange-100"),
+            "MCP asset badges must use orange"
+        );
+        assert!(
+            identity.contains("bg-purple-100"),
+            "IACS asset badges stay purple"
+        );
+        for list in [
             include_str!("../../../templates/assets/asset_list.html"),
             include_str!("../../../templates/assets/manage/list.html"),
-            include_str!("../../../templates/assets/manage/detail.html"),
         ] {
             assert!(
-                path.contains("asset_type == \"mcp\"") && path.contains("bg-orange-100"),
-                "MCP asset badges must use orange"
-            );
-            assert!(
-                path.contains("bg-purple-100"),
-                "IACS asset badges stay purple"
+                list.contains("{% include \"assets/_list_identity.html\" %}"),
+                "asset lists must render identity through the shared partial"
             );
         }
+        let detail = include_str!("../../../templates/assets/manage/detail.html");
+        assert!(
+            detail.contains("asset_type == \"mcp\"") && detail.contains("bg-orange-100"),
+            "MCP asset badges must use orange"
+        );
+        assert!(
+            detail.contains("bg-purple-100"),
+            "IACS asset badges stay purple"
+        );
     }
 }

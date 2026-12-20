@@ -237,6 +237,7 @@ pub(crate) fn pin_request_csrf_is_valid(
     )
 }
 
+mod db_mandate;
 mod rdp;
 mod secret_access_rules;
 mod secret_groups;
@@ -251,6 +252,7 @@ pub use asset_groups::*;
 pub use assets::*;
 pub use audit::*;
 pub use dashboard::*;
+pub use db_mandate::*;
 pub use groups::*;
 pub use iacs::*;
 pub use iacs_tunnel::*;
@@ -659,6 +661,13 @@ pub(crate) fn validate_required_credentials(
         | AssetType::IacsIec61850
         | AssetType::IacsTcp
         | AssetType::Mcp => {}
+        // The proxy signs in to the engine with this password; the
+        // developer's client sends none.
+        AssetType::Mysql | AssetType::Postgres => {
+            if is_blank(password) {
+                return Err("Password of the SQL role is required for SQL assets.".to_string());
+            }
+        }
     }
 
     Ok(())
@@ -869,6 +878,18 @@ pub(crate) fn build_connection_config(
             // clear here and sealed for the asset in `mcp_credentials` by
             // `encrypt_connection_config`. Key material and a domain are
             // never kept on an MCP row.
+            if let Some(p) = password.filter(|s| !s.is_empty()) {
+                config.insert(
+                    "password".to_string(),
+                    serde_json::Value::String(p.to_string()),
+                );
+            }
+        }
+        // A SQL asset keeps the password of its role, sealed
+        // downstream like any other. Its route is not here: it lives
+        // in typed columns. Its TLS anchors and its initial database
+        // are added by the caller, which holds the route form.
+        AssetType::Mysql | AssetType::Postgres => {
             if let Some(p) = password.filter(|s| !s.is_empty()) {
                 config.insert(
                     "password".to_string(),
@@ -1204,6 +1225,25 @@ pub(crate) fn compute_updated_connection_config(
             // The upstream secret: option A (blank keeps the stored one).
             // A new value goes in clear and is sealed for the asset by
             // `encrypt_connection_config`.
+            if let Some(p) = password.filter(|s| !s.is_empty()) {
+                obj.insert(
+                    "password".to_string(),
+                    serde_json::Value::String(p.to_string()),
+                );
+            }
+        }
+        AssetType::Mysql | AssetType::Postgres => {
+            // Keys of other protocols must not exist on a SQL row.
+            obj.remove("auth_type");
+            obj.remove("private_key");
+            obj.remove("passphrase");
+            obj.remove("domain");
+            obj.remove("ssh_public_key");
+            obj.remove("ssh_key_source");
+            obj.remove("ssh_pubkey_pushed");
+            obj.remove("rdp_auth_mode");
+
+            // password: option A (blank or absent keeps the stored one).
             if let Some(p) = password.filter(|s| !s.is_empty()) {
                 obj.insert(
                     "password".to_string(),

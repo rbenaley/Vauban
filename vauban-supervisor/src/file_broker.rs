@@ -106,7 +106,7 @@ pub fn caller_may(service_key: &str, op: FileBrokerOp) -> bool {
         FileBrokerOp::RecordingWrite => {
             matches!(
                 service_key,
-                "proxy_ssh" | "proxy_rdp" | "proxy_mcp" | "audit"
+                "proxy_ssh" | "proxy_rdp" | "proxy_mcp" | "proxy_db" | "audit"
             )
         }
         FileBrokerOp::RecordingRead => service_key == "web",
@@ -189,10 +189,12 @@ pub fn is_raw_capture(session_id: &str, relative_path: &str) -> bool {
 /// stay. A session identifier whose entry is gone can be claimed again,
 /// for another service. The directory still says whose it was: an IACS
 /// file is refused where another recorder's media is.
-pub const FOREIGN_TO_IACS: [&str; 4] = [
+pub const FOREIGN_TO_IACS: [&str; 6] = [
     "session.cast",
     "session.mcp.jsonl",
     "session.sftp.jsonl",
+    "session.mysql.jsonl",
+    "session.postgres.jsonl",
     "001.mp4",
 ];
 
@@ -237,6 +239,11 @@ pub fn write_lease(
         ("proxy_mcp", ["session.mcp.jsonl" | "session.cast" | "meta.json"]) => {
             Some(WriteLease::CreateNew)
         }
+        // A SQL connection writes the journal of its engine, created
+        // once and never reopened.
+        ("proxy_db", ["session.mysql.jsonl" | "session.postgres.jsonl"]) => {
+            Some(WriteLease::CreateNew)
+        }
         _ => None,
     }
 }
@@ -248,8 +255,8 @@ pub fn write_lease(
 /// message that made audit ask; `owner` is the service recorded for the
 /// session.
 ///
-/// - `proxy_ssh`, `proxy_rdp`: the seal `meta.json`, and only when that
-///   proxy serves the session.
+/// - `proxy_ssh`, `proxy_rdp`, `proxy_db`: the seal `meta.json`, and
+///   only when that proxy serves the session.
 /// - `proxy_iacs`: the IACS bundle, and only when `proxy_iacs` serves
 ///   the session (vauban-web presents the token when it opens the
 ///   tunnel). The caller must also check [`FOREIGN_TO_IACS`] on
@@ -263,7 +270,7 @@ pub fn audit_lease(
 ) -> Option<WriteLease> {
     let file = session_file(session_id, relative_path)?;
     match (source, file.as_slice()) {
-        ("proxy_ssh" | "proxy_rdp", ["meta.json"]) if owner == Some(source) => {
+        ("proxy_ssh" | "proxy_rdp" | "proxy_db", ["meta.json"]) if owner == Some(source) => {
             Some(WriteLease::CreateNew)
         }
         ("proxy_iacs", file) if owner == Some("proxy_iacs") => match file {
@@ -303,6 +310,88 @@ mod tests {
                 "{other}"
             );
         }
+    }
+
+    /// The journal of a SQL connection: leased to the SQL proxy that
+    /// serves the session, under the name of an engine, and to nobody
+    /// else. Its seal is leased to audit on its behalf.
+    #[test]
+    fn sql_journal_is_leased_to_the_serving_sql_proxy_only() {
+        assert!(caller_may("proxy_db", FileBrokerOp::RecordingWrite));
+        assert!(!caller_may("proxy_db", FileBrokerOp::RecordingRead));
+        for engine in shared::db_mandate::Engine::ALL {
+            let name = engine.journal_file_name();
+            assert!(FOREIGN_TO_IACS.contains(&name), "{name}");
+            let path = format!("2026/12/sess-1/{name}");
+            assert_eq!(
+                write_lease("proxy_db", "sess-1", &path, Some("proxy_db")),
+                Some(WriteLease::CreateNew)
+            );
+            assert_eq!(write_lease("proxy_db", "sess-1", &path, None), None);
+            assert_eq!(
+                write_lease("proxy_db", "sess-1", &path, Some("proxy_ssh")),
+                None
+            );
+            // Another session's directory.
+            assert_eq!(
+                write_lease("proxy_db", "sess-2", &path, Some("proxy_db")),
+                None
+            );
+            for other in [
+                "proxy_ssh",
+                "proxy_rdp",
+                "proxy_mcp",
+                "proxy_iacs",
+                "audit",
+                "web",
+            ] {
+                assert_eq!(
+                    write_lease(other, "sess-1", &path, Some(other)),
+                    None,
+                    "{other}"
+                );
+            }
+        }
+        // The SQL proxy names its journals and nothing else.
+        for file in [
+            "session.cast",
+            "session.sftp.jsonl",
+            "session.mcp.jsonl",
+            "meta.json",
+            "001.mp4",
+            "session.postgres.jsonl.bak",
+            "session.postgresql.jsonl",
+            "sub/session.postgres.jsonl",
+            "",
+        ] {
+            let path = format!("2026/12/sess-1/{file}");
+            assert_eq!(
+                write_lease("proxy_db", "sess-1", &path, Some("proxy_db")),
+                None,
+                "{file:?}"
+            );
+        }
+        // The seal: audit, on behalf of the SQL proxy that serves it.
+        let seal = "2026/12/sess-1/meta.json";
+        assert_eq!(
+            audit_lease("proxy_db", "sess-1", seal, Some("proxy_db")),
+            Some(WriteLease::CreateNew)
+        );
+        assert_eq!(
+            audit_lease("proxy_db", "sess-1", seal, Some("proxy_ssh")),
+            None
+        );
+        assert_eq!(audit_lease("proxy_db", "sess-1", seal, None), None);
+        assert_eq!(
+            audit_lease(
+                "proxy_db",
+                "sess-1",
+                "2026/12/sess-1/session.postgres.jsonl",
+                Some("proxy_db")
+            ),
+            None,
+            "audit never writes the journal itself"
+        );
     }
 
     #[test]

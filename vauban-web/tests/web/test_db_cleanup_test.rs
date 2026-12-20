@@ -87,8 +87,37 @@ async fn cleanup_deletes_groups_and_the_outbox_and_keeps_the_virtual_groups() {
             >= 1
     );
 
+    // A SQL asset behind an SSH gateway, with a mandate and a
+    // transport: the gateway reference must not block the deletion of
+    // the assets, and neither table may keep a row.
+    for statement in [
+        "INSERT INTO assets (name, hostname) VALUES ('noise-gw', 'gw01.contoso.com')",
+        "INSERT INTO assets (name, hostname, port, asset_type, db_route_mode, \
+         ssh_gateway_asset_id, db_tls_server_name, db_route_revision) \
+         SELECT 'noise-pg', 'db01.contoso.com', 5432, 'postgres', 'ssh_tls', id, \
+                'db01.contoso.com', 1 FROM assets WHERE name = 'noise-gw'",
+        "INSERT INTO db_mandates (user_id, asset_id, protocol, route_revision, secret_hash, \
+         secret_prefix, allowed_ip, window_ends_at) \
+         SELECT (SELECT id FROM users LIMIT 1), id, 'postgres', 1, repeat('a', 64), 'vbd_aaaa', \
+                '192.0.2.10', NOW() + interval '15 minutes' FROM assets WHERE name = 'noise-pg'",
+        "INSERT INTO db_transports (mandate_id, user_id, asset_id, protocol, route_revision, \
+         peer_ip) SELECT id, user_id, asset_id, protocol, route_revision, '192.0.2.10' \
+         FROM db_mandates",
+    ] {
+        diesel::sql_query(statement)
+            .execute(&mut conn)
+            .await
+            .expect("insert a SQL asset, its mandate and its transport");
+    }
+    assert_eq!(
+        count(&mut conn, "SELECT count(*) AS n FROM db_transports").await,
+        1
+    );
+
     test_db::cleanup(&mut conn).await;
     for (what, sql) in [
+        ("SQL transports", "SELECT count(*) AS n FROM db_transports"),
+        ("SQL mandates", "SELECT count(*) AS n FROM db_mandates"),
         ("user groups", "SELECT count(*) AS n FROM vauban_groups"),
         ("memberships", "SELECT count(*) AS n FROM user_groups"),
         (

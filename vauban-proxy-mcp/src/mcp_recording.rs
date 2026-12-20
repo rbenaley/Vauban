@@ -416,7 +416,16 @@ impl McpRecording {
     }
 
     pub(crate) fn with_storage(storage_base: PathBuf, lease_tx: Option<RecordingLeaseTx>) -> Self {
-        if let Err(e) = fs::create_dir_all(&storage_base) {
+        // With the lease wired, every file is opened by the supervisor
+        // and handed over as a descriptor: this process opens no path
+        // under the storage root, and must not try to create it. It runs
+        // under its own user, which has no right to, so the attempt only
+        // logged "Permission denied" at every start. The root is then a
+        // name for the logs. Without a lease (lab, tests) files are
+        // opened here and the directory is needed.
+        if lease_tx.is_none()
+            && let Err(e) = fs::create_dir_all(&storage_base)
+        {
             let dir = storage_base.display();
             warn!(
                 dir = %dir,
@@ -1199,6 +1208,55 @@ mod tests {
         let idx = bad.len() - 5;
         bad[idx] ^= 0x01;
         assert!(!cast_mirrors_jsonl(jsonl, &bad).unwrap_or(true));
+    }
+
+    fn absent_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vauban-mcp-rec-{tag}-{stamp}"));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!dir.exists());
+        dir
+    }
+
+    /// With the lease wired, the recorder opens no path and creates no
+    /// directory: files come from the supervisor as descriptors.
+    #[test]
+    fn storage_root_is_not_created_when_the_lease_is_wired() {
+        let dir = absent_dir("lease");
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let rec = McpRecording::with_storage_base_and_lease(dir.clone(), tx);
+        assert!(rec.fd_lease_required());
+        assert!(!dir.exists(), "no mkdir under a lease");
+        // The root is still known, for the logs.
+        assert_eq!(rec.storage_base(), dir.as_path());
+    }
+
+    /// Without a lease (lab, tests) files are opened here: the
+    /// directory is created, as before.
+    #[test]
+    fn storage_root_is_created_without_a_lease() {
+        let dir = absent_dir("local");
+        let rec = McpRecording::with_storage_base(dir.clone());
+        assert!(!rec.fd_lease_required());
+        assert!(dir.is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The constructor is the only place that creates the storage root,
+    /// and it does so behind the lease test.
+    #[test]
+    fn storage_root_creation_is_gated_on_the_lease() {
+        let src = include_str!("mcp_recording.rs");
+        let body = src
+            .split("pub(crate) fn with_storage(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .expect("with_storage body");
+        assert!(body.contains("if lease_tx.is_none()"));
+        assert_eq!(body.matches("create_dir_all").count(), 1);
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@
 
 Related:
 
-- [Privsep Architecture 1.3](../technical/Vauban_Privsep_Architecture_EN(1.3).md) §6.2 / §7.4 / §7.5 / §7.6
+- [Privsep Architecture 1.5](../technical/Vauban_Privsep_Architecture_EN(1.5).md) §6.2 / §7.4 / §7.5 / §7.6
 - Catalogue: `pkg/privsep_fs_layout.list`
 - Apply helper: `pkg/privsep_fs_apply.sh`
 - Lint: `vauban-supervisor/scripts/check_privsep_fs_layout.sh`

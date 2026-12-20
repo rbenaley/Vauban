@@ -61,12 +61,12 @@ pub struct SshSessionOpenRequest {
     /// Expected SSH host key in OpenSSH format (e.g. "ssh-ed25519 AAAA...").
     /// If set, the proxy verifies the server key matches before continuing.
     pub expected_host_key: Option<String>,
-    /// Cryptographic session token (BLAKE3-keyed MAC) issued by
+    /// Signed session token (Ed25519 + ML-DSA-65) issued by
     /// vauban-access, verified by vauban-proxy-ssh BEFORE
     /// `AccessGuard::authorize`. The token binds
     /// `(user_uuid, asset_uuid, "ssh", session_id)` so a compromised
     /// vauban-web cannot piggy-back another user's session here.
-    /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+    /// See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
     pub session_token: Vec<u8>,
 }
 

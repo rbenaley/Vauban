@@ -39,6 +39,10 @@ pub struct ManageAssetItem {
     pub rdp_auth_label: String,
     /// Tint of the badge: Kerberos modes in green, NTLM in amber.
     pub rdp_uses_kerberos: bool,
+    /// Shared badges and endpoint line, identical to the user list.
+    pub identity: crate::services::asset_list_identity::AssetListIdentity,
+    /// The name links to `/assets/manage/{uuid}`.
+    pub list_name_is_link: bool,
 }
 
 #[derive(Template)]

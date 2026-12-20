@@ -30,6 +30,9 @@ pub struct ManageAssetDetail {
     pub uuid: String,
     pub name: String,
     pub hostname: String,
+    /// Same endpoint line as the lists: `{hostname}:{port}`, plus
+    /// ` running on {gateway}` when the SQL route uses a gateway.
+    pub endpoint_label: String,
     pub port: i32,
     pub asset_type: String,
     /// Compact label for the square asset-type tile next to the
@@ -71,6 +74,39 @@ pub struct ManageAssetDetail {
     /// first use. Set for MCP assets only, once the supervisor has
     /// provisioned the leaf identity.
     pub mcp_tunnel_spki: Option<String>,
+    /// Route of a SQL asset, for display. `None` for any other asset.
+    pub sql_route: Option<SqlRouteView>,
+}
+
+/// How the proxy reaches a SQL asset and what it trusts on the way,
+/// as the detail page shows it. No credential and no trust anchor
+/// value: only whether each is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlRouteView {
+    /// The stored mode in words, or the stored token when it is not a
+    /// known mode.
+    pub mode_label: String,
+    /// The gateway of an SSH route.
+    pub gateway: Option<crate::services::db_route::GatewayView>,
+    /// An SSH route whose gateway row is gone.
+    pub gateway_missing: bool,
+    pub tls_server_name: Option<String>,
+    /// A CA bundle is stored for this asset; otherwise the public
+    /// roots of the appliance are used.
+    pub has_ca_bundle: bool,
+    pub has_cert_pin: bool,
+    pub sql_role: String,
+    pub database: Option<String>,
+    pub revision: Option<i32>,
+    /// Why the stored route cannot be used, when it cannot.
+    pub problem: Option<String>,
+}
+
+impl SqlRouteView {
+    /// Whether SQL TLS applies: every route but the loopback one.
+    pub fn uses_tls(&self) -> bool {
+        self.tls_server_name.is_some()
+    }
 }
 
 #[derive(Template)]

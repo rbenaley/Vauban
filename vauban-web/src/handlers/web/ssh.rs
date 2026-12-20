@@ -1101,7 +1101,18 @@ pub async fn fetch_ssh_host_key(
         .remove("ssh_host_key_mismatch")
         .expecting("ssh_host_key", stored_host_key.as_deref())
         .stamped_by(actor_id);
-    match crate::models::asset::patch_connection_config(&mut conn, asset_uuid, &patch).await {
+    // When the key changes, the SQL assets that use this asset as
+    // their gateway are re-versioned in the same transaction.
+    let key_changes = stored_host_key.as_deref() != Some(host_key.as_str());
+    match crate::services::db_route::pin_host_key(
+        &mut conn,
+        asset_uuid,
+        asset.id,
+        &patch,
+        key_changes,
+    )
+    .await
+    {
         Ok(1) => {}
         Ok(_) => {
             tracing::warn!(

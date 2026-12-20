@@ -277,6 +277,10 @@ pub(crate) async fn run_once(
             SessionType::IacsTunnel => shared::access_guard::PROTOCOL_IACS_TUNNEL,
             SessionType::Mcp => "mcp",
             SessionType::Sftp => shared::access_guard::PROTOCOL_SFTP,
+            // Each engine under its own protocol: the rule of the
+            // other one does not keep the connection open.
+            SessionType::Mysql => shared::db_mandate::PROTOCOL_MYSQL,
+            SessionType::Postgres => shared::db_mandate::PROTOCOL_POSTGRES,
         };
 
         match access
