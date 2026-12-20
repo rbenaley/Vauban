@@ -48,6 +48,11 @@ fn sample_item() -> ManageAssetItem {
         group_name: Some("Production".to_string()),
         rdp_auth_label: String::new(),
         rdp_uses_kerberos: false,
+        identity: vauban_web::services::asset_list_identity::AssetListIdentity::plain(
+            "db.example.com",
+            22,
+        ),
+        list_name_is_link: true,
     }
 }
 
@@ -56,6 +61,7 @@ fn sample_detail() -> ManageAssetDetail {
         uuid: Uuid::new_v4().to_string(),
         name: "Production DB".to_string(),
         hostname: "db.example.com".to_string(),
+        endpoint_label: "db.example.com:22".to_string(),
         port: 22,
         asset_type: "ssh".to_string(),
         badge_label: "SSH".to_string(),
@@ -75,6 +81,7 @@ fn sample_detail() -> ManageAssetDetail {
         rdp_server_cert_fingerprint: None,
         rdp_server_cert_mismatch: false,
         mcp_tunnel_spki: None,
+        sql_route: None,
     }
 }
 

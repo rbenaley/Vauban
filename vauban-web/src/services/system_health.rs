@@ -62,6 +62,52 @@ pub struct PoolHealth {
 /// v1.0). Supervisor latency is shared across processes only by
 /// channel: each vauban-web has its own tracker with the latency
 /// observed FROM ITS POV, which is exactly what we want to display.
+/// What the SQL listener can do now, as vauban-web knows it.
+///
+/// Three states, because three different things are true: the
+/// listener is switched off; it is switched on and its proxy has not
+/// said it is ready (starting, restarting, or gone); it is ready. A
+/// process that is alive is not a service that takes connections:
+/// only "ready" lets a SQL access be issued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SqlListenerState {
+    /// `[ssh.database].enabled = false`.
+    #[default]
+    Disabled,
+    /// Enabled, and the proxy has not said it is ready: no SQL access
+    /// is issued.
+    NotReady,
+    /// The proxy said it is ready and its pipe is up.
+    Ready,
+}
+
+impl SqlListenerState {
+    /// From the switch and from what the proxy last said.
+    pub fn of(enabled: bool, proxy_ready: bool) -> Self {
+        match (enabled, proxy_ready) {
+            (false, _) => Self::Disabled,
+            (true, false) => Self::NotReady,
+            (true, true) => Self::Ready,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "off",
+            Self::NotReady => "not ready",
+            Self::Ready => "ready",
+        }
+    }
+
+    pub fn is_ready(self) -> bool {
+        self == Self::Ready
+    }
+
+    pub fn is_disabled(self) -> bool {
+        self == Self::Disabled
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemHealth {
     /// HTTP requests served in the last 60 s (full window).
@@ -86,6 +132,9 @@ pub struct SystemHealth {
     pub iacs_ack_dropped: u64,
     /// IACS max ack wait (ms) in the proxy's current 60 s window.
     pub iacs_ack_wait_ms_max: u64,
+    /// State of the SQL listener. Read when the snapshot is handed
+    /// out, not when it was computed: it is never older than the call.
+    pub sql_listener: SqlListenerState,
     /// Wall-clock at which the snapshot was computed; the dashboard
     /// uses this for "last updated" labels.
     pub computed_at: chrono::DateTime<chrono::Utc>,
@@ -107,6 +156,7 @@ impl SystemHealth {
             iacs_ack_timeouts: 0,
             iacs_ack_dropped: 0,
             iacs_ack_wait_ms_max: 0,
+            sql_listener: SqlListenerState::Disabled,
             computed_at: chrono::Utc::now(),
         }
     }
@@ -361,6 +411,9 @@ pub struct SystemHealthCache {
     broker_latency: Arc<BrokerLatencyTracker>,
     http_rate: Arc<HttpRateTracker>,
     iacs_recording: Option<IacsRecordingTelemetry>,
+    /// `[ssh.database].enabled`, and the client of the SQL proxy when
+    /// there is one.
+    sql_listener: (bool, Option<Arc<crate::ipc::ProxyDbClient>>),
     cached: Mutex<Option<(Instant, SystemHealth)>>,
 }
 
@@ -376,8 +429,26 @@ impl SystemHealthCache {
             broker_latency,
             http_rate,
             iacs_recording,
+            sql_listener: (false, None),
             cached: Mutex::new(None),
         }
+    }
+
+    /// Tell the cache about the SQL listener: its switch, and the
+    /// client of its proxy when there is one.
+    pub fn with_sql_listener(
+        mut self,
+        enabled: bool,
+        proxy: Option<Arc<crate::ipc::ProxyDbClient>>,
+    ) -> Self {
+        self.sql_listener = (enabled, proxy);
+        self
+    }
+
+    /// The state of the SQL listener at this instant.
+    pub fn sql_listener_state(&self) -> SqlListenerState {
+        let (enabled, proxy) = &self.sql_listener;
+        SqlListenerState::of(*enabled, crate::ipc::proxy_db::is_available(proxy.as_ref()))
     }
 
     /// Return a cached or freshly computed snapshot.
@@ -388,13 +459,18 @@ impl SystemHealthCache {
     /// would require three pool checkouts, which is more expensive
     /// than the queries themselves on a small pool.
     pub async fn snapshot(&self) -> SystemHealth {
-        if let Some(snap) = self.cached_fresh() {
+        // The counters may be a few seconds old. The state of the SQL
+        // listener is not cached: it is read at each call, so that a
+        // proxy that went away is not shown ready from a stale copy.
+        if let Some(mut snap) = self.cached_fresh() {
+            snap.sql_listener = self.sql_listener_state();
             return snap;
         }
-        let fresh = self.compute().await;
+        let mut fresh = self.compute().await;
         if let Ok(mut g) = self.cached.lock() {
             *g = Some((Instant::now(), fresh.clone()));
         }
+        fresh.sql_listener = self.sql_listener_state();
         fresh
     }
 
@@ -490,6 +566,7 @@ impl SystemHealthCache {
             iacs_ack_timeouts,
             iacs_ack_dropped,
             iacs_ack_wait_ms_max,
+            sql_listener: SqlListenerState::Disabled,
             computed_at: chrono::Utc::now(),
         }
     }
@@ -512,6 +589,25 @@ pub async fn record_http_request(
 
 #[cfg(test)]
 mod tests {
+    /// Three states, and only one lets a SQL access be issued. A
+    /// proxy that says it is ready behind a listener that is switched
+    /// off does not make the listener ready.
+    #[test]
+    fn sql_listener_state_follows_the_switch_and_the_proxy() {
+        use super::SqlListenerState as S;
+        assert_eq!(S::of(false, false), S::Disabled);
+        assert_eq!(S::of(false, true), S::Disabled);
+        assert_eq!(S::of(true, false), S::NotReady);
+        assert_eq!(S::of(true, true), S::Ready);
+        assert_eq!(S::default(), S::Disabled);
+        assert!(S::Ready.is_ready() && !S::NotReady.is_ready() && !S::Disabled.is_ready());
+        assert!(S::Disabled.is_disabled() && !S::NotReady.is_disabled());
+        assert_eq!(
+            [S::Disabled.label(), S::NotReady.label(), S::Ready.label()],
+            ["off", "not ready", "ready"]
+        );
+    }
+
     use super::*;
 
     #[test]

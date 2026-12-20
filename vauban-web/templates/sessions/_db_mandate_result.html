@@ -1,0 +1,86 @@
+{#- Fragment returned by the issuance route into #db-mandate-result.
+    Shows the secret ONCE. The secret is text content of one element;
+    it appears in no attribute and in no script. -#}
+<div x-data x-init="$store.dbModal.issued = true" class="space-y-4">
+    <div class="rounded-md bg-amber-50 dark:bg-amber-900/30 p-3 text-sm text-amber-800 dark:text-amber-200">
+        This secret is shown once. Copy it now: it cannot be displayed again.
+    </div>
+
+    <h4 class="text-sm font-semibold text-gray-900 dark:text-white">1. SSH tunnel of your SQL client</h4>
+    <dl class="grid grid-cols-1 gap-x-4 gap-y-3 sm:grid-cols-3 text-sm">
+        <dt class="font-medium text-gray-500 dark:text-gray-400">SSH host</dt>
+        <dd class="sm:col-span-2 font-mono text-gray-900 dark:text-white break-all">{{ host }}</dd>
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">SSH port</dt>
+        <dd class="sm:col-span-2 font-mono text-gray-900 dark:text-white">{{ port }}</dd>
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">SSH user name</dt>
+        <dd class="sm:col-span-2 font-mono text-gray-900 dark:text-white">{{ username }}</dd>
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">SSH password</dt>
+        <dd class="sm:col-span-2">
+            <code x-ref="secret" class="block rounded bg-gray-100 dark:bg-gray-900 px-2 py-1 font-mono text-xs text-gray-900 dark:text-white break-all select-all">{{ secret }}</code>
+            <button type="button"
+                    @click="navigator.clipboard.writeText($refs.secret.textContent.trim())"
+                    class="mt-2 inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-2.5 py-1.5 text-xs font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
+                Copy the password
+            </button>
+        </dd>
+
+        {% if let Some(fingerprint) = host_key_fingerprint %}
+        <dt class="font-medium text-gray-500 dark:text-gray-400">Server key</dt>
+        <dd class="sm:col-span-2 font-mono text-xs text-gray-900 dark:text-white break-all">{{ fingerprint }}</dd>
+        {% endif %}
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">Open the tunnel before</dt>
+        <dd class="sm:col-span-2 text-gray-900 dark:text-white">{{ window_ends_at|local_seconds(tz) }}</dd>
+    </dl>
+
+    <h4 class="text-sm font-semibold text-gray-900 dark:text-white">2. Database, through the tunnel</h4>
+    <dl class="grid grid-cols-1 gap-x-4 gap-y-3 sm:grid-cols-3 text-sm">
+        <dt class="font-medium text-gray-500 dark:text-gray-400">Engine</dt>
+        <dd class="sm:col-span-2 text-gray-900 dark:text-white">{{ engine_label }}</dd>
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">SQL host</dt>
+        <dd class="sm:col-span-2 font-mono text-gray-900 dark:text-white">127.0.0.1</dd>
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">SQL port</dt>
+        <dd class="sm:col-span-2 font-mono text-gray-900 dark:text-white">{{ sql_port }}</dd>
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">SQL user</dt>
+        <dd class="sm:col-span-2 font-mono text-gray-900 dark:text-white break-all">{% if let Some(role) = sql_role %}{{ role }}{% else %}<span class="font-sans text-gray-500 dark:text-gray-400">any: Vauban signs in with the role of the asset</span>{% endif %}</dd>
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">SQL password</dt>
+        <dd class="sm:col-span-2 text-gray-900 dark:text-white">Leave it empty</dd>
+
+        {% if let Some(name) = database %}
+        <dt class="font-medium text-gray-500 dark:text-gray-400">Database</dt>
+        <dd class="sm:col-span-2 font-mono text-gray-900 dark:text-white break-all">{{ name }}</dd>
+        {% endif %}
+
+        <dt class="font-medium text-gray-500 dark:text-gray-400">SSL / TLS</dt>
+        <dd class="sm:col-span-2 text-gray-900 dark:text-white">Disabled in the client</dd>
+    </dl>
+
+    <div class="rounded-md bg-gray-50 dark:bg-gray-900/50 p-3 text-xs text-gray-600 dark:text-gray-300 space-y-1">
+        <p>DBeaver, DataGrip: fill the SSH tab with part 1 and the main tab with part 2.</p>
+        <p>Command line: <code class="font-mono break-all">ssh -N -L {{ sql_port }}:127.0.0.1:{{ sql_port }} -p {{ port }} {{ username }}@{{ host }}</code>, then point your SQL client at part 2.</p>
+        <p>SSL is disabled in the client because the SSH tunnel already protects this leg. Vauban opens the connection to the database itself, with TLS or through its SSH gateway, and signs in with the credential of the asset: your client never holds it.</p>
+        <p><strong>Three limits.</strong> The password opens a tunnel from this computer only, until the time above, and at most
+           {{ max_transports }} tunnel{% if max_transports != 1 %}s{% endif %} at once. A tunnel already open continues after that time, and is closed after
+           {{ idle_minutes }} minute{% if idle_minutes != 1 %}s{% endif %} without a SQL connection. Each SQL connection is checked again when it opens and ends
+           within the session duration of your access rule.</p>
+        {% if host_key_fingerprint.is_some() %}
+        <p>At the first connection your client shows the key of the SSH server: it must match the one above.</p>
+        {% endif %}
+        <p><strong>Shared role.</strong> Users of this asset share its SQL role: someone else connected to it at the same time can see your running statements and stop them, and you can see and stop theirs. Every statement is recorded under the name of the user who sent it.</p>
+        <p>You can revoke this access at any time from <a href="/accounts/db-mandates" class="underline">SQL access</a>.</p>
+    </div>
+
+    <div class="flex justify-end">
+        <button type="button" @click="$store.dbModal.close()"
+                class="inline-flex justify-center rounded-md bg-sky-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-sky-500">
+            Done
+        </button>
+    </div>
+</div>

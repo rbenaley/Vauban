@@ -247,6 +247,26 @@ pub struct AssetEdit {
     /// How many items "Approve all" covers (`mcp_discover::approvable_count`).
     /// The button is hidden at zero.
     pub mcp_approve_all_count: usize,
+    /// Route of a SQL asset, `None` for every other type.
+    pub sql_route: Option<SqlRouteEdit>,
+}
+
+/// The stored route of a SQL asset, as the edit form shows it. The
+/// form sends it back whole: what it shows unchanged is kept.
+#[derive(Debug, Clone, Default)]
+pub struct SqlRouteEdit {
+    /// `direct_tls`, `ssh_tls` or `ssh_loopback`; empty when the stored
+    /// columns are not a route and one must be chosen again.
+    pub mode: String,
+    /// UUID of the gateway asset, empty on a direct route.
+    pub gateway_uuid: String,
+    pub tls_server_name: String,
+    /// Private CA, PEM. A certificate is public: it is shown.
+    pub tls_ca_pem: String,
+    pub tls_cert_pin: String,
+    pub database: String,
+    /// Revision of the route, shown read-only.
+    pub revision: i32,
 }
 
 #[derive(Template)]
@@ -269,6 +289,8 @@ pub struct AssetEditTemplate {
     /// next to the Remote Credential Guard mode. The forms cannot change
     /// it: it is a bastion-wide setting the RDP proxy applies.
     pub remote_guard_outbound_identity_allowed: bool,
+    /// SSH assets a SQL asset may use as its gateway, `(uuid, name)`.
+    pub sql_gateways: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -307,6 +329,7 @@ mod tests {
             mcp_instructions: None,
             mcp_approve_all_digest: String::new(),
             mcp_approve_all_count: 0,
+            sql_route: None,
         }
     }
 
@@ -365,6 +388,7 @@ mod tests {
             iacs_asset_types: AssetType::iacs_select_options(),
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         };
         assert_eq!(template.title, "Edit Asset");
         assert_eq!(template.asset.name, "Production Server");
@@ -388,6 +412,7 @@ mod tests {
             iacs_asset_types: AssetType::iacs_select_options(),
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         }
         .render()
         .unwrap();
@@ -422,6 +447,7 @@ mod tests {
                 iacs_asset_types: AssetType::iacs_select_options(),
                 ntlm_denied: false,
                 remote_guard_outbound_identity_allowed: false,
+                sql_gateways: Vec::new(),
             }
             .render()
             .unwrap();
@@ -444,6 +470,7 @@ mod tests {
             iacs_asset_types: AssetType::iacs_select_options(),
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         }
         .render()
         .unwrap()
@@ -519,6 +546,7 @@ mod tests {
                 iacs_asset_types: AssetType::iacs_select_options(),
                 ntlm_denied: false,
                 remote_guard_outbound_identity_allowed: false,
+                sql_gateways: Vec::new(),
             }
             .render()
             .unwrap();
@@ -553,6 +581,7 @@ mod tests {
             iacs_asset_types: AssetType::iacs_select_options(),
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         };
 
         assert!(template.user.is_some());
@@ -579,6 +608,7 @@ mod tests {
             iacs_asset_types: AssetType::iacs_select_options(),
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         };
 
         let result = template.render();
@@ -714,6 +744,7 @@ mod tests {
             iacs_asset_types: AssetType::iacs_select_options(),
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         }
         .render()
         .unwrap();
@@ -799,6 +830,7 @@ mod tests {
             iacs_asset_types: AssetType::iacs_select_options(),
             ntlm_denied: false,
             remote_guard_outbound_identity_allowed: false,
+            sql_gateways: Vec::new(),
         }
         .render()
         .unwrap()

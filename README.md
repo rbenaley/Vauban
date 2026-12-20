@@ -16,7 +16,7 @@
 
 **A fortified bastion for privileged access management, built in Rust.**
 
-Vauban is an open-source security bastion, developed in Rust, designed to protect and control access to critical infrastructure across enterprise, industrial, and defense environments. Its architecture leverages proven, cutting-edge technologies: privilege separation inspired by OpenSSH and Capsicum sandboxing, a confinement mechanism developed with funding from DARPA (U.S. Department of Defense). The solution includes multi-factor authentication (MFA), role-based access control (RBAC), full session recording, sealed SMTP notifications, and real-time monitoring of SSH, RDP, IACS (industrial tunnel), and MCP connections. Free and sovereignty-friendly, Vauban meets the traceability and audit requirements of sensitive environments while offering an open-source alternative to proprietary solutions.
+Vauban is an open-source security bastion, developed in Rust, designed to protect and control access to critical infrastructure across enterprise, industrial, and defense environments. Its architecture leverages proven, cutting-edge technologies: privilege separation inspired by OpenSSH and Capsicum sandboxing, a confinement mechanism developed with funding from DARPA (U.S. Department of Defense). The solution includes multi-factor authentication (MFA), role-based access control (RBAC), full session recording, sealed SMTP notifications, and real-time monitoring of SSH, RDP, IACS (industrial tunnel), MCP, and SQL (MySQL, MariaDB, PostgreSQL) connections. Free and sovereignty-friendly, Vauban meets the traceability and audit requirements of sensitive environments while offering an open-source alternative to proprietary solutions.
 
 ## Project Structure
 
@@ -33,7 +33,9 @@ vauban-proxy-ssh/     # SSH protocol proxy (russh): web terminal and SFTP listen
 vauban-proxy-rdp/     # RDP protocol proxy (IronRDP, H.264 encoding)
 vauban-proxy-iacs/    # Industrial Automation and Control Systems (IACS) protocols proxy
 vauban-proxy-mcp/     # Model Context Protocol (MCP) protocol proxy
-vauban-db/            # Shared Diesel schema, migrations, table relationships
+vauban-mcp/           # MCP stdio shim run on the agent's side (a client binary, not supervised)
+vauban-proxy-db/      # SQL proxy for native clients (MySQL, MariaDB, PostgreSQL)
+vauban-db/            # Vauban's own database: Diesel schema, migrations (a library, not the SQL proxy)
 shared/               # IPC protocol, message types, common utilities
 config/               # TOML configuration files
 docs/                 # Technical architecture documentation
@@ -46,9 +48,16 @@ docs/                 # Technical architecture documentation
   machine-to-machine `/api/v1/*` access
 - **RBAC Integration**: Role-based access control via IPC (Casbin), composed with
   role invariants and per-session access checks
-- **Asset Management**: SSH, RDP, and IACS assets with admin/user URL zones
+- **Asset Management**: SSH, RDP, IACS, MCP, MySQL / MariaDB and PostgreSQL
+  assets with admin/user URL zones
 - **Session Management**: Track, record, and monitor proxy sessions (SSH asciicast,
-  RDP fMP4, IACS PCAP bundles, SFTP request journals)
+  RDP fMP4, IACS PCAP bundles, SFTP request journals, SQL statement journals)
+- **SQL for Native Clients**: DBeaver, DataGrip, `psql`, `mysql` or `mariadb`
+  reach a MySQL, MariaDB or PostgreSQL asset through an SSH tunnel to Vauban,
+  opened with a short-lived secret displayed once after a TOTP code. Vauban signs
+  in to the database with the vault credential, over verified TLS or through an
+  SSH gateway, and journals every statement with its values masked and the
+  outcome of each transaction
 - **SFTP for Native Clients**: FileZilla, WinSCP, or OpenSSH `sftp` reach an SSH
   asset through Vauban with a one-time mandate issued after a TOTP code; no asset
   credential leaves the bastion, and every request is journaled with a BLAKE3
@@ -93,19 +102,26 @@ Detailed technical architecture documents are available in [`docs/technical/`](d
 
 | Document | Description |
 |----------|-------------|
-| [Privilege Separation Architecture](docs/technical/Vauban_Privsep_Architecture_EN(1.4).md) | Process model, IPC protocol, Capsicum sandboxing, supervisor design, inherited listeners (IACS, SFTP) |
+| [Privilege Separation Architecture](docs/technical/Vauban_Privsep_Architecture_EN(1.5).md) | Process model, IPC protocol, Capsicum sandboxing, supervisor design, inherited listeners (IACS, SFTP, SQL) |
 | [Vault Architecture](docs/technical/Vauban_Vault_Architecture_EN(1.2).md) | Cryptographic design, key management, threat model, Vault Secrets (org secrets manager, M2M API, asset provenance) |
 | [RDP Session Architecture](docs/technical/Vauban_RDP_Architecture_EN(1.0).md) | H.264 encoding, WebCodecs decoding, dynamic resolution, input pipeline |
+| [RDP Kerberos Authentication Modes](docs/technical/Vauban_RDP_Kerberos_Modes_EN(1.0).md) | Three Kerberos NLA modes (`kerberos`, `kerberos_restricted_admin`, `kerberos_remote_guard`): what each sends to the target, session network identity, and how to choose |
 | [OpenH264 AVX2 Optimizations](docs/technical/Vauban_OpenH264_AVX2_Optimizations_EN(1.1).md) | AVX2 build flag and custom assembly for SAD and intra prediction, with measured encoder gains |
 | [ACME TLS Certificate Architecture](docs/technical/Vauban_ACME_TLS_Architecture_EN(1.0).md) | Automatic certificate renewal, TLS-ALPN-01, zero-downtime rotation |
-| [Session Recording Architecture](docs/technical/Vauban_Recording_Architecture_EN(1.10).md) | RDP segmented fMP4 + SSH asciicast v2 + SFTP request journal (`sftp-jsonl-v1`) + IACS PCAP bundle (`pcap-bundle`) with synthetic L3/L4 (Wireshark-compatible); IACS gzip+BLAKE3 in audit; input redaction, DASH/asciinema playback, ZIP download |
-| [IAM Architecture](docs/technical/Vauban_IAM_Architecture_EN(1.2).md) | Three-layer authorization (Casbin / `PermissionContext`, role invariants, session access), Argon2id auth service, JIT approval audit & separation of duties, `sftp` protocol and SFTP mandates |
+| [Session Recording Architecture](docs/technical/Vauban_Recording_Architecture_EN(1.11).md) | RDP segmented fMP4 + SSH asciicast v2 + SFTP request journal (`sftp-jsonl-v1`) + SQL statement journals (`postgres-jsonl-v1`, `mysql-jsonl-v1`) + IACS PCAP bundle (`pcap-bundle`) with synthetic L3/L4 (Wireshark-compatible); IACS gzip+BLAKE3 in audit; input redaction, DASH/asciinema playback, ZIP download |
+| [IAM Architecture](docs/technical/Vauban_IAM_Architecture_EN(1.2).md) | Three-layer authorization (Casbin / `PermissionContext`, role invariants, session access), Argon2id auth service, JIT approval audit & separation of duties, `sftp` protocol and SFTP mandates, `mysql` / `postgres` protocols and SQL mandates |
 | [LDAPS Auth Architecture](docs/technical/Vauban_LDAPS_Auth_Architecture_EN(1.1).md) | Directory-backed login, LDAPS bind via vauban-auth, JIT provisioning, User Group aggregation (`resolve` / `static` / `match` mapping file), anti-downgrade |
-| [AccessGuard Architecture](docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md) | Shared `shared::access_guard` defense-in-depth RBAC re-check gate (fail-closed, 10s timeout, RAII pending-map) |
-| [IACS Proxy Architecture](docs/technical/Vauban_IACS_Proxy_Architecture_EN(1.1).md) | EWS-facing russh sshd, per-asset target resolution, Capsicum-aware FD passing (listener + Ed25519 host key), anti-SSRF supervisor broker, BLAKE3 session-token gate, boot Snapshot resync |
+| [AccessGuard Architecture](docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md) | Shared `shared::access_guard` defense-in-depth RBAC re-check gate (fail-closed, 10s timeout, RAII pending-map); signed session token (Ed25519 + ML-DSA-65, issued by `vauban-access` alone) |
+| [IACS Proxy Architecture](docs/technical/Vauban_IACS_Proxy_Architecture_EN(1.1).md) | EWS-facing russh sshd, per-asset target resolution, Capsicum-aware FD passing (listener + Ed25519 host key), anti-SSRF supervisor broker, signed session-token gate, boot Snapshot resync |
 | [IACS Inspect Capture](docs/technical/Vauban_IACS_Inspect_Capture_EN(1.1).md) | Admin-only inline PCAP analyzer for IACS recordings: industrial-protocol-aware dissectors (Modbus/TCP, IEC-104, OPC-UA, PROFINET, passthrough), bounded TCP reassembly, tree<->hex bidirectional highlight, server-rendered HTMX + Tailwind, no inline JavaScript |
 | [MCP Architecture](docs/technical/Vauban_MCP_Architecture_EN(1.0).md) | Fourth asset type: `vauban-proxy-mcp` L7 JSON-RPC PEP (POST `/mcp`), frozen allow-list, Mission Seal CheckStep, JSONL recording, supervisor-brokered upstream TCP |
-| [SFTP Architecture](docs/technical/Vauban_SFTP_Architecture_EN(1.0).md) | SFTP for native clients (FileZilla, WinSCP, OpenSSH): SSH listener in `vauban-proxy-ssh` limited to the `sftp` subsystem, one-time mandate issued after TOTP, `sftp` access-rule protocol, supervisor-brokered second hop, per-request journal with BLAKE3 content hashes |
+| [SFTP Architecture](docs/technical/Vauban_SFTP_Architecture_EN(1.1).md) | SFTP for native clients (FileZilla, WinSCP, OpenSSH): SSH listener in `vauban-proxy-ssh` limited to the `sftp` subsystem, one-time mandate issued after TOTP, `sftp` access-rule protocol, supervisor-brokered second hop, per-request journal with BLAKE3 content hashes |
+| [SQL Access Architecture](docs/technical/Vauban_DB_Architecture_EN(1.0).md) | SQL for native clients: SSH listener in `vauban-proxy-db` limited to `direct-tcpip`, mandate issued after TOTP, `mysql` and `postgres` access-rule protocols, three routes to the engine (direct TLS, SSH gateway with TLS, SSH gateway loopback), one protocol adapter per engine, per-connection statement journal with masking, stable codes and limits |
+
+User guides are in [`docs/user/`](docs/user/): [SQL access](docs/user/Vauban_DB_User_Guide_EN.md),
+[SFTP](docs/user/Vauban_SFTP_User_Guide_EN.md), [MCP](docs/user/Vauban_MCP_User_Guide_EN.md)
+and [capacity planning](docs/user/Vauban_Capacity_Planning_EN.md). Operator
+procedures are in [`docs/runbooks/`](docs/runbooks/).
 
 ## Security Model
 
@@ -156,9 +172,14 @@ just run
 
 The supervisor reads `config/default.toml`, forks child processes, sets up IPC
 pipes, drops privileges, and enters the watchdog loop. By default that is
-**7** always-on services (web, auth, access, vault, audit, proxy-ssh,
-proxy-rdp). Optionally **+1** when `[mailer].enabled`, and **+1** when
-`[industrial].enabled` (IACS proxy) -- up to **9** children.
+**7** always-on services (`vauban-web`, `vauban-auth`, `vauban-access`,
+`vauban-vault`, `vauban-audit`, `vauban-proxy-ssh`, `vauban-proxy-rdp`).
+Four more are started only when their section is enabled: `vauban-mailer`
+(`[mailer]`), `vauban-proxy-iacs` (`[industrial]`), `vauban-proxy-mcp`
+(`[mcp]`) and `vauban-proxy-db` (`[ssh.database]`) -- up to 11 children
+under `vauban-supervisor`. The other directories of the workspace
+(`shared`, `vauban-db`, `vauban-web-evidence`) are libraries, and
+`vauban-mcp` is a client binary the supervisor does not start.
 
 ## Configuration
 

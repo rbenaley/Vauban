@@ -73,6 +73,8 @@ impl SessionListItem {
             "iacs_tunnel" => "IACS",
             "mcp" => "MCP",
             "sftp" => "SFTP",
+            "mysql" => "MYSQL",
+            "postgres" => "PGSQL",
             _ => &self.session_type,
         }
     }

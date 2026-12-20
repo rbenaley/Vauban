@@ -41,7 +41,10 @@ use shared::ipc::{IpcChannel, poll_readable, send_fd, socketpair_for_fd_passing}
 use shared::messages::{ControlMessage, Message, SensitiveString, Service, ServiceStats};
 use shared::pipe_store::{EXIT_CODE_RESPAWN, PipeKind, PipeStore, ServicePipes, linked_closure};
 use shared::session_token::replay_cache::ReplayCache;
-use shared::session_token::{SESSION_TOKEN_KEY_ENV, SessionToken, TokenKey, Verifier};
+use shared::session_token::{
+    SESSION_TOKEN_ISSUER_KEY_ENV, SESSION_TOKEN_VERIFYING_KEY_ENV, SessionToken, TokenIssuerKey,
+    TokenKeyError, TokenVerifyingKey, Verifier,
+};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::net::ToSocketAddrs;
@@ -131,21 +134,36 @@ pub enum PubkeysOutputFormat {
 /// and needs to communicate with the watchdog loop without shared references.
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Process-global cryptographic session-token MAC key.
+/// The session-token key pair, drawn once at start.
 ///
+/// The supervisor keeps both halves in memory for its whole life:
+/// - the issuer key, to hand it to `vauban-access` at each start of
+///   that child, and to no other child;
+/// - the verifying key, to hand it to each protocol proxy, and to
+///   verify itself the token of a `TcpConnectRequest` before it
+///   resolves or connects.
+///
+/// The pair is new at each start of the bastion and is never written
+/// anywhere. A restart of `vauban-access` alone gives it the same
+/// key: tokens it signs are still accepted by proxies that stayed up.
+struct SessionTokenKeys {
+    issuer: TokenIssuerKey,
+    verifying: TokenVerifyingKey,
+}
+
+impl SessionTokenKeys {
+    fn generate() -> Result<Self, TokenKeyError> {
+        let issuer = TokenIssuerKey::generate()?;
+        let verifying = issuer.verifying_key();
+        Ok(Self { issuer, verifying })
+    }
+}
+
 /// Initialized exactly once in [`run_supervisor`] before any child is
-/// spawned. Used by:
-/// - The respawn paths to disseminate the base64 form via
-///   [`SESSION_TOKEN_KEY_ENV`] to access/proxy_ssh/proxy_rdp restarts.
-/// - [`handle_tcp_connect_request`] to verify the token presented by
-///   vauban-web before performing DNS+connect.
-///
-/// Stored as a `OnceLock` rather than a parameter so the value does not
-/// have to be threaded through every spawn/respawn/watchdog callsite,
-/// each of which is called from many places. The supervisor owns the
-/// only `TokenKey` instance in the whole bastion at the time of
-/// generation; children get only the base64 transport.
-static SESSION_TOKEN_KEY: OnceLock<TokenKey> = OnceLock::new();
+/// spawned. A `OnceLock` rather than a parameter, so the pair does not
+/// have to be threaded through every spawn, respawn and watchdog call
+/// site.
+static SESSION_TOKEN_KEYS: OnceLock<SessionTokenKeys> = OnceLock::new();
 
 /// Process-global anti-replay cache for verified session tokens.
 ///
@@ -211,6 +229,8 @@ const LINKED_RESTART_GROUPS: &[&[&str]] = &[
     // Web and RDP proxy share IPC pipes
     &["web", "proxy_rdp"],
     &["web", "proxy_mcp"],
+    // Web and the SQL proxy share IPC pipes
+    &["web", "proxy_db"],
 ];
 
 /// Transitive linked-restart set for `service_key` (empty = not linked).
@@ -232,6 +252,7 @@ fn service_key_to_service(key: &str) -> Option<Service> {
         "proxy_rdp" => Some(Service::ProxyRdp),
         "proxy_iacs" => Some(Service::ProxyIacs),
         "proxy_mcp" => Some(Service::ProxyMcp),
+        "proxy_db" => Some(Service::ProxyDb),
         "mailer" => Some(Service::Mailer),
         _ => None,
     }
@@ -249,6 +270,7 @@ fn service_to_env_suffix(service: Service) -> &'static str {
         Service::ProxyRdp => "PROXY_RDP",
         Service::ProxyIacs => "PROXY_IACS",
         Service::ProxyMcp => "PROXY_MCP",
+        Service::ProxyDb => "PROXY_DB",
         Service::Mailer => "MAILER",
         Service::Supervisor => "SUPERVISOR",
     }
@@ -367,6 +389,31 @@ const TOPOLOGY: &[PipeTopology] = &[
     },
     PipeTopology {
         from: Service::ProxyMcp,
+        to: Service::Audit,
+        kind: PipeKind::Control,
+    },
+    // SQL proxy connections. Web tells it which address a mandate was
+    // issued to and when one is revoked; the proxy asks vauban-access
+    // for each transport and each SQL connection, the vault for the
+    // credentials it signs in with, and reports to the audit log. No
+    // SQL byte travels on any of these pipes.
+    PipeTopology {
+        from: Service::Web,
+        to: Service::ProxyDb,
+        kind: PipeKind::Control,
+    },
+    PipeTopology {
+        from: Service::ProxyDb,
+        to: Service::Access,
+        kind: PipeKind::Control,
+    },
+    PipeTopology {
+        from: Service::ProxyDb,
+        to: Service::Vault,
+        kind: PipeKind::Control,
+    },
+    PipeTopology {
+        from: Service::ProxyDb,
         to: Service::Audit,
         kind: PipeKind::Control,
     },
@@ -496,38 +543,47 @@ fn main() -> ExitCode {
     }
 }
 
-/// Service keys whose binaries need the cryptographic session-token
-/// MAC key disseminated via [`SESSION_TOKEN_KEY_ENV`]:
+/// The one service that signs session tokens. It receives the issuer
+/// key in [`SESSION_TOKEN_ISSUER_KEY_ENV`], and no other service does.
+fn service_signs_session_tokens(service_key: &str) -> bool {
+    service_key == "access"
+}
+
+/// The services that verify session tokens before they open anything.
+/// Each receives the verifying key in
+/// [`SESSION_TOKEN_VERIFYING_KEY_ENV`], which signs nothing: a
+/// compromised proxy cannot make a token. A new proxy is one name
+/// more in this list.
 ///
-/// - `access`: mints session tokens.
-/// - `proxy_ssh`, `proxy_rdp`, `proxy_iacs`: verify session tokens
-///   before invoking `AccessGuard` and before sending
-///   `TcpConnectRequest` to the supervisor.
-///
-/// vauban-web is intentionally excluded: it is a transport for opaque
-/// token bytes only; giving it the key would let a compromised web
-/// forge tokens.
-fn service_needs_session_token_key(service_key: &str) -> bool {
+/// `vauban-web` is in neither list: it carries token bytes.
+fn service_verifies_session_tokens(service_key: &str) -> bool {
     matches!(
         service_key,
-        "access" | "proxy_ssh" | "proxy_rdp" | "proxy_iacs" | "proxy_mcp"
+        "proxy_ssh" | "proxy_rdp" | "proxy_iacs" | "proxy_mcp" | "proxy_db"
     )
 }
 
-/// Build the per-service environment variable list, including the
-/// session-token MAC key for the services that need it.
+/// Build the per-service environment variable list, with the
+/// session-token key the service is entitled to, if any.
 ///
-/// SECURITY: the returned vector contains the base64-encoded secret
-/// for one ENV slot only when the service is on the allowlist. The
-/// vector is consumed by `spawn_child` and dropped at the end of the
-/// fork; the supervisor never adds the variable to its own
-/// environment.
+/// SECURITY: the issuer key goes into the vector of the one service
+/// that signs. The vector is consumed by `spawn_child` and dropped at
+/// the end of the fork; the supervisor never adds either variable to
+/// its own environment.
 fn service_env_with_token(config: &SupervisorConfig, service_key: &str) -> Vec<(String, String)> {
     let mut env = config.service_env_vars(service_key);
-    if service_needs_session_token_key(service_key)
-        && let Some(key) = SESSION_TOKEN_KEY.get()
-    {
-        env.push((SESSION_TOKEN_KEY_ENV.to_string(), key.to_base64()));
+    if let Some(keys) = SESSION_TOKEN_KEYS.get() {
+        if service_signs_session_tokens(service_key) {
+            env.push((
+                SESSION_TOKEN_ISSUER_KEY_ENV.to_string(),
+                keys.issuer.to_base64(),
+            ));
+        } else if service_verifies_session_tokens(service_key) {
+            env.push((
+                SESSION_TOKEN_VERIFYING_KEY_ENV.to_string(),
+                keys.verifying.to_base64(),
+            ));
+        }
     }
     // vauban-web shows the fingerprint of the SFTP host key next to a
     // mandate. It is public; it is computed here because only the
@@ -540,7 +596,214 @@ fn service_env_with_token(config: &SupervisorConfig, service_key: &str) -> Vec<(
             runtime.fingerprint.clone(),
         ));
     }
+    // The same for the host key of the SQL listener.
+    if service_key == "web"
+        && let Some(runtime) = DB_LISTENER.get()
+    {
+        env.push((
+            shared::db_mandate::env::HOST_KEY_FINGERPRINT.to_string(),
+            runtime.fingerprint.clone(),
+        ));
+    }
     env
+}
+
+/// What the supervisor prepared for the SQL listener, once, at boot.
+struct DbListenerRuntime {
+    /// The bound, non-blocking listening socket.
+    listener_fd: RawFd,
+    /// Read-only descriptor on the host key file.
+    host_key_fd: RawFd,
+    /// SHA-256 fingerprint of the host key.
+    fingerprint: String,
+    /// `[ssh.database].ca_cert_file`, empty when none is configured.
+    ca_cert_file: String,
+}
+
+/// Set once in `run_supervisor` when `[ssh.database].enabled`. Absent
+/// otherwise: no descriptor is handed out.
+static DB_LISTENER: OnceLock<DbListenerRuntime> = OnceLock::new();
+
+/// What the broker must never connect `proxy_db` to. Set with
+/// [`DB_LISTENER`], kept apart so the guard can be exercised alone.
+static DB_BROKER_GUARD: OnceLock<DbBrokerGuard> = OnceLock::new();
+
+/// The descriptor on the operator CA bundle handed to the last
+/// `proxy_db` that was started. It is opened again for each start, so
+/// that a rotated file is read; the previous one is closed here.
+static DB_CA_BUNDLE_FD: Mutex<Option<RawFd>> = Mutex::new(None);
+
+/// Guards of the TCP broker for `Service::ProxyDb`.
+///
+/// The SQL proxy asks the broker for the socket to a SQL server, or to
+/// the SSH gateway in front of it. Two things are refused whatever the
+/// asset row says:
+///
+/// - the SQL listener itself: the bastion would connect to its own
+///   sshd with a token it signed;
+/// - an address of the bastion (loopback, unspecified, link-local),
+///   unless `allow_loopback_targets` is set, which is for development
+///   and admits the loopback only. A `ssh_loopback` route does not need
+///   it: the broker connects to the gateway, and the loopback is the
+///   gateway's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DbBrokerGuard {
+    listener: SftpListenerGuard,
+    allow_loopback_targets: bool,
+}
+
+/// True when the broker must refuse to connect a `ProxyDb` target to
+/// `(ip, port)`. Without a guard the SQL listener is not enabled and
+/// nothing is served: everything is refused.
+fn db_target_refused(guard: Option<&DbBrokerGuard>, ip: std::net::IpAddr, port: u16) -> bool {
+    let Some(guard) = guard else {
+        return true;
+    };
+    let ip = ip.to_canonical();
+    if guard.listener.refuses(ip, port) {
+        return true;
+    }
+    let localish = ip.is_loopback() || ip.is_unspecified() || mcp_ip_is_link_local(ip);
+    localish && !(guard.allow_loopback_targets && ip.is_loopback())
+}
+
+/// The guard of the running supervisor, when the SQL listener is
+/// enabled.
+fn db_broker_guard() -> Option<&'static DbBrokerGuard> {
+    DB_BROKER_GUARD.get()
+}
+
+/// Descriptors of the SQL listener, for `proxy_db` and no one else:
+/// the listening socket, the host key and, when one is configured, the
+/// operator CA bundle.
+///
+/// The host key descriptor is rewound before every hand-off, as for
+/// SFTP. The CA bundle is opened again each time: the file may have
+/// been rotated since the previous start. When it is configured and
+/// cannot be opened, no descriptor is exported; the proxy, which is
+/// told a bundle is expected, then refuses to start rather than fall
+/// back on the public roots.
+fn push_db_inheritable_fds(service_key: &str, fds: &mut Vec<(&str, i32)>) {
+    if service_key != "proxy_db" {
+        return;
+    }
+    let Some(runtime) = DB_LISTENER.get() else {
+        return;
+    };
+    if let Err(e) = shared::sshd_host_key::rewind_host_key_fd(runtime.host_key_fd) {
+        warn!(
+            error = %e,
+            host_key_fd = runtime.host_key_fd,
+            "Failed to rewind SQL listener host key FD before execv (proxy_db may fail to parse it)"
+        );
+    }
+    fds.push((shared::db_mandate::env::LISTENER_FD, runtime.listener_fd));
+    fds.push((shared::db_mandate::env::HOST_KEY_FD, runtime.host_key_fd));
+
+    let mut held = DB_CA_BUNDLE_FD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(previous) = held.take() {
+        // SAFETY: the descriptor was opened by this function and is
+        // owned by the supervisor; the child that inherited it has its
+        // own copy.
+        unsafe { libc::close(previous) };
+    }
+    if runtime.ca_cert_file.is_empty() {
+        return;
+    }
+    match std::fs::File::open(&runtime.ca_cert_file) {
+        Ok(file) => {
+            let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
+            *held = Some(fd);
+            fds.push((shared::db_mandate::env::CA_BUNDLE_FD, fd));
+        }
+        Err(e) => {
+            error!(
+                ca_cert_file = %runtime.ca_cert_file,
+                error = %e,
+                "ssh.database.ca_cert_file cannot be opened; proxy_db will refuse to start \
+                 rather than trust the public roots alone"
+            );
+        }
+    }
+}
+
+/// Bind the SQL listener and prepare its host key.
+///
+/// Called before any child is spawned and before privileges are
+/// dropped. Every failure stops the boot: an enabled listener that
+/// cannot be served is a configuration error, not a degraded mode.
+fn prepare_db_listener(
+    cfg: &crate::config::DatabaseListenerConfig,
+) -> Result<(DbListenerRuntime, DbBrokerGuard)> {
+    let db_addr = cfg.bind_socket_addr()?;
+    let socket = std::net::TcpListener::bind(db_addr).with_context(|| {
+        format!("Failed to bind SQL listening socket on {db_addr} (ssh.database.bind_addr)")
+    })?;
+    // Before fork: the proxy cannot do it after `cap_enter`.
+    socket.set_nonblocking(true).with_context(|| {
+        format!("Failed to set O_NONBLOCK on SQL listener at {db_addr} before fork")
+    })?;
+
+    let key_path = std::path::PathBuf::from(&cfg.host_key_path);
+    let key_owned_fd =
+        shared::sshd_host_key::prepare_host_key_fd(&key_path).with_context(|| {
+            format!(
+                "Failed to prepare SQL listener host key at {} (ssh.database.host_key_path)",
+                key_path.display()
+            )
+        })?;
+    let fingerprint = {
+        let key =
+            shared::sshd_host_key::load_or_generate_host_key(&key_path).with_context(|| {
+                format!(
+                    "Failed to read SQL listener host key at {}",
+                    key_path.display()
+                )
+            })?;
+        shared::sshd_host_key::host_key_fingerprint(&key)
+    };
+    // A configured bundle that cannot be read stops the boot: it is
+    // the operator's statement of what the SQL servers are trusted by.
+    if !cfg.ca_cert_file.is_empty() {
+        std::fs::File::open(&cfg.ca_cert_file).with_context(|| {
+            format!(
+                "Failed to open the CA bundle {} (ssh.database.ca_cert_file)",
+                cfg.ca_cert_file
+            )
+        })?;
+    }
+
+    // Best effort: a host name that does not resolve at boot leaves the
+    // guard with the bind address alone.
+    let advertised: Vec<std::net::IpAddr> = (cfg.advertised_host.as_str(), 0u16)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .unwrap_or_else(|e| {
+            warn!(
+                advertised_host = %cfg.advertised_host,
+                error = %e,
+                "ssh.database.advertised_host does not resolve at boot; \
+                 the broker guard covers the bind address only"
+            );
+            Vec::new()
+        });
+
+    let listener_fd = socket.as_raw_fd();
+    // The child inherits the descriptor across execv.
+    std::mem::forget(socket);
+    let host_key_fd = std::os::fd::IntoRawFd::into_raw_fd(key_owned_fd);
+    Ok((
+        DbListenerRuntime {
+            listener_fd,
+            host_key_fd,
+            fingerprint,
+            ca_cert_file: cfg.ca_cert_file.clone(),
+        },
+        DbBrokerGuard {
+            listener: SftpListenerGuard::new(db_addr, &advertised),
+            allow_loopback_targets: cfg.allow_loopback_targets,
+        },
+    ))
 }
 
 /// What the supervisor prepared for the SFTP listener, once, at boot.
@@ -780,20 +1043,22 @@ fn run_supervisor() -> Result<()> {
     // Setup signal handlers
     setup_signal_handlers()?;
 
-    // Generate the cryptographic session-token MAC key.
+    // Draw the session-token key pair.
     //
-    // SECURITY: this key signs every session-open authorization. It is
-    // generated once at supervisor boot, kept in an in-memory
-    // SecretBox (zeroized on drop), disseminated to vauban-access and
-    // the protocol proxies via VAUBAN_SESSION_TOKEN_KEY (set per child
-    // env, never set on the supervisor's own environment), and used
-    // by the supervisor itself to verify TcpConnectRequest tokens
-    // before DNS+connect. See
-    // `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
-    SESSION_TOKEN_KEY
-        .set(TokenKey::generate())
-        .map_err(|_| anyhow::anyhow!("session-token MAC key already initialized"))?;
-    info!("Generated session-token MAC key (32 bytes, BLAKE3-keyed)");
+    // SECURITY: the issuer key signs every session-open authorization.
+    // The pair is drawn once at start and kept in memory only. The
+    // issuer key goes to vauban-access alone; each protocol proxy
+    // gets the verifying key, with which nothing can be signed; the
+    // supervisor verifies with it before it resolves or connects.
+    // Neither is ever set in the supervisor's own environment. See
+    // `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
+    SESSION_TOKEN_KEYS
+        .set(
+            SessionTokenKeys::generate()
+                .map_err(|e| anyhow::anyhow!("session-token key pair: {e}"))?,
+        )
+        .map_err(|_| anyhow::anyhow!("session-token key pair already initialized"))?;
+    info!("Generated session-token key pair (Ed25519 + ML-DSA-65)");
     // Touch the replay cache so the first verification path is hot.
     let _ = session_token_replay_cache();
 
@@ -817,6 +1082,9 @@ fn run_supervisor() -> Result<()> {
         // the leaf exits 1 at boot ("recording FD lease required") and
         // the later heartbeat failure linked-restarts web.
         Service::ProxyMcp,
+        // Brokered TCP to the SQL server or to its SSH gateway, and
+        // the lease of the journal of each SQL connection.
+        Service::ProxyDb,
         Service::Audit,
         Service::Web,
         // vauban-auth receives a brokered TCP socket for the LDAPS bind path:
@@ -993,6 +1261,27 @@ fn run_supervisor() -> Result<()> {
         info!("ssh.sftp.enabled = false, skipping SFTP listener pre-bind and host key pre-load");
     }
 
+    // SQL listener of vauban-proxy-db (`[ssh.database]`), the same
+    // hand-off. Nothing is bound, no key is created and the proxy is
+    // not started when the listener is disabled.
+    if config.ssh.database.enabled {
+        let (db_runtime, db_guard) = prepare_db_listener(&config.ssh.database)?;
+        info!(
+            database_bind_addr = %config.ssh.database.bind_addr,
+            database_host_key_fingerprint = %db_runtime.fingerprint,
+            "Pre-bound SQL listening socket (non-blocking) and pre-loaded its host key; \
+             the descriptors are inherited by vauban-proxy-db only"
+        );
+        if DB_LISTENER.set(db_runtime).is_err() || DB_BROKER_GUARD.set(db_guard).is_err() {
+            anyhow::bail!("SQL listener prepared twice");
+        }
+    } else {
+        info!(
+            "ssh.database.enabled = false, skipping SQL listener pre-bind, host key pre-load \
+             and proxy_db spawn"
+        );
+    }
+
     // Auto-provision the audit WORM signing key on first boot (idempotent), so
     // every environment gets a signed tamper-evident log without a manual step.
     // MUST run before the startup loop: `audit` is the first service spawned and
@@ -1018,6 +1307,10 @@ fn run_supervisor() -> Result<()> {
         }
         if service_key == "mailer" && !config.mailer.enabled {
             info!("Skipping mailer spawn: mailer.enabled = false");
+            continue;
+        }
+        if service_key == "proxy_db" && !config.ssh.database.enabled {
+            info!("Skipping proxy_db spawn: ssh.database.enabled = false");
             continue;
         }
 
@@ -1078,6 +1371,7 @@ fn run_supervisor() -> Result<()> {
         // Both are exposed only to vauban-proxy-iacs.
         let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
         push_sftp_inheritable_fds(service_key, &mut inheritable_fds);
+        push_db_inheritable_fds(service_key, &mut inheritable_fds);
         if service_key == "proxy_iacs" {
             if let Some(fd) = iacs_listener_fd {
                 inheritable_fds.push(("VAUBAN_IACS_LISTENER_FD", fd));
@@ -2453,6 +2747,7 @@ fn respawn_service(
             | "proxy_rdp"
             | "proxy_iacs"
             | "proxy_mcp"
+            | "proxy_db"
             | "audit"
             | "web"
             | "auth"
@@ -2480,6 +2775,7 @@ fn respawn_service(
     let svc_env = service_env_with_token(config, &state.service_key);
     let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
     push_sftp_inheritable_fds(&state.service_key, &mut inheritable_fds);
+    push_db_inheritable_fds(&state.service_key, &mut inheritable_fds);
     if state.service_key == "proxy_iacs" {
         if let Some(fd) = iacs_listener_fd {
             inheritable_fds.push(("VAUBAN_IACS_LISTENER_FD", fd));
@@ -2703,6 +2999,7 @@ fn respawn_linked_group(
                     | "proxy_rdp"
                     | "proxy_iacs"
                     | "proxy_mcp"
+                    | "proxy_db"
                     | "audit"
                     | "web"
                     | "auth"
@@ -2730,6 +3027,7 @@ fn respawn_linked_group(
             let svc_env = service_env_with_token(config, service_key);
             let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
             push_sftp_inheritable_fds(service_key, &mut inheritable_fds);
+            push_db_inheritable_fds(service_key, &mut inheritable_fds);
             if service_key == "proxy_iacs" {
                 if let Some(fd) = iacs_listener_fd {
                     inheritable_fds.push(("VAUBAN_IACS_LISTENER_FD", fd));
@@ -2875,6 +3173,7 @@ fn service_to_key(service: Service) -> &'static str {
         Service::ProxyRdp => "proxy_rdp",
         Service::ProxyIacs => "proxy_iacs",
         Service::ProxyMcp => "proxy_mcp",
+        Service::ProxyDb => "proxy_db",
         Service::Mailer => "mailer",
         Service::Supervisor => "supervisor",
     }
@@ -3047,7 +3346,7 @@ fn handle_tcp_connect_request(
     // Each accepted target has its own authorization gate:
     //
     //   * Service::ProxySsh / Service::ProxyRdp -- gated by the
-    //     BLAKE3-keyed SessionToken below. vauban-access is the SOLE
+    //     signed SessionToken below. vauban-access is the SOLE
     //     minter of those tokens; vauban-web is a pure transport. The
     //     token cryptographically binds
     //     (host, port, target_service, session_id, user, asset, protocol)
@@ -3063,6 +3362,7 @@ fn handle_tcp_connect_request(
         Service::ProxyRdp => "proxy_rdp",
         Service::ProxyIacs => "proxy_iacs",
         Service::ProxyMcp => "proxy_mcp",
+        Service::ProxyDb => "proxy_db",
         Service::Mailer => "mailer",
         Service::Auth => "auth",
         _ => {
@@ -3081,14 +3381,19 @@ fn handle_tcp_connect_request(
         }
     };
 
-    // === Step 1: the token-less targets have exactly one legitimate caller.
+    // === Step 1: each target has its own callers.
     //
     // The SMTP relay and the directory are reached without a session
     // token, on the strength of a host whitelist alone. That whitelist
     // says where the socket may go, not who may ask for it: without this
     // check any service could make the supervisor connect there and hand
     // the descriptor to `mailer` or `auth`.
-    if !token_less_target_caller_ok(target_service, requesting_service_key) {
+    //
+    // A token-gated target is asked for by `vauban-web` or by the proxy
+    // that serves it, never by another proxy: a token valid for one
+    // proxy is not served to its neighbour, before the signature is
+    // even read.
+    if !tcp_connect_caller_ok(target_service, requesting_service_key) {
         warn!(
             session_id = %session_id,
             service = requesting_service_key,
@@ -3139,7 +3444,7 @@ fn handle_tcp_connect_request(
         // === Step 1c: LDAPS directory whitelist.
         //
         // Same rationale as the mailer gate (Step 1a): vauban-auth is
-        // key-less w.r.t. the SessionToken BLAKE3 key, so the broker
+        // key-less w.r.t. the session-token keys, so the broker
         // gate here is the supervisor-owned `[auth.ldaps]` whitelist
         // (`ldap.allows`), a single `(host, port)` couple derived from
         // the configured `ldaps://` URL. Token-less and EXCLUDED from
@@ -3175,13 +3480,13 @@ fn handle_tcp_connect_request(
         //
         // SECURITY: this MUST run before DNS, before connect(), before FD
         // passing. A compromised vauban-web that bypasses its own
-        // AccessGuard collapses here because it cannot mint a valid token
-        // without the BLAKE3 key (which it never receives).
-        let key = match SESSION_TOKEN_KEY.get() {
-            Some(k) => k,
+        // AccessGuard collapses here because it cannot sign a token:
+        // it receives no key. A proxy holds the verifying key only.
+        let key = match SESSION_TOKEN_KEYS.get() {
+            Some(keys) => &keys.verifying,
             None => {
                 error!(
-                    "TcpConnectRequest received before SESSION_TOKEN_KEY init; \
+                    "TcpConnectRequest received before the session-token keys exist; \
                      fail-closed deny"
                 );
                 let response = Message::TcpConnectResponse {
@@ -3379,6 +3684,19 @@ fn handle_tcp_connect_request(
                     "ssh anti-SSRF: refused target == SFTP self-listener"
                 );
                 return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
+            }
+            if matches!(target_service, Service::ProxyDb) {
+                if db_target_refused(db_broker_guard(), socket_addr.ip(), socket_addr.port()) {
+                    warn!(
+                        session_id = %session_id,
+                        requested_host = %host,
+                        requested_port = port,
+                        target_resolved_ip = %socket_addr.ip(),
+                        "sql anti-SSRF: refused an address of the bastion or its own listener"
+                    );
+                    return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
+                }
+                return crate::tcp_resolve::AddrDecision::Accept;
             }
             if matches!(target_service, Service::ProxyMcp) {
                 if mcp_target_refused(socket_addr.ip(), socket_addr.port(), mcp_guards) {
@@ -3752,6 +4070,7 @@ fn recorder_service_key(source: Service) -> Option<&'static str> {
         Service::ProxySsh => Some("proxy_ssh"),
         Service::ProxyRdp => Some("proxy_rdp"),
         Service::ProxyIacs => Some("proxy_iacs"),
+        Service::ProxyDb => Some("proxy_db"),
         _ => None,
     }
 }
@@ -3996,8 +4315,10 @@ fn handle_session_claim(
         answer(false);
         return;
     }
-    let Some(key) = SESSION_TOKEN_KEY.get() else {
-        error!("SessionClaimRequest received before SESSION_TOKEN_KEY init; fail-closed deny");
+    let Some(key) = SESSION_TOKEN_KEYS.get().map(|keys| &keys.verifying) else {
+        error!(
+            "SessionClaimRequest received before the session-token keys exist; fail-closed deny"
+        );
         answer(false);
         return;
     };
@@ -4411,18 +4732,40 @@ fn process_service_messages(
     }
 }
 
-/// Whether `requesting_service_key` may ask for a TCP connection to a
-/// target that is reached without a session token.
+/// Who may ask the broker for a TCP connection handed to each target.
+/// One row per target; a target that is not listed has no caller.
 ///
-/// Only the mailer asks for the SMTP relay and only the auth service for
-/// the directory. Every other target is gated by a session token, checked
-/// later, and is not this function's business.
-fn token_less_target_caller_ok(target_service: Service, requesting_service_key: &str) -> bool {
-    match target_service {
-        Service::Mailer => requesting_service_key == "mailer",
-        Service::Auth => requesting_service_key == "auth",
-        _ => true,
-    }
+/// - The SMTP relay and the directory are reached without a session
+///   token: only the mailer and the auth service ask for them.
+/// - A proxy target is asked for by `vauban-web`, which opens the
+///   session, or by the proxy itself when it opens a further
+///   connection of a session it already serves (SFTP, an IACS channel,
+///   an MCP visit). `vauban-web` asks for no IACS connection: it only
+///   claims the session ([`handle_session_claim_request`]).
+///
+/// The token is verified after this check. The check does not replace
+/// the signature: it refuses a valid token presented by the wrong
+/// service.
+const TCP_CONNECT_CALLERS: &[(Service, &[&str])] = &[
+    (Service::Mailer, &["mailer"]),
+    (Service::Auth, &["auth"]),
+    (Service::ProxySsh, &["web", "proxy_ssh"]),
+    (Service::ProxyRdp, &["web"]),
+    (Service::ProxyIacs, &["proxy_iacs"]),
+    (Service::ProxyMcp, &["web", "proxy_mcp"]),
+    // The SQL proxy alone. vauban-web never asks for the socket of a
+    // SQL destination; the one token it carries, for the test of a
+    // route an administrator asks, it relays to the SQL proxy.
+    (Service::ProxyDb, &["proxy_db"]),
+];
+
+/// Whether `requesting_service_key` may ask for a TCP connection whose
+/// descriptor goes to `target_service`. See [`TCP_CONNECT_CALLERS`].
+fn tcp_connect_caller_ok(target_service: Service, requesting_service_key: &str) -> bool {
+    TCP_CONNECT_CALLERS
+        .iter()
+        .find(|(target, _)| *target == target_service)
+        .is_some_and(|(_, callers)| callers.contains(&requesting_service_key))
 }
 
 /// Log a file-broker request from a service that may not make it.
@@ -4925,7 +5268,7 @@ fn drain_and_restart(
 
 /// Frontend services: drained in parallel (no dependencies between them)
 #[allow(dead_code)] // Will be used when graceful shutdown is fully implemented
-const FRONTEND_SERVICES: &[&str] = &["web", "proxy_rdp", "proxy_ssh", "proxy_iacs"];
+const FRONTEND_SERVICES: &[&str] = &["web", "proxy_rdp", "proxy_ssh", "proxy_iacs", "proxy_db"];
 
 /// Backend services: drained sequentially after frontend completes
 /// Order matters: audit must be last to capture all events
@@ -5052,6 +5395,7 @@ fn service_key_to_enum(key: &str) -> Option<Service> {
         "proxy_rdp" => Some(Service::ProxyRdp),
         "proxy_iacs" => Some(Service::ProxyIacs),
         "proxy_mcp" => Some(Service::ProxyMcp),
+        "proxy_db" => Some(Service::ProxyDb),
         "mailer" => Some(Service::Mailer),
         _ => None,
     }
@@ -5076,6 +5420,12 @@ mod tests {
     ///
     /// This ensures tests validate the actual configuration files,
     /// not a hardcoded fallback that could become out of sync.
+    /// The key pair of this test binary, drawn at first use: what
+    /// `run_supervisor` does at start.
+    fn test_session_token_keys() -> &'static SessionTokenKeys {
+        SESSION_TOKEN_KEYS.get_or_init(|| SessionTokenKeys::generate().expect("random"))
+    }
+
     fn test_config() -> config::SupervisorConfig {
         let config_dir = test_config_dir();
         config::SupervisorConfig::load_from_dir(&config_dir).expect(
@@ -5087,7 +5437,33 @@ mod tests {
 
     #[test]
     fn test_topology_count() {
-        assert_eq!(TOPOLOGY.len(), 23);
+        assert_eq!(TOPOLOGY.len(), 27);
+    }
+
+    /// The SQL proxy has four pipes: one from vauban-web, three of its
+    /// own to the services it asks. None to a neighbouring proxy, none
+    /// to vauban-auth, and no data pipe: SQL bytes go from the
+    /// listener to the target, not through the mesh.
+    #[test]
+    fn test_topology_proxy_db_connections() {
+        let from: Vec<Service> = TOPOLOGY
+            .iter()
+            .filter(|conn| conn.from == Service::ProxyDb)
+            .map(|conn| conn.to)
+            .collect();
+        assert_eq!(from, [Service::Access, Service::Vault, Service::Audit]);
+        let to: Vec<Service> = TOPOLOGY
+            .iter()
+            .filter(|conn| conn.to == Service::ProxyDb)
+            .map(|conn| conn.from)
+            .collect();
+        assert_eq!(to, [Service::Web]);
+        assert!(
+            TOPOLOGY
+                .iter()
+                .filter(|c| c.from == Service::ProxyDb || c.to == Service::ProxyDb)
+                .all(|c| c.kind == PipeKind::Control)
+        );
     }
 
     #[test]
@@ -5350,8 +5726,8 @@ mod tests {
             .collect();
 
         // Web connects to: Auth, Access, Audit, ProxySsh, ProxyRdp,
-        // ProxyIacs, ProxyMcp (control + data), Vault
-        assert_eq!(web_connections.len(), 9);
+        // ProxyIacs, ProxyMcp (control + data), ProxyDb, Vault
+        assert_eq!(web_connections.len(), 10);
     }
 
     #[test]
@@ -5909,6 +6285,7 @@ mod tests {
                 Service::ProxyRdp => "proxy_rdp",
                 Service::ProxyIacs => "proxy_iacs",
                 Service::ProxyMcp => "proxy_mcp",
+                Service::ProxyDb => "proxy_db",
                 Service::Supervisor => continue, // Supervisor not in services
             };
 
@@ -6212,7 +6589,7 @@ mod tests {
     }
 
     fn token_for(session_id: &str, target: Service, protocol: &str) -> Vec<u8> {
-        let key = SESSION_TOKEN_KEY.get_or_init(TokenKey::generate);
+        let key = &test_session_token_keys().issuer;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -6230,6 +6607,7 @@ mod tests {
                 target_service: target,
             },
         )
+        .unwrap()
         .to_bytes()
         .unwrap()
     }
@@ -7328,20 +7706,203 @@ mod tests {
             "",
         ] {
             assert!(
-                !token_less_target_caller_ok(Service::Mailer, intruder),
+                !tcp_connect_caller_ok(Service::Mailer, intruder),
                 "{intruder:?} must not reach the SMTP relay through the broker"
             );
             assert!(
-                !token_less_target_caller_ok(Service::Auth, intruder),
+                !tcp_connect_caller_ok(Service::Auth, intruder),
                 "{intruder:?} must not reach the directory through the broker"
             );
         }
-        assert!(!token_less_target_caller_ok(Service::Mailer, "auth"));
-        assert!(!token_less_target_caller_ok(Service::Auth, "mailer"));
-        assert!(token_less_target_caller_ok(Service::Mailer, "mailer"));
-        assert!(token_less_target_caller_ok(Service::Auth, "auth"));
-        // Token-gated targets are decided elsewhere.
-        assert!(token_less_target_caller_ok(Service::ProxySsh, "web"));
+        assert!(!tcp_connect_caller_ok(Service::Mailer, "auth"));
+        assert!(!tcp_connect_caller_ok(Service::Auth, "mailer"));
+        assert!(tcp_connect_caller_ok(Service::Mailer, "mailer"));
+        assert!(tcp_connect_caller_ok(Service::Auth, "auth"));
+        assert!(tcp_connect_caller_ok(Service::ProxySsh, "web"));
+    }
+
+    /// The whole table: each token-gated target is asked for by
+    /// `vauban-web` or by its own proxy, and by nothing else.
+    #[test]
+    fn attack_token_for_other_proxy_is_rejected() {
+        const SERVICES: &[&str] = &[
+            "web",
+            "access",
+            "auth",
+            "vault",
+            "audit",
+            "mailer",
+            "proxy_ssh",
+            "proxy_rdp",
+            "proxy_iacs",
+            "proxy_mcp",
+            "proxy_db",
+            "supervisor",
+            "",
+        ];
+        let allowed: &[(Service, &[&str])] = &[
+            (Service::ProxySsh, &["web", "proxy_ssh"]),
+            (Service::ProxyRdp, &["web"]),
+            (Service::ProxyIacs, &["proxy_iacs"]),
+            (Service::ProxyMcp, &["web", "proxy_mcp"]),
+            (Service::ProxyDb, &["proxy_db"]),
+        ];
+        for (target, callers) in allowed {
+            for service in SERVICES {
+                assert_eq!(
+                    tcp_connect_caller_ok(*target, service),
+                    callers.contains(service),
+                    "{service:?} asking for {target:?}"
+                );
+            }
+        }
+        // A target without a row has no caller at all.
+        for target in [
+            Service::Supervisor,
+            Service::Web,
+            Service::Access,
+            Service::Vault,
+            Service::Audit,
+        ] {
+            for service in SERVICES {
+                assert!(!tcp_connect_caller_ok(target, service));
+            }
+        }
+    }
+
+    /// Through the real dispatcher: a service presents a token that is
+    /// valid in every respect for a target that is not its own, and is
+    /// refused before the token is read.
+    #[test]
+    fn attack_valid_token_presented_by_another_proxy_is_rejected_by_the_dispatcher() {
+        let dir = tempfile::tempdir().unwrap();
+        for (intruder, target, protocol) in [
+            ("proxy_rdp", Service::ProxySsh, "ssh"),
+            ("proxy_mcp", Service::ProxySsh, "ssh"),
+            ("proxy_iacs", Service::ProxySsh, "sftp"),
+            ("proxy_ssh", Service::ProxyRdp, "rdp"),
+            ("proxy_ssh", Service::ProxyMcp, "mcp"),
+            ("proxy_ssh", Service::ProxyIacs, "iacs_tunnel"),
+            ("web", Service::ProxyIacs, "iacs_tunnel"),
+            ("access", Service::ProxySsh, "ssh"),
+            // A token for a SQL connection is presented by the SQL
+            // proxy and by nothing else, vauban-web included.
+            ("web", Service::ProxyDb, "postgres"),
+            ("proxy_ssh", Service::ProxyDb, "postgres"),
+            ("proxy_mcp", Service::ProxyDb, "mysql"),
+            // And the SQL proxy presents no token of a neighbour.
+            ("proxy_db", Service::ProxySsh, "ssh"),
+            ("proxy_db", Service::ProxyMcp, "mcp"),
+        ] {
+            let session = format!("sess-cross-{intruder}-{}", target.as_token_discriminant());
+            let replies = dispatch_as(
+                intruder,
+                Message::TcpConnectRequest {
+                    request_id: 31,
+                    session_id: session.clone(),
+                    host: "192.0.2.1".to_string(),
+                    port: 22,
+                    target_service: target,
+                    session_token: token_for(&session, target, protocol),
+                },
+                dir.path(),
+                &crate::config::TlsCertPaths::default(),
+            );
+            match replies.as_slice() {
+                [
+                    Message::TcpConnectResponse {
+                        request_id: 31,
+                        success: false,
+                        error,
+                        ..
+                    },
+                ] => assert_eq!(error.as_deref(), Some("Access denied"), "{intruder}"),
+                other => panic!("{intruder}: expected one refusal, got {other:?}"),
+            }
+            // Refused before the token was accepted: the session has
+            // no owner.
+            assert!(
+                session_owner::record(&session, "probe"),
+                "{intruder}: the refused request must not have recorded an owner"
+            );
+        }
+        let src = include_str!("main.rs");
+        let handler = src
+            .split("fn handle_tcp_connect_request(")
+            .nth(1)
+            .expect("handler");
+        let check = handler
+            .find("tcp_connect_caller_ok(target_service, requesting_service_key)")
+            .expect("caller check");
+        let verify = handler
+            .find("SessionToken::verify_bytes(")
+            .expect("signature check");
+        assert!(check < verify, "the caller check precedes the signature");
+    }
+
+    /// What the signature is for: a proxy signs a token with a key of
+    /// its own, for its own target, and the broker refuses it.
+    #[test]
+    fn attack_proxy_forged_token_is_rejected_by_the_dispatcher() {
+        test_session_token_keys();
+        let forger = TokenIssuerKey::generate().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let dir = tempfile::tempdir().unwrap();
+        for (proxy, target, protocol) in [
+            ("proxy_ssh", Service::ProxySsh, "sftp"),
+            ("proxy_iacs", Service::ProxyIacs, "iacs_tunnel"),
+            ("proxy_mcp", Service::ProxyMcp, "mcp"),
+            ("proxy_db", Service::ProxyDb, "postgres"),
+        ] {
+            let session = format!("sess-forged-{proxy}");
+            let forged = SessionToken::mint(
+                &forger,
+                now,
+                shared::session_token::SessionTokenParams {
+                    session_id: session.clone(),
+                    user_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+                    asset_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
+                    protocol: protocol.to_string(),
+                    host: "192.0.2.1".to_string(),
+                    port: 22,
+                    target_service: target,
+                },
+            )
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+            let replies = dispatch_as(
+                proxy,
+                Message::TcpConnectRequest {
+                    request_id: 32,
+                    session_id: session.clone(),
+                    host: "192.0.2.1".to_string(),
+                    port: 22,
+                    target_service: target,
+                    session_token: forged,
+                },
+                dir.path(),
+                &crate::config::TlsCertPaths::default(),
+            );
+            match replies.as_slice() {
+                [
+                    Message::TcpConnectResponse {
+                        request_id: 32,
+                        success: false,
+                        error,
+                        ..
+                    },
+                ] => assert_eq!(error.as_deref(), Some("Access denied"), "{proxy}"),
+                other => panic!("{proxy}: expected one refusal, got {other:?}"),
+            }
+            assert!(
+                session_owner::record(&session, "probe"),
+                "{proxy}: a forged token must not record an owner"
+            );
+        }
     }
 
     /// Through the real dispatcher: the refusal comes before the whitelist
@@ -7386,7 +7947,7 @@ mod tests {
             .nth(1)
             .expect("handler");
         let check = handler
-            .find("token_less_target_caller_ok(target_service, requesting_service_key)")
+            .find("tcp_connect_caller_ok(target_service, requesting_service_key)")
             .expect("caller check");
         let whitelist = handler
             .find("mailer.allows(&host, port)")
@@ -7858,12 +8419,15 @@ mod tests {
             "vauban-proxy-ssh", // test_handle_control_ping
             "vauban-proxy-rdp", // test_handle_control_ping
             "vauban-web",       // test_heartbeat_state_new, etc.
+            // tests/process_test.rs: the real binary answers a Ping
+            // with its sequence number.
+            "vauban-proxy-db",
         ];
 
         assert_eq!(
             services_with_heartbeat_tests.len(),
-            7,
-            "All 7 services should have heartbeat tests"
+            8,
+            "All 8 services should have heartbeat tests"
         );
     }
 
@@ -7902,7 +8466,8 @@ mod tests {
     #[test]
     fn test_drain_order_frontend_services() {
         // Verify frontend services list for drain order
-        assert_eq!(FRONTEND_SERVICES.len(), 4);
+        assert_eq!(FRONTEND_SERVICES.len(), 5);
+        assert!(FRONTEND_SERVICES.contains(&"proxy_db"));
         assert!(FRONTEND_SERVICES.contains(&"web"));
         assert!(FRONTEND_SERVICES.contains(&"proxy_rdp"));
         assert!(FRONTEND_SERVICES.contains(&"proxy_ssh"));
@@ -7945,7 +8510,7 @@ mod tests {
         assert_eq!(BACKEND_SERVICES.last(), Some(&"audit"));
 
         // Web is the last frontend to start and drains with FRONTEND_SERVICES
-        assert_eq!(startup_order[8], "web");
+        assert_eq!(startup_order[9], "web");
         assert!(FRONTEND_SERVICES.contains(&"web"));
 
         // Mailer starts after web; drains as a backend leaf before audit
@@ -8179,6 +8744,154 @@ mod tests {
     #[test]
     fn test_web_needs_fd_passing() {
         assert!(matches!("web", "proxy_ssh" | "proxy_rdp" | "audit" | "web"));
+    }
+
+    /// The same three paths for the SQL proxy: the boot loop and both
+    /// respawn lists. Without the socket the proxy receives neither a
+    /// brokered TCP socket nor the lease of a journal.
+    #[test]
+    fn test_proxy_db_fd_passing_socket_on_the_three_paths() {
+        let source = supervisor_prod_source();
+        let marker = source
+            .find("Created FD passing socketpair")
+            .expect("boot FD-passing loop");
+        let list_start = source[..marker]
+            .rfind("for proxy_service in [")
+            .expect("boot FD-passing list");
+        assert!(
+            source[list_start..marker].contains("Service::ProxyDb"),
+            "boot must create an FD-passing socketpair for ProxyDb"
+        );
+        let mut rest = source;
+        let mut found = 0;
+        while let Some(idx) = rest.find("let needs_fd_passing = matches!(") {
+            let block_end = rest[idx..]
+                .find(");")
+                .expect("needs_fd_passing match must close");
+            assert!(
+                rest[idx..idx + block_end].contains("\"proxy_db\""),
+                "respawn needs_fd_passing must include proxy_db"
+            );
+            found += 1;
+            rest = &rest[idx + block_end + 2..];
+        }
+        assert_eq!(found, 2);
+        // The inherited descriptors are pushed at the same three
+        // places as those of the SFTP listener.
+        assert_eq!(
+            source.matches("push_db_inheritable_fds(").count(),
+            source.matches("push_sftp_inheritable_fds(").count()
+        );
+        assert_eq!(source.matches("push_db_inheritable_fds(").count(), 4);
+    }
+
+    /// The SQL listener hands its descriptors to `proxy_db` and to no
+    /// other service, and nothing when the listener is disabled.
+    #[test]
+    fn db_descriptors_go_to_the_sql_proxy_only() {
+        let source = supervisor_prod_source();
+        let start = source.find("fn push_db_inheritable_fds(").unwrap();
+        let body = &source[start..start + 400];
+        assert!(body.contains("if service_key != \"proxy_db\""));
+        assert!(body.contains("DB_LISTENER.get()"));
+        // In this test process the listener was never prepared: no
+        // service gets anything, the SQL proxy included.
+        for service in ["proxy_db", "proxy_ssh", "web", "access", "audit"] {
+            let mut fds: Vec<(&str, i32)> = Vec::new();
+            push_db_inheritable_fds(service, &mut fds);
+            assert!(fds.is_empty(), "{service}");
+        }
+    }
+
+    /// The broker refuses, for a SQL connection, the SQL listener
+    /// itself and every address of the bastion.
+    #[test]
+    fn attack_sql_target_on_the_bastion_is_rejected() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let guard = |bind: &str, advertised: &[&str], allow_loopback_targets| DbBrokerGuard {
+            listener: SftpListenerGuard::new(
+                bind.parse::<SocketAddr>().unwrap(),
+                &advertised.iter().map(|a| ip(a)).collect::<Vec<_>>(),
+            ),
+            allow_loopback_targets,
+        };
+
+        // Without a guard the listener is off: nothing is served.
+        assert!(db_target_refused(None, ip("198.51.100.20"), 5432));
+
+        let prod = guard("0.0.0.0:2223", &["203.0.113.5"], false);
+        // A SQL server, an SSH gateway: accepted.
+        assert!(!db_target_refused(Some(&prod), ip("198.51.100.20"), 5432));
+        assert!(!db_target_refused(Some(&prod), ip("198.51.100.21"), 22));
+        // Another service of the host the listener is advertised on,
+        // on another port: not the listener, and not a local address.
+        assert!(!db_target_refused(Some(&prod), ip("203.0.113.5"), 5432));
+        // The listener itself, by its advertised address.
+        assert!(db_target_refused(Some(&prod), ip("203.0.113.5"), 2223));
+        // Every address of the bastion, on any port.
+        for local in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 10, 1)),
+            ip("fe80::1"),
+            // The mapped form of the loopback is the loopback.
+            ip("::ffff:127.0.0.1"),
+        ] {
+            for port in [22, 2223, 3306, 5432] {
+                assert!(
+                    db_target_refused(Some(&prod), local, port),
+                    "{local}:{port}"
+                );
+            }
+        }
+
+        // Development: the loopback is admitted, and only it. The
+        // listener stays refused, and so do the other local forms.
+        let dev = guard("127.0.0.1:2223", &["127.0.0.1"], true);
+        assert!(!db_target_refused(Some(&dev), ip("127.0.0.1"), 5432));
+        assert!(!db_target_refused(Some(&dev), ip("::1"), 3306));
+        assert!(db_target_refused(Some(&dev), ip("127.0.0.1"), 2223));
+        assert!(db_target_refused(Some(&dev), ip("0.0.0.0"), 5432));
+        assert!(db_target_refused(
+            Some(&dev),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 10, 1)),
+            5432
+        ));
+    }
+
+    /// The broker applies the guard to a SQL target before it
+    /// connects, and a SQL token is single-use like an SSH one.
+    #[test]
+    fn broker_guards_a_sql_target_and_keeps_its_token_single_use() {
+        let source = supervisor_prod_source();
+        let handler = source
+            .split("fn handle_tcp_connect_request(")
+            .nth(1)
+            .expect("handler");
+        let guard = handler
+            .find("db_target_refused(db_broker_guard(), socket_addr.ip(), socket_addr.port())")
+            .expect("the SQL guard is applied per resolved address");
+        let arm = &handler[..guard];
+        assert!(
+            arm.rfind("matches!(target_service, Service::ProxyDb)")
+                .is_some(),
+            "the guard is under the SQL target"
+        );
+        // Only IACS and MCP present one token several times.
+        assert!(
+            handler
+                .contains("if !matches!(target_service, Service::ProxyIacs | Service::ProxyMcp)")
+        );
+        assert_eq!(
+            shared::session_token::token_ttl_for(Service::ProxyDb),
+            shared::session_token::TOKEN_TTL_SECONDS
+        );
+        // The verifying key goes to the SQL proxy; the issuer key does
+        // not.
+        assert!(service_verifies_session_tokens("proxy_db"));
     }
 
     /// Boot must hand ProxyMcp an FD-passing socket, same as respawn.
@@ -8719,7 +9432,7 @@ mod tests {
 
     // ==================== Cryptographic session-token gate ====================
     //
-    // SECURITY: vauban-supervisor MUST verify the BLAKE3-keyed session
+    // SECURITY: vauban-supervisor MUST verify the signed session
     // token on every TcpConnectRequest BEFORE DNS resolution and TCP
     // connect. The supervisor is the ONLY process allowed to open
     // outbound TCP sockets in the privsep model; without this gate, a
@@ -8728,37 +9441,133 @@ mod tests {
     // pin the wiring so the gate cannot silently regress.
 
     #[test]
-    fn test_supervisor_generates_session_token_key_at_boot() {
+    fn test_supervisor_generates_session_token_keys_at_boot() {
         let source = supervisor_prod_source();
-        assert!(
-            source.contains("TokenKey::generate("),
-            "supervisor MUST generate the BLAKE3 MAC key with \
-             TokenKey::generate(OsRng) during boot. Removing this \
-             call disables the cryptographic gate workspace-wide."
-        );
-        assert!(
-            source.contains("SESSION_TOKEN_KEY"),
-            "supervisor MUST stash the generated key in the \
-             SESSION_TOKEN_KEY OnceLock so the TCP broker and the \
-             dissemination helper can reach it."
-        );
+        let boot = source
+            .split("fn run_supervisor(")
+            .nth(1)
+            .expect("run_supervisor");
+        let drawn = boot
+            .find("SessionTokenKeys::generate()")
+            .expect("the pair is drawn at start");
+        let pipes = boot
+            .find("PipeStore::new(")
+            .expect("pipes are created at start");
+        assert!(drawn < pipes, "the pair exists before any child is spawned");
     }
 
+    /// Who receives which key. The issuer key goes to `access` alone.
     #[test]
-    fn test_supervisor_disseminates_session_token_key_to_consumers() {
+    fn test_session_token_keys_go_to_the_right_services() {
+        assert!(service_signs_session_tokens("access"));
+        for service in [
+            "web",
+            "auth",
+            "vault",
+            "audit",
+            "mailer",
+            "proxy_ssh",
+            "proxy_rdp",
+            "proxy_iacs",
+            "proxy_mcp",
+            "supervisor",
+            "",
+        ] {
+            assert!(
+                !service_signs_session_tokens(service),
+                "{service:?} must not receive the issuer key"
+            );
+        }
+        for service in ["proxy_ssh", "proxy_rdp", "proxy_iacs", "proxy_mcp"] {
+            assert!(service_verifies_session_tokens(service));
+        }
+        for service in ["web", "access", "auth", "vault", "audit", "mailer", ""] {
+            assert!(!service_verifies_session_tokens(service));
+        }
+    }
+
+    /// The environment each child is given, with the real pair.
+    #[test]
+    fn attack_no_proxy_environment_carries_the_issuer_key() {
+        let keys = test_session_token_keys();
+        let config = test_config();
+        let issuer = keys.issuer.to_base64();
+        let verifying = keys.verifying.to_base64();
+        let value = |env: &[(String, String)], name: &str| {
+            env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        };
+        for service in [
+            "web",
+            "auth",
+            "vault",
+            "audit",
+            "mailer",
+            "proxy_ssh",
+            "proxy_rdp",
+            "proxy_iacs",
+            "proxy_mcp",
+        ] {
+            let env = service_env_with_token(&config, service);
+            assert_eq!(
+                value(&env, SESSION_TOKEN_ISSUER_KEY_ENV),
+                None,
+                "{service} must not be given the issuer key"
+            );
+            assert!(
+                env.iter().all(|(_, v)| *v != issuer),
+                "{service}: the issuer key is under no other name either"
+            );
+            let expected = service_verifies_session_tokens(service).then(|| verifying.clone());
+            assert_eq!(
+                value(&env, SESSION_TOKEN_VERIFYING_KEY_ENV),
+                expected,
+                "{service}"
+            );
+        }
+        let env = service_env_with_token(&config, "access");
+        assert_eq!(value(&env, SESSION_TOKEN_ISSUER_KEY_ENV), Some(issuer));
+        assert_eq!(value(&env, SESSION_TOKEN_VERIFYING_KEY_ENV), None);
+        // The symmetric key and its variable are gone.
+        for service in ["access", "web", "proxy_ssh"] {
+            assert!(
+                service_env_with_token(&config, service)
+                    .iter()
+                    .all(|(k, _)| k != "VAUBAN_SESSION_TOKEN_KEY")
+            );
+        }
         let source = supervisor_prod_source();
-        assert!(
-            source.contains("fn service_needs_session_token_key("),
-            "supervisor MUST gate dissemination via \
-             service_needs_session_token_key (whitelist of access / \
-             proxy_ssh / proxy_rdp). Broader dissemination expands \
-             the key's blast radius."
+        assert!(!source.contains("VAUBAN_SESSION_TOKEN_KEY"));
+        assert!(!source.contains("TokenKey::generate("));
+    }
+
+    /// A restart of `vauban-access` alone gives it the same key: the
+    /// pair lives in the supervisor and is read again at each spawn,
+    /// so a proxy that stayed up still accepts what access signs.
+    #[test]
+    fn test_access_restart_is_given_the_same_issuer_key() {
+        use base64::Engine as _;
+        let keys = test_session_token_keys();
+        let config = test_config();
+        let first = service_env_with_token(&config, "access");
+        let second = service_env_with_token(&config, "access");
+        assert_eq!(first, second);
+
+        // What the restarted child rebuilds from its variable signs
+        // tokens that the verifying key given earlier accepts.
+        let seed = first
+            .iter()
+            .find(|(k, _)| k == SESSION_TOKEN_ISSUER_KEY_ENV)
+            .map(|(_, v)| v.clone())
+            .expect("issuer key");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&seed)
+                .expect("base64")
+                .len(),
+            64,
+            "the issuer key travels as two 32-byte seeds"
         );
-        assert!(
-            source.contains("SESSION_TOKEN_KEY_ENV"),
-            "supervisor MUST inject SESSION_TOKEN_KEY_ENV into the \
-             child environment for whitelisted services."
-        );
+        assert_eq!(seed, keys.issuer.to_base64());
     }
 
     #[test]
@@ -9812,7 +10621,7 @@ mod tests {
         }
 
         fn sftp_token(session_id: &str, host: &str, port: u16) -> Vec<u8> {
-            let key = SESSION_TOKEN_KEY.get_or_init(TokenKey::generate);
+            let key = &test_session_token_keys().issuer;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -9830,6 +10639,7 @@ mod tests {
                     target_service: Service::ProxySsh,
                 },
             )
+            .unwrap()
             .to_bytes()
             .unwrap()
         }

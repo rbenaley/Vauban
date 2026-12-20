@@ -72,7 +72,7 @@ pub struct IacsTunnelOpenRequest {
     /// proxy can garbage-collect a pending entry that no EWS ever
     /// claimed.
     pub ttl_seconds: u32,
-    /// Cryptographic session token (BLAKE3-keyed MAC) issued by
+    /// Signed session token (Ed25519 + ML-DSA-65) issued by
     /// vauban-access, bound to
     /// `(user_uuid, asset_uuid, "iacs_tunnel", host, port,
     ///  Service::ProxyIacs, session_id)`. proxy-iacs verifies via

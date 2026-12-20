@@ -38,6 +38,9 @@
 //!   session open and admin Discover, each sealed for the asset the session
 //!   token names. It can NOT decrypt the shared `credentials` domain (SSH /
 //!   RDP secrets): a ciphertext web swaps into an MCP open never opens.
+//! - `proxy_db`: Decrypt{credentials} (read-only). Materialises the
+//!   password of the SQL role of an asset, and the credential of its SSH
+//!   gateway, for the connection it opens; nothing else.
 //! - `audit`: Decrypt{audit} ONLY. The audit service unseals its Ed25519
 //!   signing-key seed at boot from the dedicated `audit` key domain; it can do
 //!   nothing else (no Encrypt, no credentials/mfa, no Mfa* verb).
@@ -70,6 +73,9 @@ pub enum VaultPeer {
     /// vauban-proxy-mcp: read-only decryption of secrets sealed for one MCP
     /// asset (upstream bearer, identity signing seed).
     ProxyMcp,
+    /// vauban-proxy-db: read-only credential decryption (SQL role,
+    /// SSH gateway).
+    ProxyDb,
     /// vauban-audit: read-only decryption of the `audit` domain ONLY (unseals
     /// the Ed25519 signing-key seed for the tamper-evident WORM log).
     Audit,
@@ -81,7 +87,7 @@ impl VaultPeer {
     /// Number of `VaultPeer` variants. Kept in lock-step with the enum by
     /// `count_matches_all_variants`; consumed by the drift tests.
     #[allow(dead_code)]
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     /// All variants, for table-driven tests and drift checks.
     #[allow(dead_code)]
@@ -91,6 +97,7 @@ impl VaultPeer {
         VaultPeer::ProxySsh,
         VaultPeer::ProxyRdp,
         VaultPeer::ProxyMcp,
+        VaultPeer::ProxyDb,
         VaultPeer::Audit,
         VaultPeer::Supervisor,
     ];
@@ -100,7 +107,7 @@ impl VaultPeer {
     /// Returns `None` for any unknown label (treated as a hard deny by the
     /// caller). The labels MUST match the `peer_channels` names set in
     /// `main.rs` (`"web"`, `"auth"`, `"proxy_ssh"`, `"proxy_rdp"`,
-    /// `"proxy_mcp"`, `"audit"`).
+    /// `"proxy_mcp"`, `"proxy_db"`, `"audit"`).
     /// `Supervisor` is intentionally NOT reachable from a label: it is only
     /// minted directly for the supervisor control channel.
     #[must_use]
@@ -111,6 +118,7 @@ impl VaultPeer {
             "proxy_ssh" => Some(VaultPeer::ProxySsh),
             "proxy_rdp" => Some(VaultPeer::ProxyRdp),
             "proxy_mcp" => Some(VaultPeer::ProxyMcp),
+            "proxy_db" => Some(VaultPeer::ProxyDb),
             "audit" => Some(VaultPeer::Audit),
             _ => None,
         }
@@ -125,6 +133,7 @@ impl VaultPeer {
             VaultPeer::ProxySsh => "proxy_ssh",
             VaultPeer::ProxyRdp => "proxy_rdp",
             VaultPeer::ProxyMcp => "proxy_mcp",
+            VaultPeer::ProxyDb => "proxy_db",
             VaultPeer::Audit => "audit",
             VaultPeer::Supervisor => "supervisor",
         }
@@ -175,6 +184,7 @@ pub fn is_authorized(peer: VaultPeer, msg: &Message) -> bool {
         // proxy_mcp opens only secrets sealed for one MCP asset, never the
         // shared credentials domain.
         (VaultPeer::ProxyMcp, Message::VaultDecryptBound { domain, .. }) => is_mcp_domain(domain),
+        (VaultPeer::ProxyDb, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,
 
         // ---- audit: read-only decryption of the audit signing-key seed ----
         (VaultPeer::Audit, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_AUDIT,
@@ -321,7 +331,7 @@ mod tests {
                 _ => false,
             },
             VaultPeer::Auth => verb == "MfaVerify",
-            VaultPeer::ProxySsh | VaultPeer::ProxyRdp => {
+            VaultPeer::ProxySsh | VaultPeer::ProxyRdp | VaultPeer::ProxyDb => {
                 verb == "Decrypt" && domain == "credentials"
             }
             VaultPeer::ProxyMcp => {
@@ -415,6 +425,7 @@ mod tests {
             VaultPeer::ProxySsh,
             VaultPeer::ProxyRdp,
             VaultPeer::ProxyMcp,
+            VaultPeer::ProxyDb,
             VaultPeer::Audit,
             VaultPeer::Supervisor,
         ] {
@@ -454,11 +465,11 @@ mod tests {
         assert!(!is_authorized(VaultPeer::Auth, &encrypt("mfa")));
     }
 
-    /// SECURITY: the SSH and RDP proxies are read-only on credentials and
+    /// SECURITY: the SSH, RDP and SQL proxies are read-only on credentials and
     /// nothing else; neither opens an MCP secret.
     #[test]
     fn proxies_are_credentials_read_only() {
-        for peer in [VaultPeer::ProxySsh, VaultPeer::ProxyRdp] {
+        for peer in [VaultPeer::ProxySsh, VaultPeer::ProxyRdp, VaultPeer::ProxyDb] {
             for domain in ["mcp_credentials", "mcp_identity"] {
                 assert!(!is_authorized(peer, &decrypt(domain)));
                 assert!(!is_authorized(peer, &decrypt_bound(domain)));
@@ -539,6 +550,7 @@ mod tests {
             VaultPeer::ProxySsh,
             VaultPeer::ProxyRdp,
             VaultPeer::ProxyMcp,
+            VaultPeer::ProxyDb,
             VaultPeer::Supervisor,
         ] {
             assert!(
@@ -546,6 +558,33 @@ mod tests {
                 "peer {peer:?} must not decrypt the audit domain"
             );
         }
+    }
+
+    /// The SQL proxy decrypts the password of the SQL role and the
+    /// credential of the gateway itself, and can do nothing else with
+    /// the vault: no other domain, no encryption, no MFA verb.
+    #[test]
+    fn proxy_db_decrypts_credentials_only() {
+        assert_eq!(
+            VaultPeer::from_channel_label("proxy_db"),
+            Some(VaultPeer::ProxyDb)
+        );
+        assert!(is_authorized(VaultPeer::ProxyDb, &decrypt("credentials")));
+        for domain in ["mfa", "audit", "secrets", "unknown", ""] {
+            assert!(
+                !is_authorized(VaultPeer::ProxyDb, &decrypt(domain)),
+                "{domain}"
+            );
+        }
+        for domain in ["credentials", "mfa", "secrets", "audit"] {
+            assert!(
+                !is_authorized(VaultPeer::ProxyDb, &encrypt(domain)),
+                "{domain}"
+            );
+        }
+        assert!(!is_authorized(VaultPeer::ProxyDb, &mfa_generate()));
+        assert!(!is_authorized(VaultPeer::ProxyDb, &mfa_verify()));
+        assert!(!is_authorized(VaultPeer::ProxyDb, &mfa_get_secret()));
     }
 
     /// SECURITY: the MCP proxy opens only secrets sealed for one MCP asset.

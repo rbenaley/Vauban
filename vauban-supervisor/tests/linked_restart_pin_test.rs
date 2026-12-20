@@ -78,6 +78,69 @@ fn respawn_decision_references_exit_code_respawn() {
     );
 }
 
+/// vauban-web and the SQL proxy share a pipe: when one is restarted the
+/// other is too, so that neither keeps the end of a pipe nobody reads.
+#[test]
+fn web_linked_group_contains_proxy_db() {
+    let prod = prod_source();
+    assert!(
+        prod.contains("&[\"web\", \"proxy_db\"]"),
+        "LINKED_RESTART_GROUPS must pair web with proxy_db"
+    );
+}
+
+/// A disabled SQL proxy is never started: not at boot, and not by a
+/// restart of the group it belongs to.
+///
+/// At boot the spawn loop leaves it out before it creates anything
+/// for it, so it never enters the table of children. Both restart
+/// paths walk that table and nothing else: a service that is not in it
+/// is not restarted, and no restart is scheduled for it.
+#[test]
+fn disabled_sql_proxy_is_never_started_nor_restarted() {
+    let run = fn_body(SUPERVISOR_MAIN, "fn run_supervisor(");
+    let skip = run
+        .find("if service_key == \"proxy_db\" && !config.ssh.database.enabled {")
+        .expect("the spawn loop must skip a disabled proxy_db");
+    let after_skip = &run[skip..];
+    assert!(
+        after_skip[..after_skip.find('}').expect("block end")].contains("continue;"),
+        "the skip must leave the iteration"
+    );
+    let insert = run
+        .find("children.insert(")
+        .expect("the spawn loop registers the children it starts");
+    assert!(
+        skip < insert,
+        "the skip must come before the child is registered"
+    );
+    // The listener and its key are prepared under the same switch.
+    let prepare = run
+        .find("prepare_db_listener(&config.ssh.database)")
+        .expect("listener preparation");
+    let guard = run[..prepare]
+        .rfind("if config.ssh.database.enabled {")
+        .expect("the preparation is under the switch");
+    assert!(
+        prepare - guard < 200,
+        "the preparation sits right under the switch"
+    );
+
+    let linked = fn_body(SUPERVISOR_MAIN, "fn respawn_linked_group(");
+    let step = linked
+        .find("// Step 6: Respawn each service in the group")
+        .expect("respawn step");
+    let respawn = &linked[step..];
+    assert!(
+        respawn.contains("for &service_key in group {\n        if let Some(state) = children.get_mut(service_key) {"),
+        "a linked restart respawns only the children that exist"
+    );
+    assert!(
+        !respawn.contains("children.insert("),
+        "a linked restart never adds a child that was not started at boot"
+    );
+}
+
 #[test]
 fn web_linked_group_contains_proxy_mcp() {
     let prod = prod_source();

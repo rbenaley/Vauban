@@ -203,7 +203,7 @@ fn d70_accessguard_md_documents_virtual_semantics() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root")
-        .join("docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md");
+        .join("docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md");
     assert!(
         path.exists(),
         "AccessGuard MD MUST exist at {}",

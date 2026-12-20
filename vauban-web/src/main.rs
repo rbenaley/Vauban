@@ -191,6 +191,38 @@ fn init_rdp_proxy_client() -> Option<Arc<ProxyRdpClient>> {
 /// `VAUBAN_PROXY_IACS_IPC_READ` and `VAUBAN_PROXY_IACS_IPC_WRITE` are
 /// set by the supervisor, `None` otherwise (dev / test mode -- IACS
 /// connect is fail-closed without this client).
+/// The client of the SQL proxy, from the pipe the supervisor created.
+///
+/// `None` when the SQL listener is off or the pipe is absent (no
+/// supervisor): no SQL mandate is issued then. The variables are
+/// removed in every case. With the listener on, the service stays
+/// unavailable until the proxy says it is ready.
+fn init_db_proxy_client(enabled: bool) -> Option<Arc<vauban_web::ipc::ProxyDbClient>> {
+    use std::os::unix::io::RawFd;
+
+    let read = std::env::var("VAUBAN_PROXY_DB_IPC_READ").ok();
+    let write = std::env::var("VAUBAN_PROXY_DB_IPC_WRITE").ok();
+    unsafe {
+        std::env::remove_var("VAUBAN_PROXY_DB_IPC_READ");
+        std::env::remove_var("VAUBAN_PROXY_DB_IPC_WRITE");
+    }
+    if !enabled {
+        return None;
+    }
+    let read_fd: RawFd = read?.parse().ok()?;
+    let write_fd: RawFd = write?.parse().ok()?;
+    match vauban_web::ipc::ProxyDbClient::new(read_fd, write_fd) {
+        Ok(client) => {
+            tracing::info!("SQL proxy client initialized (running under supervisor)");
+            Some(client)
+        }
+        Err(e) => {
+            tracing::warn!("Failed to initialize SQL proxy client: {}", e);
+            None
+        }
+    }
+}
+
 fn init_mcp_proxy_client() -> Option<Arc<vauban_web::ipc::ProxyMcpClient>> {
     use std::os::unix::io::RawFd;
 
@@ -869,6 +901,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
     // Create MCP proxy client if running under supervisor.
     // IPC pump starts after AppState so McpProxyReady can reap leftover rows.
     let proxy_mcp = init_mcp_proxy_client();
+    let proxy_db = init_db_proxy_client(config.ssh.database.enabled);
 
     // Create vault crypto client if running under supervisor
     let vault_client = init_vault_client();
@@ -970,13 +1003,15 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         });
     let iacs_recording_telemetry =
         vauban_web::services::system_health::IacsRecordingTelemetry::default();
-    let system_health_cache =
-        std::sync::Arc::new(vauban_web::services::system_health::SystemHealthCache::new(
+    let system_health_cache = std::sync::Arc::new(
+        vauban_web::services::system_health::SystemHealthCache::new(
             db_pool.clone(),
             broker_latency_tracker,
             http_rate.clone(),
             Some(iacs_recording_telemetry.clone()),
-        ));
+        )
+        .with_sql_listener(config.ssh.database.enabled, proxy_db.clone()),
+    );
 
     // Create application state
     let app_state = AppState {
@@ -992,6 +1027,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         rdp_proxy: rdp_proxy.clone(),
         proxy_iacs,
         proxy_mcp: proxy_mcp.clone(),
+        proxy_db: proxy_db.clone(),
         supervisor: supervisor_client.clone(),
         vault_client,
         audit_client,
@@ -1056,6 +1092,29 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
             pump_ctx.clone(),
         );
         tracing::info!("MCP proxy IPC processing task started");
+    }
+
+    // SQL proxy pipe: its state ("ready") and its reports. Exactly one
+    // reader. When the pipe ends the service is unavailable again and
+    // the linked restart is asked, as for the other proxies.
+    if let Some(ref client) = app_state.proxy_db {
+        let client_clone = Arc::clone(client);
+        let event_state = app_state.clone();
+        spawn_ipc_pump(
+            "db_proxy",
+            async move {
+                client_clone
+                    .process_incoming(|message| {
+                        let state = event_state.clone();
+                        async move {
+                            vauban_web::services::db_mandate::on_proxy_event(&state, message).await;
+                        }
+                    })
+                    .await
+            },
+            pump_ctx.clone(),
+        );
+        tracing::info!("SQL proxy IPC processing task started");
     }
 
     // VAU-008: periodically evict abandoned MFA enrolment candidates so the
@@ -1698,6 +1757,20 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
                 Redirect::permanent(&format!("/accounts/all-login-sessions/{uuid}/revoke"))
             }),
         )
+        // SQL access (`[ssh.database]`): the caller's mandates, and
+        // every mandate for a holder of `sessions:supervise`.
+        .route(
+            "/accounts/db-mandates",
+            get(handlers::web::db_mandates_page),
+        )
+        .route(
+            "/accounts/db-mandates/rows",
+            get(handlers::web::db_mandate_rows),
+        )
+        .route(
+            "/accounts/db-mandates/{uuid}/revoke",
+            post(handlers::web::revoke_db_mandate),
+        )
         .route(
             "/accounts/sftp-mandates",
             get(handlers::web::sftp_mandates_page),
@@ -1775,6 +1848,12 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
         .route(
             "/sessions/recordings/{uuid}/journal",
             get(handlers::web::sftp_journal),
+        )
+        // Journal of a SQL connection, as a table. `admin_view`, 404
+        // otherwise.
+        .route(
+            "/sessions/recordings/{uuid}/sql-journal",
+            get(handlers::web::db_journal),
         )
         .route(
             "/sessions/recordings/{id}/play",
@@ -2002,6 +2081,13 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
             "/assets/{uuid}/sftp-mandate",
             post(handlers::web::issue_sftp_mandate_for_asset),
         )
+        // SQL access for native clients (`[ssh.database]`). User zone:
+        // a mandate is for the caller. Answers 404 while the listener
+        // is off or without the permission of the engine of the asset.
+        .route(
+            "/assets/{uuid}/db-mandate",
+            post(handlers::web::issue_db_mandate_for_asset),
+        )
         .route(
             "/sessions/terminal/{session_id}/sftp-mandate",
             post(handlers::web::issue_sftp_mandate_from_terminal),
@@ -2089,6 +2175,9 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
             "/{uuid}/test-key-auth",
             post(handlers::web::test_ssh_key_auth),
         )
+        // Test of the route of a SQL asset: one-shot, no session row,
+        // no journal. `assets:manage`, decided again by vauban-access.
+        .route("/{uuid}/test-db-route", post(handlers::web::test_db_route))
         // VAU-001: admin fetch + pin of the RDP server TLS certificate
         // (TOFU). Mirrors `fetch-host-key`. Lives under `/assets/manage/*`
         // (gated by `require_assets_manage` + an in-handler re-check).

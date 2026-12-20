@@ -42,7 +42,7 @@ pub struct RdpSessionOpenRequest {
     /// refuses to connect at all when this is `None`. Mirrors the SSH
     /// `expected_host_key` contract.
     pub expected_cert_fingerprint: Option<String>,
-    /// Cryptographic session token (BLAKE3-keyed MAC) issued by
+    /// Signed session token (Ed25519 + ML-DSA-65) issued by
     /// vauban-access, verified by vauban-proxy-rdp BEFORE
     /// `AccessGuard::authorize`. Mirrors `SshSessionOpenRequest`.
     pub session_token: Vec<u8>,

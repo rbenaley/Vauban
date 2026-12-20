@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use shared::ipc::{IpcChannel, IpcError, clear_cloexec, socketpair_for_fd_passing};
 use shared::messages::{ControlMessage, Message, SensitiveString, ServiceStats};
-use shared::session_token::TokenKey;
+use shared::session_token::TokenIssuerKey;
 
 /// One step of a running leaf (a Pong, a tunnel close, an exit). Under
 /// a loaded machine a step can take seconds; none takes a minute.
@@ -186,7 +186,13 @@ impl LeafHarness {
             inherited.push(fd_socket_leaf.as_raw_fd());
         }
         if !topo.no_token_key {
-            cmd.env("VAUBAN_SESSION_TOKEN_KEY", TokenKey::generate().to_base64());
+            cmd.env(
+                "VAUBAN_SESSION_TOKEN_VERIFYING_KEY",
+                TokenIssuerKey::generate()
+                    .unwrap()
+                    .verifying_key()
+                    .to_base64(),
+            );
         }
         for (name, value) in &topo.env {
             cmd.env(name, value);

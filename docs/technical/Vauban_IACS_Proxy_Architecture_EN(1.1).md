@@ -118,10 +118,10 @@ Pinned end-to-end by [`vauban-web/tests/web/iacs_local_forward_port_test.rs`](md
    - Read `industrial.iacs_tunnel.bind_addr` from `vauban.conf`.
    - `bind(2)` a TCP listening socket. The privileged `bind` step lives here so the proxy can stay sandboxed.
    - `mem::forget` the `TcpListener` so the kernel keeps the FD open across the `forget`; export the raw FD via `VAUBAN_IACS_LISTENER_FD`.
-2. **Supervisor fork** the proxy as `vauban_iacs:vauban_iacs` (uid 908, gid 908).
+2. **Supervisor fork** the proxy as `vb-iacs:vb-iacs` (uid 908, gid 908).
 3. **Proxy boot**:
    - Read `VAUBAN_IACS_LISTENER_FD` BEFORE `cap_enter`.
-   - Initialize `shared::session_token::proxy_gate::init_from_env` (consumes and clears `VAUBAN_SESSION_TOKEN_KEY_*`).
+   - Initialize `shared::session_token::proxy_gate::init_from_env` (consumes and clears `VAUBAN_SESSION_TOKEN_VERIFYING_KEY`; since crates 0.9.65 the proxy holds a verifying key only).
    - Initialize `shared::access_guard::AccessGuard::from_env(PROTOCOL_IACS_TUNNEL, state)` (consumes and clears `VAUBAN_ACCESS_IPC_*`).
    - Call `shared::capsicum::setup_service_sandbox_with_listeners(...)` to grant the listener FD `cap_listen | cap_accept` and enter Capsicum capability mode.
 4. **Steady state**:
@@ -149,7 +149,7 @@ The proxy also speaks the existing supervisor surface (`TcpConnectRequest` / `Tc
 Three independent layers gate every IACS tunnel session:
 
 1. **Casbin / `PermissionContext`** (functional capability). `vauban-web`'s IACS handler is gated by Casbin permissions through the `PermissionContext` middleware. A user without the `iacs:request` permission can never reach the handler.
-2. **Cryptographic session-token gate**. `vauban-web` mints a BLAKE3-keyed token bound to `(session_id, user_uuid, asset_uuid, host, port, protocol="iacs_tunnel", target_service=ProxyIacs)`. The supervisor verifies the token before any DNS / connect (`Verifier::Supervisor`); the proxy verifies it again on `IacsTunnelOpen` (`Verifier::Proxy`). A token minted for SSH cannot be replayed on the IACS surface (the protocol binding rejects it). A token minted for asset A cannot be replayed against asset B (the `(host, port)` binding rejects it).
+2. **Cryptographic session-token gate**. On the request of `vauban-web`, `vauban-access` signs a token (Ed25519 and ML-DSA-65 since crates 0.9.65) bound to `(session_id, user_uuid, asset_uuid, host, port, protocol="iacs_tunnel", target_service=ProxyIacs)`. The supervisor verifies the token before any DNS / connect (`Verifier::Supervisor`); the proxy verifies it again on `IacsTunnelOpen` (`Verifier::Proxy`). A token minted for SSH cannot be replayed on the IACS surface (the protocol binding rejects it). A token minted for asset A cannot be replayed against asset B (the `(host, port)` binding rejects it).
 3. **AccessGuard re-check**. After the token verifies, `vauban-proxy-iacs` runs `AccessGuard::authorize(&user_uuid, &asset_uuid)` against `vauban-access`. This re-checks the access-rule layer (a Casbin grant is necessary but not sufficient: an access rule restricts *which assets* the user can reach with the IACS protocol). A mid-flight access-rule revoke between token mint and `IacsTunnelOpen` is caught here.
 
 The three layers are checked in order, fail-closed; any failure refuses the tunnel.
@@ -186,7 +186,7 @@ sequenceDiagram
     W->>W: Casbin gate (iacs:request) + EWS pinning
     W->>W: insert proxy_sessions row<br/>(tunnel_target_addr = asset.hostname:asset.port)
     W->>A: IssueSessionToken { user, asset, "iacs_tunnel", host, port, ProxyIacs }
-    A-->>W: SessionToken (BLAKE3)
+    A-->>W: SessionToken (signed)
     W->>P: IacsTunnelOpen { ... session_token ... }
     P->>P: session_token_gate::verify_proxy
     P->>A: CheckAccessByUuid (AccessGuard re-check)

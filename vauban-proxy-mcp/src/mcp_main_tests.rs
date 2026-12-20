@@ -785,7 +785,7 @@ async fn visit_handlers_ignore_other_messages() {
     handle_mcp_hitl_decision(&state, other()).await;
     let audit = McpAudit::from_env(None).attach_blackhole();
     assert!(
-        handle_mcp_discover(&audit, None, None, other())
+        handle_mcp_discover(&GatewayState::new(audit, None), None, None, other())
             .await
             .is_none()
     );
@@ -964,6 +964,7 @@ fn discover_msg(sid: &str, host: &str, port: u16, pin: Option<String>) -> Messag
             target_service: shared::messages::Service::ProxyMcp,
         },
     )
+    .unwrap()
     .to_bytes()
     .unwrap();
     Message::McpDiscover {
@@ -996,7 +997,7 @@ async fn discover_on(
     };
     let dir = tempfile::tempdir().unwrap();
     match handle_mcp_discover(
-        &McpAudit::with_recording_dir(dir.path().to_path_buf()),
+        &GatewayState::new(McpAudit::with_recording_dir(dir.path().to_path_buf()), None),
         map,
         None,
         msg,

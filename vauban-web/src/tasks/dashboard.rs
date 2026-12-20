@@ -427,6 +427,7 @@ async fn fetch_recent_activity(db_pool: &DbPool) -> Result<Vec<ActivityItem>, St
                 "ssh" => "SSH session started",
                 "rdp" => "RDP session started",
                 "sftp" => "SFTP transfer started",
+                "mysql" | "postgres" => "SQL connection opened",
                 _ => "Session started",
             };
             ActivityItem {

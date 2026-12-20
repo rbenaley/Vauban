@@ -51,6 +51,14 @@ impl AccessRuleDetailData {
             .join(", ")
     }
 
+    /// True when the rule grants a SQL protocol: its users then share
+    /// the SQL role of each asset it covers.
+    pub fn grants_sql(&self) -> bool {
+        self.allowed_protocols
+            .iter()
+            .any(|p| shared::db_mandate::Engine::from_protocol(p).is_some())
+    }
+
     /// Human-readable duration (e.g. "2h", "30min", "Unlimited").
     pub fn duration_display(&self) -> String {
         crate::utils::duration_display(self.max_session_duration)
@@ -94,6 +102,53 @@ mod tests {
             updated_at: "2026-01-02 00:00:00".to_string(),
             created_by: None,
             updated_by: None,
+        }
+    }
+
+    /// A rule that grants a SQL protocol says, on its page, that its
+    /// users share the SQL role; a rule that grants none says nothing.
+    #[test]
+    fn a_rule_that_grants_sql_says_its_users_share_the_role() {
+        let render = |protocols: &[&str]| {
+            let mut rule = create_test_rule();
+            rule.allowed_protocols = protocols.iter().map(|p| p.to_string()).collect();
+            let (title, user, vauban, messages, language_code, sidebar_content, header_user) =
+                crate::templates::base::BaseTemplate::new(
+                    "Rule".to_string(),
+                    None,
+                    chrono_tz::Tz::UTC,
+                )
+                .into_fields();
+            let grants = rule.grants_sql();
+            let html = AccessRuleDetailTemplate {
+                title,
+                user,
+                vauban,
+                messages,
+                language_code,
+                sidebar_content,
+                header_user,
+                rule,
+            }
+            .render()
+            .unwrap();
+            (grants, html)
+        };
+        for sql in [&["postgres"][..], &["ssh", "mysql"][..]] {
+            let (grants, html) = render(sql);
+            assert!(grants);
+            assert!(html.contains("data-testid=\"sql-shared-role-notice\""));
+            assert!(html.contains("The members of Dev Team share the SQL role"));
+        }
+        for other in [
+            &["ssh", "rdp"][..],
+            &["sftp"][..],
+            &[][..],
+            &["postgresql"][..],
+        ] {
+            let (grants, html) = render(other);
+            assert!(!grants, "{other:?}");
+            assert!(!html.contains("sql-shared-role-notice"), "{other:?}");
         }
     }
 

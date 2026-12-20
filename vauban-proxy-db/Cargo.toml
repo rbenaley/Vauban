@@ -1,0 +1,69 @@
+[package]
+name = "vauban-proxy-db"
+description = "Vauban - SQL proxy (russh sshd for the tunnels of SQL clients)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# `db-mandate`: the shape and the hash of the secret a client presents,
+# the bounds of the listener, the address book and the admission
+# counters shared with the SFTP listener.
+# `session-token`: this process holds the verifying key, pinned by
+# `service_verifies_session_tokens` in vauban-supervisor. It signs
+# nothing.
+# `correlated-ipc`: the request/response pipe to vauban-access.
+# `iacs-host-key`: reads the host key of the listener from the
+# descriptor the supervisor prepared.
+shared = { workspace = true, features = ["db-mandate", "session-token", "correlated-ipc", "iacs-host-key", "ssh-client"] }
+
+libc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+
+tokio.workspace = true
+
+# The lines of a journal.
+serde_json.workspace = true
+
+# Clear credentials, erased when dropped.
+secrecy.workspace = true
+
+# russh sshd, facing the SQL clients.
+russh.workspace = true
+async-trait.workspace = true
+
+# TLS to the SQL engines: the chain, the name and, when the asset has
+# one, the pin of the leaf certificate.
+tokio-rustls = "0.26"
+webpki-roots = "0.26"
+sha2 = "0.10"
+
+# PostgreSQL adapter. `postgres-protocol` builds the messages sent to
+# the engine and runs SCRAM-SHA-256; it works on bytes and opens
+# nothing. Pinned to an exact version (ADR 012). BLAKE3 is the hash of
+# what a COPY carried. `getrandom` draws the cancel pairs.
+postgres-protocol = "=0.6.13"
+bytes = "1"
+blake3.workspace = true
+getrandom = { workspace = true }
+
+# MySQL and MariaDB adapter: SHA-1 for mysql_native_password and RSA
+# OAEP for caching_sha2_password, from the provider the TLS of this
+# process already uses. No second cryptographic library.
+aws-lc-rs = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+# Tests of the TLS verifier and of the PostgreSQL adapter build a
+# private CA and its leaves.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# Sequences of protocol messages.
+proptest = "1"

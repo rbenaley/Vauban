@@ -31,6 +31,10 @@ pub struct AccessRuleCreateForm {
     /// SFTP for native clients. A protocol of its own, not implied by
     /// `allowed_ssh`.
     pub allowed_sftp: bool,
+    /// MySQL / MariaDB by mandate. A protocol of its own.
+    pub allowed_mysql: bool,
+    /// PostgreSQL by mandate. A protocol of its own.
+    pub allowed_postgres: bool,
     /// Master "IACS (all industrial protocols)" toggle. When true,
     /// the persisted `allowed_protocols` carries every `iacs_*`
     /// value in lockstep so a rule on the virtual "All assets"
@@ -59,6 +63,8 @@ impl Default for AccessRuleCreateForm {
             allowed_ssh: false,
             allowed_rdp: false,
             allowed_sftp: false,
+            allowed_mysql: false,
+            allowed_postgres: false,
             allowed_iacs: false,
             valid_from: String::new(),
             valid_until: String::new(),
@@ -97,6 +103,10 @@ pub struct AccessRuleCreateTemplate {
     /// `[ssh.sftp].enabled`. When `false` the SFTP checkbox is hidden;
     /// an `sftp` protocol already on a rule is kept across edits.
     pub sftp_enabled: bool,
+    /// `[ssh.database].enabled`. When `false` the MySQL and PostgreSQL
+    /// checkboxes are hidden; a SQL protocol already on a rule is kept
+    /// across edits.
+    pub sql_enabled: bool,
 }
 
 #[cfg(test)]
@@ -174,6 +184,7 @@ mod tests {
             }],
             industrial_enabled: true,
             sftp_enabled: false,
+            sql_enabled: false,
         };
         let html = template
             .render()

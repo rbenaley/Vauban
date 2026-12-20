@@ -340,6 +340,15 @@
                             SFTP access
                         </a>
                         {% endif %}
+                        {# Gated on the Casbin permission of either SQL engine,  #}
+                        {# both off while `[ssh.database].enabled = false`: the #}
+                        {# link and the page disappear together.                #}
+                        {% if sc.perms.assets_connect_mysql || sc.perms.assets_connect_postgres %}
+                        <a href="/accounts/db-mandates"
+                           class="block rounded-md py-2 pl-11 pr-2 text-sm leading-6 text-gray-400 hover:bg-gray-700 hover:text-white">
+                            SQL access
+                        </a>
+                        {% endif %}
                         <a href="/accounts/apikeys"
                            class="block rounded-md py-2 pl-11 pr-2 text-sm leading-6 text-gray-400 hover:bg-gray-700 hover:text-white">
                             API keys

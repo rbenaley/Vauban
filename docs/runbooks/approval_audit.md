@@ -181,7 +181,7 @@ treated as a security incident:
 ## Related
 
 - [IAM Architecture §15.9](../technical/Vauban_IAM_Architecture_EN(1.1).md#159-approval-audit--separation-of-duties)
-- [AccessGuard Architecture](../technical/Vauban_AccessGuard_Architecture_EN(1.0).md)
+- [AccessGuard Architecture](../technical/Vauban_AccessGuard_Architecture_EN(1.1).md)
 - [Virtual asset group runbook](virtual_asset_group.md)
 - [IPC topology debugging](ipc_topology_debugging.md)
 - [Authorization gaps smoke test](authz_gaps_smoke_test.md) - API access requests carry the rule duration, credential placeholder, and audit event

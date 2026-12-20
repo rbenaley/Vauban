@@ -740,6 +740,7 @@ async fn battle_a_terminate_never_waits_behind_a_discovery() {
                 target_service: shared::messages::Service::ProxyMcp,
             },
         )
+        .unwrap()
         .to_bytes()
         .unwrap()
     };

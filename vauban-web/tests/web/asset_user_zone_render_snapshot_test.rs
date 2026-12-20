@@ -63,8 +63,16 @@ fn sample_user_item() -> AssetListItem {
         require_mfa: false,
         is_iacs: false,
         iacs_protocol_label: String::new(),
+        identity: vauban_web::services::asset_list_identity::AssetListIdentity::plain(
+            "app.example.com",
+            22,
+        ),
+        list_name_is_link: false,
         sftp: Default::default(),
         terminal_hidden: false,
+        is_sql: false,
+        sql: Default::default(),
+        sql_engine_label: "",
     }
 }
 
@@ -203,6 +211,9 @@ fn user_zone_iacs_asset_renders_protocol_tag_inline_with_status_badge() {
     item.status = "online".to_string();
     item.is_iacs = true;
     item.iacs_protocol_label = "modbus".to_string();
+    item.identity.is_iacs = true;
+    item.identity.iacs_protocol_label = "modbus".to_string();
+    item.identity.endpoint_label = "127.0.0.1:502".to_string();
 
     let template = AssetListTemplate {
         title: "Assets".to_string(),

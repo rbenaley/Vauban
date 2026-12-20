@@ -87,6 +87,7 @@ fn make_manage_detail(
             uuid: Uuid::new_v4().to_string(),
             name: "Production DB".to_string(),
             hostname: "db.example.com".to_string(),
+            endpoint_label: "db.example.com:22".to_string(),
             port: 22,
             asset_type: "ssh".to_string(),
             badge_label: "SSH".to_string(),
@@ -106,6 +107,7 @@ fn make_manage_detail(
             rdp_server_cert_fingerprint: None,
             rdp_server_cert_mismatch: false,
             mcp_tunnel_spki: None,
+            sql_route: None,
         },
     }
 }

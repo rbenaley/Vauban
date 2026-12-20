@@ -389,12 +389,15 @@ async fn e2e_lost_tools_call_not_replayed() {
     assert_eq!(e.up.tool_calls(), 1);
 }
 
-pub(crate) fn token_key() -> &'static shared::session_token::TokenKey {
-    use shared::session_token::TokenKey;
-    static KEY: std::sync::OnceLock<TokenKey> = std::sync::OnceLock::new();
+/// The key pair of this test binary. The gate is given the verifying
+/// half, as the supervisor gives it to the leaf; the issuer half is
+/// returned to the tests, which sign as `vauban-access` does.
+pub(crate) fn token_key() -> &'static shared::session_token::TokenIssuerKey {
+    use shared::session_token::TokenIssuerKey;
+    static KEY: std::sync::OnceLock<TokenIssuerKey> = std::sync::OnceLock::new();
     KEY.get_or_init(|| {
-        let key = TokenKey::from_bytes([0x5a; 32]);
-        match session_token_gate::init_with_key(TokenKey::from_bytes([0x5a; 32])) {
+        let key = TokenIssuerKey::generate().expect("random");
+        match session_token_gate::init_with_key(key.verifying_key()) {
             Ok(()) | Err(session_token_gate::ProxyGateError::AlreadyInitialized) => {}
             Err(e) => panic!("session token key: {e}"),
         }
@@ -402,8 +405,62 @@ pub(crate) fn token_key() -> &'static shared::session_token::TokenKey {
     })
 }
 
-/// `McpDiscover` on a brokered FD to `up`, as vauban-web sends it.
+/// A state with no session and no re-broker, as a leaf that only runs
+/// a discovery.
+fn discover_state() -> GatewayState {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("mcp-discover-{}-{n}", std::process::id()));
+    let rec = crate::mcp_recording::McpRecording::with_storage_base(dir);
+    GatewayState::new(McpAudit::with_recording(rec).attach_blackhole(), None)
+}
+
+/// Stands for the supervisor broker: every `TcpConnectRequest` the leaf
+/// sends is answered with a new TCP connection to `up`, delivered in
+/// `pending` under the session of the request. Returns how many
+/// requests it served.
+fn wire_reconnecting_rebroker(
+    state: &GatewayState,
+    pending: PendingConnections,
+    up: &FakeUpstream,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    use std::os::fd::OwnedFd;
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = served.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let inject = Arc::clone(&pending);
+    let addr = up.addr;
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            let Message::TcpConnectRequest { session_id, .. } = msg else {
+                continue;
+            };
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let fd = OwnedFd::from(tcp.into_std().unwrap());
+            inject.lock().await.insert(session_id, fd.into());
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let _ = state.rebroker.set(Arc::new(
+        crate::upstream_rebroker::McpUpstreamRebroker::new(tx, pending),
+    ));
+    served
+}
+
+/// `McpDiscover` on a brokered FD to `up`, as vauban-web sends it, on a
+/// leaf with no re-broker.
 async fn discover(up: &FakeUpstream, pin: Option<String>) -> Message {
+    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    discover_on(&discover_state(), pending, up, pin).await
+}
+
+/// `McpDiscover` on `state`, whose pending map is `pending`.
+async fn discover_on(
+    state: &GatewayState,
+    pending: PendingConnections,
+    up: &FakeUpstream,
+    pin: Option<String>,
+) -> Message {
     use shared::session_token::{SessionToken, SessionTokenParams};
     use std::os::fd::OwnedFd;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -425,13 +482,13 @@ async fn discover(up: &FakeUpstream, pin: Option<String>) -> Message {
             target_service: shared::messages::Service::ProxyMcp,
         },
     )
+    .unwrap()
     .to_bytes()
     .unwrap();
-    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let fd = OwnedFd::from(up.tcp().await.into_std().unwrap());
     pending.lock().await.insert(sid.clone(), fd.into());
     handle_mcp_discover(
-        &crate::audit::McpAudit::with_recording_dir(std::env::temp_dir().join("mcp-discover-e2e")),
+        state,
         Some(pending),
         None,
         Message::McpDiscover {
@@ -448,6 +505,154 @@ async fn discover(up: &FakeUpstream, pin: Option<String>) -> Message {
     )
     .await
     .unwrap()
+}
+
+fn methods(up: &FakeUpstream) -> Vec<String> {
+    up.received()
+        .iter()
+        .map(|r| r.body["method"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// The upstream answers `initialize` in a chunked SSE stream it never
+/// ends. The connection cannot carry the next request: the discovery
+/// asks the broker for another one, once, and records the catalogue.
+#[tokio::test]
+async fn e2e_discover_on_open_sse_rebrokers_and_lists_tools() {
+    let up = FakeUpstream::start(Mode {
+        framing: crate::test_upstream::Framing::SseOpen,
+        session_id: Some("disc-open".into()),
+        ..Mode::default()
+    })
+    .await;
+    let state = discover_state();
+    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let served = wire_reconnecting_rebroker(&state, Arc::clone(&pending), &up);
+
+    let Message::McpDiscovered {
+        success,
+        tools_json,
+        error,
+        ..
+    } = discover_on(&state, pending, &up, Some(up.spki_pin.clone())).await
+    else {
+        panic!("expected McpDiscovered");
+    };
+    assert!(success, "{error:?}");
+    let listed: Value = serde_json::from_str(&tools_json.unwrap()).unwrap();
+    assert_eq!(listed["result"]["tools"][0]["name"], "echo");
+
+    assert_eq!(
+        methods(&up),
+        ["initialize", "notifications/initialized", "tools/list"]
+    );
+    let rx = up.received();
+    // The upstream session identifier is carried to the new connection.
+    for r in &rx[1..] {
+        assert_eq!(
+            r.headers.get("mcp-session-id").map(String::as_str),
+            Some("disc-open")
+        );
+    }
+    // Nothing was written into the stream `initialize` left open: the
+    // next request came on another connection.
+    assert_ne!(rx[0].conn, rx[1].conn);
+    assert_eq!(rx[1].conn, rx[2].conn);
+    assert_eq!(up.connections(), 2);
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Without a re-broker the discovery fails as before: it opens no
+/// connection of its own, and the open stream receives nothing more.
+#[tokio::test]
+async fn e2e_discover_on_open_sse_without_rebroker_fails_closed() {
+    let up = FakeUpstream::start(Mode {
+        framing: crate::test_upstream::Framing::SseOpen,
+        ..Mode::default()
+    })
+    .await;
+    let Message::McpDiscovered { success, error, .. } =
+        discover(&up, Some(up.spki_pin.clone())).await
+    else {
+        panic!("expected McpDiscovered");
+    };
+    assert!(!success);
+    let error = error.unwrap();
+    assert!(error.starts_with("tools/list:"), "{error}");
+    assert!(
+        error.contains("a new upstream connection is required"),
+        "{error}"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(methods(&up), ["initialize"]);
+    assert_eq!(up.connections(), 1);
+}
+
+/// A broker that gives nothing: the discovery fails, with one attempt
+/// per post and no other way out.
+#[tokio::test]
+async fn e2e_discover_on_open_sse_with_a_silent_broker_fails_closed() {
+    let up = FakeUpstream::start(Mode {
+        framing: crate::test_upstream::Framing::SseOpen,
+        ..Mode::default()
+    })
+    .await;
+    let state = discover_state();
+    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = asked.clone();
+    tokio::spawn(async move {
+        while rx.recv().await.is_some() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let mut rebroker = crate::upstream_rebroker::McpUpstreamRebroker::new(tx, Arc::clone(&pending));
+    rebroker.fd_wait = Duration::from_millis(100);
+    let _ = state.rebroker.set(Arc::new(rebroker));
+
+    let Message::McpDiscovered { success, error, .. } =
+        discover_on(&state, pending, &up, Some(up.spki_pin.clone())).await
+    else {
+        panic!("expected McpDiscovered");
+    };
+    assert!(!success);
+    assert!(error.unwrap().contains("rebroker open"));
+    // One request to the broker for `notifications/initialized`, one
+    // for `tools/list`: one attempt per post, not a loop.
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(methods(&up), ["initialize"]);
+}
+
+/// A session: `tools/list` after an `initialize` answered in an open SSE
+/// stream goes through the re-broker that sessions already use.
+#[tokio::test]
+async fn e2e_session_request_after_open_sse_goes_through_the_rebroker() {
+    let e = E2e::start_with(
+        Mode {
+            framing: crate::test_upstream::Framing::SseOpen,
+            ..Mode::default()
+        },
+        |sess| {
+            // What the re-broker presents to the supervisor.
+            sess.upstream_host = "localhost".into();
+            sess.session_token = b"token-of-the-visit".to_vec().into();
+        },
+    )
+    .await;
+    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let served = wire_reconnecting_rebroker(&e.state, pending, &e.up);
+
+    let (st, first) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    let (st, second) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{second}");
+    assert_eq!(second["result"]["tools"][0]["name"], "echo");
+
+    let rx = e.up.received();
+    assert_eq!(rx.len(), 2);
+    assert_ne!(rx[0].conn, rx[1].conn, "the open stream is not reused");
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// Findings 7 and 9 on discover: pinned TLS, SSE responses, upstream
@@ -614,6 +819,7 @@ pub(crate) fn mint_open_token(sid: &str, port: u16) -> Vec<u8> {
             target_service: shared::messages::Service::ProxyMcp,
         },
     )
+    .unwrap()
     .to_bytes()
     .unwrap()
 }

@@ -313,3 +313,4 @@ GROUP BY recording_format;
 | Traffic to targets not measured | Network figures cover the browser side only |
 | Benchmark content is synthetic | Real desktops may cost more or less per frame |
 | One resolution observed live (1280x720) | Other resolutions are scaled by pixel count |
+| SQL access (`vauban-proxy-db`) not measured | No CPU, memory, latency or descriptor figure exists yet. What is known is structural: results are relayed as a stream and not held; each SQL connection holds one socket to the client side, one to the engine and one journal file; a journal is at most 64 MiB per SQL connection; a tunnel carries at most `max_channels_per_transport` connections and a mandate at most `max_transports_per_mandate` tunnels. Measure before sizing a deployment with many SQL users: [SQL access smoke test](../runbooks/db_mandate_smoke_test.md), section D |

@@ -34,6 +34,10 @@ pub enum Framing {
     Sse,
     /// SSE whose answers first announce `notifications/tools/list_changed`.
     SseListChanged,
+    /// A chunked SSE stream that is never ended: the response event is
+    /// sent, no final chunk follows, and the connection stays open. What
+    /// a server does when it keeps the stream for later notifications.
+    SseOpen,
 }
 
 /// Scenario knobs, mutable while the server runs.
@@ -118,6 +122,8 @@ pub struct Received {
     pub body: Value,
     /// The body bytes as they arrived, before any parse.
     pub raw: String,
+    /// Which accepted connection carried the request, from 1.
+    pub conn: u32,
 }
 
 #[derive(Default)]
@@ -128,6 +134,7 @@ struct Shared {
     /// `tools/list` being answered now, and the most at once.
     lists_now: u32,
     lists_max: u32,
+    connections: u32,
 }
 
 /// Running fake upstream.
@@ -187,7 +194,12 @@ impl FakeUpstream {
                 let shared = Arc::clone(&srv_shared);
                 tokio::spawn(async move {
                     if let Ok(tls) = acceptor.accept(tcp).await {
-                        serve_connection(tls, shared).await;
+                        let conn = {
+                            let mut g = shared.lock().unwrap();
+                            g.connections += 1;
+                            g.connections
+                        };
+                        serve_connection(tls, shared, conn).await;
                     }
                 });
             }
@@ -219,6 +231,11 @@ impl FakeUpstream {
 
     pub fn tool_calls(&self) -> u32 {
         self.shared.lock().unwrap().tool_calls
+    }
+
+    /// TLS connections served so far.
+    pub fn connections(&self) -> u32 {
+        self.shared.lock().unwrap().connections
     }
 }
 
@@ -318,6 +335,20 @@ async fn write_response<S: AsyncWrite + Unpin>(
             s.write_all(head.as_bytes()).await?;
             s.write_all(event.as_bytes()).await?;
         }
+        Framing::SseOpen => {
+            let event = format!(
+                "event: message\r\ndata: {}\r\n\r\n",
+                String::from_utf8_lossy(&json)
+            );
+            head.push_str("Content-Type: text/event-stream\r\n");
+            head.push_str("Connection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n");
+            s.write_all(head.as_bytes()).await?;
+            s.write_all(format!("{:x}\r\n", event.len()).as_bytes())
+                .await?;
+            s.write_all(event.as_bytes()).await?;
+            // No final chunk: the stream is left open.
+            s.write_all(b"\r\n").await?;
+        }
     }
     s.flush().await
 }
@@ -372,7 +403,11 @@ fn tools_list_page(mode: &Mode, cursor: Option<&Value>) -> Value {
     page
 }
 
-async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, shared: Arc<Mutex<Shared>>) {
+async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut s: S,
+    shared: Arc<Mutex<Shared>>,
+    conn: u32,
+) {
     let mut buf = Vec::new();
     while let Some((headers, raw)) = read_request(&mut s, &mut buf).await {
         let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
@@ -388,6 +423,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, shared: A
                 headers: headers.clone(),
                 body: body.clone(),
                 raw: String::from_utf8_lossy(&raw).into_owned(),
+                conn,
             });
             if method == "tools/call" {
                 g.tool_calls += 1;
@@ -398,7 +434,11 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, shared: A
         let accepts_sse = headers
             .get("accept")
             .is_some_and(|a| a.contains("text/event-stream") && a.contains("application/json"));
-        if matches!(mode.framing, Framing::Sse | Framing::SseListChanged) && !accepts_sse {
+        if matches!(
+            mode.framing,
+            Framing::Sse | Framing::SseListChanged | Framing::SseOpen
+        ) && !accepts_sse
+        {
             if write_response(&mut s, 406, Framing::ContentLength, &[], None)
                 .await
                 .is_err()

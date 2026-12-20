@@ -92,6 +92,12 @@ pub enum AssetType {
     /// Model Context Protocol asset. The upstream is reached only
     /// through a supervisor-brokered FD; the operator sets the port.
     Mcp,
+    /// MySQL or MariaDB server: both speak the same wire protocol.
+    /// Reached by one of the three routes of [`DbRoute`], never by
+    /// plain TCP.
+    Mysql,
+    /// PostgreSQL server. Same routes.
+    Postgres,
 }
 
 /// Asset family: orthogonal to the underlying protocol, used to drive
@@ -171,6 +177,8 @@ impl AssetType {
             Self::IacsIec61850 => "iacs_iec61850",
             Self::IacsTcp => "iacs_tcp",
             Self::Mcp => "mcp",
+            Self::Mysql => "mysql",
+            Self::Postgres => "postgres",
         }
     }
 
@@ -192,6 +200,8 @@ impl AssetType {
             "iacs_iec61850" => Ok(Self::IacsIec61850),
             "iacs_tcp" => Ok(Self::IacsTcp),
             "mcp" => Ok(Self::Mcp),
+            "mysql" => Ok(Self::Mysql),
+            "postgres" => Ok(Self::Postgres),
             other => Err(AssetTypeParseError(other.to_string())),
         }
     }
@@ -237,6 +247,10 @@ impl AssetType {
             Self::IacsTcp => None,
             // Public MCP servers are HTTPS on 443.
             Self::Mcp => Some(443),
+            Self::Mysql => Some(i32::from(shared::db_mandate::Engine::Mysql.default_port())),
+            Self::Postgres => Some(i32::from(
+                shared::db_mandate::Engine::Postgres.default_port(),
+            )),
         }
     }
 
@@ -253,7 +267,25 @@ impl AssetType {
     /// Whether this asset_type belongs to the classical IT family
     /// (SSH, RDP).
     pub fn is_it(&self) -> bool {
-        matches!(self, Self::Ssh | Self::Rdp | Self::Mcp)
+        matches!(
+            self,
+            Self::Ssh | Self::Rdp | Self::Mcp | Self::Mysql | Self::Postgres
+        )
+    }
+
+    /// The SQL engine of this asset type, `None` for every other
+    /// type. A SQL asset has a route; no other asset has one.
+    pub fn sql_engine(&self) -> Option<shared::db_mandate::Engine> {
+        match self {
+            Self::Mysql => Some(shared::db_mandate::Engine::Mysql),
+            Self::Postgres => Some(shared::db_mandate::Engine::Postgres),
+            _ => None,
+        }
+    }
+
+    /// Whether this asset is a SQL server.
+    pub fn is_sql(&self) -> bool {
+        self.sql_engine().is_some()
     }
 
     pub fn family(&self) -> AssetFamily {
@@ -276,15 +308,23 @@ impl AssetType {
             Self::IacsDnp3 => Some(IacsProtocol::Dnp3),
             Self::IacsIec61850 => Some(IacsProtocol::Iec61850),
             Self::IacsTcp => Some(IacsProtocol::Tcp),
-            Self::Ssh | Self::Rdp | Self::Mcp => None,
+            Self::Ssh | Self::Rdp | Self::Mcp | Self::Mysql | Self::Postgres => None,
         }
     }
 
     /// Exhaustive enumeration of every variant. Used by drift tests
     /// and form construction.
+    ///
+    /// The order is the order of every list a protocol is chosen
+    /// from: SSH, RDP, MCP, the databases, then the industrial
+    /// protocols, which are the longest group and the one a switch
+    /// most often hides.
     pub const ALL: &'static [AssetType] = &[
         AssetType::Ssh,
         AssetType::Rdp,
+        AssetType::Mcp,
+        AssetType::Mysql,
+        AssetType::Postgres,
         AssetType::IacsModbus,
         AssetType::IacsOpcua,
         AssetType::IacsProfinet,
@@ -294,7 +334,6 @@ impl AssetType {
         AssetType::IacsDnp3,
         AssetType::IacsIec61850,
         AssetType::IacsTcp,
-        AssetType::Mcp,
     ];
 
     /// Human-readable label suitable for `<select>` options. Kept on
@@ -314,6 +353,8 @@ impl AssetType {
             Self::IacsIec61850 => "IACS - IEC 61850 MMS",
             Self::IacsTcp => "IACS - Generic TCP",
             Self::Mcp => "MCP",
+            Self::Mysql => "DB - MySQL / MariaDB",
+            Self::Postgres => "DB - PostgreSQL",
         }
     }
 
@@ -346,6 +387,8 @@ impl AssetType {
             Self::IacsIec61850 => "618",
             Self::IacsTcp => "TCP",
             Self::Mcp => "MCP",
+            Self::Mysql => "MY",
+            Self::Postgres => "PG",
         }
     }
 
@@ -366,6 +409,8 @@ impl AssetType {
             Self::IacsIec61850 => "IEC 61850",
             Self::IacsTcp => "IACS (TCP)",
             Self::Mcp => "MCP",
+            Self::Mysql => "MySQL",
+            Self::Postgres => "PostgreSQL",
         }
     }
 
@@ -388,9 +433,22 @@ impl AssetType {
     /// while the master switch is off. Pinned by
     /// [`tests::test_select_options_filters_iacs_when_industrial_disabled`].
     pub fn select_options(industrial_enabled: bool) -> Vec<(String, String)> {
+        Self::select_options_with_sql(industrial_enabled, false)
+    }
+
+    /// [`Self::select_options`], with the SQL types when `sql_enabled`
+    /// mirrors `[ssh.database].enabled`. While the SQL listener is
+    /// off, no form offers `mysql` or `postgres`: an asset nobody
+    /// could reach is not created by accident, and the surface does
+    /// not show a protocol the appliance does not serve.
+    pub fn select_options_with_sql(
+        industrial_enabled: bool,
+        sql_enabled: bool,
+    ) -> Vec<(String, String)> {
         Self::ALL
             .iter()
             .filter(|t| industrial_enabled || !t.is_iacs())
+            .filter(|t| sql_enabled || !t.is_sql())
             .map(|t| (t.as_str().to_string(), t.label().to_string()))
             .collect()
     }
@@ -416,7 +474,16 @@ impl AssetType {
     /// keep using [`Self::select_options`] / [`Self::try_parse`];
     /// filter paths plug the synthetic row in via [`Self::parse_filter`].
     pub fn filter_options(industrial_enabled: bool) -> Vec<(String, String)> {
-        let mut out = Self::select_options(industrial_enabled);
+        Self::filter_options_with_sql(industrial_enabled, false)
+    }
+
+    /// [`Self::filter_options`], with the SQL types when the SQL
+    /// listener is on.
+    pub fn filter_options_with_sql(
+        industrial_enabled: bool,
+        sql_enabled: bool,
+    ) -> Vec<(String, String)> {
+        let mut out = Self::select_options_with_sql(industrial_enabled, sql_enabled);
         if industrial_enabled {
             out.push((
                 IACS_ALL_FILTER_TOKEN.to_string(),
@@ -671,6 +738,18 @@ pub struct Asset {
     pub is_deleted: bool,
     pub deleted_at: Option<DateTime<Utc>>,
     pub connection_username: String,
+    /// SQL assets only: `direct_tls`, `ssh_tls` or `ssh_loopback`.
+    /// `None` for every other asset type (CHECK
+    /// `assets_db_route_presence_chk`).
+    pub db_route_mode: Option<String>,
+    /// SQL assets on an SSH route: the SSH asset used as a gateway.
+    pub ssh_gateway_asset_id: Option<i32>,
+    /// SQL assets under TLS: the name the engine's certificate must
+    /// carry.
+    pub db_tls_server_name: Option<String>,
+    /// SQL assets only: bumped when the destination, the role, the
+    /// gateway or a trust anchor changes.
+    pub db_route_revision: Option<i32>,
 }
 
 /// `connection_config` as it may be printed: the names of its keys,
@@ -714,6 +793,10 @@ impl std::fmt::Debug for Asset {
             .field("is_deleted", &self.is_deleted)
             .field("deleted_at", &self.deleted_at)
             .field("connection_username", &self.connection_username)
+            .field("db_route_mode", &self.db_route_mode)
+            .field("ssh_gateway_asset_id", &self.ssh_gateway_asset_id)
+            .field("db_tls_server_name", &self.db_tls_server_name)
+            .field("db_route_revision", &self.db_route_revision)
             .finish()
     }
 }
@@ -1201,6 +1284,19 @@ pub struct AssetDetail {
     pub is_deleted: bool,
     pub deleted_at: Option<DateTime<Utc>>,
     pub connection_username: String,
+    /// SQL assets only: `direct_tls`, `ssh_tls` or `ssh_loopback`.
+    pub db_route_mode: Option<String>,
+    /// SQL assets on an SSH route: internal id of the gateway asset.
+    pub ssh_gateway_asset_id: Option<i32>,
+    /// SQL assets on an SSH route: UUID of the gateway asset, the
+    /// value `db_gateway_asset_uuid` takes on a create or an update.
+    /// Filled by the handler, which reads the gateway; `None` from the
+    /// plain conversion.
+    pub db_gateway_asset_uuid: Option<Uuid>,
+    /// SQL assets under TLS: the name the certificate must carry.
+    pub db_tls_server_name: Option<String>,
+    /// SQL assets only: revision of the route.
+    pub db_route_revision: Option<i32>,
 }
 
 impl From<Asset> for AssetDetail {
@@ -1233,6 +1329,11 @@ impl From<Asset> for AssetDetail {
             is_deleted: asset.is_deleted,
             deleted_at: asset.deleted_at,
             connection_username: asset.connection_username,
+            db_route_mode: asset.db_route_mode,
+            ssh_gateway_asset_id: asset.ssh_gateway_asset_id,
+            db_gateway_asset_uuid: None,
+            db_tls_server_name: asset.db_tls_server_name,
+            db_route_revision: asset.db_route_revision,
         }
     }
 }
@@ -1338,6 +1439,12 @@ pub struct CreateAssetRequest {
     /// name (`corp.example.com`): it is the Kerberos realm.
     #[serde(default)]
     pub rdp_domain: Option<String>,
+    /// Route, trust anchors and role of a SQL asset (`db_route_mode`,
+    /// `db_gateway_asset_uuid`, `db_tls_server_name`, `db_tls_ca_pem`,
+    /// `db_tls_cert_pin`, `db_database`, `db_role`). Required for a
+    /// SQL asset; refused on any other.
+    #[serde(flatten)]
+    pub db: crate::services::db_route::DbRouteFields,
 }
 
 /// Asset update request.
@@ -1363,6 +1470,11 @@ pub struct UpdateAssetRequest {
     /// an empty string clears it.
     #[serde(default)]
     pub rdp_domain: Option<String>,
+    /// Route, trust anchors and role of a SQL asset. An absent field
+    /// keeps the stored value; an empty string clears an optional one.
+    /// Refused on an asset that is not a SQL asset.
+    #[serde(flatten)]
+    pub db: crate::services::db_route::DbRouteFields,
 }
 
 #[cfg(test)]
@@ -1388,6 +1500,10 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             connection_username: "root".to_string(),
+            db_route_mode: None,
+            ssh_gateway_asset_id: None,
+            db_tls_server_name: None,
+            db_route_revision: None,
         }
     }
 
@@ -1661,8 +1777,13 @@ mod tests {
         let opts = AssetType::filter_options(true);
         assert_eq!(
             opts.len(),
-            AssetType::ALL.len() + 1,
+            AssetType::select_options(true).len() + 1,
             "filter_options = select_options + 1 synthetic 'iacs' entry"
+        );
+        // With the SQL listener on, every type is there, plus the row.
+        assert_eq!(
+            AssetType::filter_options_with_sql(true, true).len(),
+            AssetType::ALL.len() + 1
         );
         let last = opts.last().unwrap();
         assert_eq!(last.0, IACS_ALL_FILTER_TOKEN);
@@ -1833,14 +1954,122 @@ mod tests {
                 | AssetType::IacsDnp3
                 | AssetType::IacsIec61850
                 | AssetType::IacsTcp
-                | AssetType::Mcp => {}
+                | AssetType::Mcp
+                | AssetType::Mysql
+                | AssetType::Postgres => {}
             }
         }
         assert_eq!(
             AssetType::ALL.len(),
-            12,
-            "ALL must list exactly 12 canonical variants"
+            14,
+            "ALL must list exactly 14 canonical variants"
         );
+    }
+
+    #[test]
+    fn sql_types_are_sql_and_only_they_are() {
+        use shared::db_mandate::Engine;
+        assert_eq!(AssetType::Mysql.sql_engine(), Some(Engine::Mysql));
+        assert_eq!(AssetType::Postgres.sql_engine(), Some(Engine::Postgres));
+        for t in AssetType::ALL {
+            assert_eq!(
+                t.is_sql(),
+                matches!(t, AssetType::Mysql | AssetType::Postgres),
+                "{t:?}"
+            );
+            // The asset type is the access-rule protocol of its engine.
+            if let Some(engine) = t.sql_engine() {
+                assert_eq!(t.as_str(), engine.protocol());
+                assert_eq!(t.default_port(), Some(i32::from(engine.default_port())));
+                assert!(!t.is_iacs() && t.is_it());
+                assert_eq!(t.iacs_protocol(), None);
+            }
+        }
+        assert_eq!(AssetType::parse("mysql"), Ok(AssetType::Mysql));
+        assert_eq!(AssetType::parse("postgres"), Ok(AssetType::Postgres));
+        // MariaDB is a `mysql` asset; there is no type of that name.
+        for other in ["mariadb", "postgresql", "MySQL", "pg"] {
+            assert!(AssetType::parse(other).is_err(), "{other}");
+        }
+    }
+
+    /// The order of every list a protocol is chosen from: SSH, RDP,
+    /// MCP, the databases with their prefix, then the industrial
+    /// protocols in their own order, and only when they are enabled.
+    #[test]
+    fn protocols_are_listed_in_one_order() {
+        let values = |options: Vec<(String, String)>| -> Vec<String> {
+            options.into_iter().map(|(v, _)| v).collect()
+        };
+        assert_eq!(
+            values(AssetType::select_options_with_sql(false, true)),
+            ["ssh", "rdp", "mcp", "mysql", "postgres"]
+        );
+        assert_eq!(
+            values(AssetType::select_options_with_sql(true, true)),
+            [
+                "ssh",
+                "rdp",
+                "mcp",
+                "mysql",
+                "postgres",
+                "iacs_modbus",
+                "iacs_opcua",
+                "iacs_profinet",
+                "iacs_iec104",
+                "iacs_enip",
+                "iacs_bacnet_sc",
+                "iacs_dnp3",
+                "iacs_iec61850",
+                "iacs_tcp",
+            ]
+        );
+        assert_eq!(
+            values(AssetType::select_options_with_sql(false, false)),
+            ["ssh", "rdp", "mcp"]
+        );
+        // The filter lists follow, with the entry for every
+        // industrial protocol last.
+        let filter = values(AssetType::filter_options_with_sql(true, true));
+        assert_eq!(filter[..5], ["ssh", "rdp", "mcp", "mysql", "postgres"]);
+        assert_eq!(
+            filter.last().map(String::as_str),
+            Some(IACS_ALL_FILTER_TOKEN)
+        );
+        assert_eq!(AssetType::Mysql.label(), "DB - MySQL / MariaDB");
+        assert_eq!(AssetType::Postgres.label(), "DB - PostgreSQL");
+    }
+
+    /// While the SQL listener is off no form or filter offers a SQL
+    /// type, whatever the industrial switch says.
+    #[test]
+    fn sql_types_are_offered_only_when_the_listener_is_on() {
+        let has_sql = |options: &[(String, String)]| {
+            options.iter().any(|(v, _)| v == "mysql" || v == "postgres")
+        };
+        for industrial in [false, true] {
+            assert!(!has_sql(&AssetType::select_options(industrial)));
+            assert!(!has_sql(&AssetType::filter_options(industrial)));
+            assert!(!has_sql(&AssetType::select_options_with_sql(
+                industrial, false
+            )));
+            assert!(!has_sql(&AssetType::filter_options_with_sql(
+                industrial, false
+            )));
+            let on = AssetType::select_options_with_sql(industrial, true);
+            assert!(
+                on.iter()
+                    .any(|(v, l)| v == "mysql" && l == "DB - MySQL / MariaDB")
+            );
+            assert!(
+                on.iter()
+                    .any(|(v, l)| v == "postgres" && l == "DB - PostgreSQL")
+            );
+            assert!(has_sql(&AssetType::filter_options_with_sql(
+                industrial, true
+            )));
+            assert_eq!(on.len(), AssetType::select_options(industrial).len() + 2);
+        }
     }
 
     // ==================== AssetStatus Tests ====================
@@ -1934,6 +2163,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_ok());
@@ -1953,6 +2183,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_err());
@@ -1972,6 +2203,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_err());
@@ -1991,6 +2223,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_err());
@@ -2598,6 +2831,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         let debug_str = format!("{:?}", request);
@@ -2616,6 +2850,7 @@ mod tests {
             description: Some("Cloned".to_string()),
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         let cloned = request.clone();
@@ -2636,6 +2871,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_err());
@@ -2655,6 +2891,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         assert!(request.validate().is_err());
@@ -2672,6 +2909,7 @@ mod tests {
             description: None,
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         let debug_str = format!("{:?}", request);
@@ -2688,6 +2926,7 @@ mod tests {
             description: Some("Updated description".to_string()),
             rdp_auth_mode: None,
             rdp_domain: None,
+            db: Default::default(),
         };
 
         let cloned = request.clone();

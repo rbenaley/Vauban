@@ -428,7 +428,7 @@ pub async fn connect_iacs(
     // ----- Mint SessionToken + push pending tunnel to proxy-iacs -----
     //
     // SECURITY: this is the per-asset, per-session, crypto-bound
-    // authorization. The token is BLAKE3-keyed and bound to
+    // authorization. The token is signed by vauban-access and bound to
     // (user, asset, "iacs_tunnel", host, port, ProxyIacs, session_id).
     // proxy-iacs verifies it locally (Verifier::Proxy) BEFORE caching
     // the pending tunnel; the supervisor's TCP broker re-verifies it

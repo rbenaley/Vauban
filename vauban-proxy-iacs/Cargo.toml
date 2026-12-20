@@ -15,11 +15,11 @@ workspace = true
 # `access-guard` is mandatory: it brings shared::access_guard so the
 # `direct-tcpip` handler can re-verify (user, asset, "iacs_tunnel")
 # against vauban-access just before brokering the upstream TCP.
-# `session-token` is mandatory: vauban-proxy-iacs holds the BLAKE3 MAC
-# key (pinned by `service_needs_session_token_key` in
-# vauban-supervisor) so it can mint the supervisor-bound token piggybacked
-# on TcpConnectRequest, and verify the proxy-bound token piggybacked on
-# IacsTunnelOpen.
+# `session-token` is mandatory: vauban-proxy-iacs holds the session-token
+# verifying key (pinned by `service_verifies_session_tokens` in
+# vauban-supervisor) so it can verify the token piggybacked on
+# IacsTunnelOpen. It signs nothing: it presents that same token again on
+# each TcpConnectRequest.
 shared = { workspace = true, features = ["access-guard", "session-token", "iacs-host-key", "iacs-protocol", "client-acl"] }
 
 libc.workspace = true
@@ -35,9 +35,6 @@ tokio.workspace = true
 # russh sshd (EWS-facing).
 russh.workspace = true
 async-trait.workspace = true
-
-# Secret management.
-secrecy.workspace = true
 
 # Concurrent map of live tunnels (per-session FD wait, byte counters).
 dashmap = "6"

@@ -15,6 +15,9 @@ workspace = true
 # mandatory: it brings in shared::access_guard, which re-verifies every
 # SshSessionOpen against vauban-access (defense-in-depth RBAC re-check).
 shared = { workspace = true, features = [
+    # Algorithms, identification and host-key decision of every SSH
+    # client of the bastion.
+    "ssh-client",
     "access-guard",
     "session-token",
     # SFTP listener: secret shape and hash, canonical addresses, bounds.

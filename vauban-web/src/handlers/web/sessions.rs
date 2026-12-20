@@ -702,6 +702,8 @@ pub async fn recording_list(
                     recording_path: recording_path.unwrap_or_default(),
                     // allow-status-vocab: recording view-model state, not a proxy_sessions status
                     status: "ready".to_string(),
+                    // A SQL connection has a journal page, reached by the
+                    // same link as an SFTP one.
                     show_play_recording: session_type != SessionType::IacsTunnel,
                     recording_lossy,
                     // Same gate as recording_detail: an IACS bundle is
@@ -848,6 +850,11 @@ pub async fn recording_play(
     // An SFTP session has no player: its recording is a journal.
     if r_session_type == "sftp" {
         return Redirect::to(&format!("/sessions/recordings/{}/journal", r_uuid)).into_response();
+    }
+    // Nor has a SQL connection: its recording is a journal too.
+    if r_session_type == "mysql" || r_session_type == "postgres" {
+        return Redirect::to(&format!("/sessions/recordings/{}/sql-journal", r_uuid))
+            .into_response();
     }
 
     // Calculate duration
@@ -1533,6 +1540,19 @@ pub async fn submit_access_request(
     // approval-protected asset was opened by a superuser. All three
     // surfaces (asset_detail, asset_list, submit_access_request) now
     // consult the same `vauban-access` policy.
+    // SQL listener switch: while `[ssh.database]` is off no SQL access
+    // can be requested either. Same sentence as a missing rule, so the
+    // answer does not say whether one exists.
+    if SessionType::try_parse(&form.session_type).is_some_and(SessionType::is_sql)
+        && !state.config.ssh.database.enabled
+    {
+        return htmx_or_redirect(
+            is_htmx,
+            "No access rule grants you access to this asset",
+            "/assets",
+        );
+    }
+
     let access_result = {
         let result = crate::services::access::can_access_asset(
             &state.access_client,
@@ -3324,6 +3344,7 @@ pub async fn active_sessions(
         pagination,
         industrial_enabled: state.config.industrial.enabled,
         sftp_enabled: state.config.ssh.sftp.enabled,
+        sql_enabled: state.config.ssh.database.enabled,
         mcp_enabled: state.config.mcp.enabled,
         tz: browser_tz.0,
     };
@@ -3695,6 +3716,8 @@ pub async fn recording_detail(
         SessionType::IacsTunnel => "IACS tunnel",
         SessionType::Mcp => "MCP",
         SessionType::Sftp => "SFTP (file transfer)",
+        SessionType::Mysql => "MySQL / MariaDB (SQL client)",
+        SessionType::Postgres => "PostgreSQL (SQL client)",
     };
 
     let (status_label, status_pill_class) = status_pill(&s_status);
@@ -3824,6 +3847,8 @@ pub async fn recording_detail(
         corrupt_integrity,
         play_url: if s_type == SessionType::Sftp {
             format!("/sessions/recordings/{}/journal", session_uuid_str)
+        } else if s_type.is_sql() {
+            format!("/sessions/recordings/{}/sql-journal", session_uuid_str)
         } else {
             format!("/sessions/recordings/{}/play", session_id)
         },
@@ -4012,6 +4037,37 @@ pub async fn download_recording(
             let tokio_file = tokio::fs::File::from_std(std_file);
             let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
             let filename = format!("{}.sftp.jsonl", session_uuid_db);
+            axum::http::Response::builder()
+                .header(header::CONTENT_TYPE, "application/x-ndjson")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{}\"", filename),
+                )
+                .body(Body::from_stream(stream))
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
+        }
+        SessionType::Mysql | SessionType::Postgres => {
+            // The journal of the connection: one JSON line per event,
+            // under the name of its engine.
+            let engine = session_type
+                .sql_engine()
+                .ok_or_else(|| AppError::NotFound("Recording file missing".to_string()))?;
+            let relative = format!("{}{}", base_dir, engine.journal_file_name());
+            let result = supervisor
+                .request_recording_file(&session_uuid_db.to_string(), &relative)
+                .await
+                .map_err(|e| {
+                    AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e))
+                })?;
+            if !result.success {
+                return Err(AppError::NotFound("Recording file missing".to_string()));
+            }
+            let std_file = result.file.ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!("Supervisor returned success but no FD"))
+            })?;
+            let tokio_file = tokio::fs::File::from_std(std_file);
+            let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
+            let filename = format!("{}.{}.jsonl", session_uuid_db, engine.protocol());
             axum::http::Response::builder()
                 .header(header::CONTENT_TYPE, "application/x-ndjson")
                 .header(

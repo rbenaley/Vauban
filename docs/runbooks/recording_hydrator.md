@@ -245,8 +245,10 @@ SELECT recording_format, COUNT(*)
  GROUP BY recording_format;
 ```
 
-Anything outside (`asciicast-v2`, `fmp4-dash`, `fmp4-flat`) would have
-been rejected by the `recording_format_enum` CHECK constraint, so a
+Anything outside the values of `recording_format_enum`
+(`asciicast-v2`, `fmp4-dash`, `fmp4-flat`, `pcap-bundle`,
+`mcp-jsonl-v1`, `sftp-jsonl-v1`, `mysql-jsonl-v1`,
+`postgres-jsonl-v1`) would have been rejected by the database, so a
 non-empty NULL bucket here is corrupt-meta or lost-recording
 territory.
 

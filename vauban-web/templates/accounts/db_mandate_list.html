@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+
+{% block title %}SQL Access - {{ vauban.brand_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-6" hx-ext="ws" ws-connect="/ws/notifications">
+    <div class="md:flex md:items-center md:justify-between">
+        <div class="min-w-0 flex-1">
+            <h2 class="text-xl font-bold leading-7 text-gray-900 dark:text-white sm:truncate sm:text-2xl lg:text-3xl sm:tracking-tight">
+                SQL Access
+            </h2>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                One-time passwords for the SSH tunnel of your own SQL client
+            </p>
+        </div>
+        <div class="mt-4 flex flex-col items-stretch sm:items-end md:ml-4 md:mt-0">
+            <a href="/assets"
+               data-testid="db-get-access"
+               class="inline-flex items-center justify-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 dark:focus:ring-offset-gray-900">
+                <svg class="-ml-1 mr-2 h-5 w-5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path fill-rule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clip-rule="evenodd" />
+                </svg>
+                Get SQL Access
+            </a>
+            <p class="mt-1.5 text-xs font-mono text-gray-400 dark:text-gray-500 text-center sm:text-right">{{ vauban.version }}</p>
+        </div>
+    </div>
+
+    {#- Refresh signals. The notification socket replaces these two
+        elements when a mandate changes; each then reloads its table
+        with the viewer's own time zone and permissions. -#}
+    <div id="db-mandates-refresh" class="hidden"></div>
+
+    <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
+        {% if show_all %}
+        <div class="px-3 py-3 sm:px-4 lg:px-6 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-sm font-medium text-gray-900 dark:text-white">My SQL access</h3>
+        </div>
+        {% endif %}
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+                <thead class="bg-gray-50 dark:bg-gray-900">
+                    <tr>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Asset
+                        </th>
+                        <th scope="col" class="hidden sm:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Password
+                        </th>
+                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Connect before
+                        </th>
+                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Last used
+                        </th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            State
+                        </th>
+                        <th scope="col" class="relative px-3 py-3 sm:px-4 lg:px-6">
+                            <span class="sr-only">Actions</span>
+                        </th>
+                    </tr>
+                </thead>
+                <tbody id="db-mandates-body"
+                       hx-get="/accounts/db-mandates/rows"
+                       hx-trigger="load"
+                       hx-swap="innerHTML"
+                       class="bg-white dark:bg-gray-800 divide-y divide-gray-200 dark:divide-gray-700">
+                    <tr><td colspan="6" class="px-3 py-8 sm:px-4 lg:px-6 text-center text-sm text-gray-500 dark:text-gray-400">Loading…</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    {% if show_all %}
+    <div id="db-mandates-all-refresh" class="hidden"></div>
+    <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
+        <div class="px-3 py-3 sm:px-4 lg:px-6 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-sm font-medium text-gray-900 dark:text-white">All SQL access (supervision)</h3>
+            <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">Every user. Revoking an access closes the tunnels opened with it and their SQL connections.</p>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+                <thead class="bg-gray-50 dark:bg-gray-900">
+                    <tr>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Asset
+                        </th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            User
+                        </th>
+                        <th scope="col" class="hidden sm:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Password
+                        </th>
+                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Connect before
+                        </th>
+                        <th scope="col" class="hidden md:table-cell px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Last used
+                        </th>
+                        <th scope="col" class="px-3 py-3 sm:px-4 lg:px-6 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            State
+                        </th>
+                        <th scope="col" class="relative px-3 py-3 sm:px-4 lg:px-6">
+                            <span class="sr-only">Actions</span>
+                        </th>
+                    </tr>
+                </thead>
+                <tbody id="db-mandates-all-body"
+                       hx-get="/accounts/db-mandates/rows?scope=all"
+                       hx-trigger="load"
+                       hx-swap="innerHTML"
+                       class="bg-white dark:bg-gray-800 divide-y divide-gray-200 dark:divide-gray-700">
+                    <tr><td colspan="7" class="px-3 py-8 sm:px-4 lg:px-6 text-center text-sm text-gray-500 dark:text-gray-400">Loading…</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4">
+        <div class="flex">
+            <div class="flex-shrink-0">
+                <svg class="h-5 w-5 text-blue-400" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clip-rule="evenodd" />
+                </svg>
+            </div>
+            <div class="ml-3">
+                <h3 class="text-sm font-medium text-blue-800 dark:text-blue-200">How SQL Access Works</h3>
+                <div class="mt-2 text-sm text-blue-700 dark:text-blue-300">
+                    <ul class="list-disc pl-5 space-y-1">
+                        <li>To get one, use the <strong>SQL access</strong> button of a MySQL, MariaDB or PostgreSQL asset in <a href="/assets" class="underline">Assets</a>. A code from your authenticator app is asked every time.</li>
+                        <li>The password is shown once. It is the password of the <strong>SSH tunnel</strong> of your SQL client, with the user name <code class="font-mono">vauban</code>. It is not a database password: Vauban signs in to the database itself, and your client leaves the SQL password empty.</li>
+                        <li>It opens tunnels for {{ window_minutes }} minute{% if window_minutes != 1 %}s{% endif %}, from the computer that asked for it. A tunnel already open continues after that time; each SQL connection inside it is checked again and ends with your access to the asset.</li>
+                        <li>One access holds {{ max_transports }} tunnel{% if max_transports != 1 %}s{% endif %} at a time. A tunnel without a SQL connection is closed after {{ idle_minutes }} minute{% if idle_minutes != 1 %}s{% endif %}.</li>
+                        <li>A new access to the same asset replaces the previous password. The tunnels the previous one opened go on, and stay listed here until they close.</li>
+                        <li>Revoke an access you no longer need, or whose password went where it should not: its tunnels and their SQL connections are closed at once.</li>
+                        <li>Only an access of which something is still alive is listed. One that expired or was revoked leaves this page.</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

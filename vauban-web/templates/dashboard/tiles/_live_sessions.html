@@ -28,6 +28,7 @@
       {% else if s.session_type == "iacs_tunnel" %}bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300
       {% else if s.session_type == "mcp" %}bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300
       {% else if s.session_type == "sftp" %}bg-teal-100 text-teal-700 dark:bg-teal-900/40 dark:text-teal-300
+      {% else if s.session_type == "mysql" || s.session_type == "postgres" %}bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300
       {% else %}bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300{% endif %}
       font-mono text-[10px] uppercase">
       {{ s.session_type_label() }}

@@ -104,6 +104,10 @@ fn manage_assets_handlers_have_no_session_opening_path() {
             include_str!("../../templates/assets/manage/list.html"),
         ),
         (
+            "vauban-web/templates/assets/_list_identity.html",
+            include_str!("../../templates/assets/_list_identity.html"),
+        ),
+        (
             "vauban-web/templates/assets/manage/detail.html",
             include_str!("../../templates/assets/manage/detail.html"),
         ),

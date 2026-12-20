@@ -597,7 +597,17 @@ fn unknown_address_is_refused_before_the_handshake() {
     let filter = body.find("if !self.permits(ip)").expect("address filter");
     let handshake = body.find("handle_stream(").expect("handshake");
     assert!(filter < handshake);
-    assert!(SERVER_SRC.contains("libc::SO_LINGER"));
+    // The refusal is a TCP reset: the listener asks for it through the
+    // helper both mandate listeners share, which sets `SO_LINGER`.
+    assert!(SERVER_SRC.contains("shared::mandate_listener::reset_on_close(fd)"));
+    let shared_src = include_str!("../../shared/src/mandate_listener.rs");
+    let helper = shared_src
+        .split("pub fn reset_on_close(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("reset_on_close body");
+    assert!(helper.contains("libc::SO_LINGER"));
+    assert!(helper.contains("l_linger: 0"));
 }
 
 /// What a recent OpenSSH negotiates with the listener. Run by hand:

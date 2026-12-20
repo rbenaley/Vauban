@@ -12,13 +12,14 @@ workspace = true
 
 [dependencies]
 # `session-token` enables the cryptographic session-token gate (key
-# generation at boot, env-var dissemination to children, MAC verification
-# in handle_tcp_connect_request before DNS+connect). Required.
+# pair drawn at boot, issuer key to vauban-access and verifying key to
+# the proxies, signature check in handle_tcp_connect_request before
+# DNS+connect). Required.
 # `iacs-host-key` enables shared::iacs_host_key so the supervisor can
 # load-or-generate the IACS sshd Ed25519 host key BEFORE fork and pass
 # the file descriptor to vauban-proxy-iacs (the proxy is sandboxed by
 # Capsicum and cannot open paths post `cap_enter` -- errno 94).
-shared = { workspace = true, features = ["session-token", "iacs-host-key", "client-acl", "tls-pin", "sftp-mandate"] }
+shared = { workspace = true, features = ["session-token", "iacs-host-key", "client-acl", "tls-pin", "sftp-mandate", "db-mandate"] }
 libc.workspace = true
 nix.workspace = true
 tracing.workspace = true

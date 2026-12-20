@@ -1,83 +1,62 @@
-//! Cryptographic session-token module.
+//! Signed session token.
 //!
 //! Layout:
 //!
-//! - This file holds the wire-format primitives ([`SessionToken`],
-//!   [`TokenKey`], [`Verifier`], [`TokenError`]) and the constants
-//!   shared by every consumer.
-//! - [`replay_cache`] holds the bounded, TTL-aware
-//!   `(session_id, nonce)` LRU. Re-used identically by
-//!   `vauban-supervisor` and by every protocol proxy.
-//! - [`proxy_gate`] holds the proxy-boundary verification helpers
-//!   (`init_from_env` + `verify_proxy`) and is consumed verbatim by
-//!   `vauban-proxy-ssh`, `vauban-proxy-rdp`, and any future proxy.
+//! - This file holds the token ([`SessionToken`]), its two keys
+//!   ([`TokenIssuerKey`], [`TokenVerifyingKey`]), the verifier roles
+//!   ([`Verifier`]) and the constants every consumer shares.
+//! - [`replay_cache`] holds the bounded `(session_id, nonce)` cache,
+//!   used identically by `vauban-supervisor` and by every proxy.
+//! - [`proxy_gate`] holds the verification a proxy runs before it
+//!   opens anything (`init_from_env` and `verify_proxy`).
 //!
-//! The shared layout exists for the same reason as
-//! [`crate::access_guard`]: every protocol proxy must enforce the
-//! exact same crypto contract, and divergence between two copies of
-//! 150 lines of fail-closed code is a security liability we refuse
-//! to ship.
+//! What the token is for. Every irreversible effect of a session
+//! opening (the TCP connection made by the supervisor, the upstream
+//! handshake made by a proxy) is bound to a fresh authorization
+//! signed by `vauban-access`, which has just evaluated the request.
+//! [`crate::access_guard`] re-checks the live policy; this module
+//! proves that the decision was taken, for this exact request.
 //!
-//! ---
+//! Who holds what (see
+//! `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md`):
 //!
-//! Cryptographic session token: a third, end-to-end gate on the
-//! session-open path.
+//! - The supervisor draws one hybrid key pair at start (Ed25519 and
+//!   ML-DSA-65, [`crate::hybrid_sig`]) and keeps it in memory.
+//! - `vauban-access` receives the issuer key in
+//!   [`SESSION_TOKEN_ISSUER_KEY_ENV`]. It is the only child that can
+//!   sign a token.
+//! - Each protocol proxy receives the verifying key in
+//!   [`SESSION_TOKEN_VERIFYING_KEY_ENV`]. A verifying key signs
+//!   nothing: a compromised proxy cannot make a token.
+//! - `vauban-web` receives neither. It carries token bytes.
+//! - Each child reads its variable once and removes it.
 //!
-//! Where [`crate::access_guard`] re-checks the live RBAC policy at the
-//! proxy boundary, this module binds every irreversible side-effect of
-//! a session-open (TCP connect by the supervisor, upstream protocol
-//! handshake by the proxy) to a fresh, MAC-signed authorization
-//! attesting that vauban-access has just verified the request.
+//! What a verified token proves, in its own scope:
 //!
-//! Architecture (see `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md`
-//! for the full threat model):
+//! 1. `vauban-access` approved this exact tuple no earlier than the
+//!    token's lifetime ago.
+//! 2. No field was changed: both signatures cover every field, under
+//!    a label of their own.
+//! 3. A replayed token is seen by the verifier's [`replay_cache`],
+//!    which keeps each `(session_id, nonce)` until the token expires.
 //!
-//! - The supervisor generates a 32-byte secret key with `OsRng` at boot
-//!   and disseminates it to vauban-access (the minter) and to every
-//!   verifier (the supervisor itself, vauban-proxy-ssh, vauban-proxy-rdp)
-//!   via the `VAUBAN_SESSION_TOKEN_KEY` env var. Children consume and
-//!   immediately remove the variable; vauban-web does NOT receive the
-//!   key (it is a pure transport for the opaque token bytes).
-//! - vauban-access mints a [`SessionToken`] for each session-open after
-//!   re-running the policy check; the token binds
-//!   `(user, asset, protocol, host, port, target_service, session_id)`
-//!   to a 30-second TTL.
-//! - The supervisor verifies the token in the [`Verifier::Supervisor`]
-//!   role (host/port/target_service/session_id) before performing DNS
-//!   resolution and `connect()`.
-//! - Each protocol proxy verifies the token in the [`Verifier::Proxy`]
-//!   role (user/asset/protocol/session_id) before invoking
-//!   [`crate::access_guard::AccessGuard::authorize`].
+//! What it does not cover:
 //!
-//! Security properties this module guarantees, in their own scope:
-//!
-//! 1. A correctly verified [`SessionToken`] proves that vauban-access
-//!    saw and approved the EXACT tuple the verifier was about to act
-//!    on, no earlier than `TOKEN_TTL_SECONDS` ago.
-//! 2. Any tampering with any field invalidates the MAC (BLAKE3 keyed
-//!    hash, constant-time comparison via [`subtle`]).
-//! 3. Replay of a valid token is detected by the verifier's anti-replay
-//!    cache ([`replay_cache`], one per verifier process), which keeps
-//!    each `(session_id, nonce)` until that token's own `expires_at`.
-//!
-//! Security properties this module does NOT cover:
-//!
-//! - **Live revocation inside the TTL window**. The token attests the
-//!   policy decision at issue time; if the operator revokes the access
-//!   rule one second after issuance, this module will still verify the
-//!   token. [`crate::access_guard::AccessGuard`] is the line of defense
-//!   for live revocation and remains required.
-//! - **A misconfigured Casbin policy in vauban-access**. The token
-//!   signs the decision as it stands.
-//! - **A leaked MAC key**. Mitigation: in-process-only storage, env
-//!   var scrubbed after read, [`secrecy::SecretBox`] with zeroize on
-//!   drop, no persistence, no network egress.
+//! - **Revocation inside the lifetime.** The token attests the
+//!   decision at issue time. [`crate::access_guard::AccessGuard`]
+//!   remains required for live revocation.
+//! - **A wrong policy in `vauban-access`.** The token signs the
+//!   decision as it stands.
+//! - **A compromised supervisor.** It holds the issuer key to hand it
+//!   to `vauban-access` at each restart, and it opens the sockets
+//!   itself: it is the trust base.
 
 use base64::Engine as _;
-use rand::RngCore;
-use secrecy::{ExposeSecret, SecretBox};
-use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
+
+use crate::hybrid_sig::{
+    HybridSignature, HybridSigningKey, HybridVerifyingKey, SIGNATURE_BYTES, SIGNING_SEED_BYTES,
+    VERIFYING_KEY_BYTES,
+};
 
 /// Default token lifetime for SINGLE-SHOT session-opens (SSH, RDP,
 /// mailer-broker, every non-IACS target). 30 s comfortably covers the
@@ -154,29 +133,44 @@ pub const fn token_ttl_for(target_service: crate::messages::Service) -> u64 {
 /// further would risk spurious denials on heavily loaded hosts.
 pub const CLOCK_SKEW_TOLERANCE_SECONDS: u64 = 2;
 
-/// Domain-separation tag prefixed before every byte serialization that
-/// feeds the MAC. Including the wire-format version here means a future
-/// `v2` SessionToken cannot be confused with a `v1` one even if an
-/// attacker controls the field encoding.
-const DOMAIN_SEPARATION_TAG: &[u8] = b"vauban:v1:session_token\0";
+/// Label both signatures cover before the token bytes. A signature
+/// made under another label, for another use of the key pair, is not
+/// valid for a token. The version is part of the label and of the
+/// signed bytes.
+const SIGNATURE_DOMAIN: &[u8] = b"vauban:v2:session_token";
 
-/// Wire-format version. Bumped when the byte layout of `SessionToken`
-/// changes in a way that breaks deterministic serialization (new field
-/// placement, type change, etc.).
-pub const TOKEN_VERSION: u8 = 1;
-
-/// Length of the keyed-MAC tag (BLAKE3 output, in bytes).
-pub const MAC_LENGTH: usize = 32;
+/// Wire-format version. Version 1 carried a keyed MAC that every
+/// verifier could also produce; no code path verifies it any more.
+pub const TOKEN_VERSION: u8 = 2;
 
 /// Length of the per-token nonce.
 pub const NONCE_LENGTH: usize = 16;
 
-/// Length of the secret key, in bytes.
-pub const KEY_LENGTH: usize = 32;
+/// Longest identifier (session, user, asset, gateway asset), in bytes.
+pub const MAX_ID_BYTES: usize = 128;
+/// Longest protocol name, in bytes.
+pub const MAX_PROTOCOL_BYTES: usize = 32;
+/// Longest host, in bytes.
+pub const MAX_HOST_BYTES: usize = 255;
 
-/// Env var carrying the base64-encoded 32-byte MAC key, set by the
-/// supervisor before fork/exec for every consumer.
-pub const SESSION_TOKEN_KEY_ENV: &str = "VAUBAN_SESSION_TOKEN_KEY";
+/// Fixed-length part of the signed bytes: version, port, target
+/// service, route revision, the two times and the nonce.
+const FIXED_BODY_BYTES: usize = 1 + 2 + 1 + 4 + 8 + 8 + NONCE_LENGTH;
+/// Number of length-prefixed strings in the signed bytes.
+const STRING_FIELDS: usize = 6;
+
+/// Shortest and longest token on the wire. A token outside this
+/// range is refused before anything is decoded.
+pub const MIN_TOKEN_BYTES: usize = FIXED_BODY_BYTES + STRING_FIELDS + SIGNATURE_BYTES;
+pub const MAX_TOKEN_BYTES: usize =
+    MIN_TOKEN_BYTES + 4 * MAX_ID_BYTES + MAX_PROTOCOL_BYTES + MAX_HOST_BYTES;
+
+/// Variable that carries the issuer key (two seeds, base64) to
+/// `vauban-access`, and to no other child.
+pub const SESSION_TOKEN_ISSUER_KEY_ENV: &str = "VAUBAN_SESSION_TOKEN_ISSUER_KEY";
+
+/// Variable that carries the verifying key (base64) to each proxy.
+pub const SESSION_TOKEN_VERIFYING_KEY_ENV: &str = "VAUBAN_SESSION_TOKEN_VERIFYING_KEY";
 
 /// Canonical protocol strings re-exported from
 /// [`crate::access_guard`] so the call sites do not need both imports.
@@ -199,172 +193,214 @@ pub const PROTOCOL_MCP: &str = "mcp";
 pub const PROTOCOL_SFTP: &str = "sftp";
 
 // ============================================================================
-// TokenKey
+// Keys
 // ============================================================================
 
-/// 32-byte symmetric key used to sign and verify [`SessionToken`]s.
-///
-/// Stored inside [`SecretBox`] so the buffer is zeroized on drop and is
-/// excluded from `Debug` output. The supervisor generates one of these
-/// at boot (`OsRng`) and ships the bytes to its children via the
-/// [`SESSION_TOKEN_KEY_ENV`] env var.
-pub struct TokenKey {
-    inner: SecretBox<[u8; KEY_LENGTH]>,
+/// The key that signs tokens. Held by the supervisor, which draws it,
+/// and by `vauban-access`, which signs. Wiped on drop.
+pub struct TokenIssuerKey {
+    inner: HybridSigningKey,
 }
 
-impl TokenKey {
-    /// Build a key from the raw bytes.
-    pub fn from_bytes(bytes: [u8; KEY_LENGTH]) -> Self {
-        Self {
-            inner: SecretBox::new(Box::new(bytes)),
-        }
-    }
-
-    /// Generate a fresh random key using the OS random source.
-    ///
-    /// MUST be called by the supervisor exactly once at boot, BEFORE
-    /// any fork/exec. The returned key is then base64-encoded into
-    /// [`SESSION_TOKEN_KEY_ENV`] for dissemination.
-    pub fn generate() -> Self {
-        let mut bytes = [0u8; KEY_LENGTH];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        Self::from_bytes(bytes)
-    }
-
-    /// Read [`SESSION_TOKEN_KEY_ENV`] and remove it from the
-    /// environment.
-    ///
-    /// Fail-closed boot: returns `Err` if the variable is missing,
-    /// not valid base64, or not exactly [`KEY_LENGTH`] bytes after
-    /// decoding.
-    ///
-    /// # Safety
-    ///
-    /// Must be called from the main thread BEFORE any other thread is
-    /// spawned, because `std::env::remove_var` is not thread-safe under
-    /// the 2024 edition's lints.
-    pub fn from_env() -> Result<Self, TokenKeyError> {
-        let raw = std::env::var(SESSION_TOKEN_KEY_ENV).map_err(|_| TokenKeyError::MissingEnvVar)?;
-        // SAFETY: caller invariant -- single-threaded at this point.
-        unsafe {
-            std::env::remove_var(SESSION_TOKEN_KEY_ENV);
-        }
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(raw.as_bytes())
-            .map_err(|e| TokenKeyError::InvalidEnvVar(e.to_string()))?;
-        if decoded.len() != KEY_LENGTH {
-            return Err(TokenKeyError::InvalidEnvVar(format!(
-                "decoded key has {} bytes, expected {}",
-                decoded.len(),
-                KEY_LENGTH
-            )));
-        }
-        let mut bytes = [0u8; KEY_LENGTH];
-        bytes.copy_from_slice(&decoded);
-        Ok(Self::from_bytes(bytes))
-    }
-
-    /// Base64-encode the key for transport via env var.
-    ///
-    /// SECURITY: do NOT log, persist, or send this string over the
-    /// network. The supervisor uses it exactly once before fork/exec,
-    /// and removes the env var from its own environment immediately
-    /// after.
-    pub fn to_base64(&self) -> String {
-        base64::engine::general_purpose::STANDARD.encode(self.inner.expose_secret())
-    }
-
-    fn as_bytes(&self) -> &[u8; KEY_LENGTH] {
-        self.inner.expose_secret()
-    }
+/// The key that verifies tokens. Not a secret: it signs nothing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TokenVerifyingKey {
+    inner: HybridVerifyingKey,
 }
 
-impl std::fmt::Debug for TokenKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TokenKey")
-            .field("inner", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TokenKeyError {
     #[error(
-        "missing env var VAUBAN_SESSION_TOKEN_KEY: vauban-supervisor did not \
-         disseminate the session-token MAC key; this consumer cannot \
-         {} sessions without it (refusing to start)",
-        "verify"
+        "missing env var {0}: vauban-supervisor did not hand over the session-token key \
+         (refusing to start)"
     )]
-    MissingEnvVar,
-    #[error("invalid env var VAUBAN_SESSION_TOKEN_KEY: {0}")]
-    InvalidEnvVar(String),
+    MissingEnvVar(&'static str),
+    #[error("invalid env var {0}: {1}")]
+    InvalidEnvVar(&'static str, String),
+    #[error("the operating system gave no random bytes")]
+    Random,
+}
+
+/// Read `name` and remove it from the environment.
+///
+/// # Safety
+///
+/// Must be called from the main thread before any other thread is
+/// spawned: `std::env::remove_var` is not thread-safe.
+fn take_env(name: &'static str) -> Result<Vec<u8>, TokenKeyError> {
+    let raw = std::env::var(name).map_err(|_| TokenKeyError::MissingEnvVar(name))?;
+    // SAFETY: caller invariant, single-threaded at this point.
+    unsafe {
+        std::env::remove_var(name);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(raw.as_bytes())
+        .map_err(|e| TokenKeyError::InvalidEnvVar(name, e.to_string()))
+}
+
+impl TokenIssuerKey {
+    /// Draw a fresh key. Called by the supervisor once, at start.
+    pub fn generate() -> Result<Self, TokenKeyError> {
+        HybridSigningKey::generate()
+            .map(|inner| Self { inner })
+            .map_err(|_| TokenKeyError::Random)
+    }
+
+    /// Read [`SESSION_TOKEN_ISSUER_KEY_ENV`] and remove it. Same
+    /// calling rule as [`TokenVerifyingKey::from_env`].
+    pub fn from_env() -> Result<Self, TokenKeyError> {
+        let decoded = zeroize::Zeroizing::new(take_env(SESSION_TOKEN_ISSUER_KEY_ENV)?);
+        let seed: &[u8; SIGNING_SEED_BYTES] = decoded.as_slice().try_into().map_err(|_| {
+            TokenKeyError::InvalidEnvVar(
+                SESSION_TOKEN_ISSUER_KEY_ENV,
+                format!(
+                    "decoded key has {} bytes, expected {SIGNING_SEED_BYTES}",
+                    decoded.len()
+                ),
+            )
+        })?;
+        Ok(Self {
+            inner: HybridSigningKey::from_seed(seed),
+        })
+    }
+
+    /// The two seeds in base64, for the environment of the one child
+    /// that signs.
+    ///
+    /// SECURITY: never log, store or send this string. The supervisor
+    /// puts it in the environment of `vauban-access` and nowhere else.
+    pub fn to_base64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(self.inner.to_seed().as_slice())
+    }
+
+    /// The key every verifier receives.
+    pub fn verifying_key(&self) -> TokenVerifyingKey {
+        TokenVerifyingKey {
+            inner: self.inner.verifying_key(),
+        }
+    }
+}
+
+impl std::fmt::Debug for TokenIssuerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenIssuerKey([REDACTED])")
+    }
+}
+
+impl TokenVerifyingKey {
+    /// Read [`SESSION_TOKEN_VERIFYING_KEY_ENV`] and remove it.
+    ///
+    /// Fails if the variable is missing, is not base64, or does not
+    /// decode to a key: the caller refuses to start.
+    ///
+    /// Must be called from the main thread before any other thread is
+    /// spawned, because it removes a variable from the environment.
+    pub fn from_env() -> Result<Self, TokenKeyError> {
+        let decoded = take_env(SESSION_TOKEN_VERIFYING_KEY_ENV)?;
+        Self::from_bytes(&decoded)
+            .map_err(|e| TokenKeyError::InvalidEnvVar(SESSION_TOKEN_VERIFYING_KEY_ENV, e))
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        HybridVerifyingKey::from_bytes(bytes)
+            .map(|inner| Self { inner })
+            .map_err(|_| {
+                format!(
+                    "decoded key has {} bytes or is not a key, expected {VERIFYING_KEY_BYTES}",
+                    bytes.len()
+                )
+            })
+    }
+
+    /// The key in base64, for the environment of a verifier.
+    pub fn to_base64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(self.inner.to_bytes())
+    }
+}
+
+impl std::fmt::Debug for TokenVerifyingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenVerifyingKey(..)")
+    }
 }
 
 // ============================================================================
 // SessionToken
 // ============================================================================
 
-/// The cryptographic session token.
+/// The signed session token.
 ///
-/// Produced by vauban-access, transported opaquely by vauban-web,
-/// verified by vauban-supervisor (before TCP connect) and by the
-/// protocol proxy (before [`crate::access_guard::AccessGuard::authorize`]).
+/// Signed by `vauban-access`, carried as bytes by `vauban-web`,
+/// verified by `vauban-supervisor` before it connects and by the
+/// protocol proxy before
+/// [`crate::access_guard::AccessGuard::authorize`].
 ///
-/// The structure is serialized with bincode for IPC transport. The MAC
-/// is computed over the concatenation of [`DOMAIN_SEPARATION_TAG`] and
-/// the deterministic byte serialization of every field except `mac`
-/// itself.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// `asset_uuid` is the asset the access decision is about. `host` and
+/// `port` are the TCP endpoint the supervisor connects to. They are
+/// the asset's own address unless `gateway_asset_uuid` is set: the
+/// endpoint is then that SSH gateway, and the asset is reached through
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionToken {
-    /// Wire-format version. Always [`TOKEN_VERSION`] for tokens minted
-    /// by this implementation.
+    /// Wire-format version. Always [`TOKEN_VERSION`] for a token this
+    /// code signs.
     pub version: u8,
-    /// UUID of the session this token authorizes. Used by the
-    /// anti-replay cache as the cache key.
+    /// Session this token authorizes. Key of the replay cache.
     pub session_id: String,
-    /// UUID of the user authorized to open the session, as known to
-    /// vauban-access at issue time.
+    /// User the session is opened for.
     pub user_uuid: String,
-    /// UUID of the asset the session targets.
+    /// Asset the access decision is about.
     pub asset_uuid: String,
-    /// Protocol identifier (`"ssh"`, `"rdp"`, ...). MUST match
-    /// [`PROTOCOL_SSH`] / [`PROTOCOL_RDP`] etc.
+    /// SSH gateway asset that owns `host` and `port`, or empty when
+    /// they are the asset's own.
+    pub gateway_asset_uuid: String,
+    /// Protocol (`"ssh"`, `"rdp"`, ...).
     pub protocol: String,
-    /// Target host (verified by the supervisor before DNS+connect).
+    /// Host the supervisor connects to.
     pub host: String,
-    /// Target port (verified by the supervisor).
+    /// Port the supervisor connects to.
     pub port: u16,
-    /// Target service that will receive the FD (encoded as its
-    /// bincode discriminant via the existing
-    /// [`crate::messages::Service`] enum). Verified by the supervisor.
+    /// Service that receives the descriptor, as
+    /// [`crate::messages::Service::as_token_discriminant`].
     pub target_service: u8,
-    /// Issuance time, in Unix seconds (vauban-access wall clock).
+    /// Revision of the asset's route when the token was signed, or 0
+    /// for an asset that has none.
+    pub route_revision: u32,
+    /// Issue time, Unix seconds, clock of `vauban-access`.
     pub issued_at: u64,
-    /// Expiry time, in Unix seconds. Always equal to
-    /// `issued_at + TOKEN_TTL_SECONDS`.
+    /// Expiry time, Unix seconds.
     pub expires_at: u64,
-    /// Random nonce, included in the MAC input. Prevents two tokens
-    /// for the same (user, asset, ...) at the same `issued_at` from
-    /// being byte-identical.
+    /// Random nonce. Two tokens for the same request at the same
+    /// second are not the same bytes.
     pub nonce: [u8; NONCE_LENGTH],
-    /// BLAKE3 keyed-hash MAC over `DOMAIN_SEPARATION_TAG || sig_input`.
-    pub mac: [u8; MAC_LENGTH],
+    /// The hybrid signature, [`SIGNATURE_BYTES`] long.
+    pub signature: Vec<u8>,
 }
 
-/// Verifier role.
+/// How the asset is reached, when it is not by its own address.
+/// [`TokenRoute::default`] is the direct case of an asset without a
+/// route revision: SSH, RDP, SFTP, IACS and MCP.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TokenRoute {
+    /// SSH gateway asset that owns the endpoint, or empty.
+    pub gateway_asset_uuid: String,
+    /// Revision of the asset's route, or 0.
+    pub route_revision: u32,
+}
+
+/// Verifier role. Each verifier checks the fields it acts on.
 ///
-/// Different verifiers care about different fields:
+/// - The supervisor acts on `(host, port, target_service,
+///   session_id)`: it resolves, connects and passes the descriptor.
+/// - A proxy acts on `(user_uuid, asset_uuid, protocol, session_id)`:
+///   it runs the upstream handshake. [`Verifier::Proxy`] also requires
+///   a token without a route: a token signed for an asset reached
+///   through a gateway is not valid at a proxy that knows no route.
+/// - A proxy that reaches its asset through a route states it with
+///   [`Verifier::RoutedProxy`]; the gateway and the revision are then
+///   checked too.
 ///
-/// - The supervisor cares about `(host, port, target_service,
-///   session_id)`: it owns DNS+connect and FD passing.
-/// - The proxy cares about `(user_uuid, asset_uuid, protocol,
-///   session_id)`: it owns the upstream protocol handshake.
-///
-/// Both verifiers always check the MAC, version, and expiry. Splitting
-/// the field-binding check by role is a deliberate choice: it lets each
-/// verifier reject tokens that were valid at the other layer but not at
-/// its own (e.g. a token forged with a matching host/port at the
-/// supervisor but the wrong user/asset would be rejected at the proxy).
+/// Every role checks the version, the signature and the two times.
 #[derive(Debug, Clone)]
 pub enum Verifier {
     Supervisor {
@@ -379,6 +415,13 @@ pub enum Verifier {
         protocol: String,
         session_id: String,
     },
+    RoutedProxy {
+        user_uuid: String,
+        asset_uuid: String,
+        protocol: String,
+        session_id: String,
+        route: TokenRoute,
+    },
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -387,8 +430,8 @@ pub enum TokenError {
     Malformed,
     #[error("unknown token version {0}")]
     UnknownVersion(u8),
-    #[error("MAC mismatch")]
-    MacMismatch,
+    #[error("signature mismatch")]
+    BadSignature,
     #[error("token expired")]
     Expired,
     #[error("token issued in the future beyond clock skew tolerance")]
@@ -397,18 +440,16 @@ pub enum TokenError {
     FieldMismatch(&'static str),
     #[error("empty token bytes")]
     Empty,
+    #[error("field too long for a token: {0}")]
+    FieldTooLong(&'static str),
+    #[error("token could not be signed")]
+    Signing,
 }
 
 /// Owned parameter bundle for [`SessionToken::mint`] and the IPC
 /// surface around it (`AccessRequest::IssueSessionToken`,
 /// `vauban-access::handle_issue_session_token`,
 /// `vauban-web::AccessIpcClient::issue_session_token`).
-///
-/// Factored out so the same seven fields don't have to be threaded as
-/// individual parameters through four call sites — the previous shape
-/// triggered `clippy::too_many_arguments` at every layer and was a
-/// drift hazard: adding or renaming a field would have required
-/// touching four signatures and every test constructor in lock-step.
 #[derive(Debug, Clone)]
 pub struct SessionTokenParams {
     pub session_id: String,
@@ -420,24 +461,104 @@ pub struct SessionTokenParams {
     pub target_service: crate::messages::Service,
 }
 
-impl SessionToken {
-    /// Mint a new token, signed with `key`. `now` is the supervisor's
-    /// idea of wall-clock seconds at issuance time (`SystemTime::UNIX_EPOCH`
-    /// based). The function also draws a fresh nonce from the OS RNG.
-    pub fn mint(key: &TokenKey, now: u64, params: SessionTokenParams) -> Self {
-        Self::mint_with_ttl(key, now, params, None)
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+//
+// One encoding, written here and nowhere else, is both what is signed
+// and what travels:
+//
+//   version u8
+//   session_id, user_uuid, asset_uuid, gateway_asset_uuid, protocol,
+//   host: each one length byte, then that many bytes of UTF-8
+//   port u16, target_service u8, route_revision u32,
+//   issued_at u64, expires_at u64   (big-endian)
+//   nonce [16]
+//   signature [SIGNATURE_BYTES]     (not signed)
+//
+// Every length is bounded before it is used, and a token must be
+// consumed to its last byte. Decoding then encoding gives the same
+// bytes, so verifying the encoding of a decoded token is verifying
+// the bytes that were received.
+
+fn put_str(
+    out: &mut Vec<u8>,
+    value: &str,
+    max: usize,
+    name: &'static str,
+) -> Result<(), TokenError> {
+    if value.len() > max {
+        return Err(TokenError::FieldTooLong(name));
+    }
+    let len = u8::try_from(value.len()).map_err(|_| TokenError::FieldTooLong(name))?;
+    out.push(len);
+    out.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+/// Bounded reader over the signed part of a token.
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], TokenError> {
+        if self.rest.len() < n {
+            return Err(TokenError::Malformed);
+        }
+        let (head, tail) = self.rest.split_at(n);
+        self.rest = tail;
+        Ok(head)
     }
 
-    /// Like [`mint`], but `ttl_override` (when `Some`) replaces
-    /// [`token_ttl_for`]. Used for MCP so the hop-1 token cannot
-    /// outlive the access-rule `max_session_duration`. Do not add a
-    /// TTL field to `AccessRequest::IssueSessionToken` (bincode wire).
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], TokenError> {
+        self.take(N)?.try_into().map_err(|_| TokenError::Malformed)
+    }
+
+    fn string(&mut self, max: usize) -> Result<String, TokenError> {
+        let [len] = self.array::<1>()?;
+        let len = usize::from(len);
+        if len > max {
+            return Err(TokenError::Malformed);
+        }
+        std::str::from_utf8(self.take(len)?)
+            .map(str::to_owned)
+            .map_err(|_| TokenError::Malformed)
+    }
+}
+
+impl SessionToken {
+    /// Sign a token for a request reached by the asset's own address.
+    /// `now` is the issuer's wall clock, in Unix seconds.
+    pub fn mint(
+        key: &TokenIssuerKey,
+        now: u64,
+        params: SessionTokenParams,
+    ) -> Result<Self, TokenError> {
+        Self::mint_routed(key, now, params, None, TokenRoute::default())
+    }
+
+    /// Like [`Self::mint`], but `ttl_override` (when `Some`) replaces
+    /// [`token_ttl_for`]. Used for MCP so the token cannot outlive
+    /// the access rule's `max_session_duration`. Do not add a lifetime
+    /// field to `AccessRequest::IssueSessionToken` (bincode wire).
     pub fn mint_with_ttl(
-        key: &TokenKey,
+        key: &TokenIssuerKey,
         now: u64,
         params: SessionTokenParams,
         ttl_override: Option<u64>,
-    ) -> Self {
+    ) -> Result<Self, TokenError> {
+        Self::mint_routed(key, now, params, ttl_override, TokenRoute::default())
+    }
+
+    /// Sign a token, stating how the asset is reached.
+    pub fn mint_routed(
+        key: &TokenIssuerKey,
+        now: u64,
+        params: SessionTokenParams,
+        ttl_override: Option<u64>,
+        route: TokenRoute,
+    ) -> Result<Self, TokenError> {
         let SessionTokenParams {
             session_id,
             user_uuid,
@@ -447,62 +568,135 @@ impl SessionToken {
             port,
             target_service,
         } = params;
-        // Per-target_service TTL. SSH / RDP / mailer keep the tight
-        // 30 s single-shot window; IACS gets the long-lived multi-use
-        // window so a single `ssh -L` operator session can open many
-        // `direct-tcpip` channels over its full duration. See
-        // [`token_ttl_for`] for the rationale. MCP may be shortened
-        // by the access-rule session cap.
+        // SSH, RDP and SFTP keep the 30 s single-use window; IACS and
+        // MCP present the same token several times. See
+        // [`token_ttl_for`].
         let ttl = ttl_override.unwrap_or_else(|| token_ttl_for(target_service));
         let mut nonce = [0u8; NONCE_LENGTH];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).map_err(|_| TokenError::Signing)?;
         let mut token = Self {
             version: TOKEN_VERSION,
             session_id,
             user_uuid,
             asset_uuid,
+            gateway_asset_uuid: route.gateway_asset_uuid,
             protocol,
             host,
             port,
             target_service: target_service.as_token_discriminant(),
+            route_revision: route.route_revision,
             issued_at: now,
             expires_at: now.saturating_add(ttl),
             nonce,
-            mac: [0u8; MAC_LENGTH],
+            signature: Vec::new(),
         };
-        token.mac = compute_mac(key, &token);
-        token
+        let body = token.signed_bytes()?;
+        token.signature = key
+            .inner
+            .sign(SIGNATURE_DOMAIN, &body)
+            .map_err(|_| TokenError::Signing)?
+            .to_bytes();
+        Ok(token)
     }
 
-    /// Serialize the token to bytes for IPC transport.
+    /// The bytes both signatures cover: every field but the signature.
+    fn signed_bytes(&self) -> Result<Vec<u8>, TokenError> {
+        let mut out = Vec::with_capacity(MAX_TOKEN_BYTES - SIGNATURE_BYTES);
+        out.push(self.version);
+        put_str(&mut out, &self.session_id, MAX_ID_BYTES, "session_id")?;
+        put_str(&mut out, &self.user_uuid, MAX_ID_BYTES, "user_uuid")?;
+        put_str(&mut out, &self.asset_uuid, MAX_ID_BYTES, "asset_uuid")?;
+        put_str(
+            &mut out,
+            &self.gateway_asset_uuid,
+            MAX_ID_BYTES,
+            "gateway_asset_uuid",
+        )?;
+        put_str(&mut out, &self.protocol, MAX_PROTOCOL_BYTES, "protocol")?;
+        put_str(&mut out, &self.host, MAX_HOST_BYTES, "host")?;
+        out.extend_from_slice(&self.port.to_be_bytes());
+        out.push(self.target_service);
+        out.extend_from_slice(&self.route_revision.to_be_bytes());
+        out.extend_from_slice(&self.issued_at.to_be_bytes());
+        out.extend_from_slice(&self.expires_at.to_be_bytes());
+        out.extend_from_slice(&self.nonce);
+        Ok(out)
+    }
+
+    /// Encode the token for IPC transport.
     pub fn to_bytes(&self) -> Result<Vec<u8>, TokenError> {
-        bincode::serde::encode_to_vec(self, bincode::config::standard())
-            .map_err(|_| TokenError::Malformed)
-    }
-
-    /// Deserialize a token from bytes. Does NOT verify the MAC -- call
-    /// [`SessionToken::verify`] afterwards.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TokenError> {
-        if bytes.is_empty() {
-            return Err(TokenError::Empty);
+        if self.signature.len() != SIGNATURE_BYTES {
+            return Err(TokenError::Malformed);
         }
-        bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-            .map(|(t, _)| t)
-            .map_err(|_| TokenError::Malformed)
+        let mut out = self.signed_bytes()?;
+        out.extend_from_slice(&self.signature);
+        Ok(out)
     }
 
-    /// Convenience helper used by every verifier: deserialize, then
-    /// verify in the chosen role.
+    /// Decode a token. Does NOT verify it: call
+    /// [`SessionToken::verify`] afterwards.
     ///
-    /// Strict order: Empty > Malformed > UnknownVersion > MacMismatch >
-    /// Expired > NotYetValid > FieldMismatch. The order is part of the
-    /// security contract: a caller leaking the variant to the client
-    /// would only ever distinguish "your token is broken" from "your
-    /// token is for a different request" -- both of which collapse to
-    /// the same generic `Access denied` reply at the call site.
+    /// The version is read first: a version 1 token, whatever its
+    /// MAC, is refused here. Then the total length is bounded, the
+    /// signature is cut off the end by its fixed length, and each
+    /// field is read behind its own bound. Nothing is allocated from
+    /// a length found in the input beyond those bounds.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TokenError> {
+        let version = *bytes.first().ok_or(TokenError::Empty)?;
+        if version != TOKEN_VERSION {
+            return Err(TokenError::UnknownVersion(version));
+        }
+        if bytes.len() < MIN_TOKEN_BYTES || bytes.len() > MAX_TOKEN_BYTES {
+            return Err(TokenError::Malformed);
+        }
+        let (body, signature) = bytes.split_at(bytes.len() - SIGNATURE_BYTES);
+        let mut r = Reader { rest: body };
+        let [version] = r.array::<1>()?;
+        let session_id = r.string(MAX_ID_BYTES)?;
+        let user_uuid = r.string(MAX_ID_BYTES)?;
+        let asset_uuid = r.string(MAX_ID_BYTES)?;
+        let gateway_asset_uuid = r.string(MAX_ID_BYTES)?;
+        let protocol = r.string(MAX_PROTOCOL_BYTES)?;
+        let host = r.string(MAX_HOST_BYTES)?;
+        let port = u16::from_be_bytes(r.array()?);
+        let [target_service] = r.array::<1>()?;
+        let route_revision = u32::from_be_bytes(r.array()?);
+        let issued_at = u64::from_be_bytes(r.array()?);
+        let expires_at = u64::from_be_bytes(r.array()?);
+        let nonce = r.array::<NONCE_LENGTH>()?;
+        if !r.rest.is_empty() {
+            return Err(TokenError::Malformed);
+        }
+        Ok(Self {
+            version,
+            session_id,
+            user_uuid,
+            asset_uuid,
+            gateway_asset_uuid,
+            protocol,
+            host,
+            port,
+            target_service,
+            route_revision,
+            issued_at,
+            expires_at,
+            nonce,
+            signature: signature.to_vec(),
+        })
+    }
+
+    /// Decode, then verify in the chosen role.
+    ///
+    /// Strict order: `Empty`, `UnknownVersion`, `Malformed`,
+    /// `BadSignature`, `Expired`, `NotYetValid`, then
+    /// `FieldMismatch`. The order is part of
+    /// the contract: a caller that leaked the variant would only tell
+    /// "your token is broken" from "your token is for another
+    /// request", and both become the same generic denial at the call
+    /// site.
     pub fn verify_bytes(
         bytes: &[u8],
-        key: &TokenKey,
+        key: &TokenVerifyingKey,
         now: u64,
         verifier: &Verifier,
     ) -> Result<Self, TokenError> {
@@ -511,20 +705,26 @@ impl SessionToken {
         Ok(token)
     }
 
-    /// Verify a deserialized token against the key, the current time
-    /// (Unix seconds), and the verifier's expected field bindings.
-    pub fn verify(&self, key: &TokenKey, now: u64, verifier: &Verifier) -> Result<(), TokenError> {
+    /// Verify a decoded token against the key, the current time (Unix
+    /// seconds) and the fields the verifier acts on.
+    pub fn verify(
+        &self,
+        key: &TokenVerifyingKey,
+        now: u64,
+        verifier: &Verifier,
+    ) -> Result<(), TokenError> {
         if self.version != TOKEN_VERSION {
             return Err(TokenError::UnknownVersion(self.version));
         }
-        let expected_mac = compute_mac(key, self);
-        if !bool::from(self.mac.as_ref().ct_eq(expected_mac.as_ref())) {
-            return Err(TokenError::MacMismatch);
-        }
+        let body = self.signed_bytes().map_err(|_| TokenError::Malformed)?;
+        let signature =
+            HybridSignature::from_bytes(&self.signature).map_err(|_| TokenError::BadSignature)?;
+        key.inner
+            .verify(SIGNATURE_DOMAIN, &body, &signature)
+            .map_err(|_| TokenError::BadSignature)?;
         if now > self.expires_at {
             return Err(TokenError::Expired);
         }
-        // self.issued_at is in the future beyond skew tolerance?
         if self.issued_at > now.saturating_add(CLOCK_SKEW_TOLERANCE_SECONDS) {
             return Err(TokenError::NotYetValid);
         }
@@ -554,51 +754,54 @@ impl SessionToken {
                 protocol,
                 session_id,
             } => {
-                if self.session_id != *session_id {
-                    return Err(TokenError::FieldMismatch("session_id"));
-                }
-                if self.user_uuid != *user_uuid {
-                    return Err(TokenError::FieldMismatch("user_uuid"));
-                }
-                if self.asset_uuid != *asset_uuid {
-                    return Err(TokenError::FieldMismatch("asset_uuid"));
-                }
-                if self.protocol != *protocol {
-                    return Err(TokenError::FieldMismatch("protocol"));
-                }
+                self.check_proxy(user_uuid, asset_uuid, protocol, session_id)?;
+                self.check_route(&TokenRoute::default())?;
+            }
+            Verifier::RoutedProxy {
+                user_uuid,
+                asset_uuid,
+                protocol,
+                session_id,
+                route,
+            } => {
+                self.check_proxy(user_uuid, asset_uuid, protocol, session_id)?;
+                self.check_route(route)?;
             }
         }
         Ok(())
     }
-}
 
-// ============================================================================
-// MAC computation
-// ============================================================================
+    fn check_proxy(
+        &self,
+        user_uuid: &str,
+        asset_uuid: &str,
+        protocol: &str,
+        session_id: &str,
+    ) -> Result<(), TokenError> {
+        if self.session_id != session_id {
+            return Err(TokenError::FieldMismatch("session_id"));
+        }
+        if self.user_uuid != user_uuid {
+            return Err(TokenError::FieldMismatch("user_uuid"));
+        }
+        if self.asset_uuid != asset_uuid {
+            return Err(TokenError::FieldMismatch("asset_uuid"));
+        }
+        if self.protocol != protocol {
+            return Err(TokenError::FieldMismatch("protocol"));
+        }
+        Ok(())
+    }
 
-/// Compute the MAC over the deterministic serialization of `token`
-/// with `mac` blanked. The serializer used here is bincode-standard, the
-/// same one all IPC messages already use, so two minters producing the
-/// same `(version, session_id, ..., nonce)` will produce the same MAC.
-///
-/// SECURITY: the domain-separation prefix is part of the MAC input.
-/// Without it, a future code path that hashed `SessionToken`-shaped
-/// bytes for a different purpose (audit fingerprint, cache key, ...)
-/// could produce a MAC collision with this one, allowing an attacker to
-/// replay the audit fingerprint as a session-open token. Any new MAC
-/// usage in this codebase MUST pick its own DST.
-fn compute_mac(key: &TokenKey, token: &SessionToken) -> [u8; MAC_LENGTH] {
-    let mut blanked = token.clone();
-    blanked.mac = [0u8; MAC_LENGTH];
-    let serialized =
-        bincode::serde::encode_to_vec(&blanked, bincode::config::standard()).unwrap_or_default();
-    let mut hasher = blake3::Hasher::new_keyed(key.as_bytes());
-    hasher.update(DOMAIN_SEPARATION_TAG);
-    hasher.update(&serialized);
-    let hash = hasher.finalize();
-    let mut out = [0u8; MAC_LENGTH];
-    out.copy_from_slice(hash.as_bytes());
-    out
+    fn check_route(&self, route: &TokenRoute) -> Result<(), TokenError> {
+        if self.gateway_asset_uuid != route.gateway_asset_uuid {
+            return Err(TokenError::FieldMismatch("gateway_asset_uuid"));
+        }
+        if self.route_revision != route.route_revision {
+            return Err(TokenError::FieldMismatch("route_revision"));
+        }
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -609,31 +812,35 @@ pub mod proxy_gate;
 pub mod replay_cache;
 
 // ============================================================================
-// Tests (Tier 1: crypto unit tests)
+// Tests
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hybrid_sig::ED25519_SIGNATURE_BYTES;
+    use crate::messages::Service;
 
-    fn fresh_key() -> TokenKey {
-        TokenKey::generate()
+    const NOW: u64 = 1_700_000_000;
+
+    fn fresh_key() -> TokenIssuerKey {
+        TokenIssuerKey::generate().expect("random")
     }
 
-    fn sample_token(key: &TokenKey, now: u64) -> SessionToken {
-        SessionToken::mint(
-            key,
-            now,
-            SessionTokenParams {
-                session_id: "11111111-1111-1111-1111-111111111111".to_string(),
-                user_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
-                asset_uuid: "33333333-3333-3333-3333-333333333333".to_string(),
-                protocol: PROTOCOL_SSH.to_string(),
-                host: "host.example.test".to_string(),
-                port: 22,
-                target_service: crate::messages::Service::ProxySsh,
-            },
-        )
+    fn params(target_service: Service) -> SessionTokenParams {
+        SessionTokenParams {
+            session_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            user_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
+            asset_uuid: "33333333-3333-3333-3333-333333333333".to_string(),
+            protocol: PROTOCOL_SSH.to_string(),
+            host: "host.example.test".to_string(),
+            port: 22,
+            target_service,
+        }
+    }
+
+    fn sample_token(key: &TokenIssuerKey, now: u64) -> SessionToken {
+        SessionToken::mint(key, now, params(Service::ProxySsh)).expect("mint")
     }
 
     fn supervisor_view(token: &SessionToken) -> Verifier {
@@ -654,52 +861,84 @@ mod tests {
         }
     }
 
+    fn routed_view(token: &SessionToken, route: TokenRoute) -> Verifier {
+        Verifier::RoutedProxy {
+            user_uuid: token.user_uuid.clone(),
+            asset_uuid: token.asset_uuid.clone(),
+            protocol: token.protocol.clone(),
+            session_id: token.session_id.clone(),
+            route,
+        }
+    }
+
     // ── happy paths ───────────────────────────────────────────────
 
     #[test]
     fn test_mint_then_verify_supervisor_role() {
         let key = fresh_key();
-        let now = 1_700_000_000;
-        let token = sample_token(&key, now);
+        let token = sample_token(&key, NOW);
         token
-            .verify(&key, now, &supervisor_view(&token))
-            .expect("freshly minted token must verify in supervisor role");
+            .verify(&key.verifying_key(), NOW, &supervisor_view(&token))
+            .expect("fresh token verifies in the supervisor role");
     }
 
     #[test]
     fn test_mint_then_verify_proxy_role() {
         let key = fresh_key();
-        let now = 1_700_000_000;
-        let token = sample_token(&key, now);
+        let token = sample_token(&key, NOW);
         token
-            .verify(&key, now, &proxy_view(&token))
-            .expect("freshly minted token must verify in proxy role");
+            .verify(&key.verifying_key(), NOW, &proxy_view(&token))
+            .expect("fresh token verifies in the proxy role");
     }
 
     #[test]
-    fn test_roundtrip_serde() {
+    fn test_roundtrip_bytes() {
         let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let bytes = token.to_bytes().expect("serialize");
-        let decoded = SessionToken::from_bytes(&bytes).expect("deserialize");
+        let token = sample_token(&key, NOW);
+        let bytes = token.to_bytes().expect("encode");
+        let decoded = SessionToken::from_bytes(&bytes).expect("decode");
         assert_eq!(token, decoded);
+        // Decoding then encoding gives the bytes that were received.
+        assert_eq!(decoded.to_bytes().expect("encode"), bytes);
     }
 
-    // ── tampering vectors: each field flipped ────────────────────
+    #[test]
+    fn test_verify_bytes_round_trip() {
+        let key = fresh_key();
+        let token = sample_token(&key, NOW);
+        let bytes = token.to_bytes().expect("encode");
+        let back =
+            SessionToken::verify_bytes(&bytes, &key.verifying_key(), NOW, &supervisor_view(&token))
+                .expect("verify");
+        assert_eq!(back, token);
+    }
+
+    #[test]
+    fn token_size_is_within_the_documented_bounds() {
+        let key = fresh_key();
+        let bytes = sample_token(&key, NOW).to_bytes().expect("encode");
+        assert!(bytes.len() >= MIN_TOKEN_BYTES && bytes.len() <= MAX_TOKEN_BYTES);
+        assert_eq!(MIN_TOKEN_BYTES, 46 + SIGNATURE_BYTES);
+        assert_eq!(MAX_TOKEN_BYTES, MIN_TOKEN_BYTES + 4 * 128 + 32 + 255);
+        // Far below the IPC message limit, whatever the fields.
+        const { assert!(MAX_TOKEN_BYTES < 8 * 1024) };
+    }
+
+    // ── tampering: each field changed after signing ───────────────
 
     macro_rules! tamper_test {
         ($name:ident, |$tok:ident| $mutate:block) => {
             #[test]
             fn $name() {
                 let key = fresh_key();
-                let now = 1_700_000_000;
-                let mut $tok = sample_token(&key, now);
+                let mut $tok = sample_token(&key, NOW);
                 $mutate
-                let result = $tok.verify(&key, now, &supervisor_view(&$tok));
-                assert!(matches!(result, Err(TokenError::MacMismatch)
-                                 | Err(TokenError::UnknownVersion(_))
-                                 | Err(TokenError::FieldMismatch(_))),
-                    "expected MAC/version/field mismatch on tampered field, got {result:?}");
+                // The verifier expects what the tampered token says,
+                // so only the signature can refuse it.
+                let result = $tok.verify(&key.verifying_key(), NOW, &supervisor_view(&$tok));
+                assert_eq!(result, Err(TokenError::BadSignature));
+                let result = $tok.verify(&key.verifying_key(), NOW, &proxy_view(&$tok));
+                assert_eq!(result, Err(TokenError::BadSignature));
             }
         };
     }
@@ -713,6 +952,9 @@ mod tests {
     tamper_test!(test_tampered_asset_uuid, |t| {
         t.asset_uuid = "ffffffff-ffff-ffff-ffff-ffffffffffff".to_string();
     });
+    tamper_test!(test_tampered_gateway_asset_uuid, |t| {
+        t.gateway_asset_uuid = "44444444-4444-4444-4444-444444444444".to_string();
+    });
     tamper_test!(test_tampered_protocol, |t| {
         t.protocol = PROTOCOL_RDP.to_string();
     });
@@ -725,389 +967,683 @@ mod tests {
     tamper_test!(test_tampered_target_service, |t| {
         t.target_service = t.target_service.wrapping_add(1);
     });
+    tamper_test!(test_tampered_route_revision, |t| {
+        t.route_revision = 7;
+    });
     tamper_test!(test_tampered_issued_at, |t| {
         t.issued_at = t.issued_at.wrapping_add(1);
     });
     tamper_test!(test_tampered_expires_at, |t| {
-        t.expires_at = t.expires_at.wrapping_add(1);
+        t.expires_at = t.expires_at.wrapping_add(3600);
     });
     tamper_test!(test_tampered_nonce, |t| {
         t.nonce[0] = t.nonce[0].wrapping_add(1);
     });
-    tamper_test!(test_tampered_mac, |t| {
-        t.mac[0] = t.mac[0].wrapping_add(1);
+    tamper_test!(test_tampered_classical_signature, |t| {
+        t.signature[0] ^= 1;
     });
+    tamper_test!(test_tampered_post_quantum_signature, |t| {
+        t.signature[ED25519_SIGNATURE_BYTES + 5] ^= 1;
+    });
+
+    /// Bytes moved from one string to its neighbour keep the
+    /// concatenation; the length prefixes do not let it pass.
+    #[test]
+    fn attack_bytes_moved_between_adjacent_fields_are_rejected() {
+        let key = fresh_key();
+        let mut token = sample_token(&key, NOW);
+        let moved = token.user_uuid.pop().expect("non-empty");
+        token.asset_uuid.insert(0, moved);
+        assert_eq!(
+            token.verify(&key.verifying_key(), NOW, &proxy_view(&token)),
+            Err(TokenError::BadSignature)
+        );
+    }
+
+    // ── forgery ───────────────────────────────────────────────────
+
+    /// A proxy holds the verifying key. Whatever it signs with a key
+    /// of its own is refused: this is the purpose of version 2.
+    #[test]
+    fn attack_proxy_forged_token_is_rejected() {
+        let real = fresh_key();
+        let forger = fresh_key();
+        let forged = sample_token(&forger, NOW);
+        let bytes = forged.to_bytes().expect("encode");
+        assert_eq!(
+            SessionToken::verify_bytes(
+                &bytes,
+                &real.verifying_key(),
+                NOW,
+                &supervisor_view(&forged)
+            ),
+            Err(TokenError::BadSignature)
+        );
+    }
+
+    fn half_swapped(
+        good: &SessionToken,
+        other: &SessionToken,
+        keep_classical: bool,
+    ) -> SessionToken {
+        let mut out = good.clone();
+        let (good_c, good_pq) = good.signature.split_at(ED25519_SIGNATURE_BYTES);
+        let (other_c, other_pq) = other.signature.split_at(ED25519_SIGNATURE_BYTES);
+        out.signature = if keep_classical {
+            [good_c, other_pq].concat()
+        } else {
+            [other_c, good_pq].concat()
+        };
+        out
+    }
+
+    /// Same fields signed by two keys: one valid half of each kind.
+    fn twin_tokens() -> (TokenIssuerKey, SessionToken, SessionToken) {
+        let real = fresh_key();
+        let other = fresh_key();
+        let good = sample_token(&real, NOW);
+        let mut twin = good.clone();
+        let body = twin.signed_bytes().expect("body");
+        twin.signature = other
+            .inner
+            .sign(SIGNATURE_DOMAIN, &body)
+            .expect("sign")
+            .to_bytes();
+        (real, good, twin)
+    }
+
+    #[test]
+    fn attack_token_with_only_the_classical_signature_is_rejected() {
+        let (real, good, twin) = twin_tokens();
+        let token = half_swapped(&good, &twin, true);
+        assert_eq!(
+            token.verify(&real.verifying_key(), NOW, &supervisor_view(&token)),
+            Err(TokenError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn attack_token_with_only_the_post_quantum_signature_is_rejected() {
+        let (real, good, twin) = twin_tokens();
+        let token = half_swapped(&good, &twin, false);
+        assert_eq!(
+            token.verify(&real.verifying_key(), NOW, &supervisor_view(&token)),
+            Err(TokenError::BadSignature)
+        );
+    }
+
+    /// The right key, the right bytes, another label: refused.
+    #[test]
+    fn attack_signature_of_another_domain_is_rejected() {
+        let key = fresh_key();
+        let mut token = sample_token(&key, NOW);
+        let body = token.signed_bytes().expect("body");
+        for domain in [
+            b"vauban:v1:session_token".as_slice(),
+            b"vauban:v2:session_token\0".as_slice(),
+            b"vauban:v2:other".as_slice(),
+        ] {
+            token.signature = key.inner.sign(domain, &body).expect("sign").to_bytes();
+            assert_eq!(
+                token.verify(&key.verifying_key(), NOW, &supervisor_view(&token)),
+                Err(TokenError::BadSignature),
+                "label {:?}",
+                String::from_utf8_lossy(domain)
+            );
+        }
+    }
+
+    /// A version 1 token was bincode of a struct whose first byte is
+    /// the version. It is refused on that byte, before any other
+    /// field is read and whatever its MAC.
+    #[test]
+    fn attack_version_1_token_is_rejected() {
+        let key = fresh_key();
+        let mut v1 = vec![1u8];
+        v1.push(36);
+        v1.extend_from_slice(b"11111111-1111-1111-1111-111111111111");
+        v1.extend_from_slice(&[0u8; 200]);
+        assert_eq!(
+            SessionToken::from_bytes(&v1),
+            Err(TokenError::UnknownVersion(1))
+        );
+        // The bytes of a valid token with the version byte put back
+        // to 1 are refused the same way.
+        let mut bytes = sample_token(&key, NOW).to_bytes().expect("encode");
+        bytes[0] = 1;
+        assert_eq!(
+            SessionToken::from_bytes(&bytes),
+            Err(TokenError::UnknownVersion(1))
+        );
+    }
+
+    /// No code path of this module computes or compares a MAC.
+    #[test]
+    fn no_mac_code_path_remains() {
+        let src = include_str!("mod.rs");
+        let prod = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production half");
+        for needle in ["blake3", "new_keyed", "ct_eq", "compute_mac", "TokenKey::"] {
+            assert!(!prod.contains(needle), "{needle} must be gone");
+        }
+        let gate = include_str!("proxy_gate.rs");
+        assert!(!gate.contains("TokenIssuerKey"));
+        assert!(!gate.contains("SESSION_TOKEN_ISSUER_KEY_ENV"));
+    }
 
     // ── version, expiry, skew ─────────────────────────────────────
 
     #[test]
     fn test_unknown_version_fails_closed() {
         let key = fresh_key();
-        let mut token = sample_token(&key, 1_700_000_000);
+        let mut token = sample_token(&key, NOW);
         token.version = 99;
-        // Re-MAC with the bogus version so the version error wins
-        // over the MAC error (we want to prove the version check
-        // fires).
-        token.mac = compute_mac(&key, &token);
-        let result = token.verify(&key, 1_700_000_000, &supervisor_view(&token));
+        // Signed again with the bogus version: the version check must
+        // fire first.
+        let body = token.signed_bytes().expect("body");
+        token.signature = key
+            .inner
+            .sign(SIGNATURE_DOMAIN, &body)
+            .expect("sign")
+            .to_bytes();
+        let result = token.verify(&key.verifying_key(), NOW, &supervisor_view(&token));
         assert_eq!(result, Err(TokenError::UnknownVersion(99)));
+        let bytes = token.to_bytes().expect("encode");
+        assert_eq!(
+            SessionToken::from_bytes(&bytes),
+            Err(TokenError::UnknownVersion(99))
+        );
     }
 
     #[test]
     fn test_expired_token_rejected() {
         let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let later = 1_700_000_000 + TOKEN_TTL_SECONDS + 1;
-        let result = token.verify(&key, later, &supervisor_view(&token));
+        let token = sample_token(&key, NOW);
+        let later = NOW + TOKEN_TTL_SECONDS + 1;
+        let result = token.verify(&key.verifying_key(), later, &supervisor_view(&token));
         assert_eq!(result, Err(TokenError::Expired));
     }
 
     #[test]
     fn test_token_at_exact_expiry_still_valid() {
         let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let at_expiry = 1_700_000_000 + TOKEN_TTL_SECONDS;
+        let token = sample_token(&key, NOW);
         token
-            .verify(&key, at_expiry, &supervisor_view(&token))
-            .expect("token MUST still verify at the exact expiry boundary (now == expires_at)");
+            .verify(
+                &key.verifying_key(),
+                NOW + TOKEN_TTL_SECONDS,
+                &supervisor_view(&token),
+            )
+            .expect("valid at now == expires_at");
     }
 
     #[test]
     fn test_future_token_beyond_skew_rejected() {
         let key = fresh_key();
-        let issued = 1_700_000_000;
-        let token = sample_token(&key, issued);
-        let earlier = issued - CLOCK_SKEW_TOLERANCE_SECONDS - 1;
-        let result = token.verify(&key, earlier, &supervisor_view(&token));
+        let token = sample_token(&key, NOW);
+        let earlier = NOW - CLOCK_SKEW_TOLERANCE_SECONDS - 1;
+        let result = token.verify(&key.verifying_key(), earlier, &supervisor_view(&token));
         assert_eq!(result, Err(TokenError::NotYetValid));
     }
 
     #[test]
     fn test_future_token_within_skew_accepted() {
         let key = fresh_key();
-        let issued = 1_700_000_000;
-        let token = sample_token(&key, issued);
-        let just_within = issued - CLOCK_SKEW_TOLERANCE_SECONDS;
+        let token = sample_token(&key, NOW);
         token
-            .verify(&key, just_within, &supervisor_view(&token))
-            .expect("clock skew tolerance must accept tokens minted slightly in the future");
+            .verify(
+                &key.verifying_key(),
+                NOW - CLOCK_SKEW_TOLERANCE_SECONDS,
+                &supervisor_view(&token),
+            )
+            .expect("within the skew tolerance");
     }
 
-    // ── verifier-role binding ─────────────────────────────────────
+    /// An expired token with a bad signature says "signature", not
+    /// "expired": the order of the refusals is part of the contract.
+    #[test]
+    fn test_signature_is_checked_before_the_times() {
+        let key = fresh_key();
+        let mut token = sample_token(&key, NOW);
+        token.signature[0] ^= 1;
+        let later = NOW + TOKEN_TTL_SECONDS + 1;
+        assert_eq!(
+            token.verify(&key.verifying_key(), later, &supervisor_view(&token)),
+            Err(TokenError::BadSignature)
+        );
+    }
+
+    // ── verifier roles ────────────────────────────────────────────
+
+    fn expect_mismatch(token: &SessionToken, key: &TokenIssuerKey, v: Verifier, field: &str) {
+        match token.verify(&key.verifying_key(), NOW, &v) {
+            Err(TokenError::FieldMismatch(name)) => assert_eq!(name, field),
+            other => panic!("expected FieldMismatch({field}), got {other:?}"),
+        }
+    }
 
     #[test]
-    fn test_supervisor_verifier_rejects_wrong_host() {
+    fn test_supervisor_verifier_rejects_each_wrong_field() {
         let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let mut view = supervisor_view(&token);
-        if let Verifier::Supervisor { host, .. } = &mut view {
-            *host = "other.example.test".to_string();
-        }
-        assert_eq!(
-            token.verify(&key, 1_700_000_000, &view),
-            Err(TokenError::FieldMismatch("host"))
+        let token = sample_token(&key, NOW);
+        let base = || {
+            (
+                token.host.clone(),
+                token.port,
+                token.target_service,
+                token.session_id.clone(),
+            )
+        };
+        let (host, port, target_service, session_id) = base();
+        expect_mismatch(
+            &token,
+            &key,
+            Verifier::Supervisor {
+                host: "other.example.test".into(),
+                port,
+                target_service,
+                session_id: session_id.clone(),
+            },
+            "host",
+        );
+        expect_mismatch(
+            &token,
+            &key,
+            Verifier::Supervisor {
+                host: host.clone(),
+                port: 2222,
+                target_service,
+                session_id: session_id.clone(),
+            },
+            "port",
+        );
+        expect_mismatch(
+            &token,
+            &key,
+            Verifier::Supervisor {
+                host: host.clone(),
+                port,
+                target_service: target_service.wrapping_add(1),
+                session_id,
+            },
+            "target_service",
+        );
+        expect_mismatch(
+            &token,
+            &key,
+            Verifier::Supervisor {
+                host,
+                port,
+                target_service,
+                session_id: "other".into(),
+            },
+            "session_id",
         );
     }
 
     #[test]
-    fn test_supervisor_verifier_rejects_wrong_port() {
+    fn test_proxy_verifier_rejects_each_wrong_field() {
         let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let mut view = supervisor_view(&token);
-        if let Verifier::Supervisor { port, .. } = &mut view {
-            *port = 2222;
+        let token = sample_token(&key, NOW);
+        let v = |user: &str, asset: &str, protocol: &str, session: &str| Verifier::Proxy {
+            user_uuid: user.into(),
+            asset_uuid: asset.into(),
+            protocol: protocol.into(),
+            session_id: session.into(),
+        };
+        let (u, a, p, s) = (
+            token.user_uuid.as_str(),
+            token.asset_uuid.as_str(),
+            token.protocol.as_str(),
+            token.session_id.as_str(),
+        );
+        expect_mismatch(&token, &key, v("other", a, p, s), "user_uuid");
+        expect_mismatch(&token, &key, v(u, "other", p, s), "asset_uuid");
+        expect_mismatch(&token, &key, v(u, a, PROTOCOL_RDP, s), "protocol");
+        expect_mismatch(&token, &key, v(u, a, p, "other"), "session_id");
+    }
+
+    // ── route ─────────────────────────────────────────────────────
+
+    fn routed_token(key: &TokenIssuerKey, route: TokenRoute) -> SessionToken {
+        let mut p = params(Service::ProxySsh);
+        p.protocol = "postgres".to_string();
+        p.host = "gateway.example.test".to_string();
+        SessionToken::mint_routed(key, NOW, p, None, route).expect("mint")
+    }
+
+    fn via_gateway() -> TokenRoute {
+        TokenRoute {
+            gateway_asset_uuid: "44444444-4444-4444-4444-444444444444".to_string(),
+            route_revision: 3,
         }
-        assert_eq!(
-            token.verify(&key, 1_700_000_000, &view),
-            Err(TokenError::FieldMismatch("port"))
+    }
+
+    #[test]
+    fn routed_token_verifies_for_its_route() {
+        let key = fresh_key();
+        let token = routed_token(&key, via_gateway());
+        assert_eq!(token.gateway_asset_uuid, via_gateway().gateway_asset_uuid);
+        assert_eq!(token.route_revision, 3);
+        token
+            .verify(
+                &key.verifying_key(),
+                NOW,
+                &routed_view(&token, via_gateway()),
+            )
+            .expect("same route");
+        // The supervisor acts on the endpoint, whatever the route.
+        token
+            .verify(&key.verifying_key(), NOW, &supervisor_view(&token))
+            .expect("supervisor role");
+        // Through the bytes too.
+        let bytes = token.to_bytes().expect("encode");
+        assert_eq!(SessionToken::from_bytes(&bytes).expect("decode"), token);
+    }
+
+    /// A rotated anchor bumps the revision: a token signed for the
+    /// earlier one no longer opens anything.
+    #[test]
+    fn attack_token_of_an_earlier_route_revision_is_rejected() {
+        let key = fresh_key();
+        let token = routed_token(&key, via_gateway());
+        let mut newer = via_gateway();
+        newer.route_revision = 4;
+        expect_mismatch(&token, &key, routed_view(&token, newer), "route_revision");
+    }
+
+    #[test]
+    fn attack_token_for_another_gateway_is_rejected() {
+        let key = fresh_key();
+        let token = routed_token(&key, via_gateway());
+        let mut other = via_gateway();
+        other.gateway_asset_uuid = "55555555-5555-5555-5555-555555555555".to_string();
+        expect_mismatch(
+            &token,
+            &key,
+            routed_view(&token, other),
+            "gateway_asset_uuid",
+        );
+        // A token signed for a direct route is not valid through a
+        // gateway.
+        let direct = routed_token(
+            &key,
+            TokenRoute {
+                gateway_asset_uuid: String::new(),
+                route_revision: 3,
+            },
+        );
+        expect_mismatch(
+            &direct,
+            &key,
+            routed_view(&direct, via_gateway()),
+            "gateway_asset_uuid",
+        );
+    }
+
+    /// A proxy that knows no route refuses a token that carries one.
+    #[test]
+    fn attack_routed_token_at_a_proxy_without_route_is_rejected() {
+        let key = fresh_key();
+        let token = routed_token(&key, via_gateway());
+        expect_mismatch(&token, &key, proxy_view(&token), "gateway_asset_uuid");
+        let revision_only = routed_token(
+            &key,
+            TokenRoute {
+                gateway_asset_uuid: String::new(),
+                route_revision: 1,
+            },
+        );
+        expect_mismatch(
+            &revision_only,
+            &key,
+            proxy_view(&revision_only),
+            "route_revision",
         );
     }
 
     #[test]
-    fn test_supervisor_verifier_rejects_wrong_target_service() {
+    fn plain_mint_carries_no_route() {
         let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let mut view = supervisor_view(&token);
-        if let Verifier::Supervisor { target_service, .. } = &mut view {
-            *target_service = target_service.wrapping_add(1);
-        }
-        assert_eq!(
-            token.verify(&key, 1_700_000_000, &view),
-            Err(TokenError::FieldMismatch("target_service"))
-        );
+        let token = sample_token(&key, NOW);
+        assert_eq!(token.gateway_asset_uuid, "");
+        assert_eq!(token.route_revision, 0);
+        token
+            .verify(
+                &key.verifying_key(),
+                NOW,
+                &routed_view(&token, TokenRoute::default()),
+            )
+            .expect("the default route is the direct one");
     }
 
-    #[test]
-    fn test_supervisor_verifier_rejects_wrong_session_id() {
-        let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let mut view = supervisor_view(&token);
-        if let Verifier::Supervisor { session_id, .. } = &mut view {
-            *session_id = "ffffffff-ffff-ffff-ffff-ffffffffffff".to_string();
-        }
-        assert_eq!(
-            token.verify(&key, 1_700_000_000, &view),
-            Err(TokenError::FieldMismatch("session_id"))
-        );
-    }
-
-    #[test]
-    fn test_proxy_verifier_rejects_wrong_user_uuid() {
-        let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let mut view = proxy_view(&token);
-        if let Verifier::Proxy { user_uuid, .. } = &mut view {
-            *user_uuid = "ffffffff-ffff-ffff-ffff-ffffffffffff".to_string();
-        }
-        assert_eq!(
-            token.verify(&key, 1_700_000_000, &view),
-            Err(TokenError::FieldMismatch("user_uuid"))
-        );
-    }
-
-    #[test]
-    fn test_proxy_verifier_rejects_wrong_asset_uuid() {
-        let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let mut view = proxy_view(&token);
-        if let Verifier::Proxy { asset_uuid, .. } = &mut view {
-            *asset_uuid = "ffffffff-ffff-ffff-ffff-ffffffffffff".to_string();
-        }
-        assert_eq!(
-            token.verify(&key, 1_700_000_000, &view),
-            Err(TokenError::FieldMismatch("asset_uuid"))
-        );
-    }
-
-    #[test]
-    fn test_proxy_verifier_rejects_wrong_protocol() {
-        let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let mut view = proxy_view(&token);
-        if let Verifier::Proxy { protocol, .. } = &mut view {
-            *protocol = PROTOCOL_RDP.to_string();
-        }
-        assert_eq!(
-            token.verify(&key, 1_700_000_000, &view),
-            Err(TokenError::FieldMismatch("protocol"))
-        );
-    }
-
-    // ── key isolation ─────────────────────────────────────────────
-
-    #[test]
-    fn test_token_minted_with_one_key_rejected_by_another() {
-        let key_a = fresh_key();
-        let key_b = fresh_key();
-        let token = sample_token(&key_a, 1_700_000_000);
-        let result = token.verify(&key_b, 1_700_000_000, &supervisor_view(&token));
-        assert_eq!(result, Err(TokenError::MacMismatch));
-    }
+    // ── bounds ────────────────────────────────────────────────────
 
     #[test]
     fn test_two_mints_produce_distinct_nonces() {
         let key = fresh_key();
-        let now = 1_700_000_000;
-        let t1 = sample_token(&key, now);
-        let t2 = sample_token(&key, now);
-        assert_ne!(t1.nonce, t2.nonce, "nonces must differ across mints");
-        assert_ne!(t1.mac, t2.mac, "MAC must differ when nonce differs");
+        let a = sample_token(&key, NOW);
+        let b = sample_token(&key, NOW);
+        assert_ne!(a.nonce, b.nonce);
+        assert_ne!(a.signature, b.signature);
     }
-
-    #[test]
-    fn test_constant_time_mac_comparison_used() {
-        // Smoke test: subtle::ConstantTimeEq is in the verify() path.
-        // We can't truly observe constant-time behaviour from a unit
-        // test, but we can pin the call site via a regression test on
-        // the source so that a future refactor that switches to
-        // PartialEq fails this test.
-        let source = include_str!("mod.rs");
-        assert!(
-            source.contains("ct_eq"),
-            "MAC comparison MUST go through subtle::ConstantTimeEq::ct_eq"
-        );
-    }
-
-    // ── from_bytes / verify_bytes ─────────────────────────────────
 
     #[test]
     fn test_empty_bytes_rejected() {
-        let result = SessionToken::from_bytes(&[]);
-        assert_eq!(result, Err(TokenError::Empty));
+        assert_eq!(SessionToken::from_bytes(&[]), Err(TokenError::Empty));
     }
 
     #[test]
-    fn test_truncated_bytes_rejected() {
+    fn test_truncated_and_extended_bytes_rejected() {
         let key = fresh_key();
-        let token = sample_token(&key, 1_700_000_000);
-        let bytes = token.to_bytes().unwrap();
-        let truncated = &bytes[..bytes.len() / 2];
-        let result = SessionToken::from_bytes(truncated);
-        assert_eq!(result, Err(TokenError::Malformed));
+        let bytes = sample_token(&key, NOW).to_bytes().expect("encode");
+        for cut in [1, 2, MIN_TOKEN_BYTES - 1, bytes.len() - 1] {
+            assert_eq!(
+                SessionToken::from_bytes(&bytes[..cut]),
+                Err(TokenError::Malformed),
+                "cut at {cut}"
+            );
+        }
+        let mut long = bytes.clone();
+        long.push(0);
+        // One more byte shifts the signature: the body no longer
+        // parses to its end, or the signature no longer matches.
+        let key_v = key.verifying_key();
+        let token = sample_token(&key, NOW);
+        assert!(SessionToken::verify_bytes(&long, &key_v, NOW, &supervisor_view(&token)).is_err());
+        let huge = vec![TOKEN_VERSION; MAX_TOKEN_BYTES + 1];
+        assert_eq!(SessionToken::from_bytes(&huge), Err(TokenError::Malformed));
     }
 
+    /// A length byte that announces more than its bound, or more than
+    /// what is left, is refused without reading further.
     #[test]
-    fn test_verify_bytes_round_trip() {
+    fn attack_announced_length_beyond_the_bound_is_rejected() {
         let key = fresh_key();
-        let now = 1_700_000_000;
-        let token = sample_token(&key, now);
-        let bytes = token.to_bytes().unwrap();
-        let recovered =
-            SessionToken::verify_bytes(&bytes, &key, now, &supervisor_view(&token)).unwrap();
-        assert_eq!(token, recovered);
+        let mut bytes = sample_token(&key, NOW).to_bytes().expect("encode");
+        bytes[1] = 255; // session_id length, bound 128
+        assert_eq!(SessionToken::from_bytes(&bytes), Err(TokenError::Malformed));
+        bytes[1] = 120; // within the bound, beyond the body
+        assert_eq!(SessionToken::from_bytes(&bytes), Err(TokenError::Malformed));
     }
 
     #[test]
-    fn test_verify_bytes_strict_order_unknown_version_before_mac() {
-        // A token with an unknown version should fail with
-        // UnknownVersion BEFORE MacMismatch is reported, even if the
-        // MAC also happens to be wrong. We assert this by minting a
-        // token, bumping the version, and NOT re-MACing it: both
-        // version and MAC are wrong, but the verifier must report
-        // UnknownVersion first.
+    fn attack_invalid_utf8_in_a_field_is_rejected() {
         let key = fresh_key();
-        let mut token = sample_token(&key, 1_700_000_000);
-        token.version = 99;
-        let bytes = token.to_bytes().unwrap();
-        let result =
-            SessionToken::verify_bytes(&bytes, &key, 1_700_000_000, &supervisor_view(&token));
-        assert_eq!(result, Err(TokenError::UnknownVersion(99)));
+        let mut bytes = sample_token(&key, NOW).to_bytes().expect("encode");
+        bytes[2] = 0xff; // first byte of session_id
+        assert_eq!(SessionToken::from_bytes(&bytes), Err(TokenError::Malformed));
     }
 
-    // ── TokenKey ──────────────────────────────────────────────────
+    #[test]
+    fn mint_refuses_a_field_longer_than_its_bound() {
+        let key = fresh_key();
+        let mut p = params(Service::ProxySsh);
+        p.host = "h".repeat(MAX_HOST_BYTES + 1);
+        assert_eq!(
+            SessionToken::mint(&key, NOW, p).err(),
+            Some(TokenError::FieldTooLong("host"))
+        );
+        let mut p = params(Service::ProxySsh);
+        p.session_id = "s".repeat(MAX_ID_BYTES + 1);
+        assert_eq!(
+            SessionToken::mint(&key, NOW, p).err(),
+            Some(TokenError::FieldTooLong("session_id"))
+        );
+        let mut p = params(Service::ProxySsh);
+        p.protocol = "p".repeat(MAX_PROTOCOL_BYTES + 1);
+        assert_eq!(
+            SessionToken::mint(&key, NOW, p).err(),
+            Some(TokenError::FieldTooLong("protocol"))
+        );
+        // At the bound, it signs and round-trips.
+        let mut p = params(Service::ProxySsh);
+        p.host = "h".repeat(MAX_HOST_BYTES);
+        p.session_id = "s".repeat(MAX_ID_BYTES);
+        let token = SessionToken::mint(&key, NOW, p).expect("mint");
+        let bytes = token.to_bytes().expect("encode");
+        assert_eq!(SessionToken::from_bytes(&bytes).expect("decode"), token);
+    }
 
     #[test]
-    fn test_token_key_generate_produces_random_keys() {
-        let k1 = TokenKey::generate();
-        let k2 = TokenKey::generate();
+    fn token_without_a_full_signature_is_not_encoded() {
+        let key = fresh_key();
+        let mut token = sample_token(&key, NOW);
+        token.signature.truncate(10);
+        assert_eq!(token.to_bytes(), Err(TokenError::Malformed));
+        assert_eq!(
+            token.verify(&key.verifying_key(), NOW, &supervisor_view(&token)),
+            Err(TokenError::BadSignature)
+        );
+    }
+
+    // ── keys ──────────────────────────────────────────────────────
+
+    #[test]
+    fn test_issuer_key_generate_produces_distinct_keys() {
+        let a = fresh_key();
+        let b = fresh_key();
+        assert_ne!(a.to_base64(), b.to_base64());
+        assert_ne!(a.verifying_key(), b.verifying_key());
+    }
+
+    #[test]
+    fn test_key_debug_redacts() {
+        let key = fresh_key();
+        let text = format!("{key:?}");
+        assert_eq!(text, "TokenIssuerKey([REDACTED])");
+        assert!(!text.contains(&key.to_base64()));
+        assert_eq!(
+            format!("{:?}", key.verifying_key()),
+            "TokenVerifyingKey(..)"
+        );
+    }
+
+    #[test]
+    fn encoded_keys_have_the_documented_sizes() {
+        let key = fresh_key();
+        assert_eq!(key.to_base64().len(), 88);
+        assert_eq!(key.verifying_key().to_base64().len(), 2648);
+    }
+
+    /// The two variables have distinct names, and neither is the name
+    /// of the symmetric key they replace.
+    #[test]
+    fn the_two_key_variables_are_distinct_and_new() {
         assert_ne!(
-            k1.as_bytes(),
-            k2.as_bytes(),
-            "OsRng must not produce identical 32-byte keys back to back"
+            SESSION_TOKEN_ISSUER_KEY_ENV,
+            SESSION_TOKEN_VERIFYING_KEY_ENV
         );
+        for name in [
+            SESSION_TOKEN_ISSUER_KEY_ENV,
+            SESSION_TOKEN_VERIFYING_KEY_ENV,
+        ] {
+            assert_ne!(name, "VAUBAN_SESSION_TOKEN_KEY");
+            assert!(!name.contains("VAUBAN_SESSION_TOKEN_KEY"));
+        }
+    }
+
+    /// An issuer key put where a verifying key is expected is not a
+    /// key, and the reverse: a mix-up is a start-up error.
+    #[test]
+    fn attack_issuer_key_is_not_accepted_as_a_verifying_key() {
+        let key = fresh_key();
+        let seed = base64::engine::general_purpose::STANDARD
+            .decode(key.to_base64())
+            .expect("base64");
+        assert!(TokenVerifyingKey::from_bytes(&seed).is_err());
+        let public = base64::engine::general_purpose::STANDARD
+            .decode(key.verifying_key().to_base64())
+            .expect("base64");
+        let as_seed: Result<&[u8; SIGNING_SEED_BYTES], _> = public.as_slice().try_into();
+        assert!(as_seed.is_err());
     }
 
     #[test]
-    fn test_token_key_base64_roundtrip() {
-        let key = TokenKey::generate();
-        let encoded = key.to_base64();
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded.as_bytes())
-            .unwrap();
-        assert_eq!(decoded.len(), KEY_LENGTH);
-        assert_eq!(decoded.as_slice(), key.as_bytes().as_slice());
+    fn verifying_key_round_trips_through_base64() {
+        let key = fresh_key();
+        let public = base64::engine::general_purpose::STANDARD
+            .decode(key.verifying_key().to_base64())
+            .expect("base64");
+        let back = TokenVerifyingKey::from_bytes(&public).expect("key");
+        assert_eq!(back, key.verifying_key());
+        let token = sample_token(&key, NOW);
+        token
+            .verify(&back, NOW, &supervisor_view(&token))
+            .expect("the decoded key verifies");
     }
 
-    #[test]
-    fn test_token_key_debug_redacts() {
-        let key = TokenKey::generate();
-        let dbg = format!("{:?}", key);
-        assert!(
-            dbg.contains("[REDACTED]"),
-            "TokenKey Debug must redact the inner bytes, got: {dbg}"
-        );
-        assert!(
-            !dbg.contains(&key.to_base64()),
-            "TokenKey Debug must not leak the base64 form"
-        );
-    }
+    // ── lifetimes per target service ──────────────────────────────
 
-    // ── per-target_service TTL ────────────────────────────────────
-    //
-    // SSH / RDP / mailer / every non-IACS target use the tight 30 s
-    // single-shot TTL. IACS gets a 12 h multi-use TTL so a single
-    // operator `ssh -L` session can reopen `direct-tcpip` channels
-    // throughout a full work shift without the supervisor closing the
-    // tunnel on `token expired`. See the [`token_ttl_for`] doc-comment
-    // for the full rationale.
-
-    fn token_with_target_service(
-        key: &TokenKey,
-        now: u64,
-        target_service: crate::messages::Service,
-    ) -> SessionToken {
-        SessionToken::mint(
-            key,
-            now,
-            SessionTokenParams {
-                session_id: "11111111-1111-1111-1111-111111111111".to_string(),
-                user_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
-                asset_uuid: "33333333-3333-3333-3333-333333333333".to_string(),
-                protocol: PROTOCOL_SSH.to_string(),
-                host: "host.example.test".to_string(),
-                port: 22,
-                target_service,
-            },
-        )
+    fn token_with_target_service(key: &TokenIssuerKey, target_service: Service) -> SessionToken {
+        SessionToken::mint(key, NOW, params(target_service)).expect("mint")
     }
 
     #[test]
     fn iacs_token_ttl_is_long_lived() {
         let key = fresh_key();
-        let now = 1_700_000_000;
-        let token = token_with_target_service(&key, now, crate::messages::Service::ProxyIacs);
+        let token = token_with_target_service(&key, Service::ProxyIacs);
         assert_eq!(
             token.expires_at - token.issued_at,
-            TOKEN_TTL_SECONDS_IACS_TUNNEL,
-            "IACS tokens MUST get the long-lived TTL so multi-channel \
-             ssh -L works without per-channel re-mint round-trips"
+            TOKEN_TTL_SECONDS_IACS_TUNNEL
         );
-        // Documented invariant: the IACS TTL must outlive the
-        // single-shot default. Pinned at compile time via a const
-        // assertion so a future tune that swaps the relation is a
-        // build break, not a silent regression.
-        const _: () = assert!(
-            TOKEN_TTL_SECONDS_IACS_TUNNEL > TOKEN_TTL_SECONDS,
-            "IACS TTL must be strictly longer than the single-shot default"
-        );
+        assert_eq!(TOKEN_TTL_SECONDS_IACS_TUNNEL, 12 * 3600);
     }
 
     #[test]
     fn non_iacs_tokens_keep_short_single_shot_ttl() {
         let key = fresh_key();
-        let now = 1_700_000_000;
-        for target_service in [
-            crate::messages::Service::ProxySsh,
-            crate::messages::Service::ProxyRdp,
-            crate::messages::Service::Audit,
-        ] {
-            let token = token_with_target_service(&key, now, target_service);
-            assert_eq!(
-                token.expires_at - token.issued_at,
-                TOKEN_TTL_SECONDS,
-                "{target_service:?} tokens MUST keep the tight 30 s TTL; \
-                 only ProxyIacs is multi-use"
-            );
+        for service in [Service::ProxySsh, Service::ProxyRdp, Service::Mailer] {
+            let token = token_with_target_service(&key, service);
+            assert_eq!(token.expires_at - token.issued_at, TOKEN_TTL_SECONDS);
         }
     }
 
     #[test]
     fn iacs_token_still_valid_after_default_ttl_window() {
         let key = fresh_key();
-        let issued = 1_700_000_000;
-        let token = token_with_target_service(&key, issued, crate::messages::Service::ProxyIacs);
-        // Anchor: well past TOKEN_TTL_SECONDS but well within the
-        // IACS TTL. This is the regression case for the bug observed
-        // in production where `ssh -L` failed on the second channel
-        // open with `session token rejected: token expired`.
-        let later = issued + TOKEN_TTL_SECONDS + 600;
-        token.verify(&key, later, &supervisor_view(&token)).expect(
-            "IACS token MUST still verify well past the short default \
-                 TTL: that is the entire reason it has a per-target_service \
-                 TTL in the first place",
-        );
+        let token = token_with_target_service(&key, Service::ProxyIacs);
+        token
+            .verify(
+                &key.verifying_key(),
+                NOW + TOKEN_TTL_SECONDS + 600,
+                &supervisor_view(&token),
+            )
+            .expect("an IACS token outlives the single-use window");
     }
 
     #[test]
     fn iacs_token_eventually_expires() {
         let key = fresh_key();
-        let issued = 1_700_000_000;
-        let token = token_with_target_service(&key, issued, crate::messages::Service::ProxyIacs);
-        // The IACS TTL is long but NOT infinite -- a leaked token's
-        // blast radius must remain bounded.
-        let way_past = issued + TOKEN_TTL_SECONDS_IACS_TUNNEL + 1;
+        let token = token_with_target_service(&key, Service::ProxyIacs);
         assert_eq!(
-            token.verify(&key, way_past, &supervisor_view(&token)),
+            token.verify(
+                &key.verifying_key(),
+                NOW + TOKEN_TTL_SECONDS_IACS_TUNNEL + 1,
+                &supervisor_view(&token),
+            ),
             Err(TokenError::Expired)
         );
     }
@@ -1115,54 +1651,25 @@ mod tests {
     #[test]
     fn mint_with_ttl_shortens_mcp_token() {
         let key = fresh_key();
-        let now = 1_700_000_000;
-        let params = SessionTokenParams {
-            session_id: "11111111-1111-1111-1111-111111111111".to_string(),
-            user_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
-            asset_uuid: "33333333-3333-3333-3333-333333333333".to_string(),
-            protocol: "mcp".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 19001,
-            target_service: crate::messages::Service::ProxyMcp,
-        };
-        let defaulted = SessionToken::mint(&key, now, params.clone());
+        let token = SessionToken::mint_with_ttl(&key, NOW, params(Service::ProxyMcp), Some(120))
+            .expect("mint");
+        assert_eq!(token.expires_at - token.issued_at, 120);
+        let default = token_with_target_service(&key, Service::ProxyMcp);
         assert_eq!(
-            defaulted.expires_at - defaulted.issued_at,
+            default.expires_at - default.issued_at,
             TOKEN_TTL_SECONDS_MCP
         );
-        let capped = SessionToken::mint_with_ttl(&key, now, params, Some(900));
-        assert_eq!(capped.expires_at - capped.issued_at, 900);
     }
 
     #[test]
     fn token_ttl_for_helper_is_exhaustive_match() {
-        // Drift pin: every Service variant must be classified. The
-        // safe default (`_`) is the short single-shot TTL, so a new
-        // multi-use protocol MUST be added here explicitly. We
-        // double-check by enumerating the known variants.
         assert_eq!(
-            token_ttl_for(crate::messages::Service::ProxyIacs),
+            token_ttl_for(Service::ProxyIacs),
             TOKEN_TTL_SECONDS_IACS_TUNNEL
         );
-        assert_eq!(
-            token_ttl_for(crate::messages::Service::ProxyMcp),
-            TOKEN_TTL_SECONDS_MCP
-        );
-        for s in [
-            crate::messages::Service::Supervisor,
-            crate::messages::Service::Web,
-            crate::messages::Service::Auth,
-            crate::messages::Service::Access,
-            crate::messages::Service::Vault,
-            crate::messages::Service::Audit,
-            crate::messages::Service::ProxySsh,
-            crate::messages::Service::ProxyRdp,
-        ] {
-            assert_eq!(
-                token_ttl_for(s),
-                TOKEN_TTL_SECONDS,
-                "non-IACS Service::{s:?} must keep the single-shot TTL"
-            );
-        }
+        assert_eq!(token_ttl_for(Service::ProxyMcp), TOKEN_TTL_SECONDS_MCP);
+        assert_eq!(token_ttl_for(Service::ProxySsh), TOKEN_TTL_SECONDS);
+        assert_eq!(token_ttl_for(Service::ProxyRdp), TOKEN_TTL_SECONDS);
+        assert_eq!(token_ttl_for(Service::Web), TOKEN_TTL_SECONDS);
     }
 }

@@ -44,6 +44,24 @@ pub struct IssuedSftpMandate {
     pub window_ends_at: i64,
 }
 
+/// Parameters of [`AccessIpcClient::issue_db_mandate`]. Carries the
+/// hash of the secret, never the secret.
+pub struct DbMandateIssue<'a> {
+    pub user_uuid: &'a str,
+    pub asset_uuid: &'a str,
+    pub secret_hash: [u8; 32],
+    pub secret_prefix: &'a str,
+    pub client_ip: &'a str,
+}
+
+/// A SQL mandate vauban-access created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedDbMandate {
+    pub mandate_uuid: String,
+    /// Unix seconds: end of the opening window.
+    pub window_ends_at: i64,
+}
+
 /// Successful session-token mint from vauban-access, including the
 /// access-rule constraint bits that previously required a separate
 /// `CheckAccessMulti` round-trip on the SSH/RDP connect path
@@ -217,7 +235,7 @@ impl AccessIpcClient {
     /// pending session-open. Used by the SSH/RDP/TCP-broker flows so
     /// that vauban-supervisor and the proxies can re-verify the
     /// authorization decision without having to trust vauban-web's
-    /// in-memory state. See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.0).md` §3.
+    /// in-memory state. See `docs/technical/Vauban_AccessGuard_Architecture_EN(1.1).md` §3.
     ///
     /// On success the reply also carries MFA / JIT / max-duration
     /// constraints from the mint-time `CheckAccessByUuid`, so connect
@@ -318,6 +336,89 @@ impl AccessIpcClient {
             AccessResp::Error(e) => Err(AppError::Ipc(e)),
             _ => Err(AppError::Ipc(
                 "unexpected response for RevokeSftpMandate".to_string(),
+            )),
+        }
+    }
+
+    /// Ask vauban-access to create a SQL mandate.
+    ///
+    /// vauban-access reads the asset, its route and its gateway again
+    /// and evaluates the access rule for the engine of the asset; a
+    /// refusal comes back as a closed code, never as free text.
+    pub async fn issue_db_mandate(
+        &self,
+        params: DbMandateIssue<'_>,
+    ) -> AppResult<Result<IssuedDbMandate, shared::messages::DbMandateDenial>> {
+        let resp = self
+            .send_access_request(AccessReq::IssueDbMandate {
+                user_uuid: params.user_uuid.to_string(),
+                asset_uuid: params.asset_uuid.to_string(),
+                secret_hash: params.secret_hash,
+                secret_prefix: params.secret_prefix.to_string(),
+                client_ip: params.client_ip.to_string(),
+            })
+            .await?;
+        match resp {
+            AccessResp::DbMandateIssued {
+                mandate_uuid,
+                window_ends_at,
+            } => Ok(Ok(IssuedDbMandate {
+                mandate_uuid,
+                window_ends_at,
+            })),
+            AccessResp::DbMandateDenied { reason } => Ok(Err(reason)),
+            AccessResp::Error(e) => Err(AppError::Ipc(e)),
+            _ => Err(AppError::Ipc(
+                "unexpected response for IssueDbMandate".to_string(),
+            )),
+        }
+    }
+
+    /// Ask vauban-access to authorize one test of the route of a SQL
+    /// asset. `Ok(None)` when it refuses: the caller does not manage
+    /// assets, or the asset is not a SQL asset with a usable route.
+    /// vauban-access decides both again; nothing here is the decision.
+    pub async fn issue_db_probe(
+        &self,
+        user_uuid: &str,
+        asset_uuid: &str,
+    ) -> AppResult<Option<shared::messages::DbChannelResolution>> {
+        let resp = self
+            .send_access_request(AccessReq::IssueDbProbe {
+                user_uuid: user_uuid.to_string(),
+                asset_uuid: asset_uuid.to_string(),
+            })
+            .await?;
+        match resp {
+            AccessResp::DbChannelAuthorized(resolution) => Ok(Some(*resolution)),
+            AccessResp::DbChannelRefused => Ok(None),
+            AccessResp::Error(e) => Err(AppError::Ipc(e)),
+            _ => Err(AppError::Ipc(
+                "unexpected response for IssueDbProbe".to_string(),
+            )),
+        }
+    }
+
+    /// Ask vauban-access to revoke a SQL mandate. `Ok(false)` when it
+    /// was unknown or already revoked.
+    pub async fn revoke_db_mandate(
+        &self,
+        mandate_uuid: &str,
+        revoked_by_uuid: &str,
+        reason: &str,
+    ) -> AppResult<bool> {
+        let resp = self
+            .send_access_request(AccessReq::RevokeDbMandate {
+                mandate_uuid: mandate_uuid.to_string(),
+                revoked_by_uuid: revoked_by_uuid.to_string(),
+                reason: reason.to_string(),
+            })
+            .await?;
+        match resp {
+            AccessResp::DbMandateRevoked { revoked } => Ok(revoked),
+            AccessResp::Error(e) => Err(AppError::Ipc(e)),
+            _ => Err(AppError::Ipc(
+                "unexpected response for RevokeDbMandate".to_string(),
             )),
         }
     }

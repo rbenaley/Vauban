@@ -51,11 +51,13 @@
                     {% if asset.asset_type == "ssh" %}bg-green-100 dark:bg-green-900/50
                     {% else if asset.asset_type == "rdp" %}bg-blue-100 dark:bg-blue-900/50
                     {% else if asset.asset_type == "mcp" %}bg-orange-100 dark:bg-orange-900/50
+                    {% else if asset.asset_type == "mysql" || asset.asset_type == "postgres" %}bg-red-100 dark:bg-red-900/50
                     {% else %}bg-purple-100 dark:bg-purple-900/50{% endif %}">
                     <span class="text-xs font-bold tracking-tight
                         {% if asset.asset_type == "ssh" %}text-green-600 dark:text-green-400
                         {% else if asset.asset_type == "rdp" %}text-blue-600 dark:text-blue-400
                         {% else if asset.asset_type == "mcp" %}text-orange-600 dark:text-orange-400
+                        {% else if asset.asset_type == "mysql" || asset.asset_type == "postgres" %}text-red-600 dark:text-red-400
                         {% else %}text-purple-600 dark:text-purple-400{% endif %}">
                         {{ asset.badge_label }}
                     </span>
@@ -151,6 +153,88 @@
                     <p class="mt-1 text-sm text-blue-700 dark:text-blue-300">
                         Authentication is handled by the operator's onboarded Engineering Workstation (EWS) SSH public key.
                     </p>
+                </div>
+            </div>
+        </div>
+        {% endif %}
+
+        {# SQL assets: one of three routes, and no plain TCP. The form
+           sends the whole route back. Inputs a route does not use are
+           disabled, so the browser does not send them. #}
+        {% if let Some(route) = asset.sql_route %}
+        <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden" data-testid="sql-route-block"
+             x-data="{
+                 dbRouteMode: '{{ route.mode }}' || 'direct_tls',
+                 get dbUsesGateway() { return this.dbRouteMode !== 'direct_tls'; },
+                 get dbUsesTls() { return this.dbRouteMode !== 'ssh_loopback'; }
+             }">
+            <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">
+                <h3 class="text-lg font-medium leading-6 text-gray-900 dark:text-white">Route to the SQL server</h3>
+                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                    How Vauban reaches the server. Revision <span data-testid="sql-route-revision">{{ route.revision }}</span>: it moves when the destination, the role, the gateway or a trust anchor changes, and mandates issued before then open nothing.
+                </p>
+            </div>
+            <div class="px-4 py-5 sm:p-6 space-y-6">
+                {% if route.mode.is_empty() %}
+                <p class="text-sm text-red-600 dark:text-red-400">The stored route of this asset is not valid. Choose a route and save.</p>
+                {% endif %}
+                <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
+                    <div>
+                        <label for="db_route_mode" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Route *</label>
+                        <select name="db_route_mode" id="db_route_mode" x-model="dbRouteMode"
+                                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
+                            <option value="direct_tls">Direct, verified TLS</option>
+                            <option value="ssh_tls">Through an SSH gateway, verified TLS</option>
+                            <option value="ssh_loopback">Through an SSH gateway to its own loopback, no SQL TLS</option>
+                        </select>
+                    </div>
+                    <div x-show="dbUsesGateway" x-cloak>
+                        <label for="db_gateway_asset_uuid" class="block text-sm font-medium text-gray-700 dark:text-gray-300">SSH gateway *</label>
+                        <select name="db_gateway_asset_uuid" id="db_gateway_asset_uuid" :disabled="!dbUsesGateway"
+                                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
+                            <option value="">Choose an SSH asset</option>
+                            {% for (value, label) in sql_gateways %}
+                            <option value="{{ value }}" {% if route.gateway_uuid == *value %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Only SSH assets with an approved host key are listed.</p>
+                    </div>
+                </div>
+
+                <p x-show="dbRouteMode === 'ssh_loopback'" x-cloak class="text-sm text-amber-700 dark:text-amber-300">
+                    The hostname must be exactly <code>127.0.0.1</code> or <code>::1</code>. The connection inside the gateway is not encrypted by SQL TLS: the gateway host is the trust boundary.
+                </p>
+
+                <div x-show="dbUsesTls" x-cloak class="space-y-6">
+                    <div>
+                        <label for="db_tls_server_name" class="block text-sm font-medium text-gray-700 dark:text-gray-300">TLS server name *</label>
+                        <input type="text" name="db_tls_server_name" id="db_tls_server_name" :disabled="!dbUsesTls"
+                               value="{{ route.tls_server_name }}" autocomplete="off" spellcheck="false" maxlength="253"
+                               class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Name the server certificate must carry. It may differ from the hostname the connection is routed to.</p>
+                    </div>
+                    <div>
+                        <label for="db_tls_ca_pem" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Private CA (optional)</label>
+                        <textarea name="db_tls_ca_pem" id="db_tls_ca_pem" rows="5" :disabled="!dbUsesTls"
+                                  autocomplete="off" spellcheck="false"
+                                  class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm font-mono">{{ route.tls_ca_pem }}</textarea>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">PEM. When set, this CA is the only trust root for this asset. Emptied: the public roots and the bundle of the appliance.</p>
+                    </div>
+                    <div>
+                        <label for="db_tls_cert_pin" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Certificate pin (optional)</label>
+                        <input type="text" name="db_tls_cert_pin" id="db_tls_cert_pin" :disabled="!dbUsesTls"
+                               value="{{ route.tls_cert_pin }}" autocomplete="off" spellcheck="false" maxlength="64"
+                               class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm font-mono">
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">SHA-256 of the server's certificate. An extra condition, never a substitute for the chain or the name.</p>
+                    </div>
+                </div>
+
+                <div>
+                    <label for="db_database" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Initial database (optional)</label>
+                    <input type="text" name="db_database" id="db_database" value="{{ route.database }}"
+                           autocomplete="off" spellcheck="false" maxlength="64"
+                           class="mt-1 block w-full max-w-md rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Not an authorization boundary: the server decides what the role may reach.</p>
                 </div>
             </div>
         </div>
@@ -639,6 +723,36 @@
        (clear) public key on the target via a one-shot password; the Test
        button performs a key-based auth dry-run. Host key pinning is
        mandatory server-side for both. #}
+    {# Test of the route of a SQL asset. Lives OUTSIDE the edit form so
+       its HTMX action never submits the main form. It tests the asset
+       as it is SAVED: a change in the form above is tested after it is
+       saved. #}
+    {% if asset.asset_type == "mysql" || asset.asset_type == "postgres" %}
+    <div class="mt-6 bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden" data-testid="db-route-test-card">
+        <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-lg font-medium leading-6 text-gray-900 dark:text-white">Connection test</h3>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                Vauban opens the route of this asset as a SQL connection would (gateway, verified TLS, sign-in of the role) and closes it. No statement is run and nothing is recorded as a session.
+            </p>
+        </div>
+        <div class="px-4 py-5 sm:p-6">
+            <form hx-post="/assets/manage/{{ asset.uuid }}/test-db-route"
+                  hx-target="#db-test-result"
+                  hx-swap="outerHTML"
+                  hx-disabled-elt="find button"
+                  x-data="csrf">
+                <input type="hidden" name="csrf_token" x-model="token" />
+                <button type="submit" data-testid="db-test-button"
+                        class="px-3 py-1.5 text-sm bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 rounded-md transition-colors disabled:opacity-50">
+                    Test connection
+                </button>
+                <span class="ml-2 text-xs text-gray-500 dark:text-gray-400">Tests the asset as saved: save your changes first.</span>
+            </form>
+            <div id="db-test-result"></div>
+        </div>
+    </div>
+    {% endif %}
+
     {% if asset.asset_type == "ssh" && asset.ssh_auth_type == "ssh_key" %}
     <div class="mt-6 bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden" data-testid="ssh-key-pair-card"
          x-data="{ pushModalOpen: false }">

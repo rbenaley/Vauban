@@ -1,7 +1,8 @@
 # Runbook -- Recording retention reaper
 
 > Daily background task in `vauban-web` that deletes aged or
-> quota-exceeded session recordings (RDP + SSH) from disk via supervisor
+> quota-exceeded session recordings of every type (RDP, SSH, IACS,
+> MCP, SFTP and SQL journals) from disk via supervisor
 > IPC and clears recording metadata in `proxy_sessions`.
 >
 > Configuration is **TOML-only** (`[recording].retention_*` in

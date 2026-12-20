@@ -87,6 +87,10 @@ pub struct AppState {
     pub proxy_iacs: Option<Arc<ipc::ProxyIacsClient>>,
     /// MCP proxy client. `None` outside the supervisor; connect is fail-closed.
     pub proxy_mcp: Option<Arc<ipc::ProxyMcpClient>>,
+    /// SQL proxy client. `None` when the SQL listener is off or the
+    /// process does not run under the supervisor. No SQL mandate is
+    /// issued without it, nor while it has not said it is ready.
+    pub proxy_db: Option<Arc<ipc::ProxyDbClient>>,
     /// Supervisor client for IPC with vauban-supervisor.
     /// Used for TCP connection brokering (Capsicum sandbox support).
     /// None if not running under supervisor (development mode).

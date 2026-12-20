@@ -1,0 +1,173 @@
+{% extends "base.html" %}
+
+{% block title %}{{ view.engine_label }} Journal - {{ view.asset_name }} - {{ vauban.brand_name }}{% endblock %}
+
+{% block content %}
+{# Journal of a SQL connection. Every value below comes from evidence
+   written during the connection (a statement a client sent, masked by
+   the proxy; names it chose): it is text. No `safe` filter in this
+   template. #}
+<div class="space-y-4 sm:space-y-6">
+
+    <nav class="flex overflow-x-auto" aria-label="Breadcrumb">
+        <ol class="flex items-center space-x-2 whitespace-nowrap">
+            <li>
+                <a href="/sessions/recordings" class="text-sm font-medium text-vauban-400 hover:text-vauban-300">Recordings</a>
+            </li>
+            <li>
+                <div class="flex items-center">
+                    <svg class="h-5 w-5 flex-shrink-0 text-gray-300 dark:text-gray-600" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                        <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/>
+                    </svg>
+                    <a href="{{ view.detail_url }}" class="ml-2 text-sm font-medium text-vauban-400 hover:text-vauban-300 break-words">{{ view.asset_name }}</a>
+                </div>
+            </li>
+            <li>
+                <div class="flex items-center">
+                    <svg class="h-5 w-5 flex-shrink-0 text-gray-300 dark:text-gray-600" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                        <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/>
+                    </svg>
+                    <span class="ml-2 text-sm font-medium text-gray-500 dark:text-gray-400">{{ view.engine_label }} Journal</span>
+                </div>
+            </li>
+        </ol>
+    </nav>
+
+    <div class="md:flex md:items-center md:justify-between">
+        <div class="min-w-0 flex-1">
+            <h1 class="text-xl font-bold leading-7 text-gray-900 dark:text-white sm:text-2xl lg:text-3xl break-words">{{ view.engine_label }} Journal</h1>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400 break-words">
+                {{ view.username }} on {{ view.asset_name }} ({{ view.asset_hostname }})
+            </p>
+            <p class="mt-1 text-xs font-mono text-gray-500 dark:text-gray-400 break-all">
+                Session {{ view.session_uuid }}{% if let Some(format) = view.format %} &middot; {{ format }}{% endif %} &middot; {{ view.file_lines }} lines
+            </p>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400 break-all">
+                {% if let Some(role) = view.role %}Role <span class="font-mono">{{ role }}</span>{% endif %}
+                {% if let Some(database) = view.database %} &middot; database <span class="font-mono">{{ database }}</span>{% endif %}
+                {% if let Some(route) = view.route %} &middot; route <span class="font-mono">{{ route }}</span>{% endif %}
+            </p>
+        </div>
+        <div class="mt-3 flex flex-wrap items-center gap-2 md:mt-0">
+            <a href="{{ view.download_url }}"
+               class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
+                Download
+            </a>
+        </div>
+    </div>
+
+    <div id="db-journal-integrity" role="status" class="rounded-md px-4 py-3 text-sm font-medium {{ view.integrity.class() }}">
+        {{ view.integrity.label() }}
+    </div>
+
+    {% if view.cut_short %}
+    <div role="status" class="rounded-md px-4 py-3 text-sm font-medium bg-amber-50 text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
+        This journal does not end with a complete line: its writing was interrupted.
+    </div>
+    {% endif %}
+
+    <p class="text-xs text-gray-500 dark:text-gray-400">
+        Statements are recorded without their constants and comments. Bound values, result rows and copied data are never recorded.
+    </p>
+
+    <form method="get" action="{{ view.journal_url }}" class="flex flex-wrap items-end gap-3" id="db-journal-filter">
+        <div>
+            <label for="db-journal-only" class="block text-xs font-medium text-gray-500 dark:text-gray-400">Show</label>
+            <select id="db-journal-only" name="only"
+                    class="mt-1 block rounded-md border-0 py-1.5 pl-3 pr-8 text-sm text-gray-900 dark:text-white bg-white dark:bg-gray-700 ring-1 ring-inset ring-gray-300 dark:ring-gray-600">
+                <option value="" {% if view.only == "" %}selected{% endif %}>All lines</option>
+                <option value="errors" {% if view.only == "errors" %}selected{% endif %}>Errors</option>
+                <option value="tx" {% if view.only == "tx" %}selected{% endif %}>Transactions</option>
+                <option value="copy" {% if view.only == "copy" %}selected{% endif %}>Copies</option>
+            </select>
+        </div>
+        <div class="min-w-0 flex-1">
+            <label for="db-journal-q" class="block text-xs font-medium text-gray-500 dark:text-gray-400">Statement contains</label>
+            <input id="db-journal-q" name="q" type="search" maxlength="128" value="{{ view.search }}"
+                   class="mt-1 block w-full rounded-md border-0 py-1.5 px-3 text-sm text-gray-900 dark:text-white bg-white dark:bg-gray-700 ring-1 ring-inset ring-gray-300 dark:ring-gray-600">
+        </div>
+        <button type="submit"
+                class="inline-flex items-center rounded-md bg-vauban-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-vauban-500">
+            Filter
+        </button>
+        {% if view.filtered %}
+        <a href="{{ view.journal_url }}" class="text-sm font-medium text-vauban-400 hover:text-vauban-300">Clear</a>
+        {% endif %}
+    </form>
+    {% if view.filtered %}
+    <p class="text-sm text-gray-500 dark:text-gray-400">{{ view.matching }} of {{ view.total }} entries</p>
+    {% endif %}
+
+    <div class="overflow-x-auto rounded-lg shadow ring-1 ring-black/5 dark:ring-white/10">
+        <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+            <thead class="bg-gray-50 dark:bg-gray-800">
+                <tr>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Seq.</th>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Time</th>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Kind</th>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Statement</th>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Details</th>
+                    <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Status</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-gray-200 dark:divide-gray-700 bg-white dark:bg-gray-900">
+                {% for entry in view.entries %}
+                <tr class="align-top">
+                    <td class="px-3 py-2 text-xs font-mono text-gray-500 dark:text-gray-400">
+                        {% if let Some(seq) = entry.seq %}{{ seq }}{% else %}&mdash;{% endif %}
+                    </td>
+                    <td class="px-3 py-2 text-xs whitespace-nowrap text-gray-700 dark:text-gray-300">
+                        {% if let Some(ts) = entry.ts %}{{ ts|local_seconds(vauban.tz) }}{% else %}&mdash;{% endif %}
+                    </td>
+                    {# The kinds are a short closed list: one never wraps. #}
+                    <td class="px-3 py-2 text-xs font-mono text-gray-900 dark:text-white whitespace-nowrap">
+                        {{ entry.kind }}
+                        {% if entry.synthetic %}
+                        <span class="ml-1 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-900/50 dark:text-indigo-300">proxy</span>
+                        {% endif %}
+                    </td>
+                    <td class="px-3 py-2 text-xs text-gray-900 dark:text-white">
+                        {% if let Some(sql) = entry.sql %}
+                        <pre class="whitespace-pre-wrap break-all font-mono">{{ sql }}</pre>
+                        {% else if let Some(why) = entry.sql_omitted %}
+                        <span class="italic text-amber-700 dark:text-amber-300">Statement not recorded: {{ why }}</span>
+                        {% else %}&mdash;{% endif %}
+                    </td>
+                    {# A name stays whole and with its value when the value
+                       is short; only a long value (a hash) is broken. #}
+                    <td class="px-3 py-2 text-xs text-gray-700 dark:text-gray-300 min-w-[11rem]">
+                        {% for detail in entry.details %}
+                        <div><span class="whitespace-nowrap text-gray-500 dark:text-gray-400">{{ detail.0 }}:</span> <span class="font-mono break-all">{{ detail.1 }}</span></div>
+                        {% endfor %}
+                    </td>
+                    <td class="px-3 py-2 text-xs">
+                        {% if let Some(status) = entry.status %}
+                        <span class="inline-flex items-center rounded-full px-2 py-0.5 font-medium break-all {{ entry.status_class() }}">{{ status }}</span>
+                        {% else %}&mdash;{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+                {% if view.entries.is_empty() %}
+                <tr>
+                    <td colspan="6" class="px-3 py-6 text-center text-sm text-gray-500 dark:text-gray-400">
+                        {% if view.filtered %}No line of this journal matches the filter.{% else %}No statement was recorded in this journal.{% endif %}
+                    </td>
+                </tr>
+                {% endif %}
+            </tbody>
+        </table>
+    </div>
+
+    <nav class="flex items-center justify-between" aria-label="Pagination">
+        <p class="text-sm text-gray-500 dark:text-gray-400">Page {{ view.page }} of {{ view.pages }}</p>
+        <div class="flex gap-2">
+            {% if view.has_prev() %}
+            <a href="{{ view.journal_url }}?page={{ view.prev_page() }}&amp;only={{ view.only|urlencode }}&amp;q={{ view.search|urlencode }}" class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">Previous</a>
+            {% endif %}
+            {% if view.has_next() %}
+            <a href="{{ view.journal_url }}?page={{ view.next_page() }}&amp;only={{ view.only|urlencode }}&amp;q={{ view.search|urlencode }}" class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">Next</a>
+            {% endif %}
+        </div>
+    </nav>
+</div>
+{% endblock %}

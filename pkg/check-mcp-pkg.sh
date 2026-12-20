@@ -17,8 +17,18 @@ awk '
   END { if (!uid || !gid) { print "proxy_mcp uid/gid must be 910"; exit 1 } }
 ' "$conf"
 
-grep -q 'allow_loopback_targets = false' "$toml"
-grep -q 'allow_loopback_targets = false' "$conf"
+# The key of the same name exists in other sections ([ssh.database],
+# [industrial.iacs_tunnel]): read the one of [mcp], so that another
+# section cannot stand in for it.
+for f in "$toml" "$conf"; do
+  awk '
+    $0 ~ /^\[mcp\]/ { in_m=1; next }
+    $0 ~ /^\[/ { in_m=0 }
+    in_m && $0 == "allow_loopback_targets = false" { ok=1 }
+    in_m && $0 ~ /^allow_loopback_targets = true/ { bad=1 }
+    END { if (!ok || bad) { print "[mcp] allow_loopback_targets must be false"; exit 1 } }
+  ' "$f"
+done
 grep -q 'require_seal = true' "$toml"
 grep -q 'require_seal = true' "$conf"
 awk '

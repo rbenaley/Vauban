@@ -28,7 +28,7 @@ Without Vauban, the agent calls the server directly — no PAM control.
 | **MCP asset** | The tool-server record (host, port, secret) |
 | **Access rule** | Who may use which asset, with which tools |
 | **API key `vbn_…`** | Machine identity. Used only to **open** a session |
-| **Ticket `vbw_…`** | Short-lived bearer for the **proxy** during the visit |
+| **Ticket `vbw_…`** | Short-lived bearer for the **proxy** during the visit. A random value of 47 characters; it holds no information |
 | **Catalogue / TOFU** | Discover tools → they stay *pending* until an admin approves them |
 | **HITL** | One tool call waits for a human Approve / Deny |
 | **Mission Seal / mandate** | The agent declares a plan; after Approve, Vauban refuses any drift |
@@ -125,6 +125,8 @@ A **disapproved** tool:
 **Discover tools**, **Approve**, **Approve all** and **Disapprove** are recorded in the audit log before they are saved; **Approve all** records the names it approves (the first 100) and how many. If the audit log does not confirm the action, nothing is saved and you read "Nothing was saved: the audit log did not confirm this action. Try again." If another administrator changed the asset at the same moment, or the database failed, nothing is saved and you see an error: try again (the audit log then says the action was not applied). Turning **Forward identity** on or off is recorded the same way, before the asset is saved.
 
 A tool name may only use letters, digits and `_ . - /`, up to 128 characters. A tool whose name breaks this rule (a space, an accent, a look-alike letter from another alphabet, two names that differ only by case such as `Read_File` and `read_file`) does not stop the other tools: it appears with a red **not approvable** badge and the reason, and can never be approved. Ask the server owner to rename it.
+
+Some MCP servers answer in an event stream (SSE) that they keep open for later notifications. Vauban reads the answer, drops that connection and opens a new one to the same server for the next request, once per request, with the same diagnostic token and the same pin check. Discover works against such a server; you have nothing to configure.
 
 Each pending tool says why, next to the badge:
 

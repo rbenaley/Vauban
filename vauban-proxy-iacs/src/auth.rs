@@ -13,7 +13,7 @@
 //!     ews_pubkey_fp, asset_host, asset_port, session_token, ttl)`
 //!     into the `IacsTunnelOpen` payload.
 //!   * `vauban-proxy-iacs` cryptographically verifies the
-//!     `session_token` against its proxy MAC key
+//!     `session_token` against the session-token verifying key
 //!     ([`shared::session_token::proxy_gate::verify_proxy`]) before
 //!     storing the tuple in [`PendingSessions`].
 //!   * In `auth_publickey`, the russh handler ONLY checks that the
@@ -56,7 +56,7 @@ pub struct PendingTunnel {
     /// ...). Drives the wire protocol recognition gate on the EWS ->
     /// asset relay leg.
     pub industrial_protocol: String,
-    /// Opaque BLAKE3-keyed token bytes. The proxy verifies them
+    /// Opaque signed token bytes. The proxy verifies them
     /// LOCALLY in `Verifier::Proxy` role (no IPC) on receive, and
     /// re-presents them on `TcpConnectRequest` so the supervisor
     /// re-verifies them in `Verifier::Supervisor` role before

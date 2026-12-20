@@ -18,6 +18,8 @@ Related:
   "Remote Credential Guard"
 - [IronRDP upgrade smoke test](ironrdp_migration_smoke_test.md): run it
   first; this checklist assumes the three other modes still work.
+- [SQL mandate smoke test](db_mandate_smoke_test.md),
+  for the shared catalogue identity on `/assets` and `/assets/manage`.
 - [Moving the IronRDP pin](ironrdp_pin_bump_checklist.md): the steps
   that lead here when the pin moves.
 - Lints: `vauban-proxy-rdp/scripts/check_patch_pins.sh`
@@ -59,6 +61,10 @@ just validate
 
 Create one RDP asset per account, hostname `srv01.contoso.com`, domain
 `contoso.com`, mode `Kerberos - Remote Credential Guard`.
+
+Open `/assets` and `/assets/manage`. Expect the same `Kerberos RCG`
+badge on each of those rows. An SSH row on either list shows no RDP
+authentication badge.
 
 To type in the session, open a command prompt on the target
 (Windows key + R, `cmd`).

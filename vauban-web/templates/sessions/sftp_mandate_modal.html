@@ -22,12 +22,18 @@
      x-transition:leave-end="opacity-0"
      class="fixed inset-0 z-50 overflow-y-auto"
      x-cloak>
-    <div class="flex min-h-full items-end justify-center p-4 text-center sm:items-center sm:p-0">
+    <div class="flex min-h-full items-end justify-center p-4 text-center sm:items-center">
         <div class="fixed inset-0 bg-gray-500/75 dark:bg-gray-900/75 transition-opacity"
              @click="$store.sftpModal.close()"></div>
 
+        {# Narrow while the code is asked; twice as wide once the
+           access is shown, which has a table and a command line to
+           read. `w-full` under a maximum: the dialog follows a window
+           that is narrower than it. #}
         <div x-show="$store.sftpModal.show"
-             class="relative transform overflow-hidden rounded-lg bg-white dark:bg-gray-800 px-4 pb-4 pt-5 text-left shadow-xl transition-all sm:my-8 sm:w-full sm:max-w-xl sm:p-6">
+             :class="$store.sftpModal.issued ? 'sm:max-w-6xl' : 'sm:max-w-xl'"
+             data-testid="mandate-dialog"
+             class="relative transform overflow-hidden rounded-lg bg-white dark:bg-gray-800 px-4 pb-4 pt-5 text-left shadow-xl transition-all w-full sm:my-8 sm:p-6">
 
             <div class="absolute right-0 top-0 pr-4 pt-4">
                 <button type="button" @click="$store.sftpModal.close()"

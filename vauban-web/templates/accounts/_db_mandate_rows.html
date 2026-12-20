@@ -1,0 +1,89 @@
+{#- Rows of a SQL mandate table. Rendered inside the page and returned
+    alone by GET /accounts/db-mandates/rows (the list refreshes itself
+    when the notification socket says a mandate changed). No secret, no
+    hash: the row type has no such field. -#}
+{% if mandates.is_empty() %}
+<tr>
+    <td colspan="{% if show_owner %}7{% else %}6{% endif %}" class="px-3 py-10 sm:px-4 lg:px-6">
+        <div class="text-center">
+            <svg class="mx-auto h-12 w-12 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 5.625c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125" />
+            </svg>
+            <h3 class="mt-2 text-sm font-medium text-gray-900 dark:text-white">No open SQL access</h3>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                {% if show_owner %}No user holds a SQL access of which something is still alive.{% else %}Use the SQL access button of a database asset to connect with your own SQL client.{% endif %}
+            </p>
+        </div>
+    </td>
+</tr>
+{% endif %}
+{% for m in mandates %}
+<tr id="db-mandate-{{ m.uuid }}{% if show_owner %}-all{% endif %}" class="{% if !m.is_live() %}opacity-50{% endif %}">
+    <td class="px-3 py-4 sm:px-4 lg:px-6 align-top">
+        <div class="flex items-start">
+            <div class="flex-shrink-0 h-8 w-8">
+                <span class="inline-flex items-center justify-center h-8 w-8 rounded-full {% if m.is_live() %}bg-green-100 dark:bg-green-900{% else %}bg-gray-100 dark:bg-gray-700{% endif %}">
+                    <svg class="h-4 w-4 {% if m.is_live() %}text-green-600 dark:text-green-400{% else %}text-gray-600 dark:text-gray-400{% endif %}" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 5.625c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125" />
+                    </svg>
+                </span>
+            </div>
+            <div class="ml-3 sm:ml-4 min-w-0 flex-1">
+                <div class="text-sm font-medium text-gray-900 dark:text-white break-words">
+                    {{ m.asset_name }}
+                    <span class="ml-1 inline-flex items-center rounded-md bg-sky-50 dark:bg-sky-900/30 px-1.5 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-300 ring-1 ring-inset ring-sky-700/10 dark:ring-sky-300/20">{{ m.engine_label() }}</span>
+                </div>
+                <div class="text-xs text-gray-500 dark:text-gray-400">
+                    Issued {{ m.issued_at|local(tz) }} &middot; {{ m.client_ip }}
+                </div>
+                <!-- Mobile-only nested info: password + dates -->
+                <div class="mt-2 space-y-1 sm:hidden">
+                    <code class="inline-block px-2 py-0.5 text-xs font-mono bg-gray-100 dark:bg-gray-700 rounded text-gray-600 dark:text-gray-300">{{ m.secret_prefix }}••••</code>
+                </div>
+                <!-- Below md: the two date columns are hidden -->
+                <div class="mt-1 text-xs text-gray-500 dark:text-gray-400 md:hidden">
+                    Open a tunnel before: {{ m.window_ends_at|local(tz) }} &middot; Last used: {% if let Some(used) = m.last_used_at %}{{ used|local(tz) }}{% else %}Never{% endif %}
+                </div>
+            </div>
+        </div>
+    </td>
+    {% if show_owner %}
+    <td class="px-3 py-4 sm:px-4 lg:px-6 align-top text-sm text-gray-700 dark:text-gray-300 break-words">{{ m.owner_username }}</td>
+    {% endif %}
+    <td class="hidden sm:table-cell px-3 py-4 sm:px-4 lg:px-6 align-top whitespace-nowrap">
+        <code class="px-2 py-1 text-sm font-mono bg-gray-100 dark:bg-gray-700 rounded text-gray-600 dark:text-gray-300">{{ m.secret_prefix }}••••</code>
+    </td>
+    <td class="hidden md:table-cell px-3 py-4 sm:px-4 lg:px-6 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400 align-top">
+        {{ m.window_ends_at|local(tz) }}
+    </td>
+    <td class="hidden md:table-cell px-3 py-4 sm:px-4 lg:px-6 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400 align-top">
+        {% if let Some(used) = m.last_used_at %}{{ used|local(tz) }}{% else %}Never{% endif %}
+    </td>
+    <td class="px-3 py-4 sm:px-4 lg:px-6 align-top">
+        <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium {{ m.state_class() }}">{{ m.state_label() }}</span>
+        {% if m.revoked_at.is_some() %}
+        <div class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ m.revoke_reason_label() }}</div>
+        {% endif %}
+        {% if m.open_transports > 0 %}
+        <div class="mt-1 text-xs text-teal-700 dark:text-teal-300">{{ m.open_transports }} open tunnel{% if m.open_transports != 1 %}s{% endif %} &middot; {{ m.open_connections }} SQL connection{% if m.open_connections != 1 %}s{% endif %}</div>
+        {% endif %}
+    </td>
+    <td class="px-3 py-4 sm:px-4 lg:px-6 whitespace-nowrap text-right text-sm font-medium align-top">
+        {% if m.can_revoke() %}
+        <form hx-post="/accounts/db-mandates/{{ m.uuid }}/revoke"
+              hx-swap="none"
+              hx-confirm="Revoke this SQL access? {% if m.open_transports > 0 %}Its {{ m.open_transports }} open tunnel{% if m.open_transports != 1 %}s{% endif %} and {{ m.open_connections }} SQL connection{% if m.open_connections != 1 %}s{% endif %} are closed at once.{% else %}The password stops working at once.{% endif %}"
+              x-data="csrf">
+            <input type="hidden" name="csrf_token" x-model="token" />
+            <button type="submit" class="text-red-600 hover:text-red-900 dark:text-red-400 dark:hover:text-red-300">
+                Revoke
+            </button>
+        </form>
+        {% else if m.is_ended() %}
+        <span class="text-gray-400 dark:text-gray-600">Revoked</span>
+        {% else %}
+        <span class="text-gray-400 dark:text-gray-600">Ended</span>
+        {% endif %}
+    </td>
+</tr>
+{% endfor %}

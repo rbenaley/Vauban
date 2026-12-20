@@ -239,6 +239,17 @@
                                     class="rounded-md bg-teal-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-teal-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600">
                                 Get SFTP access
                             </button>
+                            {% else if req.session_type == "mysql" || req.session_type == "postgres" %}
+                            {# An approval for a SQL engine opens the SQL access
+                               modal, never a web session: there is none for a
+                               database. #}
+                            <button type="button"
+                                    data-testid="sql-btn"
+                                    data-label="{{ req.asset_name }}"
+                                    @click="$store.dbModal.open('/assets/{{ req.asset_uuid }}/db-mandate', $el.dataset.label)"
+                                    class="rounded-md bg-sky-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-sky-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">
+                                Get SQL access
+                            </button>
                             {% else if require_justification || req.require_mfa || req.asset_type == "mcp" %}
                             <button type="button"
                                     @click="$store.justificationModal.open('{{ req.asset_uuid }}', '{{ req.asset_type }}', {{ req.require_mfa }}, {{ require_justification || req.asset_type == "mcp" }})"
@@ -607,6 +618,7 @@
     {% include "sessions/access_request_modal.html" %}
     {% include "sessions/justification_modal.html" %}
     {% include "sessions/sftp_mandate_modal.html" %}
+    {% include "sessions/db_mandate_modal.html" %}
 </div>
 {% endblock %}
 </parameter>

@@ -28,7 +28,7 @@ use shared::messages::{
     AccessRequest, AccessResponse, ControlMessage, Message, RbacResult, ServiceStats,
 };
 use shared::sandbox as capsicum;
-use shared::session_token::TokenKey;
+use shared::session_token::TokenIssuerKey;
 use std::os::unix::io::RawFd;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -54,11 +54,12 @@ struct ServiceState {
     /// Tokio runtime for running async DB queries in the sync main loop.
     /// Created once at startup; None only in tests without DB.
     rt: Option<tokio::runtime::Runtime>,
-    /// BLAKE3 keyed-MAC key for minting session tokens.
-    /// Loaded from `VAUBAN_SESSION_TOKEN_KEY` (set by vauban-supervisor)
-    /// at boot, BEFORE entering the Capsicum sandbox. None only in
-    /// tests or when running standalone without the supervisor.
-    session_token_key: Option<TokenKey>,
+    /// Key that signs session tokens (Ed25519 + ML-DSA-65). This
+    /// service is the only child of the supervisor that holds it.
+    /// Loaded from `VAUBAN_SESSION_TOKEN_ISSUER_KEY` at boot, BEFORE
+    /// entering the Capsicum sandbox. None only in tests or when
+    /// running standalone without the supervisor.
+    session_token_key: Option<TokenIssuerKey>,
 }
 
 impl Default for ServiceState {
@@ -130,27 +131,28 @@ fn run_service() -> Result<()> {
     let proxy_rdp_channel = parse_topology_channel("PROXY_RDP");
     let proxy_iacs_channel = parse_topology_channel("PROXY_IACS");
     let proxy_mcp_channel = parse_topology_channel("PROXY_MCP");
+    let proxy_db_channel = parse_topology_channel("PROXY_DB");
     let auth_channel = parse_topology_channel("AUTH");
 
-    // SECURITY: load and CLEAR the session-token MAC key before any
-    // other env access or thread spawn. `TokenKey::from_env` removes
-    // the variable internally so descendants and the rest of the
-    // process never see the secret in their env.
+    // SECURITY: load and CLEAR the session-token issuer key before
+    // any other env access or thread spawn. `TokenIssuerKey::from_env`
+    // removes the variable internally so descendants and the rest of
+    // the process never see the secret in their env.
     //
     // The key is mandatory in production (it is what binds every
     // session-open to a fresh authorization). We tolerate its absence
     // here only when running without the supervisor (dev / unit
     // tests), and surface that as a `warn!` so the operator knows
     // session-token issuance is dead in this mode.
-    let session_token_key = match TokenKey::from_env() {
+    let session_token_key = match TokenIssuerKey::from_env() {
         Ok(k) => {
-            info!("Loaded session-token MAC key from environment");
+            info!("Loaded session-token issuer key from environment");
             Some(k)
         }
         Err(e) => {
             warn!(
                 error = %e,
-                "VAUBAN_SESSION_TOKEN_KEY not loaded; IssueSessionToken \
+                "VAUBAN_SESSION_TOKEN_ISSUER_KEY not loaded; IssueSessionToken \
                  requests will fail-closed (dev mode without supervisor?)"
             );
             None
@@ -174,6 +176,8 @@ fn run_service() -> Result<()> {
         std::env::remove_var("VAUBAN_PROXY_IACS_IPC_WRITE");
         std::env::remove_var("VAUBAN_PROXY_MCP_IPC_READ");
         std::env::remove_var("VAUBAN_PROXY_MCP_IPC_WRITE");
+        std::env::remove_var("VAUBAN_PROXY_DB_IPC_READ");
+        std::env::remove_var("VAUBAN_PROXY_DB_IPC_WRITE");
         std::env::remove_var("VAUBAN_AUTH_IPC_READ");
         std::env::remove_var("VAUBAN_AUTH_IPC_WRITE");
     }
@@ -277,6 +281,11 @@ fn run_service() -> Result<()> {
         all_fds.push(ch.write_fd());
         peer_channels.push(("proxy_mcp", ch));
     }
+    if let Some(ref ch) = proxy_db_channel {
+        all_fds.push(ch.read_fd());
+        all_fds.push(ch.write_fd());
+        peer_channels.push(("proxy_db", ch));
+    }
     if let Some(ref ch) = auth_channel {
         all_fds.push(ch.read_fd());
         all_fds.push(ch.write_fd());
@@ -295,7 +304,7 @@ fn run_service() -> Result<()> {
     let attached_peer_names: Vec<&str> = peer_channels.iter().map(|(n, _)| *n).collect();
 
     // SECURITY / LIVENESS: When running under vauban-supervisor (the only
-    // supported production mode), TOPOLOGY declares 6 incoming edges to
+    // supported production mode), TOPOLOGY declares 7 incoming edges to
     // Service::Access. If even ONE of them is silently absent, that peer's
     // CheckAccess* requests pile up in the kernel pipe buffer, callers hit
     // the RBAC timeout, fail-closed denials reach end users, and the symptom
@@ -307,13 +316,15 @@ fn run_service() -> Result<()> {
     // peer channel: pure dev mode (manually launched, no env vars) keeps 0
     // peers and is allowed but completely useless for RBAC -- the operator
     // is on their own.
-    // web, proxy_ssh, proxy_rdp, proxy_iacs, proxy_mcp, auth
-    const EXPECTED_PEER_COUNT: usize = 6;
+    // web, proxy_ssh, proxy_rdp, proxy_iacs, proxy_mcp, proxy_db, auth.
+    // The pipes exist whether or not a proxy is started: the count
+    // follows the declared edges, not the enabled services.
+    const EXPECTED_PEER_COUNT: usize = 7;
     if !peer_channels.is_empty() && peer_channels.len() != EXPECTED_PEER_COUNT {
         let attached: Vec<&str> = attached_peer_names.clone();
         anyhow::bail!(
             "vauban-access TOPOLOGY mismatch: expected {} incoming peers \
-             (web, proxy_ssh, proxy_rdp, proxy_iacs, proxy_mcp, auth) but got {}: {:?}. \
+             (web, proxy_ssh, proxy_rdp, proxy_iacs, proxy_mcp, proxy_db, auth) but got {}: {:?}. \
              Refusing to start in an asymmetric state -- callers from \
              missing peers would silently time out at the RBAC layer. \
              Check that vauban-supervisor exports \
@@ -571,7 +582,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
 
             let response = match (&state.db_pool, &state.rt) {
                 (Some(pool), Some(rt)) => match request {
-                    // SECURITY: IssueSessionToken needs the MAC key; route
+                    // SECURITY: IssueSessionToken needs the issuer key; route
                     // it to the dedicated handler instead of the generic
                     // dispatch. Any path that fails to obtain the key
                     // collapses to SessionTokenDenied (fail-closed).
@@ -600,7 +611,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                         None => {
                             warn!(
                                 "IssueSessionToken request received but no \
-                                 MAC key loaded; fail-closed deny"
+                                 issuer key loaded; fail-closed deny"
                             );
                             AccessResponse::SessionTokenDenied
                         }
@@ -608,7 +619,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                     // SECURITY: IssueDiagnosticToken issues a session-token-
                     // shaped credential for a strictly read-only diagnostic
                     // operation (today: SSH host-key verify and fetch). Same
-                    // MAC key as IssueSessionToken so the supervisor and the
+                    // issuer key as IssueSessionToken so the supervisor and the
                     // proxy accept the token without modification, but the
                     // authorisation check skips the access-rule re-run and
                     // gates only on `caller_has_assets_manage`. See the
@@ -641,7 +652,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                         None => {
                             warn!(
                                 "IssueDiagnosticToken request received but no \
-                                 MAC key loaded; fail-closed deny"
+                                 issuer key loaded; fail-closed deny"
                             );
                             AccessResponse::SessionTokenDenied
                         }
@@ -663,9 +674,76 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                         None => {
                             warn!(
                                 "ResolveSftpMandate request received but no \
-                                 MAC key loaded; fail-closed refusal"
+                                 issuer key loaded; fail-closed refusal"
                             );
                             AccessResponse::SftpMandateRefused
+                        }
+                    },
+                    // SECURITY: AuthorizeDbChannel signs a session token
+                    // for the SQL connection it accepts; it needs the
+                    // issuer key. Without the key the answer is the
+                    // fieldless refusal (fail-closed).
+                    AccessRequest::AuthorizeDbChannel { transport_id } => {
+                        match &state.session_token_key {
+                            Some(key) => {
+                                rt.block_on(vauban_access::db_mandate::handle_authorize_channel(
+                                    pool,
+                                    key,
+                                    &transport_id,
+                                ))
+                            }
+                            None => {
+                                warn!(
+                                    "AuthorizeDbChannel request received but no \
+                                     issuer key loaded; fail-closed refusal"
+                                );
+                                AccessResponse::DbChannelRefused
+                            }
+                        }
+                    }
+                    // SECURITY: same key, same fail-closed answer. The
+                    // token is signed for a session that already lives.
+                    AccessRequest::AuthorizeDbCancel {
+                        transport_id,
+                        session_id,
+                    } => match &state.session_token_key {
+                        Some(key) => {
+                            rt.block_on(vauban_access::db_mandate::handle_authorize_cancel(
+                                pool,
+                                key,
+                                &transport_id,
+                                &session_id,
+                            ))
+                        }
+                        None => {
+                            warn!(
+                                "AuthorizeDbCancel request received but no \
+                                 issuer key loaded; fail-closed refusal"
+                            );
+                            AccessResponse::DbChannelRefused
+                        }
+                    },
+                    // SECURITY: a test of the route of a SQL asset.
+                    // Web asks, the administrator is checked here
+                    // again, and the token is signed for the stored
+                    // destination only.
+                    AccessRequest::IssueDbProbe {
+                        user_uuid,
+                        asset_uuid,
+                    } => match &state.session_token_key {
+                        Some(key) => rt.block_on(vauban_access::db_mandate::handle_issue_probe(
+                            pool,
+                            state.enforcer.as_ref(),
+                            key,
+                            &user_uuid,
+                            &asset_uuid,
+                        )),
+                        None => {
+                            warn!(
+                                "IssueDbProbe request received but no \
+                                 issuer key loaded; fail-closed refusal"
+                            );
+                            AccessResponse::DbChannelRefused
                         }
                     },
                     other => rt.block_on(handlers::handle_access_request(pool, other)),
@@ -1033,6 +1111,8 @@ mod tests {
             ("assets", "manage"),
             ("assets", "connect_iacs"),
             ("assets", "connect_sftp"),
+            ("assets", "connect_mysql"),
+            ("assets", "connect_postgres"),
             ("sessions", "read"),
             ("sessions", "write"),
             ("sessions", "supervise"),
@@ -1389,6 +1469,7 @@ mod tests {
             "PROXY_RDP",
             "PROXY_IACS",
             "PROXY_MCP",
+            "PROXY_DB",
             "AUTH",
         ] {
             let lower = peer_suffix.to_lowercase();
@@ -1424,8 +1505,8 @@ mod tests {
         // The constant that the boot-time check uses MUST stay aligned
         // with the actual peer count.
         assert!(
-            source.contains("EXPECTED_PEER_COUNT: usize = 6"),
-            "EXPECTED_PEER_COUNT must reflect the 6 TOPOLOGY incoming peers"
+            source.contains("EXPECTED_PEER_COUNT: usize = 7"),
+            "EXPECTED_PEER_COUNT must reflect the 7 TOPOLOGY incoming peers"
         );
         assert!(
             source.contains("anyhow::bail!") && source.contains("TOPOLOGY mismatch"),
@@ -1447,6 +1528,7 @@ mod tests {
             "PROXY_RDP",
             "PROXY_IACS",
             "PROXY_MCP",
+            "PROXY_DB",
             "AUTH",
         ] {
             for direction in ["READ", "WRITE"] {

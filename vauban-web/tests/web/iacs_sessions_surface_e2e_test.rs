@@ -250,6 +250,7 @@ fn active_list_stats_widget_hides_iacs_tile_under_kill_switch() {
         sessions: Vec::new(),
         industrial_enabled: false,
         sftp_enabled: false,
+        sql_enabled: false,
         mcp_enabled: false,
     };
     let html = askama::Template::render(&killed).expect("kill-switch render must succeed");
@@ -268,6 +269,7 @@ fn active_list_stats_widget_hides_iacs_tile_under_kill_switch() {
         sessions: Vec::new(),
         industrial_enabled: true,
         sftp_enabled: false,
+        sql_enabled: false,
         mcp_enabled: false,
     };
     let html = askama::Template::render(&baseline).expect("baseline render must succeed");

@@ -435,19 +435,19 @@ async fn run_service() -> Result<ServiceExit> {
         None
     };
 
-    // SECURITY: load and CLEAR the session-token MAC key BEFORE any
-    // other thread is spawned, BEFORE Capsicum closes us out of env
-    // mutation, and BEFORE we accept any session-open. Mirrors
+    // SECURITY: load and CLEAR the session-token verifying key BEFORE
+    // any other thread is spawned, BEFORE Capsicum closes us out of
+    // env mutation, and BEFORE we accept any session-open. Mirrors
     // vauban-proxy-ssh: in production, vauban-supervisor MUST set
-    // VAUBAN_SESSION_TOKEN_KEY for proxy_rdp; absence is a fatal boot
-    // error so that the proxy never opens an RDP session without
-    // crypto-gating it.
+    // VAUBAN_SESSION_TOKEN_VERIFYING_KEY for proxy_rdp; absence is a
+    // fatal boot error so that the proxy never opens an RDP session
+    // without crypto-gating it. This process holds no key that signs.
     session_token_gate::init_from_env().context(
-        "Failed to load VAUBAN_SESSION_TOKEN_KEY - vauban-proxy-rdp \
-         requires the cryptographic session-token key (refusing to \
+        "Failed to load VAUBAN_SESSION_TOKEN_VERIFYING_KEY - vauban-proxy-rdp \
+         requires the session-token verifying key (refusing to \
          start; sessions cannot be cryptographically gated without it)",
     )?;
-    info!("session-token MAC key loaded (BLAKE3-keyed)");
+    info!("session-token verifying key loaded");
 
     let vault_fds: Option<(RawFd, RawFd)> = {
         let r: Option<RawFd> = std::env::var("VAUBAN_VAULT_IPC_READ")
@@ -1762,7 +1762,7 @@ mod tests {
 
     // ==================== Cryptographic session-token gate ====================
     //
-    // SECURITY: vauban-proxy-rdp MUST verify the BLAKE3-keyed session
+    // SECURITY: vauban-proxy-rdp MUST verify the signed session
     // token on every RdpSessionOpen BEFORE the AccessGuard re-check.
     // Mirrors vauban-proxy-ssh: the token is the only proof that
     // vauban-access (not a compromised vauban-web) authorized the
@@ -1775,7 +1775,7 @@ mod tests {
         assert!(
             source.contains("session_token_gate::init_from_env()"),
             "proxy-rdp boot MUST call session_token_gate::init_from_env() \
-             so the BLAKE3 MAC key is loaded BEFORE Capsicum closes us \
+             so the verifying key is loaded BEFORE Capsicum closes us \
              out of env mutation."
         );
         let init_idx = source

@@ -12,7 +12,9 @@ use shared::messages::{
     DEFAULT_IPC_PAGE_LIMIT, GroupOption, IpcPage, IpcPageParams, MAX_IPC_PAGE_LIMIT,
     VaubanGroupInfo,
 };
-use shared::session_token::{SessionToken, SessionTokenParams, TOKEN_TTL_SECONDS_MCP, TokenKey};
+use shared::session_token::{
+    SessionToken, SessionTokenParams, TOKEN_TTL_SECONDS_MCP, TokenIssuerKey,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
@@ -235,7 +237,7 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
         }
 
         // SECURITY: same fail-closed safety net as `IssueSessionToken`.
-        // IssueDiagnosticToken also requires the MAC key and is routed
+        // IssueDiagnosticToken also requires the issuer key and is routed
         // ahead of this dispatch in `main.rs::handle_message`. Reaching
         // this arm means the routing layer dropped the variant -- we
         // refuse rather than panic so a misconfigured build never opens
@@ -300,6 +302,90 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
         }
         AccessRequest::ListSftpMandateAddresses => {
             crate::sftp_mandate::handle_list_addresses(&mut conn, Utc::now()).await
+        }
+
+        // SQL mandates. Issuance and revocation come from vauban-web.
+        // The verbs of the SQL proxy are refused by the peer check
+        // until that proxy is a peer; they are served here all the
+        // same, so that the day it is one nothing is left unwritten.
+        AccessRequest::IssueDbMandate {
+            user_uuid,
+            asset_uuid,
+            secret_hash,
+            secret_prefix,
+            client_ip,
+        } => {
+            crate::db_mandate::handle_issue(
+                &mut conn,
+                crate::db_mandate::IssueParams {
+                    user_uuid: &user_uuid,
+                    asset_uuid: &asset_uuid,
+                    secret_hash,
+                    secret_prefix: &secret_prefix,
+                    client_ip: &client_ip,
+                },
+                Utc::now(),
+                crate::db_mandate::max_mandate_minutes(),
+            )
+            .await
+        }
+        AccessRequest::ResolveDbTransport {
+            secret_hash,
+            peer_ip,
+        } => match crate::db_mandate::resolve_transport(
+            &mut conn,
+            secret_hash,
+            &peer_ip,
+            Utc::now(),
+            crate::db_mandate::max_transports_per_mandate(),
+        )
+        .await
+        {
+            Ok(resolution) => AccessResponse::DbTransportResolved(Box::new(resolution)),
+            Err(cause) => {
+                info!(cause, "ResolveDbTransport refused");
+                AccessResponse::DbTransportRefused
+            }
+        },
+        // `AuthorizeDbChannel` needs the token key: the main loop
+        // routes it to `db_mandate::handle_authorize_channel`. Reaching
+        // this arm is a routing bug; it answers the refusal that
+        // carries no reason.
+        AccessRequest::AuthorizeDbChannel { .. }
+        | AccessRequest::AuthorizeDbCancel { .. }
+        | AccessRequest::IssueDbProbe { .. } => {
+            warn!(
+                "AuthorizeDbChannel reached handle_access_request dispatch; \
+                 routing bug in vauban-access main loop. Fail-closed refusal."
+            );
+            AccessResponse::DbChannelRefused
+        }
+        AccessRequest::RevokeDbMandate {
+            mandate_uuid,
+            revoked_by_uuid,
+            reason,
+        } => {
+            crate::db_mandate::handle_revoke(
+                &mut conn,
+                &mandate_uuid,
+                &revoked_by_uuid,
+                &reason,
+                Utc::now(),
+            )
+            .await
+        }
+        AccessRequest::ListDbMandateAddresses => {
+            crate::db_mandate::handle_list_addresses(&mut conn, Utc::now()).await
+        }
+        AccessRequest::CloseOrphanDbTransports => {
+            crate::db_mandate::handle_close_orphan_transports(&mut conn, Utc::now()).await
+        }
+        AccessRequest::CloseDbTransport {
+            transport_id,
+            cause,
+        } => {
+            crate::db_mandate::handle_close_transport(&mut conn, &transport_id, cause, Utc::now())
+                .await
         }
 
         AccessRequest::CheckApprovalEligibility {
@@ -932,7 +1018,7 @@ fn requested_endpoint_matches(
     !bind_host || host == hostname
 }
 
-async fn caller_manages_assets(
+pub(crate) async fn caller_manages_assets(
     conn: &mut DbConnection,
     enforcer: Option<&casbin::Enforcer>,
     user_uuid: &str,
@@ -970,7 +1056,7 @@ async fn caller_manages_assets(
 
 pub async fn handle_issue_session_token(
     pool: &DbPool,
-    key: &TokenKey,
+    key: &TokenIssuerKey,
     params: SessionTokenParams,
 ) -> AccessResponse {
     let mut conn = match pool.get().await {
@@ -1069,8 +1155,9 @@ pub async fn handle_issue_session_token(
     } else {
         None
     };
-    let token = SessionToken::mint_with_ttl(key, now, params, ttl_override);
-    match token.to_bytes() {
+    let token = SessionToken::mint_with_ttl(key, now, params, ttl_override)
+        .and_then(|token| token.to_bytes());
+    match token {
         Ok(bytes) => AccessResponse::SessionTokenIssued {
             token: bytes,
             require_mfa,
@@ -1079,7 +1166,7 @@ pub async fn handle_issue_session_token(
             effective_tools,
         },
         Err(e) => {
-            warn!(error = ?e, "IssueSessionToken: serialization failure, deny");
+            warn!(error = ?e, "IssueSessionToken: token not signed, deny");
             AccessResponse::SessionTokenDenied
         }
     }
@@ -1098,7 +1185,7 @@ pub async fn handle_issue_session_token(
 /// explicit access rule for the asset.
 ///
 /// Wire format and crypto match `handle_issue_session_token`: same
-/// MAC key, same anti-replay nonce, same field bindings. The
+/// issuer key, same anti-replay nonce, same field bindings. The
 /// supervisor's TCP broker and the proxy session-token gate accept
 /// the resulting token without code changes.
 ///
@@ -1110,7 +1197,7 @@ pub async fn handle_issue_session_token(
 pub async fn handle_issue_diagnostic_token(
     pool: &DbPool,
     enforcer: Option<&casbin::Enforcer>,
-    key: &TokenKey,
+    key: &TokenIssuerKey,
     params: SessionTokenParams,
 ) -> AccessResponse {
     let mut conn = match pool.get().await {
@@ -1163,8 +1250,8 @@ pub async fn handle_issue_diagnostic_token(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let token = SessionToken::mint(key, now, params);
-    match token.to_bytes() {
+    let token = SessionToken::mint(key, now, params).and_then(|token| token.to_bytes());
+    match token {
         Ok(bytes) => AccessResponse::SessionTokenIssued {
             token: bytes,
             // Diagnostic path skips access-rule evaluation; constraints
@@ -1176,7 +1263,7 @@ pub async fn handle_issue_diagnostic_token(
             effective_tools: None,
         },
         Err(e) => {
-            warn!(error = ?e, "IssueDiagnosticToken: serialization failure, deny");
+            warn!(error = ?e, "IssueDiagnosticToken: token not signed, deny");
             AccessResponse::SessionTokenDenied
         }
     }
@@ -3867,7 +3954,7 @@ mod tests {
         AssetGroupInfo, DEFAULT_IPC_PAGE_LIMIT, IpcPage, IpcPageParams, MAX_IPC_PAGE_LIMIT,
         VaubanGroupInfo,
     };
-    use shared::session_token::{SessionTokenParams, TokenKey};
+    use shared::session_token::{SessionTokenParams, TokenIssuerKey};
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -7425,7 +7512,7 @@ mod tests {
     #[tokio::test]
     async fn test_issue_session_token_propagates_access_constraints() {
         let pool = test_pool().await;
-        let key = TokenKey::generate();
+        let key = TokenIssuerKey::generate().expect("random");
         let user_id = insert_test_user(&pool, &unique_name("mint_c_usr")).await;
         let user_uuid_str = user_uuid(&pool, user_id).await;
 
@@ -7514,7 +7601,7 @@ mod tests {
     #[tokio::test]
     async fn test_issue_session_token_denied_without_rule() {
         let pool = test_pool().await;
-        let key = TokenKey::generate();
+        let key = TokenIssuerKey::generate().expect("random");
         let user_id = insert_test_user(&pool, &unique_name("mint_deny_usr")).await;
         let user_uuid_str = user_uuid(&pool, user_id).await;
         let (_asset_id, asset_uuid_str) =
@@ -7537,7 +7624,7 @@ mod tests {
     #[tokio::test]
     async fn forged_diagnostic_flag_is_rejected() {
         let pool = test_pool().await;
-        let key = TokenKey::generate();
+        let key = TokenIssuerKey::generate().expect("random");
         let issued = handle_issue_diagnostic_token(
             &pool,
             None,
@@ -7559,7 +7646,7 @@ mod tests {
     #[tokio::test]
     async fn test_issue_diagnostic_token_constraints_are_inert() {
         let pool = test_pool().await;
-        let key = TokenKey::generate();
+        let key = TokenIssuerKey::generate().expect("random");
         let user_id = insert_test_user(&pool, &unique_name("probe_usr")).await;
         let user_uuid_str = user_uuid(&pool, user_id).await;
         let (asset_id, asset_uuid_str) =
@@ -7589,7 +7676,7 @@ mod tests {
     #[tokio::test]
     async fn attack_session_token_wrong_host_is_rejected() {
         let pool = test_pool().await;
-        let key = TokenKey::generate();
+        let key = TokenIssuerKey::generate().expect("random");
         let user_id = insert_test_user(&pool, &unique_name("host_usr")).await;
         let user_uuid_str = user_uuid(&pool, user_id).await;
         let ug = create_test_vauban_group(&pool, &unique_name("ug_host")).await;
@@ -7630,7 +7717,7 @@ mod tests {
     #[tokio::test]
     async fn attack_fetch_token_rejected_as_session() {
         let pool = test_pool().await;
-        let key = TokenKey::generate();
+        let key = TokenIssuerKey::generate().expect("random");
         let user_id = insert_test_user(&pool, &unique_name("fetch_usr")).await;
         let user_uuid_str = user_uuid(&pool, user_id).await;
         let ug = create_test_vauban_group(&pool, &unique_name("ug_fetch")).await;
@@ -7700,7 +7787,7 @@ mod tests {
     #[tokio::test]
     async fn test_issue_session_token_concurrent_mints_stable_constraints() {
         let pool = test_pool().await;
-        let key = Arc::new(TokenKey::generate());
+        let key = Arc::new(TokenIssuerKey::generate().expect("random"));
         let user_id = insert_test_user(&pool, &unique_name("mint_bat_usr")).await;
         let user_uuid_str = user_uuid(&pool, user_id).await;
 

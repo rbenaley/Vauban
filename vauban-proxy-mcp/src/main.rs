@@ -5161,16 +5161,83 @@ async fn supervisor_control_loop(
     let _ = shutdown_tx.send(());
 }
 
+/// What a discovery needs to ask the supervisor for another connection
+/// to the same upstream: the fields of its `McpDiscover`, nothing more.
+struct DiscoverTarget<'a> {
+    session_id: &'a str,
+    host: &'a str,
+    port: u16,
+    session_token: &'a [u8],
+    tls_spki_pin: Option<&'a str>,
+}
+
+/// One POST of a discovery.
+///
+/// When the connection is dead (`NotSent` or `Lost`), ask the
+/// supervisor once for a new one, with the same session identifier,
+/// host, port and diagnostic token, redo the pinned TLS handshake, carry
+/// the upstream `Mcp-Session-Id` over and send the same body once more.
+/// `stream` then holds the new connection for the posts that follow.
+///
+/// A discovery has no row in the session table, so this does not go
+/// through `replace_brokered_upstream`, which updates that row. It uses
+/// the same re-broker and the same `upstream_over_tls`: no `connect()`
+/// here. The three methods of a discovery (`initialize`,
+/// `notifications/initialized`, `tools/list`) are safe to send twice.
+///
+/// Without a re-broker wired, the failure is returned as it is.
+async fn discover_post(
+    state: &GatewayState,
+    target: &DiscoverTarget<'_>,
+    stream: &mut upstream_http::Upstream,
+    bearer: Option<&str>,
+    body: &Value,
+    timeout: Duration,
+) -> Result<(u16, Value), UpstreamError> {
+    let dead = match stream.post(bearer, body, timeout).await {
+        Err(e) if e.is_dead() => e,
+        other => return other,
+    };
+    let Some(rebroker) = state.rebroker.get() else {
+        return Err(dead);
+    };
+    info!(
+        session_id = %target.session_id,
+        error = %dead,
+        "mcp discover: upstream connection dead; supervisor TcpConnect retry"
+    );
+    let tcp = rebroker
+        .open(
+            target.session_id,
+            target.host,
+            target.port,
+            target.session_token,
+        )
+        .await
+        .map_err(|e| UpstreamError::Unavailable(format!("rebroker open: {e}")))?;
+    let fresh = upstream_over_tls(tcp, target.host, target.port, target.tls_spki_pin)
+        .await
+        .map_err(UpstreamError::Unavailable)?
+        .with_session_id(stream.session_id());
+    *stream = fresh;
+    stream.post(bearer, body, timeout).await
+}
+
 /// Admin discover (Phase 2.1): check the bearer is sealed for the asset,
 /// VaultDecrypt, claim brokered FD, run initialize + tools/list — no
 /// durable session, no AccessGuard connect rule (diagnostic token already
 /// gated by assets:manage).
+///
+/// An upstream may answer in an SSE stream it keeps open. The answer is
+/// read and that connection is then unusable; each of the three posts
+/// re-brokers once when it finds the connection dead (`discover_post`).
 async fn handle_mcp_discover(
-    audit: &McpAudit,
+    state: &GatewayState,
     pending: Option<PendingConnections>,
     vault: Option<Arc<VaultDecryptClient>>,
     msg: Message,
 ) -> Option<Message> {
+    let audit = &state.audit;
     let Message::McpDiscover {
         request_id,
         session_id,
@@ -5251,7 +5318,7 @@ async fn handle_mcp_discover(
         return fail("upstream_host must be a bare hostname (no URL scheme)".into());
     }
 
-    let stream = match upstream_over_tls(
+    let mut stream = match upstream_over_tls(
         tcp,
         &upstream_host,
         upstream_port,
@@ -5261,6 +5328,13 @@ async fn handle_mcp_discover(
     {
         Ok(s) => s,
         Err(e) => return fail(e),
+    };
+    let target = DiscoverTarget {
+        session_id: &session_id,
+        host: &upstream_host,
+        port: upstream_port,
+        session_token: &session_token,
+        tls_spki_pin: upstream_tls_spki_pin.as_deref(),
     };
 
     let bearer = bearer_secret.as_deref().map(|b| b.as_str());
@@ -5276,24 +5350,29 @@ async fn handle_mcp_discover(
         }
     });
     let timeout = upstream_http::DEFAULT_TIMEOUT;
-    let (instructions, card) = match stream.post(bearer, &init_body, timeout).await {
-        Ok((_, init)) => {
-            let result = init.get("result").cloned().unwrap_or(Value::Null);
-            (
-                shared::mcp_tool_fingerprint::upstream_instructions(&result).map(str::to_string),
-                shared::mcp_tool_fingerprint::server_card(&result),
-            )
-        }
-        Err(e) => return fail(format!("initialize: {e}")),
-    };
+    let (instructions, card) =
+        match discover_post(state, &target, &mut stream, bearer, &init_body, timeout).await {
+            Ok((_, init)) => {
+                let result = init.get("result").cloned().unwrap_or(Value::Null);
+                (
+                    shared::mcp_tool_fingerprint::upstream_instructions(&result)
+                        .map(str::to_string),
+                    shared::mcp_tool_fingerprint::server_card(&result),
+                )
+            }
+            Err(e) => return fail(format!("initialize: {e}")),
+        };
 
-    // Best-effort notifications/initialized (ignore errors).
+    // Best-effort notifications/initialized: its failure does not stop
+    // the discovery, but it gets the same single re-broker first, so
+    // that a connection left dead by `initialize` is replaced here and
+    // not found dead again by `tools/list`.
     let initialized = json!({
         "jsonrpc": "2.0",
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = stream.post(bearer, &initialized, timeout).await;
+    let _ = discover_post(state, &target, &mut stream, bearer, &initialized, timeout).await;
 
     let list_body = json!({
         "jsonrpc": "2.0",
@@ -5301,10 +5380,11 @@ async fn handle_mcp_discover(
         "method": "tools/list",
         "params": {}
     });
-    let (_status, listed) = match stream.post(bearer, &list_body, timeout).await {
-        Ok(v) => v,
-        Err(e) => return fail(format!("tools/list: {e}")),
-    };
+    let (_status, listed) =
+        match discover_post(state, &target, &mut stream, bearer, &list_body, timeout).await {
+            Ok(v) => v,
+            Err(e) => return fail(format!("tools/list: {e}")),
+        };
 
     if listed.get("error").is_some() {
         let msg = listed
@@ -5438,13 +5518,9 @@ async fn on_web_message(ctx: &WebIpc, msg: Message) {
         msg @ Message::McpDiscover { .. } => {
             let ctx = ctx.clone();
             tokio::spawn(async move {
-                let reply = handle_mcp_discover(
-                    &ctx.state.audit,
-                    ctx.pending.clone(),
-                    ctx.vault.clone(),
-                    msg,
-                )
-                .await;
+                let reply =
+                    handle_mcp_discover(&ctx.state, ctx.pending.clone(), ctx.vault.clone(), msg)
+                        .await;
                 ctx.reply(reply);
             });
         }
@@ -5612,7 +5688,7 @@ async fn main() -> ExitCode {
     // Nothing installs one before this first line of `main`.
     let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    // Parse IPC / FD-passing FDs before TokenKey / AccessGuard consume env.
+    // Parse IPC / FD-passing FDs before the token gate / AccessGuard consume env.
     let supervisor_fds: Option<(RawFd, RawFd)> = match (
         std::env::var("VAUBAN_IPC_READ"),
         std::env::var("VAUBAN_IPC_WRITE"),
@@ -5675,13 +5751,14 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Session-token MAC key BEFORE Capsicum (env mutation impossible after).
+    // Session-token verifying key BEFORE Capsicum (env mutation
+    // impossible after). This process holds no key that signs.
     match session_token_gate::init_from_env() {
-        Ok(()) => info!("session-token MAC key loaded (BLAKE3-keyed)"),
+        Ok(()) => info!("session-token verifying key loaded"),
         Err(e) if supervised => {
             error!(
                 error = %e,
-                "VAUBAN_SESSION_TOKEN_KEY required under supervisor (refusing to start)"
+                "VAUBAN_SESSION_TOKEN_VERIFYING_KEY required under supervisor (refusing to start)"
             );
             return ExitCode::FAILURE;
         }
@@ -6464,6 +6541,47 @@ mod gwt_tests {
     #[tokio::test]
     async fn ipc_terminate_releases_brokered_upstream_fd() {
         assert_terminate_releases_upstream_fd(true).await;
+    }
+
+    /// A discovery whose connection is dead asks the supervisor for
+    /// another one. It never opens a socket itself, and each post
+    /// re-brokers at most once.
+    #[test]
+    fn discover_rebrokers_through_the_supervisor_and_never_connects() {
+        // The definitions come before this test in the file: the first
+        // match of a signature is the function itself.
+        let src = include_str!("main.rs");
+        let body_of = |sig: &str| {
+            let start = src.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
+            let rest = &src[start + sig.len()..];
+            &rest[..rest.find("\nasync fn ").unwrap_or(rest.len())]
+        };
+        let post = body_of("async fn discover_post(");
+        assert!(post.contains("state.rebroker.get()"));
+        assert!(post.contains("upstream_over_tls("));
+        assert!(post.contains(".with_session_id(stream.session_id())"));
+        assert_eq!(
+            post.matches("rebroker\n        .open(").count()
+                + post.matches("rebroker.open(").count(),
+            1,
+            "one re-broker per post"
+        );
+        assert!(!post.contains("loop") && !post.contains("while "));
+        let discover = body_of("async fn handle_mcp_discover(");
+        assert_eq!(discover.matches("discover_post(").count(), 3);
+        assert!(
+            !discover.contains("stream.post("),
+            "every post of a discovery goes through discover_post"
+        );
+        // The first needle is built in two parts: written whole, this
+        // line would itself be a direct connect in the eyes of the
+        // sandbox invariant of `shared`, which reads this file.
+        let direct_connect = concat!("TcpStream", "::connect");
+        for body in [post, discover] {
+            for forbidden in [direct_connect, "TcpSocket", "connect_pinned("] {
+                assert!(!body.contains(forbidden), "`{forbidden}` in a discovery");
+            }
+        }
     }
 
     #[test]
@@ -7855,6 +7973,33 @@ mod gwt_tests {
         sess
     }
 
+    /// The visit ticket is opaque: the leaf knows only its BLAKE3. A
+    /// ticket of the former shape, `vbw_` + base64url(session token),
+    /// built from the very token of a live visit, names no visit.
+    #[test]
+    fn attack_ticket_built_from_the_session_token_is_rejected() {
+        use base64::Engine as _;
+        let state = test_state();
+        let ticket = "vbw_kQ3mJ1n0mYp8d7xT2aVb9cE4fG6hH5iL0oPqRsTuVwX";
+        let mut sess = session_with_token("s-opaque-ticket", ticket);
+        sess.session_token = b"wire-bytes-of-the-session-token".to_vec().into();
+        let former = format!(
+            "vbw_{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sess.session_token)
+        );
+        insert_session(&state, sess);
+
+        match state.resolve_session(&bearer_headers(&former)) {
+            Err((status, _)) => assert_eq!(status, StatusCode::UNAUTHORIZED),
+            Ok(_) => panic!("the former ticket names no visit"),
+        }
+        // The ticket that was drawn for the visit still opens it.
+        match state.resolve_session(&bearer_headers(ticket)) {
+            Ok(found) => assert_eq!(found.session_id, "s-opaque-ticket"),
+            Err(_) => panic!("the drawn ticket opens its visit"),
+        }
+    }
+
     #[tokio::test]
     async fn gwt_handle_mcp_contract_step_falls_through_to_upstream() {
         let state = test_state();
@@ -8318,17 +8463,19 @@ mod gwt_tests {
         assert!(g.sessions.values().all(|s| s.require_seal));
     }
 
-    /// Process-wide session-token key; the gate accepts one key only.
-    fn token_gate() -> &'static shared::session_token::TokenKey {
+    /// Process-wide session-token key pair. The gate holds its
+    /// verifying half and accepts one key only; the issuer half stays
+    /// in the test, which plays `vauban-access`.
+    fn token_gate() -> &'static shared::session_token::TokenIssuerKey {
         crate::mcp_fix_e2e_tests::token_key()
     }
 
-    fn fresh_key_bytes() -> [u8; 32] {
-        *blake3::hash(uuid::Uuid::new_v4().as_bytes()).as_bytes()
+    fn rogue_key() -> shared::session_token::TokenIssuerKey {
+        shared::session_token::TokenIssuerKey::generate().unwrap()
     }
 
     fn mint_with(
-        key: &shared::session_token::TokenKey,
+        key: &shared::session_token::TokenIssuerKey,
         session_id: &str,
         user: &str,
         asset: &str,
@@ -8346,6 +8493,7 @@ mod gwt_tests {
                 target_service: shared::messages::Service::ProxyMcp,
             },
         )
+        .unwrap()
         .to_bytes()
         .unwrap()
     }
@@ -8353,12 +8501,11 @@ mod gwt_tests {
     #[test]
     fn attack_second_token_key_is_rejected() {
         let installed = token_gate();
-        let rogue = shared::session_token::TokenKey::from_bytes(fresh_key_bytes());
+        let rogue = rogue_key();
         assert!(matches!(
-            session_token_gate::init_with_key(rogue),
+            session_token_gate::init_with_key(rogue.verifying_key()),
             Err(session_token_gate::ProxyGateError::AlreadyInitialized)
         ));
-        let rogue = shared::session_token::TokenKey::from_bytes(fresh_key_bytes());
         let forged = mint_with(&rogue, "s-rogue", "u-rogue", "a-rogue");
         assert!(
             !session_token_gate::verify_proxy(&forged, "u-rogue", "a-rogue", "mcp", "s-rogue"),
@@ -8376,10 +8523,10 @@ mod gwt_tests {
 
     #[test]
     fn init_with_key_never_touches_the_environment() {
-        let before = std::env::var_os(shared::session_token::SESSION_TOKEN_KEY_ENV);
+        let before = std::env::var_os(shared::session_token::SESSION_TOKEN_VERIFYING_KEY_ENV);
         let _ = token_gate();
         assert_eq!(
-            std::env::var_os(shared::session_token::SESSION_TOKEN_KEY_ENV),
+            std::env::var_os(shared::session_token::SESSION_TOKEN_VERIFYING_KEY_ENV),
             before
         );
         assert!(matches!(
@@ -8403,6 +8550,7 @@ mod gwt_tests {
                 target_service: shared::messages::Service::ProxyMcp,
             },
         )
+        .unwrap()
         .to_bytes()
         .unwrap()
     }

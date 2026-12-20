@@ -22,6 +22,10 @@ pub const FORMAT_PCAP_BUNDLE: &str = "pcap-bundle";
 pub const FORMAT_MCP_JSONL: &str = "mcp-jsonl-v1";
 /// One JSON line per SFTP request, written by vauban-proxy-ssh.
 pub const FORMAT_SFTP_JSONL: &str = "sftp-jsonl-v1";
+/// One JSON line per SQL event, written by vauban-proxy-db. One format
+/// per engine: the two journals do not hold the same events.
+pub const FORMAT_MYSQL_JSONL: &str = "mysql-jsonl-v1";
+pub const FORMAT_POSTGRES_JSONL: &str = "postgres-jsonl-v1";
 
 #[derive(Debug, Deserialize)]
 struct SshMeta {
@@ -77,10 +81,11 @@ struct McpJsonlMeta {
     total_events: u64,
 }
 
-/// `meta.json` of an SFTP session, written by vauban-audit.
+/// `meta.json` of a session journaled as JSON lines with a mandatory
+/// format: SFTP and the two SQL engines. Written by vauban-audit.
 #[derive(Debug, Deserialize)]
 struct SftpJsonlMeta {
-    /// Required: an SFTP seal without its format is not accepted.
+    /// Required: a seal without its format is not accepted.
     format: String,
     blake3_hex: String,
     total_bytes: u64,
@@ -540,6 +545,34 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 codec: None,
             })
         }
+        SessionKind::Mysql | SessionKind::Postgres => {
+            let expected = if session_kind == SessionKind::Mysql {
+                FORMAT_MYSQL_JSONL
+            } else {
+                FORMAT_POSTGRES_JSONL
+            };
+            let meta: SftpJsonlMeta =
+                serde_json::from_str(buf).map_err(|e| format!("sql meta.json parse: {e}"))?;
+            if !is_valid_blake3_hex(&meta.blake3_hex) {
+                return Err("sql meta.json: invalid blake3_hex".to_string());
+            }
+            // The seal of the other engine, or of another recorder,
+            // under this session is a file that was swapped: refused.
+            if meta.format != expected {
+                return Err(format!("sql meta.json: unexpected format {}", meta.format));
+            }
+            Ok(IntegrityBundle {
+                blake3_hex: meta.blake3_hex,
+                size_bytes: i64::try_from(meta.total_bytes).unwrap_or(i64::MAX),
+                duration_ms: i64::try_from(meta.duration_ms).unwrap_or(i64::MAX),
+                event_count: Some(i32::try_from(meta.total_events).unwrap_or(i32::MAX)),
+                format: meta.format,
+                width: 0,
+                height: 0,
+                segment_count: None,
+                codec: None,
+            })
+        }
     }
 }
 
@@ -766,6 +799,66 @@ mod tests {
         assert!(parse_meta(SessionKind::Sftp, "not json").is_err());
         // And an SFTP seal is not accepted for another kind of session.
         assert!(parse_meta(SessionKind::Mcp, &with("sftp-jsonl-v1", hash)).is_err());
+    }
+
+    #[test]
+    fn sql_seal_is_accepted_for_its_own_engine_only() {
+        let hash = "4cad24c50f7fdbce88c18387664e9f92c98444f2036b51b9c21c93ceda5ae8f8";
+        let with = |format: &str| {
+            format!(
+                r#"{{"format":"{format}","blake3_hex":"{hash}","total_bytes":512,"total_events":9,"duration_ms":2500}}"#
+            )
+        };
+        let kinds = [
+            (SessionKind::Mysql, FORMAT_MYSQL_JSONL),
+            (SessionKind::Postgres, FORMAT_POSTGRES_JSONL),
+        ];
+        for (kind, format) in kinds {
+            let bundle = parse_meta(kind, &with(format)).unwrap();
+            assert_eq!(bundle.format, format);
+            assert_eq!(bundle.size_bytes, 512);
+            assert_eq!(bundle.event_count, Some(9));
+            assert_eq!(bundle.duration_ms, 2500);
+            assert_eq!((bundle.width, bundle.height), (0, 0));
+            // Every other seal is refused, the other engine's first.
+            for other in [
+                FORMAT_MYSQL_JSONL,
+                FORMAT_POSTGRES_JSONL,
+                FORMAT_SFTP_JSONL,
+                FORMAT_MCP_JSONL,
+                FORMAT_ASCIICAST_V2,
+                "",
+                "sql-jsonl-v1",
+            ] {
+                if other != format {
+                    assert!(parse_meta(kind, &with(other)).is_err(), "{kind:?} {other}");
+                }
+            }
+            // And a SQL seal is not accepted for an SFTP or MCP session.
+            assert!(parse_meta(SessionKind::Sftp, &with(format)).is_err());
+            assert!(parse_meta(SessionKind::Mcp, &with(format)).is_err());
+            // No format, a bad hash, not JSON.
+            assert!(
+                parse_meta(
+                    kind,
+                    &format!(
+                        r#"{{"blake3_hex":"{hash}","total_bytes":1,"total_events":1,"duration_ms":1}}"#
+                    )
+                )
+                .is_err()
+            );
+            assert!(parse_meta(kind, &with(format).replace(hash, "abc")).is_err());
+            assert!(parse_meta(kind, "not json").is_err());
+        }
+    }
+
+    #[test]
+    fn sql_formats_match_the_shared_engine_table() {
+        // `Engine::recording_format` in shared builds the same names.
+        let shared_src = include_str!("../../../shared/src/db_mandate.rs");
+        for format in [FORMAT_MYSQL_JSONL, FORMAT_POSTGRES_JSONL] {
+            assert!(shared_src.contains(&format!("\"{format}\"")), "{format}");
+        }
     }
 
     #[test]

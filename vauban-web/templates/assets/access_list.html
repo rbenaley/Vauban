@@ -73,6 +73,8 @@
                     <option value="ssh" {% if protocol_filter.as_deref() == Some("ssh") %}selected{% endif %}>SSH</option>
                     <option value="rdp" {% if protocol_filter.as_deref() == Some("rdp") %}selected{% endif %}>RDP</option>
                     <option value="sftp" {% if protocol_filter.as_deref() == Some("sftp") %}selected{% endif %}>SFTP</option>
+                    <option value="mysql" {% if protocol_filter.as_deref() == Some("mysql") %}selected{% endif %}>DB - MySQL / MariaDB</option>
+                    <option value="postgres" {% if protocol_filter.as_deref() == Some("postgres") %}selected{% endif %}>DB - PostgreSQL</option>
                     <option value="iacs" {% if protocol_filter.as_deref() == Some("iacs") %}selected{% endif %}>IACS</option>
                 </select>
             </div>

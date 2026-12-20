@@ -116,6 +116,16 @@ pub struct PermissionContext {
     /// disappear and the routes answer as if they did not exist. The
     /// access rule must still grant the protocol `sftp` for the asset.
     pub assets_connect_sftp: bool,
+    /// Issue a SQL mandate for a MySQL or MariaDB asset (`POST
+    /// /assets/{uuid}/db-mandate`). Forced off when
+    /// `[ssh.database].enabled` is false: the buttons disappear and
+    /// the routes answer as if they did not exist. The access rule
+    /// must still grant the protocol `mysql` for the asset.
+    pub assets_connect_mysql: bool,
+    /// The same for a PostgreSQL asset and the protocol `postgres`. A
+    /// permission of its own: holding one engine says nothing about
+    /// the other.
+    pub assets_connect_postgres: bool,
     /// Consume the organisational vault-secrets M2M API
     /// (`GET /api/v1/vault/secrets*`). This is the FUNCTIONAL capability
     /// only; the instance-level decision (which secrets) is governed by
@@ -166,6 +176,8 @@ impl PermissionContext {
             assets_connect_iacs,
             assets_connect_mcp,
             assets_connect_sftp,
+            assets_connect_mysql,
+            assets_connect_postgres,
             vault_secrets_read,
             vault_secrets_manage,
         ) = tokio::join!(
@@ -195,6 +207,8 @@ impl PermissionContext {
             check_rbac(state, user, "assets", "connect_iacs"),
             check_rbac(state, user, "assets", "connect_mcp"),
             check_rbac(state, user, "assets", "connect_sftp"),
+            check_rbac(state, user, "assets", "connect_mysql"),
+            check_rbac(state, user, "assets", "connect_postgres"),
             check_rbac(state, user, "vault_secrets", "read"),
             check_rbac(state, user, "vault_secrets", "manage"),
         );
@@ -238,6 +252,10 @@ impl PermissionContext {
             assets_connect_iacs: assets_connect_iacs && industrial_enabled,
             assets_connect_mcp: assets_connect_mcp && state.config.mcp.enabled,
             assets_connect_sftp: assets_connect_sftp && state.config.ssh.sftp.enabled,
+            // Same switch for both engines: `[ssh.database]` is one
+            // listener.
+            assets_connect_mysql: assets_connect_mysql && state.config.ssh.database.enabled,
+            assets_connect_postgres: assets_connect_postgres && state.config.ssh.database.enabled,
             vault_secrets_read,
             vault_secrets_manage,
         }

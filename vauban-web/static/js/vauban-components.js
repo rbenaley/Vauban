@@ -319,6 +319,38 @@ document.addEventListener('alpine:init', function () {
         },
     });
 
+    // Global store for the SQL access modal. Same contract as the SFTP
+    // one: `open(url, label)` takes the issuance URL of an asset, and
+    // the secret the server returns is rendered by the server into the
+    // modal and is never held here.
+    Alpine.store('dbModal', {
+        show: false,
+        url: '',
+        label: '',
+        totp_code: '',
+        issued: false,
+        open: function (url, label) {
+            this.url = String(url || '');
+            this.label = label ? '\u2014 ' + String(label) : '';
+            this.totp_code = '';
+            this.issued = false;
+            this.clearResult();
+            this.show = true;
+        },
+        close: function () {
+            this.show = false;
+            this.totp_code = '';
+            this.issued = false;
+            this.clearResult();
+        },
+        clearResult: function () {
+            var result = document.getElementById('db-mandate-result');
+            if (result) {
+                result.textContent = '';
+            }
+        },
+    });
+
     // Global store for connection justification modal (SEC-03 + issue #34).
     //
     // Per-asset data flows through this store: the per-row "Connect"
