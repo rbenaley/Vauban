@@ -482,12 +482,21 @@ IPC message is at most 256 KiB; a tile is at most 128 KiB
 (`limit_snapshot_tile_fits_in_one_ipc_message`,
 `limit_incompressible_picture_stays_under_the_tile_limit`).
 
-**Memory.** The hub holds, per watched session, the terminal state
-(SSH) and, per operator, a queue of at most 512 frames and 8 MiB. A
-global budget, `max_memory_bytes` (64 MiB by default), caps the
-total. When the budget is reached, an operator is dropped; the
-owner's stream is never held back
-(`limit_memory_budget_drops_the_observer_not_the_owner`). Forty views
+**Memory.** The hub holds the terminal state of every SSH session
+whose owner is connected, watched or not, and, per operator, a queue
+of at most 512 frames and 8 MiB. `max_memory_bytes` (64 MiB by
+default) caps the total, as two pools of equal size.
+
+| Pool | Holds | When it is full |
+|---|---|---|
+| Terminal states | Two grids per SSH session, 48 bytes per cell: 90 KiB at 80 x 24, 563 KiB at 200 x 60, 6.9 MiB at the largest size (500 x 300) | The state of the session that asked is not kept. A view of that session is refused or ends with `screen_unavailable`; a state that was dropped is never replaced by a blank one (`terminal_without_memory_is_rejected_not_shown_blank`) |
+| Queued frames | What operators have not read yet | An operator is dropped with `memory_limit`; the owner's stream is never held back (`limit_memory_budget_drops_the_observer_not_the_owner`) |
+
+The pools are separate because the size of a terminal is chosen by
+its owner: with one pool, a few very large terminals would leave no
+room for a frame and end every view of the instance
+(`attack_huge_terminals_cannot_end_the_views_of_other_sessions`).
+What remains possible is stated in §13.3. Forty views
 in a row leave the counters and the open descriptors where they were
 (`battle_repeated_views_leak_nothing`).
 
@@ -556,7 +565,7 @@ Hiding the button is a courtesy; the gates above are the control.
 | `SessionObservationStarted` | Before the first picture | Yes: no durable acknowledgement, no view |
 | `SessionObservationStopped` | A view ends for a cause that is not a withdrawal of right | No: the view is already cut |
 | `SessionObservationRevoked` | A view ends because a right was withdrawn or could not be checked (`auth_expired`, `permission_revoked`, `access_revoked`, `revalidation_unavailable`) | No |
-| `SessionObservationDenied` | An attempt is refused, before or after the upgrade | No, and at most one per operator every 10 seconds |
+| `SessionObservationDenied` | An attempt is refused, before or after the upgrade | No, and at most one per operator and session every 10 seconds |
 
 Every event carries the operator as the acting user, the session, the
 source address and a JSON body:
@@ -584,6 +593,14 @@ on a refusal. The opening and the closing event of one view share
 (`battle_simultaneous_observers_share_one_stream`,
 `battle_view_opening_races_with_the_session_end`).
 
+One case has a `Started` without a view. When the journal does not
+answer in time, the view is refused, but the journal may have written
+the event all the same. A `Stopped` with the same `observation_id`,
+the cause `audit_unavailable` and a duration of zero is then sent, so
+that the journal never shows a view without an end
+(`observation_without_audit_ack_is_rejected`). A journal that answers
+with a refusal wrote nothing: nothing is closed.
+
 **No journal, no view, in every environment.** Elsewhere in Vauban,
 an instance started without `vauban-audit` (a development setup)
 skips audit events. Here the absence of the audit client is a refusal
@@ -592,8 +609,11 @@ no trace must not be possible by misconfiguration.
 
 The whole write of the opening event is bounded, queueing included (6
 seconds). Refusals are written without waiting and are rate limited
-per operator, so that a script retrying a forged ticket cannot fill
-the journal (`limit_denied_audit_once_per_interval_per_operator`).
+per operator and session, so that a script retrying a forged ticket
+cannot fill the journal
+(`limit_denied_audit_once_per_interval_per_operator`), and a refusal
+on one session does not hide one on another
+(`attack_refusal_on_one_session_does_not_hide_one_on_another`).
 
 ---
 
@@ -633,7 +653,7 @@ Section `[live_observation]`, read by `vauban-web` at start.
 | `max_duration_seconds` | 3600 | 60 to 86400 | Longest view |
 | `notice_ack_timeout_ms` | 2000 | 250 to 30000 | Time the owner's page has to acknowledge |
 | `owner_detach_grace_seconds` | 60 | 1 to 3600 | Longest pause |
-| `max_memory_bytes` | 67108864 | 1 MiB to 1 GiB | Memory held for the feature |
+| `max_memory_bytes` | 67108864 | 1 MiB to 1 GiB | Memory held for the feature: half for the terminal states, half for the frames queued for operators (§8) |
 | `keyframe_cooldown_ms` | 1500 | 1000 to 60000 | Shortest interval between two complete pictures of one RDP session |
 
 ### 12.2 HTTP Answers Before the Upgrade
@@ -774,6 +794,42 @@ the login sessions of an account without telling the hub. A view
 opened from such a login is cut by the next re-check, within 30
 seconds, and not at once as on a logout.
 
+**Two parsers.** The terminal state is rebuilt by one emulator and
+shown to the owner by another. Their character widths are pinned to
+each other (§6.1), and the one escape sequence found to be read
+differently, `ESC k`, is rewritten before it reaches the server
+emulator: it opens a title string there and means nothing to
+xterm.js, so a session that emitted it would have shown its output to
+its owner and hidden it from an operator arriving afterwards
+(`attack_title_escape_does_not_hide_output_from_a_late_operator`).
+The other late-join tests compare the server emulator with itself.
+There is no automated differential test against xterm.js: another
+sequence of the same kind would not be caught by the suites. An
+operator who is already watching is not concerned: after the first
+picture, the page receives the bytes the owner receives.
+
+**Large terminals can make later SSH sessions unwatchable.** The pool
+of terminal states (§8) is half of `max_memory_bytes`: 32 MiB by
+default, about 58 terminals of 200 x 60, or 4 of the largest size. A
+user who opens very large terminals, or simply a busy bastion, fills
+it; SSH sessions attached afterwards have no state and cannot be
+watched until room is freed (`screen_unavailable`, with a warning in
+the log of `vauban-web`). Views already open and RDP sessions are not
+affected. Size `max_memory_bytes` for the number of SSH sessions
+connected at the same time.
+
+**A ticket holds a place without a trace in the journal.** A ticket
+reserves a place on its session for 30 seconds and its issue is not
+an audit event. An operator who asks for tickets without using them
+can keep colleagues off one session; the requests are in the log of
+`vauban-web` only.
+
+**No hierarchy between operator and owner.** The decision of §9.2
+does not look at who is asking beyond the permission. With the
+shipped policy, any staff account can watch the session of a
+superuser, with what is on its screen. Restrict `sessions:observe` to
+the roles entitled to that.
+
 **Custom policies with `sessions:supervise` alone.** The permission
 is refused at three layers in the code
 (`gwt_view_session_button_is_hidden_without_the_right`,
@@ -826,4 +882,4 @@ cause of §12.3).
 | The view ends with `slow_observer` | The operator's link or browser cannot follow the session; the owner was not affected |
 | The view ends with `revalidation_unavailable` | The database or `vauban-access` did not answer a re-check; the owner's session went on |
 | Views are refused with a `quota_*` cause | The bounds of §12.1; a ticket never used holds its place for 30 seconds |
-| A `Denied` event is missing for a refused attempt | At most one is written per operator every 10 seconds; the refusal itself is in the log of `vauban-web` |
+| A `Denied` event is missing for a refused attempt | At most one is written per operator and session every 10 seconds; the refusal itself is in the log of `vauban-web` |

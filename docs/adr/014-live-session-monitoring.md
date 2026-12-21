@@ -109,8 +109,14 @@ or cannot be checked?
   session as disconnected, so a view of it ends at once instead of
   pausing; a second tab on a session ends it. They are stated as
   limits in the architecture document, with the tests that pin them.
-- `vauban-web` now holds an emulator state per watched SSH session
-  and frames queued for operators, under a global memory budget.
+- `vauban-web` now holds an emulator state per connected SSH session,
+  watched or not, and frames queued for operators, under a memory
+  budget split in two pools so that terminal sizes, which owners
+  choose, cannot end the views of other sessions.
+- Two parsers read the same bytes. Where they differ, an operator who
+  arrives late could see something else than the owner. Widths and
+  `ESC k` are aligned and pinned; there is no automated differential
+  test against xterm.js.
 - The server emulator and the bundled xterm.js must agree on
   character widths. The width tables of xterm.js are transcribed and
   pinned to the bundled file; upgrading xterm.js fails a test until

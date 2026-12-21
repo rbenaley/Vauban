@@ -247,8 +247,10 @@ notice_ack_timeout_ms = 2000
 # Time a view stays paused after the owner's connection is lost, in
 # seconds, before it ends. 1 to 3600.
 owner_detach_grace_seconds = 60
-# Ceiling of the memory held for live views (terminal screen states and
-# frames queued for operators), in bytes. 1048576 to 1073741824.
+# Ceiling of the memory held for live views, in bytes: half for the
+# screen states of the connected SSH sessions (about 0.6 MiB for a
+# terminal of 200 x 60), half for the frames queued for operators.
+# 1048576 to 1073741824.
 max_memory_bytes = 67108864
 # Shortest interval between two display synchronizations asked of one RDP
 # session, in milliseconds. Operators arriving within it share one.

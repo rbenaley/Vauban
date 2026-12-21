@@ -70,11 +70,18 @@ keyframe_cooldown_ms = 1500
 | `max_duration_seconds` | Longest duration of one view (60 to 86400) |
 | `notice_ack_timeout_ms` | Time the owner's browser has to show the banner. Past it, the view is refused (250 to 30000) |
 | `owner_detach_grace_seconds` | Time a view stays paused after the owner's connection is lost (1 to 3600) |
-| `max_memory_bytes` | Memory Vauban may hold for live views (1 MiB to 1 GiB) |
+| `max_memory_bytes` | Memory Vauban may hold for live views: half for the screen of every connected SSH session, half for what operators have not read yet (1 MiB to 1 GiB) |
 | `keyframe_cooldown_ms` | Shortest interval between two full pictures asked of one RDP session. Operators arriving within it share one (1000 to 60000) |
 
 Restart Vauban. A value outside its range stops the start with a
 message naming the key.
+
+Size `max_memory_bytes` for your SSH sessions: Vauban keeps the
+screen of every connected SSH session so that it can be shown to an
+operator who arrives, about 0.6 MiB for a terminal of 200 x 60. The
+default suits about 50 such sessions at the same time. Past that,
+the sessions opened last cannot be watched until others close, and
+the log of `vauban-web` says so.
 
 `vauban-audit` must be running. Without it, every view is refused:
 Vauban does not let anybody watch a session without writing it down.
@@ -100,7 +107,8 @@ p, role:staff, sessions, observe
 `sessions:supervise` does not give the live view, and
 `sessions:observe` does not give supervision. Grant
 `sessions:observe` only to people who are entitled to see the content
-of other people's sessions.
+of other people's sessions: whoever holds it can watch any SSH or RDP
+session, those of superusers included.
 
 ### 3. Tell your users
 
@@ -170,6 +178,7 @@ not why.
 | The session owner's page could not display the observation notice | The owner's page is older than the feature | Ask the owner to reload the page, or wait |
 | The audit journal is unavailable / refused the event | The view cannot be recorded, so it does not start | Tell an administrator |
 | Too many operators are already watching this session | A limit is reached | Wait for somebody to leave |
+| The current screen of this session is not available | Vauban had no memory left to keep the screen of this session | Tell an administrator (`max_memory_bytes`) |
 | The session has ended | The owner closed it, lost the connection, or it was disconnected | Nothing: use the recording if there is one |
 | Your connection is too slow to follow this session live | Your browser could not keep up | Check your link; the owner was not affected |
 | Your right to watch could not be re-checked | Vauban could not verify your permission and closed the view | Open it again in a moment |
