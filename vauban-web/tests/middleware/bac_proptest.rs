@@ -31,7 +31,7 @@ use tower::ServiceExt;
 use vauban_web::auth::PermissionContext;
 use vauban_web::middleware::AuthUser;
 
-/// Map a 30-bit mask onto the 30 boolean fields of
+/// Map a 31-bit mask onto the 31 boolean fields of
 /// [`PermissionContext`]. The mapping is arbitrary but FIXED; the
 /// properties only rely on being able to reach any combination.
 fn perms_from_bits(bits: u32) -> PermissionContext {
@@ -67,6 +67,7 @@ fn perms_from_bits(bits: u32) -> PermissionContext {
         assets_connect_sftp: b(27),
         assets_connect_mysql: b(28),
         assets_connect_postgres: b(29),
+        sessions_observe: b(30),
     }
 }
 

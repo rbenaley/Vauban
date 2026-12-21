@@ -71,6 +71,11 @@ pub struct PermissionContext {
     /// Observe / interact with proxy sessions owned by other users (e.g. live
     /// WebSocket viewer for audit or shadowing). Staff and superuser.
     pub sessions_supervise: bool,
+    /// Watch the live screen of someone else's SSH or RDP session,
+    /// read-only (`/sessions/{uuid}/live`). Always combined with
+    /// `admin_view`; `sessions_supervise` alone does not grant it.
+    /// Granted to `role:staff` and, by wildcard, to `role:superuser`.
+    pub sessions_observe: bool,
     /// Open a proxy session on an asset *without* a matching access rule.
     /// Reserved to the superuser via the wildcard policy entry.
     pub sessions_bypass_access_rules: bool,
@@ -166,6 +171,7 @@ impl PermissionContext {
             sessions_read,
             sessions_write,
             sessions_supervise,
+            sessions_observe,
             sessions_bypass_access_rules,
             admin_view,
             profile_read,
@@ -197,6 +203,7 @@ impl PermissionContext {
             check_rbac(state, user, "sessions", "read"),
             check_rbac(state, user, "sessions", "write"),
             check_rbac(state, user, "sessions", "supervise"),
+            check_rbac(state, user, "sessions", "observe"),
             check_rbac(state, user, "sessions", "bypass_access_rules"),
             check_rbac(state, user, "admin", "view"),
             check_rbac(state, user, "profile", "read"),
@@ -237,6 +244,7 @@ impl PermissionContext {
             sessions_read,
             sessions_write,
             sessions_supervise,
+            sessions_observe,
             sessions_bypass_access_rules,
             admin_view,
             profile_read,
@@ -349,6 +357,7 @@ mod tests {
         assert!(!ctx.sessions_read);
         assert!(!ctx.sessions_write);
         assert!(!ctx.sessions_supervise);
+        assert!(!ctx.sessions_observe);
         assert!(!ctx.sessions_bypass_access_rules);
         assert!(!ctx.admin_view);
         assert!(!ctx.profile_read);

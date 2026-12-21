@@ -235,6 +235,7 @@ mod tests {
                 sessions_read: true,
                 sessions_write: true,
                 sessions_supervise: true,
+                sessions_observe: true,
                 sessions_bypass_access_rules: true,
                 admin_view: true,
                 profile_read: true,
