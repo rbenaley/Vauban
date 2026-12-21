@@ -2558,8 +2558,10 @@ mod tests {
             // caps at or under the total: test the total on its own.
             if key == "max_total_observations" {
                 assert!(live_observation_with(key, max).validate().is_ok());
-                let mut low = LiveObservationConfig::default();
-                low.max_total_observations = 0;
+                let low = LiveObservationConfig {
+                    max_total_observations: 0,
+                    ..LiveObservationConfig::default()
+                };
                 assert!(low.validate().is_err());
                 assert!(live_observation_with(key, max + 1).validate().is_err());
                 continue;
