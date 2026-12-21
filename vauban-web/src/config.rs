@@ -250,6 +250,10 @@ pub struct Config {
     /// WebSocket configuration.
     #[serde(default)]
     pub websocket: WebSocketConfig,
+    /// Live session monitoring (`[live_observation]`): passive live
+    /// view of active SSH and RDP sessions. Off by default.
+    #[serde(default)]
+    pub live_observation: LiveObservationConfig,
     /// Session recording configuration.
     #[serde(default)]
     pub recording: RecordingConfig,
@@ -1027,6 +1031,161 @@ impl Default for WebSocketConfig {
         Self {
             max_connections_per_user: 30,
         }
+    }
+}
+
+/// `[live_observation]`: passive live view of active SSH and RDP
+/// sessions by an operator holding `admin:view` and `sessions:observe`.
+///
+/// Read by vauban-web only. The supervisor parses the same file and
+/// ignores the section. Nothing here is a path: the service writes no
+/// screen content to disk.
+///
+/// The durable-audit deadline is deliberately absent: it is the one of
+/// `AuditClient::emit_critical`, shared with every other critical
+/// event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveObservationConfig {
+    /// Master switch. `false`: no "View Session" button, the routes
+    /// answer as if they did not exist, and no screen state is kept.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Operators that may watch one session at the same time.
+    #[serde(default = "LiveObservationConfig::default_max_observers_per_session")]
+    pub max_observers_per_session: u32,
+    /// Sessions one operator may watch at the same time.
+    #[serde(default = "LiveObservationConfig::default_max_observations_per_operator")]
+    pub max_observations_per_operator: u32,
+    /// Live views open on the whole bastion at the same time.
+    #[serde(default = "LiveObservationConfig::default_max_total_observations")]
+    pub max_total_observations: u32,
+    /// Longest duration of one live view, in seconds.
+    #[serde(default = "LiveObservationConfig::default_max_duration_seconds")]
+    pub max_duration_seconds: u64,
+    /// How long the owner's browser has to acknowledge the notice, in
+    /// milliseconds. Past it the live view is refused.
+    #[serde(default = "LiveObservationConfig::default_notice_ack_timeout_ms")]
+    pub notice_ack_timeout_ms: u64,
+    /// How long a live view stays paused after the owner's socket is
+    /// lost, in seconds, before it ends.
+    #[serde(default = "LiveObservationConfig::default_owner_detach_grace_seconds")]
+    pub owner_detach_grace_seconds: u64,
+    /// Ceiling of the memory held for live views (terminal screen
+    /// states and frames queued for operators), in bytes.
+    #[serde(default = "LiveObservationConfig::default_max_memory_bytes")]
+    pub max_memory_bytes: u64,
+    /// Shortest interval between two display synchronizations asked of
+    /// one RDP session (a forced key frame, or a full picture in PNG
+    /// mode), in milliseconds. Operators arriving within it share one.
+    #[serde(default = "LiveObservationConfig::default_keyframe_cooldown_ms")]
+    pub keyframe_cooldown_ms: u64,
+}
+
+impl Default for LiveObservationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_observers_per_session: Self::default_max_observers_per_session(),
+            max_observations_per_operator: Self::default_max_observations_per_operator(),
+            max_total_observations: Self::default_max_total_observations(),
+            max_duration_seconds: Self::default_max_duration_seconds(),
+            notice_ack_timeout_ms: Self::default_notice_ack_timeout_ms(),
+            owner_detach_grace_seconds: Self::default_owner_detach_grace_seconds(),
+            max_memory_bytes: Self::default_max_memory_bytes(),
+            keyframe_cooldown_ms: Self::default_keyframe_cooldown_ms(),
+        }
+    }
+}
+
+impl LiveObservationConfig {
+    /// Inclusive bounds of every numeric key, in the order of the
+    /// struct. One table for the validation, the tests and the
+    /// documentation drift check.
+    pub const BOUNDS: [(&'static str, u64, u64); 8] = [
+        ("max_observers_per_session", 1, 16),
+        ("max_observations_per_operator", 1, 16),
+        ("max_total_observations", 1, 256),
+        ("max_duration_seconds", 60, 86_400),
+        ("notice_ack_timeout_ms", 250, 30_000),
+        ("owner_detach_grace_seconds", 1, 3_600),
+        ("max_memory_bytes", 1_048_576, 1_073_741_824),
+        ("keyframe_cooldown_ms", 1_000, 60_000),
+    ];
+
+    fn default_max_observers_per_session() -> u32 {
+        3
+    }
+
+    fn default_max_observations_per_operator() -> u32 {
+        3
+    }
+
+    fn default_max_total_observations() -> u32 {
+        20
+    }
+
+    fn default_max_duration_seconds() -> u64 {
+        3_600
+    }
+
+    fn default_notice_ack_timeout_ms() -> u64 {
+        2_000
+    }
+
+    fn default_owner_detach_grace_seconds() -> u64 {
+        60
+    }
+
+    fn default_max_memory_bytes() -> u64 {
+        64 * 1024 * 1024
+    }
+
+    fn default_keyframe_cooldown_ms() -> u64 {
+        1_500
+    }
+
+    /// Value of a numeric key, by its name in the file.
+    fn value_of(&self, key: &str) -> u64 {
+        match key {
+            "max_observers_per_session" => u64::from(self.max_observers_per_session),
+            "max_observations_per_operator" => u64::from(self.max_observations_per_operator),
+            "max_total_observations" => u64::from(self.max_total_observations),
+            "max_duration_seconds" => self.max_duration_seconds,
+            "notice_ack_timeout_ms" => self.notice_ack_timeout_ms,
+            "owner_detach_grace_seconds" => self.owner_detach_grace_seconds,
+            "max_memory_bytes" => self.max_memory_bytes,
+            "keyframe_cooldown_ms" => self.keyframe_cooldown_ms,
+            _ => 0,
+        }
+    }
+
+    /// Fail-closed validation of the bounds. Checked even while the
+    /// function is off, so that turning it on later cannot start from
+    /// an illegal value.
+    pub fn validate(&self) -> Result<(), String> {
+        for (key, min, max) in Self::BOUNDS {
+            let value = self.value_of(key);
+            if value < min || value > max {
+                return Err(format!(
+                    "[live_observation] {key} = {value} is out of range ({min} to {max})"
+                ));
+            }
+        }
+        if self.max_observers_per_session > self.max_total_observations {
+            return Err(format!(
+                "[live_observation] max_observers_per_session ({}) exceeds \
+                 max_total_observations ({})",
+                self.max_observers_per_session, self.max_total_observations
+            ));
+        }
+        if self.max_observations_per_operator > self.max_total_observations {
+            return Err(format!(
+                "[live_observation] max_observations_per_operator ({}) exceeds \
+                 max_total_observations ({})",
+                self.max_observations_per_operator, self.max_total_observations
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2123,6 +2282,13 @@ impl Config {
             .validate()
             .map_err(crate::error::AppError::Config)?;
 
+        // `[live_observation]`: a value out of range stops the boot,
+        // whether or not the function is on.
+        config
+            .live_observation
+            .validate()
+            .map_err(crate::error::AppError::Config)?;
+
         // LDAPS login-form length floors (absolute mins 3 / 12); fail-closed
         // even when LDAP is disabled so enabling later cannot start illegal.
         config
@@ -2346,6 +2512,153 @@ mod tests {
         let mut on = config.ssh.database.clone();
         on.enabled = true;
         assert!(on.validate().is_ok());
+    }
+
+    // ---------- [live_observation] ----------
+
+    #[test]
+    fn live_observation_ships_off_with_valid_defaults() {
+        let cfg = LiveObservationConfig::default();
+        assert!(!cfg.enabled, "off until the FreeBSD acceptance is signed");
+        assert_eq!(cfg.max_observers_per_session, 3);
+        assert_eq!(cfg.max_observations_per_operator, 3);
+        assert_eq!(cfg.max_total_observations, 20);
+        assert_eq!(cfg.max_duration_seconds, 3_600);
+        assert_eq!(cfg.notice_ack_timeout_ms, 2_000);
+        assert_eq!(cfg.owner_detach_grace_seconds, 60);
+        assert_eq!(cfg.max_memory_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.keyframe_cooldown_ms, 1_500);
+        assert!(cfg.validate().is_ok());
+    }
+
+    fn live_observation_with(key: &str, value: u64) -> LiveObservationConfig {
+        let mut cfg = LiveObservationConfig {
+            // Wide enough that only the key under test is out of range.
+            max_total_observations: 256,
+            ..LiveObservationConfig::default()
+        };
+        match key {
+            "max_observers_per_session" => cfg.max_observers_per_session = value as u32,
+            "max_observations_per_operator" => cfg.max_observations_per_operator = value as u32,
+            "max_total_observations" => cfg.max_total_observations = value as u32,
+            "max_duration_seconds" => cfg.max_duration_seconds = value,
+            "notice_ack_timeout_ms" => cfg.notice_ack_timeout_ms = value,
+            "owner_detach_grace_seconds" => cfg.owner_detach_grace_seconds = value,
+            "max_memory_bytes" => cfg.max_memory_bytes = value,
+            "keyframe_cooldown_ms" => cfg.keyframe_cooldown_ms = value,
+            other => panic!("unknown key {other}"),
+        }
+        cfg
+    }
+
+    #[test]
+    fn limit_live_observation_bounds_are_inclusive_and_enforced() {
+        for (key, min, max) in LiveObservationConfig::BOUNDS {
+            // The cross-checks need the per-session and per-operator
+            // caps at or under the total: test the total on its own.
+            if key == "max_total_observations" {
+                assert!(live_observation_with(key, max).validate().is_ok());
+                let mut low = LiveObservationConfig::default();
+                low.max_total_observations = 0;
+                assert!(low.validate().is_err());
+                assert!(live_observation_with(key, max + 1).validate().is_err());
+                continue;
+            }
+            assert!(
+                live_observation_with(key, min).validate().is_ok(),
+                "{key} = {min}"
+            );
+            assert!(
+                live_observation_with(key, max).validate().is_ok(),
+                "{key} = {max}"
+            );
+            let below = live_observation_with(key, min - 1)
+                .validate()
+                .expect_err(key);
+            assert!(below.contains(key), "{below}");
+            let above = live_observation_with(key, max + 1)
+                .validate()
+                .expect_err(key);
+            assert!(above.contains(key), "{above}");
+        }
+    }
+
+    #[test]
+    fn limit_live_observation_validated_even_when_disabled() {
+        let cfg = LiveObservationConfig {
+            enabled: false,
+            keyframe_cooldown_ms: 0,
+            ..LiveObservationConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn limit_live_observation_per_scope_caps_cannot_exceed_the_total() {
+        let cfg = LiveObservationConfig {
+            max_observers_per_session: 5,
+            max_total_observations: 4,
+            ..LiveObservationConfig::default()
+        };
+        assert!(cfg.validate().expect_err("session").contains("per_session"));
+        let cfg = LiveObservationConfig {
+            max_observations_per_operator: 5,
+            max_observers_per_session: 1,
+            max_total_observations: 4,
+            ..LiveObservationConfig::default()
+        };
+        assert!(
+            cfg.validate()
+                .expect_err("operator")
+                .contains("per_operator")
+        );
+    }
+
+    #[test]
+    fn live_observation_validation_is_wired_at_load() {
+        let source = include_str!("config.rs");
+        let prod = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production half");
+        assert!(
+            prod.contains(".live_observation\n            .validate()"),
+            "[live_observation] must be validated when the configuration loads"
+        );
+    }
+
+    /// The shipped files carry the section, off, with the defaults of
+    /// the code: an operator reading them sees what applies.
+    #[test]
+    fn shipped_configuration_files_carry_live_observation_off() {
+        for file in ["default.toml", "vauban.conf"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../config")
+                .join(file);
+            let text = std::fs::read_to_string(&path).expect("shipped configuration file");
+            let section = text
+                .split("\n[live_observation]\n")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{file}: [live_observation] section missing"));
+            let section = section.split("\n[").next().unwrap_or(section);
+            let parsed: LiveObservationConfig =
+                toml_from_section(section).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert_eq!(parsed, LiveObservationConfig::default(), "{file}");
+            for (key, _, _) in LiveObservationConfig::BOUNDS {
+                assert!(
+                    section.contains(&format!("\n{key} = ")),
+                    "{file}: {key} missing"
+                );
+            }
+        }
+    }
+
+    fn toml_from_section(section: &str) -> Result<LiveObservationConfig, String> {
+        ConfigBuilder::builder()
+            .add_source(File::from_str(section, config::FileFormat::Toml))
+            .build()
+            .and_then(|settings| settings.try_deserialize())
+            .map_err(|e| e.to_string())
     }
 
     #[test]
