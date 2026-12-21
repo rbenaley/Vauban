@@ -699,9 +699,12 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
 ///    not-yet-valid rule yields `AccessRuleRevoked` -> the consumer
 ///    is fail-fast cut at its next page-load or WS handshake.
 ///
-/// `intent` is recorded in the audit log but does not influence the
-/// decision; the OR-overrides are applied uniformly on the vauban-web
-/// side.
+/// `intent` selects the ORDER of the checks above (see the comment in
+/// the body) and nothing else, with one exception: `Observe` is
+/// decided by [`decide_observe`], which never tests ownership (the
+/// caller is by design someone else) and adds the protocol and
+/// liveness conditions of a live view. The OR-overrides are applied
+/// on the vauban-web side.
 ///
 /// Fail-closed: any unexpected DB error collapses to a denial
 /// (`AccessRuleRevoked`) rather than `Error`, so a misbehaving
@@ -733,7 +736,14 @@ async fn handle_verify_session_access(
         }
     };
 
-    type SessionRow = (Uuid, String, Uuid, String);
+    type SessionRow = (
+        Uuid,
+        String,
+        Uuid,
+        String,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    );
     let row: Option<SessionRow> = match proxy_sessions::table
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
         .inner_join(assets::table.on(assets::id.eq(proxy_sessions::asset_id)))
@@ -743,6 +753,8 @@ async fn handle_verify_session_access(
             proxy_sessions::status,
             assets::uuid,
             proxy_sessions::session_type,
+            proxy_sessions::connected_at,
+            proxy_sessions::expires_at,
         ))
         .first::<SessionRow>(conn)
         .await
@@ -755,7 +767,7 @@ async fn handle_verify_session_access(
         }
     };
 
-    let (owner_uuid, status, asset_uuid, session_type) = match row {
+    let (owner_uuid, status, asset_uuid, session_type, connected_at, expires_at) = match row {
         Some(r) => r,
         None => {
             info!(
@@ -768,6 +780,31 @@ async fn handle_verify_session_access(
     };
 
     let is_gone = status == "terminated" || status == "expired" || status == "disconnected";
+
+    // SECURITY: `Observe` is decided here, BEFORE any ownership test.
+    // The caller is by design not the owner, so the `NotOwner`
+    // short-circuits below must never run for it: they would either
+    // refuse every observation or, worse, let a later change skip the
+    // rule check for a non-owner. The decision is about the SESSION
+    // (protocol, liveness) and about its OWNER's access rule, never
+    // about the caller: the functional gate (`admin:view` and
+    // `sessions:observe`) is applied by vauban-web on top.
+    if matches!(intent, shared::messages::SessionAccessIntent::Observe) {
+        return decide_observe(
+            conn,
+            ObservedSession {
+                session_uuid,
+                owner_uuid,
+                asset_uuid,
+                session_type: &session_type,
+                status: &status,
+                is_gone,
+                connected_at,
+                expires_at,
+            },
+        )
+        .await;
+    }
 
     // SECURITY: ordering matters.
     //
@@ -856,6 +893,103 @@ async fn handle_verify_session_access(
             protocol = %session_type,
             ?intent,
             "VerifySessionAccess denied: access rule no longer applies"
+        );
+        return denied(SessionDenialReason::AccessRuleRevoked);
+    }
+
+    AccessResponse::SessionAccessChecked {
+        decision: SessionAccessDecision::Allowed,
+    }
+}
+
+/// Protocols whose live session can be watched. Everything else
+/// (IACS, MCP, SFTP, MySQL, PostgreSQL, any future type) is refused
+/// here, whatever the web tier shows or hides.
+pub(crate) const OBSERVABLE_SESSION_TYPES: [&str; 2] = ["ssh", "rdp"];
+
+/// What `decide_observe` needs to know about the session row.
+struct ObservedSession<'a> {
+    session_uuid: &'a str,
+    owner_uuid: Uuid,
+    asset_uuid: Uuid,
+    session_type: &'a str,
+    status: &'a str,
+    is_gone: bool,
+    connected_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Instance-level decision for [`SessionAccessIntent::Observe`].
+///
+/// Order, most structural first:
+///
+/// 1. the protocol is SSH or RDP, else `NotFound` (the session is not
+///    an observable object at all: no status is revealed for it);
+/// 2. a finished session, or one past `expires_at`, is `Gone`;
+/// 3. the session is `active` AND `connected_at` is set, else
+///    `NotFound` (a session still connecting has no screen yet);
+/// 4. the access rule of the OWNER still covers the asset and the
+///    protocol, else `AccessRuleRevoked`.
+///
+/// [`SessionAccessIntent::Observe`]: shared::messages::SessionAccessIntent::Observe
+async fn decide_observe(conn: &mut DbConnection, session: ObservedSession<'_>) -> AccessResponse {
+    use shared::messages::{SessionAccessDecision, SessionDenialReason};
+
+    let denied = |reason: SessionDenialReason| AccessResponse::SessionAccessChecked {
+        decision: SessionAccessDecision::Denied(reason),
+    };
+    let session_uuid = session.session_uuid;
+
+    if !OBSERVABLE_SESSION_TYPES.contains(&session.session_type) {
+        info!(
+            session_uuid,
+            protocol = %session.session_type,
+            "VerifySessionAccess(Observe) denied: protocol is not observable"
+        );
+        return denied(SessionDenialReason::NotFound);
+    }
+    if session.is_gone {
+        info!(
+            session_uuid,
+            status = %session.status,
+            "VerifySessionAccess(Observe) denied: session is gone"
+        );
+        return denied(SessionDenialReason::Gone);
+    }
+    if session
+        .expires_at
+        .is_some_and(|expires| expires <= chrono::Utc::now())
+    {
+        info!(
+            session_uuid,
+            "VerifySessionAccess(Observe) denied: session is past its expiry"
+        );
+        return denied(SessionDenialReason::Gone);
+    }
+    if session.status != "active" || session.connected_at.is_none() {
+        info!(
+            session_uuid,
+            status = %session.status,
+            "VerifySessionAccess(Observe) denied: session is not active and connected"
+        );
+        return denied(SessionDenialReason::NotFound);
+    }
+
+    let owner_uuid_str = session.owner_uuid.to_string();
+    let asset_uuid_str = session.asset_uuid.to_string();
+    let check =
+        handle_check_access_by_uuid(conn, &owner_uuid_str, &asset_uuid_str, session.session_type)
+            .await;
+    if !matches!(
+        check,
+        AccessResponse::AccessChecked(AccessCheckResult { allowed: true, .. })
+    ) {
+        info!(
+            session_uuid,
+            owner = %owner_uuid_str,
+            asset = %asset_uuid_str,
+            protocol = %session.session_type,
+            "VerifySessionAccess(Observe) denied: the owner's access rule no longer applies"
         );
         return denied(SessionDenialReason::AccessRuleRevoked);
     }
@@ -3941,7 +4075,10 @@ mod normalize_ipc_page_proptests {
 
 #[cfg(test)]
 mod tests {
-    use super::{handle_access_request, handle_issue_diagnostic_token, handle_issue_session_token};
+    use super::{
+        OBSERVABLE_SESSION_TYPES, handle_access_request, handle_issue_diagnostic_token,
+        handle_issue_session_token,
+    };
     use crate::db::DbPool;
     use crate::schema::{access_rules, asset_groups, users};
     use diesel::prelude::*;
@@ -7070,6 +7207,236 @@ mod tests {
                 requesting_user_uuid: user_uuid_str,
                 intent: SessionAccessIntent::Terminate,
             },
+        )
+        .await;
+        assert_session_decision(
+            resp,
+            SessionAccessDecision::Denied(SessionDenialReason::NotFound),
+        );
+    }
+
+    // ---------- Observe (live session monitoring) ----------
+
+    /// Make the session row look like a live, connected session, as
+    /// `activate_proxy_session` does in vauban-web.
+    async fn mark_session_connected(
+        pool: &DbPool,
+        session_uuid: &str,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        use crate::schema::proxy_sessions;
+        let mut conn = pool.get().await.unwrap();
+        let parsed = Uuid::parse_str(session_uuid).unwrap();
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(parsed)))
+            .set((
+                proxy_sessions::connected_at.eq(Some(chrono::Utc::now())),
+                proxy_sessions::expires_at.eq(expires_at),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    async fn observe(
+        pool: &DbPool,
+        session_uuid: &str,
+        requesting_user_uuid: &str,
+    ) -> AccessResponse {
+        handle_access_request(
+            pool,
+            AccessRequest::VerifySessionAccess {
+                session_uuid: session_uuid.to_string(),
+                requesting_user_uuid: requesting_user_uuid.to_string(),
+                intent: shared::messages::SessionAccessIntent::Observe,
+            },
+        )
+        .await
+    }
+
+    /// The observer is by design NOT the owner: `Observe` must reach
+    /// the rule check instead of stopping on `NotOwner`.
+    #[tokio::test]
+    async fn test_observe_allowed_for_non_owner_on_active_connected_session() {
+        use shared::messages::SessionAccessDecision;
+        let pool = test_pool().await;
+        for protocol in OBSERVABLE_SESSION_TYPES {
+            let fx = make_vsa_fixture(&pool, "obs_ok", vec![protocol]).await;
+            let session_uuid =
+                insert_test_session(&pool, fx.user_id, fx.asset_id, protocol, "active").await;
+            mark_session_connected(&pool, &session_uuid, None).await;
+            let operator = Uuid::new_v4().to_string();
+
+            let resp = observe(&pool, &session_uuid, &operator).await;
+
+            assert_session_decision(resp, SessionAccessDecision::Allowed);
+            cleanup_session(&pool, &session_uuid).await;
+            cleanup_vsa_fixture(&pool, &fx).await;
+        }
+    }
+
+    /// The same session, asked with an owner-bound intent by the same
+    /// stranger, is still `NotOwner`: `Observe` opened nothing else.
+    #[tokio::test]
+    async fn attack_observe_does_not_open_the_interactive_intents_to_a_non_owner() {
+        use shared::messages::{SessionAccessDecision, SessionAccessIntent, SessionDenialReason};
+        let pool = test_pool().await;
+        let fx = make_vsa_fixture(&pool, "obs_owner_only", vec!["ssh"]).await;
+        let session_uuid =
+            insert_test_session(&pool, fx.user_id, fx.asset_id, "ssh", "active").await;
+        mark_session_connected(&pool, &session_uuid, None).await;
+        let stranger = Uuid::new_v4().to_string();
+
+        for intent in [
+            SessionAccessIntent::OpenViewer,
+            SessionAccessIntent::ConsumeWs,
+            SessionAccessIntent::ReadMetadata,
+            SessionAccessIntent::Terminate,
+        ] {
+            let resp = handle_access_request(
+                &pool,
+                AccessRequest::VerifySessionAccess {
+                    session_uuid: session_uuid.clone(),
+                    requesting_user_uuid: stranger.clone(),
+                    intent,
+                },
+            )
+            .await;
+            assert_session_decision(
+                resp,
+                SessionAccessDecision::Denied(SessionDenialReason::NotOwner),
+            );
+        }
+        cleanup_session(&pool, &session_uuid).await;
+        cleanup_vsa_fixture(&pool, &fx).await;
+    }
+
+    /// Every protocol but SSH and RDP is refused as `NotFound`, even
+    /// with a valid rule and a live row.
+    #[tokio::test]
+    async fn test_observe_denied_for_every_other_protocol() {
+        use shared::messages::{SessionAccessDecision, SessionDenialReason};
+        let pool = test_pool().await;
+        // Every other type the `proxy_sessions` CHECK constraints admit
+        // without protocol-specific columns. `iacs_tunnel` takes the same
+        // branch: the decision reads `session_type` against the allow-list.
+        for protocol in ["mcp", "sftp", "mysql", "postgres"] {
+            assert!(!OBSERVABLE_SESSION_TYPES.contains(&protocol));
+            let fx = make_vsa_fixture(&pool, "obs_proto", vec!["ssh", "rdp"]).await;
+            let session_uuid =
+                insert_test_session(&pool, fx.user_id, fx.asset_id, protocol, "active").await;
+            mark_session_connected(&pool, &session_uuid, None).await;
+
+            let resp = observe(&pool, &session_uuid, &fx.user_uuid).await;
+
+            assert_session_decision(
+                resp,
+                SessionAccessDecision::Denied(SessionDenialReason::NotFound),
+            );
+            cleanup_session(&pool, &session_uuid).await;
+            cleanup_vsa_fixture(&pool, &fx).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_observe_denied_gone_for_finished_sessions() {
+        use shared::messages::{SessionAccessDecision, SessionDenialReason};
+        let pool = test_pool().await;
+        for status in ["terminated", "expired", "disconnected"] {
+            let fx = make_vsa_fixture(&pool, "obs_gone", vec!["ssh"]).await;
+            let session_uuid =
+                insert_test_session(&pool, fx.user_id, fx.asset_id, "ssh", status).await;
+            mark_session_connected(&pool, &session_uuid, None).await;
+
+            let resp = observe(&pool, &session_uuid, &Uuid::new_v4().to_string()).await;
+
+            assert_session_decision(
+                resp,
+                SessionAccessDecision::Denied(SessionDenialReason::Gone),
+            );
+            cleanup_session(&pool, &session_uuid).await;
+            cleanup_vsa_fixture(&pool, &fx).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_observe_denied_gone_past_expires_at() {
+        use shared::messages::{SessionAccessDecision, SessionDenialReason};
+        let pool = test_pool().await;
+        let fx = make_vsa_fixture(&pool, "obs_expired", vec!["rdp"]).await;
+        let session_uuid =
+            insert_test_session(&pool, fx.user_id, fx.asset_id, "rdp", "active").await;
+        mark_session_connected(
+            &pool,
+            &session_uuid,
+            Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
+        )
+        .await;
+
+        let resp = observe(&pool, &session_uuid, &Uuid::new_v4().to_string()).await;
+
+        assert_session_decision(
+            resp,
+            SessionAccessDecision::Denied(SessionDenialReason::Gone),
+        );
+        cleanup_session(&pool, &session_uuid).await;
+        cleanup_vsa_fixture(&pool, &fx).await;
+    }
+
+    /// A session that is not `active`, or `active` without
+    /// `connected_at`, has no screen to show yet.
+    #[tokio::test]
+    async fn test_observe_denied_until_active_and_connected() {
+        use shared::messages::{SessionAccessDecision, SessionDenialReason};
+        let pool = test_pool().await;
+        for (status, connected) in [("connecting", false), ("pending", false), ("active", false)] {
+            let fx = make_vsa_fixture(&pool, "obs_notyet", vec!["ssh"]).await;
+            let session_uuid =
+                insert_test_session(&pool, fx.user_id, fx.asset_id, "ssh", status).await;
+            if connected {
+                mark_session_connected(&pool, &session_uuid, None).await;
+            }
+
+            let resp = observe(&pool, &session_uuid, &Uuid::new_v4().to_string()).await;
+
+            assert_session_decision(
+                resp,
+                SessionAccessDecision::Denied(SessionDenialReason::NotFound),
+            );
+            cleanup_session(&pool, &session_uuid).await;
+            cleanup_vsa_fixture(&pool, &fx).await;
+        }
+    }
+
+    /// The rule that is checked is the OWNER's: once it is withdrawn,
+    /// nobody may start watching the session it authorized.
+    #[tokio::test]
+    async fn test_observe_denied_when_the_owner_rule_is_revoked() {
+        use shared::messages::{SessionAccessDecision, SessionDenialReason};
+        let pool = test_pool().await;
+        let fx = make_vsa_fixture(&pool, "obs_rule", vec!["ssh"]).await;
+        let session_uuid =
+            insert_test_session(&pool, fx.user_id, fx.asset_id, "ssh", "active").await;
+        mark_session_connected(&pool, &session_uuid, None).await;
+        deactivate_rule(&pool, &fx.rule_uuid).await;
+
+        let resp = observe(&pool, &session_uuid, &Uuid::new_v4().to_string()).await;
+
+        assert_session_decision(
+            resp,
+            SessionAccessDecision::Denied(SessionDenialReason::AccessRuleRevoked),
+        );
+        cleanup_session(&pool, &session_uuid).await;
+        cleanup_vsa_fixture(&pool, &fx).await;
+    }
+
+    #[tokio::test]
+    async fn test_observe_denied_not_found_for_unknown_session() {
+        use shared::messages::{SessionAccessDecision, SessionDenialReason};
+        let pool = test_pool().await;
+        let resp = observe(
+            &pool,
+            &Uuid::new_v4().to_string(),
+            &Uuid::new_v4().to_string(),
         )
         .await;
         assert_session_decision(

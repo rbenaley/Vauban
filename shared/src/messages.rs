@@ -2099,6 +2099,14 @@ pub enum SessionAccessIntent {
     /// Termination request (`POST /sessions/{uuid}/terminate`, web or
     /// API). Casbin OR-override: `sessions:write`.
     Terminate,
+    /// Passive live view of someone else's SSH or RDP session
+    /// (`/sessions/{uuid}/live`, `/ws/sessions/{uuid}/live`). The
+    /// only intent whose decision does not start from ownership:
+    /// vauban-access checks the protocol, that the session is
+    /// active and connected, and that the access rule of its OWNER
+    /// still holds. No Casbin OR-override: vauban-web requires
+    /// `admin:view` and `sessions:observe` on top. Appended at END.
+    Observe,
 }
 
 /// Reason a `VerifySessionAccess` request was denied. The vauban-web
@@ -3379,11 +3387,28 @@ pub enum AuditEventType {
     /// A SQL mandate was revoked. Details carry the mandate id and the
     /// reason.
     DbMandateRevoked,
+    // ---- appended for live session monitoring ----
+    /// An operator started watching a live SSH or RDP session. Sealed
+    /// BEFORE the first picture reaches the operator. Details carry the
+    /// observation id, the owner, the asset, the protocol and the
+    /// reason the operator gave. Never any screen content.
+    SessionObservationStarted,
+    /// The operator stopped watching, or the session ended. Details
+    /// carry the observation id, the duration and the cause code.
+    SessionObservationStopped,
+    /// A live view was refused before it started (quota, no owner
+    /// attached, owner not informed, audit unavailable, ...). Details
+    /// carry the cause code.
+    SessionObservationDenied,
+    /// A running live view was cut by the bastion: permission or
+    /// access rule withdrawn, login expired, revalidation unavailable.
+    /// Details carry the observation id, the duration and the cause.
+    SessionObservationRevoked,
 }
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 86;
+    pub const COUNT: usize = 90;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -3473,6 +3498,10 @@ impl AuditEventType {
         AuditEventType::SftpMandateRevoked,
         AuditEventType::DbMandateIssued,
         AuditEventType::DbMandateRevoked,
+        AuditEventType::SessionObservationStarted,
+        AuditEventType::SessionObservationStopped,
+        AuditEventType::SessionObservationDenied,
+        AuditEventType::SessionObservationRevoked,
     ];
 
     /// Coarse category, for log pivoting and the drift test. EXHAUSTIVE match
@@ -3500,7 +3529,11 @@ impl AuditEventType {
             | AuditEventType::SftpMandateIssued
             | AuditEventType::SftpMandateRevoked
             | AuditEventType::DbMandateIssued
-            | AuditEventType::DbMandateRevoked => "session",
+            | AuditEventType::DbMandateRevoked
+            | AuditEventType::SessionObservationStarted
+            | AuditEventType::SessionObservationStopped
+            | AuditEventType::SessionObservationDenied
+            | AuditEventType::SessionObservationRevoked => "session",
             AuditEventType::UserCreated
             | AuditEventType::UserUpdated
             | AuditEventType::UserDeleted
@@ -5824,7 +5857,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 86);
+        assert_eq!(AuditEventType::COUNT, 90);
     }
 
     #[test]

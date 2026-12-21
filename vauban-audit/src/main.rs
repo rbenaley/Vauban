@@ -1219,6 +1219,10 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
             | AuditEventType::SftpMandateRevoked
             | AuditEventType::DbMandateIssued
             | AuditEventType::DbMandateRevoked
+            | AuditEventType::SessionObservationStarted
+            | AuditEventType::SessionObservationStopped
+            | AuditEventType::SessionObservationDenied
+            | AuditEventType::SessionObservationRevoked
     )
 }
 
