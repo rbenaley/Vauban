@@ -32,6 +32,7 @@ pub mod db_journal;
 pub mod iacs_tunnel;
 pub mod ldap_aggregation;
 pub mod list_filters;
+pub mod live_observation;
 pub mod login_sessions;
 pub mod mail_templates;
 pub mod mailer;
