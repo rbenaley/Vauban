@@ -71,6 +71,17 @@ from the two HTML wrappers as well, or build a real read-only shadow
 never close on leave, mark the observer in the audit trail). This note
 does neither.
 
+**Update, 0.9.67.** The second option was built, as a separate
+surface: a live view with its own page, socket and permission
+(`sessions:observe`), announced to the owner, passive by construction
+and journaled
+([architecture](../technical/Vauban_Live_Session_Monitoring_Architecture_EN(1.0).md),
+[ADR 014](../adr/014-live-session-monitoring.md)). It ships switched
+off. The two HTML wrappers are unchanged: they still render for a
+supervisor, and their sockets still answer 404 for a non-owner
+(`attack_operator_on_the_owner_sockets_is_rejected`). Removing the
+supervise override from the wrappers remains open.
+
 ## 2. Superuser accounts on the accounts API
 
 ### 2.1 What was wrong

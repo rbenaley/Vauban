@@ -62,6 +62,10 @@ docs/                 # Technical architecture documentation
   asset through Vauban with a one-time mandate issued after a TOTP code; no asset
   credential leaves the bastion, and every request is journaled with a BLAKE3
   hash of the files transferred
+- **Live Session Monitoring** (off by default): an operator holding
+  `sessions:observe` watches a running SSH or RDP session read-only, after
+  stating a reason; the session owner sees a notice for as long as it lasts,
+  and every view is journaled before the first image is shown
 - **IACS Tunnel**: EWS-facing SSH local-forward proxy with protocol-aware Inspect
   Capture for industrial recordings
 - **MCP Proxy**: Agent tool-call proxy with a frozen allow-list, Mission Seal (a
@@ -117,9 +121,11 @@ Detailed technical architecture documents are available in [`docs/technical/`](d
 | [MCP Architecture](docs/technical/Vauban_MCP_Architecture_EN(1.0).md) | Fourth asset type: `vauban-proxy-mcp` L7 JSON-RPC PEP (POST `/mcp`), frozen allow-list, Mission Seal CheckStep, JSONL recording, supervisor-brokered upstream TCP |
 | [SFTP Architecture](docs/technical/Vauban_SFTP_Architecture_EN(1.1).md) | SFTP for native clients (FileZilla, WinSCP, OpenSSH): SSH listener in `vauban-proxy-ssh` limited to the `sftp` subsystem, one-time mandate issued after TOTP, `sftp` access-rule protocol, supervisor-brokered second hop, per-request journal with BLAKE3 content hashes |
 | [SQL Access Architecture](docs/technical/Vauban_DB_Architecture_EN(1.0).md) | SQL for native clients: SSH listener in `vauban-proxy-db` limited to `direct-tcpip`, mandate issued after TOTP, `mysql` and `postgres` access-rule protocols, three routes to the engine (direct TLS, SSH gateway with TLS, SSH gateway loopback), one protocol adapter per engine, per-connection statement journal with masking, stable codes and limits |
+| [Live Session Monitoring Architecture](docs/technical/Vauban_Live_Session_Monitoring_Architecture_EN(1.0).md) | Live view of SSH and RDP sessions (delivered switched off): announced to the session owner, passive by construction, fanned out inside `vauban-web`, `sessions:observe` permission, reason and four audit events, terminal state and RDP complete picture rebuilt on the server, fail-closed re-check |
 
 User guides are in [`docs/user/`](docs/user/): [SQL access](docs/user/Vauban_DB_User_Guide_EN.md),
-[SFTP](docs/user/Vauban_SFTP_User_Guide_EN.md), [MCP](docs/user/Vauban_MCP_User_Guide_EN.md)
+[SFTP](docs/user/Vauban_SFTP_User_Guide_EN.md), [MCP](docs/user/Vauban_MCP_User_Guide_EN.md),
+[live session monitoring](docs/user/Vauban_Live_Session_Monitoring_User_Guide_EN.md)
 and [capacity planning](docs/user/Vauban_Capacity_Planning_EN.md). Operator
 procedures are in [`docs/runbooks/`](docs/runbooks/).
 
