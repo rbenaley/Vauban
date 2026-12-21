@@ -175,6 +175,59 @@ fn session_token_replay_cache() -> &'static Mutex<ReplayCache> {
     SESSION_TOKEN_REPLAY_CACHE.get_or_init(|| Mutex::new(ReplayCache::new()))
 }
 
+/// MCP upstream connects allowed per visit and per minute. An MCP token
+/// is multi-use (the proxy re-brokers on it): this second barrier caps
+/// how often one visit makes the supervisor connect, whatever the proxy
+/// asks, so a compromised or broken proxy-mcp cannot occupy the broker.
+const MCP_CONNECTS_PER_MINUTE: usize = 10;
+
+/// Connect deadline for an MCP upstream (other services keep 10 s).
+const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a visit past its budget reads back.
+const MCP_CONNECT_BUDGET_REFUSAL: &str = "Too many upstream connects for this visit";
+
+/// Recent MCP connects per visit.
+#[derive(Default)]
+struct McpConnectBudget {
+    recent: HashMap<String, std::collections::VecDeque<Instant>>,
+}
+
+impl McpConnectBudget {
+    /// Count a connect for `session_id` at `now`; `false` past the cap.
+    fn admit(&mut self, session_id: &str, now: Instant) -> bool {
+        let window = Duration::from_secs(60);
+        self.recent.retain(|_, q| {
+            while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        let q = self.recent.entry(session_id.to_string()).or_default();
+        if q.len() >= MCP_CONNECTS_PER_MINUTE {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+}
+
+/// Connect deadline of a brokered target: 5 s for an MCP upstream, so a
+/// dead server holds the broker less; 10 s for the others.
+fn connect_timeout_for(target: Service) -> Duration {
+    if matches!(target, Service::ProxyMcp) {
+        MCP_CONNECT_TIMEOUT
+    } else {
+        Duration::from_secs(10)
+    }
+}
+
+static MCP_CONNECT_BUDGET: OnceLock<Mutex<McpConnectBudget>> = OnceLock::new();
+
+fn mcp_connect_budget() -> &'static Mutex<McpConnectBudget> {
+    MCP_CONNECT_BUDGET.get_or_init(|| Mutex::new(McpConnectBudget::default()))
+}
+
 /// Runtime state for a running child service.
 struct ChildState {
     pid: i32,
@@ -3573,6 +3626,27 @@ fn handle_tcp_connect_request(
         // Keep it: the file broker grants a recording lease on this
         // session to `target_key` and to nobody else. A session already
         // recorded for another service is refused here, before DNS.
+        // An MCP visit past its connect budget is refused first: a
+        // poisoned lock refuses too (fail closed).
+        if matches!(target_service, Service::ProxyMcp)
+            && !mcp_connect_budget()
+                .lock()
+                .map(|mut b| b.admit(&token.session_id, Instant::now()))
+                .unwrap_or(false)
+        {
+            warn!(
+                session_id = %session_id,
+                "MCP connect budget exhausted for this visit; deny"
+            );
+            let response = Message::TcpConnectResponse {
+                request_id,
+                session_id,
+                success: false,
+                error: Some(MCP_CONNECT_BUDGET_REFUSAL.to_string()),
+            };
+            let _ = requesting_channel.send(&response);
+            return;
+        }
         if !session_owner::record(&token.session_id, target_key) {
             warn!(
                 session_id = %session_id,
@@ -3667,7 +3741,7 @@ fn handle_tcp_connect_request(
 
     let connected = crate::tcp_resolve::connect_first_reachable(
         &candidates,
-        Duration::from_secs(10),
+        connect_timeout_for(target_service),
         |socket_addr| {
             if matches!(target_service, Service::ProxySsh)
                 && sftp_listener_refused(
@@ -6586,6 +6660,131 @@ mod tests {
             replies.push(reply);
         }
         replies
+    }
+
+    #[test]
+    fn mcp_connects_per_visit_are_capped_per_minute() {
+        let mut b = McpConnectBudget::default();
+        let t0 = Instant::now();
+        for _ in 0..MCP_CONNECTS_PER_MINUTE {
+            assert!(b.admit("visit-a", t0));
+        }
+        assert!(!b.admit("visit-a", t0), "the cap holds");
+        assert!(b.admit("visit-b", t0), "another visit has its own budget");
+        let later = t0 + Duration::from_secs(61);
+        assert!(b.admit("visit-a", later), "the window slides");
+        assert_eq!(b.recent.len(), 1, "expired visits are forgotten");
+        assert!(MCP_CONNECT_TIMEOUT < Duration::from_secs(10));
+        assert_eq!(
+            connect_timeout_for(Service::ProxyMcp),
+            Duration::from_secs(5)
+        );
+        for other in [Service::ProxySsh, Service::ProxyRdp, Service::ProxyDb] {
+            assert_eq!(connect_timeout_for(other), Duration::from_secs(10));
+        }
+    }
+
+    proptest::proptest! {
+        /// Any sequence of connect times: no 60 s window ever admits
+        /// more than the cap for one visit.
+        #[test]
+        fn mcp_connect_budget_never_exceeds_the_cap_in_any_window(
+            gaps in proptest::collection::vec(0u64..20_000, 1..200),
+        ) {
+            let mut b = McpConnectBudget::default();
+            let t0 = Instant::now();
+            let mut at = t0;
+            let mut admitted: Vec<Instant> = Vec::new();
+            for gap in gaps {
+                at += Duration::from_millis(gap);
+                if b.admit("v", at) {
+                    admitted.push(at);
+                }
+            }
+            for (i, start) in admitted.iter().enumerate() {
+                let within = admitted[i..]
+                    .iter()
+                    .take_while(|t| t.duration_since(*start) < Duration::from_secs(60))
+                    .count();
+                proptest::prop_assert!(within <= MCP_CONNECTS_PER_MINUTE);
+            }
+        }
+    }
+
+    /// Battle: 32 threads connect for one visit at once; exactly the
+    /// cap is admitted.
+    #[test]
+    fn battle_concurrent_mcp_connects_of_one_visit_admit_exactly_the_cap() {
+        let budget = std::sync::Arc::new(Mutex::new(McpConnectBudget::default()));
+        let now = Instant::now();
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..32)
+            .map(|_| {
+                let budget = std::sync::Arc::clone(&budget);
+                let admitted = std::sync::Arc::clone(&admitted);
+                std::thread::spawn(move || {
+                    if budget.lock().unwrap().admit("battle", now) {
+                        admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(
+            admitted.load(std::sync::atomic::Ordering::SeqCst),
+            MCP_CONNECTS_PER_MINUTE
+        );
+    }
+
+    /// Through the real broker: an MCP visit's token is multi-use, but
+    /// its eleventh connect in a minute is refused before any DNS, and
+    /// another visit is untouched.
+    #[test]
+    fn attack_one_mcp_visit_cannot_storm_the_broker() {
+        let refused = |replies: &[Message]| {
+            replies.iter().any(|r| {
+                matches!(
+                    r,
+                    Message::TcpConnectResponse { success: false, error: Some(e), .. }
+                        if e == "Too many upstream connects for this visit"
+                )
+            })
+        };
+        let sid = unowned_session();
+        let token = token_for(&sid, Service::ProxyMcp, "mcp");
+        for _ in 0..MCP_CONNECTS_PER_MINUTE {
+            let replies = present_token(&sid, Service::ProxyMcp, token.clone());
+            assert!(!refused(&replies), "{replies:?}");
+        }
+        let replies = present_token(&sid, Service::ProxyMcp, token);
+        assert!(refused(&replies), "{replies:?}");
+
+        let other = unowned_session();
+        let replies = present_token(
+            &other,
+            Service::ProxyMcp,
+            token_for(&other, Service::ProxyMcp, "mcp"),
+        );
+        assert!(!refused(&replies), "{replies:?}");
+    }
+
+    /// The budget is checked inside the token branch, before the
+    /// session owner is recorded and before any DNS or connect.
+    #[test]
+    fn mcp_connect_budget_is_checked_before_dns() {
+        let src = include_str!("main.rs");
+        let handler = src
+            .split("fn handle_tcp_connect_request(")
+            .nth(1)
+            .expect("handler");
+        let budget = handler.find("mcp_connect_budget()").expect("budget");
+        let owner = handler
+            .find("session_owner::record(&token.session_id, target_key)")
+            .expect("owner");
+        let connect = handler.find("connect_first_reachable(").expect("connect");
+        assert!(budget < owner && owner < connect);
     }
 
     fn token_for(session_id: &str, target: Service, protocol: &str) -> Vec<u8> {
