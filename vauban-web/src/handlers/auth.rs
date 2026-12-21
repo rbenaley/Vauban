@@ -1214,6 +1214,20 @@ pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> Response {
                 .await
                 .ok();
 
+            // Live views opened from this login session end with it,
+            // now rather than at their next re-validation.
+            if let Ok(login_session) = auth_sessions::table
+                .filter(auth_sessions::token_hash.eq(&token_hash))
+                .select(auth_sessions::uuid)
+                .first::<::uuid::Uuid>(&mut conn)
+                .await
+            {
+                state.live_observation.end_auth_session(
+                    login_session,
+                    crate::services::live_observation::EndCause::AuthExpired,
+                );
+            }
+
             // Delete session by token hash
             let deleted = diesel::delete(
                 auth_sessions::table.filter(auth_sessions::token_hash.eq(&token_hash)),

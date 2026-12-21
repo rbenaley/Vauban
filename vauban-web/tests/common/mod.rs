@@ -973,6 +973,12 @@ pub fn build_test_router(state: AppState) -> Router {
     // rejection on missing upgrade headers).
     let ws_admin_view_layer = axum::middleware::from_fn(handlers::websocket::ws_admin_view_guard);
 
+    // Outer gate of the live observation socket.
+    let ws_live_observe_layer = axum::middleware::from_fn_with_state(
+        state.clone(),
+        handlers::websocket::ws_live_observe_guard,
+    );
+
     // WebSocket routes with connection limit middleware
     let ws_routes = Router::new()
         .route("/ws/dashboard", get(handlers::websocket::dashboard_ws))
@@ -995,6 +1001,14 @@ pub fn build_test_router(state: AppState) -> Router {
         .route(
             "/ws/sessions/list",
             get(handlers::websocket::session_list_ws).layer(ws_admin_view_layer),
+        )
+        // Live observation: passive view of one SSH / RDP session. The
+        // guard checks the feature switch and the rights before the
+        // upgrade; the handler adds the single-use ticket and the
+        // session-access seam (`Observe`).
+        .route(
+            "/ws/sessions/{uuid}/live",
+            get(handlers::websocket::live_observation_ws).layer(ws_live_observe_layer),
         )
         .layer(ws_limit_layer);
 
@@ -1298,6 +1312,21 @@ pub fn build_test_router(state: AppState) -> Router {
         .route(
             "/sessions/{uuid}/terminate",
             post(handlers::web::terminate_session_web),
+        )
+        // Live view of a session in progress: reason form, then the
+        // viewer page with its single-use ticket. Both gates are
+        // re-checked inside the handlers.
+        .route(
+            "/sessions/{uuid}/live",
+            get(handlers::web::session_live_page).layer(axum::middleware::from_fn(
+                middleware::require_permission::require_sessions_observe,
+            )),
+        )
+        .route(
+            "/sessions/{uuid}/live/start",
+            post(handlers::web::session_live_start).layer(axum::middleware::from_fn(
+                middleware::require_permission::require_sessions_observe,
+            )),
         )
         // ----------------------------------------------------------------
         // Issue #27: USER zone -- `/assets` (list filtered by access

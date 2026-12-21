@@ -53,9 +53,10 @@
                     <h2 class="text-xl font-bold leading-7 text-gray-900 dark:text-white sm:truncate sm:text-2xl lg:text-3xl sm:tracking-tight">
                         Recording Playback
                     </h2>
-                    <p class="text-sm text-gray-500 dark:text-gray-400">
-                        {{ recording.username }} → {{ recording.asset_name }} ({{ recording.asset_hostname }})
-                    </p>
+                    {% let route_user = recording.username.as_str() %}
+                    {% let route_asset = recording.asset_name.as_str() %}
+                    {% let route_host = recording.asset_hostname.as_str() %}
+                    {% include "sessions/_session_route.html" %}
                 </div>
             </div>
         </div>

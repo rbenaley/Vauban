@@ -3337,6 +3337,7 @@ pub async fn active_sessions(
         sftp_enabled: state.config.ssh.sftp.enabled,
         sql_enabled: state.config.ssh.database.enabled,
         mcp_enabled: state.config.mcp.enabled,
+        can_observe: state.live_observation.enabled() && perms.admin_view && perms.sessions_observe,
         tz: browser_tz.0,
     };
 

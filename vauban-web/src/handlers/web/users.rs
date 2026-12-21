@@ -2966,6 +2966,12 @@ pub async fn admin_revoke_session(
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to revoke session: {}", e)))?;
 
+    // Live views opened from that login session are cut now.
+    state.live_observation.end_auth_session(
+        session_uuid,
+        crate::services::live_observation::EndCause::AuthExpired,
+    );
+
     let target_user_uuid_str = target_user_uuid.to_string();
 
     // Update the target user's "My sessions" page
