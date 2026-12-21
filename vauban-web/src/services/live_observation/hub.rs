@@ -1025,6 +1025,13 @@ impl LiveObservationHub {
         })
     }
 
+    /// Whether a socket currently owns the stream of `session`.
+    pub fn owner_attached(&self, session: Uuid) -> bool {
+        lock(&self.inner.sessions)
+            .get(&session)
+            .is_some_and(|entry| lock(&entry.state).owner.is_some())
+    }
+
     // ----- observers -------------------------------------------------------
 
     /// Count a new observer in the owner's notice. It receives nothing

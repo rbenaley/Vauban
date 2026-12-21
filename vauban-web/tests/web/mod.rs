@@ -103,6 +103,7 @@ pub mod jit_revocation_pins_test;
 pub mod jwt_cookie_renewal_test;
 pub mod list_filters_e2e_test;
 pub mod list_filters_proptest;
+pub mod live_observation_source_invariants_test;
 pub mod login_post_expiry_test;
 pub mod login_session_guard_proptest;
 pub mod login_session_self_revoke_e2e_test;

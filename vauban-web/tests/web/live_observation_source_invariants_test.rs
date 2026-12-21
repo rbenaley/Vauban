@@ -1,0 +1,285 @@
+//! Source invariants of the live observation that no runtime test can
+//! see from the server: what the pages do in the browser.
+//!
+//! - the operator's viewer sends one thing, a stop, takes its ticket
+//!   from the page and offers it as a subprotocol, never in a URL, and
+//!   never reconnects;
+//! - its terminal has no keyboard and its desktop no input listener;
+//! - both owner pages acknowledge the notice and show it inside the
+//!   element that goes fullscreen, in a region screen readers announce;
+//! - the socket task of the observer holds no proxy client.
+
+use std::path::PathBuf;
+
+fn read(relative: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The text of `source` from `start` up to `end`.
+fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    let from = source
+        .find(start)
+        .unwrap_or_else(|| panic!("missing `{start}`"));
+    let len = source[from..]
+        .find(end)
+        .unwrap_or_else(|| panic!("missing `{end}` after `{start}`"));
+    &source[from..from + len]
+}
+
+/// The three functions of the operator's viewer.
+fn viewer_js() -> String {
+    let js = read("static/js/vauban-components.js");
+    between(
+        &js,
+        "function vaubanLiveViewer(",
+        "function vaubanRdpViewer(",
+    )
+    .to_owned()
+}
+
+/// Lines of code, without the comments.
+fn code_lines(source: &str) -> Vec<&str> {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//") && !line.starts_with('*') && !line.starts_with("/*"))
+        .collect()
+}
+
+#[test]
+fn viewer_sends_nothing_but_a_stop() {
+    let viewer = viewer_js();
+    let sends: Vec<&str> = code_lines(&viewer)
+        .into_iter()
+        .filter(|line| line.contains(".send("))
+        .collect();
+    assert_eq!(
+        sends,
+        ["this.ws.send(JSON.stringify({ type: 'stop' }));"],
+        "the operator's viewer may send a stop and nothing else"
+    );
+}
+
+#[test]
+fn viewer_offers_the_ticket_as_a_subprotocol_and_never_in_a_url() {
+    let viewer = viewer_js();
+    let sockets: Vec<&str> = code_lines(&viewer)
+        .into_iter()
+        .filter(|line| line.contains("new WebSocket("))
+        .collect();
+    assert_eq!(
+        sockets,
+        [
+            "var ws = new WebSocket(url, [VAUBAN_LIVE.SUBPROTOCOL, VAUBAN_LIVE.TICKET_PREFIX + ticket]);"
+        ]
+    );
+    // The URL is built from the session alone.
+    let url_lines: Vec<&str> = code_lines(&viewer)
+        .into_iter()
+        .filter(|line| line.contains("var url =") && line.contains("/ws/"))
+        .collect();
+    assert_eq!(url_lines.len(), 1, "one place builds the socket URL");
+    assert!(!url_lines[0].contains("ticket"), "{}", url_lines[0]);
+    assert!(!url_lines[0].contains('?'), "{}", url_lines[0]);
+    for forbidden in [
+        "location.search",
+        "location.hash",
+        "localStorage",
+        "sessionStorage",
+        "document.cookie",
+    ] {
+        assert!(
+            !viewer.contains(forbidden),
+            "the viewer touches {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn viewer_never_reconnects() {
+    let viewer = viewer_js();
+    let code = code_lines(&viewer).join("\n");
+    assert_eq!(code.matches("new WebSocket(").count(), 1);
+    assert!(
+        !code.contains("reconnect"),
+        "the viewer has reconnection code"
+    );
+    // The owner pages do reconnect: the probe sees it there.
+    assert!(read("static/js/vauban-components.js").contains("reconnectAttempts"));
+}
+
+#[test]
+fn viewer_terminal_has_no_keyboard() {
+    let js = read("static/js/vauban-components.js");
+    let screen = between(
+        &js,
+        "function vaubanLiveSshScreen(",
+        "function vaubanLiveRdpScreen(",
+    );
+    let code = code_lines(screen).join("\n");
+    assert!(code.contains("disableStdin: true"));
+    for forbidden in [
+        "onData(",
+        "onKey(",
+        "onBinary(",
+        ".send(",
+        "attachCustomKeyEventHandler",
+    ] {
+        assert!(
+            !code.contains(forbidden),
+            "the passive terminal uses {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn viewer_desktop_listens_to_no_input() {
+    let js = read("static/js/vauban-components.js");
+    let screen = between(
+        &js,
+        "function vaubanLiveRdpScreen(",
+        "function vaubanRdpViewer(",
+    );
+    let code = code_lines(screen).join("\n");
+    for forbidden in [
+        "addEventListener('key",
+        "addEventListener('mouse",
+        "addEventListener('wheel",
+        "addEventListener('pointer",
+        "addEventListener('touch",
+        "addEventListener('paste",
+        "sendInput",
+        ".send(",
+        "set_video",
+        "capabilities",
+    ] {
+        assert!(
+            !code.contains(forbidden),
+            "the passive desktop uses {forbidden}"
+        );
+    }
+    // The owner's viewer does all of that: the probe sees it there.
+    let owner = &js[js.find("function vaubanRdpViewer(").unwrap()..];
+    assert!(owner.contains(".send("));
+}
+
+#[test]
+fn owner_pages_acknowledge_the_notice_once_shown() {
+    let js = read("static/js/vauban-components.js");
+    let notice = between(
+        &js,
+        "function vaubanObservationNotice(",
+        "function vaubanLiveViewer(",
+    );
+    assert!(notice.contains("type: 'observation_ack', generation: generation"));
+    // The acknowledgement follows the rendering of the banner.
+    let shown = notice
+        .find("$nextTick")
+        .expect("the ack waits for the render");
+    let acked = notice.find("observation_ack").expect("ack");
+    assert!(shown < acked);
+
+    // Both owner components take the mixin and route the notice to it.
+    let ssh = &js[js.find("Alpine.data('sshTerminal'").unwrap()..];
+    let rdp = between(
+        &js,
+        "function vaubanRdpViewer(",
+        "Alpine.data('sshTerminal'",
+    );
+    for (name, component) in [("sshTerminal", ssh), ("vaubanRdpViewer", rdp)] {
+        assert!(
+            component.contains("vaubanObservationNotice()"),
+            "{name}: mixin missing"
+        );
+        assert!(
+            component.contains("handleObservationNotice("),
+            "{name}: notice not handled"
+        );
+    }
+}
+
+#[test]
+fn owner_banner_stays_inside_the_fullscreen_element_and_is_announced() {
+    let banner = read("templates/sessions/_observation_banner.html");
+    assert!(banner.contains(r#"role="status""#));
+    assert!(banner.contains(r#"aria-live="polite""#));
+    // It must not take the pointer from the terminal or the desktop.
+    assert!(banner.contains("pointer-events-none"));
+    // It names nobody and gives no reason.
+    for forbidden in ["username", "reason", "operator_"] {
+        assert!(
+            !banner.contains(forbidden),
+            "the banner mentions {forbidden}"
+        );
+    }
+
+    let terminal = read("templates/sessions/terminal.html");
+    let container = &terminal[terminal.find(r#"id="terminal-container""#).unwrap()..];
+    let include = container
+        .find("_observation_banner.html")
+        .expect("terminal.html includes the banner");
+    let closing = container.find("</div>").unwrap();
+    assert!(
+        include < closing,
+        "the banner is outside #terminal-container"
+    );
+
+    let rdp = read("templates/sessions/rdp.html");
+    let wrap = &rdp[rdp.find("rdp-canvas-wrap").unwrap()..];
+    assert!(
+        wrap.find("_observation_banner.html").is_some(),
+        "rdp.html includes the banner inside .rdp-canvas-wrap"
+    );
+}
+
+#[test]
+fn viewer_page_carries_the_ticket_in_the_document_only() {
+    let page = read("templates/sessions/session_live.html");
+    assert!(page.contains("data-ticket="));
+    // No link, form action or script URL carries it.
+    for line in page.lines() {
+        let line = line.trim();
+        if line.contains("href=") || line.contains("action=") || line.contains("src=") {
+            assert!(!line.contains("ticket"), "a URL carries the ticket: {line}");
+        }
+    }
+    // The reason is asked by POST, with the CSRF token.
+    let form = between(&page, "<form", "</form>");
+    assert!(form.contains(r#"method="post""#) || form.contains(r#"method="POST""#));
+    assert!(form.contains("csrf_token"));
+    assert!(form.contains(r#"name="reason""#));
+
+    // The handler that renders it forbids caching.
+    let handler = read("src/handlers/web/live.rs");
+    assert!(handler.contains("no-store"));
+}
+
+#[test]
+fn observer_socket_task_holds_no_proxy_client() {
+    let source = read("src/handlers/websocket.rs");
+    let task = between(
+        &source,
+        "async fn handle_live_observation_socket(",
+        "#[cfg(test)]",
+    );
+    for forbidden in [
+        "ssh_proxy",
+        "rdp_proxy",
+        "subscribe_session",
+        "send_data(",
+        "send_input(",
+        ".resize(",
+        "set_video_mode",
+        "request_display_sync",
+        "close_session(",
+        "touch_login_session",
+    ] {
+        assert!(
+            !task.contains(forbidden),
+            "the observer task uses {forbidden}"
+        );
+    }
+    // The owner loops do: the probe sees it there.
+    assert!(source.contains("proxy_client.send_data("));
+}

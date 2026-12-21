@@ -1010,6 +1010,16 @@ pub fn build_test_router(state: AppState) -> Router {
             "/ws/sessions/{uuid}/live",
             get(handlers::websocket::live_observation_ws).layer(ws_live_observe_layer),
         )
+        // Interactive data plane, owner only. Inside the WS group as in
+        // production: the handlers need the connection-limit guard.
+        .route(
+            "/ws/terminal/{session_id}",
+            get(handlers::websocket::terminal_ws).layer(session_owner_guard.clone()),
+        )
+        .route(
+            "/ws/rdp/{session_id}",
+            get(handlers::websocket::rdp_ws).layer(session_owner_guard),
+        )
         .layer(ws_limit_layer);
 
     // ----------------------------------------------------------------
@@ -1706,16 +1716,6 @@ pub fn build_test_router(state: AppState) -> Router {
         .route(
             "/sessions/terminal/{session_id}/sftp-mandate",
             post(handlers::web::issue_sftp_mandate_from_terminal),
-        )
-        // Terminal WebSocket (owner-only guard)
-        .route(
-            "/ws/terminal/{session_id}",
-            get(handlers::websocket::terminal_ws).layer(session_owner_guard.clone()),
-        )
-        // RDP WebSocket (owner-only guard)
-        .route(
-            "/ws/rdp/{session_id}",
-            get(handlers::websocket::rdp_ws).layer(session_owner_guard),
         )
         // ----------------------------------------------------------------
         // IACS / EWS user-zone routes (palier 6). Mirrors production
