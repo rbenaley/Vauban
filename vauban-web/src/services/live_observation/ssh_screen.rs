@@ -172,6 +172,34 @@ impl Placeholders {
     }
 }
 
+/// Rewrite the one escape sequence the two parsers read differently.
+///
+/// `ESC k` opens a title string for the emulator (the screen and tmux
+/// convention): it then ignores everything up to a terminator. The
+/// bundled xterm.js gives `ESC k` no meaning and prints what follows.
+/// Left alone, a session that emits it would show its output to its
+/// owner and hide it from an operator who joins afterwards. `ESC \\`
+/// leaves both parsers on the ground state, as `ESC k` leaves xterm.js.
+///
+/// `after_escape` carries "the last character was ESC" across calls: a
+/// frame boundary may fall between the two.
+fn align_escapes<'a>(text: &'a str, after_escape: &mut bool) -> std::borrow::Cow<'a, str> {
+    let ends_with_escape = text.ends_with('\u{1b}');
+    let starts_title = *after_escape && text.starts_with('k');
+    if !starts_title && !text.contains("\u{1b}k") {
+        if !text.is_empty() {
+            *after_escape = ends_with_escape;
+        }
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        out.push(if *after_escape && c == 'k' { '\\' } else { c });
+        *after_escape = c == '\u{1b}';
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// The visible state of one SSH terminal, rebuilt from the proxy output.
 pub struct SshScreen {
     /// `None` once the emulator panicked: the screen is lost for good and
@@ -181,6 +209,8 @@ pub struct SshScreen {
     carry: Vec<u8>,
     /// Characters the emulator sees under another code point.
     placeholders: Placeholders,
+    /// The last character given to the emulator was ESC.
+    after_escape: bool,
 }
 
 impl SshScreen {
@@ -191,6 +221,17 @@ impl SshScreen {
             term: avt::Terminal::new(usize::from(cols), usize::from(rows)).ok(),
             carry: Vec::new(),
             placeholders: Placeholders::default(),
+            after_escape: false,
+        }
+    }
+
+    /// A screen that was never kept: no snapshot is served from it.
+    pub fn lost() -> Self {
+        Self {
+            term: None,
+            carry: Vec::new(),
+            placeholders: Placeholders::default(),
+            after_escape: false,
         }
     }
 
@@ -211,6 +252,7 @@ impl SshScreen {
     /// one. Invalid UTF-8 becomes U+FFFD, as in a browser terminal.
     pub fn feed(&mut self, bytes: &[u8]) {
         let placeholders = &mut self.placeholders;
+        let after_escape = &mut self.after_escape;
         let Some(term) = self.term.as_mut() else {
             return;
         };
@@ -222,17 +264,18 @@ impl SshScreen {
             loop {
                 match std::str::from_utf8(rest) {
                     Ok(text) => {
-                        term.feed(&*placeholders.adapt(text));
+                        term.feed(&*placeholders.adapt(&align_escapes(text, after_escape)));
                         break;
                     }
                     Err(error) => {
                         let (valid, after) = rest.split_at(error.valid_up_to());
                         if let Ok(text) = std::str::from_utf8(valid) {
-                            term.feed(&*placeholders.adapt(text));
+                            term.feed(&*placeholders.adapt(&align_escapes(text, after_escape)));
                         }
                         match error.error_len() {
                             Some(len) => {
                                 term.feed("\u{fffd}");
+                                *after_escape = false;
                                 rest = after.get(len..).unwrap_or_default();
                             }
                             None => {
@@ -692,6 +735,51 @@ mod tests {
         assert_eq!(term.cursor().row, 0);
         screen.feed(b"x");
         assert_eq!(screen.term.as_ref().unwrap().cursor().row, 1);
+    }
+
+    #[test]
+    fn attack_title_escape_does_not_hide_output_from_a_late_operator() {
+        // `ESC k` means nothing to the bundled xterm.js: the owner
+        // sees what follows. The emulator would take it for a title
+        // string and ignore the output up to the next terminator.
+        let mut owner = SshScreen::new(40, 4);
+        owner.feed(b"$ \x1bkrm -rf /srv/data\r\n");
+        assert_eq!(text_rows(&owner)[0], "$ rm -rf /srv/data");
+        // The snapshot leaves the operator's terminal on the ground
+        // state: later output is shown as well.
+        let snapshot = owner.snapshot().expect("screen available");
+        assert!(!snapshot.windows(2).any(|w| w == b"\x1bX" || w == b"\x1bk"));
+        assert_late_join(40, 4, b"$ \x1bkwhoami\r\n", b"root\r\n$ ");
+    }
+
+    #[test]
+    fn attack_title_escape_cut_by_a_frame_is_still_harmless() {
+        let mut owner = SshScreen::new(40, 4);
+        owner.feed(b"a\x1b");
+        owner.feed(b"kb");
+        // An invalid byte between the two ends the escape sequence:
+        // the `k` that follows is an ordinary letter and stays one.
+        owner.feed(b"\x1b\xffkc");
+        assert_eq!(text_rows(&owner)[0], "abkc");
+    }
+
+    #[test]
+    fn title_escape_rewrite_leaves_other_sequences_alone() {
+        let mut after = false;
+        assert!(matches!(
+            align_escapes("\u{1b}[1mk\u{1b}]0;k\u{7}", &mut after),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(!after);
+        assert_eq!(align_escapes("x\u{1b}", &mut after), "x\u{1b}");
+        assert!(after);
+        assert_eq!(align_escapes("", &mut after), "");
+        assert!(after, "an empty frame changes nothing");
+        assert_eq!(
+            align_escapes("kk\u{1b}\u{1b}k", &mut after),
+            "\\k\u{1b}\u{1b}\\"
+        );
+        assert!(!after);
     }
 
     #[test]
