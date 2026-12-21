@@ -19,9 +19,12 @@
 
 pub mod cause;
 pub mod hub;
+pub mod journal;
 pub mod pacer;
 pub mod reason;
+pub mod revalidate;
 pub mod ssh_screen;
+pub mod target;
 
 pub use cause::EndCause;
 pub use hub::{

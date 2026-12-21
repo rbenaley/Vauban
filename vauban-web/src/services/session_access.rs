@@ -176,6 +176,45 @@ pub async fn verify_api(
     decide(state, session_uuid, user, perms, intent).await
 }
 
+/// Re-check of a decision already granted, on a long-lived connection.
+///
+/// Same seam and same layered decision as [`verify`], with two
+/// differences that suit a periodic re-validation:
+///
+/// - the detailed outcome is returned, so the caller can tell a session
+///   that ended (`DeniedGone`) from a right that was withdrawn and from
+///   a decision service that cannot answer (`Unavailable`);
+/// - no `AccessDenied` event is written: nobody asked for anything. A
+///   session that simply ends would otherwise look like a refused
+///   attempt in the journal. The caller writes its own end-of-cycle
+///   event, with the cause.
+pub async fn recheck(
+    state: &AppState,
+    session_uuid: &str,
+    user: &AuthUser,
+    perms: &PermissionContext,
+    intent: SessionAccessIntent,
+) -> SessionAccessDetail {
+    match state
+        .access_client
+        .verify_session_access(session_uuid, &user.uuid, intent)
+        .await
+    {
+        Ok(decision) => apply_casbin_override(decision, perms, intent),
+        Err(e) => {
+            warn!(
+                session_uuid,
+                user = %user.username,
+                user_uuid = %user.uuid,
+                ?intent,
+                error = %e,
+                "session_access::recheck: IPC error, fail-closed",
+            );
+            SessionAccessDetail::Unavailable
+        }
+    }
+}
+
 /// Pure response-shaping for the web HTML / WebSocket surfaces:
 /// anti-enumeration collapse. `DeniedForbidden` (exists but not
 /// authorized) and `Unavailable` (fail-closed IPC error) are

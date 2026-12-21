@@ -314,6 +314,28 @@ pub async fn check_rbac(
     resource: &str,
     action: &str,
 ) -> bool {
+    check_rbac_strict(state, auth_user, resource, action)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(
+                resource, action, error = %e,
+                "Casbin IPC error while evaluating RBAC; denying by default"
+            );
+            false
+        })
+}
+
+/// [`check_rbac`] that tells "denied" from "could not ask".
+///
+/// For the few callers that re-check a right on a long-lived connection
+/// and must report an unreachable decision service as such, instead of
+/// as a refusal. Request handlers keep reading [`PermissionContext`].
+pub async fn check_rbac_strict(
+    state: &AppState,
+    auth_user: &AuthUser,
+    resource: &str,
+    action: &str,
+) -> crate::error::AppResult<bool> {
     let subject = if auth_user.is_superuser {
         "role:superuser"
     } else if auth_user.is_staff {
@@ -325,13 +347,6 @@ pub async fn check_rbac(
         .access_client
         .check_permission(subject, resource, action)
         .await
-        .unwrap_or_else(|e| {
-            tracing::error!(
-                subject, resource, action, error = %e,
-                "Casbin IPC error while evaluating RBAC; denying by default"
-            );
-            false
-        })
 }
 
 #[cfg(test)]

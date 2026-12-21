@@ -83,17 +83,51 @@ pub fn effective_idle_timeout_secs(config: &Config) -> u64 {
 /// database blip does not mass-disconnect every live session. The next
 /// re-validation tick re-checks. The handshake path remains fail-closed.
 pub async fn is_login_session_live(state: &AppState, session_uuid: Uuid) -> bool {
-    use crate::schema::auth_sessions;
+    match login_session_roles(state, session_uuid).await {
+        Ok(roles) => roles.is_some(),
+        Err(Unavailable) => {
+            tracing::warn!(
+                session_uuid = %session_uuid,
+                "Database unavailable for WS session re-validation; keeping socket open (fail-open)"
+            );
+            true
+        }
+    }
+}
+
+/// The database could not answer. Returned by the checks that must
+/// fail closed, so that "no" and "could not ask" stay distinct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unavailable;
+
+/// Role flags of the account behind a login session, as the database
+/// holds them now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginRoles {
+    pub is_superuser: bool,
+    pub is_staff: bool,
+}
+
+/// Three-state variant of [`is_login_session_live`], for callers that
+/// must fail closed.
+///
+/// - `Ok(Some(roles))`: the login session is live (same horizon as
+///   [`is_login_session_live`]) and its account is usable (active, not
+///   deleted); `roles` are
+///   the account's current flags, not those of the token.
+/// - `Ok(None)`: the session is gone, idle, too old, or its account was
+///   deactivated or deleted.
+/// - `Err(Unavailable)`: the database could not answer. The caller decides; live
+///   observation ends the view (`revalidation_unavailable`).
+pub async fn login_session_roles(
+    state: &AppState,
+    session_uuid: Uuid,
+) -> Result<Option<LoginRoles>, Unavailable> {
+    use crate::schema::{auth_sessions, users};
     use diesel::prelude::*;
     use diesel_async::RunQueryDsl;
 
-    let Ok(mut conn) = state.db_pool.get().await else {
-        tracing::warn!(
-            session_uuid = %session_uuid,
-            "Database unavailable for WS session re-validation; keeping socket open (fail-open)"
-        );
-        return true;
-    };
+    let mut conn = state.db_pool.get().await.map_err(|_| Unavailable)?;
 
     let now = chrono::Utc::now();
     let idle_cutoff =
@@ -101,16 +135,23 @@ pub async fn is_login_session_live(state: &AppState, session_uuid: Uuid) -> bool
     let max_duration_cutoff =
         now - chrono::Duration::seconds(state.config.security.session_max_duration_secs as i64);
 
-    let count: i64 = auth_sessions::table
+    let row: Option<(bool, bool)> = auth_sessions::table
+        .inner_join(users::table.on(users::id.eq(auth_sessions::user_id)))
         .filter(auth_sessions::uuid.eq(session_uuid))
         .filter(auth_sessions::created_at.gt(max_duration_cutoff))
         .filter(auth_sessions::last_activity.gt(idle_cutoff))
-        .count()
-        .get_result(&mut conn)
+        .filter(users::is_active.eq(true))
+        .filter(users::is_deleted.eq(false))
+        .select((users::is_superuser, users::is_staff))
+        .first(&mut conn)
         .await
-        .unwrap_or(0);
+        .optional()
+        .map_err(|_| Unavailable)?;
 
-    count > 0
+    Ok(row.map(|(is_superuser, is_staff)| LoginRoles {
+        is_superuser,
+        is_staff,
+    }))
 }
 
 /// Returns `true` while the PROXY session identified by `session_id` is

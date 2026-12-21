@@ -259,6 +259,7 @@ pub struct Admission {
     observation_id: Uuid,
     session: Uuid,
     operator: Uuid,
+    auth_session: Uuid,
     reason: String,
     reservation: Reservation,
 }
@@ -356,6 +357,7 @@ struct Slot {
     end: watch::Sender<Option<EndCause>>,
     phase: Phase,
     operator: Uuid,
+    auth_session: Uuid,
     queued_bytes: Arc<AtomicUsize>,
     _reservation: Reservation,
 }
@@ -904,6 +906,7 @@ impl LiveObservationHub {
             observation_id: ticket.observation_id,
             session: ticket.session,
             operator: ticket.operator,
+            auth_session: ticket.auth_session,
             reason: ticket.reason,
             reservation: ticket.reservation,
         })
@@ -1050,6 +1053,7 @@ impl LiveObservationHub {
                     end,
                     phase: Phase::Pending,
                     operator: admission.operator,
+                    auth_session: admission.auth_session,
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
                     _reservation: admission.reservation,
                 },
@@ -1081,6 +1085,30 @@ impl LiveObservationHub {
     /// End every observation run by `operator`: logged out, deactivated
     /// or stripped of a permission.
     pub fn end_operator(&self, operator: Uuid, cause: EndCause) {
+        // A ticket not redeemed yet must not outlive what ends here.
+        lock(&self.inner.tickets).retain(|_, ticket| ticket.operator != operator);
+        self.end_where(cause, |slot| slot.operator == operator);
+    }
+
+    /// End the observations `operator` opened from any login session
+    /// but `kept`: the others were revoked.
+    pub fn end_operator_except(&self, operator: Uuid, kept: Uuid, cause: EndCause) {
+        lock(&self.inner.tickets)
+            .retain(|_, ticket| ticket.operator != operator || ticket.auth_session == kept);
+        self.end_where(cause, |slot| {
+            slot.operator == operator && slot.auth_session != kept
+        });
+    }
+
+    /// End every observation opened from one login session: it was
+    /// closed or revoked. The operator's other login sessions keep
+    /// theirs.
+    pub fn end_auth_session(&self, auth_session: Uuid, cause: EndCause) {
+        lock(&self.inner.tickets).retain(|_, ticket| ticket.auth_session != auth_session);
+        self.end_where(cause, |slot| slot.auth_session == auth_session);
+    }
+
+    fn end_where(&self, cause: EndCause, matches: impl Fn(&Slot) -> bool) {
         let entries: Vec<Arc<Session>> = lock(&self.inner.sessions).values().cloned().collect();
         for entry in entries {
             {
@@ -1088,7 +1116,7 @@ impl LiveObservationHub {
                 let evictions: Vec<(u64, EndCause)> = st
                     .observers
                     .iter()
-                    .filter(|(_, slot)| slot.operator == operator)
+                    .filter(|(_, slot)| matches(slot))
                     .map(|(id, _)| (*id, cause))
                     .collect();
                 entry.evict(&mut st, evictions);

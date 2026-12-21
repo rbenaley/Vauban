@@ -1298,3 +1298,110 @@ async fn owner_loop_without_a_handle_is_never_woken() {
     let woken = tokio::time::timeout(Duration::from_millis(50), next_owner_event(&mut none)).await;
     assert!(woken.is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Cuts scoped to a login session
+// ---------------------------------------------------------------------------
+
+/// Ticket, redeem and join with a known login session.
+fn join_from(
+    hub: &LiveObservationHub,
+    session: Uuid,
+    operator: Uuid,
+    auth_session: Uuid,
+) -> ObserverHandle {
+    let ticket = hub
+        .issue_ticket(request(session, operator, auth_session))
+        .unwrap();
+    let admission = hub
+        .redeem_ticket(&ticket.token, session, operator, auth_session)
+        .unwrap();
+    hub.join(admission).unwrap()
+}
+
+fn ended_with(observer: &mut ObserverHandle) -> Option<EndCause> {
+    drain(observer).into_iter().find_map(|event| match event {
+        ObserverEvent::Ended(cause) => Some(cause),
+        _ => None,
+    })
+}
+
+#[test]
+fn gwt_closing_a_login_session_ends_only_its_observations() {
+    // Given one operator watching from two login sessions, and another
+    // operator watching the same session.
+    let hub = hub();
+    let session = Uuid::new_v4();
+    let _owner = hub.attach_owner(session, Protocol::Ssh).unwrap();
+    let operator = Uuid::new_v4();
+    let (closed, kept) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut from_closed = join_from(&hub, session, operator, closed);
+    let mut from_kept = join_from(&hub, session, operator, kept);
+    let mut other = join_from(&hub, session, Uuid::new_v4(), Uuid::new_v4());
+
+    // When the first login session is closed.
+    hub.end_auth_session(closed, EndCause::AuthExpired);
+
+    // Then only the observation opened from it ends.
+    assert_eq!(ended_with(&mut from_closed), Some(EndCause::AuthExpired));
+    assert_eq!(ended_with(&mut from_kept), None);
+    assert_eq!(ended_with(&mut other), None);
+    assert_eq!(hub.stats().observers, 2);
+}
+
+#[test]
+fn gwt_revoking_the_other_login_sessions_spares_the_kept_one() {
+    let hub = hub();
+    let session = Uuid::new_v4();
+    let _owner = hub.attach_owner(session, Protocol::Ssh).unwrap();
+    let operator = Uuid::new_v4();
+    let kept = Uuid::new_v4();
+    let mut from_kept = join_from(&hub, session, operator, kept);
+    let mut from_other = join_from(&hub, session, operator, Uuid::new_v4());
+    let mut someone_else = join_from(&hub, session, Uuid::new_v4(), Uuid::new_v4());
+
+    hub.end_operator_except(operator, kept, EndCause::AuthExpired);
+
+    assert_eq!(ended_with(&mut from_kept), None);
+    assert_eq!(ended_with(&mut from_other), Some(EndCause::AuthExpired));
+    assert_eq!(ended_with(&mut someone_else), None);
+}
+
+#[test]
+fn attack_ticket_of_a_closed_login_session_is_rejected() {
+    // A ticket issued just before the logout must not open a view after
+    // it: the cut burns what was not redeemed yet.
+    let hub = hub();
+    let session = Uuid::new_v4();
+    let _owner = hub.attach_owner(session, Protocol::Ssh).unwrap();
+    let (operator, auth) = (Uuid::new_v4(), Uuid::new_v4());
+    let ticket = hub.issue_ticket(request(session, operator, auth)).unwrap();
+
+    hub.end_auth_session(auth, EndCause::AuthExpired);
+
+    assert_eq!(
+        hub.redeem_ticket(&ticket.token, session, operator, auth)
+            .err(),
+        Some(EndCause::TicketInvalid)
+    );
+    let stats = hub.stats();
+    assert_eq!((stats.tickets, stats.reserved), (0, 0));
+}
+
+#[test]
+fn attack_ticket_of_a_revoked_operator_is_rejected() {
+    let hub = hub();
+    let session = Uuid::new_v4();
+    let _owner = hub.attach_owner(session, Protocol::Ssh).unwrap();
+    let (operator, auth) = (Uuid::new_v4(), Uuid::new_v4());
+    let ticket = hub.issue_ticket(request(session, operator, auth)).unwrap();
+
+    hub.end_operator(operator, EndCause::PermissionRevoked);
+
+    assert_eq!(
+        hub.redeem_ticket(&ticket.token, session, operator, auth)
+            .err(),
+        Some(EndCause::TicketInvalid)
+    );
+    assert_eq!(hub.stats().reserved, 0);
+}

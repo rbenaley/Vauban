@@ -115,6 +115,45 @@ impl EndCause {
         }
     }
 
+    /// The sentence shown to the operator: in the flash message of a
+    /// refused start, and in the `ended` frame the viewer displays.
+    pub const fn message(self) -> &'static str {
+        match self {
+            EndCause::OperatorStopped => "You stopped the live view.",
+            EndCause::OperatorDisconnected => "The connection to the live view was lost.",
+            EndCause::SessionEnded => "The session has ended.",
+            EndCause::OwnerDetached => "The session owner did not come back in time.",
+            EndCause::OwnerAbsent => {
+                "The session owner is not connected right now. Try again in a moment."
+            }
+            EndCause::OwnerClientUnsupported => {
+                "The session owner's page could not display the observation notice. They must reload it first."
+            }
+            EndCause::AuditUnavailable => {
+                "The audit journal is unavailable: the live view cannot be recorded, so it does not start."
+            }
+            EndCause::AuditRefused => {
+                "The audit journal refused the event: the live view does not start."
+            }
+            EndCause::SlowObserver => "Your connection is too slow to follow this session live.",
+            EndCause::SyncTimeout => "The current screen could not be obtained in time.",
+            EndCause::ScreenUnavailable => "The current screen of this session is not available.",
+            EndCause::MaxDuration => "The maximum duration of a live view was reached.",
+            EndCause::AuthExpired => "Your login session has expired.",
+            EndCause::PermissionRevoked => "You no longer hold the right to watch sessions.",
+            EndCause::AccessRevoked => "This session can no longer be watched.",
+            EndCause::RevalidationUnavailable => {
+                "Your right to watch could not be re-checked: the live view was closed."
+            }
+            EndCause::QuotaSession => "Too many operators are already watching this session.",
+            EndCause::QuotaOperator => "You are already watching the maximum number of sessions.",
+            EndCause::QuotaTotal => "Too many live views are open on this server.",
+            EndCause::MemoryLimit => "The server has no memory left for another live view.",
+            EndCause::TicketInvalid => "This live view request has expired. Start it again.",
+            EndCause::Disabled => "Live session monitoring is disabled.",
+        }
+    }
+
     /// Whether the right to watch was withdrawn, as opposed to the
     /// observation simply ending. Decides between the `Revoked` and the
     /// `Stopped` audit event.
@@ -154,6 +193,22 @@ impl std::fmt::Display for EndCause {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn every_cause_has_its_own_sentence_for_the_operator() {
+        let mut seen = std::collections::HashSet::new();
+        for cause in EndCause::ALL {
+            let message = cause.message();
+            assert!(message.len() > 10, "{cause:?}");
+            assert!(message.ends_with('.'), "{cause:?}");
+            // Shown as text and carried in JSON: plain ASCII, no markup.
+            assert!(
+                message.is_ascii() && !message.contains(['<', '>', '"', '\\']),
+                "{cause:?}"
+            );
+            assert!(seen.insert(message), "{cause:?} shares its sentence");
+        }
+    }
 
     #[test]
     fn cause_codes_are_unique_and_snake_case() {
