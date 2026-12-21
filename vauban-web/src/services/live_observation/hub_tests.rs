@@ -1252,3 +1252,49 @@ proptest! {
         prop_assert_eq!(stats.reserved, stats.tickets);
     }
 }
+
+// ---------------------------------------------------------------------------
+// What the owner's loop is asked to do
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gwt_owner_loop_is_told_to_announce_then_to_fetch_a_picture() {
+    // Given an RDP session in PNG mode, whose owner is attached.
+    let hub = hub();
+    let session = Uuid::new_v4();
+    let mut owner = hub.attach_owner(session, Protocol::Rdp).unwrap();
+
+    // When an operator starts watching.
+    let mut observer = join(&hub, session, Uuid::new_v4());
+    let event = tokio::time::timeout(Duration::from_secs(1), owner.next_event())
+        .await
+        .unwrap();
+
+    // Then the loop is first told to announce it to the owner's page.
+    let OwnerEvent::Notice(notice) = event else {
+        panic!("expected a notice, got {event:?}");
+    };
+    assert_eq!(notice.observer_count, 1);
+    assert_eq!(notice.generation, observer.required_generation());
+
+    // And, once the page acknowledged and the observer opened, to ask
+    // the proxy for a complete picture.
+    owner.ack(notice.generation);
+    observer.go_live().unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(1), owner.next_event())
+        .await
+        .unwrap();
+    assert!(
+        matches!(event, OwnerEvent::SyncRequested(id) if id > 0),
+        "expected a picture request, got {event:?}"
+    );
+}
+
+#[tokio::test]
+async fn owner_loop_without_a_handle_is_never_woken() {
+    // The feature is off: `attach_owner` gave nothing, and the arm of
+    // the socket loop built on it must stay inert.
+    let mut none: Option<OwnerHandle> = None;
+    let woken = tokio::time::timeout(Duration::from_millis(50), next_owner_event(&mut none)).await;
+    assert!(woken.is_err());
+}

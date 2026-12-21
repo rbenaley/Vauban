@@ -789,6 +789,9 @@ async fn build_state_from(app: &TestApp) -> vauban_web::AppState {
             ),
         ),
         pending_mfa: vauban_web::services::pending_mfa::PendingMfaStore::new(),
+        live_observation: vauban_web::services::live_observation::LiveObservationHub::new(
+            &app.config.live_observation,
+        ),
         client_acl: std::sync::Arc::new(shared::client_acl::ClientAcl::default()),
         login_timing_sacrifice_hash: std::sync::Arc::new(String::new()),
         host_identity_verifier: std::sync::Arc::clone(&app.app_state.host_identity_verifier),

@@ -1039,6 +1039,9 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         system_health_cache,
         iacs_recording_telemetry,
         pending_mfa: vauban_web::services::pending_mfa::PendingMfaStore::new(),
+        live_observation: vauban_web::services::live_observation::LiveObservationHub::new(
+            &config.live_observation,
+        ),
         client_acl,
         login_timing_sacrifice_hash,
         host_identity_verifier: Arc::new(

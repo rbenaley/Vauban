@@ -719,6 +719,9 @@ impl TestApp {
                     .with_sql_listener(config.ssh.database.enabled, proxy_db),
                 ),
             pending_mfa: vauban_web::services::pending_mfa::PendingMfaStore::new(),
+            live_observation: vauban_web::services::live_observation::LiveObservationHub::new(
+                &config.live_observation,
+            ),
             client_acl: std::sync::Arc::new(unwrap_ok!(shared::client_acl::ClientAcl::parse(
                 &config.security.allowed_client_networks
             ))),

@@ -36,6 +36,7 @@ use crate::middleware::auth::{AuthSessionId, AuthUser, WsAuthUser};
 use crate::models::session::SessionStatus;
 use crate::services::broadcast::WsChannel;
 use crate::services::connections::WsConnectionGuard;
+use crate::services::live_observation::{self, Protocol as ObservedProtocol};
 use crate::services::session_activity::ActivityThrottle;
 
 // ============================================================================
@@ -409,6 +410,11 @@ enum TerminalCommand {
     Resize { cols: u16, rows: u16 },
     /// Explicit data to send to terminal (alternative to raw text).
     Data { data: String },
+    /// The page displayed the observation notice of this generation.
+    /// A technical signal: it is not user activity and is never
+    /// forwarded to the PTY.
+    #[serde(rename = "observation_ack")]
+    ObservationAck { generation: u64 },
 }
 
 /// Ping interval to keep WebSocket connection alive.
@@ -2021,6 +2027,15 @@ async fn handle_terminal_socket(
     // Subscribe to SSH data for this specific session
     let mut data_rx = proxy_client.subscribe_session(&session_id).await;
 
+    // Live observation: this loop stays the only consumer of the proxy
+    // stream and hands the hub a copy of what it forwards. `None` while
+    // the feature is off.
+    let mut observation = ::uuid::Uuid::parse_str(&session_id).ok().and_then(|uuid| {
+        state
+            .live_observation
+            .attach_owner(uuid, ObservedProtocol::Ssh)
+    });
+
     // Activate session: transition connecting -> active, set connected_at and expires_at
     activate_proxy_session(&state, &session_id).await;
 
@@ -2040,57 +2055,64 @@ async fn handle_terminal_socket(
             msg = receiver.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        // Real client input (keystrokes / resize) -> keep the
-                        // login session alive. Throttled to <=1 DB write/min;
-                        // Ping/Pong/Close arms below deliberately do NOT count.
-                        if activity_throttle.should_fire(Instant::now()) {
-                            crate::services::session_activity::touch_login_session(&state, auth_session.0).await;
-                        }
-                        // Check if this is a control message (JSON with "type" field)
-                        if text.starts_with('{') {
-                            if let Ok(cmd) = serde_json::from_str::<TerminalCommand>(&text) {
-                                match cmd {
-                                    TerminalCommand::Resize { cols, rows } => {
-                                        debug!(
-                                            session_id = %session_id,
-                                            cols = cols,
-                                            rows = rows,
-                                            "Terminal resize requested"
-                                        );
-                                        if let Err(e) = proxy_client.resize(&session_id, cols, rows) {
-                                            warn!(session_id = %session_id, error = %e, "Failed to resize terminal");
-                                        }
-                                    }
-                                    TerminalCommand::Data { data } => {
-                                        // Explicit data command
-                                        if let Err(e) = proxy_client.send_data(&session_id, data.as_bytes()) {
-                                            error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
-                                            should_close = true;
-                                        }
-                                    }
-                                }
-                            } else {
-                                // Not a valid command JSON, treat as terminal input
-                                debug!(
-                                    session_id = %session_id,
-                                    len = text.len(),
-                                    "Received terminal input"
-                                );
-                                if let Err(e) = proxy_client.send_data(&session_id, text.as_bytes()) {
-                                    error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
-                                    should_close = true;
-                                }
+                        // Parse first: a control frame must be told apart
+                        // from input before anything is done with it.
+                        let command = if text.starts_with('{') {
+                            serde_json::from_str::<TerminalCommand>(&text).ok()
+                        } else {
+                            None
+                        };
+                        if let Some(TerminalCommand::ObservationAck { generation }) = command {
+                            // The page showed the observation notice. Not
+                            // user activity: the login session is not
+                            // refreshed, and nothing goes to the PTY.
+                            if let Some(owner) = &observation {
+                                owner.ack(generation);
                             }
                         } else {
-                            // Plain text input from terminal
-                            debug!(
-                                session_id = %session_id,
-                                len = text.len(),
-                                "Received terminal input"
-                            );
-                            if let Err(e) = proxy_client.send_data(&session_id, text.as_bytes()) {
-                                error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
-                                should_close = true;
+                            // Real client input (keystrokes / resize) -> keep the
+                            // login session alive. Throttled to <=1 DB write/min;
+                            // Ping/Pong/Close arms below deliberately do NOT count.
+                            if activity_throttle.should_fire(Instant::now()) {
+                                crate::services::session_activity::touch_login_session(&state, auth_session.0).await;
+                            }
+                            match command {
+                                Some(TerminalCommand::Resize { cols, rows }) => {
+                                    debug!(
+                                        session_id = %session_id,
+                                        cols = cols,
+                                        rows = rows,
+                                        "Terminal resize requested"
+                                    );
+                                    if let Err(e) = proxy_client.resize(&session_id, cols, rows) {
+                                        warn!(session_id = %session_id, error = %e, "Failed to resize terminal");
+                                    }
+                                    if let Some(owner) = &observation {
+                                        owner.ssh_resize(cols, rows);
+                                    }
+                                }
+                                Some(TerminalCommand::Data { data }) => {
+                                    // Explicit data command
+                                    if let Err(e) = proxy_client.send_data(&session_id, data.as_bytes()) {
+                                        error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
+                                        should_close = true;
+                                    }
+                                }
+                                // Handled above, before the activity refresh.
+                                Some(TerminalCommand::ObservationAck { .. }) => {}
+                                None => {
+                                    // Plain text, or JSON that is not a
+                                    // command: terminal input.
+                                    debug!(
+                                        session_id = %session_id,
+                                        len = text.len(),
+                                        "Received terminal input"
+                                    );
+                                    if let Err(e) = proxy_client.send_data(&session_id, text.as_bytes()) {
+                                        error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
+                                        should_close = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -2142,11 +2164,17 @@ async fn handle_terminal_socket(
                 match result {
                     Some(data) => {
                         // Send binary data to terminal
-                        if sender.send(Message::Binary(data.into())).await.is_err() {
+                        let data = axum::body::Bytes::from(data);
+                        if sender.send(Message::Binary(data.clone())).await.is_err() {
                             warn!(channel = %channel_label, session_id = %session_id,
                                   "Failed to send SSH output to WebSocket");
                             close_cause = "send_fail";
                             should_close = true;
+                        }
+                        // The owner first, then a copy for those who
+                        // watch. Never waits on them.
+                        if let Some(owner) = &observation {
+                            owner.publish_ssh_output(&data);
                         }
                     }
                     None => {
@@ -2163,6 +2191,20 @@ async fn handle_terminal_socket(
                         close_cause = "server_close";
                         should_close = true;
                     }
+                }
+            }
+
+            // Tell the owner's page how many operators are watching.
+            event = live_observation::next_owner_event(&mut observation) => {
+                // An SSH session never asks the proxy for a picture: its
+                // screen is rebuilt here, from the output stream.
+                if let live_observation::OwnerEvent::Notice(notice) = event
+                    && sender.send(Message::Text(notice.to_json().into())).await.is_err()
+                {
+                    warn!(channel = %channel_label, session_id = %session_id,
+                          "Failed to send the observation notice to WebSocket");
+                    close_cause = "send_fail";
+                    should_close = true;
                 }
             }
 
@@ -2221,6 +2263,14 @@ async fn handle_terminal_socket(
 
     info!(channel = %channel_label, user = %user.username,
           session_id = %session_id, cause = %close_cause, "WebSocket closed");
+
+    // The session itself is over: those who watch it are told at once.
+    // Any other cause only detaches this socket (handle dropped below).
+    if owner_close_ends_session(close_cause)
+        && let Some(owner) = &observation
+    {
+        owner.session_ended();
+    }
 
     // Unsubscribe from session data
     proxy_client.unsubscribe_session(&session_id).await;
@@ -2337,8 +2387,22 @@ async fn handle_terminal_socket(
         }
     }
 
+    // Detach from the observation hub last, once the session row says
+    // what became of the session: an observer that re-checks its right
+    // on the detachment reads the final state.
+    drop(observation);
+
     info!(channel = %channel_label, user = %user.username,
           session_id = %session_id, "WebSocket disconnected");
+}
+
+/// Whether the cause that closed an owner socket also ended the session
+/// (as opposed to the socket merely going away).
+fn owner_close_ends_session(close_cause: &str) -> bool {
+    matches!(
+        close_cause,
+        "close" | "server_close" | "auth_expired" | "access_revoked"
+    )
 }
 
 /// Terminal resize message from client.
@@ -2401,6 +2465,12 @@ enum RdpCommand {
         /// older frontends still decode.
         #[serde(default)]
         avc444: bool,
+    },
+    /// The page displayed the observation notice of this generation.
+    /// A technical signal: it is not user activity and is never
+    /// forwarded to the RDP proxy.
+    ObservationAck {
+        generation: u64,
     },
 }
 
@@ -2475,6 +2545,21 @@ async fn handle_rdp_socket(
 
     let mut display_rx = proxy_client.subscribe_session(&session_id).await;
 
+    // Live observation: see handle_terminal_socket. `None` while the
+    // feature is off.
+    let mut observation = ::uuid::Uuid::parse_str(&session_id).ok().and_then(|uuid| {
+        state
+            .live_observation
+            .attach_owner(uuid, ObservedProtocol::Rdp)
+    });
+    // Complete pictures asked for operators who start watching: this
+    // loop is the only one that talks to the proxy, and it spaces them.
+    let mut sync_pacer = live_observation::pacer::SyncPacer::new(Duration::from_millis(
+        state.config.live_observation.keyframe_cooldown_ms,
+    ));
+    let mut sync_wanted: Option<u64> = None;
+    let mut sync_at: Option<tokio::time::Instant> = None;
+
     // Activate session: transition connecting -> active, set connected_at and expires_at
     activate_proxy_session(&state, &session_id).await;
 
@@ -2484,7 +2569,7 @@ async fn handle_rdp_socket(
     let mut reval_interval = interval(Duration::from_secs(REVALIDATE_INTERVAL_SECS));
     reval_interval.tick().await;
     let mut should_close = false;
-    let mut _video_mode = false;
+    let mut video_mode = false;
 
     loop {
         tokio::select! {
@@ -2503,7 +2588,7 @@ async fn handle_rdp_socket(
                                             == shared::messages::RdpVideoEncoding::Avc444;
                                     debug!(session_id = %session_id, ?video_codecs, supports_h264, use_avc444, "RDP capabilities received");
                                     if supports_h264 {
-                                        _video_mode = true;
+                                        video_mode = true;
                                         let pc = proxy_client.clone();
                                         let sid = session_id.clone();
                                         if let Err(e) = tokio::task::spawn_blocking(move || {
@@ -2513,7 +2598,7 @@ async fn handle_rdp_socket(
                                             pc.set_video_mode(&sid, true)
                                         }).await.unwrap_or_else(|e| Err(crate::error::AppError::Ipc(e.to_string()))) {
                                             warn!(session_id = %session_id, error = %e, "Failed to enable video mode");
-                                            _video_mode = false;
+                                            video_mode = false;
                                         }
                                         let confirm = if use_avc444 {
                                             r#"{"type":"mode","video":true,"avc444":true}"#
@@ -2521,6 +2606,20 @@ async fn handle_rdp_socket(
                                             r#"{"type":"mode","video":true}"#
                                         };
                                         let _ = sender.send(Message::Text(confirm.to_string().into())).await;
+                                    }
+                                    // Those who watch decode what the owner's
+                                    // page negotiated, never the reverse.
+                                    if let Some(owner) = &observation {
+                                        owner.rdp_mode(video_mode, video_mode && use_avc444);
+                                    }
+                                }
+                                RdpCommand::ObservationAck { generation } => {
+                                    // The page showed the observation notice.
+                                    // Not user activity: the login session is
+                                    // not refreshed, and nothing goes to the
+                                    // RDP proxy.
+                                    if let Some(owner) = &observation {
+                                        owner.ack(generation);
                                     }
                                 }
                                 RdpCommand::Resize { width, height } => {
@@ -2577,6 +2676,7 @@ async fn handle_rdp_socket(
                                         }
                                         RdpCommand::Resize { .. }
                                         | RdpCommand::Capabilities { .. }
+                                        | RdpCommand::ObservationAck { .. }
                                         | RdpCommand::ReleaseKeys => unreachable!(),
                                     };
                                     let pc = proxy_client.clone();
@@ -2634,9 +2734,13 @@ async fn handle_rdp_socket(
                             ws_bytes = buf.len(),
                             "Sending RDP display update via WebSocket"
                         );
-                        if sender.send(Message::Binary(buf.into())).await.is_err() {
+                        let buf = axum::body::Bytes::from(buf);
+                        if sender.send(Message::Binary(buf.clone())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send RDP display to WebSocket");
                             should_close = true;
+                        }
+                        if let Some(owner) = &observation {
+                            owner.publish_rdp_region(&buf);
                         }
                     }
                     Some(crate::ipc::proxy_rdp::RdpSessionEvent::DesktopResize { width, height }) => {
@@ -2645,6 +2749,9 @@ async fn handle_rdp_socket(
                         if sender.send(Message::Text(json.into())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send desktop resize to WebSocket");
                             should_close = true;
+                        }
+                        if let Some(owner) = &observation {
+                            owner.rdp_desktop_resize(width, height);
                         }
                     }
                     Some(crate::ipc::proxy_rdp::RdpSessionEvent::VideoFrame { timestamp_us, is_keyframe, width, height, data }) => {
@@ -2663,9 +2770,13 @@ async fn handle_rdp_socket(
                             ws_bytes = buf.len(),
                             "Sending H.264 video frame via WebSocket"
                         );
-                        if sender.send(Message::Binary(buf.into())).await.is_err() {
+                        let buf = axum::body::Bytes::from(buf);
+                        if sender.send(Message::Binary(buf.clone())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send video frame to WebSocket");
                             should_close = true;
+                        }
+                        if let Some(owner) = &observation {
+                            owner.publish_rdp_video(is_keyframe, width, height, &buf);
                         }
                     }
                     Some(crate::ipc::proxy_rdp::RdpSessionEvent::VideoAuxFrame { timestamp_us, is_keyframe, data }) => {
@@ -2677,9 +2788,27 @@ async fn handle_rdp_socket(
                         buf.push(if is_keyframe { 0x01 } else { 0x00 });
                         buf.extend_from_slice(&timestamp_ms.to_le_bytes());
                         buf.extend_from_slice(&data);
-                        if sender.send(Message::Binary(buf.into())).await.is_err() {
+                        let buf = axum::body::Bytes::from(buf);
+                        if sender.send(Message::Binary(buf.clone())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send auxiliary video frame to WebSocket");
                             should_close = true;
+                        }
+                        if let Some(owner) = &observation {
+                            owner.publish_rdp_aux(&buf);
+                        }
+                    }
+                    Some(crate::ipc::proxy_rdp::RdpSessionEvent::SnapshotTile { sync_id, x, y, width, height, png_data, last }) => {
+                        // A complete picture asked for an operator who
+                        // starts watching. For the hub only: the owner's
+                        // page already has this content and gets nothing.
+                        if let Some(owner) = &observation {
+                            let mut buf = Vec::with_capacity(8 + png_data.len());
+                            buf.extend_from_slice(&x.to_le_bytes());
+                            buf.extend_from_slice(&y.to_le_bytes());
+                            buf.extend_from_slice(&width.to_le_bytes());
+                            buf.extend_from_slice(&height.to_le_bytes());
+                            buf.extend_from_slice(&png_data);
+                            owner.publish_rdp_tile(sync_id, last, &buf);
                         }
                     }
                     None => {
@@ -2697,6 +2826,32 @@ async fn handle_rdp_socket(
                         should_close = true;
                     }
                 }
+            }
+
+            event = live_observation::next_owner_event(&mut observation) => {
+                match event {
+                    // Tell the owner's page how many operators are watching.
+                    live_observation::OwnerEvent::Notice(notice) => {
+                        if sender.send(Message::Text(notice.to_json().into())).await.is_err() {
+                            warn!(channel = %channel_label, session_id = %session_id,
+                                  "Failed to send the observation notice to WebSocket");
+                            close_cause = "send_fail";
+                            should_close = true;
+                        }
+                    }
+                    // An operator who starts watching needs a complete
+                    // picture: asked from the proxy below, cooldown allowing.
+                    live_observation::OwnerEvent::SyncRequested(sync_id) => {
+                        sync_wanted = Some(sync_id);
+                    }
+                }
+            }
+
+            // The cooldown of a deferred complete picture ended.
+            () = tokio::time::sleep_until(
+                sync_at.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
+            ), if sync_at.is_some() => {
+                sync_at = None;
             }
 
             _ = ping_interval.tick() => {
@@ -2754,6 +2909,30 @@ async fn handle_rdp_socket(
             }
         }
 
+        // Ask the proxy for the complete picture that is wanted, unless
+        // its cooldown runs: a burst of arrivals costs one picture.
+        if sync_at.is_none()
+            && let Some(sync_id) = sync_wanted
+        {
+            match sync_pacer.poll(Instant::now()) {
+                live_observation::pacer::Pace::SendNow => {
+                    sync_wanted = None;
+                    let pc = proxy_client.clone();
+                    let sid = session_id.clone();
+                    if let Err(e) =
+                        tokio::task::spawn_blocking(move || pc.request_display_sync(&sid, sync_id))
+                            .await
+                            .unwrap_or_else(|e| Err(crate::error::AppError::Ipc(e.to_string())))
+                    {
+                        warn!(session_id = %session_id, error = %e, "Failed to request a display synchronisation");
+                    }
+                }
+                live_observation::pacer::Pace::WaitUntil(at) => {
+                    sync_at = Some(tokio::time::Instant::from_std(at));
+                }
+            }
+        }
+
         if should_close {
             break;
         }
@@ -2761,6 +2940,13 @@ async fn handle_rdp_socket(
 
     info!(channel = %channel_label, user = %user.username,
           session_id = %session_id, cause = %close_cause, "WebSocket closed");
+
+    // See handle_terminal_socket.
+    if owner_close_ends_session(close_cause)
+        && let Some(owner) = &observation
+    {
+        owner.session_ended();
+    }
 
     proxy_client.unsubscribe_session(&session_id).await;
 
@@ -2870,6 +3056,9 @@ async fn handle_rdp_socket(
             }
         }
     }
+
+    // See handle_terminal_socket: detach last.
+    drop(observation);
 
     info!(channel = %channel_label, user = %user.username,
           session_id = %session_id, "WebSocket disconnected");
@@ -2991,6 +3180,115 @@ async fn handle_mcp_tunnel_socket(socket: WebSocket, tunnel: McpTunnelCtx, chann
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== Observation notice acknowledgement ====================
+
+    #[test]
+    fn terminal_command_observation_ack_is_recognised() {
+        let cmd: TerminalCommand = unwrap_ok!(serde_json::from_str(
+            r#"{"type":"observation_ack","generation":7}"#
+        ));
+        assert!(matches!(
+            cmd,
+            TerminalCommand::ObservationAck { generation: 7 }
+        ));
+    }
+
+    #[test]
+    fn forged_terminal_observation_ack_is_not_a_command() {
+        // A malformed acknowledgement is not a command: like any other
+        // unknown JSON, it stays terminal input and never reaches the hub.
+        for forged in [
+            r#"{"type":"observation_ack"}"#,
+            r#"{"type":"observation_ack","generation":-1}"#,
+            r#"{"type":"observation_ack","generation":"7"}"#,
+            r#"{"type":"observation_ack","generation":18446744073709551616}"#,
+            r#"{"type":"ObservationAck","generation":7}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<TerminalCommand>(forged).is_err(),
+                "{forged} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn rdp_command_observation_ack_is_recognised() {
+        let cmd: RdpCommand = unwrap_ok!(serde_json::from_str(
+            r#"{"type":"observation_ack","generation":3}"#
+        ));
+        assert!(matches!(cmd, RdpCommand::ObservationAck { generation: 3 }));
+    }
+
+    /// Body of a function of this file, from its signature to the next
+    /// top-level item.
+    fn function_body(name: &str) -> &'static str {
+        let source = include_str!("websocket.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or("");
+        let start = unwrap_some!(production.find(&format!("async fn {name}(")));
+        let rest = &production[start..];
+        let end = rest.find("\n}\n").map_or(rest.len(), |i| i + 3);
+        &rest[..end]
+    }
+
+    #[test]
+    fn terminal_observation_ack_never_reaches_the_pty_nor_refreshes_the_login() {
+        // Structural contract: the acknowledgement is handled before
+        // the activity refresh and before any write to the SSH proxy,
+        // whether or not the feature is enabled.
+        let body = function_body("handle_terminal_socket");
+        let text_arm = unwrap_some!(body.find("Some(Ok(Message::Text(text))) =>"));
+        let binary_arm = unwrap_some!(body.find("Some(Ok(Message::Binary(data))) =>"));
+        let arm = &body[text_arm..binary_arm];
+        let ack = unwrap_some!(arm.find("TerminalCommand::ObservationAck { generation }"));
+        let touch = unwrap_some!(arm.find("touch_login_session"));
+        let send = unwrap_some!(arm.find("proxy_client.send_data"));
+        assert!(ack < touch, "the ack must be told apart before the refresh");
+        assert!(
+            ack < send,
+            "the ack must be told apart before the PTY write"
+        );
+        let ack_end = unwrap_some!(arm[ack..].find("} else {"));
+        let ack_branch = &arm[ack..ack + ack_end];
+        assert!(ack_branch.contains("owner.ack(generation)"));
+        assert!(!ack_branch.contains("send_data"));
+        assert!(!ack_branch.contains("touch_login_session"));
+    }
+
+    #[test]
+    fn rdp_observation_ack_never_reaches_the_proxy() {
+        let body = function_body("handle_rdp_socket");
+        let ack = unwrap_some!(body.find("RdpCommand::ObservationAck { generation } =>"));
+        let next_arm = unwrap_some!(body[ack..].find("RdpCommand::Resize { width, height } =>"));
+        let branch = &body[ack..ack + next_arm];
+        assert!(branch.contains("owner.ack(generation)"));
+        assert!(!branch.contains("proxy_client"));
+        assert!(!branch.contains("pc."));
+        assert!(!branch.contains("touch_login_session"));
+    }
+
+    #[test]
+    fn snapshot_tiles_are_never_sent_to_the_owner() {
+        let body = function_body("handle_rdp_socket");
+        let tile = unwrap_some!(body.find("RdpSessionEvent::SnapshotTile {"));
+        let branch_end = unwrap_some!(body[tile..].find("None =>"));
+        let branch = &body[tile..tile + branch_end];
+        assert!(branch.contains("publish_rdp_tile"));
+        assert!(!branch.contains("sender.send"));
+    }
+
+    #[test]
+    fn owner_close_cause_tells_a_session_end_from_a_lost_socket() {
+        for ended in ["close", "server_close", "auth_expired", "access_revoked"] {
+            assert!(owner_close_ends_session(ended), "{ended}");
+        }
+        for lost in ["error", "stream_end", "send_fail", "ping_fail", ""] {
+            assert!(!owner_close_ends_session(lost), "{lost}");
+        }
+    }
 
     // ==================== WsChannel Tests ====================
 

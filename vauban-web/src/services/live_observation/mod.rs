@@ -25,6 +25,6 @@ pub mod ssh_screen;
 
 pub use cause::EndCause;
 pub use hub::{
-    Admission, IssuedTicket, LiveObservationHub, ObserverEvent, ObserverHandle, OwnerHandle,
-    OwnerNotice, Protocol, TicketRequest,
+    Admission, IssuedTicket, LiveObservationHub, ObserverEvent, ObserverHandle, OwnerEvent,
+    OwnerHandle, OwnerNotice, Protocol, TicketRequest, next_owner_event,
 };

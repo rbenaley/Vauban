@@ -1102,6 +1102,16 @@ impl LiveObservationHub {
 // Owner handle
 // ---------------------------------------------------------------------------
 
+/// What the hub asks of the owner's socket loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerEvent {
+    /// Send this notice to the owner's page.
+    Notice(OwnerNotice),
+    /// RDP: ask the proxy for a complete picture, with this identifier.
+    /// SSH sessions never get one: the screen is rebuilt in `vauban-web`.
+    SyncRequested(u64),
+}
+
 /// The owner's socket loop's view of the hub.
 ///
 /// Every method is synchronous and never waits on an observer. Dropping
@@ -1115,21 +1125,22 @@ pub struct OwnerHandle {
 }
 
 impl OwnerHandle {
-    /// Wait for the next notice to send to the owner's page.
-    pub async fn notice_changed(&mut self) -> OwnerNotice {
-        if self.notice_rx.changed().await.is_err() {
-            std::future::pending::<()>().await;
+    /// Wait for the next thing the owner's loop must do.
+    pub async fn next_event(&mut self) -> OwnerEvent {
+        tokio::select! {
+            changed = self.notice_rx.changed() => {
+                if changed.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                OwnerEvent::Notice(*self.notice_rx.borrow_and_update())
+            }
+            changed = self.sync_rx.changed() => {
+                if changed.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                OwnerEvent::SyncRequested(*self.sync_rx.borrow_and_update())
+            }
         }
-        *self.notice_rx.borrow_and_update()
-    }
-
-    /// Wait for the next request of a complete picture (RDP). Returns
-    /// its identifier, to pass to the proxy.
-    pub async fn sync_requested(&mut self) -> u64 {
-        if self.sync_rx.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-        *self.sync_rx.borrow_and_update()
     }
 
     /// Run `f` on the state if this handle still owns the session.
@@ -1286,6 +1297,15 @@ impl OwnerHandle {
     /// Without effect from a socket that no longer owns the session.
     pub fn session_ended(&self) {
         self.with_state(|session, _, st| session.end(st, EndCause::SessionEnded));
+    }
+}
+
+/// Next event for the owner's loop. Never resolves without a handle, so
+/// a `select!` arm built on it is inert while the feature is off.
+pub async fn next_owner_event(handle: &mut Option<OwnerHandle>) -> OwnerEvent {
+    match handle {
+        Some(handle) => handle.next_event().await,
+        None => std::future::pending().await,
     }
 }
 
