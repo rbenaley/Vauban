@@ -7667,13 +7667,12 @@ mod tests {
     }
 
     #[test]
-    fn test_db_audit_events_are_appended_last() {
+    fn test_db_audit_events_keep_their_indices() {
+        // Appended last when they were added; later variants follow
+        // them and never move them.
         assert_eq!(serialize(&AuditEventType::DbMandateIssued), vec![84]);
         assert_eq!(serialize(&AuditEventType::DbMandateRevoked), vec![85]);
-        assert_eq!(
-            AuditEventType::ALL.last(),
-            Some(&AuditEventType::DbMandateRevoked)
-        );
+        assert_eq!(AuditEventType::ALL[85], AuditEventType::DbMandateRevoked);
         assert_eq!(AuditEventType::DbMandateIssued.category(), "session");
         assert_eq!(AuditEventType::DbMandateRevoked.category(), "session");
     }
