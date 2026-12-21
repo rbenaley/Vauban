@@ -189,10 +189,24 @@ pub async fn write_ended(state: &AppState, event: AuditEvent, observation_id: Uu
     }
 }
 
+/// Close a cycle whose opening event may or may not be in the journal.
+///
+/// The write of the opening event was not acknowledged in time, so the
+/// view is refused. The journal may still have written it: without a
+/// closing event it would show a view that never ends. Written in the
+/// background: the operator is not kept waiting for a journal that
+/// just failed to answer.
+pub fn close_uncertain_start(state: &AppState, event: AuditEvent, observation_id: Uuid) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        write_ended(&state, event, observation_id).await;
+    });
+}
+
 /// Write a refusal, unless this operator already had one written
-/// within the rate window.
-pub fn write_denied(state: &AppState, operator: Uuid, event: AuditEvent) {
-    if state.live_observation.allow_denied_audit(operator) {
+/// about this session within the rate window.
+pub fn write_denied(state: &AppState, operator: Uuid, session: Uuid, event: AuditEvent) {
+    if state.live_observation.allow_denied_audit(operator, session) {
         crate::services::emit_audit(state, event);
     }
 }

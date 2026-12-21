@@ -266,6 +266,7 @@ pub async fn session_live_start(
             journal::write_denied(
                 &state,
                 operator,
+                session,
                 journal::denied(&observer, session, Some(&target), cause),
             );
             tracing::warn!(

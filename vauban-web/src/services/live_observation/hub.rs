@@ -25,12 +25,18 @@
 //!   under the same lock that orders the outputs.
 //! - **Everything is bounded.** Tickets expire, quotas cap the observers,
 //!   each queue is capped in frames and bytes, and a global budget caps
-//!   the bytes the feature holds.
+//!   the bytes the feature holds. The budget is two pools of equal
+//!   size: the terminal states of the SSH sessions, and the frames
+//!   queued for observers. The size of a terminal is chosen by its
+//!   owner: with one pool, a few very large terminals would have left
+//!   no room for a single frame and ended every view of the instance.
 //!
 //! # Locks
 //!
-//! `sessions` then one session's `state`; `tickets` alone; `quota` last
-//! and never held while taking another. No lock is held across an await.
+//! `sessions` then one session's `state`; `tickets` is never taken with
+//! a session's `state`; `quota` and `denied_audit` are leaves, taken
+//! last and never held while taking another. No lock is held across an
+//! await.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -40,6 +46,7 @@ use std::time::{Duration, Instant};
 use axum::body::Bytes;
 use rand::RngCore;
 use tokio::sync::{mpsc, watch};
+use tracing::warn;
 use uuid::Uuid;
 
 use super::cause::EndCause;
@@ -725,11 +732,14 @@ impl Session {
 
 struct HubInner {
     config: LiveObservationConfig,
+    /// Frames queued for observers.
     budget: Arc<MemoryBudget>,
+    /// Terminal states of the SSH sessions.
+    screens: Arc<MemoryBudget>,
     quota: Arc<Mutex<Quota>>,
     tickets: Mutex<HashMap<[u8; 32], Ticket>>,
     sessions: Mutex<HashMap<Uuid, Arc<Session>>>,
-    denied_audit: Mutex<HashMap<Uuid, Instant>>,
+    denied_audit: Mutex<HashMap<(Uuid, Uuid), Instant>>,
     next_id: AtomicU64,
 }
 
@@ -783,11 +793,16 @@ pub struct LiveObservationHub {
 
 impl LiveObservationHub {
     pub fn new(config: &LiveObservationConfig) -> Self {
+        let total = usize::try_from(config.max_memory_bytes).unwrap_or(usize::MAX);
         Self {
             inner: Arc::new(HubInner {
                 config: config.clone(),
                 budget: Arc::new(MemoryBudget {
-                    limit: usize::try_from(config.max_memory_bytes).unwrap_or(usize::MAX),
+                    limit: total - total / 2,
+                    used: AtomicUsize::new(0),
+                }),
+                screens: Arc::new(MemoryBudget {
+                    limit: total / 2,
                     used: AtomicUsize::new(0),
                 }),
                 quota: Arc::new(Mutex::new(Quota::default())),
@@ -819,7 +834,8 @@ impl LiveObservationHub {
             observers,
             tickets: lock(&self.inner.tickets).len(),
             reserved: lock(&self.inner.quota).total,
-            memory_bytes: self.inner.budget.used.load(Ordering::Acquire),
+            memory_bytes: self.inner.budget.used.load(Ordering::Acquire)
+                + self.inner.screens.used.load(Ordering::Acquire),
         }
     }
 
@@ -912,22 +928,30 @@ impl LiveObservationHub {
         })
     }
 
-    /// Whether a `Denied` audit event may be written for `operator` now.
-    /// At most one per [`DENIED_AUDIT_MIN_INTERVAL`], so that an account
-    /// cannot flood the journal with refusals.
-    pub fn allow_denied_audit(&self, operator: Uuid) -> bool {
-        self.allow_denied_audit_at(operator, Instant::now())
+    /// Whether a `Denied` audit event may be written for `operator`
+    /// about `session` now. At most one per [`DENIED_AUDIT_MIN_INTERVAL`]
+    /// for each pair, so that an account cannot flood the journal with
+    /// refusals, nor hide a refusal on one session behind a harmless
+    /// one on another.
+    pub fn allow_denied_audit(&self, operator: Uuid, session: Uuid) -> bool {
+        self.allow_denied_audit_at(operator, session, Instant::now())
     }
 
-    fn allow_denied_audit_at(&self, operator: Uuid, now: Instant) -> bool {
+    fn allow_denied_audit_at(&self, operator: Uuid, session: Uuid, now: Instant) -> bool {
+        let key = (operator, session);
         let mut seen = lock(&self.inner.denied_audit);
         if seen.len() >= DENIED_AUDIT_MAX_ENTRIES {
             seen.retain(|_, at| now.saturating_duration_since(*at) < DENIED_AUDIT_MIN_INTERVAL);
+            // Still full of recent refusals: this one is not journaled.
+            // It stays in the log of the service.
+            if seen.len() >= DENIED_AUDIT_MAX_ENTRIES {
+                return false;
+            }
         }
-        match seen.get(&operator) {
+        match seen.get(&key) {
             Some(at) if now.saturating_duration_since(*at) < DENIED_AUDIT_MIN_INTERVAL => false,
             _ => {
-                seen.insert(operator, now);
+                seen.insert(key, now);
                 true
             }
         }
@@ -958,10 +982,20 @@ impl LiveObservationHub {
                         let (cols, rows) = (ssh_screen::DEFAULT_COLS, ssh_screen::DEFAULT_ROWS);
                         let charge = self
                             .inner
-                            .budget
+                            .screens
                             .try_charge(ssh_screen::memory_estimate(cols, rows));
+                        // No room: the screen is not tracked, and a
+                        // view of this session is refused, not served
+                        // from a state that was never kept.
+                        let screen = if charge.is_some() {
+                            SshScreen::new(cols, rows)
+                        } else {
+                            warn!(session = %session, "live observation: no memory left for the \
+                                   terminal state; this session cannot be watched");
+                            SshScreen::lost()
+                        };
                         Screen::Ssh {
-                            screen: Box::new(SshScreen::new(cols, rows)),
+                            screen: Box::new(screen),
                             charge,
                         }
                     }
@@ -1216,16 +1250,24 @@ impl OwnerHandle {
 
     /// SSH: the owner's terminal changed size.
     pub fn ssh_resize(&self, cols: u16, rows: u16) {
+        let screens = Arc::clone(&self.hub.screens);
         self.with_state(|session, budget, st| {
             let Screen::Ssh { screen, charge } = &mut st.screen else {
                 return;
             };
+            // A lost screen stays lost: a blank one would be shown as
+            // the session's.
+            if !screen.is_available() {
+                return;
+            }
             // Charge the new size before giving the old one back, so the
             // budget is never under-counted.
-            let wanted = budget.try_charge(ssh_screen::memory_estimate(cols, rows));
+            let wanted = screens.try_charge(ssh_screen::memory_estimate(cols, rows));
             if wanted.is_none() {
                 // No room for this size: the screen is no longer tracked.
-                **screen = SshScreen::new(1, 1);
+                warn!(session = %session.uuid, cols, rows, "live observation: no memory left \
+                       for the terminal state; this session can no longer be watched");
+                **screen = SshScreen::lost();
                 *charge = None;
                 let ids: Vec<(u64, EndCause)> = st
                     .observers
@@ -1449,6 +1491,12 @@ impl ObserverHandle {
         let mut st = lock(&self.session.state);
         if st.ended {
             return Err(EndCause::SessionEnded);
+        }
+        // The caller waited for the acknowledgement. Checked here as
+        // well, under the lock that orders the outputs: the guarantee
+        // does not rest on the order of two calls elsewhere.
+        if st.streaming() && st.acked < self.required_generation {
+            return Err(EndCause::OwnerClientUnsupported);
         }
         let Some(slot) = st.observers.get_mut(&self.id) else {
             return Err(self.ended_cause().unwrap_or(EndCause::SessionEnded));

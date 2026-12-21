@@ -647,6 +647,32 @@ async fn observation_without_audit_ack_is_rejected() {
 
         refused_without_a_frame(&mut observer, cause).await;
         notice_reaching(&mut owner, 0).await;
+        if mode == AuditMode::Silent {
+            // The journal may have written the opening event without
+            // saying so: the cycle is closed, with the same identifier.
+            let started = rig
+                .audit
+                .wait_for(scene.session, AuditEventType::SessionObservationStarted, 1)
+                .await;
+            let stopped = rig
+                .audit
+                .wait_for(scene.session, AuditEventType::SessionObservationStopped, 1)
+                .await;
+            assert_eq!(
+                stopped[0].details["observation_id"],
+                started[0].details["observation_id"]
+            );
+            assert_eq!(stopped[0].details["cause"], "audit_unavailable");
+        } else {
+            // A refusal of the journal is an answer: nothing was written,
+            // nothing is to close.
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(
+                rig.audit
+                    .count(scene.session, AuditEventType::SessionObservationStopped),
+                0
+            );
+        }
         rig.audit.set_mode(AuditMode::Ack);
         assert_eq!(rig.hub.stats().observers, observers, "{cause}");
     }

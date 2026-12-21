@@ -33,13 +33,14 @@ impl ReasonError {
 }
 
 /// Characters that change how a line is displayed without being seen:
-/// line and paragraph separators, and the directional controls used to
-/// make a text read differently from what it stores.
+/// line and paragraph separators, zero-width characters, and the
+/// directional controls used to make a text read differently from what
+/// it stores.
 fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
-        '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{061c}' | '\u{feff}'
     )
 }
 
@@ -125,6 +126,10 @@ mod tests {
             "routine \u{2066}check\u{2069}",
             "routine \u{200f}check",
             "\u{feff}routine check",
+            "routine \u{061c}check",
+            "rou\u{200b}tine check",
+            "rou\u{200d}tine check",
+            "rou\u{2060}tine check",
         ] {
             assert_eq!(
                 validate_reason(forged),

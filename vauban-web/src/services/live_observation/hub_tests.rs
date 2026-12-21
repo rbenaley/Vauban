@@ -606,6 +606,96 @@ fn ssh_screen_is_charged_to_the_memory_budget() {
     assert_eq!(hub.stats(), HubStats::default());
 }
 
+#[test]
+fn attack_huge_terminals_cannot_end_the_views_of_other_sessions() {
+    // The owner of a terminal chooses its size. A few very large ones
+    // must not leave the observers of other sessions without room for
+    // a frame.
+    let mut cfg = config();
+    cfg.max_memory_bytes = 16 * 1024 * 1024;
+    let hub = LiveObservationHub::new(&cfg);
+    let watched = Uuid::new_v4();
+    let owner = hub.attach_owner(watched, Protocol::Rdp).unwrap();
+    owner.rdp_mode(true, false);
+    let mut observer = live(&hub, &owner, watched, Uuid::new_v4());
+
+    let greedy: Vec<OwnerHandle> = (0..8)
+        .map(|_| {
+            let handle = hub.attach_owner(Uuid::new_v4(), Protocol::Ssh).unwrap();
+            handle.ssh_resize(ssh_screen::MAX_COLS, ssh_screen::MAX_ROWS);
+            handle
+        })
+        .collect();
+    // The terminal states stay inside their half of the budget.
+    assert!(hub.stats().memory_bytes <= 8 * 1024 * 1024);
+
+    owner.publish_rdp_video(true, 800, 600, &vec![0u8; 512 * 1024]);
+    let events = drain(&mut observer);
+    assert_eq!(frames(&events).len(), 1);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ObserverEvent::Ended(_)))
+    );
+    drop((greedy, observer, owner));
+    assert_eq!(hub.stats(), HubStats::default());
+}
+
+#[test]
+fn terminal_without_memory_is_rejected_not_shown_blank() {
+    // One terminal fits in the pool, at its default size only.
+    let mut cfg = config();
+    cfg.max_memory_bytes = 1024 * 1024;
+    let hub = LiveObservationHub::new(&cfg);
+    let session = Uuid::new_v4();
+    let owner = hub.attach_owner(session, Protocol::Ssh).unwrap();
+    owner.publish_ssh_output(b"visible to the owner");
+    owner.ssh_resize(ssh_screen::MAX_COLS, ssh_screen::MAX_ROWS);
+    // The state is lost and its memory given back.
+    assert_eq!(hub.stats().memory_bytes, 0);
+    // A later, smaller size does not bring back a screen nobody kept.
+    owner.ssh_resize(80, 24);
+    owner.publish_ssh_output(b"more");
+    assert_eq!(hub.stats().memory_bytes, 0);
+
+    let mut observer = join(&hub, session, Uuid::new_v4());
+    owner.ack(observer.required_generation());
+    assert_eq!(observer.go_live(), Err(EndCause::ScreenUnavailable));
+    assert!(frames(&drain(&mut observer)).is_empty());
+
+    // A session attached when the pool is full is in the same case.
+    let default_size =
+        ssh_screen::memory_estimate(ssh_screen::DEFAULT_COLS, ssh_screen::DEFAULT_ROWS);
+    let fitting: Vec<OwnerHandle> = (0..(512 * 1024 / default_size))
+        .map(|_| hub.attach_owner(Uuid::new_v4(), Protocol::Ssh).unwrap())
+        .collect();
+    assert_eq!(hub.stats().memory_bytes, fitting.len() * default_size);
+    let late = Uuid::new_v4();
+    let late_owner = hub.attach_owner(late, Protocol::Ssh).unwrap();
+    let mut late_observer = join(&hub, late, Uuid::new_v4());
+    late_owner.ack(late_observer.required_generation());
+    assert_eq!(late_observer.go_live(), Err(EndCause::ScreenUnavailable));
+}
+
+#[test]
+fn attack_going_live_without_the_acknowledgement_is_rejected() {
+    // The socket loop waits for the acknowledgement before it opens
+    // the stream. The hub refuses on its own if it did not.
+    let hub = hub();
+    let session = Uuid::new_v4();
+    let owner = hub.attach_owner(session, Protocol::Ssh).unwrap();
+    owner.publish_ssh_output(b"secret");
+    let mut observer = join(&hub, session, Uuid::new_v4());
+    assert_eq!(observer.go_live(), Err(EndCause::OwnerClientUnsupported));
+    owner.publish_ssh_output(b"more");
+    assert!(frames(&drain(&mut observer)).is_empty());
+    // An acknowledgement of an older notice is not enough either.
+    owner.ack(observer.required_generation() - 1);
+    assert_eq!(observer.go_live(), Err(EndCause::OwnerClientUnsupported));
+    owner.ack(observer.required_generation());
+    assert_eq!(observer.go_live(), Ok(()));
+}
+
 // ---------------------------------------------------------------------------
 // Owner detached, reattached, replaced
 // ---------------------------------------------------------------------------
@@ -884,25 +974,49 @@ fn rdp_desktop_resize_is_reported_and_resynchronised() {
 fn limit_denied_audit_once_per_interval_per_operator() {
     assert_eq!(DENIED_AUDIT_MIN_INTERVAL, Duration::from_secs(10));
     let hub = hub();
-    let (noisy, quiet) = (Uuid::new_v4(), Uuid::new_v4());
+    let (noisy, quiet, session) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let t0 = Instant::now();
-    assert!(hub.allow_denied_audit_at(noisy, t0));
+    assert!(hub.allow_denied_audit_at(noisy, session, t0));
     for ms in [0, 1, 5_000, 9_999] {
-        assert!(!hub.allow_denied_audit_at(noisy, t0 + Duration::from_millis(ms)));
+        assert!(!hub.allow_denied_audit_at(noisy, session, t0 + Duration::from_millis(ms)));
     }
-    assert!(hub.allow_denied_audit_at(quiet, t0));
-    assert!(hub.allow_denied_audit_at(noisy, t0 + DENIED_AUDIT_MIN_INTERVAL));
+    assert!(hub.allow_denied_audit_at(quiet, session, t0));
+    assert!(hub.allow_denied_audit_at(noisy, session, t0 + DENIED_AUDIT_MIN_INTERVAL));
+}
+
+#[test]
+fn attack_refusal_on_one_session_does_not_hide_one_on_another() {
+    // A harmless refusal must not buy ten seconds of unjournaled
+    // attempts against another session.
+    let hub = hub();
+    let (operator, decoy, target) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let t0 = Instant::now();
+    assert!(hub.allow_denied_audit_at(operator, decoy, t0));
+    assert!(hub.allow_denied_audit_at(operator, target, t0));
+    assert!(!hub.allow_denied_audit_at(operator, target, t0));
 }
 
 #[test]
 fn limit_denied_audit_memory_is_bounded() {
     let hub = hub();
     let t0 = Instant::now();
+    let operator = Uuid::new_v4();
     for _ in 0..(DENIED_AUDIT_MAX_ENTRIES * 2) {
-        hub.allow_denied_audit_at(Uuid::new_v4(), t0);
+        hub.allow_denied_audit_at(operator, Uuid::new_v4(), t0);
     }
+    // One account naming many sessions cannot grow the table: past the
+    // bound, a refusal is no longer journaled.
+    assert_eq!(
+        lock(&hub.inner.denied_audit).len(),
+        DENIED_AUDIT_MAX_ENTRIES
+    );
+    assert!(!hub.allow_denied_audit_at(operator, Uuid::new_v4(), t0));
     // Entries older than the interval are purged once the map is full.
-    hub.allow_denied_audit_at(Uuid::new_v4(), t0 + DENIED_AUDIT_MIN_INTERVAL);
+    assert!(hub.allow_denied_audit_at(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        t0 + DENIED_AUDIT_MIN_INTERVAL
+    ));
     assert!(lock(&hub.inner.denied_audit).len() <= DENIED_AUDIT_MAX_ENTRIES);
 }
 

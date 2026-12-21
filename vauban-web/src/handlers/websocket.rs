@@ -3210,6 +3210,9 @@ pub const LIVE_TICKET_PREFIX: &str = "vauban-live.ticket.";
 /// first frame.
 const LIVE_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Largest message read from an operator's page.
+const LIVE_MAX_INBOUND_BYTES: usize = 1024;
+
 /// Budget of the farewell (the `ended` message and the close frame).
 const LIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -3376,6 +3379,7 @@ pub async fn live_observation_ws(
             journal::write_denied(
                 &state,
                 operator,
+                session,
                 journal::denied(&observer, session, None, cause),
             );
             return StatusCode::FORBIDDEN.into_response();
@@ -3406,7 +3410,10 @@ pub async fn live_observation_ws(
         source_ip,
         admission,
     };
+    // The operator's page only ever says "stop": nothing larger is read.
     ws.protocols([LIVE_SUBPROTOCOL])
+        .max_message_size(LIVE_MAX_INBOUND_BYTES)
+        .max_frame_size(LIVE_MAX_INBOUND_BYTES)
         .on_upgrade(move |socket| {
             handle_live_observation_socket(socket, state, observation, ws_guard)
         })
@@ -3543,6 +3550,9 @@ async fn handle_live_observation_socket(
     // ---- Admission: nothing is shown until every step passed ----------
     let config = state.live_observation.config().clone();
     let mut described: Option<journal::Target> = None;
+    // The opening event was sent and its fate is unknown: the journal
+    // may hold it although the view is refused.
+    let mut started_uncertain = false;
     let admitted = async {
         let target = match target::load(&state, session).await {
             Ok(Some(target)) => target,
@@ -3561,7 +3571,12 @@ async fn handle_live_observation_socket(
         observer
             .wait_owner_ack(Duration::from_millis(config.notice_ack_timeout_ms))
             .await?;
-        journal::write_started(&state, journal::started(&observer_identity, &target)).await?;
+        if let Err(cause) =
+            journal::write_started(&state, journal::started(&observer_identity, &target)).await
+        {
+            started_uncertain = cause == EndCause::AuditUnavailable;
+            return Err(cause);
+        }
         Ok((observer, target))
     }
     .await;
@@ -3575,8 +3590,18 @@ async fn handle_live_observation_socket(
             journal::write_denied(
                 &state,
                 operator,
+                session,
                 journal::denied(&observer_identity, session, described.as_ref(), cause),
             );
+            // A late write of the opening event must not stay open in
+            // the journal: close the cycle, without holding the socket.
+            if started_uncertain && let Some(target) = described.as_ref() {
+                journal::close_uncertain_start(
+                    &state,
+                    journal::ended(&observer_identity, target, cause, Duration::ZERO),
+                    observation_id,
+                );
+            }
             live_close(&mut sender, cause).await;
             close_cause = live_server_close_cause(cause);
             info!(channel = %channel_label, user = %user.username, cause = %close_cause,
@@ -3884,11 +3909,16 @@ mod tests {
         assert_eq!(body.matches("journal::write_ended(").count(), 1);
         assert_eq!(body.matches("journal::write_started(").count(), 1);
         // The refusal path returns before the cycle is opened: it writes
-        // a Denied event and never an end event.
+        // a Denied event and no end event, except to close an opening
+        // event whose fate is unknown.
         let refused = unwrap_some!(body.find("journal::write_denied("));
         let returned = unwrap_some!(body[refused..].find("return;"));
         let ended = unwrap_some!(body.find("journal::write_ended("));
         assert!(refused + returned < ended);
+        assert_eq!(body.matches("journal::close_uncertain_start(").count(), 1);
+        let uncertain = unwrap_some!(body.find("if started_uncertain"));
+        assert!(refused < uncertain && uncertain < refused + returned);
+        assert!(body.contains("started_uncertain = cause == EndCause::AuditUnavailable;"));
         // The operator leaves the hub (owner's notice corrected) before
         // the socket is closed and the event written.
         let leave = unwrap_some!(body.find("drop(observer);"));
