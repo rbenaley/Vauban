@@ -3210,6 +3210,9 @@ pub const LIVE_TICKET_PREFIX: &str = "vauban-live.ticket.";
 /// first frame.
 const LIVE_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Budget of the farewell (the `ended` message and the close frame).
+const LIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Longest time one write to the operator's socket may take. Beyond it
 /// the operator cannot follow the session and is let go; the hub's own
 /// bounded queue protects everyone else in the meantime.
@@ -3423,7 +3426,25 @@ async fn live_send(
 }
 
 /// Tell the operator's page why the view ends, then close the socket.
+///
+/// A page that stopped reading, or that is gone, is told nothing: the
+/// socket is simply dropped. The others get the whole farewell within
+/// [`LIVE_CLOSE_TIMEOUT`].
 async fn live_close(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    cause: live_observation::EndCause,
+) {
+    use live_observation::EndCause;
+    if matches!(
+        cause,
+        EndCause::SlowObserver | EndCause::OperatorDisconnected
+    ) {
+        return;
+    }
+    let _ = tokio::time::timeout(LIVE_CLOSE_TIMEOUT, live_farewell(sender, cause)).await;
+}
+
+async fn live_farewell(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     cause: live_observation::EndCause,
 ) {
@@ -3704,21 +3725,24 @@ async fn handle_live_observation_socket(
     // Leave the hub first: the owner's notice is corrected at once, even
     // if the operator's socket is slow to close.
     drop(observer);
-    live_close(&mut sender, cause).await;
     if close_cause == "unknown" {
         close_cause = live_server_close_cause(cause);
     }
-    info!(channel = %channel_label, user = %user.username, cause = %close_cause,
-          end_cause = cause.as_str(), observation_id = %observation_id, "WebSocket closed");
 
     // The one end-of-cycle event. The view is already cut: a journal
-    // that fails now is reported, it cannot bring the view back.
-    journal::write_ended(
-        &state,
-        journal::ended(&observer_identity, &target, cause, lasted),
-        observation_id,
-    )
-    .await;
+    // that fails now is reported, it cannot bring the view back. It is
+    // written beside the farewell, not after it: an operator's page
+    // that is slow to take its last message does not delay the journal.
+    tokio::join!(
+        live_close(&mut sender, cause),
+        journal::write_ended(
+            &state,
+            journal::ended(&observer_identity, &target, cause, lasted),
+            observation_id,
+        ),
+    );
+    info!(channel = %channel_label, user = %user.username, cause = %close_cause,
+          end_cause = cause.as_str(), observation_id = %observation_id, "WebSocket closed");
 
     info!(channel = %channel_label, user = %user.username,
           session_id = %session, "WebSocket disconnected");
