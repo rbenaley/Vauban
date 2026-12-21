@@ -5407,7 +5407,50 @@ pub enum Message {
         request_id: u64,
         code: Option<String>,
     },
+
+    // ========== Live session monitoring (appended at END) ==========
+    /// Ask for a complete picture of an RDP session (Web -> ProxyRdp).
+    ///
+    /// Sent when an operator starts watching a session that is already
+    /// running. In video mode the proxy forces a key frame, even on a
+    /// still desktop. In PNG mode it answers with the whole framebuffer
+    /// cut into [`Message::RdpSnapshotTile`]. The proxy spaces the
+    /// requests of one session: a burst is served by one picture.
+    /// Appended at END.
+    RdpRequestDisplaySync {
+        session_id: String,
+        /// Echoed in every tile, so that a picture asked earlier is
+        /// told apart from this one.
+        sync_id: u64,
+    },
+
+    /// One tile of a complete picture (ProxyRdp -> Web).
+    ///
+    /// Sent only in PNG mode, in answer to
+    /// [`Message::RdpRequestDisplaySync`]. The tiles of one picture are
+    /// sent in a row, with no display update between them. Never
+    /// forwarded to the owner of the session, never recorded.
+    /// Appended at END.
+    RdpSnapshotTile {
+        session_id: String,
+        /// The request this tile answers.
+        sync_id: u64,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        /// PNG of the tile, at most [`RDP_SNAPSHOT_TILE_MAX_BYTES`].
+        png_data: Vec<u8>,
+        /// true on the last tile of the picture.
+        last: bool,
+    },
 }
+
+/// Largest PNG payload of one [`Message::RdpSnapshotTile`].
+///
+/// Half of [`crate::ipc::MAX_MESSAGE_SIZE`]: the envelope and the other
+/// fields fit many times over in what is left.
+pub const RDP_SNAPSHOT_TILE_MAX_BYTES: usize = 128 * 1024;
 
 /// Largest payload of one [`Message::McpRelayBody`] or [`Message::McpTunnelData`].
 ///

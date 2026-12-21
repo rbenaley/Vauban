@@ -8,7 +8,9 @@
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use shared::messages::{AccessRequest, AuditEventType, SessionAccessIntent};
+use shared::messages::{
+    AccessRequest, AuditEventType, Message, RDP_SNAPSHOT_TILE_MAX_BYTES, SessionAccessIntent,
+};
 
 fn encode<T: Serialize>(v: &T) -> Vec<u8> {
     bincode::serde::encode_to_vec(v, bincode::config::standard()).unwrap()
@@ -92,4 +94,75 @@ fn session_observation_audit_events_are_the_tail_of_the_catalogue() {
     for event in &AuditEventType::ALL[86..] {
         assert_eq!(event.category(), "session");
     }
+}
+
+/// The two RDP messages follow `DbProbeResult` (145), the last variant
+/// of 0.9.66.
+#[test]
+fn rdp_display_sync_message_indices_are_frozen() {
+    assert_frozen(
+        "DbProbeResult",
+        &Message::DbProbeResult {
+            request_id: 1,
+            code: None,
+        },
+        145,
+    );
+    assert_frozen(
+        "RdpRequestDisplaySync",
+        &Message::RdpRequestDisplaySync {
+            session_id: "s".into(),
+            sync_id: 7,
+        },
+        146,
+    );
+    assert_frozen(
+        "RdpSnapshotTile",
+        &Message::RdpSnapshotTile {
+            session_id: "s".into(),
+            sync_id: 7,
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+            png_data: vec![0x89, b'P', b'N', b'G'],
+            last: true,
+        },
+        147,
+    );
+}
+
+/// `RdpDisplayUpdate` is not touched: adding a field to an existing
+/// variant would change the bytes an older proxy sends. Its encoding is
+/// pinned here byte for byte.
+#[test]
+fn rdp_display_update_encoding_is_unchanged() {
+    let bytes = encode(&Message::RdpDisplayUpdate {
+        session_id: "s".into(),
+        x: 1,
+        y: 2,
+        width: 3,
+        height: 4,
+        png_data: vec![9, 8],
+    });
+    assert_eq!(&bytes[1..], [1, b's', 1, 2, 3, 4, 2, 9, 8]);
+}
+
+/// A tile filled to its limit, with the longest session id in use (a
+/// UUID), fits in one IPC message with room to spare.
+#[test]
+fn limit_snapshot_tile_fits_in_one_ipc_message() {
+    assert_eq!(RDP_SNAPSHOT_TILE_MAX_BYTES, 128 * 1024);
+    let bytes = encode(&Message::RdpSnapshotTile {
+        session_id: "0190f3c2-7b1e-7c3a-9d4e-2f6a8b0c1d2e".into(),
+        sync_id: u64::MAX,
+        x: u16::MAX,
+        y: u16::MAX,
+        width: u16::MAX,
+        height: u16::MAX,
+        png_data: vec![0xff; RDP_SNAPSHOT_TILE_MAX_BYTES],
+        last: true,
+    });
+    assert!(bytes.len() <= RDP_SNAPSHOT_TILE_MAX_BYTES + 128);
+    assert!(bytes.len() < shared::ipc::MAX_MESSAGE_SIZE / 2 + 128);
 }
