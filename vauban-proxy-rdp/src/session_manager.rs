@@ -88,6 +88,22 @@ impl SessionManager {
         }
     }
 
+    /// Ask a session for a complete picture, for an operator who starts
+    /// watching it. The session spaces these requests itself.
+    pub async fn request_display_sync(&self, session_id: &str, sync_id: u64) -> SessionResult<()> {
+        let sessions = self.sessions.read().await;
+        if let Some(handle) = sessions.get(session_id) {
+            handle
+                .tx
+                .send(SessionCommand::RequestDisplaySync { sync_id })
+                .await
+                .map_err(|_| SessionError::SessionClosed)?;
+            Ok(())
+        } else {
+            Err(SessionError::SessionNotFound(session_id.to_string()))
+        }
+    }
+
     /// Create a new RDP session and spawn a task to manage it.
     pub async fn create_session(
         &self,

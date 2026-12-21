@@ -4,6 +4,7 @@
 //! TCP connect -> TLS upgrade -> CredSSP/NLA -> active session.
 //! Display updates are encoded as PNG regions and sent via IPC.
 
+use crate::display_sync::{DISPLAY_SYNC_MIN_INTERVAL, SyncThrottle, snapshot_tiles};
 use crate::error::{SessionError, SessionResult};
 use crate::rdp_recording_writer::RdpRecordingWriter;
 use crate::session_manager::{RecordingLeaseClient, RecordingLeaseReq, RecordingWriteErrorHook};
@@ -129,6 +130,11 @@ pub enum SessionCommand {
     /// stream. Read when the encoder thread is spawned.
     SetVideoAux {
         enabled: bool,
+    },
+    /// Produce a complete picture for an operator who starts watching:
+    /// a key frame in video mode, the framebuffer in tiles otherwise.
+    RequestDisplaySync {
+        sync_id: u64,
     },
     Close,
 }
@@ -674,6 +680,10 @@ async fn active_session_loop(
     let framebuffer_dirty = Arc::new(AtomicBool::new(false));
     let mut encode_interval = interval(std::time::Duration::from_millis(16)); // 60 FPS max
     let mut suppress_encoding_until: Option<Instant> = None;
+    // Complete pictures asked for operators who start watching.
+    let mut display_sync = SyncThrottle::new(DISPLAY_SYNC_MIN_INTERVAL);
+    // A key frame is owed: kept until the encoder thread took the order.
+    let mut keyframe_wanted = false;
 
     // Channel for receiving encoded H.264 frames from the encoder thread
     let (encoded_tx, mut encoded_rx) = mpsc::channel::<(crate::video_encoder::VideoFrame, u64)>(4);
@@ -726,6 +736,12 @@ async fn active_session_loop(
 
     let recording_result: SessionResult<()> = async {
     loop {
+        // The arm below is built on every turn, taken only when a
+        // complete picture waits for the end of its interval.
+        let display_sync_due = display_sync.deadline();
+        let display_sync_at = tokio::time::Instant::from_std(
+            display_sync_due.unwrap_or_else(|| Instant::now() + DISPLAY_SYNC_MIN_INTERVAL),
+        );
         tokio::select! {
             _ = recording_sync_interval.tick(), if recording_writer.is_some() => {
                 let sync_error = recording_writer
@@ -973,6 +989,22 @@ async fn active_session_loop(
                         info!(session_id = %session_id, enabled, "Auxiliary chroma stream toggled");
                         video_aux = enabled;
                     }
+                    Some(SessionCommand::RequestDisplaySync { sync_id }) => {
+                        if let Some(sync_id) = display_sync.request(sync_id, Instant::now()) {
+                            if video_mode {
+                                keyframe_wanted = true;
+                            } else {
+                                for msg in snapshot_tile_messages(&session_id, sync_id, &image) {
+                                    if web_tx.send(msg).await.is_err() {
+                                        warn!(session_id = %session_id, "Web channel closed");
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        } else {
+                            debug!(session_id = %session_id, sync_id, "Display synchronisation deferred");
+                        }
+                    }
                     Some(SessionCommand::Close) => {
                         info!(session_id = %session_id, "Close requested");
                         return Ok(());
@@ -980,6 +1012,22 @@ async fn active_session_loop(
                     None => {
                         debug!(session_id = %session_id, "Command channel closed");
                         return Ok(());
+                    }
+                }
+            }
+
+            // A deferred complete picture is due.
+            () = tokio::time::sleep_until(display_sync_at), if display_sync_due.is_some() => {
+                if let Some(sync_id) = display_sync.take_due(Instant::now()) {
+                    if video_mode {
+                        keyframe_wanted = true;
+                    } else {
+                        for msg in snapshot_tile_messages(&session_id, sync_id, &image) {
+                            if web_tx.send(msg).await.is_err() {
+                                warn!(session_id = %session_id, "Web channel closed");
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }
@@ -1031,6 +1079,15 @@ async fn active_session_loop(
                         let _ = tx.try_send(EncoderCommand::ForceKeyframe);
                     }
                     debug!(session_id = %session_id, "Post-resize grace period ended, resuming encoding");
+                }
+                // An observer waits for a key frame: order it, and encode
+                // this tick even if the desktop did not change.
+                if keyframe_wanted
+                    && let Some(ref tx) = encoder_snapshot_tx
+                    && tx.try_send(EncoderCommand::ForceKeyframe).is_ok()
+                {
+                    keyframe_wanted = false;
+                    framebuffer_dirty.store(true, Ordering::Relaxed);
                 }
                 if !framebuffer_dirty.swap(false, Ordering::Relaxed) {
                     perf_dirty_skips += 1;
@@ -1518,6 +1575,38 @@ fn js_code_to_scancode(code: &str) -> u16 {
         "ContextMenu" => 0xE05D,
         _ => 0,
     }
+}
+
+/// The framebuffer as the tile messages of one complete picture.
+///
+/// The caller sends them in a row, before it handles anything else: a
+/// display update slipped between two tiles could be painted over by a
+/// tile cut before it.
+fn snapshot_tile_messages(session_id: &str, sync_id: u64, image: &DecodedImage) -> Vec<Message> {
+    let tiles = match snapshot_tiles(image.width(), image.height(), |x, y, w, h| {
+        encode_region_as_png(image, x, y, w, h)
+    }) {
+        Ok(tiles) => tiles,
+        Err(e) => {
+            warn!(session_id = %session_id, error = %e, "Complete picture not encoded");
+            return Vec::new();
+        }
+    };
+    let count = tiles.len();
+    tiles
+        .into_iter()
+        .enumerate()
+        .map(|(index, tile)| Message::RdpSnapshotTile {
+            session_id: session_id.to_owned(),
+            sync_id,
+            x: tile.x,
+            y: tile.y,
+            width: tile.width,
+            height: tile.height,
+            png_data: tile.png,
+            last: index + 1 == count,
+        })
+        .collect()
 }
 
 fn encode_region_as_png(
@@ -6423,6 +6512,99 @@ mod tests {
             fn_body.contains(".resize(expected,"),
             "spawn_encoder_thread must pad RGBA buffer when dimensions are aligned up"
         );
+    }
+
+    // ==================== Display synchronisation Tests ====================
+
+    #[test]
+    fn snapshot_tile_messages_cover_the_framebuffer_and_mark_the_last() {
+        let image = DecodedImage::new(PixelFormat::RgbA32, 500, 300);
+        let messages = snapshot_tile_messages("sess-1", 42, &image);
+        // 500 x 300 with 192-pixel tiles: 3 columns, 2 rows.
+        assert_eq!(messages.len(), 6);
+        let mut covered = 0u32;
+        for (index, message) in messages.iter().enumerate() {
+            let Message::RdpSnapshotTile {
+                session_id,
+                sync_id,
+                width,
+                height,
+                png_data,
+                last,
+                ..
+            } = message
+            else {
+                panic!("not a snapshot tile: {message:?}");
+            };
+            assert_eq!(session_id, "sess-1");
+            assert_eq!(*sync_id, 42);
+            assert_eq!(*last, index == 5, "only the final tile is the last");
+            assert!(png_data.len() <= shared::messages::RDP_SNAPSHOT_TILE_MAX_BYTES);
+            assert_eq!(&png_data[..4], b"\x89PNG");
+            covered += u32::from(*width) * u32::from(*height);
+        }
+        assert_eq!(covered, 500 * 300);
+    }
+
+    /// Source of the active session loop, without the tests that quote it.
+    fn session_loop_source() -> &'static str {
+        let source = include_str!("session.rs");
+        let end = source.find("#[cfg(test)]").unwrap_or(source.len());
+        &source[..end]
+    }
+
+    #[test]
+    fn display_sync_in_video_mode_forces_a_key_frame_on_a_still_desktop() {
+        let source = session_loop_source();
+        let tick = source
+            .find("_ = encode_interval.tick(), if video_mode =>")
+            .expect("encode tick must exist");
+        let tick_body = &source[tick..];
+        let wanted = tick_body
+            .find("if keyframe_wanted")
+            .expect("the encode tick must serve a wanted key frame");
+        let dirty_check = tick_body
+            .find("if !framebuffer_dirty.swap(false")
+            .expect("dirty check must exist");
+        // The order is what makes a still desktop produce a frame: the
+        // key frame is ordered and the framebuffer marked dirty before
+        // the tick decides there is nothing to encode.
+        assert!(wanted < dirty_check);
+        let served = &tick_body[wanted..dirty_check];
+        assert!(served.contains("EncoderCommand::ForceKeyframe"));
+        assert!(served.contains("framebuffer_dirty.store(true"));
+        // The order is kept until the encoder thread accepted it.
+        assert!(served.contains("try_send(EncoderCommand::ForceKeyframe).is_ok()"));
+    }
+
+    #[test]
+    fn display_sync_requests_go_through_the_throttle() {
+        let source = session_loop_source();
+        let arm = source
+            .find("Some(SessionCommand::RequestDisplaySync { sync_id }) =>")
+            .expect("the command must be handled");
+        let arm_body = &source[arm..];
+        let arm_end = arm_body
+            .find("Some(SessionCommand::Close)")
+            .expect("next arm");
+        let arm_body = &arm_body[..arm_end];
+        assert!(arm_body.contains("display_sync.request(sync_id, Instant::now())"));
+        // Nothing is produced outside the throttle's decision.
+        let decided = arm_body.find("display_sync.request").unwrap_or(0);
+        assert!(arm_body.find("keyframe_wanted = true").unwrap_or(0) > decided);
+        assert!(arm_body.find("snapshot_tile_messages").unwrap_or(0) > decided);
+    }
+
+    #[test]
+    fn snapshot_tiles_are_never_sent_to_the_recording() {
+        let source = session_loop_source();
+        let function = source
+            .find("fn snapshot_tile_messages")
+            .expect("function must exist");
+        let body = &source[function..];
+        let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
+        assert!(!body.contains("audit_tx"));
+        assert!(!body.contains("recording"));
     }
 
     #[test]
