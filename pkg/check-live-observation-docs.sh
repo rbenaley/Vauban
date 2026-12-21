@@ -13,9 +13,9 @@
 # - the shipped policy grants sessions:observe to staff and not to
 #   plain users, and the guide tells a site with its own policy which
 #   line to add;
-# - every key of the shipped [live_observation] is explained in the
-#   guide and listed in the architecture document, and the section
-#   ships switched off;
+# - every configuration file carries [live_observation] with every
+#   key, switched on, and every key is explained in the guide and
+#   listed in the architecture document;
 # - every cause the code can give for the end or the refusal of a view
 #   is in the architecture document;
 # - the four audit events are named in the architecture document and
@@ -33,7 +33,6 @@ guide="docs/user/Vauban_Live_Session_Monitoring_User_Guide_EN.md"
 runbook="docs/runbooks/live_session_monitoring_smoke_test.md"
 adr="docs/adr/014-live-session-monitoring.md"
 policy="$root/config/access/default_policy.csv"
-conf="$root/config/vauban.conf"
 cause="$root/vauban-web/src/services/live_observation/cause.rs"
 
 # 1. The documents exist.
@@ -64,21 +63,26 @@ if grep -q '^p, role:user, sessions, observe' "$policy"; then
 fi
 grep -qF 'p, role:staff, sessions, observe' "$root/$guide" || fail "$guide does not give the policy line to add"
 
-# 5. The configuration section the documents describe is the shipped
-#    one, and it ships switched off.
+# 5. The configuration section the documents describe is the one of
+#    every configuration file, and it is switched on in each.
 section_has() {
-  awk -v line="$1" '
+  awk -v line="$2" '
     $0 ~ /^\[live_observation\]/ { in_s=1; next }
     $0 ~ /^\[/ { in_s=0 }
     in_s && index($0, line) == 1 { found=1 }
     END { exit found ? 0 : 1 }
-  ' "$conf"
+  ' "$root/config/$1"
 }
-section_has 'enabled = false' || fail "config/vauban.conf: [live_observation] must ship with enabled = false"
+confs="vauban.conf default.toml development.toml testing.toml"
+for conf in $confs; do
+  section_has "$conf" 'enabled = true' || fail "config/$conf: [live_observation] must carry enabled = true"
+done
 keys=$(sed -n 's/^        ("\([a-z_]*\)", [0-9_]*, [0-9_]*),$/\1/p' "$root/vauban-web/src/config.rs")
 [ -n "$keys" ] || fail "could not read the bounded keys of [live_observation] from vauban-web/src/config.rs"
 for key in enabled $keys; do
-  section_has "$key = " || fail "config/vauban.conf: [live_observation] has no $key"
+  for conf in $confs; do
+    section_has "$conf" "$key = " || fail "config/$conf: [live_observation] has no $key"
+  done
   grep -q "\`$key\`" "$root/$guide" || fail "$guide does not explain $key"
   grep -q "\`$key\`" "$root/$arch" || fail "$arch does not list $key"
 done

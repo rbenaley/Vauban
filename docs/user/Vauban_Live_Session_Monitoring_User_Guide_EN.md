@@ -44,9 +44,9 @@ operator sees is stored.
 
 ## For administrators
 
-### 1. Enable the feature
+### 1. Check the configuration
 
-The feature is delivered switched off. In `vauban.conf`:
+The feature is delivered switched on. In `vauban.conf`:
 
 ```toml
 [live_observation]
@@ -63,7 +63,7 @@ keyframe_cooldown_ms = 1500
 
 | Key | Meaning |
 |-----|---------|
-| `enabled` | Turns the live view on. Off, the button, the pages and the socket do not exist |
+| `enabled` | The live view exists. Set it to `false` to remove the button, the pages and the socket. A file without the section leaves the feature off |
 | `max_observers_per_session` | Operators who may watch one session at the same time (1 to 16) |
 | `max_observations_per_operator` | Sessions one operator may watch at the same time (1 to 16) |
 | `max_total_observations` | Live views open on the whole bastion (1 to 256) |
@@ -86,9 +86,10 @@ the log of `vauban-web` says so.
 `vauban-audit` must be running. Without it, every view is refused:
 Vauban does not let anybody watch a session without writing it down.
 
-Do not enable the feature in production before the
+Run the
 [acceptance run](../runbooks/live_session_monitoring_smoke_test.md)
-has passed on your platform.
+on your platform before you rely on the feature in production, and
+set `enabled = false` until it has passed if you prefer to wait.
 
 ### 2. Grant the permission
 
@@ -116,7 +117,8 @@ The banner tells a user that a session is being watched while it
 happens. It does not replace what your organisation owes its
 administrators beforehand: a policy that says sessions through the
 bastion may be watched, by whom and for what purposes. Check the
-rules that apply to you before enabling the feature.
+rules that apply to you, and set `enabled = false` if they are not
+met.
 
 ### 4. After the upgrade
 

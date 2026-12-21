@@ -9,9 +9,10 @@
 > journal.
 >
 > Audience: release / staging operators.
-> Severity: **BLOCKING for enabling the feature**, not for shipping
-> 0.9.67: the code is delivered with `[live_observation] enabled =
-> false`. Do not set `enabled = true` in production without A-K.
+> Severity: **BLOCKING for relying on the feature in production.**
+> 0.9.67 ships with `[live_observation] enabled = true` in every
+> configuration file. Until A-K have passed on your platform, set
+> `enabled = false` on production instances.
 >
 > Status at 0.9.67: **not performed.** Record the date, the platform
 > and the result of each section here when it is.

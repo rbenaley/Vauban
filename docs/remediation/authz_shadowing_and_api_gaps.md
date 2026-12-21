@@ -77,7 +77,7 @@ surface: a live view with its own page, socket and permission
 and journaled
 ([architecture](../technical/Vauban_Live_Session_Monitoring_Architecture_EN(1.0).md),
 [ADR 014](../adr/014-live-session-monitoring.md)). It ships switched
-off. The two HTML wrappers are unchanged: they still render for a
+on. The two HTML wrappers are unchanged: they still render for a
 supervisor, and their sockets still answer 404 for a non-owner
 (`attack_operator_on_the_owner_sockets_is_rejected`). Removing the
 supervise override from the wrappers remains open.

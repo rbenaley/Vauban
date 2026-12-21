@@ -72,8 +72,12 @@ or cannot be checked?
    the bastion, duration, queue per operator, memory for the feature,
    and complete pictures per second, each with a limit.
 
-9. **Delivered switched off.** `[live_observation] enabled = false`
-   until the acceptance run on FreeBSD.
+9. **Delivered switched on.** `[live_observation] enabled = true` in
+   every configuration file (`vauban.conf`, `default.toml`,
+   `development.toml`, `testing.toml`), by decision of the product
+   owner, before the acceptance run on FreeBSD. A configuration
+   without the section keeps the feature off: it is never enabled by
+   omission.
 
 ## Alternatives rejected
 
@@ -89,7 +93,7 @@ or cannot be checked?
 | Keep the view open when a check cannot be answered | Convenient during an outage, which is when rights are least certain. Losing a view costs a click. |
 | Let the operator take over | A view that can act is an access. It needs the rule, the approval and the recording of one. Out of scope. |
 | One cooldown for complete pictures, in `vauban-web` only | A faulty `vauban-web` could then ask the proxy for a key frame per request. The proxy has its own floor. |
-| Unicode 11 widths in the terminal (addon) instead of adapting the server emulator | It would change how every existing terminal page lays out text, for a feature that is switched off. |
+| Unicode 11 widths in the terminal (addon) instead of adapting the server emulator | It would change how every existing terminal page lays out text, for the sake of one feature. |
 
 ## Consequences
 
@@ -128,5 +132,6 @@ Automated tests cover every layer on the development platform. A
 replay of server snapshots in the bundled xterm.js was done by hand
 in a browser. The acceptance run on a FreeBSD instance
 ([smoke test](../runbooks/live_session_monitoring_smoke_test.md)) was
-**not performed** at the date of this record, and is required before
-the feature is enabled in production.
+**not performed** at the date of this record. The feature is shipped
+switched on without it; the run remains to be done before the feature
+is relied upon in production.

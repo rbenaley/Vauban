@@ -2517,9 +2517,14 @@ mod tests {
     // ---------- [live_observation] ----------
 
     #[test]
-    fn live_observation_ships_off_with_valid_defaults() {
+    fn live_observation_without_a_section_is_off_with_valid_defaults() {
+        // The shipped files turn the feature on. A configuration that
+        // does not carry the section does not get it by omission.
         let cfg = LiveObservationConfig::default();
-        assert!(!cfg.enabled, "off until the FreeBSD acceptance is signed");
+        assert!(
+            !cfg.enabled,
+            "a missing section must not enable the feature"
+        );
         assert_eq!(cfg.max_observers_per_session, 3);
         assert_eq!(cfg.max_observations_per_operator, 3);
         assert_eq!(cfg.max_total_observations, 20);
@@ -2629,11 +2634,20 @@ mod tests {
         );
     }
 
-    /// The shipped files carry the section, off, with the defaults of
-    /// the code: an operator reading them sees what applies.
+    /// Every configuration file carries the section, on, with the
+    /// defaults of the code: an operator reading one sees what applies.
     #[test]
-    fn shipped_configuration_files_carry_live_observation_off() {
-        for file in ["default.toml", "vauban.conf"] {
+    fn shipped_configuration_files_carry_live_observation_on() {
+        let expected = LiveObservationConfig {
+            enabled: true,
+            ..LiveObservationConfig::default()
+        };
+        for file in [
+            "default.toml",
+            "development.toml",
+            "testing.toml",
+            "vauban.conf",
+        ] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../config")
                 .join(file);
@@ -2645,7 +2659,7 @@ mod tests {
             let section = section.split("\n[").next().unwrap_or(section);
             let parsed: LiveObservationConfig =
                 toml_from_section(section).unwrap_or_else(|e| panic!("{file}: {e}"));
-            assert_eq!(parsed, LiveObservationConfig::default(), "{file}");
+            assert_eq!(parsed, expected, "{file}");
             for (key, _, _) in LiveObservationConfig::BOUNDS {
                 assert!(
                     section.contains(&format!("\n{key} = ")),

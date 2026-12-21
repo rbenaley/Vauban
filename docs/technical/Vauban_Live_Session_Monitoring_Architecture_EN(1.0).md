@@ -11,12 +11,13 @@
 > code: who sees what, how the owner of a session is told, what is
 > recorded, and what cuts a view.
 >
-> The feature ships **switched off** (`[live_observation] enabled =
-> false`). The code is delivered with 0.9.67; turning it on in
-> production waits for the acceptance run of the
+> The feature is **switched on** in every configuration file shipped
+> with 0.9.67 (`[live_observation] enabled = true`). The acceptance
+> run of the
 > [smoke test](../runbooks/live_session_monitoring_smoke_test.md) on a
-> FreeBSD instance, which had not been performed when this revision
-> was written (§13.3).
+> FreeBSD instance had not been performed when this revision was
+> written (§13.3): run it before relying on the feature in
+> production.
 
 ---
 
@@ -646,7 +647,7 @@ Section `[live_observation]`, read by `vauban-web` at start.
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
-| `enabled` | `false` | | The feature exists or not |
+| `enabled` | `true` in every shipped file; `false` when the section is absent | | The feature exists or not |
 | `max_observers_per_session` | 3 | 1 to 16 | Operators on one session at the same time |
 | `max_observations_per_operator` | 3 | 1 to 16 | Sessions one operator watches at the same time |
 | `max_total_observations` | 20 | 1 to 256 | Views open on the bastion |
@@ -740,7 +741,10 @@ The reasons are in [ADR 014](../adr/014-live-session-monitoring.md).
 (packaged services, Capsicum, real SSH and RDP targets, several
 browsers) had not been performed when this revision was written. The
 `avt` crate is exercised by the test suites on the development
-platform only. The feature ships switched off for that reason.
+platform only. The feature is switched on in the shipped
+configuration all the same, by decision of the product owner: the
+acceptance run remains to be done, and `enabled = false` removes the
+feature until it is.
 
 **What the acknowledgement proves.** It proves that the owner's page
 ran the code that renders the banner. It does not prove that a human

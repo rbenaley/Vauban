@@ -227,12 +227,13 @@ max_connections_per_user = 30
 # banner with the number of operators for as long as they watch. Every
 # view is written to the audit log with the reason the operator gave.
 #
-# Off by default. Turn it on only after the acceptance run of
+# On in the shipped configuration. Set enabled = false to remove the
+# button, the pages and the socket. Acceptance procedure:
 # docs/runbooks/live_session_monitoring_smoke_test.md.
 # Architecture: docs/technical/Vauban_Live_Session_Monitoring_Architecture_EN(1.0).md
 
 [live_observation]
-enabled = false
+enabled = true
 # Operators that may watch one session at the same time. 1 to 16.
 max_observers_per_session = 3
 # Sessions one operator may watch at the same time. 1 to 16.
