@@ -32,8 +32,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 errors=0
 
-AUTHZ="${ROOT}/src/authz.rs"
-MAIN="${ROOT}/src/main.rs"
+# Overridable so the lint's own tests can feed it a bad matrix.
+AUTHZ="${VAULT_AUTHZ_FILE:-${ROOT}/src/authz.rs}"
+MAIN="${VAULT_MAIN_FILE:-${ROOT}/src/main.rs}"
 
 # Fixed-string / regex presence helpers that read from a here-string. We
 # deliberately avoid `printf ... | grep -q` because `grep -q` exits on the
@@ -44,13 +45,30 @@ MAIN="${ROOT}/src/main.rs"
 has() { grep -qF -- "$1" <<<"$2"; }
 hasE() { grep -qE -- "$1" <<<"$2"; }
 
+# Rust source without its comments (`// ...`, `/* ... */`), read token by
+# token: a `//` inside a string literal (a URL), a raw string or a char
+# literal is code, not a comment. A per-line `sed 's|//.*$||'` cut such a
+# string open and hid every arm after it from check 1b.
+strip_rust_comments() {
+    perl -0777 -pe '
+        s{
+            ( r(\#*)".*?"\2            # raw string
+            | "(?:\\.|[^"\\])*"      # string
+            | \x27(?:\\.|[^\x27\\\n])\x27  # char literal
+            )
+          | //[^\n]*                  # line comment
+          | /\*.*?\*/                 # block comment
+        }{ defined $1 ? $1 : "" }gsex
+    ' "$1"
+}
+
 # ---- 1. authz.rs defines the matrix and is fail-closed ----
 if [[ ! -f "${AUTHZ}" ]]; then
     echo "[lint] missing file: ${AUTHZ}" >&2
     exit 1
 fi
-# Strip Rust line comments so docs mentioning a token do not count.
-stripped_authz="$(sed 's|//.*$||' "${AUTHZ}")"
+# Strip Rust comments so docs mentioning a token do not count.
+stripped_authz="$(strip_rust_comments "${AUTHZ}")"
 
 for token in 'enum VaultPeer' 'fn is_authorized' 'VaultPeer::Supervisor' 'fn denied_response'; do
     if ! has "${token}" "${stripped_authz}"; then
@@ -74,10 +92,57 @@ fi
 # Its secrets are sealed for one MCP asset (mcp_credentials, mcp_identity,
 # bound verbs only). A grant on `credentials` would let a forged MCP open
 # carry an SSH / RDP password to an MCP upstream.
+#
+# Read arm by arm, not line by line: rustfmt wraps a long arm over several
+# lines (the peer on one, the verb or the domain on another). The match of
+# `is_authorized` is cut at its top-level commas (and after a block body),
+# each arm read as one line; an arm naming proxy_mcp must not name the
+# shared domain nor the unbound VaultDecrypt verb. An arm whose peer is a
+# wildcard or a binding (`(_, ...)`, `(peer, ...)`) grants proxy_mcp too:
+# it must not name them either, unless it denies (`=> false`).
 authz_prod="$(sed '/^#\[cfg(test)\]/,$d' <<<"${stripped_authz}")"
-if grep -E 'VaultPeer::ProxyMcp' <<<"${authz_prod}" | grep -qE 'DOMAIN_CREDENTIALS|"credentials"|Message::VaultDecrypt[[:space:]]*\{'; then
+mcp_grants="$(perl -e '
+    my $s = do { local $/; <STDIN> };
+    my $i = index($s, "fn is_authorized");
+    if ($i < 0) { print "is_authorized not found\n"; exit 0 }
+    my $rest = substr($s, $i);
+    unless ($rest =~ /\bmatch\b[^{]*\{/g) { print "no match in is_authorized\n"; exit 0 }
+    my ($p, $depth, $arm, $quoted, @arms) = (pos($rest), 1, "", 0);
+    while ($p < length $rest) {
+        my $c = substr($rest, $p++, 1);
+        if ($quoted) {
+            $arm .= $c;
+            if ($c eq "\\") { $arm .= substr($rest, $p++, 1) }
+            elsif ($c eq "\"") { $quoted = 0 }
+            next;
+        }
+        if ($c eq "\"") { $quoted = 1; $arm .= $c; next }
+        if ($c =~ /[({\[]/) { $depth++ }
+        elsif ($c =~ /[)}\]]/) {
+            $depth--;
+            if ($depth == 0) { push @arms, $arm; last }
+            if ($depth == 1 && $c eq "}" && $arm =~ /=>/) {
+                $arm .= $c; push @arms, $arm; $arm = ""; next;
+            }
+        }
+        if ($c eq "," && $depth == 1) { push @arms, $arm; $arm = ""; next }
+        $arm .= $c;
+    }
+    for my $a (@arms) {
+        (my $flat = $a) =~ s/\s+/ /g;
+        my ($peer) = $flat =~ /^\s*\(\s*([^,]*?)\s*,/;
+        my $wildcard = defined $peer && $peer !~ /VaultPeer::/;
+        my ($body) = $flat =~ /=>\s*(.*?)\s*$/;
+        next if $wildcard && defined $body && $body eq "false";
+        next unless $flat =~ /VaultPeer::ProxyMcp\b/ || $wildcard;
+        print "$flat\n"
+            if $flat =~ /DOMAIN_CREDENTIALS|"credentials"|Message::VaultDecrypt\s*\{/;
+    }
+' <<<"${authz_prod}")"
+if [[ -n "${mcp_grants}" ]]; then
     echo "[lint] forbidden: ${AUTHZ} grants proxy_mcp the shared credentials domain"
     echo "       or the unbound VaultDecrypt verb: MCP secrets are bound to an asset."
+    while IFS= read -r arm; do echo "       arm: ${arm}"; done <<<"${mcp_grants}"
     errors=1
 fi
 
@@ -86,7 +151,7 @@ if [[ ! -f "${MAIN}" ]]; then
     echo "[lint] missing file: ${MAIN}" >&2
     exit 1
 fi
-stripped_main="$(sed 's|//.*$||' "${MAIN}")"
+stripped_main="$(strip_rust_comments "${MAIN}")"
 
 for token in 'mod authz;' 'requests_denied' 'fn deny_vault_request' 'VaultPeer::from_channel_label' 'VaultPeer::Supervisor'; do
     if ! has "${token}" "${stripped_main}"; then
