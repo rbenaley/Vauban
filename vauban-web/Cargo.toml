@@ -126,6 +126,9 @@ flate2 = "1"
 # rebuilt from the proxy output stream, never from the owner's browser.
 # Pinned: the snapshot encoder mirrors this exact function set.
 avt = "=0.21.0"
+# Restates avt's width rule, to tell the characters it lays out
+# differently from the bundled xterm.js. Same crate as avt's own.
+unicode-width = "0.2"
 
 [dev-dependencies]
 vauban-mailer.workspace = true

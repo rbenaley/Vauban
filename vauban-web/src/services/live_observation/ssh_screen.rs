@@ -20,7 +20,28 @@
 //! is parsed back with `avt`'s own parser and every function is written
 //! again in the plain 7-bit form xterm.js supports.
 //!
+//! # Two emulators, one layout
+//!
+//! The owner's terminal is the bundled xterm.js, which measures
+//! characters with tables frozen at Unicode 6: an emoji takes one
+//! column, a combining mark none. `avt` follows a recent Unicode and
+//! gives the emoji two columns and the mark one. Fed the same bytes,
+//! the two would disagree on where the cursor is.
+//!
+//! The text is therefore adapted before it reaches `avt`, so that `avt`
+//! lays it out as the owner's terminal does (see [`super::xterm_width`]):
+//! a character xterm.js shows on one column and `avt` on two is lent a
+//! private-use code point that both show on one, and gets its own code
+//! point back in the snapshot; a zero-width character, which xterm.js
+//! merges into the cell before it, is left out.
+//!
 //! # Limits
+//!
+//! A combining mark is absent from the snapshot: `e` followed by a
+//! combining acute is restored as `e`, until the line is printed again.
+//! Precomposed characters are not concerned. At most
+//! [`MAX_PLACEHOLDERS`] distinct characters are lent a code point over
+//! the life of a screen; the next ones are restored as U+FFFD.
 //!
 //! Bytes the proxy dropped while the owner had no socket attached never
 //! reached this emulator either. Attributes `avt` does not model
@@ -35,6 +56,9 @@ use avt::ansi::{
     OscOp, ParserState, SgrOp, ShellMarker, TbcScope, XtwinopsOp,
 };
 use avt::{Charset, Color, Pen, ScreenKind};
+use unicode_width::UnicodeWidthChar;
+
+use super::xterm_width;
 
 /// Widest screen the emulator accepts. A resize beyond it is clamped.
 pub const MAX_COLS: u16 = 500;
@@ -44,6 +68,14 @@ pub const MAX_ROWS: u16 = 300;
 pub const DEFAULT_COLS: u16 = 80;
 /// Size used until the owner's terminal announces its own.
 pub const DEFAULT_ROWS: u16 = 24;
+
+/// Most distinct characters lent a private-use code point by one screen.
+pub const MAX_PLACEHOLDERS: usize = 4096;
+/// First of the code points lent (Supplementary Private Use Area-B):
+/// one column in both emulators.
+const PLACEHOLDER_FIRST: u32 = 0x10_0000;
+/// Last code point of that area.
+const PLACEHOLDER_LAST: u32 = 0x10_FFFD;
 
 /// Bytes charged to the memory budget for one cell of one buffer.
 const CELL_COST_BYTES: usize = 24;
@@ -59,6 +91,87 @@ fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
     (cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS))
 }
 
+/// Whether `avt` gives `c` two columns (its own rule, restated).
+fn emulator_wide(c: char) -> bool {
+    c > '\u{7e}' && c.width().unwrap_or(1) == 2
+}
+
+fn in_placeholder_area(c: char) -> bool {
+    (PLACEHOLDER_FIRST..=PLACEHOLDER_LAST).contains(&u32::from(c))
+}
+
+/// The characters lent a code point, and which one.
+#[derive(Default)]
+struct Placeholders {
+    lent: std::collections::HashMap<char, char>,
+    originals: Vec<char>,
+}
+
+impl Placeholders {
+    /// The code point standing for `c` in the emulator.
+    fn lend(&mut self, c: char) -> char {
+        if let Some(placeholder) = self.lent.get(&c) {
+            return *placeholder;
+        }
+        let next = u32::try_from(self.originals.len())
+            .ok()
+            .filter(|_| self.originals.len() < MAX_PLACEHOLDERS)
+            .and_then(|index| char::from_u32(PLACEHOLDER_FIRST + index));
+        match next {
+            Some(placeholder) => {
+                self.lent.insert(c, placeholder);
+                self.originals.push(c);
+                placeholder
+            }
+            None => '\u{fffd}',
+        }
+    }
+
+    /// The text as the emulator must see it to lay it out like the
+    /// owner's terminal.
+    fn adapt<'a>(&mut self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if text.is_ascii() {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            // ASCII and the controls, C1 included, are the parser's.
+            if u32::from(c) < 0xA0 {
+                out.push(c);
+            } else if in_placeholder_area(c) {
+                // A character of the area itself is lent one too, so
+                // that every code point of the area in the emulator is
+                // one this table gave.
+                out.push(self.lend(c));
+            } else {
+                match xterm_width::width(c) {
+                    // Merged into the previous cell by xterm.js.
+                    0 => {}
+                    1 if emulator_wide(c) => out.push(self.lend(c)),
+                    _ => out.push(c),
+                }
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Give every lent code point of `text` its character back.
+    fn restore(&self, text: String) -> String {
+        if self.originals.is_empty() || !text.chars().any(in_placeholder_area) {
+            return text;
+        }
+        text.chars()
+            .map(|c| {
+                u32::from(c)
+                    .checked_sub(PLACEHOLDER_FIRST)
+                    .and_then(|index| self.originals.get(usize::try_from(index).ok()?))
+                    .copied()
+                    .unwrap_or(c)
+            })
+            .collect()
+    }
+}
+
 /// The visible state of one SSH terminal, rebuilt from the proxy output.
 pub struct SshScreen {
     /// `None` once the emulator panicked: the screen is lost for good and
@@ -66,6 +179,8 @@ pub struct SshScreen {
     term: Option<avt::Terminal>,
     /// Bytes of a UTF-8 character cut by a frame boundary (at most 3).
     carry: Vec<u8>,
+    /// Characters the emulator sees under another code point.
+    placeholders: Placeholders,
 }
 
 impl SshScreen {
@@ -75,6 +190,7 @@ impl SshScreen {
         Self {
             term: avt::Terminal::new(usize::from(cols), usize::from(rows)).ok(),
             carry: Vec::new(),
+            placeholders: Placeholders::default(),
         }
     }
 
@@ -94,6 +210,7 @@ impl SshScreen {
     /// A character split across two calls is completed by the second
     /// one. Invalid UTF-8 becomes U+FFFD, as in a browser terminal.
     pub fn feed(&mut self, bytes: &[u8]) {
+        let placeholders = &mut self.placeholders;
         let Some(term) = self.term.as_mut() else {
             return;
         };
@@ -105,13 +222,13 @@ impl SshScreen {
             loop {
                 match std::str::from_utf8(rest) {
                     Ok(text) => {
-                        term.feed(text);
+                        term.feed(&*placeholders.adapt(text));
                         break;
                     }
                     Err(error) => {
                         let (valid, after) = rest.split_at(error.valid_up_to());
                         if let Ok(text) = std::str::from_utf8(valid) {
-                            term.feed(text);
+                            term.feed(&*placeholders.adapt(text));
                         }
                         match error.error_len() {
                             Some(len) => {
@@ -152,9 +269,8 @@ impl SshScreen {
     /// visible state. `None` when the screen is lost.
     pub fn snapshot(&self) -> Option<Vec<u8>> {
         let term = self.term.as_ref()?;
-        let mut bytes = catch_unwind(AssertUnwindSafe(|| encode_snapshot(term)))
-            .ok()?
-            .into_bytes();
+        let encoded = catch_unwind(AssertUnwindSafe(|| encode_snapshot(term))).ok()?;
+        let mut bytes = self.placeholders.restore(encoded).into_bytes();
         bytes.extend_from_slice(&self.carry);
         Some(bytes)
     }
@@ -519,6 +635,14 @@ mod tests {
     /// The late-joiner contract: the snapshot, replayed on a blank screen,
     /// yields the same state as the original, and keeps yielding it after
     /// the same later output.
+    /// The whole state of a screen, with every character under its own
+    /// code point: two screens may have lent theirs in another order.
+    fn state(screen: &SshScreen) -> String {
+        screen
+            .placeholders
+            .restore(screen.term.as_ref().unwrap().dump())
+    }
+
     fn assert_late_join(cols: u16, rows: u16, before: &[u8], after: &[u8]) {
         let mut owner = SshScreen::new(cols, rows);
         owner.feed(before);
@@ -526,16 +650,120 @@ mod tests {
         let mut observer = SshScreen::new(cols, rows);
         observer.feed(&snapshot);
         assert_eq!(
-            observer.term.as_ref().unwrap().dump(),
-            owner.term.as_ref().unwrap().dump(),
+            state(&observer),
+            state(&owner),
             "state right after the snapshot"
         );
         owner.feed(after);
         observer.feed(after);
         assert_eq!(
-            observer.term.as_ref().unwrap().dump(),
-            owner.term.as_ref().unwrap().dump(),
+            state(&observer),
+            state(&owner),
             "state after the same later output"
+        );
+    }
+
+    /// Column of the cursor, from 0.
+    fn cursor_col(screen: &SshScreen) -> usize {
+        screen.term.as_ref().unwrap().cursor().col
+    }
+
+    #[test]
+    fn gwt_emoji_takes_one_column_as_in_the_owner_terminal() {
+        // xterm.js 5.5 shows an emoji on one column: after "🙂 ok" the
+        // owner's cursor is on the fifth column, and so must ours be.
+        let mut screen = SshScreen::new(20, 4);
+        screen.feed("🙂 ok".as_bytes());
+        assert_eq!(cursor_col(&screen), 4);
+        // The operator gets the emoji itself, not what stood for it.
+        let snapshot = String::from_utf8(screen.snapshot().unwrap()).unwrap();
+        assert!(snapshot.contains("🙂 ok"), "{snapshot:?}");
+        assert!(!snapshot.chars().any(in_placeholder_area));
+        assert_late_join(20, 4, "✅ done 🙂🙂 ".as_bytes(), "next 🚀\r\n".as_bytes());
+    }
+
+    #[test]
+    fn gwt_emoji_does_not_move_the_wrap_point() {
+        // Ten emoji fill a line of ten columns exactly, as in xterm.js;
+        // counted on two columns each they would wrap after five.
+        let mut screen = SshScreen::new(10, 4);
+        screen.feed("🙂".repeat(10).as_bytes());
+        let term = screen.term.as_ref().unwrap();
+        assert_eq!(term.cursor().row, 0);
+        screen.feed(b"x");
+        assert_eq!(screen.term.as_ref().unwrap().cursor().row, 1);
+    }
+
+    #[test]
+    fn gwt_combining_mark_takes_no_column() {
+        let mut screen = SshScreen::new(20, 4);
+        screen.feed("e\u{301}t\u{e9} 👨\u{200d}👩 x\u{fe0f}".as_bytes());
+        // e, t, é, space, man, woman, space, x: eight columns.
+        assert_eq!(cursor_col(&screen), 8);
+        let snapshot = String::from_utf8(screen.snapshot().unwrap()).unwrap();
+        assert!(snapshot.contains("et\u{e9} 👨👩 x"), "{snapshot:?}");
+    }
+
+    #[test]
+    fn gwt_wide_characters_keep_two_columns() {
+        let mut screen = SshScreen::new(20, 4);
+        screen.feed("日本 ｆ".as_bytes());
+        assert_eq!(cursor_col(&screen), 7);
+        assert!(screen.placeholders.originals.is_empty());
+    }
+
+    #[test]
+    fn attack_private_use_characters_cannot_impersonate_a_lent_one() {
+        // The session prints the very code point that stands for the
+        // emoji in the emulator. It must come back as itself.
+        let mut screen = SshScreen::new(20, 4);
+        screen.feed("🙂".as_bytes());
+        let lent = screen.placeholders.lent[&'🙂'];
+        let mut text = String::new();
+        text.push(lent);
+        text.push('\u{10fffd}');
+        screen.feed(text.as_bytes());
+        let snapshot = String::from_utf8(screen.snapshot().unwrap()).unwrap();
+        let mut expected = String::from("🙂");
+        expected.push(lent);
+        expected.push('\u{10fffd}');
+        assert!(snapshot.contains(&expected), "{snapshot:?}");
+    }
+
+    #[test]
+    fn limit_lent_code_points_are_bounded() {
+        let mut screen = SshScreen::new(80, 24);
+        let mut text = String::new();
+        for index in 0..(MAX_PLACEHOLDERS as u32 + 500) {
+            text.push(char::from_u32(PLACEHOLDER_FIRST + index).unwrap());
+        }
+        screen.feed(text.as_bytes());
+        assert_eq!(screen.placeholders.originals.len(), MAX_PLACEHOLDERS);
+        assert_eq!(screen.placeholders.lent.len(), MAX_PLACEHOLDERS);
+        // Past the bound: the replacement character, one column wide.
+        assert_eq!(screen.placeholders.lend('🙂'), '\u{fffd}');
+        assert!(screen.snapshot().is_some());
+    }
+
+    #[test]
+    fn adapted_text_has_the_same_width_in_both_emulators() {
+        // Whatever comes in, what the emulator is fed is laid out by
+        // it as xterm.js lays out the original.
+        let mut placeholders = Placeholders::default();
+        let original = "a🙂é e\u{301} 日本 ✅ \u{1f1eb}\u{1f1f7} \u{100003} ｆ ⭐ 👍\u{1f3fd}";
+        let adapted = placeholders.adapt(original).into_owned();
+        let xterm: usize = original
+            .chars()
+            .map(|c| usize::from(xterm_width::width(c)))
+            .sum();
+        let emulator: usize = adapted
+            .chars()
+            .map(|c| if emulator_wide(c) { 2 } else { 1 })
+            .sum();
+        assert_eq!(emulator, xterm);
+        assert_eq!(
+            placeholders.restore(adapted).chars().count(),
+            original.chars().count() - 1
         );
     }
 
@@ -750,6 +978,7 @@ mod tests {
                 Just("\x1b[?25l"), Just("\x1b[4h"), Just("\x1b[4l"),
                 Just("\x1b7"), Just("\x1b8"), Just("\x1bM"), Just("\x1bH"),
                 Just("\x1b[3g"), Just("\x1b(0"), Just("\x1b(B"), Just("\x0e"),
+                Just("🙂"), Just("✅"), Just("e\u{301}"), Just("日本"), Just("\u{100001}"),
                 Just("\x0f"), Just("\x1b[?1h"), Just("\x1b[?2004h"),
             ]
             .prop_map(|s| s.as_bytes().to_vec()),
@@ -785,10 +1014,7 @@ mod tests {
             observer.feed(&snapshot);
             owner.feed(after);
             observer.feed(after);
-            prop_assert_eq!(
-                observer.term.as_ref().unwrap().dump(),
-                owner.term.as_ref().unwrap().dump()
-            );
+            prop_assert_eq!(state(&observer), state(&owner));
         }
 
         /// Fragmentation never changes the result, and never panics.

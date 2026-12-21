@@ -25,6 +25,7 @@ pub mod reason;
 pub mod revalidate;
 pub mod ssh_screen;
 pub mod target;
+pub mod xterm_width;
 
 pub use cause::EndCause;
 pub use hub::{
