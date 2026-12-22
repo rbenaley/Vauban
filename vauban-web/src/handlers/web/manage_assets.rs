@@ -229,6 +229,16 @@ fn apply_mcp_forward_identity(
     );
 }
 
+/// The account the form may set for this asset type. Vauban never signs in
+/// to an MCP server with an account and the form has no such field: one
+/// posted anyway is ignored.
+fn submitted_account(
+    asset_type: crate::models::asset::AssetType,
+    submitted: Option<&str>,
+) -> Option<&str> {
+    submitted.filter(|_| asset_type != crate::models::asset::AssetType::Mcp)
+}
+
 fn apply_mcp_transport(
     config: &mut serde_json::Value,
     asset_type: crate::models::asset::AssetType,
@@ -465,9 +475,8 @@ pub async fn create_asset_web(
         }
     };
 
-    let connection_username = form
-        .ssh_username
-        .as_deref()
+    let account = submitted_account(parsed_asset_type, form.ssh_username.as_deref());
+    let connection_username = account
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or("root");
@@ -482,7 +491,7 @@ pub async fn create_asset_web(
 
     let mut connection_config = build_connection_config(
         parsed_asset_type,
-        form.ssh_username.as_deref(),
+        account,
         form.ssh_auth_type.as_deref(),
         password,
         eff_private_key.as_deref(),
@@ -2195,10 +2204,11 @@ pub async fn update_asset_web(
         );
     }
 
+    let account = submitted_account(effective_asset_type, form.ssh_username.as_deref());
     let mut connection_config = compute_updated_connection_config(
         &existing.connection_config,
         effective_asset_type,
-        form.ssh_username.as_deref(),
+        account,
         form.ssh_auth_type.as_deref(),
         password,
         eff_update_private_key.as_deref(),
@@ -2369,9 +2379,7 @@ pub async fn update_asset_web(
     let gateway_moved = existing.asset_type == AssetType::Ssh
         && (form.hostname.trim() != existing.hostname || form.port != existing.port);
 
-    let updated_username = form
-        .ssh_username
-        .as_deref()
+    let updated_username = account
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(&existing.connection_username);
@@ -2892,6 +2900,63 @@ mod tests {
             );
 
             cursor = absolute + needle.len();
+        }
+    }
+
+    /// An account is kept as typed for every type but MCP, which has none.
+    #[test]
+    fn an_mcp_asset_takes_no_submitted_account() {
+        use crate::models::asset::AssetType;
+        for kind in AssetType::ALL.iter().copied() {
+            let kept = (kind != AssetType::Mcp).then_some("deploy");
+            assert_eq!(
+                super::submitted_account(kind, Some("deploy")),
+                kept,
+                "{kind}"
+            );
+            assert_eq!(super::submitted_account(kind, None), None, "{kind}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever is posted, MCP takes nothing and every other type takes
+        /// exactly what was posted.
+        #[test]
+        fn submitted_account_is_all_or_nothing(
+            typed in proptest::option::of(".{0,40}"),
+            pick in 0usize..crate::models::asset::AssetType::ALL.len(),
+        ) {
+            use crate::models::asset::AssetType;
+            let kind = AssetType::ALL[pick];
+            let got = super::submitted_account(kind, typed.as_deref());
+            if kind == AssetType::Mcp {
+                proptest::prop_assert_eq!(got, None);
+            } else {
+                proptest::prop_assert_eq!(got, typed.as_deref());
+            }
+        }
+    }
+
+    /// Invariant: create and edit store the account through
+    /// `submitted_account`. The form field is read directly only for the
+    /// SSH key comment and the SQL role.
+    #[test]
+    fn the_account_is_stored_through_submitted_account_only() {
+        let src = include_str!("manage_assets.rs");
+        let prod = src.split("\nmod tests {").next().unwrap_or_default();
+        for (name, next) in [
+            ("pub async fn create_asset_web(", "\npub async fn "),
+            ("pub async fn update_asset_web(", "\npub async fn "),
+        ] {
+            let body = prod.split(name).nth(1).unwrap_or_default();
+            let body = body.split(next).next().unwrap_or_default();
+            let body: String = body.split_whitespace().collect();
+            assert_eq!(body.matches("submitted_account(").count(), 1, "{name}");
+            assert_eq!(
+                body.matches("form.ssh_username").count(),
+                3,
+                "{name}: the SSH key comment, the SQL role and submitted_account"
+            );
         }
     }
 }

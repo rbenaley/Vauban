@@ -146,6 +146,25 @@ mod tests {
         );
     }
 
+    /// An MCP server has no account: its line is the address alone, where
+    /// an SSH line keeps `account@address`.
+    #[test]
+    fn a_deleted_mcp_asset_shows_no_account() {
+        let address = |kind: &str| {
+            let mut item = make_item();
+            item.asset_type = kind.to_string();
+            let html = make_template(vec![item]).render().expect("must render");
+            let start = html.find("break-all font-mono").expect("the address line");
+            let line = &html[start..start + html[start..].find("</p>").expect("its end")];
+            assert!(line.contains("10.10.10.99"), "{kind}: {line}");
+            line.to_string()
+        };
+        let mcp = address("mcp");
+        assert!(!mcp.contains("root") && !mcp.contains('@'), "{mcp}");
+        let ssh = address("ssh");
+        assert!(ssh.contains("root") && ssh.contains('@'), "{ssh}");
+    }
+
     #[test]
     fn test_renders_empty_state() {
         let template = make_template(vec![]);

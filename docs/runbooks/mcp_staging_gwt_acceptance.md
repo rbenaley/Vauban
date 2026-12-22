@@ -674,6 +674,11 @@ it can only be reached through Vauban. The lab server does the same with
 4. Tick **Remove upstream secret**, **Save**, and open a visit. Pass:
    refused upstream as in step 1, `"bearer_ok": false`. Type
    `lab-up-secret` again and save; then reset the lab mode.
+5. On the same **Edit** page of the MCP asset. Pass: there is no
+   **Account Name** (Vauban never signs in to an MCP server with an
+   account), and **Save** works. The **Edit** page of an SSH asset still
+   has it. Once an MCP asset is deleted, **Deleted assets** shows its
+   address alone, without `root@`.
 
 ## J2 -- a tunnel without a valid ticket does not stay open
 

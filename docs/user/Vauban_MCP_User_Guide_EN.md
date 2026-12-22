@@ -80,6 +80,8 @@ flowchart TD
 
 **Hostname** takes the host alone: a DNS name, an IPv4 or an IPv6 address, without `https://`, without a port and without a path (`127.0.0.1`, not `https://127.0.0.1:4143/mcp`). The port goes in **Port**. There is no path field: Vauban always calls `https://<hostname>:<port>/mcp`, so the MCP server must answer on `/mcp`. A value with `https://` is refused with *Hostname must be 1-255 characters: letters, digits, dots, colons, hyphens and underscores (no spaces)*.
 
+An MCP asset has no **Account Name**: Vauban never signs in to an MCP server with an account.
+
 **Upstream secret.** Many MCP servers (a CRM, for example) refuse any call without a shared secret, so that they can only be reached through Vauban. Type that secret in the **Upstream secret** card. Vauban sends it to the MCP server as `Authorization: Bearer <secret>` on every call, tool discovery included. It is stored encrypted for this asset and never shown again: the edit page only says whether one is stored. On the edit page, leave the field blank to keep the current secret, type a new value to replace it, or tick **Remove upstream secret** to remove it (not both). The secret cannot contain a line break, and it cannot be saved while the vault is down. Visits already open keep the secret they started with; the change applies to the next visit and the next discovery. The generic **Secret** field of SSH and RDP assets is not used for MCP.
 
 Vauban always talks to the MCP server in HTTPS, even on `127.0.0.1`, and checks the server key against the pin (`SHA256:<base64>` of the SubjectPublicKeyInfo). Without a pin, discover and sessions are refused.

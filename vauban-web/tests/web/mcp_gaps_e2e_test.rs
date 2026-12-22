@@ -2677,6 +2677,115 @@ async fn an_upstream_secret_set_on_create_is_sealed_for_the_asset_and_never_show
     test_db::cleanup(&mut conn).await;
 }
 
+/// Given an MCP asset, when its edit page is opened then it has no
+/// Account Name; when the form is saved without that field then the save
+/// goes through and the stored account and configuration are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn an_mcp_edit_has_no_account_name_and_saves_without_it() {
+    use vauban_web::schema::assets::dsl as a;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("no_acct")).await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let (_, hostname) = post_mcp_create(&server, app, &admin, &[]).await;
+    let (id, uuid, name) = created(&mut conn, &hostname).await;
+    // An asset saved while the field was still on the form.
+    diesel::update(a::assets.filter(a::id.eq(id)))
+        .set(a::connection_username.eq("legacy"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut before = stored_config(&mut conn, id).await;
+    // Any save drops this leftover of the create form, account or not.
+    before.as_object_mut().unwrap().remove("auth_type");
+
+    let csrf = app.generate_csrf_token();
+    let page = server
+        .get(&format!("/assets/manage/{uuid}/edit"))
+        .add_header(COOKIE, cookie(&admin, &csrf))
+        .await
+        .text();
+    assert!(page.contains("MCP transport"), "the MCP edit page");
+    assert!(!page.contains("vbn_account") && !page.contains("Account Name"));
+
+    let renamed = format!("{name}-renamed");
+    let resp = post_mcp_edit(
+        &server,
+        &admin,
+        uuid,
+        &renamed,
+        &hostname,
+        &csrf,
+        &csrf,
+        &[],
+    )
+    .await;
+    assert!(matches!(resp.status_code().as_u16(), 302 | 303));
+    let (stored_name, account): (String, String) = a::assets
+        .filter(a::id.eq(id))
+        .select((a::name, a::connection_username))
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(stored_name, renamed, "the save went through");
+    assert_eq!(account, "legacy");
+    assert_eq!(stored_config(&mut conn, id).await, before);
+}
+
+/// Attack: an account posted by hand for an MCP asset, under either name
+/// of the field, is ignored on create and on edit: neither the column nor
+/// the configuration keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn attack_an_account_posted_for_an_mcp_asset_is_ignored() {
+    use vauban_web::schema::assets::dsl as a;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("fg_acct")).await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let forged = "forged-account";
+
+    let (_, hostname) = post_mcp_create(&server, app, &admin, &[("ssh_username", forged)]).await;
+    let (id, uuid, name) = created(&mut conn, &hostname).await;
+    let account = a::assets
+        .filter(a::id.eq(id))
+        .select(a::connection_username);
+    let stored: String = account.first(&mut conn).await.unwrap();
+    assert_ne!(stored, forged, "create");
+    let config = stored_config(&mut conn, id).await;
+    assert!(!config.to_string().contains(forged), "create: {config}");
+
+    for field in ["vbn_account", "ssh_username"] {
+        let csrf = app.generate_csrf_token();
+        let renamed = format!("{name}-{field}");
+        let resp = post_mcp_edit(
+            &server,
+            &admin,
+            uuid,
+            &renamed,
+            &hostname,
+            &csrf,
+            &csrf,
+            &[(field, forged)],
+        )
+        .await;
+        assert!(matches!(resp.status_code().as_u16(), 302 | 303));
+        let (saved, after): (String, String) = a::assets
+            .filter(a::id.eq(id))
+            .select((a::name, a::connection_username))
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(saved, renamed, "{field}: the save went through");
+        assert_eq!(after, stored, "{field}");
+        let config = stored_config(&mut conn, id).await;
+        assert!(!config.to_string().contains(forged), "{field}: {config}");
+    }
+}
+
 /// Given an asset with an upstream secret, when the edit form is saved
 /// with the field blank the secret is kept (nothing re-sealed); with a new
 /// value it is replaced, sealed for the asset; ticking "Remove upstream
