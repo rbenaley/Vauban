@@ -63,6 +63,10 @@ pub const OBSERVER_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const DENIED_AUDIT_MIN_INTERVAL: Duration = Duration::from_secs(10);
 /// Operators remembered by the `Denied` audit limiter before a purge.
 const DENIED_AUDIT_MAX_ENTRIES: usize = 4096;
+/// Sessions one operator may have a refusal journaled about within
+/// [`DENIED_AUDIT_MIN_INTERVAL`]. Naming sessions at random neither
+/// fills the journal nor takes the room of another operator.
+pub const DENIED_AUDIT_MAX_PER_OPERATOR: usize = 8;
 
 /// Length of the header in front of every binary frame sent to an
 /// observer: kind (1), stream generation (4, LE), sequence (8, LE).
@@ -612,7 +616,12 @@ impl Session {
         match &st.screen {
             Screen::Ssh { screen, .. } => {
                 let (cols, rows) = screen.size().ok_or(EndCause::ScreenUnavailable)?;
-                let snapshot = screen.snapshot().ok_or(EndCause::ScreenUnavailable)?;
+                // One that would not fit in an empty queue is not a slow
+                // operator.
+                let snapshot = screen
+                    .snapshot()
+                    .filter(|bytes| FRAME_HEADER_LEN + bytes.len() <= OBSERVER_QUEUE_MAX_BYTES)
+                    .ok_or(EndCause::ScreenUnavailable)?;
                 slot.push(Queued::Sync(
                     serde_json::json!({
                         "type": "sync",
@@ -739,7 +748,8 @@ struct HubInner {
     quota: Arc<Mutex<Quota>>,
     tickets: Mutex<HashMap<[u8; 32], Ticket>>,
     sessions: Mutex<HashMap<Uuid, Arc<Session>>>,
-    denied_audit: Mutex<HashMap<(Uuid, Uuid), Instant>>,
+    /// By operator: the sessions a refusal was journaled about, and when.
+    denied_audit: Mutex<HashMap<Uuid, Vec<(Uuid, Instant)>>>,
     next_id: AtomicU64,
 }
 
@@ -932,29 +942,32 @@ impl LiveObservationHub {
     /// about `session` now. At most one per [`DENIED_AUDIT_MIN_INTERVAL`]
     /// for each pair, so that an account cannot flood the journal with
     /// refusals, nor hide a refusal on one session behind a harmless
-    /// one on another.
+    /// one on another. At most [`DENIED_AUDIT_MAX_PER_OPERATOR`] sessions
+    /// per operator in that time: past it, the refusal stays in the log
+    /// of the service.
     pub fn allow_denied_audit(&self, operator: Uuid, session: Uuid) -> bool {
         self.allow_denied_audit_at(operator, session, Instant::now())
     }
 
     fn allow_denied_audit_at(&self, operator: Uuid, session: Uuid, now: Instant) -> bool {
-        let key = (operator, session);
+        let recent = |at: &Instant| now.saturating_duration_since(*at) < DENIED_AUDIT_MIN_INTERVAL;
         let mut seen = lock(&self.inner.denied_audit);
-        if seen.len() >= DENIED_AUDIT_MAX_ENTRIES {
-            seen.retain(|_, at| now.saturating_duration_since(*at) < DENIED_AUDIT_MIN_INTERVAL);
-            // Still full of recent refusals: this one is not journaled.
-            // It stays in the log of the service.
+        if seen.len() >= DENIED_AUDIT_MAX_ENTRIES && !seen.contains_key(&operator) {
+            seen.retain(|_, sessions| sessions.iter().any(|(_, at)| recent(at)));
+            // As many accounts refused within the interval: not journaled.
             if seen.len() >= DENIED_AUDIT_MAX_ENTRIES {
                 return false;
             }
         }
-        match seen.get(&key) {
-            Some(at) if now.saturating_duration_since(*at) < DENIED_AUDIT_MIN_INTERVAL => false,
-            _ => {
-                seen.insert(key, now);
-                true
-            }
+        let sessions = seen.entry(operator).or_default();
+        sessions.retain(|(_, at)| recent(at));
+        if sessions.len() >= DENIED_AUDIT_MAX_PER_OPERATOR
+            || sessions.iter().any(|(known, _)| *known == session)
+        {
+            return false;
         }
+        sessions.push((session, now));
+        true
     }
 
     // ----- owner -----------------------------------------------------------
@@ -1241,8 +1254,17 @@ impl OwnerHandle {
     /// SSH: output bytes just forwarded to the owner.
     pub fn publish_ssh_output(&self, data: &[u8]) {
         self.with_state(|session, budget, st| {
-            if let Screen::Ssh { screen, .. } = &mut st.screen {
+            if let Screen::Ssh { screen, charge } = &mut st.screen
+                && screen.is_available()
+            {
                 screen.feed(data);
+                if !screen.is_available() {
+                    // The operators already watching go on: they get the
+                    // bytes the owner gets. Nobody else can join.
+                    warn!(session = %session.uuid, "live observation: the output asked too much \
+                           of the terminal emulator; this session can no longer be watched");
+                    *charge = None;
+                }
             }
             session.fan_out(budget, st, &Outgoing::SshOutput(data));
         });

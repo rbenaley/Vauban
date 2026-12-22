@@ -767,6 +767,54 @@ async fn observation_without_owner_ack_is_rejected() {
     );
 }
 
+/// The login disappears between the ticket and the owner's
+/// acknowledgement, and nobody tells the hub: the rights are asked once
+/// more before the first picture.
+#[tokio::test]
+#[serial]
+async fn attack_login_revoked_before_the_first_picture_is_rejected() {
+    use diesel::prelude::*;
+    use diesel_async::RunQueryDsl;
+    use vauban_web::schema::auth_sessions;
+
+    let rig = rig().await;
+    let scene = Scene::new(rig, "ssh").await;
+    let mut owner = rig
+        .owner_ws("terminal", scene.session, &scene.owner.token)
+        .await;
+    rig.ssh.send(&ssh_data(&scene, b"secret\r\n"));
+
+    let ticket = rig.ticket(scene.session, &scene.operator.token).await;
+    let mut observer = rig
+        .observe_ws(scene.session, &scene.operator.token, &ticket)
+        .await
+        .unwrap();
+    let (generation, _) = next_notice(&mut owner).await;
+    {
+        let mut conn = rig.app.get_conn().await;
+        diesel::delete(
+            auth_sessions::table.filter(auth_sessions::user_id.eq(scene.operator.user.id)),
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    ack(&mut owner, generation).await;
+
+    refused_without_a_frame(&mut observer, "auth_expired").await;
+    notice_reaching(&mut owner, 0).await;
+    let denied = rig
+        .audit
+        .wait_for(scene.session, AuditEventType::SessionObservationDenied, 1)
+        .await;
+    assert_eq!(denied[0].details["cause"], "auth_expired");
+    assert_eq!(
+        rig.audit
+            .count(scene.session, AuditEventType::SessionObservationStarted),
+        0
+    );
+}
+
 /// Nobody is on the owner's side to be told: no observation.
 #[tokio::test]
 #[serial]
@@ -1289,6 +1337,112 @@ async fn gwt_logout_ends_the_view_at_once() {
         next(&mut owner).await,
         Got::Binary(b"still-mine\r\n".to_vec())
     );
+}
+
+/// The operator logs in again from the same browser: the new login
+/// replaces the old one, and the view opened from the old one ends.
+#[tokio::test]
+#[serial]
+async fn gwt_new_login_from_the_same_browser_ends_the_replaced_view() {
+    use crate::fixtures::{create_test_user_with_mfa, current_totp_for, unique_name};
+    use diesel::prelude::*;
+    use diesel_async::RunQueryDsl;
+    use vauban_web::schema::users;
+
+    let rig = rig().await;
+    let scene = Scene::new(rig, "ssh").await;
+    let username = unique_name("lv_relogin");
+    let operator = {
+        let mut conn = rig.app.get_conn().await;
+        create_test_user_with_mfa(&mut conn, &rig.app.auth_service, &username).await
+    };
+    let login = || async {
+        let mut conn = rig.app.get_conn().await;
+        diesel::update(users::table.filter(users::id.eq(operator.user.id)))
+            .set((
+                users::is_staff.eq(true),
+                users::last_totp_used_window.eq::<Option<i64>>(None),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let response = rig
+            .http()
+            .post("/api/v1/auth/login")
+            .add_header(axum::http::header::USER_AGENT, "Mozilla/5.0 (Live Browser)")
+            .json(&serde_json::json!({
+                "username": username,
+                "password": operator.password,
+                "mfa_code": current_totp_for(&operator.mfa_secret),
+            }))
+            .await;
+        assert_eq!(response.status_code().as_u16(), 200, "{}", response.text());
+        response.json::<serde_json::Value>()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let first = login().await;
+    let mut owner = rig
+        .owner_ws("terminal", scene.session, &scene.owner.token)
+        .await;
+    let ticket = rig.ticket(scene.session, &first).await;
+    let mut observer = rig
+        .observe_ws(scene.session, &first, &ticket)
+        .await
+        .unwrap();
+    let (generation, _) = next_notice(&mut owner).await;
+    ack(&mut owner, generation).await;
+    next_frame(&mut observer, 0x10).await;
+
+    login().await;
+    let (cause, code) = ending(&mut observer).await;
+    assert_eq!((cause.as_str(), code), ("auth_expired", Some(4401)));
+    notice_reaching(&mut owner, 0).await;
+}
+
+/// A database that hangs without an error: the re-check gives up, and
+/// giving up ends the view.
+#[tokio::test]
+#[serial]
+async fn gwt_silent_decision_service_fails_closed() {
+    use diesel_async::AsyncPgConnection;
+    use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+    use diesel_async::pooled_connection::deadpool::Pool;
+    use secrecy::ExposeSecret;
+    use vauban_web::middleware::auth::AuthUser;
+    use vauban_web::services::live_observation::EndCause;
+    use vauban_web::services::live_observation::revalidate::{REVALIDATE_TIMEOUT, revalidate};
+
+    let rig = rig().await;
+    let mut state = rig.state.clone();
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+        state.config.database.url.expose_secret(),
+    );
+    state.db_pool = Pool::builder(manager).max_size(1).build().unwrap();
+    // The only connection is taken and never given back.
+    let _held = state.db_pool.get().await.unwrap();
+
+    let operator = AuthUser {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        username: "alice".to_owned(),
+        mfa_verified: true,
+        is_superuser: false,
+        is_staff: true,
+    };
+    let answer = tokio::time::timeout(
+        REVALIDATE_TIMEOUT + WAIT,
+        revalidate(
+            &state,
+            uuid::Uuid::new_v4(),
+            &operator,
+            uuid::Uuid::new_v4(),
+        ),
+    )
+    .await
+    .expect("the re-check never gave up");
+    assert_eq!(answer, Some(EndCause::RevalidationUnavailable));
 }
 
 /// The session is terminated: the view ends with it.

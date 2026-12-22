@@ -3509,7 +3509,7 @@ async fn live_revalidation(
 /// Order of the admission, each step refusing with a stable cause:
 /// description of the session, audit journal reachable, place in the
 /// hub (which announces the operator to the owner's page), the page's
-/// acknowledgement, the durable `SessionObservationStarted` event, and
+/// acknowledgement, the operator's rights once more, the durable `SessionObservationStarted` event, and
 /// only then the first image.
 ///
 /// PASSIVE: this task writes to the operator's socket and to the audit
@@ -3571,6 +3571,11 @@ async fn handle_live_observation_socket(
         observer
             .wait_owner_ack(Duration::from_millis(config.notice_ack_timeout_ms))
             .await?;
+        // A right withdrawn since the ticket was spent found no view to
+        // cut. From the place taken above on, the hub cuts this one.
+        if let Some(cause) = revalidate(&state, session, &user, auth_session).await {
+            return Err(cause);
+        }
         if let Err(cause) =
             journal::write_started(&state, journal::started(&observer_identity, &target)).await
         {

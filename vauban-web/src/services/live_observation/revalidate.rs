@@ -11,7 +11,8 @@
 //! database blip, this check fails closed: a question that cannot be
 //! answered ends the view with `revalidation_unavailable`. Losing a
 //! view costs the operator a click; keeping one that should have been
-//! cut is a disclosure.
+//! cut is a disclosure. A question left without an answer for
+//! [`REVALIDATE_TIMEOUT`] counts as one that cannot be answered.
 
 use std::time::Duration;
 
@@ -28,6 +29,10 @@ use crate::services::session_activity::{self, LoginRoles, Unavailable};
 /// Longest time an observation runs between two re-checks. Same period
 /// as the owner sockets' `REVALIDATE_INTERVAL_SECS`.
 pub const REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Longest wait for the three answers. A database or a decision service
+/// that hangs without an error must not keep a view open.
+pub const REVALIDATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the three questions answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,8 +74,23 @@ pub fn verdict(answers: &Answers) -> Option<EndCause> {
     }
 }
 
-/// Ask the three questions for one observation. `None`: it may go on.
+/// Ask the three questions for one observation, in bounded time.
+/// `None`: it may go on.
 pub async fn revalidate(
+    state: &AppState,
+    session: Uuid,
+    operator: &AuthUser,
+    auth_session: Uuid,
+) -> Option<EndCause> {
+    tokio::time::timeout(
+        REVALIDATE_TIMEOUT,
+        ask(state, session, operator, auth_session),
+    )
+    .await
+    .unwrap_or(Some(EndCause::RevalidationUnavailable))
+}
+
+async fn ask(
     state: &AppState,
     session: Uuid,
     operator: &AuthUser,

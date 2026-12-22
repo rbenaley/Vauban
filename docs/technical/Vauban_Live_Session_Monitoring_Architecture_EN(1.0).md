@@ -204,6 +204,7 @@ sequenceDiagram
     W->>H: join
     H->>O: notice (generation n, 1 operator)
     O-->>H: acknowledgement (generation n)
+    W->>A: login, rights and session once more
     W->>U: SessionObservationStarted
     U-->>W: AuditAck (on disk)
     W->>H: go live
@@ -222,10 +223,12 @@ upgrade sends no picture:
 | No audit client | `audit_unavailable`, the owner is not even told | `observation_without_audit_client_is_rejected` |
 | No owner socket | `owner_absent` | `observation_without_an_owner_page_is_rejected` |
 | No acknowledgement in time | `owner_client_unsupported` | `observation_without_owner_ack_is_rejected` |
+| A right withdrawn since the ticket was presented | The cause of the re-check (§5) | `attack_login_revoked_before_the_first_picture_is_rejected` |
 | Journal refuses or stays silent | `audit_refused`, `audit_unavailable` | `observation_without_audit_ack_is_rejected` |
 
-The order of the last three is pinned in the source
-(`live_socket_shows_nothing_before_the_durable_audit_event`) and
+The order of these steps is pinned in the source
+(`live_socket_shows_nothing_before_the_durable_audit_event`,
+`rights_are_asked_again_between_the_notice_and_the_first_picture`) and
 checked on the wire
 (`gwt_operator_watches_an_ssh_session_after_notice_and_audit`).
 
@@ -331,6 +334,7 @@ its last message does not delay the journal
 | Audit acknowledgement | 6 s for the whole write, queueing included | The view is refused: `audit_unavailable` |
 | First picture | 10 s after a `sync` | The view ends: `sync_timeout` |
 | Re-check | every 30 s | See below |
+| Answer to a re-check | 10 s | The view ends: `revalidation_unavailable` |
 | Pause | `owner_detach_grace_seconds` (60 s) | The view ends: `owner_detached` |
 | Duration of a view | `max_duration_seconds` (1 h) | The view ends: `max_duration` |
 
@@ -351,19 +355,26 @@ counts within 30 seconds on a socket opened before it
 **Fail closed.** The owner's sockets keep a session open through a
 short database outage: cutting an administrator's work because a
 query timed out would be worse than the risk. A view is the opposite
-case. A question that cannot be answered ends the view with
-`revalidation_unavailable`
+case. A question that cannot be answered, or is not within 10
+seconds, ends the view with `revalidation_unavailable`
 (`gwt_unreachable_database_fails_closed`,
-`gwt_unreachable_decision_service_fails_closed`). The re-check runs
+`gwt_unreachable_decision_service_fails_closed`,
+`gwt_silent_decision_service_fails_closed`). The re-check runs
 beside the stream, so a slow answer does not hold frames back.
 
-**Immediate cuts.** Three events do not wait for the next re-check:
+**Immediate cuts.** Four events do not wait for the next re-check:
 
 | Event | Effect |
 |---|---|
 | The operator logs out | Views opened from that login end with `auth_expired` (`gwt_logout_ends_the_view_at_once`) |
+| The operator logs in again from the same browser and address | The new login replaces the old one; views opened from the old one end with `auth_expired` (`gwt_new_login_from_the_same_browser_ends_the_replaced_view`) |
 | Login sessions of the operator are revoked | The views opened from them end with `auth_expired`; tickets not yet used are destroyed (`attack_ticket_of_a_revoked_operator_is_rejected`) |
 | The session is terminated or closes | Every view of it ends with `session_ended` (`gwt_terminating_the_session_ends_the_view`) |
+
+The login is deleted before the views are cut, and a view being
+opened takes its place in the hub before the rights are asked for the
+last time (§4.1). A withdrawal therefore meets the view on one side or
+the other (`logout_deletes_the_login_before_it_cuts_the_views`).
 
 **Pause.** When the owner's socket goes away, the operators receive
 `{"type":"paused","cause":"owner_disconnected"}` and no more frames.
@@ -407,6 +418,23 @@ get their own code points back in the snapshot. The width tables are
 transcribed from the bundled file and a test fails when they differ
 (`combining_tables_are_those_of_the_bundled_xterm`,
 `width_rules_are_those_of_the_bundled_xterm`).
+
+**Hostile output.** What a session prints is chosen by the remote
+host, and a few bytes can ask an emulator for a lot: `ESC[65535b`
+prints one character 65,535 times, `ESC c` rebuilds the grid. The
+output is given to `avt` in pieces that each add a bounded number of
+cells, and the sequences that cost more than their own bytes are paid
+from a credit: 10 million cells at once, refilled at 20,000 cells per
+millisecond, which is one hundred full screens of the largest size per
+second. A session that spends it is no longer tracked: it cannot be
+watched any more (`screen_unavailable`, with a warning in the log),
+its memory is given back, its owner notices nothing and an operator
+already watching goes on
+(`attack_repeated_character_cannot_exhaust_the_memory`,
+`attack_costly_sequences_are_cut_short`,
+`attack_costly_output_ends_the_tracking_not_the_session`). Ordinary
+output does not reach the bound
+(`gwt_ordinary_output_never_spends_the_credit`).
 
 The operator's terminal has the owner's size, no keyboard
 (`disableStdin`) and no handler that could send anything
@@ -540,9 +568,8 @@ asks `vauban-access`, through the seam, with the intent `Observe`.
 | It is active and connected | Not found (`test_observe_denied_until_active_and_connected`) |
 | The access rule under which the owner opened it still applies | Not found |
 
-The question is asked three times in the life of a view: when the
-ticket is issued, before the socket is upgraded, and at every
-re-check.
+The question is asked when the ticket is issued, before the socket is
+upgraded, before the first picture, and at every re-check.
 
 ### 9.3 The Gates of a Request
 
@@ -566,7 +593,7 @@ Hiding the button is a courtesy; the gates above are the control.
 | `SessionObservationStarted` | Before the first picture | Yes: no durable acknowledgement, no view |
 | `SessionObservationStopped` | A view ends for a cause that is not a withdrawal of right | No: the view is already cut |
 | `SessionObservationRevoked` | A view ends because a right was withdrawn or could not be checked (`auth_expired`, `permission_revoked`, `access_revoked`, `revalidation_unavailable`) | No |
-| `SessionObservationDenied` | An attempt is refused, before or after the upgrade | No, and at most one per operator and session every 10 seconds |
+| `SessionObservationDenied` | An attempt is refused, before or after the upgrade | No, and within 10 seconds at most one per operator and session, and eight per operator |
 
 Every event carries the operator as the acting user, the session, the
 source address and a JSON body:
@@ -602,9 +629,10 @@ One case has a `Started` without a view. When the journal does not
 answer in time, the view is refused, but the journal may have written
 the event all the same. A `Stopped` with the same `observation_id`,
 the cause `audit_unavailable` and a duration of zero is then sent, so
-that the journal never shows a view without an end
+that the opening event does not stay without an end
 (`observation_without_audit_ack_is_rejected`). A journal that answers
-with a refusal wrote nothing: nothing is closed.
+with a refusal wrote nothing: nothing is closed. An end can still be
+missing after a crash: see §13.3.
 
 **No journal, no view, in every environment.** Elsewhere in Vauban,
 an instance started without `vauban-audit` (a development setup)
@@ -618,7 +646,11 @@ per operator and session, so that a script retrying a forged ticket
 cannot fill the journal
 (`limit_denied_audit_once_per_interval_per_operator`), and a refusal
 on one session does not hide one on another
-(`attack_refusal_on_one_session_does_not_hide_one_on_another`).
+(`attack_refusal_on_one_session_does_not_hide_one_on_another`). An
+operator has at most eight sessions journaled this way within 10
+seconds: naming sessions at random neither floods the journal nor
+silences the refusals of others
+(`attack_random_sessions_neither_flood_nor_silence_the_denied_journal`).
 
 ---
 
@@ -702,7 +734,7 @@ close frame.
 | `owner_detached` | 4410 | Stopped | The owner's socket did not come back within the grace period |
 | `slow_observer` | none | Stopped | The operator's page did not read fast enough |
 | `sync_timeout` | 4410 | Stopped | No first picture within 10 seconds |
-| `screen_unavailable` | 4410 | Stopped | The terminal state of the session is lost |
+| `screen_unavailable` | 4410 | Stopped | The terminal state of the session is lost (no memory left, or output that asked too much of the emulator, §6.1), or its snapshot is larger than the queue of an operator |
 | `max_duration` | 4410 | Stopped | The longest view was reached |
 | `memory_limit` | 4410 | Stopped | The memory budget of the feature was reached |
 | `auth_expired` | 4401 | Revoked | The operator's login ended |
@@ -728,6 +760,8 @@ the `Denied` event.
 | `owner_client_unsupported` | The owner's page did not acknowledge the notice in time |
 | `audit_unavailable` | No audit client, or no answer of the journal in time |
 | `audit_refused` | The journal answered that it could not write |
+| `auth_expired`, `permission_revoked`, `access_revoked`, `session_ended`, `revalidation_unavailable` | The last check before the first picture failed; same meaning as in §12.3 |
+| `screen_unavailable` | The terminal state of the session is lost; same meaning as in §12.3 |
 
 ---
 
@@ -816,7 +850,22 @@ correct.
 **Lock-out after failed second factors.** The lock-out path deletes
 the login sessions of an account without telling the hub. A view
 opened from such a login is cut by the next re-check, within 30
-seconds, and not at once as on a logout.
+seconds, and not at once as on a logout. The same holds for a
+password reset from the command line: it reaches `vauban-web` through
+the supervisor, on a path that does not know the hub.
+
+**An end can be missing from the journal.** The closing event is
+written when the view closes, without a retry. If `vauban-web` stops
+abruptly, or if `vauban-audit` is down at that moment, the journal
+keeps a `Started` with no end. The view itself is over: it does not
+outlive the process, and never lasts longer than
+`max_duration_seconds` after its `Started`.
+
+**The remote host can make its own session unwatchable.** By printing
+enough costly sequences (§6.1), it makes the terminal state lost for
+the rest of the session. This does not hide the session: the owner's
+page, the recording and the views already open go on, and
+`vauban-web` logs a warning that names the session.
 
 **Two parsers.** The terminal state is rebuilt by one emulator and
 shown to the owner by another. Their character widths are pinned to
@@ -907,4 +956,4 @@ cause of §12.3).
 | The view ends with `slow_observer` | The operator's link or browser cannot follow the session; the owner was not affected |
 | The view ends with `revalidation_unavailable` | The database or `vauban-access` did not answer a re-check; the owner's session went on |
 | Views are refused with a `quota_*` cause | The bounds of §12.1; a ticket never used holds its place for 30 seconds |
-| A `Denied` event is missing for a refused attempt | At most one is written per operator and session every 10 seconds; the refusal itself is in the log of `vauban-web` |
+| A `Denied` event is missing for a refused attempt | Within 10 seconds, at most one is written per operator and session, and eight per operator; the refusal itself is in the log of `vauban-web` |

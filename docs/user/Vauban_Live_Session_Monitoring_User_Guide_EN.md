@@ -192,7 +192,7 @@ not why.
 | The session owner's page could not display the observation notice | The owner's page is older than the feature | Ask the owner to reload the page, or wait |
 | The audit journal is unavailable / refused the event | The view cannot be recorded, so it does not start | Tell an administrator |
 | Too many operators are already watching this session | A limit is reached | Wait for somebody to leave |
-| The current screen of this session is not available | Vauban had no memory left to keep the screen of this session | Tell an administrator (`max_memory_bytes`) |
+| The current screen of this session is not available | Vauban had no memory left to keep the screen of this session, or the session printed something too costly to follow | Tell an administrator: the log of `vauban-web` says which (`max_memory_bytes` for the first) |
 | The session has ended | The owner closed it, lost the connection, or it was disconnected | Nothing: use the recording if there is one |
 | Your connection is too slow to follow this session live | Your browser could not keep up | Check your link; the owner was not affected |
 | Your right to watch could not be re-checked | Vauban could not verify your permission and closed the view | Open it again in a moment |

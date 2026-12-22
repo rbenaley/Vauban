@@ -337,3 +337,55 @@ fn observer_socket_task_holds_no_proxy_client() {
     // The owner loops do: the probe sees it there.
     assert!(source.contains("proxy_client.send_data("));
 }
+
+/// The positions of `steps` in `source`, which must follow each other.
+fn assert_in_order(source: &str, steps: &[&str]) {
+    let mut from = 0;
+    for step in steps {
+        let at = source[from..]
+            .find(step)
+            .unwrap_or_else(|| panic!("`{step}` is missing or comes too early"));
+        from += at + step.len();
+    }
+}
+
+/// A view being opened while a login is withdrawn is seen by one side
+/// or the other: the place in the hub comes before the last question,
+/// and the row is deleted before the hub is told.
+#[test]
+fn rights_are_asked_again_between_the_notice_and_the_first_picture() {
+    let source = read("src/handlers/websocket.rs");
+    let socket = &source[source
+        .find("async fn handle_live_observation_socket(")
+        .expect("the observer socket task")..];
+    assert_in_order(
+        socket,
+        &[
+            ".join(",
+            ".wait_owner_ack(",
+            "revalidate(&state, session, &user, auth_session)",
+            "write_started(",
+            ".go_live()",
+        ],
+    );
+}
+
+#[test]
+fn logout_deletes_the_login_before_it_cuts_the_views() {
+    let source = read("src/handlers/auth.rs");
+    let logout = between(&source, "pub async fn logout(", "pub async fn logout_web(");
+    assert_in_order(logout, &["diesel::delete(", ".end_auth_session("]);
+    assert_eq!(logout.matches(".end_auth_session(").count(), 1);
+}
+
+/// What the remote host prints reaches the emulator metered, whatever
+/// the path.
+#[test]
+fn session_output_reaches_the_emulator_metered_only() {
+    let source = read("src/services/live_observation/ssh_screen.rs");
+    let production = &source[..source.find("#[cfg(test)]").expect("the unit tests")];
+    let feeds = production.matches("term.feed(").count();
+    let metered = between(production, "fn feed_metered(", "\nfn is_control(");
+    assert_eq!(feeds, metered.matches("term.feed(").count());
+    assert_eq!(feeds, 2);
+}

@@ -235,7 +235,17 @@ the owner.
 Run the [adversarial review](adversarial_review.md) on the release,
 with these targets: the socket of the operator as an input channel;
 the ticket outside its page; the acknowledgement forged from another
-socket; a view kept through a withdrawn right; the banner hidden.
+socket; a view kept through a withdrawn right; the banner hidden; the
+output of a hostile host as a load on `vauban-web`.
+
+A source review was done on 2026-12-21, before the release. It found
+six points: the memory and time a hostile output could cost, the
+refusals journaled for random sessions, a re-check that never answers,
+a logout while a view opens, a login replaced by a new one, and an end
+missing from the journal after a crash. The first five are corrected
+and tested, except the password reset from the command line; that and
+the last one are limits stated in §13.3 of the architecture document.
+Repeat the review on the packaged release.
 
 ## Result
 

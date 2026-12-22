@@ -997,20 +997,61 @@ fn attack_refusal_on_one_session_does_not_hide_one_on_another() {
 }
 
 #[test]
+fn attack_random_sessions_neither_flood_nor_silence_the_denied_journal() {
+    let hub = hub();
+    let (noisy, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let t0 = Instant::now();
+    // One account names a new session at every attempt.
+    let written = (0..10_000)
+        .filter(|_| hub.allow_denied_audit_at(noisy, Uuid::new_v4(), t0))
+        .count();
+    assert_eq!(written, DENIED_AUDIT_MAX_PER_OPERATOR);
+    assert_eq!(lock(&hub.inner.denied_audit).len(), 1);
+    // The refusals of the others are journaled all the same.
+    assert!(hub.allow_denied_audit_at(other, Uuid::new_v4(), t0));
+    // And its own again once the interval is over.
+    assert!(hub.allow_denied_audit_at(noisy, Uuid::new_v4(), t0 + DENIED_AUDIT_MIN_INTERVAL));
+}
+
+/// The remote host prints what costs the emulator most. The owner and
+/// the operator already there lose nothing; nobody can join; the memory
+/// charged for the screen is given back.
+#[test]
+fn attack_costly_output_ends_the_tracking_not_the_session() {
+    let hub = hub();
+    let session = Uuid::new_v4();
+    let owner = hub.attach_owner(session, Protocol::Ssh).unwrap();
+    let mut early = live(&hub, &owner, session, Uuid::new_v4());
+    drain(&mut early);
+    assert!(hub.inner.screens.used.load(Ordering::Acquire) > 0);
+
+    let hostile = "x\x1b[65535b".repeat(4096);
+    owner.publish_ssh_output(hostile.as_bytes());
+    owner.publish_ssh_output(b"after");
+    let events = drain(&mut early);
+    assert_eq!(
+        frames(&events).len(),
+        2,
+        "the bytes still reach the operator"
+    );
+    assert_eq!(hub.inner.screens.used.load(Ordering::Acquire), 0);
+
+    let mut late = join(&hub, session, Uuid::new_v4());
+    owner.ack(late.required_generation());
+    assert_eq!(late.go_live(), Err(EndCause::ScreenUnavailable));
+}
+
+#[test]
 fn limit_denied_audit_memory_is_bounded() {
     let hub = hub();
     let t0 = Instant::now();
-    let operator = Uuid::new_v4();
     for _ in 0..(DENIED_AUDIT_MAX_ENTRIES * 2) {
-        hub.allow_denied_audit_at(operator, Uuid::new_v4(), t0);
+        hub.allow_denied_audit_at(Uuid::new_v4(), Uuid::new_v4(), t0);
     }
-    // One account naming many sessions cannot grow the table: past the
-    // bound, a refusal is no longer journaled.
     assert_eq!(
         lock(&hub.inner.denied_audit).len(),
         DENIED_AUDIT_MAX_ENTRIES
     );
-    assert!(!hub.allow_denied_audit_at(operator, Uuid::new_v4(), t0));
     // Entries older than the interval are purged once the map is full.
     assert!(hub.allow_denied_audit_at(
         Uuid::new_v4(),

@@ -35,6 +35,19 @@
 //! point back in the snapshot; a zero-width character, which xterm.js
 //! merges into the cell before it, is left out.
 //!
+//! # Hostile output
+//!
+//! What a session prints is chosen by the remote host. A few bytes can
+//! ask the emulator for a lot: `ESC[65535b` prints a character 65535
+//! times, `ESC c` rebuilds the whole grid. And `avt` only drops the rows
+//! that scrolled out at the end of a call, so one call with a whole
+//! frame of such sequences would hold gigabytes. The output is therefore
+//! given to `avt` in pieces that each add a bounded number of cells, and
+//! the sequences that cost more than their own bytes are paid from a
+//! credit that refills with time ([`WORK_BURST`], [`WORK_PER_MS`]). A
+//! session that spends it is no longer tracked: it cannot be watched,
+//! and its owner notices nothing.
+//!
 //! # Limits
 //!
 //! A combining mark is absent from the snapshot: `e` followed by a
@@ -50,6 +63,7 @@
 
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::{Duration, Instant};
 
 use avt::ansi::{
     AnsiMode, AnsiModes, CtcOp, CursorPresentation, DecMode, DecModes, EdScope, ElScope, Function,
@@ -79,6 +93,146 @@ const PLACEHOLDER_LAST: u32 = 0x10_FFFD;
 
 /// Bytes charged to the memory budget for one cell of one buffer.
 const CELL_COST_BYTES: usize = 24;
+
+/// Cells the emulator may write at once for sequences that cost more
+/// than their own bytes: some sixty full screens of the largest size,
+/// thousands of an ordinary one.
+pub const WORK_BURST: u64 = 10_000_000;
+/// Cells of that credit given back every millisecond: a hundred full
+/// screens of the largest size per second.
+pub const WORK_PER_MS: u64 = 20_000;
+/// Cells the emulator may add before it is made to drop the rows that
+/// scrolled out. One function can add its own cells on top.
+const PENDING_CELLS: usize = 65_536;
+/// Longest run of text given to the emulator as one function.
+const TEXT_RUN_BYTES: usize = 4096;
+
+/// What a function asks of the emulator beyond the bytes it is made of:
+/// the cells it writes, weighted by how slowly it writes them, and the
+/// cells it may add to the buffer until the rows that scrolled out are
+/// dropped.
+fn cost(function: &Function<'_>, cols: usize, rows: usize) -> (u64, usize) {
+    let screen = cols * rows;
+    let lines = |n: u16| usize::from(n).clamp(1, rows) * cols;
+    let (work, added) = match function {
+        Function::Print(text) => (0, text.len() + cols),
+        Function::Lf | Function::Nel => (0, cols),
+        Function::Rep(n) => {
+            let n = usize::from(*n).max(1);
+            (n * 4, n + cols)
+        }
+        Function::Decaln => (screen * 4, 0),
+        Function::Ris => (screen, screen),
+        Function::Ed(_) => (screen, screen),
+        Function::Il(n) | Function::Dl(n) | Function::Su(n) | Function::Sd(n) => {
+            (lines(*n), lines(*n))
+        }
+        Function::Decset(modes) | Function::Decrst(modes) => {
+            let switches = modes
+                .as_slice()
+                .iter()
+                .filter(|mode| {
+                    matches!(
+                        mode,
+                        DecMode::AltScreenBuffer | DecMode::SaveCursorAltScreenBuffer
+                    )
+                })
+                .count();
+            (switches * screen, switches * screen)
+        }
+        // At most one row, or the state of the terminal.
+        _ => (0, 0),
+    };
+    (u64::try_from(work).unwrap_or(u64::MAX), added)
+}
+
+/// The credit costly sequences are paid from.
+struct WorkCredit {
+    left: u64,
+    refilled_at: Option<Instant>,
+}
+
+impl WorkCredit {
+    fn new() -> Self {
+        Self {
+            left: WORK_BURST,
+            refilled_at: None,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let since = self
+            .refilled_at
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        let millis = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
+        // A fraction of a millisecond is kept for the next refill.
+        if self.refilled_at.is_none() || millis > 0 {
+            self.refilled_at = Some(now);
+        }
+        self.left = self
+            .left
+            .saturating_add(millis.saturating_mul(WORK_PER_MS))
+            .min(WORK_BURST);
+    }
+
+    /// Whether there was enough left.
+    fn spend(&mut self, work: u64) -> bool {
+        let rest = self.left.checked_sub(work);
+        self.left = rest.unwrap_or(0);
+        rest.is_some()
+    }
+}
+
+/// The output asked for more work than the credit allows.
+struct Overspent;
+
+/// Give `text` to the emulator in pieces of bounded weight.
+///
+/// `meter` parses the same text one step ahead, to know what a sequence
+/// asks for before the emulator does it.
+fn feed_metered(
+    term: &mut avt::Terminal,
+    meter: &mut avt::Parser,
+    credit: &mut WorkCredit,
+    text: &str,
+) -> Result<(), Overspent> {
+    let (cols, rows) = term.size();
+    let (mut fed, mut at, mut pending) = (0, 0, 0_usize);
+    while let Some(rest) = text.get(at..).filter(|rest| !rest.is_empty()) {
+        let run = if meter.state == ParserState::Ground {
+            rest.find(is_control)
+                .unwrap_or(rest.len())
+                .min(rest.floor_char_boundary(TEXT_RUN_BYTES))
+        } else {
+            0
+        };
+        // Inside a sequence, one character at a time: it ends where the
+        // meter says so.
+        let step = match run {
+            0 => rest.chars().next().map_or(rest.len(), char::len_utf8),
+            run => run,
+        };
+        for function in meter.feed(rest.get(..step).unwrap_or(rest)) {
+            let (work, added) = cost(&function, cols, rows);
+            if !credit.spend(work) {
+                return Err(Overspent);
+            }
+            pending = pending.saturating_add(added);
+        }
+        at += step;
+        if pending >= PENDING_CELLS {
+            term.feed(text.get(fed..at).unwrap_or_default());
+            (fed, pending) = (at, 0);
+        }
+    }
+    term.feed(text.get(fed..).unwrap_or_default());
+    Ok(())
+}
+
+/// Whether `c` ends a run of printed text (C0, DEL and C1).
+fn is_control(c: char) -> bool {
+    c < '\u{20}' || ('\u{7f}'..='\u{9f}').contains(&c)
+}
 
 /// Upper bound of the memory one screen of this size holds: two buffers
 /// (normal and alternate) of `cols x rows` cells.
@@ -202,9 +356,13 @@ fn align_escapes<'a>(text: &'a str, after_escape: &mut bool) -> std::borrow::Cow
 
 /// The visible state of one SSH terminal, rebuilt from the proxy output.
 pub struct SshScreen {
-    /// `None` once the emulator panicked: the screen is lost for good and
-    /// no snapshot is served from a state nobody can vouch for.
+    /// `None` once the emulator panicked or the output asked too much of
+    /// it: the screen is lost for good and no snapshot is served from a
+    /// state nobody can vouch for.
     term: Option<avt::Terminal>,
+    /// Reads the output one step ahead of `term`.
+    meter: avt::Parser,
+    credit: WorkCredit,
     /// Bytes of a UTF-8 character cut by a frame boundary (at most 3).
     carry: Vec<u8>,
     /// Characters the emulator sees under another code point.
@@ -219,6 +377,8 @@ impl SshScreen {
         let (cols, rows) = clamp_size(cols, rows);
         Self {
             term: avt::Terminal::new(usize::from(cols), usize::from(rows)).ok(),
+            meter: avt::Parser::new(),
+            credit: WorkCredit::new(),
             carry: Vec::new(),
             placeholders: Placeholders::default(),
             after_escape: false,
@@ -229,6 +389,8 @@ impl SshScreen {
     pub fn lost() -> Self {
         Self {
             term: None,
+            meter: avt::Parser::new(),
+            credit: WorkCredit::new(),
             carry: Vec::new(),
             placeholders: Placeholders::default(),
             after_escape: false,
@@ -250,7 +412,16 @@ impl SshScreen {
     ///
     /// A character split across two calls is completed by the second
     /// one. Invalid UTF-8 becomes U+FFFD, as in a browser terminal.
+    ///
+    /// Output that asks the emulator for more than [`WORK_BURST`] allows
+    /// makes the screen unavailable.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.feed_at(bytes, Instant::now());
+    }
+
+    fn feed_at(&mut self, bytes: &[u8], now: Instant) {
+        self.credit.refill(now);
+        let (meter, credit) = (&mut self.meter, &mut self.credit);
         let placeholders = &mut self.placeholders;
         let after_escape = &mut self.after_escape;
         let Some(term) = self.term.as_mut() else {
@@ -264,17 +435,19 @@ impl SshScreen {
             loop {
                 match std::str::from_utf8(rest) {
                     Ok(text) => {
-                        term.feed(&*placeholders.adapt(&align_escapes(text, after_escape)));
+                        let text = align_escapes(text, after_escape);
+                        feed_metered(term, meter, credit, &placeholders.adapt(&text))?;
                         break;
                     }
                     Err(error) => {
                         let (valid, after) = rest.split_at(error.valid_up_to());
                         if let Ok(text) = std::str::from_utf8(valid) {
-                            term.feed(&*placeholders.adapt(&align_escapes(text, after_escape)));
+                            let text = align_escapes(text, after_escape);
+                            feed_metered(term, meter, credit, &placeholders.adapt(&text))?;
                         }
                         match error.error_len() {
                             Some(len) => {
-                                term.feed("\u{fffd}");
+                                feed_metered(term, meter, credit, "\u{fffd}")?;
                                 *after_escape = false;
                                 rest = after.get(len..).unwrap_or_default();
                             }
@@ -286,10 +459,11 @@ impl SshScreen {
                     }
                 }
             }
+            Ok(())
         }));
         match fed {
-            Ok(()) => self.carry = carry,
-            Err(_) => self.term = None,
+            Ok(Ok(())) => self.carry = carry,
+            Ok(Err(Overspent)) | Err(_) => self.term = None,
         }
     }
 
@@ -1033,6 +1207,100 @@ mod tests {
         assert!(memory_estimate(u16::MAX, u16::MAX) < 8 * 1024 * 1024);
     }
 
+    /// One frame of the largest size an IPC message carries.
+    const FRAME: usize = 256 * 1024;
+
+    /// Rows a call can leave behind before they are dropped.
+    #[test]
+    fn attack_repeated_character_cannot_exhaust_the_memory() {
+        // Before the pieces: 32 KiB of these held more than 4 GiB.
+        for (cols, rows) in [(1, 1), (80, 24), (MAX_COLS, MAX_ROWS)] {
+            let mut screen = SshScreen::new(cols, rows);
+            screen.feed(b"x");
+            screen.feed("\x1b[65535b".repeat(FRAME / 8).as_bytes());
+            assert!(!screen.is_available(), "{cols}x{rows}");
+            assert!(screen.snapshot().is_none());
+        }
+    }
+
+    #[test]
+    fn attack_costly_sequences_are_cut_short() {
+        for unit in [
+            "\x1bc",
+            "\x1b#8",
+            "\x1b[2J",
+            "\x1b[300L",
+            "\x1b[300M",
+            "\x1b[300S",
+            "\x1b[300T",
+            "\x1b[?1049h\x1b[?1049l",
+            "\x1b[?1047h\x1b[?1047l",
+        ] {
+            let mut screen = SshScreen::new(MAX_COLS, MAX_ROWS);
+            screen.feed(unit.repeat(FRAME / unit.len()).as_bytes());
+            assert!(!screen.is_available(), "{unit:?} was never cut");
+        }
+    }
+
+    #[test]
+    fn attack_small_frames_do_not_renew_the_credit() {
+        // The same sequence, one per frame, all within a second.
+        let mut screen = SshScreen::new(MAX_COLS, MAX_ROWS);
+        let t0 = Instant::now();
+        let cut = (0..10_000_u64)
+            .find(|n| {
+                screen.feed_at(b"\x1bc", t0 + Duration::from_micros(n * 100));
+                !screen.is_available()
+            })
+            .expect("never cut");
+        let allowed = (WORK_BURST + 1000 * WORK_PER_MS) / 150_000;
+        assert!(cut <= allowed, "{cut} full resets, {allowed} allowed");
+    }
+
+    #[test]
+    fn limit_cells_waiting_to_be_dropped_are_bounded() {
+        // What a piece can add on top of `PENDING_CELLS`: one function.
+        for (cols, rows) in [(1_usize, 1_usize), (80, 24), (500, 300)] {
+            for function in [
+                Function::Print("x".repeat(TEXT_RUN_BYTES).into()),
+                Function::Lf,
+                Function::Rep(u16::MAX),
+                Function::Su(u16::MAX),
+                Function::Dl(u16::MAX),
+                Function::Ed(EdScope::All),
+                Function::Ris,
+            ] {
+                let (_, added) = cost(&function, cols, rows);
+                assert!(added <= 150_000, "{function:?} adds {added} cells");
+            }
+        }
+    }
+
+    #[test]
+    fn gwt_ordinary_output_never_spends_the_credit() {
+        let t0 = Instant::now();
+        // A long listing and blank lines, at the largest size.
+        let mut screen = SshScreen::new(MAX_COLS, MAX_ROWS);
+        screen.feed_at("\r\n".repeat(FRAME / 2).as_bytes(), t0);
+        screen.feed_at("a line of a file\r\n".repeat(FRAME / 18).as_bytes(), t0);
+        assert_eq!(screen.credit.left, WORK_BURST);
+        assert!(screen.is_available());
+        // `clear` in a loop, thousands of times at once.
+        let mut screen = SshScreen::new(80, 24);
+        screen.feed_at("\x1b[H\x1b[2J\x1b[3J".repeat(2000).as_bytes(), t0);
+        assert!(screen.is_available());
+        // A full-screen program that redraws everything 60 times a
+        // second, for ten minutes, at the largest size.
+        let mut screen = SshScreen::new(MAX_COLS, MAX_ROWS);
+        for frame in 0..36_000_u64 {
+            screen
+                .credit
+                .refill(t0 + Duration::from_micros(frame * 16_667));
+            let (work, _) = cost(&Function::Ed(EdScope::All), 500, 300);
+            assert!(screen.credit.spend(work), "frame {frame}");
+        }
+    }
+
     #[test]
     fn carry_never_exceeds_three_bytes() {
         let mut screen = SshScreen::new(20, 3);
@@ -1128,6 +1396,31 @@ mod tests {
                 split.term.as_ref().unwrap().dump(),
                 whole.term.as_ref().unwrap().dump()
             );
+        }
+
+        /// The pieces are invisible: the metered emulator ends where
+        /// one that got the whole text in one call does.
+        #[test]
+        fn prop_metering_does_not_change_the_screen(
+            output in stream(),
+            repeats in proptest::collection::vec(0u16..2000, 0..6),
+        ) {
+            let mut bytes = output;
+            for n in repeats {
+                bytes.extend_from_slice(format!("z\x1b[{n}b\n\x1b[{n}S").as_bytes());
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let mut whole = avt::Terminal::new(37, 11).unwrap();
+            whole.feed(&*text);
+            let mut pieces = avt::Terminal::new(37, 11).unwrap();
+            let fed = feed_metered(
+                &mut pieces,
+                &mut avt::Parser::new(),
+                &mut WorkCredit::new(),
+                &text,
+            );
+            prop_assert!(fed.is_ok());
+            prop_assert_eq!(whole.dump(), pieces.dump());
         }
 
         /// Arbitrary bytes and arbitrary resizes: no panic, size bounded,
