@@ -256,6 +256,8 @@
             </div>
             <div class="px-4 py-5 sm:p-6 space-y-6">
                 <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
+                    {# Vauban never signs in to an MCP server with an account. #}
+                    {% if asset.asset_type != "mcp" %}
                     <div>
                         <label for="vbn_account" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Account Name</label>
                         <input type="text" name="vbn_account" id="vbn_account"
@@ -264,6 +266,7 @@
                                placeholder="root">
                         <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Account on the target system, used for authentication.</p>
                     </div>
+                    {% endif %}
                     <div x-show="assetType === 'mcp'" x-cloak class="sm:col-span-2">
                     <label for="mcp_transport" class="block text-sm font-medium text-gray-700 dark:text-gray-300">MCP transport</label>
                     <select name="mcp_transport" id="mcp_transport"

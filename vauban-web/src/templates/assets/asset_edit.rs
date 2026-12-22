@@ -515,6 +515,26 @@ mod tests {
         assert!(!html.contains("mcp_upstream_secret_remove"));
     }
 
+    /// Vauban never signs in to an MCP server with an account: the field is
+    /// absent for MCP, as on the create form, and kept for the types that
+    /// use one.
+    #[test]
+    fn edit_form_has_no_account_name_for_mcp() {
+        for (kind, shown) in [
+            ("mcp", false),
+            ("ssh", true),
+            ("rdp", true),
+            ("mysql", true),
+            ("postgres", true),
+        ] {
+            let mut asset = create_test_asset_edit();
+            asset.asset_type = kind.to_string();
+            let html = render_edit(asset);
+            assert_eq!(html.contains(r#"name="vbn_account""#), shown, "{kind}");
+            assert_eq!(html.contains("Account Name"), shown, "{kind}");
+        }
+    }
+
     /// The generic Secret field is hidden for MCP: an upstream secret goes
     /// through its own field only.
     #[test]

@@ -206,7 +206,7 @@
                                 </span>
                             </div>
                             <p class="mt-1 text-sm text-gray-500 dark:text-gray-400 break-all font-mono">
-                                {{ asset.connection_username }}<span class="text-gray-400 dark:text-gray-500">@</span>{{ asset.hostname }}<span class="text-gray-400 dark:text-gray-500">:</span>{{ asset.port }}
+                                {% if asset.asset_type != "mcp" %}{{ asset.connection_username }}<span class="text-gray-400 dark:text-gray-500">@</span>{% endif %}{{ asset.hostname }}<span class="text-gray-400 dark:text-gray-500">:</span>{{ asset.port }}
                             </p>
                             <p class="mt-1 text-xs text-gray-400 dark:text-gray-500 font-mono break-all" title="UUID">
                                 {{ asset.uuid }}
