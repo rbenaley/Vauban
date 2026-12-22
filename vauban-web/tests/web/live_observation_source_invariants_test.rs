@@ -245,7 +245,8 @@ fn viewer_page_carries_the_ticket_in_the_document_only() {
         }
     }
     // The reason is asked by POST, with the CSRF token.
-    let form = between(&page, "<form", "</form>");
+    let asked = &page[page.find("<!-- Reason form -->").expect("reason form")..];
+    let form = between(asked, "<form", "</form>");
     assert!(form.contains(r#"method="post""#) || form.contains(r#"method="POST""#));
     assert!(form.contains("csrf_token"));
     assert!(form.contains(r#"name="reason""#));
@@ -253,6 +254,59 @@ fn viewer_page_carries_the_ticket_in_the_document_only() {
     // The handler that renders it forbids caching.
     let handler = read("src/handlers/web/live.rs");
     assert!(handler.contains("no-store"));
+}
+
+/// Fullscreen is of the screen alone, says the state of the view, and is
+/// left when the view ends: the reason is written outside of it.
+#[test]
+fn viewer_fullscreen_shows_the_state_and_is_left_at_the_end() {
+    let page = read("templates/sessions/session_live.html");
+    let screen = &page[page.find(r#"x-ref="screen""#).expect("fullscreen element")..];
+    let overlay = between(screen, "live-fullscreen-state", "</div>");
+    assert!(overlay.contains("stateLabel()"));
+    assert!(overlay.contains("pointer-events-none"));
+
+    let viewer = viewer_js();
+    let finish = between(&viewer, "finish: function (message)", "this.teardown();");
+    assert!(finish.contains("this._leaveFullscreen();"));
+    assert!(finish.contains("this._stopClock();"));
+    // What the page listens to is taken back with the component.
+    let destroy = between(&viewer, "destroy: function ()", "this.teardown();");
+    assert!(destroy.contains("removeEventListener('fullscreenchange'"));
+    assert!(destroy.contains("removeEventListener('resize'"));
+}
+
+/// Disconnecting is a request of its own, confirmed, with the CSRF token.
+/// It does not travel on the socket of the view.
+#[test]
+fn viewer_disconnect_is_a_confirmed_request_of_its_own() {
+    let page = read("templates/sessions/session_live.html");
+    let gate = page.find("{% if live.can_terminate %}").expect("gated");
+    let form = between(&page[gate..], "<form", "</form>");
+    assert!(form.contains(r#"/terminate""#));
+    assert!(form.contains("csrf_token"));
+    assert!(form.contains("hx-confirm="));
+    assert!(form.contains("$store.deleteConfirm.openWith("));
+    assert!(!viewer_js().contains("/terminate"));
+    // The flag is the Casbin right.
+    assert!(read("src/handlers/web/live.rs").contains("perms.sessions_write,"));
+}
+
+/// The player and the live view share their header and information block.
+#[test]
+fn live_view_and_recording_player_share_their_partials() {
+    for page in [
+        "templates/sessions/session_live.html",
+        "templates/sessions/recording_play.html",
+    ] {
+        let page = read(page);
+        assert!(page.contains(r#"{% include "sessions/_session_header.html" %}"#));
+        assert!(page.contains(r#"{% include "sessions/_session_info.html" %}"#));
+    }
+    let live = read("templates/sessions/session_live.html");
+    for forbidden in ["is_recorded", ".cast", ".mp4", "manifest.mpd"] {
+        assert!(!live.contains(forbidden), "the live view uses {forbidden}");
+    }
 }
 
 #[test]

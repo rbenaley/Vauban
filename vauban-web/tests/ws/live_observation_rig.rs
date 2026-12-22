@@ -2,7 +2,8 @@
 //! with stand-ins for what vauban-web talks to.
 //!
 //! - vauban-audit is a mock that answers `AuditAck`, `AuditNack` or
-//!   nothing, on demand, and keeps what it received;
+//!   nothing, on demand, and keeps what it received. What it
+//!   acknowledges is first written by the WORM writer of vauban-audit;
 //! - vauban-proxy-ssh and vauban-proxy-rdp are mocks that keep what
 //!   they received and let a test speak for the proxy;
 //! - Casbin, the session-access seam and PostgreSQL are the real ones,
@@ -12,6 +13,7 @@
 //! their own: a `#[tokio::test]` runtime ends with its test, and the
 //! rig outlives every test of the binary.
 
+use std::io::{Read, Seek};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +34,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
+use vauban_audit::worm::{self, GENESIS_HASH, VerifyError, VerifyReport, WormLog};
 use vauban_web::AppState;
 use vauban_web::ipc::audit::AuditClient;
 use vauban_web::ipc::{ProxyRdpClient, ProxySshClient};
@@ -80,9 +83,36 @@ pub struct AuditRecord {
 pub struct AuditMock {
     mode: Arc<AtomicU8>,
     log: Arc<Mutex<Vec<AuditRecord>>>,
+    worm: Arc<Mutex<WormLog>>,
+    /// The segment, open for reading.
+    segment: Mutex<std::fs::File>,
+}
+
+/// Seed of the key that seals the journal of the rig. A test key.
+const JOURNAL_SEED: [u8; 32] = [0x42; 32];
+/// Its public half, written down here and not read from the journal: the
+/// `signing_key.pub` of the rig.
+const JOURNAL_PUBKEY: &str = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+
+/// Replay a journal the way `vauban-audit verify --pubkey` does, against
+/// a key that does not come from the journal.
+pub fn verify_journal(bytes: &[u8]) -> Result<VerifyReport, VerifyError> {
+    let pinned = worm::parse_pinned_verifying_key(JOURNAL_PUBKEY).unwrap();
+    worm::verify_reader(bytes, GENESIS_HASH, 0, &pinned)
 }
 
 impl AuditMock {
+    /// Seal the journal and read it back from the disk.
+    pub fn sealed_journal(&self) -> Vec<u8> {
+        let mut worm = self.worm.lock().unwrap();
+        worm.seal(&From::from(&JOURNAL_SEED), 0).unwrap();
+        let mut segment = self.segment.lock().unwrap();
+        let mut bytes = Vec::new();
+        segment.rewind().unwrap();
+        segment.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
     pub fn set_mode(&self, mode: AuditMode) {
         self.mode.store(mode as u8, Ordering::SeqCst);
     }
@@ -283,8 +313,23 @@ impl Rig {
             state.audit_client = Some(audit_client);
             let mode = Arc::new(AtomicU8::new(AuditMode::Ack as u8));
             let audit_log = Arc::new(Mutex::new(Vec::new()));
+            // The name goes as soon as both ends are open: the rig is
+            // never dropped, and would leave the file behind.
+            let named = tempfile::NamedTempFile::new().unwrap();
+            let file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(named.path())
+                .unwrap();
+            let segment = named.into_file();
+            let worm = Arc::new(Mutex::new(WormLog::new(
+                file,
+                "live-journal".into(),
+                GENESIS_HASH,
+                0,
+            )));
             {
                 let (mode, log) = (Arc::clone(&mode), Arc::clone(&audit_log));
+                let worm = Arc::clone(&worm);
                 std::thread::Builder::new()
                     .name("mock-audit".into())
                     .spawn(move || {
@@ -294,12 +339,27 @@ impl Rig {
                                 event_type,
                                 user_id,
                                 session_id,
+                                source_ip,
                                 details,
-                                ..
                             } = message
                             else {
                                 continue;
                             };
+                            let mode = mode.load(Ordering::SeqCst);
+                            if mode == AuditMode::Ack as u8 {
+                                // As vauban-audit does: on the disk, then
+                                // acknowledged.
+                                let record = worm::AuditRecord {
+                                    timestamp,
+                                    event_type: format!("{event_type:?}"),
+                                    user_id: user_id.clone(),
+                                    session_id: session_id.clone(),
+                                    source_ip: source_ip.map(|ip| ip.to_string()),
+                                    details: details.clone(),
+                                    producer: Some("web".into()),
+                                };
+                                worm.lock().unwrap().append_event(&record).unwrap();
+                            }
                             log.lock().unwrap().push(AuditRecord {
                                 event_type,
                                 user_id,
@@ -307,7 +367,7 @@ impl Rig {
                                 details: serde_json::from_str(&details)
                                     .unwrap_or(serde_json::Value::Null),
                             });
-                            let answer = match mode.load(Ordering::SeqCst) {
+                            let answer = match mode {
                                 0 => Message::AuditAck { timestamp },
                                 1 => Message::AuditNack {
                                     timestamp,
@@ -353,6 +413,8 @@ impl Rig {
                 AuditMock {
                     mode,
                     log: audit_log,
+                    worm,
+                    segment: Mutex::new(segment),
                 },
                 ProxyMock::spawn(ssh_peer, "mock-live-ssh"),
                 ProxyMock::spawn(rdp_peer, "mock-live-rdp"),
@@ -387,13 +449,39 @@ impl Rig {
         TestServer::new(build_test_router(self.state.clone())).unwrap()
     }
 
+    /// The rig's state under the shipped policy minus the lines `revoked`.
+    pub fn state_without(
+        &self,
+        revoked: &'static [(&'static str, &'static str, &'static str)],
+    ) -> AppState {
+        let service = crate::common::ipc_test_service::spawn_without(
+            self.state.config.database.url.expose_secret(),
+            revoked,
+        );
+        let mut state = self.state.clone();
+        state.access_client = Arc::clone(&service.access_client);
+        // Its threads end with the test binary.
+        std::mem::forget(service);
+        state
+    }
+
     // ----- HTTP side -------------------------------------------------------
 
     /// POST the reason; the body of the answer and its status.
     pub async fn start_raw(&self, session: Uuid, token: &str, reason: &str) -> (u16, String) {
+        self.start_on(&self.http(), session, token, reason).await
+    }
+
+    /// The same on another instance of the pages.
+    pub async fn start_on(
+        &self,
+        http: &TestServer,
+        session: Uuid,
+        token: &str,
+        reason: &str,
+    ) -> (u16, String) {
         let csrf = self.app.generate_csrf_token();
-        let response = self
-            .http()
+        let response = http
             .post(&format!("/sessions/{session}/live/start"))
             .add_header(
                 axum::http::header::COOKIE,

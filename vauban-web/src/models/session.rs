@@ -722,8 +722,9 @@ mod tests {
                 &[],
             ),
             (
-                "recording play icon",
-                include_str!("../../templates/sessions/recording_play.html"),
+                // Shared with the live view, which only knows SSH and RDP.
+                "recording play and live view icon",
+                include_str!("../../templates/sessions/_session_header.html"),
                 &["iacs_tunnel"],
             ),
             (

@@ -174,6 +174,30 @@ mod tests {
         assert!(!html.contains("manifest.mpd"));
     }
 
+    /// The header and the information block come from partials shared
+    /// with the live view: the player shows what it always did.
+    #[test]
+    fn test_recording_page_keeps_its_header_and_information() {
+        let html = render(create_test_recording_data("ssh"));
+        for expected in [
+            "Recording Playback",
+            "href=\"/sessions/recordings\"",
+            ">Play<",
+            "testuser &rarr; Test Server (test.example.com)",
+            "Recording Information",
+            "2026-01-03 10:00:00",
+            ">1h 0m<",
+        ] {
+            assert!(html.contains(expected), "missing: {expected}");
+        }
+        assert!(!html.contains("x-text=\"duration\""));
+
+        let mut bare = create_test_recording_data("rdp");
+        bare.connected_at = None;
+        bare.duration = None;
+        assert_eq!(render(bare).matches(">N/A<").count(), 2);
+    }
+
     #[test]
     fn test_mcp_recording_unavailable_renders_fallback() {
         let mut rec = create_test_recording_data("mcp");

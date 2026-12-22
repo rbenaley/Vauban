@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Live view - {{ live.asset_name }} - {{ vauban.brand_name }}{% endblock %}
+{% block title %}Live View - {{ live.asset_name }} - {{ vauban.brand_name }}{% endblock %}
 
 {% block extra_css %}
 {% if live.is_ready() && live.is_ssh() %}
@@ -14,44 +14,18 @@
     <!-- Header -->
     <div class="md:flex md:items-center md:justify-between">
         <div class="min-w-0 flex-1">
-            <nav class="flex overflow-x-auto" aria-label="Breadcrumb">
-                <ol class="flex items-center space-x-2 whitespace-nowrap">
-                    <li>
-                        <a href="/sessions/active" class="text-sm font-medium text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-300">Active Sessions</a>
-                    </li>
-                    <li>
-                        <div class="flex items-center">
-                            <svg class="h-5 w-5 flex-shrink-0 text-gray-300 dark:text-gray-600" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-                                <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/>
-                            </svg>
-                            <span class="ml-2 text-sm font-medium text-gray-500 dark:text-gray-400">Live view</span>
-                        </div>
-                    </li>
-                </ol>
-            </nav>
-            <div class="mt-2 flex items-center">
-                <span class="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg mr-3
-                    {% if live.is_ssh() %}bg-green-100 dark:bg-green-900/50{% else %}bg-blue-100 dark:bg-blue-900/50{% endif %}">
-                    <svg class="h-6 w-6 {% if live.is_ssh() %}text-green-600 dark:text-green-400{% else %}text-blue-600 dark:text-blue-400{% endif %}"
-                         viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-                        <path d="M10 12.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5z"/>
-                        <path fill-rule="evenodd" d="M.664 10.59a1.651 1.651 0 010-1.186A10.004 10.004 0 0110 3c4.257 0 7.893 2.66 9.336 6.41.147.381.146.804 0 1.186A10.004 10.004 0 0110 17c-4.257 0-7.893-2.66-9.336-6.41zM14 10a4 4 0 11-8 0 4 4 0 018 0z" clip-rule="evenodd"/>
-                    </svg>
-                </span>
-                <div class="min-w-0">
-                    <h2 class="text-xl font-bold leading-7 text-gray-900 dark:text-white sm:truncate sm:text-2xl lg:text-3xl sm:tracking-tight">
-                        Live view
-                        <span class="ml-2 align-middle inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium
-                            {% if live.is_ssh() %}bg-green-100 text-green-800 dark:bg-green-900/50 dark:text-green-300{% else %}bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300{% endif %}">
-                            {{ live.protocol_label() }}
-                        </span>
-                    </h2>
-                    {% let route_user = live.owner_username.as_str() %}
-                    {% let route_asset = live.asset_name.as_str() %}
-                    {% let route_host = live.asset_hostname.as_str() %}
-                    {% include "sessions/_session_route.html" %}
-                </div>
-            </div>
+            {% let crumb_href = "/sessions/active" %}
+            {% let crumb_label = "Active Sessions" %}
+            {% let crumb_page = "Live View" %}
+            {% let head_title = "Live View" %}
+            {% let head_type = live.session_type.as_str() %}
+            {% let head_glyph = "watch" %}
+            {% let head_badge = live.protocol_label() %}
+            {% let head_badge_class = live.protocol_badge_class() %}
+            {% let route_user = live.owner_username.as_str() %}
+            {% let route_asset = live.asset_name.as_str() %}
+            {% let route_host = live.asset_hostname.as_str() %}
+            {% include "sessions/_session_header.html" %}
         </div>
     </div>
 
@@ -62,6 +36,7 @@
          data-testid="live-viewer"
          data-session="{{ live.session_uuid }}"
          data-ticket="{{ live.ticket.as_deref().unwrap_or("") }}"
+         data-elapsed="{{ live.elapsed_seconds }}"
          class="space-y-3">
         <!-- Status bar -->
         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-lg bg-white dark:bg-gray-800 shadow px-4 py-3">
@@ -72,14 +47,50 @@
                 <span class="text-sm text-gray-700 dark:text-gray-300 break-words" x-text="detail"></span>
             </div>
             <div class="flex flex-wrap items-center gap-2 sm:flex-shrink-0">
+                {# Outside the status region: a screen reader must not be
+                   told every second. #}
+                <span title="Duration of the session" data-testid="live-duration"
+                      class="text-sm tabular-nums text-gray-700 dark:text-gray-300"
+                      x-text="duration">{{ live.elapsed_label() }}</span>
                 <span class="inline-flex items-center rounded-full bg-gray-100 dark:bg-gray-700 px-2.5 py-0.5 text-xs font-medium text-gray-700 dark:text-gray-300">
                     Read-only
                 </span>
+                <button type="button" x-show="!ended && canFullscreen" @click="toggleFullscreen()"
+                        data-testid="live-fullscreen-btn"
+                        class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
+                    Fullscreen
+                </button>
                 <button type="button" x-show="!ended" @click="stop()"
                         data-testid="live-stop-btn"
-                        class="inline-flex items-center rounded-md bg-red-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-red-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600">
-                    Stop watching
+                        class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
+                    Stop Viewing
                 </button>
+                {% if live.can_terminate %}
+                {# Acts on the session, not on the view: apart, in red, and
+                   confirmed. The answer is a row of Active Sessions, which
+                   has no place here; the view says itself that the session
+                   has ended. #}
+                <form hx-post="/sessions/{{ live.session_uuid }}/terminate" hx-swap="none"
+                      x-data="csrf" x-show="!ended"
+                      hx-confirm="Disconnect this session? {{ live.owner_username }} loses it at once."
+                      data-confirm-title="Disconnect session"
+                      data-confirm-message="Disconnect the session of {{ live.owner_username }} on {{ live.asset_name }}?&#10;It is closed at once, and unsaved work in it may be lost."
+                      data-confirm-label="Disconnect Session"
+                      @htmx:confirm.prevent="$store.deleteConfirm.openWith({
+                          title: $el.dataset.confirmTitle,
+                          message: $el.dataset.confirmMessage,
+                          confirmLabel: $el.dataset.confirmLabel,
+                          sourceEvent: $event
+                      })"
+                      @htmx:response-error="disconnectFailed()"
+                      @htmx:send-error="disconnectFailed()">
+                    <input type="hidden" name="csrf_token" x-model="token" />
+                    <button type="submit" data-testid="live-disconnect-btn"
+                            class="inline-flex items-center rounded-md bg-red-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-red-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600">
+                        Disconnect Session
+                    </button>
+                </form>
+                {% endif %}
                 <a x-show="ended" x-cloak href="/sessions/{{ live.session_uuid }}/live"
                    class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
                     Watch again
@@ -88,20 +99,37 @@
         </div>
 
         <!-- Viewer: nothing typed, clicked or pasted here reaches the session -->
-        <div class="bg-gray-900 rounded-lg overflow-hidden shadow-xl">
+        <div x-ref="screen" class="live-screen relative bg-gray-900 rounded-lg overflow-hidden shadow-xl">
+            {# The status bar is outside the element that goes fullscreen:
+               a paused or stale screen must still say so. #}
+            <div x-show="fullscreen" x-cloak data-testid="live-fullscreen-state"
+                 class="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-2 rounded-full bg-gray-900/80 px-3 py-1 text-xs text-white">
+                <span class="inline-flex items-center rounded-full px-2.5 py-0.5 font-semibold"
+                      :class="stateClass()" x-text="stateLabel()"></span>
+                <span class="tabular-nums" x-text="duration"></span>
+            </div>
             {% if live.is_ssh() %}
-            <div class="overflow-auto" style="min-height: 480px;">
+            <div class="live-screen-body overflow-auto" style="min-height: 480px;">
                 <div x-ref="terminal" data-testid="live-terminal" aria-label="Terminal of the observed session, read-only"></div>
             </div>
             {% else %}
-            <div class="flex items-center justify-center bg-black" style="min-height: 480px;">
+            <div class="live-screen-body flex items-center justify-center bg-black" style="min-height: 480px;">
                 <canvas x-ref="canvas" data-testid="live-canvas"
                         aria-label="Desktop of the observed session, read-only"
+                        class="live-canvas"
                         style="max-width: 100%; height: auto; cursor: default;"
                         width="1280" height="720"></canvas>
             </div>
             {% endif %}
         </div>
+
+        {% let info_title = "Session Information" %}
+        {% let info_user = live.owner_username.as_str() %}
+        {% let info_asset = live.asset_name.as_str() %}
+        {% let info_connected = live.connected_at.as_str() %}
+        {% let info_duration = live.elapsed_label() %}
+        {% let info_live = true %}
+        {% include "sessions/_session_info.html" %}
     </div>
     {% else %}
     <!-- Reason form -->

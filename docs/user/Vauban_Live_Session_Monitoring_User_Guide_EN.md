@@ -10,7 +10,7 @@
 
 An operator can see the screen of an SSH or RDP session while it is
 running, from **Active Sessions**. The view is read-only: the
-operator cannot type, click or close anything in the session. The
+operator cannot type or click in the session. The
 person whose session is watched is told for as long as it lasts.
 Every view is written to the audit journal with the reason the
 operator gave.
@@ -37,7 +37,8 @@ operator sees is stored.
 | **Synchronizing** | The view is open and waits for the current screen |
 | **LIVE** | What you see is the session as it is now |
 | **Paused - owner disconnected** | The owner's connection was lost; the view waits |
-| **Stop watching** | Ends your view. The session goes on |
+| **Stop Viewing** | Ends your view. The session goes on |
+| **Disconnect Session** | Ends the session itself, for its owner too |
 | **"An operator is watching this session"** | The banner the owner sees; with several, "N operators are watching this session" |
 
 ---
@@ -157,8 +158,19 @@ The start and the end of one view share the same `observation_id`.
    activity on db-01"), not "check".
 4. The page shows **Connecting**, **Synchronizing**, then **LIVE** with the screen of
    the session.
-5. Click **Stop watching** when you are done. Closing the tab does the
+5. Click **Stop Viewing** when you are done. Closing the tab does the
    same.
+
+The bar above the screen also shows how long the session has been
+open, and two other buttons:
+
+- **Fullscreen** enlarges the screen of the session to yours. Its
+  proportions are kept and nothing changes for the owner. The state of
+  the view stays visible in a corner. Press **Esc** to leave; the page
+  leaves by itself when the view ends.
+- **Disconnect Session** closes the session of the owner, after a
+  confirmation. Unsaved work in it may be lost. The button is there
+  only if you hold the right to disconnect sessions.
 
 ### What you can and cannot do
 
@@ -166,7 +178,7 @@ The start and the end of one view share the same `observation_id`.
 |---------|------------|
 | See the screen as it is now and as it changes | Type, click, paste or resize in the session |
 | Watch again after a view ended, with a new reason | See what was on the screen before you arrived (scroll back) |
-| Disconnect the session from Active Sessions, if you hold that right | Watch without the owner being told |
+| Disconnect the session, from this page or from Active Sessions, if you hold that right | Watch without the owner being told |
 | Watch several sessions, up to the configured limit | Keep the view open after your own login expires |
 
 The owner sees that somebody is watching and how many, not who and

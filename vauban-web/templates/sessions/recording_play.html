@@ -7,58 +7,18 @@
     <!-- Header -->
     <div class="md:flex md:items-center md:justify-between">
         <div class="min-w-0 flex-1">
-            <nav class="flex overflow-x-auto" aria-label="Breadcrumb">
-                <ol class="flex items-center space-x-2 whitespace-nowrap">
-                    <li>
-                        <a href="/sessions" class="text-gray-400 hover:text-gray-500 dark:text-gray-500 dark:hover:text-gray-400">
-                            <svg class="h-5 w-5 flex-shrink-0" viewBox="0 0 20 20" fill="currentColor">
-                                <path fill-rule="evenodd" d="M9.293 2.293a1 1 0 011.414 0l7 7A1 1 0 0117 11h-1v6a1 1 0 01-1 1h-2a1 1 0 01-1-1v-3a1 1 0 00-1-1H9a1 1 0 00-1 1v3a1 1 0 01-1 1H5a1 1 0 01-1-1v-6H3a1 1 0 01-.707-1.707l7-7z" clip-rule="evenodd"/>
-                            </svg>
-                        </a>
-                    </li>
-                    <li>
-                        <div class="flex items-center">
-                            <svg class="h-5 w-5 flex-shrink-0 text-gray-300 dark:text-gray-600" viewBox="0 0 20 20" fill="currentColor">
-                                <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/>
-                            </svg>
-                            <a href="/sessions/recordings" class="ml-2 text-sm font-medium text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-300">Recordings</a>
-                        </div>
-                    </li>
-                    <li>
-                        <div class="flex items-center">
-                            <svg class="h-5 w-5 flex-shrink-0 text-gray-300 dark:text-gray-600" viewBox="0 0 20 20" fill="currentColor">
-                                <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/>
-                            </svg>
-                            <span class="ml-2 text-sm font-medium text-gray-500 dark:text-gray-400">Play</span>
-                        </div>
-                    </li>
-                </ol>
-            </nav>
-            <div class="mt-2 flex items-center">
-                <span class="inline-flex h-10 w-10 items-center justify-center rounded-lg mr-3
-                    {% if recording.session_type == "ssh" %}bg-green-100 dark:bg-green-900/50
-                    {% else if recording.session_type == "rdp" %}bg-blue-100 dark:bg-blue-900/50
-                    {% else if recording.session_type == "sftp" %}bg-teal-100 dark:bg-teal-900/50{% else if recording.session_type == "mysql" || recording.session_type == "postgres" %}bg-sky-100 dark:bg-sky-900/50{% else if recording.session_type == "mcp" %}bg-orange-100 dark:bg-orange-900/50
-                    {% else %}bg-purple-100 dark:bg-purple-900/50{% endif %}">
-                    <svg class="h-6 w-6
-                        {% if recording.session_type == "ssh" %}text-green-600 dark:text-green-400
-                        {% else if recording.session_type == "rdp" %}text-blue-600 dark:text-blue-400
-                        {% else if recording.session_type == "sftp" %}text-teal-600 dark:text-teal-400{% else if recording.session_type == "mysql" || recording.session_type == "postgres" %}text-sky-600 dark:text-sky-400{% else if recording.session_type == "mcp" %}text-orange-600 dark:text-orange-400
-                        {% else %}text-purple-600 dark:text-purple-400{% endif %}"
-                         viewBox="0 0 20 20" fill="currentColor">
-                        <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z" clip-rule="evenodd"/>
-                    </svg>
-                </span>
-                <div>
-                    <h2 class="text-xl font-bold leading-7 text-gray-900 dark:text-white sm:truncate sm:text-2xl lg:text-3xl sm:tracking-tight">
-                        Recording Playback
-                    </h2>
-                    {% let route_user = recording.username.as_str() %}
-                    {% let route_asset = recording.asset_name.as_str() %}
-                    {% let route_host = recording.asset_hostname.as_str() %}
-                    {% include "sessions/_session_route.html" %}
-                </div>
-            </div>
+            {% let crumb_href = "/sessions/recordings" %}
+            {% let crumb_label = "Recordings" %}
+            {% let crumb_page = "Play" %}
+            {% let head_title = "Recording Playback" %}
+            {% let head_type = recording.session_type.as_str() %}
+            {% let head_glyph = "play" %}
+            {% let head_badge = "" %}
+            {% let head_badge_class = "" %}
+            {% let route_user = recording.username.as_str() %}
+            {% let route_asset = recording.asset_name.as_str() %}
+            {% let route_host = recording.asset_hostname.as_str() %}
+            {% include "sessions/_session_header.html" %}
         </div>
         <div class="mt-4 flex md:ml-4 md:mt-0 space-x-3">
             <a href="/sessions/recordings/{{ recording.session_uuid }}"
@@ -132,43 +92,13 @@
     </div>
 
     <!-- Session Info -->
-    <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
-        <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">
-            <h3 class="text-lg font-medium leading-6 text-gray-900 dark:text-white">Recording Information</h3>
-        </div>
-        <div class="px-4 py-5 sm:p-6">
-            <dl class="grid grid-cols-1 gap-x-4 gap-y-6 sm:grid-cols-2 lg:grid-cols-4">
-                <div>
-                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">User</dt>
-                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ recording.username }}</dd>
-                </div>
-                <div>
-                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Asset</dt>
-                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ recording.asset_name }}</dd>
-                </div>
-                <div>
-                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Connected At</dt>
-                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">
-                        {% if recording.connected_at.is_some() %}
-                        {{ recording.connected_at.as_ref().unwrap() }}
-                        {% else %}
-                        N/A
-                        {% endif %}
-                    </dd>
-                </div>
-                <div>
-                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Duration</dt>
-                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">
-                        {% if recording.duration.is_some() %}
-                        {{ recording.duration.as_ref().unwrap() }}
-                        {% else %}
-                        N/A
-                        {% endif %}
-                    </dd>
-                </div>
-            </dl>
-        </div>
-    </div>
+    {% let info_title = "Recording Information" %}
+    {% let info_user = recording.username.as_str() %}
+    {% let info_asset = recording.asset_name.as_str() %}
+    {% let info_connected = recording.connected_at.as_deref().unwrap_or("N/A") %}
+    {% let info_duration = recording.duration.as_deref().unwrap_or("N/A") %}
+    {% let info_live = false %}
+    {% include "sessions/_session_info.html" %}
 
     <!-- Back Button -->
     <div class="flex justify-start">

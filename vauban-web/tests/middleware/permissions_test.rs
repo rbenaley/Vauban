@@ -57,6 +57,7 @@ fn permission_context_default_denies_every_resource() {
     assert!(!ctx.assets_read_all);
     assert!(!ctx.groups_manage_members);
     assert!(!ctx.sessions_supervise);
+    assert!(!ctx.sessions_observe);
     assert!(!ctx.sessions_bypass_access_rules);
 }
 

@@ -592,7 +592,11 @@ on a refusal. The opening and the closing event of one view share
 `observation_id`. A view that was opened is closed exactly once, by
 `Stopped` or by `Revoked`, never both
 (`battle_simultaneous_observers_share_one_stream`,
-`battle_view_opening_races_with_the_session_end`).
+`battle_view_opening_races_with_the_session_end`). The journal of a
+view verifies against the pinned key, and no longer does once a reason
+is rewritten or an end removed
+(`gwt_the_journal_of_a_view_verifies_against_the_pinned_key`,
+`forged_journal_of_a_view_is_rejected`).
 
 One case has a `Started` without a view. When the journal does not
 answer in time, the view is refused, but the journal may have written
@@ -631,6 +635,21 @@ on one session does not hide one on another
 The viewer shows its state in words: synchronising, live, paused,
 ended with the sentence of the cause. A view that ended is blanked: a
 stale screen is never left under a live badge.
+
+| Control of the viewer | Shown when | What it does |
+|---|---|---|
+| Duration | Always | Time since the session was opened, computed by the server and advanced by the page. It is outside the region announced by screen readers, which would otherwise speak every second |
+| **Fullscreen** | A view is running and the browser allows it | Enlarges the picture in the operator's page only. A terminal keeps the owner's columns and rows and is scaled; a desktop keeps its proportions. The state of the view stays visible, and the page leaves fullscreen when the view ends |
+| **Stop Viewing** | A view is running | Ends the view (`operator_stopped`) |
+| **Disconnect Session** | A view is running and the user holds `sessions:write` | Ends the session, after a confirmation |
+
+**Disconnect Session** is not a message of the view. It is the same
+`POST /sessions/{uuid}/terminate` as the button of Active Sessions,
+with its own CSRF check, permission and decision; the socket of the
+view accepts nothing that acts on the session. The view then ends
+like any other view of a session that closed
+(`gwt_operator_disconnects_the_session_from_the_live_page`,
+`attack_disconnect_without_sessions_write_is_rejected`).
 
 Watching does not count as activity of the operator. An operator who
 only looks is logged out by the idle timeout like anybody else;
@@ -730,7 +749,8 @@ The reasons are in [ADR 014](../adr/014-live-session-monitoring.md).
 ### 13.2 Benefits
 
 - No new process, pipe, port, table or file to operate.
-- An operator cannot slow, alter or close the session being watched.
+- A view cannot slow, alter or close the session being watched.
+  Disconnecting it is a separate request, with its own permission.
 - Every view has a named operator, a stated reason, a start and an
   end in a journal the operator cannot write to.
 
@@ -835,11 +855,12 @@ superuser, with what is on its screen. Restrict `sessions:observe` to
 the roles entitled to that.
 
 **Custom policies with `sessions:supervise` alone.** The permission
-is refused at three layers in the code
-(`gwt_view_session_button_is_hidden_without_the_right`,
-`gwt_withdrawn_right_ends_with_permission_revoked`). The end-to-end
-tests run with the shipped policy, where staff holds both; they
-exercise the refusal with a plain user.
+does not open the live view: the button is hidden, and the page, the
+start and the socket refuse
+(`attack_supervisor_without_observe_is_rejected`, run against the
+shipped policy minus the `sessions:observe` line). A site that wrote
+its own policy before this release is in that situation until it adds
+the line (§9.1).
 
 ### 13.4 Not in This Release
 
@@ -864,7 +885,7 @@ it.
 | Invariants | IPC and audit variants appended and pinned; passivity of the operator's task; order notice, journal, first picture in the source; one closing event; gates of the handlers; what the pages do in the browser; width tables equal to the bundled xterm.js | `shared/tests`, source tests in `vauban-web`, `live_observation_source_invariants_test`, `check_*.sh` |
 | Property | Any sequence of arrivals, departures, acknowledgements and cuts keeps the hub consistent; any byte stream, cut anywhere, gives a late operator the owner's screen; any framebuffer is rebuilt from its tiles; pictures are never closer than the cooldown | `proptest` in `vauban-web` and `vauban-proxy-rdp` |
 | Battle | Simultaneous operators, an operator that stops reading while the owner prints 28 MiB, a view opening while the session closes, a burst of arrivals on RDP, forty views in a row with descriptors, places and memory counted | `live_observation_battle_test`, under `ulimit -n 256` |
-| End to end | Real router, real sockets, real Casbin, seam and database; mock audit journal that acknowledges, refuses or stays silent; mock proxies. Nominal SSH and RDP, every refusal of §4.1, passivity, the cuts of §5 | `live_observation_e2e_test` |
+| End to end | Real router, real sockets, real Casbin, seam and database; mock audit service that acknowledges, refuses or stays silent, and writes what it acknowledges with the WORM writer of `vauban-audit`; mock proxies. Nominal SSH and RDP, every refusal of §4.1, passivity, the cuts of §5, the disconnection from the viewer, two policies with a permission withdrawn, a change of RDP mode during a view, the journal replayed by `verify_reader` against a pinned key | `live_observation_e2e_test` |
 | Browser | Server snapshots replayed in the bundled xterm.js against the same bytes fed directly: 18 screens (shell prompt, vim, top, tab stops, scroll region, repeat, both alternate screens, CJK, emoji) | Performed by hand for this revision; described in the runbook |
 | Runbook | Acceptance on a live FreeBSD instance with real targets and several browsers | [Smoke test](../runbooks/live_session_monitoring_smoke_test.md). **Not performed for this revision** |
 

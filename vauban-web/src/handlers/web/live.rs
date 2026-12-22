@@ -98,11 +98,12 @@ async fn render(
     browser_tz: BrowserTz,
     incoming_flash: &IncomingFlash,
     target: &Target,
+    can_terminate: bool,
     ticket: Option<String>,
 ) -> Result<String, askama::Error> {
     let user = Some(user_context_from_auth(auth_user));
     let base = BaseTemplate::new(
-        format!("Live view - {}", target.asset_name),
+        format!("Live View - {}", target.asset_name),
         user,
         browser_tz.0,
     )
@@ -127,6 +128,18 @@ async fn render(
             asset_name: target.asset_name.clone(),
             asset_hostname: target.asset_hostname.clone(),
             session_type: target.protocol.as_str().to_owned(),
+            connected_at: crate::utils::format_local_with_seconds_opt(
+                target.connected_at,
+                browser_tz.0,
+                "N/A",
+            ),
+            elapsed_seconds: target.connected_at.map_or(0, |since| {
+                chrono::Utc::now()
+                    .signed_duration_since(since)
+                    .num_seconds()
+                    .max(0)
+            }),
+            can_terminate,
             ticket,
             reason_min_chars: REASON_MIN_CHARS,
             reason_max_chars: REASON_MAX_CHARS,
@@ -170,6 +183,7 @@ pub async fn session_live_page(
         browser_tz,
         &incoming_flash,
         &target,
+        perms.sessions_write,
         None,
     )
     .await
@@ -285,6 +299,7 @@ pub async fn session_live_start(
         browser_tz,
         &incoming_flash,
         &target,
+        perms.sessions_write,
         Some(ticket.token),
     )
     .await

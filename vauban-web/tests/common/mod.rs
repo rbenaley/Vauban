@@ -2024,6 +2024,15 @@ pub mod ipc_test_service {
     }
 
     pub fn spawn(database_url: &str) -> InProcessAccessService {
+        spawn_without(database_url, &[])
+    }
+
+    /// The same service on the shipped policy minus the lines `revoked`
+    /// (role, resource, action): what a site gets with a policy of its own.
+    pub fn spawn_without(
+        database_url: &str,
+        revoked: &'static [(&'static str, &'static str, &'static str)],
+    ) -> InProcessAccessService {
         let (p2c_read, p2c_write) = nix::unistd::pipe().expect("pipe p2c");
         let (c2p_read, c2p_write) = nix::unistd::pipe().expect("pipe c2p");
 
@@ -2036,7 +2045,7 @@ pub mod ipc_test_service {
 
         let db_url = database_url.to_string();
         let service_thread = std::thread::spawn(move || {
-            run_access_service_loop(svc_channel, &db_url);
+            run_access_service_loop(svc_channel, &db_url, revoked);
         });
 
         let (client_tx, client_rx) = std::sync::mpsc::channel::<Arc<AccessIpcClient>>();
@@ -2093,7 +2102,11 @@ pub mod ipc_test_service {
             .expect("build Casbin enforcer")
     }
 
-    fn run_access_service_loop(channel: IpcChannel, database_url: &str) {
+    fn run_access_service_loop(
+        channel: IpcChannel,
+        database_url: &str,
+        revoked: &[(&str, &str, &str)],
+    ) {
         use diesel_async::AsyncPgConnection;
         use diesel_async::pooled_connection::AsyncDieselConnectionManager;
         use diesel_async::pooled_connection::deadpool::Pool;
@@ -2111,7 +2124,15 @@ pub mod ipc_test_service {
             Pool::builder(manager).max_size(2).build().expect("DB pool")
         };
 
-        let enforcer = load_test_enforcer(&rt);
+        let mut enforcer = load_test_enforcer(&rt);
+        enforcer.enable_auto_save(false);
+        for (role, resource, action) in revoked {
+            let line = vec![role.to_string(), resource.to_string(), action.to_string()];
+            assert!(
+                rt.block_on(enforcer.remove_policy(line)).expect("remove"),
+                "the shipped policy has no line {role}, {resource}, {action}"
+            );
+        }
 
         // Test-only issuer key (production loads it from the
         // supervisor, in vauban-access alone). Required so

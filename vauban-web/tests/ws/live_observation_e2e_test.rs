@@ -149,6 +149,122 @@ async fn gwt_operator_watches_an_ssh_session_after_notice_and_audit() {
     );
 }
 
+/// The lines of a journal about `session`: event type, acting user, body.
+fn journal_lines(journal: &[u8], session: uuid::Uuid) -> Vec<(String, String, serde_json::Value)> {
+    std::str::from_utf8(journal)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|line| line["session_id"] == session.to_string())
+        .map(|line| {
+            (
+                line["event_type"].as_str().unwrap().to_owned(),
+                line["user_id"].as_str().unwrap().to_owned(),
+                serde_json::from_str(line["details"].as_str().unwrap()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A view, from its start to its stop, watched and closed.
+async fn one_view(rig: &Rig) -> Scene {
+    let scene = Scene::new(rig, "ssh").await;
+    let mut owner = rig
+        .owner_ws("terminal", scene.session, &scene.owner.token)
+        .await;
+    let mut observer = rig.watch(&scene, &mut owner).await;
+    next_frame(&mut observer, 0x10).await;
+    send_text(&mut observer, r#"{"type":"stop"}"#).await;
+    ending(&mut observer).await;
+    rig.audit
+        .wait_for(scene.session, AuditEventType::SessionObservationStopped, 1)
+        .await;
+    scene
+}
+
+/// What an auditor reads: the journal verifies against the pinned key,
+/// and holds the view and the refused attempt, with who, whom and why.
+#[tokio::test]
+#[serial]
+async fn gwt_the_journal_of_a_view_verifies_against_the_pinned_key() {
+    let rig = rig().await;
+    let scene = one_view(rig).await;
+    let made_up = "5a".repeat(32);
+    assert_eq!(
+        rig.observe_ws(scene.session, &scene.operator.token, &made_up)
+            .await
+            .err(),
+        Some(403)
+    );
+    rig.audit
+        .wait_for(scene.session, AuditEventType::SessionObservationDenied, 1)
+        .await;
+
+    let journal = rig.audit.sealed_journal();
+    let report = verify_journal(&journal).unwrap();
+    assert!(report.seals >= 1 && report.events >= 3, "{report:?}");
+
+    let lines = journal_lines(&journal, scene.session);
+    let types: Vec<&str> = lines.iter().map(|(kind, ..)| kind.as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            "SessionObservationStarted",
+            "SessionObservationStopped",
+            "SessionObservationDenied"
+        ]
+    );
+    let operator = scene.operator.user.uuid.to_string();
+    assert!(lines.iter().all(|(_, user, _)| *user == operator));
+    let (started, stopped) = (&lines[0].2, &lines[1].2);
+    assert_eq!(started["observation_id"], stopped["observation_id"]);
+    assert_eq!(started["reason"], "Incident INC-4821: unusual activity");
+    assert_eq!(started["owner"], scene.owner.user.uuid.to_string());
+    assert_eq!(stopped["cause"], "operator_stopped");
+
+    // Neither the ticket nor what was on the screen.
+    assert!(!contains(&journal, made_up.as_bytes()));
+}
+
+/// Somebody who can write to the file rewrites the reason of a view, or
+/// takes its end out: the journal no longer verifies.
+#[tokio::test]
+#[serial]
+async fn forged_journal_of_a_view_is_rejected() {
+    let rig = rig().await;
+    let scene = one_view(rig).await;
+    let journal = String::from_utf8(rig.audit.sealed_journal()).unwrap();
+    verify_journal(journal.as_bytes()).unwrap();
+
+    let id = scene.id();
+    let of_view = |line: &str, kind: &str| line.contains(&id) && line.contains(kind);
+    let rewritten: String = journal
+        .lines()
+        .map(|line| {
+            if of_view(line, "SessionObservationStarted") {
+                line.replace("unusual activity", "planned upgrade") + "\n"
+            } else {
+                line.to_owned() + "\n"
+            }
+        })
+        .collect();
+    assert_ne!(rewritten, journal);
+    assert!(matches!(
+        verify_journal(rewritten.as_bytes()),
+        Err(vauban_audit::worm::VerifyError::HashMismatch { .. })
+    ));
+
+    let shortened: String = journal
+        .lines()
+        .filter(|line| !of_view(line, "SessionObservationStopped"))
+        .map(|line| line.to_owned() + "\n")
+        .collect();
+    assert!(matches!(
+        verify_journal(shortened.as_bytes()),
+        Err(vauban_audit::worm::VerifyError::SequenceGap { .. })
+    ));
+}
+
 /// The same on a recorded session: observing changes nothing to the
 /// recording flag, and works the same.
 #[tokio::test]
@@ -317,6 +433,59 @@ async fn attack_plain_user_observation_is_rejected() {
     // does not make one an observer of it.
     assert_eq!(
         rig.observe_ws(scene.session, &scene.owner.token, &forged)
+            .await
+            .err(),
+        Some(403)
+    );
+}
+
+/// A site may keep `sessions:supervise` for a role and take
+/// `sessions:observe` away. Supervising, writing and `admin:view` do not
+/// add up to watching.
+#[tokio::test]
+#[serial]
+async fn attack_supervisor_without_observe_is_rejected() {
+    let rig = rig().await;
+    let scene = Scene::new(rig, "ssh").await;
+    let state = rig.state_without(&[("role:staff", "sessions", "observe")]);
+    for (resource, action, held) in [
+        ("sessions", "supervise", true),
+        ("sessions", "write", true),
+        ("admin", "view", true),
+        ("sessions", "observe", false),
+    ] {
+        assert_eq!(
+            state
+                .access_client
+                .check_permission("role:staff", resource, action)
+                .await
+                .unwrap(),
+            held,
+            "{resource}:{action}"
+        );
+    }
+
+    let http = axum_test::TestServer::new(crate::common::build_test_router(state.clone())).unwrap();
+    let page = http
+        .get(&format!("/sessions/{}/live", scene.session))
+        .add_header(
+            axum::http::header::COOKIE,
+            format!("access_token={}", scene.operator.token),
+        )
+        .await;
+    assert_ne!(page.status_code().as_u16(), 200);
+    let reason = "Incident INC-4821: unusual activity";
+    let (status, body) = rig
+        .start_on(&http, scene.session, &scene.operator.token, reason)
+        .await;
+    assert_ne!(status, 200);
+    assert!(ticket_in(&body).is_none());
+
+    // Not even with a genuine ticket, obtained before the right went.
+    let ticket = rig.ticket(scene.session, &scene.operator.token).await;
+    let addr = rig.serve_variant(|variant| *variant = state).await;
+    assert_eq!(
+        rig.observe_ws_at(addr, scene.session, &scene.operator.token, &ticket)
             .await
             .err(),
         Some(403)
@@ -855,6 +1024,79 @@ async fn gwt_operator_watches_an_rdp_session_from_a_complete_picture() {
     assert_eq!(rdp_inputs(rig, &scene), before);
 }
 
+/// How many times vauban-web set the display mode of the session.
+fn mode_changes(rig: &Rig, scene: &Scene) -> usize {
+    rig.rdp
+        .log()
+        .iter()
+        .filter(|message| {
+            matches!(message,
+                Message::RdpSetVideoMode { session_id, .. }
+                    | Message::RdpSetVideoAux { session_id, .. }
+                    if *session_id == scene.id())
+        })
+        .count()
+}
+
+/// The owner's page negotiates H.264 while an operator watches images:
+/// the operator gets a new start, on a key frame, and never a frame it
+/// cannot decode. The operator's own page negotiates nothing.
+#[tokio::test]
+#[serial]
+async fn gwt_rdp_mode_change_restarts_the_view_on_a_key_frame() {
+    let rig = rig().await;
+    let scene = Scene::new(rig, "rdp").await;
+    let mut owner = rig.owner_ws("rdp", scene.session, &scene.owner.token).await;
+    let mut observer = rig.watch(&scene, &mut owner).await;
+    let before = next_json(&mut observer, "sync").await;
+    assert_eq!(before["video"], false);
+    let png_sync = sync_request(rig, &scene, 0).await;
+    rig.rdp.send(&tile(&scene, png_sync, 0, true));
+    next_frame(&mut observer, 0x04).await;
+
+    // The operator's page claims a codec: the session does not change.
+    let capabilities = r#"{"type":"capabilities","video_codecs":["avc1.42001f"]}"#;
+    send_text(&mut observer, capabilities).await;
+    assert_eq!(next_within(&mut owner, QUIET).await, None);
+    assert_eq!(mode_changes(rig, &scene), 0);
+
+    // The owner's page does: it is told, and the view starts again.
+    send_text(&mut owner, capabilities).await;
+    assert_eq!(next_json(&mut owner, "mode").await["video"], true);
+    let after = next_json(&mut observer, "sync").await;
+    assert_eq!(after["video"], true);
+    assert_eq!(
+        after["stream_generation"].as_u64().unwrap(),
+        before["stream_generation"].as_u64().unwrap() + 1
+    );
+    assert!(mode_changes(rig, &scene) > 0);
+
+    // The proxy is asked for a key frame. A late tile of the previous
+    // picture and a delta frame come first: the operator gets neither.
+    sync_request(rig, &scene, png_sync).await;
+    let video = |is_keyframe: bool, data: &[u8]| Message::RdpVideoFrame {
+        session_id: scene.id(),
+        timestamp_us: 1,
+        is_keyframe,
+        width: 1024,
+        height: 768,
+        data: data.to_vec(),
+    };
+    rig.rdp.send(&tile(&scene, png_sync, 512, true));
+    rig.rdp.send(&video(false, b"delta-before-key"));
+    rig.rdp.send(&video(true, b"key-frame"));
+    rig.rdp.send(&video(false, b"delta-after-key"));
+    for expected in [&b"key-frame"[..], b"delta-after-key"] {
+        match next(&mut observer).await {
+            Got::Binary(frame) => {
+                assert_eq!(header(&frame).0, 0x01);
+                assert!(contains(payload(&frame), expected));
+            }
+            other => panic!("expected a video frame, got {other:?}"),
+        }
+    }
+}
+
 /// The RDP page's acknowledgement is neither input nor activity.
 #[tokio::test]
 #[serial]
@@ -1094,6 +1336,112 @@ async fn gwt_terminating_the_session_ends_the_view() {
         )
         .await;
     assert!(ticket_in(&body).is_none());
+}
+
+/// **Disconnect Session** on the live page: the operator who watches ends
+/// the session, and the view says so by itself.
+#[tokio::test]
+#[serial]
+async fn gwt_operator_disconnects_the_session_from_the_live_page() {
+    let rig = rig().await;
+    let scene = Scene::new(rig, "ssh").await;
+    let mut owner = rig
+        .owner_ws("terminal", scene.session, &scene.owner.token)
+        .await;
+    let (_, page) = rig
+        .start_raw(
+            scene.session,
+            &scene.operator.token,
+            "Incident INC-4821: unusual activity",
+        )
+        .await;
+    assert!(page.contains(&format!(
+        "hx-post=\"/sessions/{}/terminate\"",
+        scene.session
+    )));
+    let mut observer = rig
+        .observe_ws(
+            scene.session,
+            &scene.operator.token,
+            &ticket_in(&page).unwrap(),
+        )
+        .await
+        .unwrap();
+    let (generation, _) = next_notice(&mut owner).await;
+    ack(&mut owner, generation).await;
+    next_frame(&mut observer, 0x10).await;
+
+    let csrf = rig.app.generate_csrf_token();
+    let response = rig
+        .http()
+        .post(&format!("/sessions/{}/terminate", scene.session))
+        .add_header(
+            axum::http::header::COOKIE,
+            format!(
+                "access_token={}; __vauban_csrf={csrf}",
+                scene.operator.token
+            ),
+        )
+        .add_header("HX-Request", "true")
+        .form(&[("csrf_token", csrf.as_str())])
+        .await;
+    assert_eq!(response.status_code().as_u16(), 200);
+    let (cause, code) = ending(&mut observer).await;
+    assert_eq!((cause.as_str(), code), ("session_ended", Some(4410)));
+}
+
+/// Without `sessions:write`, one may watch and not disconnect: the page
+/// does not offer it, and the request made by hand is refused.
+#[tokio::test]
+#[serial]
+async fn attack_disconnect_without_sessions_write_is_rejected() {
+    use diesel::prelude::*;
+    use diesel_async::RunQueryDsl;
+    use vauban_web::schema::proxy_sessions;
+
+    let rig = rig().await;
+    let scene = Scene::new(rig, "ssh").await;
+    let state = rig.state_without(&[("role:staff", "sessions", "write")]);
+    let http = axum_test::TestServer::new(crate::common::build_test_router(state)).unwrap();
+
+    let (status, page) = rig
+        .start_on(
+            &http,
+            scene.session,
+            &scene.operator.token,
+            "Incident INC-4821: unusual activity",
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(ticket_in(&page).is_some());
+    assert!(!page.contains("/terminate"));
+
+    let csrf = rig.app.generate_csrf_token();
+    let response = http
+        .post(&format!("/sessions/{}/terminate", scene.session))
+        .add_header(
+            axum::http::header::COOKIE,
+            format!(
+                "access_token={}; __vauban_csrf={csrf}",
+                scene.operator.token
+            ),
+        )
+        .add_header("HX-Request", "true")
+        .form(&[("csrf_token", csrf.as_str())])
+        .await;
+    assert!(
+        response.status_code().is_client_error(),
+        "terminate: {}",
+        response.status_code()
+    );
+    let mut conn = rig.app.get_conn().await;
+    let status: String = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(scene.session))
+        .select(proxy_sessions::status)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(status, "active");
 }
 
 /// An operator who lost the right is cut at the next re-check, here

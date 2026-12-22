@@ -46,6 +46,8 @@ pub struct Target {
     pub asset_name: String,
     pub asset_hostname: String,
     pub protocol: Protocol,
+    /// When the session was established. For the page, not the journal.
+    pub connected_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Who observes, and under which stated reason.
@@ -235,6 +237,7 @@ mod tests {
             asset_name: "db-01".to_owned(),
             asset_hostname: "db-01.example.org".to_owned(),
             protocol: Protocol::Rdp,
+            connected_at: None,
         }
     }
 

@@ -101,18 +101,23 @@ protocol.
 5. As O1, type on the keyboard, click, paste, press Ctrl-C in the
    view. Expect nothing in U1's session.
 6. As U1, go fullscreen. Expect the banner still visible.
-7. As O1, click **Stop watching**. Expect the banner to disappear and
+7. As O1, click **Fullscreen**. Expect the whole screen of U1,
+   enlarged with its proportions kept, the state of the view in a
+   corner, and no change of U1's terminal size. Leave with **Esc**.
+8. As O1, compare the duration in the bar with **Connected At**:
+   it advances every second and matches.
+9. As O1, click **Stop Viewing**. Expect the banner to disappear and
    U1's session to go on.
-8. Print a prompt with emoji and accented letters (`echo "🚀 déjà ✅"`)
-   before O1 opens a new view. Expect O1's cursor at the same place
-   as U1's after the next output.
+10. Print a prompt with emoji and accented letters (`echo "🚀 déjà ✅"`)
+    before O1 opens a new view. Expect O1's cursor at the same place
+    as U1's after the next output.
 
 Pass: announced before shown; faithful; passive; the owner is not
 disturbed.
 
 ## D -- RDP
 
-Repeat C3 to C7 on the RDP asset for each of:
+Repeat C3 to C9 on the RDP asset for each of:
 
 1. A still desktop (nothing moves): the view must show the desktop
    within a few seconds, not a blank canvas.
@@ -167,12 +172,16 @@ While O1 watches, each in turn:
    U1's session is cut by AccessGuard, and O1's view ends.
 4. A1 disconnects U1's session from Active Sessions: the view ends
    ("The session has ended").
-5. With `max_duration_seconds = 60`: the view ends after a minute.
-6. Stop PostgreSQL for 45 seconds: O1's view ends ("could not be
+5. O1 clicks **Disconnect Session** in the view. Cancel the confirmation: nothing happens.
+   Confirm: U1's session closes and the view ends ("The session has
+   ended"). With a custom policy that gives O1 `sessions:observe`
+   without `sessions:write`, the button is absent.
+6. With `max_duration_seconds = 60`: the view ends after a minute.
+7. Stop PostgreSQL for 45 seconds: O1's view ends ("could not be
    re-checked"); U1's session goes on.
 
 Pass: every cut ends the view; a check that cannot be answered ends
-it; the owner's session survives 6.
+it; the owner's session survives 7.
 
 ## H -- Journal
 
@@ -183,7 +192,7 @@ it; the owner's session survives 6.
    Expect one `SessionObservationStarted` and one
    `SessionObservationStopped` with the same `observation_id`, the
    reason typed, O1 as the user, U1 and the asset in the body; a
-   `Revoked` for G1, G2 and G6; a `Denied` for F1. H1 leaves no
+   `Revoked` for G1, G2 and G7; a `Denied` for F1. H1 leaves no
    event (the journal was down): its trace is the refusal in the log
    of `vauban-web`.
 4. Search the access logs of the reverse proxy and of `vauban-web`

@@ -310,11 +310,19 @@ var VAUBAN_LIVE = {
     SSH_RESIZE: 0x12
 };
 
+// Seconds as HH:MM:SS, like LiveView::elapsed_label on the server.
+function vaubanElapsed(seconds) {
+    var s = Math.max(0, Math.floor(seconds));
+    var pad = function (n) { return String(n).padStart(2, '0'); };
+    return pad(Math.floor(s / 3600)) + ':' + pad(Math.floor((s % 3600) / 60)) + ':' + pad(s % 60);
+}
+
 // Behaviour common to both viewers. `screen` supplies:
 //   setup()            prepare the display; return false to give up
 //   onSync(msg)        a new initial state follows
 //   onFrame(kind, buf) one frame; return false while nothing is visible yet
 //   blank()            remove what is displayed
+//   fit()              adapt the display to the fullscreen state
 //   teardown()         release decoders and listeners
 //
 // The viewer is passive by construction: the only things it ever sends are
@@ -324,9 +332,15 @@ function vaubanLiveViewer(screen) {
         state: 'connecting',
         detail: 'Waiting for the session owner\'s page to show the notice...',
         ended: false,
+        duration: '',
+        fullscreen: false,
+        canFullscreen: !!document.fullscreenEnabled,
         sessionId: '',
         ws: null,
         _ticket: '',
+        _clock: null,
+        _onFullscreen: null,
+        _refit: null,
         _generation: null,
         _lastSeq: null,
         _hb: null,
@@ -346,6 +360,15 @@ function vaubanLiveViewer(screen) {
             this._activity = function () { self._hb.mark(); };
             window.addEventListener('pointermove', this._activity);
             window.addEventListener('keydown', this._activity);
+            this._startClock(Number(this.$el.dataset.elapsed) || 0);
+            this._onFullscreen = function () {
+                self.fullscreen = !!document.fullscreenElement
+                    && document.fullscreenElement === self.$refs.screen;
+                self.$nextTick(function () { self.fit(); });
+            };
+            this._refit = function () { self.fit(); };
+            document.addEventListener('fullscreenchange', this._onFullscreen);
+            window.addEventListener('resize', this._refit);
             this.$nextTick(function () {
                 if (self.setup() === false) return;
                 self.connect();
@@ -359,8 +382,47 @@ function vaubanLiveViewer(screen) {
                 window.removeEventListener('pointermove', this._activity);
                 window.removeEventListener('keydown', this._activity);
             }
+            this._stopClock();
+            if (this._onFullscreen) document.removeEventListener('fullscreenchange', this._onFullscreen);
+            if (this._refit) window.removeEventListener('resize', this._refit);
             if (this.ws) this.ws.close(1000, 'Component destroyed');
             this.teardown();
+        },
+
+        // Age of the session: what the server said when it rendered the
+        // page, plus the time spent here.
+        _startClock: function (elapsed) {
+            var self = this;
+            var origin = Date.now();
+            var tick = function () {
+                self.duration = vaubanElapsed(elapsed + (Date.now() - origin) / 1000);
+            };
+            tick();
+            this._clock = setInterval(tick, 1000);
+        },
+
+        _stopClock: function () {
+            if (this._clock) { clearInterval(this._clock); this._clock = null; }
+        },
+
+        toggleFullscreen: function () {
+            if (this.fullscreen) {
+                this._leaveFullscreen();
+            } else if (!this.ended && this.$refs.screen) {
+                this.$refs.screen.requestFullscreen().catch(function () { /* refused by the browser */ });
+            }
+        },
+
+        _leaveFullscreen: function () {
+            if (this.fullscreen && document.fullscreenElement) {
+                document.exitFullscreen().catch(function () { /* already left */ });
+            }
+        },
+
+        // The request to disconnect the session was refused or lost. The
+        // view itself goes on.
+        disconnectFailed: function () {
+            if (!this.ended) this.detail = 'The session could not be disconnected.';
         },
 
         stateLabel: function () {
@@ -375,7 +437,7 @@ function vaubanLiveViewer(screen) {
 
         stateClass: function () {
             switch (this.state) {
-                case 'live': return 'bg-red-600 text-white';
+                case 'live': return 'bg-green-700 text-white';
                 case 'paused': return 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300';
                 case 'ended': return 'bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300';
                 default: return 'bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300';
@@ -505,6 +567,9 @@ function vaubanLiveViewer(screen) {
             if (this.ws && this.ws.readyState <= WebSocket.OPEN) {
                 try { this.ws.close(1000, 'Viewer closed'); } catch (e) { /* ignore */ }
             }
+            this._stopClock();
+            // The reason is written outside the fullscreen element.
+            this._leaveFullscreen();
             // An ended view shows nothing of the session any more.
             this.blank();
             this.teardown();
@@ -560,9 +625,11 @@ function vaubanLiveSshScreen() {
             var rows = msg.rows;
             // What was queued for the previous initial state is dropped.
             this._epoch++;
+            var self = this;
             this._then(function (term) {
                 term.reset();
                 if (cols > 0 && rows > 0) term.resize(cols, rows);
+                self.fit();
             });
         },
 
@@ -579,13 +646,32 @@ function vaubanLiveSshScreen() {
                 var dv = new DataView(buf);
                 var cols = dv.getUint16(0, true);
                 var rows = dv.getUint16(2, true);
+                var self = this;
                 this._then(function (term) {
                     if (cols > 0 && rows > 0) term.resize(cols, rows);
+                    self.fit();
                 });
                 return true;
             }
             // A kind this viewer does not know: ignored.
             return true;
+        },
+
+        // Fullscreen enlarges or shrinks the picture of the grid. The grid
+        // itself keeps the size of the owner's terminal.
+        fit: function () {
+            var host = this.$refs.terminal;
+            var box = this.$refs.screen;
+            if (!host) return;
+            host.style.transform = '';
+            if (!this.fullscreen || !box || !this.term || !this.term.element) return;
+            var grid = this.term.element.querySelector('.xterm-screen');
+            if (!grid || !grid.offsetWidth || !grid.offsetHeight) return;
+            var scale = Math.min(box.clientWidth / grid.offsetWidth, box.clientHeight / grid.offsetHeight);
+            var left = (box.clientWidth - grid.offsetWidth * scale) / 2;
+            var top = (box.clientHeight - grid.offsetHeight * scale) / 2;
+            host.style.transformOrigin = '0 0';
+            host.style.transform = 'translate(' + left + 'px, ' + top + 'px) scale(' + scale + ')';
         },
 
         blank: function () {
@@ -778,6 +864,9 @@ function vaubanLiveRdpScreen() {
             if (this._batchTimer) { clearTimeout(this._batchTimer); this._batchTimer = null; }
             this._batch = null;
         },
+
+        // The stylesheet does it: `.live-screen:fullscreen .live-canvas`.
+        fit: function () {},
 
         blank: function () {
             this._epoch++;
