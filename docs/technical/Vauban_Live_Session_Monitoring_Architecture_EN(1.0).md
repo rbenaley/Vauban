@@ -15,9 +15,7 @@
 > with 0.9.67 (`[live_observation] enabled = true`). The acceptance
 > run of the
 > [smoke test](../runbooks/live_session_monitoring_smoke_test.md) on a
-> FreeBSD instance had not been performed when this revision was
-> written (§13.3): run it before relying on the feature in
-> production.
+> FreeBSD instance has passed (recorded on 22 December 2026, §14).
 
 ---
 
@@ -790,16 +788,6 @@ The reasons are in [ADR 014](../adr/014-live-session-monitoring.md).
 
 ### 13.3 Limits
 
-**Not qualified on FreeBSD.** The acceptance run of the
-[smoke test](../runbooks/live_session_monitoring_smoke_test.md)
-(packaged services, Capsicum, real SSH and RDP targets, several
-browsers) had not been performed when this revision was written. The
-`avt` crate is exercised by the test suites on the development
-platform only. The feature is switched on in the shipped
-configuration all the same, by decision of the product owner: the
-acceptance run remains to be done, and `enabled = false` removes the
-feature until it is.
-
 **What the acknowledgement proves.** It proves that the owner's page
 ran the code that renders the banner. It does not prove that a human
 read it, nor that the workstation did not hide it. The owner's
@@ -936,7 +924,7 @@ it.
 | Battle | Simultaneous operators, an operator that stops reading while the owner prints 28 MiB, a view opening while the session closes, a burst of arrivals on RDP, forty views in a row with descriptors, places and memory counted | `live_observation_battle_test`, under `ulimit -n 256` |
 | End to end | Real router, real sockets, real Casbin, seam and database; mock audit service that acknowledges, refuses or stays silent, and writes what it acknowledges with the WORM writer of `vauban-audit`; mock proxies. Nominal SSH and RDP, every refusal of §4.1, passivity, the cuts of §5, the disconnection from the viewer, two policies with a permission withdrawn, a change of RDP mode during a view, the journal replayed by `verify_reader` against a pinned key | `live_observation_e2e_test` |
 | Browser | Server snapshots replayed in the bundled xterm.js against the same bytes fed directly: 18 screens (shell prompt, vim, top, tab stops, scroll region, repeat, both alternate screens, CJK, emoji) | Performed by hand for this revision; described in the runbook |
-| Runbook | Acceptance on a live FreeBSD instance with real targets and several browsers | [Smoke test](../runbooks/live_session_monitoring_smoke_test.md). **Not performed for this revision** |
+| Runbook | Acceptance on a live FreeBSD instance with real targets and several browsers | [Smoke test](../runbooks/live_session_monitoring_smoke_test.md). Passed with 0.9.67, recorded on 22 December 2026 |
 
 ---
 

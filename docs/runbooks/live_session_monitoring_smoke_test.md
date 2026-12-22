@@ -14,8 +14,9 @@
 > configuration file. Until A-K have passed on your platform, set
 > `enabled = false` on production instances.
 >
-> Status at 0.9.67: **not performed.** Record the date, the platform
-> and the result of each section here when it is.
+> Status at 0.9.67: **passed on FreeBSD**, recorded on 2026-12-22 (see
+> [Result](#result)). The full validation cycle (`just validate`)
+> passed as well. Record later runs the same way.
 
 Related:
 
@@ -251,14 +252,14 @@ Repeat the review on the packaged release.
 
 | Section | Date | Platform | Result | By |
 |---------|------|----------|--------|----|
-| A | | | not performed | |
-| B | | | not performed | |
-| C | | | not performed | |
-| D | | | not performed | |
-| E | | | not performed | |
-| F | | | not performed | |
-| G | | | not performed | |
-| H | | | not performed | |
-| I | | | not performed | |
-| J | | | not performed | |
-| K | | | not performed | |
+| A | 2026-12-22 | FreeBSD | passed | |
+| B | 2026-12-22 | FreeBSD | passed | |
+| C | 2026-12-22 | FreeBSD | passed | |
+| D | 2026-12-22 | FreeBSD | passed | |
+| E | 2026-12-22 | FreeBSD | passed | |
+| F | 2026-12-22 | FreeBSD | passed | |
+| G | 2026-12-22 | FreeBSD | passed | |
+| H | 2026-12-22 | FreeBSD | passed | |
+| I | 2026-12-22 | FreeBSD | passed | |
+| J | 2026-12-22 | FreeBSD | passed | |
+| K | 2026-12-22 | FreeBSD | passed | |

@@ -1,6 +1,6 @@
 # ADR 014: A live view of a session is announced, passive and rebuilt on the server
 
-**Status:** Accepted (not yet qualified on FreeBSD)  
+**Status:** Accepted (qualified on FreeBSD, 2026-12-22)  
 **Date:** 2026-12-21  
 **Crate:** 0.9.67  
 **Related:**
@@ -131,7 +131,7 @@ or cannot be checked?
 Automated tests cover every layer on the development platform. A
 replay of server snapshots in the bundled xterm.js was done by hand
 in a browser. The acceptance run on a FreeBSD instance
-([smoke test](../runbooks/live_session_monitoring_smoke_test.md)) was
-**not performed** at the date of this record. The feature is shipped
-switched on without it; the run remains to be done before the feature
-is relied upon in production.
+([smoke test](../runbooks/live_session_monitoring_smoke_test.md)) had
+not been performed when this decision was taken. It has since
+**passed** with 0.9.67, as has the full validation cycle
+(`just validate`); both were recorded on 2026-12-22.
