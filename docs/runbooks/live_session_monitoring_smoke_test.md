@@ -182,8 +182,7 @@ While O1 watches, each in turn:
    re-checked"); U1's session goes on.
 8. O1 is logged in from two browsers and watches from the first. From
    the second, O1 revokes the first in My Login Sessions: the view
-   ends at once ("login session has expired"). Added after the run
-   recorded below, which did not include it.
+   ends at once ("login session has expired").
 
 Pass: every cut ends the view; a check that cannot be answered ends
 it; the owner's session survives 7.
@@ -262,7 +261,7 @@ Repeat the review on the packaged release.
 | D | 2026-12-22 | FreeBSD | passed | |
 | E | 2026-12-22 | FreeBSD | passed | |
 | F | 2026-12-22 | FreeBSD | passed | |
-| G | 2026-12-22 | FreeBSD | passed | |
+| G | 2026-12-22 | FreeBSD | passed (step 8 in a later run, after its fix) | |
 | H | 2026-12-22 | FreeBSD | passed | |
 | I | 2026-12-22 | FreeBSD | passed | |
 | J | 2026-12-22 | FreeBSD | passed | |
