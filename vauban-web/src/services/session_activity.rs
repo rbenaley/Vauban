@@ -79,18 +79,28 @@ pub fn effective_idle_timeout_secs(config: &Config) -> u64 {
 /// session expires (HTTP requests already get this for free via
 /// `auth_middleware`).
 ///
-/// Fail-open on a transient DB error: returns `true` so a momentary
-/// database blip does not mass-disconnect every live session. The next
-/// re-validation tick re-checks. The handshake path remains fail-closed.
+/// Fail-open when no database connection can be obtained: returns `true`
+/// so an outage does not mass-disconnect every live session. The next
+/// re-validation tick re-checks. A query that fails on a connection that
+/// was obtained returns `false`, as in [`is_proxy_session_live`]. The
+/// handshake path remains fail-closed.
 pub async fn is_login_session_live(state: &AppState, session_uuid: Uuid) -> bool {
-    match login_session_roles(state, session_uuid).await {
+    let Ok(mut conn) = state.db_pool.get().await else {
+        tracing::warn!(
+            session_uuid = %session_uuid,
+            "Database unavailable for WS session re-validation; keeping socket open (fail-open)"
+        );
+        return true;
+    };
+    match query_login_roles(&mut conn, state, session_uuid).await {
         Ok(roles) => roles.is_some(),
-        Err(Unavailable) => {
+        Err(e) => {
             tracing::warn!(
                 session_uuid = %session_uuid,
-                "Database unavailable for WS session re-validation; keeping socket open (fail-open)"
+                error = %e,
+                "WS session re-validation query failed; closing socket (fail-closed)"
             );
-            true
+            false
         }
     }
 }
@@ -117,17 +127,30 @@ pub struct LoginRoles {
 ///   the account's current flags, not those of the token.
 /// - `Ok(None)`: the session is gone, idle, too old, or its account was
 ///   deactivated or deleted.
-/// - `Err(Unavailable)`: the database could not answer. The caller decides; live
+/// - `Err(Unavailable)`: the database could not answer, whether it was
+///   out of reach or the query failed. The caller decides; live
 ///   observation ends the view (`revalidation_unavailable`).
 pub async fn login_session_roles(
     state: &AppState,
     session_uuid: Uuid,
 ) -> Result<Option<LoginRoles>, Unavailable> {
+    let mut conn = state.db_pool.get().await.map_err(|_| Unavailable)?;
+    query_login_roles(&mut conn, state, session_uuid)
+        .await
+        .map_err(|_| Unavailable)
+}
+
+/// The question behind [`is_login_session_live`] and
+/// [`login_session_roles`], which differ only in what they make of a
+/// database that does not answer.
+async fn query_login_roles(
+    conn: &mut diesel_async::AsyncPgConnection,
+    state: &AppState,
+    session_uuid: Uuid,
+) -> Result<Option<LoginRoles>, diesel::result::Error> {
     use crate::schema::{auth_sessions, users};
     use diesel::prelude::*;
     use diesel_async::RunQueryDsl;
-
-    let mut conn = state.db_pool.get().await.map_err(|_| Unavailable)?;
 
     let now = chrono::Utc::now();
     let idle_cutoff =
@@ -143,10 +166,9 @@ pub async fn login_session_roles(
         .filter(users::is_active.eq(true))
         .filter(users::is_deleted.eq(false))
         .select((users::is_superuser, users::is_staff))
-        .first(&mut conn)
+        .first(conn)
         .await
-        .optional()
-        .map_err(|_| Unavailable)?;
+        .optional()?;
 
     Ok(row.map(|(is_superuser, is_staff)| LoginRoles {
         is_superuser,

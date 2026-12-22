@@ -350,10 +350,12 @@ moment, not as the token said when the socket was opened: a demotion
 counts within 30 seconds on a socket opened before it
 (`gwt_demoted_operator_is_cut_at_the_next_recheck`).
 
-**Fail closed.** The owner's sockets keep a session open through a
-short database outage: cutting an administrator's work because a
-query timed out would be worse than the risk. A view is the opposite
-case. A question that cannot be answered, or is not within 10
+**Fail closed.** The owner's sockets keep a session open while the
+database is out of reach: cutting every administrator's work because
+of an outage would be worse than the risk. They close when the
+database is reached and the query fails
+(`owner_socket_survives_an_outage_but_not_a_failed_question`). A view
+is the stricter case. A question that cannot be answered, or is not within 10
 seconds, ends the view with `revalidation_unavailable`
 (`gwt_unreachable_database_fails_closed`,
 `gwt_unreachable_decision_service_fails_closed`,
@@ -366,7 +368,7 @@ beside the stream, so a slow answer does not hold frames back.
 |---|---|
 | The operator logs out | Views opened from that login end with `auth_expired` (`gwt_logout_ends_the_view_at_once`) |
 | The operator logs in again from the same browser and address | The new login replaces the old one; views opened from the old one end with `auth_expired` (`gwt_new_login_from_the_same_browser_ends_the_replaced_view`) |
-| Login sessions of the operator are revoked | The views opened from them end with `auth_expired`; tickets not yet used are destroyed (`attack_ticket_of_a_revoked_operator_is_rejected`) |
+| Login sessions of the operator are revoked | The views opened from them end with `auth_expired`; tickets not yet used are destroyed (`attack_ticket_of_a_revoked_operator_is_rejected`). The same holds for a login the operator revokes from **My Login Sessions** (`gwt_revoking_ones_own_login_ends_its_view_at_once`); naming somebody else's login there cuts nothing (`attack_cutting_a_view_by_naming_anothers_login_is_rejected`) |
 | The session is terminated or closes | Every view of it ends with `session_ended` (`gwt_terminating_the_session_ends_the_view`) |
 
 The login is deleted before the views are cut, and a view being

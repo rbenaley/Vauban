@@ -180,6 +180,10 @@ While O1 watches, each in turn:
 6. With `max_duration_seconds = 60`: the view ends after a minute.
 7. Stop PostgreSQL for 45 seconds: O1's view ends ("could not be
    re-checked"); U1's session goes on.
+8. O1 is logged in from two browsers and watches from the first. From
+   the second, O1 revokes the first in My Login Sessions: the view
+   ends at once ("login session has expired"). Added after the run
+   recorded below, which did not include it.
 
 Pass: every cut ends the view; a check that cannot be answered ends
 it; the owner's session survives 7.

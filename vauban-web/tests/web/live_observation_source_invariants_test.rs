@@ -389,3 +389,24 @@ fn session_output_reaches_the_emulator_metered_only() {
     assert_eq!(feeds, metered.matches("term.feed(").count());
     assert_eq!(feeds, 2);
 }
+
+/// Both pages that revoke one login tell the hub, after the delete. The
+/// self-service one only when a row was deleted: the identifier comes
+/// from the request.
+#[test]
+fn revoking_a_login_deletes_it_before_it_cuts_the_views() {
+    let source = read("src/handlers/web/users.rs");
+    let own = between(
+        &source,
+        "pub async fn revoke_session(",
+        "pub async fn broadcast_sessions_update(",
+    );
+    assert_in_order(
+        own,
+        &["diesel::delete(", "if deleted > 0 {", ".end_auth_session("],
+    );
+    let admin = &source[source
+        .find("pub async fn admin_revoke_session(")
+        .expect("the admin handler")..];
+    assert_in_order(admin, &["diesel::delete(", ".end_auth_session("]);
+}

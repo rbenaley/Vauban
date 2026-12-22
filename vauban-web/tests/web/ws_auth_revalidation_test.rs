@@ -246,6 +246,55 @@ async fn is_live_true_when_session_older_than_token_but_recently_active() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// `app`'s state on a pool of its own, reaching the database at `url`.
+fn state_on(app: &TestApp, url: &str) -> vauban_web::AppState {
+    use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+    use diesel_async::pooled_connection::deadpool::Pool;
+    let manager = AsyncDieselConnectionManager::<diesel_async::AsyncPgConnection>::new(url);
+    let mut state = app.app_state.clone();
+    state.db_pool = Pool::builder(manager).max_size(1).build().unwrap();
+    state
+}
+
+/// The two ways the database can fail an owner's socket. Out of reach:
+/// the socket stays open, an outage must not disconnect everybody.
+/// Reached, but the question fails: nothing says the login is alive,
+/// and the socket closes. The strict variant reports both.
+#[tokio::test]
+#[serial]
+async fn owner_socket_survives_an_outage_but_not_a_failed_question() {
+    use secrecy::ExposeSecret;
+    use vauban_web::services::session_activity::{Unavailable, login_session_roles};
+
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let session_uuid = fresh_session(&app.auth_service, &mut conn, "reval_dbfail").await;
+    let url = app.app_state.config.database.url.expose_secret();
+
+    // Nothing listens on port 1.
+    let unreachable = state_on(app, "postgresql://nobody@127.0.0.1:1/none");
+    assert!(is_login_session_live(&unreachable, session_uuid).await);
+    assert_eq!(
+        login_session_roles(&unreachable, session_uuid).await,
+        Err(Unavailable)
+    );
+
+    // Connected, with a search path that holds none of the tables.
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let failing = state_on(
+        app,
+        &format!("{url}{separator}options=-csearch_path%3Dpg_catalog"),
+    );
+    assert!(failing.db_pool.get().await.is_ok(), "the pool connects");
+    assert!(!is_login_session_live(&failing, session_uuid).await);
+    assert_eq!(
+        login_session_roles(&failing, session_uuid).await,
+        Err(Unavailable)
+    );
+
+    test_db::cleanup(&mut conn).await;
+}
+
 // ===================== effective_idle_timeout_secs (pure) =====================
 
 /// The effective WS idle horizon is the min of the configured idle

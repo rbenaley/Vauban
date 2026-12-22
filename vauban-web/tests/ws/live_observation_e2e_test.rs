@@ -1402,6 +1402,110 @@ async fn gwt_new_login_from_the_same_browser_ends_the_replaced_view() {
     notice_reaching(&mut owner, 0).await;
 }
 
+/// Ask, from the login behind `token`, to revoke the login `target`
+/// on the **My Login Sessions** page.
+async fn revoke_own_login(rig: &Rig, token: &str, target: &str) {
+    let csrf = rig.app.generate_csrf_token();
+    let response = rig
+        .http()
+        .post(&format!("/accounts/login-sessions/{target}/revoke"))
+        .add_header(
+            axum::http::header::COOKIE,
+            format!("access_token={token}; __vauban_csrf={csrf}"),
+        )
+        .form(&[("csrf_token", csrf.as_str())])
+        .await;
+    assert!(
+        response.status_code().as_u16() < 400,
+        "revoke: {}",
+        response.status_code()
+    );
+}
+
+/// The identifier of the login session behind `token`.
+fn login_of(rig: &Rig, token: &str) -> String {
+    rig.app
+        .auth_service
+        .verify_token(token)
+        .unwrap()
+        .jti
+        .unwrap()
+}
+
+/// The operator revokes one of their logins from another one: the view
+/// opened from the revoked login ends at once, the other one goes on.
+#[tokio::test]
+#[serial]
+async fn gwt_revoking_ones_own_login_ends_its_view_at_once() {
+    let rig = rig().await;
+    let scene = Scene::new(rig, "ssh").await;
+    let operator = &scene.operator.user;
+    let other_login = rig
+        .app
+        .generate_test_token(&operator.uuid.to_string(), &operator.username, false, true)
+        .await;
+    let mut owner = rig
+        .owner_ws("terminal", scene.session, &scene.owner.token)
+        .await;
+
+    // Given a view opened from each of the two logins.
+    let mut revoked_view = rig.watch(&scene, &mut owner).await;
+    next_frame(&mut revoked_view, 0x10).await;
+    let ticket = rig.ticket(scene.session, &other_login).await;
+    let mut kept_view = rig
+        .observe_ws(scene.session, &other_login, &ticket)
+        .await
+        .unwrap();
+    let generation = notice_reaching(&mut owner, 2).await;
+    ack(&mut owner, generation).await;
+    next_frame(&mut kept_view, 0x10).await;
+
+    // When the first login is revoked from the second.
+    let first_login = login_of(rig, &scene.operator.token);
+    revoke_own_login(rig, &other_login, &first_login).await;
+
+    // Then its view ends, well before the next re-check.
+    let (cause, code) = ending(&mut revoked_view).await;
+    assert_eq!((cause.as_str(), code), ("auth_expired", Some(4401)));
+    let revoked = rig
+        .audit
+        .wait_for(scene.session, AuditEventType::SessionObservationRevoked, 1)
+        .await;
+    assert_eq!(revoked[0].details["cause"], "auth_expired");
+
+    // And the other view still receives what the session prints.
+    notice_reaching(&mut owner, 1).await;
+    rig.ssh.send(&ssh_data(&scene, b"still-watched\r\n"));
+    let frame = next_frame(&mut kept_view, 0x11).await;
+    assert!(contains(payload(&frame), b"still-watched"));
+}
+
+/// Naming somebody else's login on that page revokes nothing, and must
+/// not cut the views opened from it either.
+#[tokio::test]
+#[serial]
+async fn attack_cutting_a_view_by_naming_anothers_login_is_rejected() {
+    let rig = rig().await;
+    let scene = Scene::new(rig, "ssh").await;
+    let mut owner = rig
+        .owner_ws("terminal", scene.session, &scene.owner.token)
+        .await;
+    let mut observer = rig.watch(&scene, &mut owner).await;
+    next_frame(&mut observer, 0x10).await;
+
+    let login = login_of(rig, &scene.operator.token);
+    revoke_own_login(rig, &scene.owner.token, &login).await;
+
+    rig.ssh.send(&ssh_data(&scene, b"still-watched\r\n"));
+    let frame = next_frame(&mut observer, 0x11).await;
+    assert!(contains(payload(&frame), b"still-watched"));
+    assert_eq!(
+        rig.audit
+            .count(scene.session, AuditEventType::SessionObservationRevoked),
+        0
+    );
+}
+
 /// A database that hangs without an error: the re-check gives up, and
 /// giving up ends the view.
 #[tokio::test]
