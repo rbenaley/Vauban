@@ -718,6 +718,10 @@ async fn open_via_ipc(
                 Err(AppError::Conflict(ENDED_WHILE_OPENING.into()))
             }
         },
+        Ok(opened) if opened.error.as_deref() == Some(shared::mcp_policy::OPEN_TERMINATED) => {
+            tracing::warn!(session_id = %session_uuid, "MCP visit ended while it was opening, refused by the proxy");
+            Err(AppError::Conflict(ENDED_WHILE_OPENING.into()))
+        }
         Ok(opened) => Err(AppError::Internal(anyhow::anyhow!(
             "proxy-mcp refused open: {}",
             opened.error.unwrap_or_else(|| "unknown".to_string())

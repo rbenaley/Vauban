@@ -555,6 +555,13 @@ fn mcp_rule_tools_prune_wire_is_frozen() {
     }
 }
 
+/// The refusal vauban-web turns into a 409: a mixed-version pair that
+/// disagreed on it would answer an internal error.
+#[test]
+fn the_refusal_of_a_visit_ended_while_opening_is_frozen() {
+    assert_eq!(shared::mcp_policy::OPEN_TERMINATED, "Session terminated");
+}
+
 /// How a sealed step's call ended, as the proxy settles it with access
 /// (`SettleMcpMandateStep.outcome`): the strings and the bytes, literal.
 #[test]

@@ -337,6 +337,71 @@ async fn attack_a_visit_ended_while_it_opens_gives_no_ticket() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// The terminate reaches the proxy before it has opened the visit: the
+/// proxy itself refuses. The caller reads the same 409 and sentence, not
+/// an internal error, and the row keeps who ended it. Any other refusal
+/// of the proxy stays an internal error that says nothing of a cut.
+#[tokio::test]
+#[serial]
+async fn attack_an_open_the_proxy_refuses_as_ended_says_so() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_cut")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let sentence = "The visit was ended while it was opening";
+
+    // The proxy's literal text: it is what crosses the IPC.
+    let (proxy, mut opening, go) = MockProxy::spawn_held_answering(Some("Session terminated"));
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    for web in [false, true] {
+        let mut db = app.get_conn().await;
+        let cut = async {
+            let sid = Uuid::parse_str(&opening.recv().await.unwrap()).unwrap();
+            diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(sid)))
+                .set((
+                    proxy_sessions::status.eq("terminated"),
+                    proxy_sessions::termination_reason.eq("cut by a supervisor"),
+                    proxy_sessions::disconnected_at.eq(Utc::now()),
+                ))
+                .execute(&mut db)
+                .await
+                .unwrap();
+            go.send(()).unwrap();
+            sid
+        };
+        let open = async {
+            if web {
+                web_connect(app, &server, &user, &asset).await
+            } else {
+                api_open(app, &server, &user, &asset).await
+            }
+        };
+        let (resp, sid) = tokio::join!(open, cut);
+        assert!(!resp.text().contains("vbw_"), "no ticket: {}", resp.text());
+        if web {
+            assert!(toast(&resp).contains(sentence), "{}", toast(&resp));
+        } else {
+            assert_eq!(resp.status_code().as_u16(), 409, "{}", resp.text());
+            assert!(resp.text().contains(sentence), "{}", resp.text());
+        }
+        let row = load(&mut conn, sid).await;
+        assert_eq!(row.status, "terminated", "the ended row is kept");
+        assert_eq!(
+            row.termination_reason.as_deref(),
+            Some("cut by a supervisor")
+        );
+    }
+
+    let other = MockProxy::spawn(Some("Credential decrypt failed"), None);
+    let server = TestServer::new(build_test_router(other.state(app))).unwrap();
+    let resp = api_open(app, &server, &user, &asset).await;
+    assert_eq!(resp.status_code().as_u16(), 500, "{}", resp.text());
+    assert!(!resp.text().contains(sentence));
+
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The database is lost while the proxy opens the visit: whether it was
 /// ended meanwhile cannot be read, so it gives no ticket and is closed.
 #[tokio::test]
