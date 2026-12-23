@@ -4,6 +4,7 @@
 //! with a `changes` object; does not invent a parallel history table.
 
 use serde_json::{Value, json};
+use shared::messages::{AccessRuleData, AccessRuleInfo};
 
 /// Normalize optional tool lists for stable JSON comparison. `None` (NULL)
 /// stays distinct from `Some([])` so the WORM diff shows the stored value.
@@ -39,10 +40,83 @@ pub fn mcp_rule_tool_changes(
     Value::Object(changes)
 }
 
-/// Add "Require approval" to `changes` when the edit turned it on or off.
-pub fn add_approval_change(changes: &mut Value, before: bool, after: bool) {
-    if before != after {
-        changes["require_approval"] = json!({ "before": before, "after": after });
+/// A date as one instant, however it is written (`None` when unset).
+fn instant(raw: Option<&str>) -> Value {
+    raw.map_or(Value::Null, |r| {
+        chrono::DateTime::parse_from_rfc3339(r).map_or_else(
+            |_| json!(r),
+            |t| json!(t.with_timezone(&chrono::Utc).to_rfc3339()),
+        )
+    })
+}
+
+/// Everything an MCP access rule decides, tools apart.
+fn rule_settings(d: &AccessRuleData) -> [(&'static str, Value); 9] {
+    [
+        ("name", json!(d.name)),
+        ("user_group_id", json!(d.user_group_id)),
+        ("asset_group_id", json!(d.asset_group_id)),
+        ("valid_from", instant(d.valid_from.as_deref())),
+        ("valid_until", instant(d.valid_until.as_deref())),
+        ("is_active", json!(d.is_active)),
+        ("priority", json!(d.priority)),
+        ("require_approval", json!(d.require_approval)),
+        ("mcp_drift_iam", json!(d.mcp_drift_iam)),
+    ]
+}
+
+/// Every setting an edit of an MCP rule changed: tools, groups, dates,
+/// activation, priority, approval, drift sanction.
+pub fn mcp_rule_changes(before: &AccessRuleData, after: &AccessRuleData) -> Value {
+    let mut changes = mcp_rule_tool_changes(
+        before.mcp_allowed_tools.as_deref(),
+        after.mcp_allowed_tools.as_deref(),
+        before.mcp_hitl_tools.as_deref(),
+        after.mcp_hitl_tools.as_deref(),
+        before.mcp_require_plan_tools.as_deref(),
+        after.mcp_require_plan_tools.as_deref(),
+    );
+    for ((key, b), (_, a)) in rule_settings(before).into_iter().zip(rule_settings(after)) {
+        if b != a {
+            changes[key] = json!({ "before": b, "after": a });
+        }
+    }
+    changes
+}
+
+/// Details of a rule created or deleted: what it grants, whole.
+pub fn mcp_rule_whole_details(rule_uuid: &str, d: &AccessRuleData) -> String {
+    let mut out = json!({
+        "rule": rule_uuid,
+        "mcp_allowed_tools": normalize_tools(d.mcp_allowed_tools.as_deref()),
+        "mcp_hitl_tools": normalize_tools(d.mcp_hitl_tools.as_deref()),
+        "mcp_require_plan_tools": normalize_tools(d.mcp_require_plan_tools.as_deref()),
+    });
+    for (key, value) in rule_settings(d) {
+        out[key] = value;
+    }
+    out.to_string()
+}
+
+/// The rule vauban-access holds, as the data an edit sends.
+pub fn rule_data(info: &AccessRuleInfo) -> AccessRuleData {
+    AccessRuleData {
+        name: info.name.clone(),
+        description: info.description.clone(),
+        user_group_id: info.user_group_id,
+        asset_group_id: info.asset_group_id,
+        allowed_protocols: info.allowed_protocols.clone(),
+        valid_from: info.valid_from.clone(),
+        valid_until: info.valid_until.clone(),
+        require_mfa: info.require_mfa,
+        require_approval: info.require_approval,
+        max_session_duration: info.max_session_duration,
+        is_active: info.is_active,
+        priority: info.priority,
+        mcp_allowed_tools: info.mcp_allowed_tools.clone(),
+        mcp_hitl_tools: info.mcp_hitl_tools.clone(),
+        mcp_require_plan_tools: info.mcp_require_plan_tools.clone(),
+        mcp_drift_iam: info.mcp_drift_iam.clone(),
     }
 }
 
@@ -81,18 +155,61 @@ mod tests {
         assert_eq!(allowed["after"], json!(["echo"]));
     }
 
-    #[test]
-    fn an_approval_change_is_named_only_when_there_is_one() {
-        for (before, after) in [(false, false), (true, true)] {
-            let mut changes = json!({});
-            add_approval_change(&mut changes, before, after);
-            assert_eq!(changes, json!({}));
+    fn rule() -> AccessRuleData {
+        AccessRuleData {
+            name: "Rule".into(),
+            description: None,
+            user_group_id: 1,
+            asset_group_id: 2,
+            allowed_protocols: vec!["mcp".into()],
+            valid_from: None,
+            valid_until: Some("2027-01-01T00:00:00Z".into()),
+            require_mfa: false,
+            require_approval: false,
+            max_session_duration: None,
+            is_active: true,
+            priority: 0,
+            mcp_allowed_tools: Some(vec!["echo".into()]),
+            mcp_hitl_tools: None,
+            mcp_require_plan_tools: None,
+            mcp_drift_iam: "terminate".into(),
         }
-        let mut changes = mcp_rule_tool_changes(None, Some(&[]), None, None, None, None);
-        add_approval_change(&mut changes, true, false);
+    }
+
+    /// Wire: what an auditor reads of each setting an edit changed.
+    #[test]
+    fn every_changed_setting_is_named_and_no_other() {
+        // The same instant written another way is no change.
+        let same = AccessRuleData {
+            valid_until: Some("2027-01-01T01:00:00+01:00".into()),
+            ..rule()
+        };
+        assert_eq!(mcp_rule_changes(&rule(), &same), json!({}));
+        let edited = AccessRuleData {
+            name: "New".into(),
+            user_group_id: 3,
+            asset_group_id: 4,
+            valid_from: Some("soon".into()),
+            valid_until: None,
+            require_approval: true,
+            is_active: false,
+            priority: 9,
+            mcp_allowed_tools: Some(vec![]),
+            mcp_drift_iam: "soft_delete_user".into(),
+            ..rule()
+        };
         assert_eq!(
-            access_rule_updated_details("r1", "Rule", &changes),
-            r#"{"changes":{"mcp_allowed_tools":{"after":[],"before":null},"require_approval":{"after":false,"before":true}},"name":"Rule","rule":"r1"}"#
+            access_rule_updated_details("r1", "New", &mcp_rule_changes(&rule(), &edited)),
+            r#"{"changes":{"asset_group_id":{"after":4,"before":2},"is_active":{"after":false,"before":true},"mcp_allowed_tools":{"after":[],"before":["echo"]},"mcp_drift_iam":{"after":"soft_delete_user","before":"terminate"},"name":{"after":"New","before":"Rule"},"priority":{"after":9,"before":0},"require_approval":{"after":true,"before":false},"user_group_id":{"after":3,"before":1},"valid_from":{"after":"soon","before":null},"valid_until":{"after":null,"before":"2027-01-01T00:00:00+00:00"}},"name":"New","rule":"r1"}"#
+        );
+    }
+
+    /// Wire: the line of a rule created or deleted.
+    #[test]
+    fn a_created_or_deleted_rule_is_written_whole() {
+        assert_eq!(
+            mcp_rule_whole_details("r1", &rule()),
+            r#"{"asset_group_id":2,"is_active":true,"mcp_allowed_tools":["echo"],"mcp_drift_iam":"terminate","mcp_hitl_tools":null,"mcp_require_plan_tools":null,"name":"Rule","priority":0,"require_approval":false,"rule":"r1","user_group_id":1,"valid_from":null,"valid_until":"2027-01-01T00:00:00+00:00"}"#
         );
     }
 
