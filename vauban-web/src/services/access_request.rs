@@ -358,6 +358,7 @@ mod tests {
             ("ssh", include_str!("../handlers/web/ssh.rs")),
             ("rdp", include_str!("../handlers/web/rdp.rs")),
             ("iacs", include_str!("../handlers/web/iacs_tunnel.rs")),
+            ("mcp", include_str!("mcp_session.rs")),
         ] {
             assert!(
                 src.contains("issued.require_approval"),

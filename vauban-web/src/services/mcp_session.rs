@@ -15,7 +15,11 @@ use crate::AppState;
 use crate::error::{AppError, AppResult};
 use crate::ipc::McpSessionOpenRequest;
 use crate::models::asset::{Asset, AssetType};
+use crate::models::session::SessionType;
 use crate::schema::{access_rules, asset_asset_groups, asset_groups, user_groups};
+use crate::services::access_request::{
+    APPROVAL_REQUIRED_MESSAGE, ApprovalGate, approval_gate, find_approved_grant,
+};
 use crate::services::mcp_discover::{catalog_from_asset, tool_constraints_json_for_asset};
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -369,6 +373,85 @@ pub fn mcp_upstream_moved(
         ) != McpUpstreamIdentity::of(new_hostname, new_port, new_cfg)
 }
 
+/// Pooled connection the open paths hold.
+type Conn = diesel_async::pooled_connection::deadpool::Object<diesel_async::AsyncPgConnection>;
+
+/// The approval step of an MCP open ("Require approval" on the rule), the
+/// one SSH, RDP and IACS apply: without the caller's own live approved MCP
+/// request for this asset, nothing is opened.
+pub async fn approval(
+    conn: &mut Conn,
+    user_id: i32,
+    asset_id: i32,
+    require_approval: bool,
+) -> ApprovalGate {
+    let grant = if require_approval {
+        find_approved_grant(conn, user_id, asset_id, SessionType::Mcp, Utc::now()).await
+    } else {
+        None
+    };
+    approval_gate(require_approval, grant)
+}
+
+/// What a visit opened under `gate` lasts at most and says: the duration
+/// the approver granted, else the rule's, and the justification the
+/// approver read, else the one given at the open.
+pub fn under_approval(
+    gate: ApprovalGate,
+    rule_cap_secs: Option<i32>,
+    justification: String,
+) -> (Option<i32>, String) {
+    match gate {
+        ApprovalGate::Granted(grant) => (
+            grant.max_session_duration.or(rule_cap_secs),
+            grant.justification.unwrap_or(justification),
+        ),
+        ApprovalGate::NotRequired | ApprovalGate::RequestNeeded => (rule_cap_secs, justification),
+    }
+}
+
+/// Drop the row of a visit that never opened. A row something ended
+/// meanwhile stays: it says who cut the visit, and why.
+pub async fn forget_failed_open(conn: &mut Conn, session_uuid: Uuid) {
+    use crate::schema::proxy_sessions;
+    let deleted = diesel::delete(
+        proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(session_uuid))
+            .filter(proxy_sessions::status.eq("active")),
+    )
+    .execute(conn)
+    .await;
+    if let Err(e) = deleted {
+        tracing::error!(session_id = %session_uuid, error = %e, "row of a failed MCP open not removed");
+    }
+}
+
+/// Answer to a caller whose visit was ended while it was opening.
+pub const ENDED_WHILE_OPENING: &str = "The visit was ended while it was opening";
+
+/// Why a visit the proxy just opened must be closed again, or `None` when
+/// its row is still active. A terminate that reaches the proxy before the
+/// open finds no visit there and changes nothing, so the row is read once
+/// more before the ticket is given. A row that cannot be read closes the
+/// visit too.
+async fn ended_meanwhile(state: &AppState, session_uuid: Uuid) -> Option<String> {
+    use crate::schema::proxy_sessions;
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return Some("open_not_confirmed".into());
+    };
+    let row: Result<Option<(String, Option<String>)>, _> = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(session_uuid))
+        .select((proxy_sessions::status, proxy_sessions::termination_reason))
+        .first(&mut conn)
+        .await
+        .optional();
+    match row {
+        Ok(Some((status, _))) if status == "active" => None,
+        Ok(Some((_, reason))) => Some(reason.unwrap_or_else(|| "user_terminated".into())),
+        Ok(None) | Err(_) => Some("open_not_confirmed".into()),
+    }
+}
+
 /// Push a freshly-minted MCP session to `vauban-proxy-mcp`.
 ///
 /// Returns the normative data-plane bearer (`vbw_` + base64url(token)).
@@ -433,6 +516,28 @@ async fn open_via_ipc(
         .issue_session_token(token_params)
         .await
         .map_err(|e| AppError::Authorization(format!("session token mint failed: {e}")))?;
+
+    // The flag of the token itself: whichever path asked for this open,
+    // and even if the rule changed since it looked, no visit opens without
+    // the approval its rule requires.
+    if issued.require_approval {
+        let mut conn = state
+            .db_pool
+            .get()
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
+        let user_id: i32 = crate::schema::users::table
+            .filter(
+                crate::schema::users::uuid.eq(Uuid::parse_str(user_uuid)
+                    .map_err(|e| AppError::Validation(format!("invalid user uuid: {e}")))?),
+            )
+            .select(crate::schema::users::id)
+            .first(&mut conn)
+            .await?;
+        if approval(&mut conn, user_id, asset.id, true).await == ApprovalGate::RequestNeeded {
+            return Err(AppError::Authorization(APPROVAL_REQUIRED_MESSAGE.into()));
+        }
+    }
 
     // Access is the source of truth for the tool whitelist.
     let allowed_tools = match issued.effective_tools {
@@ -603,7 +708,16 @@ async fn open_via_ipc(
     };
 
     match proxy.open_session(open_req).await {
-        Ok(opened) if opened.success => Ok(bearer),
+        Ok(opened) if opened.success => match ended_meanwhile(state, session_uuid).await {
+            None => Ok(bearer),
+            Some(reason) => {
+                tracing::warn!(session_id = %session_uuid, reason = %reason, "MCP visit ended while it was opening");
+                if let Err(e) = proxy.terminate_session(&session_uuid.to_string(), &reason) {
+                    tracing::error!(session_id = %session_uuid, error = %e, "MCP visit ended while opening: terminate not sent, the recheck resends it");
+                }
+                Err(AppError::Conflict(ENDED_WHILE_OPENING.into()))
+            }
+        },
         Ok(opened) => Err(AppError::Internal(anyhow::anyhow!(
             "proxy-mcp refused open: {}",
             opened.error.unwrap_or_else(|| "unknown".to_string())
@@ -640,6 +754,59 @@ pub(crate) fn credential_ciphertext_from_password(password: Option<&str>) -> App
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn granted(duration: Option<i32>, justification: Option<&str>) -> ApprovalGate {
+        ApprovalGate::Granted(crate::services::access_request::ApprovedGrant {
+            max_session_duration: duration,
+            justification: justification.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn a_visit_runs_under_what_the_approver_granted() {
+        let asked = || "asked".to_string();
+        assert_eq!(
+            under_approval(granted(Some(600), Some("approved")), Some(3600), asked()),
+            (Some(600), "approved".into())
+        );
+        assert_eq!(
+            under_approval(granted(None, None), Some(3600), asked()),
+            (Some(3600), "asked".into())
+        );
+        assert_eq!(
+            under_approval(ApprovalGate::NotRequired, Some(3600), asked()),
+            (Some(3600), "asked".into())
+        );
+    }
+
+    /// Both MCP opens decide before they write the row, and drop a failed
+    /// row only through the helper that keeps an ended one.
+    #[test]
+    fn every_mcp_open_asks_for_the_approval_before_it_writes_its_row() {
+        for (name, src) in [
+            ("connect", include_str!("../handlers/web/mcp.rs")),
+            ("hop 1", include_str!("../handlers/api/mcp_sessions.rs")),
+        ] {
+            let gate = src.find("access_result.require_approval");
+            let insert = src.find("diesel::insert_into(");
+            assert!(gate.is_some() && insert.is_some(), "{name}");
+            assert!(gate < insert, "{name}: the approval comes first");
+            assert!(src.contains("forget_failed_open("), "{name}");
+            assert!(!src.contains("diesel::delete("), "{name}");
+        }
+    }
+
+    proptest::proptest! {
+        /// The approver's duration always wins, and no duration is made up.
+        #[test]
+        fn the_granted_duration_wins_over_the_rule(
+            granted_secs in proptest::option::of(1i32..100_000),
+            rule in proptest::option::of(1i32..100_000),
+        ) {
+            let (cap, _) = under_approval(granted(granted_secs, None), rule, String::new());
+            proptest::prop_assert_eq!(cap, granted_secs.or(rule));
+        }
+    }
 
     #[test]
     fn test_tls_pin_is_mandatory() {

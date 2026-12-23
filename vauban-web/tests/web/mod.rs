@@ -131,6 +131,7 @@ pub mod mcp_gaps_e2e_test;
 pub mod mcp_gwt_pins_test;
 pub mod mcp_handler_paths_e2e_test;
 pub mod mcp_hitl_decide_e2e_test;
+pub mod mcp_open_gate_e2e_test;
 pub mod mcp_overturn_restore_e2e_test;
 pub mod mcp_pkg_packaging_invariants_test;
 pub mod mcp_recheck_paths_e2e_test;

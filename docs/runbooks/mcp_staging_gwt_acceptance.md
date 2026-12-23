@@ -917,6 +917,20 @@ lab's API key and CA, on the "local mcp ops" asset:
    stop and investigate; no catalogue changed and nobody was sanctioned
    for it.
 
+## Y2 -- a visit that needs an approval
+
+Before: an access rule with **Require approval** covers the lab asset
+(set it under **Access Rules**, `/assets/access`).
+
+1. Click **Connect** on the asset, then open a hop 1 with an API key.
+   Pass: the access-request form opens and no ticket is shown; hop 1
+   answers 403; `/sessions/mcp` lists no new visit.
+2. Send the request with a justification; another person approves it for
+   10 minutes. Click **Connect** again. Pass: the ticket is shown, it
+   expires within 10 minutes, and the visit carries the justification of
+   the request.
+3. Once the approval has expired, connect again. Pass: refused as in 1.
+
 ## P -- the agent reads approved cards; a change is critical
 
 Before: approve every lab tool on the "local mcp ops" asset and grant

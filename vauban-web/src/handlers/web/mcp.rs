@@ -9,8 +9,12 @@ use crate::auth::permissions::PermissionContext;
 use crate::error::AppError;
 use crate::models::asset::{Asset, AssetType};
 use crate::models::session::{NewProxySession, SessionType};
+use crate::services::access_request::{
+    APPROVAL_REQUIRED_MESSAGE, ApprovalGate, request_modal_response,
+};
 use crate::services::mcp_session::{
-    MCP_PROTOCOL_VERSIONS, clamp_ttl_capped, effective_tools_from_access, open_on_proxy,
+    MCP_PROTOCOL_VERSIONS, approval, clamp_ttl_capped, effective_tools_from_access,
+    forget_failed_open, open_on_proxy, under_approval,
 };
 use askama::Template;
 use axum::http::HeaderMap;
@@ -232,9 +236,26 @@ pub async fn connect_mcp(
         return fail_connect(is_htmx, flash, "MFA verification required for this asset");
     }
 
+    // "Require approval" on the rule: read before any row or token.
+    let gate = approval(&mut conn, user_id, asset.id, access_result.require_approval).await;
+    if gate == ApprovalGate::RequestNeeded {
+        tracing::info!(user = %auth_user.username, asset = %asset.name, "connect_mcp: approval required and no live approved request");
+        return if is_htmx {
+            request_modal_response(
+                &asset.uuid.to_string(),
+                &asset.asset_type.to_string(),
+                access_result.require_mfa,
+            )
+        } else {
+            fail_connect(is_htmx, flash, APPROVAL_REQUIRED_MESSAGE)
+        };
+    }
+    let (duration_cap, justification) =
+        under_approval(gate, access_result.max_session_duration, justification);
+
     let ttl = clamp_ttl_capped(
         form.requested_duration_seconds,
-        access_result.max_session_duration,
+        duration_cap,
         Some(state.config.mcp.session_ttl_clamped()),
     );
     let expires_at = Utc::now() + Duration::seconds(ttl);
@@ -337,12 +358,7 @@ pub async fn connect_mcp(
         Ok(b) => b,
         Err(e) => {
             tracing::error!(error = %e, "connect_mcp: failed to open session on proxy-mcp");
-            let _ = diesel::delete(
-                crate::schema::proxy_sessions::table
-                    .filter(crate::schema::proxy_sessions::uuid.eq(session_uuid)),
-            )
-            .execute(&mut conn)
-            .await;
+            forget_failed_open(&mut conn, session_uuid).await;
             // Surface supervisor TCP detail verbatim (SSH parity), e.g.
             // "Connection to 127.0.0.1:19001 failed: Connection refused …".
             return fail_connect(is_htmx, flash, operator_message(&e));

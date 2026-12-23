@@ -153,7 +153,7 @@ pub(crate) async fn grant(
     rule_uuid
 }
 
-async fn rows_of(conn: &mut vauban_web::db::DbConnection, user_id: i32) -> i64 {
+pub(crate) async fn rows_of(conn: &mut vauban_web::db::DbConnection, user_id: i32) -> i64 {
     proxy_sessions::table
         .filter(proxy_sessions::user_id.eq(user_id))
         .count()
@@ -175,7 +175,12 @@ fn error_of(resp: &TestResponse) -> String {
     body["error"].as_str().unwrap_or("").to_string()
 }
 
-async fn hop1(server: &TestServer, app: &TestApp, user: &TestUser, body: Value) -> TestResponse {
+pub(crate) async fn hop1(
+    server: &TestServer,
+    app: &TestApp,
+    user: &TestUser,
+    body: Value,
+) -> TestResponse {
     server
         .post(HOP1)
         .add_header(AUTHORIZATION, app.api_key_header(&user.api_key))
@@ -183,12 +188,12 @@ async fn hop1(server: &TestServer, app: &TestApp, user: &TestUser, body: Value) 
         .await
 }
 
-fn cookie(user: &TestUser, csrf: &str) -> String {
+pub(crate) fn cookie(user: &TestUser, csrf: &str) -> String {
     format!("access_token={}; __vauban_csrf={csrf}", user.token)
 }
 
 /// POST Connect as HTMX: a refusal is a `200` with an error toast.
-async fn connect(
+pub(crate) async fn connect(
     server: &TestServer,
     user: &TestUser,
     asset_uuid: Uuid,
@@ -204,7 +209,7 @@ async fn connect(
         .await
 }
 
-fn toast(resp: &TestResponse) -> String {
+pub(crate) fn toast(resp: &TestResponse) -> String {
     resp.headers()
         .get("HX-Trigger")
         .and_then(|v| v.to_str().ok())
@@ -239,18 +244,36 @@ pub(crate) struct MockProxy {
 
 impl MockProxy {
     pub(crate) fn spawn(open_error: Option<&str>, discover_error: Option<&str>) -> Self {
-        Self::spawn_with(open_error, discover_error, None)
+        Self::spawn_with(open_error, discover_error, None, None)
     }
 
     /// A proxy whose discover succeeds with this `tools/list` result.
     pub(crate) fn spawn_listing(tools_json: &str) -> Self {
-        Self::spawn_with(None, None, Some(tools_json.to_string()))
+        Self::spawn_with(None, None, Some(tools_json.to_string()), None)
+    }
+
+    /// A proxy that accepts every open, but only once the test lets it:
+    /// it names the visit on the returned receiver, then waits for one
+    /// message on the returned sender before it answers.
+    pub(crate) fn spawn_held() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (opening, seen) = tokio::sync::mpsc::unbounded_channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        let proxy = Self::spawn_with(None, None, None, Some((opening, wait)));
+        (proxy, seen, go)
     }
 
     fn spawn_with(
         open_error: Option<&str>,
         discover_error: Option<&str>,
         listing: Option<String>,
+        hold: Option<(
+            tokio::sync::mpsc::UnboundedSender<String>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
     ) -> Self {
         let (web_side, peer) = IpcChannel::pair().unwrap();
         let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
@@ -263,6 +286,12 @@ impl MockProxy {
         let discover_error = discover_error.map(str::to_string);
         std::thread::spawn(move || {
             while let Ok(msg) = peer.recv() {
+                if let (Message::McpSessionOpen { session_id, .. }, Some((opening, wait))) =
+                    (&msg, &hold)
+                {
+                    let _ = opening.send(session_id.clone());
+                    let _ = wait.recv_timeout(Duration::from_secs(10));
+                }
                 let reply = match &msg {
                     Message::McpSessionOpen {
                         request_id,
