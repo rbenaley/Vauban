@@ -236,13 +236,12 @@ fn gwt_r2_access_rule_update_emits_attribute_diff() {
     );
     let web = include_str!("../../src/handlers/web/mcp_access.rs");
     assert!(
-        web.contains("mcp_attribute_diff::mcp_rule_tool_changes")
-            && web.contains("get_access_rule"),
+        web.contains("mcp_attribute_diff::mcp_rule_changes") && web.contains("get_access_rule"),
         "R2.1: MCP access-rule update must load before state and emit diff"
     );
     let api = include_str!("../../src/handlers/web/mcp_access.rs");
     assert!(
-        api.contains("mcp_attribute_diff::mcp_rule_tool_changes"),
+        api.contains("mcp_attribute_diff::mcp_rule_changes"),
         "R2.1: MCP access-rule update must emit the attribute diff"
     );
 }

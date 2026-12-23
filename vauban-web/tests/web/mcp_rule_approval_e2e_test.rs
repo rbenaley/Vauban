@@ -227,6 +227,67 @@ async fn a_new_mcp_rule_requires_an_approval_only_when_the_box_is_ticked() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Audit: creating or deleting an MCP rule left no line, and an edit named
+/// only its tools. Each names who did it and what the rule grants.
+#[tokio::test]
+#[serial]
+async fn attack_no_change_of_an_mcp_rule_goes_unaudited() {
+    let app = TestApp::spawn().await;
+    let s = scene(app, "rule_audit").await;
+    let (state, audit) = audited(app.app_state.clone());
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let detail = format!("/sessions/mcp/access/{}", s.rule);
+
+    // The form leaves the rule off and renames it.
+    save(
+        app,
+        &server,
+        &s.admin,
+        &format!("{detail}/edit"),
+        s.groups,
+        true,
+        true,
+    )
+    .await;
+    let line = updated_line(&audit, s.rule).await;
+    assert_eq!(
+        line["changes"]["require_approval"],
+        json!({"before": false, "after": true})
+    );
+    assert!(line["changes"]["name"]["after"].is_string(), "{line}");
+
+    let csrf = app.generate_csrf_token();
+    let gone = server
+        .post(&format!("{detail}/delete"))
+        .add_header(COOKIE, cookie(&s.admin, &csrf))
+        .form(&[("csrf_token", csrf.as_str())])
+        .await;
+    assert!(flash_of(&gone).contains("deleted"), "{}", flash_of(&gone));
+    let line = updated_line(&audit, s.rule).await;
+    assert_eq!(line["mcp_allowed_tools"], json!(["echo"]));
+    assert_eq!(line["require_approval"], true);
+    assert_eq!(line["user_group_id"], s.groups.0);
+
+    let r = save(
+        app,
+        &server,
+        &s.admin,
+        "/sessions/mcp/access",
+        s.groups,
+        false,
+        true,
+    )
+    .await;
+    let to = r.headers()[LOCATION].to_str().unwrap().to_string();
+    let new = Uuid::parse_str(to.rsplit('/').next().unwrap()).unwrap();
+    let line = updated_line(&audit, new).await;
+    assert_eq!(line["asset_group_id"], s.groups.1);
+    assert_eq!(line["mcp_drift_iam"], "suspend_group");
+
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
 /// A forged request, or a user who may not edit rules, cannot remove the
 /// requirement.
 #[tokio::test]

@@ -752,10 +752,17 @@ pub async fn create_mcp_access_rule_web(
     };
     match state
         .access_client
-        .create_access_rule(data, Some(auth_user.uuid.clone()))
+        .create_access_rule(data.clone(), Some(auth_user.uuid.clone()))
         .await
     {
         Ok(info) => {
+            audit_whole_rule(
+                &state,
+                shared::messages::AuditEventType::AccessRuleCreated,
+                &info.uuid,
+                &data,
+                &auth_user.uuid,
+            );
             let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
                 &state,
                 &info.name,
@@ -791,6 +798,24 @@ pub async fn create_mcp_access_rule_web(
             )
         }
     }
+}
+
+/// The audit line of an MCP rule created or deleted: what it grants.
+fn audit_whole_rule(
+    state: &AppState,
+    event_type: shared::messages::AuditEventType,
+    rule_uuid: &str,
+    data: &AccessRuleData,
+    actor_uuid: &str,
+) {
+    crate::services::emit_audit(
+        state,
+        crate::ipc::AuditEvent::new(
+            event_type,
+            crate::services::mcp_attribute_diff::mcp_rule_whole_details(rule_uuid, data),
+        )
+        .user(actor_uuid.to_string()),
+    );
 }
 
 async fn load_mcp_rule(state: &AppState, uuid_str: &str) -> Result<AccessRuleInfo, String> {
@@ -1039,18 +1064,9 @@ pub async fn update_mcp_access_rule_web(
         .await
     {
         Ok(_) => {
-            let mut changes = crate::services::mcp_attribute_diff::mcp_rule_tool_changes(
-                before.mcp_allowed_tools.as_deref(),
-                data.mcp_allowed_tools.as_deref(),
-                before.mcp_hitl_tools.as_deref(),
-                data.mcp_hitl_tools.as_deref(),
-                before.mcp_require_plan_tools.as_deref(),
-                data.mcp_require_plan_tools.as_deref(),
-            );
-            crate::services::mcp_attribute_diff::add_approval_change(
-                &mut changes,
-                before.require_approval,
-                data.require_approval,
+            let changes = crate::services::mcp_attribute_diff::mcp_rule_changes(
+                &crate::services::mcp_attribute_diff::rule_data(&before),
+                &data,
             );
             let details = crate::services::mcp_attribute_diff::access_rule_updated_details(
                 &uuid_str, &data.name, &changes,
@@ -1131,6 +1147,13 @@ pub async fn delete_mcp_access_rule_web(
     };
     match state.access_client.delete_access_rule(&uuid_str).await {
         Ok(()) => {
+            audit_whole_rule(
+                &state,
+                shared::messages::AuditEventType::AccessRuleDeleted,
+                &uuid_str,
+                &crate::services::mcp_attribute_diff::rule_data(&previous),
+                &auth_user.uuid,
+            );
             let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
                 &state,
                 &previous.name,
