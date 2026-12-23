@@ -217,6 +217,28 @@ mod tests {
         assert!(uuid::Uuid::parse_str(&claims.jti).is_ok());
     }
 
+    /// RFC 8037 appendix A: the public key and the signature of its
+    /// example, byte for byte. An upstream already holds the public key:
+    /// a change of signing library must move neither.
+    #[test]
+    fn the_rfc_8037_example_gives_the_same_key_and_signature() {
+        let seed = URL_SAFE_NO_PAD
+            .decode("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A")
+            .unwrap();
+        let s = IdentitySigner::from_seed_b64(&STANDARD.encode(seed), "u", "n", "s", "a").unwrap();
+        assert_eq!(
+            s.public_key(),
+            "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        );
+        let signature = s
+            .key
+            .sign(b"eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc");
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+            "hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg"
+        );
+    }
+
     #[test]
     fn each_token_is_unique() {
         let s = signer();
