@@ -590,8 +590,11 @@ impl AccessGuard {
         outcome: &crate::mcp_mandate::StepOutcome,
     ) -> bool {
         let result_json = match outcome {
-            crate::mcp_mandate::StepOutcome::Committed(body) => body.to_string(),
-            _ => String::new(),
+            crate::mcp_mandate::StepOutcome::Committed(body)
+            | crate::mcp_mandate::StepOutcome::Failed(body) => body.to_string(),
+            crate::mcp_mandate::StepOutcome::NotSent | crate::mcp_mandate::StepOutcome::Unknown => {
+                String::new()
+            }
         };
         // A lost settle would leave the step in flight and refuse every
         // later call until the mission expires: try again before giving up.

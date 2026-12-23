@@ -10,6 +10,9 @@ pub struct McpHitlContractStep {
     pub operation: String,
     pub mode: String,
     pub intent: String,
+    /// What must have succeeded before this step: `after 1, 2`, or
+    /// `any order`.
+    pub order: String,
     /// Compact JSON of Contract args after sensitive-field redaction.
     pub arguments_redacted: String,
 }

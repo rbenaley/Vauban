@@ -75,6 +75,7 @@
                         <thead>
                             <tr class="text-gray-500">
                                 <th class="pr-2">step</th>
+                                <th class="pr-2">order</th>
                                 <th class="pr-2">tool</th>
                                 <th class="pr-2">mode</th>
                                 <th class="pr-2">intent</th>
@@ -85,6 +86,7 @@
                         {% for s in p.contract_steps %}
                             <tr class="align-top">
                                 <td class="font-mono pr-2 py-0.5">{{ s.step_id }}</td>
+                                <td class="pr-2 py-0.5 whitespace-nowrap" data-testid="mcp-plan-order">{{ s.order }}</td>
                                 <td class="font-mono pr-2 py-0.5 text-amber-700 dark:text-amber-300">{{ s.operation }}</td>
                                 <td class="pr-2 py-0.5">{{ s.mode }}</td>
                                 <td class="pr-2 py-0.5 text-gray-800 dark:text-gray-200">{{ s.intent }}</td>
@@ -162,6 +164,7 @@
                                 <thead>
                                     <tr class="text-gray-500">
                                         <th class="pr-2">step</th>
+                                        <th class="pr-2">order</th>
                                         <th class="pr-2">tool</th>
                                         <th class="pr-2">mode</th>
                                         <th class="pr-2">intent</th>
@@ -172,6 +175,7 @@
                                 {% for s in p.contract_steps %}
                                     <tr class="align-top">
                                         <td class="font-mono pr-2 py-0.5">{{ s.step_id }}</td>
+                                        <td class="pr-2 py-0.5 whitespace-nowrap" data-testid="mcp-plan-order">{{ s.order }}</td>
                                         <td class="font-mono pr-2 py-0.5 text-amber-700 dark:text-amber-300">{{ s.operation }}</td>
                                         <td class="pr-2 py-0.5">{{ s.mode }}</td>
                                         <td class="pr-2 py-0.5 text-gray-800 dark:text-gray-200">{{ s.intent }}</td>

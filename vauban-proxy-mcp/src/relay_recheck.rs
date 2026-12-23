@@ -43,6 +43,8 @@ pub(crate) struct CallRecheck<'a> {
     pub args: Option<&'a Value>,
     /// The call passed HITL, a sealed step or an approved one-shot.
     pub gated: bool,
+    /// The call is a step of the visit's mission.
+    step: bool,
     /// The classic approval the call spent at the door, if that is what
     /// let it through.
     ticket: Option<HitlPending>,
@@ -55,6 +57,7 @@ impl<'a> CallRecheck<'a> {
             tool,
             args,
             gated,
+            step: false,
             ticket: None,
             found: Mutex::new(None),
         }
@@ -64,6 +67,12 @@ impl<'a> CallRecheck<'a> {
     /// starts while it waits sends it back to the gates.
     pub fn with_ticket(mut self, ticket: Option<HitlPending>) -> Self {
         self.ticket = ticket;
+        self
+    }
+
+    /// The call goes as a step of the mission: not once the mission is over.
+    pub fn with_step(mut self, step: bool) -> Self {
+        self.step = step;
         self
     }
 
@@ -96,6 +105,13 @@ pub(crate) fn hitl_gate(
     (needs_hitl, require_plan)
 }
 
+/// The mission of `live` expired, or was already cleared for that.
+fn mission_over(live: &Session, now: f64) -> bool {
+    live.mandate
+        .as_ref()
+        .is_none_or(|m| mandate::is_expired(m, now))
+}
+
 /// The call against the visit as it is now. `None` = it may go.
 pub(crate) fn recheck(
     state: &GatewayState,
@@ -118,7 +134,8 @@ pub(crate) fn recheck(
         (
             live.tool_constraints.get(call.tool).cloned(),
             (!call.gated && mandate::pep_enter_hitl(needs_hitl, live.mandate.as_ref()))
-                || (call.ticket.is_some() && mission_now),
+                || (call.ticket.is_some() && mission_now)
+                || (call.step && mission_over(live, unix_now())),
         )
     };
     let refused = constraint.as_ref().and_then(|c| {

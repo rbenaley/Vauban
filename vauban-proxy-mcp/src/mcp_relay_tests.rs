@@ -1526,3 +1526,105 @@ async fn battle_refused_requests_racing_good_calls_are_all_recorded() {
     assert_eq!(sent.len(), 8);
     assert_eq!(sent, intents);
 }
+
+/// Audit: an approval of one call still passed after the tool was changed
+/// to Require plan. It is withdrawn (on record), the call is asked for a
+/// plan even when it names the approval, and nothing is sent.
+#[tokio::test]
+async fn attack_an_old_approval_does_not_pass_a_tool_that_now_requires_a_plan() {
+    let e = approved_classic_call(Mode::default()).await;
+    let pid = live(&e, |s| {
+        s.tool_constraints.get_mut("echo").unwrap().require_plan = true;
+        s.hitl_pendings.keys().next().unwrap().clone()
+    });
+    let call = json!({"name": "echo", "arguments": {"msg": "x"}});
+    let mut naming_it = call.clone();
+    naming_it["_meta"] = json!({"vauban": {"pending_id": pid}});
+    for params in [naming_it, call] {
+        let (_, out) = e.rpc("tools/call", params).await;
+        assert!(
+            out["error"].to_string().contains("arguments.vauban.story"),
+            "{out}"
+        );
+    }
+    assert_eq!(e.up.tool_calls(), 0);
+    assert!(live(&e, |s| s.hitl_pendings.is_empty()));
+    let withdrawn = e
+        .jsonl()
+        .iter()
+        .filter(|v| v["event"] == "mcp_hitl_expired" && v["pending_id"] == pid.as_str())
+        .count();
+    assert_eq!(withdrawn, 1);
+}
+
+/// Audit: a step checked before its mission expired ran after it, once it
+/// had waited for the connection. The same when another call already
+/// cleared the expired mission.
+#[tokio::test]
+async fn attack_a_step_waiting_past_the_end_of_its_mission_is_not_sent() {
+    for cleared in [false, true] {
+        let e = approved_classic_call(Mode::default()).await;
+        let sid = e.sid.clone();
+        live(&e, |s| {
+            s.hitl_pendings.clear();
+            s.mandate = Some(echo_x_mission(&sid));
+        });
+        let out = waiting_call_meets(&e, json!({"msg": "x"}), async |e: &E2e| {
+            live(e, |s| {
+                if cleared {
+                    s.mandate = None;
+                } else {
+                    s.mandate.as_mut().unwrap().expires_at = unix_now() - 1.0;
+                }
+            });
+        })
+        .await;
+        // Without a mission, the tool's own rule asks a human.
+        let want = if cleared {
+            "tool_approval_required"
+        } else {
+            "mission_expired"
+        };
+        assert_eq!(out["error"]["message"], want, "{cleared}: {out}");
+        let (closed, _) = refused_lines(&e);
+        assert_eq!(closed["reason_code"], "refused_while_waiting");
+    }
+}
+
+/// Audit: an agent that closes its connection after the send left an
+/// intent without a result, and nothing said so. The call may have run:
+/// its line says `unknown`, in the visit's recording and in the WORM log.
+#[tokio::test]
+async fn attack_a_call_its_agent_leaves_is_recorded_as_unknown() {
+    let mut e = E2e::start(Mode {
+        call_delay: Some(Duration::from_secs(5)),
+        ..Mode::default()
+    })
+    .await;
+    let mut worm = worm_tap(&mut e);
+    let call = spawn_call(&e, 7, "echo", json!({"msg": "x"}));
+    wait_until("the call is at the server", || e.up.tool_calls() == 1).await;
+    call.abort();
+    let line = wait_for("the result line", || {
+        e.tool_events().into_iter().find(|v| v["phase"] == "result")
+    })
+    .await;
+    assert_eq!(line["outcome"], "unknown", "{line}");
+    assert_eq!(line["reason_code"], "request_dropped");
+    assert_eq!(line["tool_name"], "echo");
+    let mut seen = Vec::new();
+    wait_until("the WORM line", || {
+        seen.extend(worm_events(&mut worm));
+        seen.iter().any(|(kind, v)| {
+            *kind == shared::messages::AuditEventType::McpToolCallUpstreamFailed
+                && v["reason_code"] == "request_dropped"
+        })
+    })
+    .await;
+    let results = e
+        .tool_events()
+        .iter()
+        .filter(|v| v["phase"] == "result")
+        .count();
+    assert_eq!(results, 1, "one result per intent");
+}

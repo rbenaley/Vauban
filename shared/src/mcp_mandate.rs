@@ -134,6 +134,10 @@ pub struct MandateState {
 pub enum StepOutcome {
     /// The upstream answered: the body is kept for an idempotent replay.
     Committed(Value),
+    /// The upstream answered that the call failed (`isError`, a JSON-RPC
+    /// error, an HTTP error). The body is kept for replay, and no step that
+    /// waits for this one ever runs: a purge never follows a failed backup.
+    Failed(Value),
     /// The call never left Vauban: the step may run again.
     NotSent,
     /// The call left Vauban and its result is unknown (timeout after the
@@ -142,6 +146,7 @@ pub enum StepOutcome {
 }
 
 pub const OUTCOME_COMMITTED: &str = "committed";
+pub const OUTCOME_FAILED: &str = "failed";
 pub const OUTCOME_NOT_SENT: &str = "not_sent";
 pub const OUTCOME_UNKNOWN: &str = "unknown";
 
@@ -156,6 +161,7 @@ impl StepOutcome {
     pub fn wire(&self) -> &'static str {
         match self {
             Self::Committed(_) => OUTCOME_COMMITTED,
+            Self::Failed(_) => OUTCOME_FAILED,
             Self::NotSent => OUTCOME_NOT_SENT,
             Self::Unknown => OUTCOME_UNKNOWN,
         }
@@ -165,6 +171,9 @@ impl StepOutcome {
     pub fn from_wire(outcome: &str, result_json: &str) -> Option<Self> {
         match outcome {
             OUTCOME_COMMITTED => Some(Self::Committed(
+                serde_json::from_str(result_json).unwrap_or(Value::Null),
+            )),
+            OUTCOME_FAILED => Some(Self::Failed(
                 serde_json::from_str(result_json).unwrap_or(Value::Null),
             )),
             OUTCOME_NOT_SENT => Some(Self::NotSent),
@@ -404,10 +413,49 @@ pub fn parse_contract(raw: &Value) -> Result<Contract, String> {
             return Err("invalid_contract: only mode=literal enforced in v1".into());
         }
     }
+    check_order(&c)?;
     if matches!(c.approval, ApprovalKind::Step) {
         return Err("invalid_contract: approval=step not enforced in v1 (use mission)".into());
     }
     Ok(c)
+}
+
+/// The steps each step waits for, from `precedes` and `edges`.
+pub fn predecessors(contract: &Contract) -> HashMap<String, Vec<String>> {
+    let mut pred_map: HashMap<String, Vec<String>> = HashMap::new();
+    for s in &contract.steps {
+        pred_map.insert(s.step_id.clone(), s.precedes.clone());
+    }
+    for edge in &contract.edges {
+        pred_map
+            .entry(edge[1].clone())
+            .or_default()
+            .push(edge[0].clone());
+    }
+    pred_map
+}
+
+/// The order of a plan names only its own steps, and can be followed: an
+/// order that names another step was dropped in silence, and the approver
+/// believed in an order nothing enforced.
+fn check_order(contract: &Contract) -> Result<(), String> {
+    let ids: HashSet<&str> = contract.steps.iter().map(|s| s.step_id.as_str()).collect();
+    let mut waiting = predecessors(contract);
+    if waiting.iter().any(|(to, from)| {
+        !ids.contains(to.as_str()) || from.iter().any(|f| !ids.contains(f.as_str()))
+    }) {
+        return Err("invalid_contract: order names an unknown step_id".into());
+    }
+    // Take away the steps that can run until none is left.
+    while !waiting.is_empty() {
+        let before = waiting.len();
+        let blocked: HashSet<String> = waiting.keys().cloned().collect();
+        waiting.retain(|_, from| from.iter().any(|f| blocked.contains(f)));
+        if waiting.len() == before {
+            return Err("invalid_contract: steps wait for each other".into());
+        }
+    }
+    Ok(())
 }
 
 /// Seal a validated Contract into runtime MandateState.
@@ -421,16 +469,7 @@ pub fn seal_mandate(
     if mandate_id.is_empty() || session_id.is_empty() || asset_id.is_empty() {
         return Err("invalid_contract: empty seal identity".into());
     }
-    let mut pred_map: HashMap<String, Vec<String>> = HashMap::new();
-    for s in &contract.steps {
-        pred_map.insert(s.step_id.clone(), s.precedes.clone());
-    }
-    for edge in &contract.edges {
-        pred_map
-            .entry(edge[1].clone())
-            .or_default()
-            .push(edge[0].clone());
-    }
+    let pred_map = predecessors(contract);
 
     let mut steps = Vec::with_capacity(contract.steps.len());
     let mut binding_digests = Vec::new();
@@ -550,6 +589,19 @@ pub fn settle_step(mandate: &mut MandateState, call_digest: &str, outcome: StepO
         StepOutcome::Committed(body) => {
             mandate.results.insert((step_id, digest), body);
             false
+        }
+        StepOutcome::Failed(body) => {
+            // Steps that wait for this one can no longer run, so the plan
+            // cannot be carried out: only a new approval goes on.
+            let awaited = mandate
+                .steps
+                .iter()
+                .any(|s| !s.consumed && s.predecessors.contains(&step_id));
+            mandate.results.insert((step_id.clone(), digest), body);
+            if awaited {
+                mandate.interrupted = Some(step_id);
+            }
+            awaited
         }
         StepOutcome::NotSent => {
             if let Some(s) = mandate.steps.iter_mut().find(|s| s.step_id == step_id) {
@@ -696,6 +748,78 @@ pub fn check_step(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Audit: a failed step counted as done and let the next one run.
+    #[test]
+    fn a_failed_step_unlocks_nothing() {
+        let body = json!({"result": {"isError": true}});
+        for (chained, over) in [(true, true), (false, false)] {
+            let mut contract = sample_contract();
+            if !chained {
+                contract.edges.clear();
+            }
+            let mut m = seal_mandate("M", "s", "a", &contract, 0.0).unwrap();
+            let first = json!({"message": "seal-1"});
+            let CheckStepOutcome::Allow { call_digest, .. } =
+                check_step(&mut m, "echo", Some(&first))
+            else {
+                panic!("the first step runs");
+            };
+            let outcome = StepOutcome::Failed(body.clone());
+            assert_eq!(settle_step(&mut m, &call_digest, outcome), over);
+            assert_eq!(all_steps_done(&m), over, "a new plan can replace it");
+            match check_step(&mut m, "get_time", Some(&json!({}))) {
+                CheckStepOutcome::Deny { reason } => {
+                    assert!(chained);
+                    assert_eq!(reason, REASON_MISSION_INTERRUPTED);
+                }
+                CheckStepOutcome::Allow { .. } => assert!(!chained, "free order goes on"),
+                CheckStepOutcome::Replay { .. } => panic!("never ran"),
+            }
+            if !chained {
+                // The failed step is not run again: its answer is repeated.
+                let again = check_step(&mut m, "echo", Some(&first));
+                assert!(matches!(again, CheckStepOutcome::Replay { cached, .. } if cached == body));
+            }
+        }
+    }
+
+    /// Audit: a link to a step the plan does not have was ignored, and the
+    /// order the approver read was not enforced.
+    #[test]
+    fn an_order_that_cannot_be_followed_is_refused() {
+        let plan = |edges: Value, precedes: Value| {
+            let step = |id: &str, precedes: Value| {
+                json!({"step_id": id, "operation": "echo", "intent": "Echo one message",
+                    "mode": "literal", "arguments": {}, "precedes": precedes})
+            };
+            parse_contract(&json!({"approval": "mission", "edges": edges,
+                "steps": [step("1", precedes), step("2", json!([]))]}))
+        };
+        assert!(plan(json!([["1", "2"]]), json!([])).is_ok());
+        assert!(plan(json!([]), json!(["2"])).is_ok());
+        for (edges, precedes) in [
+            (json!([["1", "3"]]), json!([])),
+            (json!([["backup", "2"]]), json!([])),
+            (json!([["1 ", "2"]]), json!([])),
+            (json!([]), json!(["9"])),
+        ] {
+            assert_eq!(
+                plan(edges, precedes).unwrap_err(),
+                "invalid_contract: order names an unknown step_id"
+            );
+        }
+        for (edges, precedes) in [
+            (json!([["1", "2"], ["2", "1"]]), json!([])),
+            (json!([["1", "1"]]), json!([])),
+            (json!([["1", "2"]]), json!(["2"])),
+        ] {
+            assert_eq!(
+                plan(edges, precedes).unwrap_err(),
+                "invalid_contract: steps wait for each other"
+            );
+        }
+    }
 
     fn sample_contract() -> Contract {
         Contract {

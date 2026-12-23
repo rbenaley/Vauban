@@ -263,7 +263,7 @@ fn moves() -> impl Strategy<Value = Vec<Move>> {
     prop::collection::vec(
         prop_oneof![
             3 => any::<prop::sample::Index>().prop_map(Move::Check),
-            2 => (0u8..3).prop_map(Move::Settle),
+            2 => (0u8..4).prop_map(Move::Settle),
         ],
         0..48,
     )
@@ -305,12 +305,16 @@ proptest! {
                     let outcome = match k {
                         0 => StepOutcome::Committed(json!({ "ok": step_id })),
                         1 => StepOutcome::NotSent,
+                        2 => StepOutcome::Failed(json!({ "error": step_id })),
                         _ => StepOutcome::Unknown,
                     };
                     match outcome {
                         StepOutcome::Committed(_) => {
                             *sent.entry(step_id.clone()).or_default() += 1;
                             succeeded.insert(step_id.clone());
+                        }
+                        StepOutcome::Failed(_) => {
+                            *sent.entry(step_id.clone()).or_default() += 1;
                         }
                         StepOutcome::Unknown => {
                             *sent.entry(step_id.clone()).or_default() += 1;

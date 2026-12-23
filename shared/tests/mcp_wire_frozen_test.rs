@@ -568,8 +568,11 @@ fn the_refusal_of_a_visit_ended_while_opening_is_frozen() {
 fn mcp_mandate_settle_outcomes_are_frozen() {
     #[cfg(feature = "mcp-mandate")]
     {
-        use shared::mcp_mandate::{OUTCOME_COMMITTED, OUTCOME_NOT_SENT, OUTCOME_UNKNOWN};
+        use shared::mcp_mandate::{
+            OUTCOME_COMMITTED, OUTCOME_FAILED, OUTCOME_NOT_SENT, OUTCOME_UNKNOWN,
+        };
         assert_eq!(OUTCOME_COMMITTED, "committed");
+        assert_eq!(OUTCOME_FAILED, "failed");
         assert_eq!(OUTCOME_NOT_SENT, "not_sent");
         assert_eq!(OUTCOME_UNKNOWN, "unknown");
     }
