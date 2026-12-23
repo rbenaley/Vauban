@@ -174,6 +174,8 @@ Discover / **Approve** on an asset only adds the name to the matrix as **Off**. 
 
 A rule holds **approved tools only**. The matrix never offers a pending tool, and a save that names one is refused with *tool(s) not approved on this asset group: …*. When a tool stops being approved in the asset group, its mode is erased from the rule: the asset is deleted or edited, it leaves the group, the group is deleted, Discover or the live check sends the tool back to pending. Nothing is kept for later: a new asset with the same tool names, or the same tool approved again, starts **Off**, and you set its mode again.
 
+**Valid from** and **Valid until** are read in your browser's time zone. A date that cannot be read, or an hour the clock change skips, refuses the form with *Valid until is not a date and time that exists in your time zone. Nothing was saved.* An empty **Valid until** is the only way to say "no end". The rule's page shows both dates.
+
 Several rules: **Allow** is the **intersection** (empty ∩ → deny). **HITL** and **Require plan** are the **union**. SSH / RDP / IACS rules stay under **Access Rules** (`/assets/access`).
 
 ---

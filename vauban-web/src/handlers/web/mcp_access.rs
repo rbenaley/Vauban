@@ -646,6 +646,38 @@ pub async fn mcp_access_matrix(
     }
 }
 
+/// [`parse_datetime`] for a form that must not lose a date: a blank field
+/// is no date, a filled one that cannot be read (an hour the clock change
+/// skips, for example) is an error, never "no end".
+fn read_datetime(
+    label: &str,
+    s: &Option<String>,
+    tz: chrono_tz::Tz,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    let s = s.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let Some(s) = s else {
+        return Ok(None);
+    };
+    parse_datetime(&Some(s.to_string()), tz)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "{label} is not a date and time that exists in your time zone. Nothing was saved."
+            )
+        })
+}
+
+/// "Valid from" and "Valid until" as stored, or why one of them is refused.
+fn validity_from_form(
+    form: &McpAccessFormFields,
+    tz: chrono_tz::Tz,
+) -> Result<(Option<String>, Option<String>), String> {
+    Ok((
+        to_rfc3339_opt(&read_datetime("Valid from", &form.valid_from, tz)?),
+        to_rfc3339_opt(&read_datetime("Valid until", &form.valid_until, tz)?),
+    ))
+}
+
 pub async fn create_mcp_access_rule_web(
     State(state): State<AppState>,
     auth_user: WebAuthUser,
@@ -679,6 +711,10 @@ pub async fn create_mcp_access_rule_web(
         Ok(v) => v,
         Err(msg) => return (axum::http::StatusCode::BAD_REQUEST, msg).into_response(),
     };
+    let (valid_from, valid_until) = match validity_from_form(&form, browser_tz.0) {
+        Ok(v) => v,
+        Err(msg) => return flash_redirect(flash.error(msg), "/sessions/mcp/access/new"),
+    };
     let approved = approved_names_for_group(&state, form.asset_group_id).await;
     let (mcp_allowed_tools, mcp_hitl_tools, mcp_require_plan_tools) = {
         let (a, h, p) = columns_from_modes(&form.mcp_tool_modes);
@@ -694,8 +730,8 @@ pub async fn create_mcp_access_rule_web(
         user_group_id: form.user_group_id,
         asset_group_id: form.asset_group_id,
         allowed_protocols: vec!["mcp".into()],
-        valid_from: to_rfc3339_opt(&parse_datetime(&form.valid_from, browser_tz.0)),
-        valid_until: to_rfc3339_opt(&parse_datetime(&form.valid_until, browser_tz.0)),
+        valid_from,
+        valid_until,
         require_mfa: false,
         require_approval: false,
         max_session_duration: None,
@@ -819,6 +855,7 @@ pub async fn mcp_access_detail(
         priority: info.priority,
         valid_from: format_rfc3339_to_display(&info.valid_from, browser_tz.0),
         valid_until: format_rfc3339_to_display(&info.valid_until, browser_tz.0),
+        require_approval: info.require_approval,
         mixed: is_mixed(&info.allowed_protocols),
         other_protocols_label: other_protocols_label(&info.allowed_protocols),
         sections,
@@ -949,6 +986,10 @@ pub async fn update_mcp_access_rule_web(
         Ok(v) => v,
         Err(msg) => return (axum::http::StatusCode::BAD_REQUEST, msg).into_response(),
     };
+    let (valid_from, valid_until) = match validity_from_form(&form, browser_tz.0) {
+        Ok(v) => v,
+        Err(msg) => return flash_redirect(flash.error(msg), &edit_url),
+    };
     let approved = approved_names_for_group(&state, form.asset_group_id).await;
     let (mcp_allowed_tools, mcp_hitl_tools, mcp_require_plan_tools) = {
         let modes = with_unposted_modes(
@@ -971,8 +1012,8 @@ pub async fn update_mcp_access_rule_web(
         user_group_id: form.user_group_id,
         asset_group_id: form.asset_group_id,
         allowed_protocols: before.allowed_protocols.clone(),
-        valid_from: to_rfc3339_opt(&parse_datetime(&form.valid_from, browser_tz.0)),
-        valid_until: to_rfc3339_opt(&parse_datetime(&form.valid_until, browser_tz.0)),
+        valid_from,
+        valid_until,
         require_mfa: before.require_mfa,
         require_approval: before.require_approval,
         max_session_duration: before.max_session_duration,
@@ -1484,5 +1525,37 @@ mod tests {
             tools_label(Some(&["echo".into(), "write".into()]), "all"),
             "echo, write"
         );
+    }
+
+    #[test]
+    fn a_blank_date_is_no_date_and_an_unreadable_one_is_an_error() {
+        let paris = chrono_tz::Europe::Paris;
+        for blank in [None, Some(String::new()), Some("  ".to_string())] {
+            assert_eq!(read_datetime("Valid until", &blank, paris), Ok(None));
+        }
+        // 02:30 does not exist in Paris on the night the clock goes forward.
+        for bad in ["2027-03-28T02:30", "2027-02-30T10:00", "tomorrow"] {
+            let err = read_datetime("Valid until", &Some(bad.into()), paris).unwrap_err();
+            assert_eq!(
+                err,
+                "Valid until is not a date and time that exists in your time zone. Nothing was saved."
+            );
+        }
+        let read = read_datetime("Valid until", &Some("2027-07-01T12:00".into()), paris);
+        assert_eq!(
+            read.unwrap().unwrap().to_rfc3339(),
+            "2027-07-01T10:00:00+00:00"
+        );
+    }
+
+    proptest::proptest! {
+        /// Whatever is typed in the field, only a blank one means "no date".
+        #[test]
+        fn a_filled_date_is_never_read_as_no_date(
+            typed in "[0-9T: -]{0,20}|20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]"
+        ) {
+            let read = read_datetime("d", &Some(typed.clone()), chrono_tz::Europe::Paris);
+            proptest::prop_assert_eq!(read == Ok(None), typed.trim().is_empty());
+        }
     }
 }

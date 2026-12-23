@@ -61,6 +61,18 @@
                 <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ mcp_drift_iam_label }}</dd>
                 <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">IAM after a first CheckStep deny. The visit is always cut.</p>
             </div>
+            <div>
+                <dt class="text-sm text-gray-500">Valid from</dt>
+                <dd class="mt-1 text-sm text-gray-900 dark:text-white">{% if let Some(d) = valid_from.as_ref() %}{{ d }}{% else %}Now{% endif %}</dd>
+            </div>
+            <div>
+                <dt class="text-sm text-gray-500">Valid until</dt>
+                <dd class="mt-1 text-sm text-gray-900 dark:text-white">{% if let Some(d) = valid_until.as_ref() %}{{ d }}{% else %}No end{% endif %}</dd>
+            </div>
+            <div>
+                <dt class="text-sm text-gray-500">Access request</dt>
+                <dd class="mt-1 text-sm text-gray-900 dark:text-white" data-testid="mcp-rule-approval">{% if require_approval %}Approval required before a visit opens{% else %}Not required{% endif %}</dd>
+            </div>
             {% if description.is_some() %}
             <div class="sm:col-span-2">
                 <dt class="text-sm text-gray-500">Description</dt>
