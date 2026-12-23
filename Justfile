@@ -79,6 +79,7 @@ lint:
     just check-sftp-pkg
     just check-db-pkg
     just check-db-docs
+    just check-live-observation-docs
     just deny
     just semgrep
 
@@ -165,6 +166,11 @@ check-db-pkg *args:
 # service inventories, peer counts, configuration keys.
 check-db-docs:
     ./pkg/check-db-docs.sh
+
+# Check that the documentation of live session monitoring follows the
+# code: links, permission, configuration keys, causes, audit events.
+check-live-observation-docs:
+    ./pkg/check-live-observation-docs.sh
 
 # Update dependencies in the workspace lockfile
 update *ARGS:

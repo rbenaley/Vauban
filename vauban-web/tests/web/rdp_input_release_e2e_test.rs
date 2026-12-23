@@ -124,8 +124,12 @@ fn frontend_releases_keys_on_focus_loss() {
 fn frontend_releases_keys_on_ws_open() {
     // Scope to the rdpViewer component: other components (SSH terminal)
     // define their own ws.onopen without key state to purge.
+    assert!(
+        COMPONENTS_JS_SRC.contains("Alpine.data('rdpViewer', vaubanRdpViewer)"),
+        "rdpViewer must be registered from vaubanRdpViewer"
+    );
     let rdp_idx = COMPONENTS_JS_SRC
-        .find("Alpine.data('rdpViewer'")
+        .find("function vaubanRdpViewer(")
         .expect("vauban-components.js must define the rdpViewer component");
     let rdp_src = &COMPONENTS_JS_SRC[rdp_idx..];
     let onopen_idx = rdp_src

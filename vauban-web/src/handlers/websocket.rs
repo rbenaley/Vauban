@@ -36,6 +36,7 @@ use crate::middleware::auth::{AuthSessionId, AuthUser, WsAuthUser};
 use crate::models::session::SessionStatus;
 use crate::services::broadcast::WsChannel;
 use crate::services::connections::WsConnectionGuard;
+use crate::services::live_observation::{self, Protocol as ObservedProtocol};
 use crate::services::session_activity::ActivityThrottle;
 
 // ============================================================================
@@ -409,6 +410,11 @@ enum TerminalCommand {
     Resize { cols: u16, rows: u16 },
     /// Explicit data to send to terminal (alternative to raw text).
     Data { data: String },
+    /// The page displayed the observation notice of this generation.
+    /// A technical signal: it is not user activity and is never
+    /// forwarded to the PTY.
+    #[serde(rename = "observation_ack")]
+    ObservationAck { generation: u64 },
 }
 
 /// Ping interval to keep WebSocket connection alive.
@@ -1368,14 +1374,20 @@ pub async fn active_sessions_ws(
     // cookie). Used to render the live-pushed `connected_at` in the
     // viewer's local time -- per-connection rendering.
     browser_tz: crate::middleware::BrowserTz,
+    // Decides, for this connection, whether the pushed rows carry the
+    // View Session button. The right itself is checked when a live
+    // view is asked for; this only keeps the button out of sight.
+    perms: crate::auth::PermissionContext,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
     let user = user.0;
     let channel = WsChannel::ActiveSessionsList.as_str();
     info!(channel = %channel, user = %user.username, user_uuid = %user.uuid,
           "WebSocket connection requested");
+    let can_observe =
+        state.live_observation.enabled() && perms.admin_view && perms.sessions_observe;
     ws.on_upgrade(move |socket| {
-        handle_active_sessions_socket(socket, state, user, ws_guard, browser_tz.0)
+        handle_active_sessions_socket(socket, state, user, ws_guard, browser_tz.0, can_observe)
     })
     .into_response()
 }
@@ -1386,6 +1398,7 @@ pub async fn active_sessions_ws(
 fn render_active_list_oob(
     json: &str,
     tz: chrono_tz::Tz,
+    can_observe: bool,
     sftp_enabled: bool,
     sql_enabled: bool,
     mcp_enabled: bool,
@@ -1408,6 +1421,7 @@ fn render_active_list_oob(
     }
     let content = ActiveListContentWidget {
         sessions: payload.sessions,
+        can_observe,
         tz,
     };
     if let Ok(html) = content.render() {
@@ -1423,6 +1437,7 @@ async fn handle_active_sessions_socket(
     user: AuthUser,
     _ws_guard: WsGuard,
     tz: chrono_tz::Tz,
+    can_observe: bool,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let channel = WsChannel::ActiveSessionsList.as_str();
@@ -1432,7 +1447,7 @@ async fn handle_active_sessions_socket(
           "WebSocket connected");
 
     // Send initial data immediately on connection
-    if let Err(e) = send_initial_active_sessions_data(&mut sender, &state, tz).await {
+    if let Err(e) = send_initial_active_sessions_data(&mut sender, &state, tz, can_observe).await {
         error!(user = %user.username, error = %e, "Failed to send initial active sessions data");
         return;
     }
@@ -1502,6 +1517,7 @@ async fn handle_active_sessions_socket(
                     && let Some(fragments) = render_active_list_oob(
                         &json,
                         tz,
+                        can_observe,
                         state.config.ssh.sftp.enabled,
                         state.config.ssh.database.enabled,
                         state.config.mcp.enabled,
@@ -1534,6 +1550,7 @@ async fn send_initial_active_sessions_data(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     state: &AppState,
     tz: chrono_tz::Tz,
+    can_observe: bool,
 ) -> Result<(), String> {
     use crate::services::broadcast::WsMessage;
     use crate::templates::sessions::{ActiveListContentWidget, ActiveListStatsWidget};
@@ -1558,7 +1575,11 @@ async fn send_initial_active_sessions_data(
     }
 
     // Send sessions list content
-    let content_widget = ActiveListContentWidget { sessions, tz };
+    let content_widget = ActiveListContentWidget {
+        sessions,
+        can_observe,
+        tz,
+    };
     if let Ok(html) = content_widget.render() {
         let msg = WsMessage::new("ws-sessions-list", html);
         sender
@@ -2046,6 +2067,15 @@ async fn handle_terminal_socket(
     // Subscribe to SSH data for this specific session
     let mut data_rx = proxy_client.subscribe_session(&session_id).await;
 
+    // Live observation: this loop stays the only consumer of the proxy
+    // stream and hands the hub a copy of what it forwards. `None` while
+    // the feature is off.
+    let mut observation = ::uuid::Uuid::parse_str(&session_id).ok().and_then(|uuid| {
+        state
+            .live_observation
+            .attach_owner(uuid, ObservedProtocol::Ssh)
+    });
+
     // Activate session: transition connecting -> active, set connected_at and expires_at
     activate_proxy_session(&state, &session_id).await;
 
@@ -2065,57 +2095,64 @@ async fn handle_terminal_socket(
             msg = receiver.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        // Real client input (keystrokes / resize) -> keep the
-                        // login session alive. Throttled to <=1 DB write/min;
-                        // Ping/Pong/Close arms below deliberately do NOT count.
-                        if activity_throttle.should_fire(Instant::now()) {
-                            crate::services::session_activity::touch_login_session(&state, auth_session.0).await;
-                        }
-                        // Check if this is a control message (JSON with "type" field)
-                        if text.starts_with('{') {
-                            if let Ok(cmd) = serde_json::from_str::<TerminalCommand>(&text) {
-                                match cmd {
-                                    TerminalCommand::Resize { cols, rows } => {
-                                        debug!(
-                                            session_id = %session_id,
-                                            cols = cols,
-                                            rows = rows,
-                                            "Terminal resize requested"
-                                        );
-                                        if let Err(e) = proxy_client.resize(&session_id, cols, rows) {
-                                            warn!(session_id = %session_id, error = %e, "Failed to resize terminal");
-                                        }
-                                    }
-                                    TerminalCommand::Data { data } => {
-                                        // Explicit data command
-                                        if let Err(e) = proxy_client.send_data(&session_id, data.as_bytes()) {
-                                            error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
-                                            should_close = true;
-                                        }
-                                    }
-                                }
-                            } else {
-                                // Not a valid command JSON, treat as terminal input
-                                debug!(
-                                    session_id = %session_id,
-                                    len = text.len(),
-                                    "Received terminal input"
-                                );
-                                if let Err(e) = proxy_client.send_data(&session_id, text.as_bytes()) {
-                                    error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
-                                    should_close = true;
-                                }
+                        // Parse first: a control frame must be told apart
+                        // from input before anything is done with it.
+                        let command = if text.starts_with('{') {
+                            serde_json::from_str::<TerminalCommand>(&text).ok()
+                        } else {
+                            None
+                        };
+                        if let Some(TerminalCommand::ObservationAck { generation }) = command {
+                            // The page showed the observation notice. Not
+                            // user activity: the login session is not
+                            // refreshed, and nothing goes to the PTY.
+                            if let Some(owner) = &observation {
+                                owner.ack(generation);
                             }
                         } else {
-                            // Plain text input from terminal
-                            debug!(
-                                session_id = %session_id,
-                                len = text.len(),
-                                "Received terminal input"
-                            );
-                            if let Err(e) = proxy_client.send_data(&session_id, text.as_bytes()) {
-                                error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
-                                should_close = true;
+                            // Real client input (keystrokes / resize) -> keep the
+                            // login session alive. Throttled to <=1 DB write/min;
+                            // Ping/Pong/Close arms below deliberately do NOT count.
+                            if activity_throttle.should_fire(Instant::now()) {
+                                crate::services::session_activity::touch_login_session(&state, auth_session.0).await;
+                            }
+                            match command {
+                                Some(TerminalCommand::Resize { cols, rows }) => {
+                                    debug!(
+                                        session_id = %session_id,
+                                        cols = cols,
+                                        rows = rows,
+                                        "Terminal resize requested"
+                                    );
+                                    if let Err(e) = proxy_client.resize(&session_id, cols, rows) {
+                                        warn!(session_id = %session_id, error = %e, "Failed to resize terminal");
+                                    }
+                                    if let Some(owner) = &observation {
+                                        owner.ssh_resize(cols, rows);
+                                    }
+                                }
+                                Some(TerminalCommand::Data { data }) => {
+                                    // Explicit data command
+                                    if let Err(e) = proxy_client.send_data(&session_id, data.as_bytes()) {
+                                        error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
+                                        should_close = true;
+                                    }
+                                }
+                                // Handled above, before the activity refresh.
+                                Some(TerminalCommand::ObservationAck { .. }) => {}
+                                None => {
+                                    // Plain text, or JSON that is not a
+                                    // command: terminal input.
+                                    debug!(
+                                        session_id = %session_id,
+                                        len = text.len(),
+                                        "Received terminal input"
+                                    );
+                                    if let Err(e) = proxy_client.send_data(&session_id, text.as_bytes()) {
+                                        error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
+                                        should_close = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -2167,11 +2204,17 @@ async fn handle_terminal_socket(
                 match result {
                     Some(data) => {
                         // Send binary data to terminal
-                        if sender.send(Message::Binary(data.into())).await.is_err() {
+                        let data = axum::body::Bytes::from(data);
+                        if sender.send(Message::Binary(data.clone())).await.is_err() {
                             warn!(channel = %channel_label, session_id = %session_id,
                                   "Failed to send SSH output to WebSocket");
                             close_cause = "send_fail";
                             should_close = true;
+                        }
+                        // The owner first, then a copy for those who
+                        // watch. Never waits on them.
+                        if let Some(owner) = &observation {
+                            owner.publish_ssh_output(&data);
                         }
                     }
                     None => {
@@ -2188,6 +2231,20 @@ async fn handle_terminal_socket(
                         close_cause = "server_close";
                         should_close = true;
                     }
+                }
+            }
+
+            // Tell the owner's page how many operators are watching.
+            event = live_observation::next_owner_event(&mut observation) => {
+                // An SSH session never asks the proxy for a picture: its
+                // screen is rebuilt here, from the output stream.
+                if let live_observation::OwnerEvent::Notice(notice) = event
+                    && sender.send(Message::Text(notice.to_json().into())).await.is_err()
+                {
+                    warn!(channel = %channel_label, session_id = %session_id,
+                          "Failed to send the observation notice to WebSocket");
+                    close_cause = "send_fail";
+                    should_close = true;
                 }
             }
 
@@ -2246,6 +2303,14 @@ async fn handle_terminal_socket(
 
     info!(channel = %channel_label, user = %user.username,
           session_id = %session_id, cause = %close_cause, "WebSocket closed");
+
+    // The session itself is over: those who watch it are told at once.
+    // Any other cause only detaches this socket (handle dropped below).
+    if owner_close_ends_session(close_cause)
+        && let Some(owner) = &observation
+    {
+        owner.session_ended();
+    }
 
     // Unsubscribe from session data
     proxy_client.unsubscribe_session(&session_id).await;
@@ -2362,8 +2427,22 @@ async fn handle_terminal_socket(
         }
     }
 
+    // Detach from the observation hub last, once the session row says
+    // what became of the session: an observer that re-checks its right
+    // on the detachment reads the final state.
+    drop(observation);
+
     info!(channel = %channel_label, user = %user.username,
           session_id = %session_id, "WebSocket disconnected");
+}
+
+/// Whether the cause that closed an owner socket also ended the session
+/// (as opposed to the socket merely going away).
+fn owner_close_ends_session(close_cause: &str) -> bool {
+    matches!(
+        close_cause,
+        "close" | "server_close" | "auth_expired" | "access_revoked"
+    )
 }
 
 /// Terminal resize message from client.
@@ -2426,6 +2505,12 @@ enum RdpCommand {
         /// older frontends still decode.
         #[serde(default)]
         avc444: bool,
+    },
+    /// The page displayed the observation notice of this generation.
+    /// A technical signal: it is not user activity and is never
+    /// forwarded to the RDP proxy.
+    ObservationAck {
+        generation: u64,
     },
 }
 
@@ -2500,6 +2585,21 @@ async fn handle_rdp_socket(
 
     let mut display_rx = proxy_client.subscribe_session(&session_id).await;
 
+    // Live observation: see handle_terminal_socket. `None` while the
+    // feature is off.
+    let mut observation = ::uuid::Uuid::parse_str(&session_id).ok().and_then(|uuid| {
+        state
+            .live_observation
+            .attach_owner(uuid, ObservedProtocol::Rdp)
+    });
+    // Complete pictures asked for operators who start watching: this
+    // loop is the only one that talks to the proxy, and it spaces them.
+    let mut sync_pacer = live_observation::pacer::SyncPacer::new(Duration::from_millis(
+        state.config.live_observation.keyframe_cooldown_ms,
+    ));
+    let mut sync_wanted: Option<u64> = None;
+    let mut sync_at: Option<tokio::time::Instant> = None;
+
     // Activate session: transition connecting -> active, set connected_at and expires_at
     activate_proxy_session(&state, &session_id).await;
 
@@ -2509,7 +2609,7 @@ async fn handle_rdp_socket(
     let mut reval_interval = interval(Duration::from_secs(REVALIDATE_INTERVAL_SECS));
     reval_interval.tick().await;
     let mut should_close = false;
-    let mut _video_mode = false;
+    let mut video_mode = false;
 
     loop {
         tokio::select! {
@@ -2528,7 +2628,7 @@ async fn handle_rdp_socket(
                                             == shared::messages::RdpVideoEncoding::Avc444;
                                     debug!(session_id = %session_id, ?video_codecs, supports_h264, use_avc444, "RDP capabilities received");
                                     if supports_h264 {
-                                        _video_mode = true;
+                                        video_mode = true;
                                         let pc = proxy_client.clone();
                                         let sid = session_id.clone();
                                         if let Err(e) = tokio::task::spawn_blocking(move || {
@@ -2538,7 +2638,7 @@ async fn handle_rdp_socket(
                                             pc.set_video_mode(&sid, true)
                                         }).await.unwrap_or_else(|e| Err(crate::error::AppError::Ipc(e.to_string()))) {
                                             warn!(session_id = %session_id, error = %e, "Failed to enable video mode");
-                                            _video_mode = false;
+                                            video_mode = false;
                                         }
                                         let confirm = if use_avc444 {
                                             r#"{"type":"mode","video":true,"avc444":true}"#
@@ -2546,6 +2646,20 @@ async fn handle_rdp_socket(
                                             r#"{"type":"mode","video":true}"#
                                         };
                                         let _ = sender.send(Message::Text(confirm.to_string().into())).await;
+                                    }
+                                    // Those who watch decode what the owner's
+                                    // page negotiated, never the reverse.
+                                    if let Some(owner) = &observation {
+                                        owner.rdp_mode(video_mode, video_mode && use_avc444);
+                                    }
+                                }
+                                RdpCommand::ObservationAck { generation } => {
+                                    // The page showed the observation notice.
+                                    // Not user activity: the login session is
+                                    // not refreshed, and nothing goes to the
+                                    // RDP proxy.
+                                    if let Some(owner) = &observation {
+                                        owner.ack(generation);
                                     }
                                 }
                                 RdpCommand::Resize { width, height } => {
@@ -2602,6 +2716,7 @@ async fn handle_rdp_socket(
                                         }
                                         RdpCommand::Resize { .. }
                                         | RdpCommand::Capabilities { .. }
+                                        | RdpCommand::ObservationAck { .. }
                                         | RdpCommand::ReleaseKeys => unreachable!(),
                                     };
                                     let pc = proxy_client.clone();
@@ -2659,9 +2774,13 @@ async fn handle_rdp_socket(
                             ws_bytes = buf.len(),
                             "Sending RDP display update via WebSocket"
                         );
-                        if sender.send(Message::Binary(buf.into())).await.is_err() {
+                        let buf = axum::body::Bytes::from(buf);
+                        if sender.send(Message::Binary(buf.clone())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send RDP display to WebSocket");
                             should_close = true;
+                        }
+                        if let Some(owner) = &observation {
+                            owner.publish_rdp_region(&buf);
                         }
                     }
                     Some(crate::ipc::proxy_rdp::RdpSessionEvent::DesktopResize { width, height }) => {
@@ -2670,6 +2789,9 @@ async fn handle_rdp_socket(
                         if sender.send(Message::Text(json.into())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send desktop resize to WebSocket");
                             should_close = true;
+                        }
+                        if let Some(owner) = &observation {
+                            owner.rdp_desktop_resize(width, height);
                         }
                     }
                     Some(crate::ipc::proxy_rdp::RdpSessionEvent::VideoFrame { timestamp_us, is_keyframe, width, height, data }) => {
@@ -2688,9 +2810,13 @@ async fn handle_rdp_socket(
                             ws_bytes = buf.len(),
                             "Sending H.264 video frame via WebSocket"
                         );
-                        if sender.send(Message::Binary(buf.into())).await.is_err() {
+                        let buf = axum::body::Bytes::from(buf);
+                        if sender.send(Message::Binary(buf.clone())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send video frame to WebSocket");
                             should_close = true;
+                        }
+                        if let Some(owner) = &observation {
+                            owner.publish_rdp_video(is_keyframe, width, height, &buf);
                         }
                     }
                     Some(crate::ipc::proxy_rdp::RdpSessionEvent::VideoAuxFrame { timestamp_us, is_keyframe, data }) => {
@@ -2702,9 +2828,27 @@ async fn handle_rdp_socket(
                         buf.push(if is_keyframe { 0x01 } else { 0x00 });
                         buf.extend_from_slice(&timestamp_ms.to_le_bytes());
                         buf.extend_from_slice(&data);
-                        if sender.send(Message::Binary(buf.into())).await.is_err() {
+                        let buf = axum::body::Bytes::from(buf);
+                        if sender.send(Message::Binary(buf.clone())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send auxiliary video frame to WebSocket");
                             should_close = true;
+                        }
+                        if let Some(owner) = &observation {
+                            owner.publish_rdp_aux(&buf);
+                        }
+                    }
+                    Some(crate::ipc::proxy_rdp::RdpSessionEvent::SnapshotTile { sync_id, x, y, width, height, png_data, last }) => {
+                        // A complete picture asked for an operator who
+                        // starts watching. For the hub only: the owner's
+                        // page already has this content and gets nothing.
+                        if let Some(owner) = &observation {
+                            let mut buf = Vec::with_capacity(8 + png_data.len());
+                            buf.extend_from_slice(&x.to_le_bytes());
+                            buf.extend_from_slice(&y.to_le_bytes());
+                            buf.extend_from_slice(&width.to_le_bytes());
+                            buf.extend_from_slice(&height.to_le_bytes());
+                            buf.extend_from_slice(&png_data);
+                            owner.publish_rdp_tile(sync_id, last, &buf);
                         }
                     }
                     None => {
@@ -2722,6 +2866,32 @@ async fn handle_rdp_socket(
                         should_close = true;
                     }
                 }
+            }
+
+            event = live_observation::next_owner_event(&mut observation) => {
+                match event {
+                    // Tell the owner's page how many operators are watching.
+                    live_observation::OwnerEvent::Notice(notice) => {
+                        if sender.send(Message::Text(notice.to_json().into())).await.is_err() {
+                            warn!(channel = %channel_label, session_id = %session_id,
+                                  "Failed to send the observation notice to WebSocket");
+                            close_cause = "send_fail";
+                            should_close = true;
+                        }
+                    }
+                    // An operator who starts watching needs a complete
+                    // picture: asked from the proxy below, cooldown allowing.
+                    live_observation::OwnerEvent::SyncRequested(sync_id) => {
+                        sync_wanted = Some(sync_id);
+                    }
+                }
+            }
+
+            // The cooldown of a deferred complete picture ended.
+            () = tokio::time::sleep_until(
+                sync_at.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
+            ), if sync_at.is_some() => {
+                sync_at = None;
             }
 
             _ = ping_interval.tick() => {
@@ -2779,6 +2949,30 @@ async fn handle_rdp_socket(
             }
         }
 
+        // Ask the proxy for the complete picture that is wanted, unless
+        // its cooldown runs: a burst of arrivals costs one picture.
+        if sync_at.is_none()
+            && let Some(sync_id) = sync_wanted
+        {
+            match sync_pacer.poll(Instant::now()) {
+                live_observation::pacer::Pace::SendNow => {
+                    sync_wanted = None;
+                    let pc = proxy_client.clone();
+                    let sid = session_id.clone();
+                    if let Err(e) =
+                        tokio::task::spawn_blocking(move || pc.request_display_sync(&sid, sync_id))
+                            .await
+                            .unwrap_or_else(|e| Err(crate::error::AppError::Ipc(e.to_string())))
+                    {
+                        warn!(session_id = %session_id, error = %e, "Failed to request a display synchronisation");
+                    }
+                }
+                live_observation::pacer::Pace::WaitUntil(at) => {
+                    sync_at = Some(tokio::time::Instant::from_std(at));
+                }
+            }
+        }
+
         if should_close {
             break;
         }
@@ -2786,6 +2980,13 @@ async fn handle_rdp_socket(
 
     info!(channel = %channel_label, user = %user.username,
           session_id = %session_id, cause = %close_cause, "WebSocket closed");
+
+    // See handle_terminal_socket.
+    if owner_close_ends_session(close_cause)
+        && let Some(owner) = &observation
+    {
+        owner.session_ended();
+    }
 
     proxy_client.unsubscribe_session(&session_id).await;
 
@@ -2895,6 +3096,9 @@ async fn handle_rdp_socket(
             }
         }
     }
+
+    // See handle_terminal_socket: detach last.
+    drop(observation);
 
     info!(channel = %channel_label, user = %user.username,
           session_id = %session_id, "WebSocket disconnected");
@@ -3045,9 +3249,888 @@ async fn handle_mcp_tunnel_socket(socket: WebSocket, tunnel: McpTunnelCtx, chann
     info!(channel = %channel_label, "WebSocket disconnected");
 }
 
+// ============================================================================
+// Live observation: passive view of an SSH / RDP session in progress
+// ============================================================================
+
+/// Subprotocol of the live observation socket.
+pub const LIVE_SUBPROTOCOL: &str = "vauban-live.v1";
+
+/// The single-use ticket travels as a second offered subprotocol, with
+/// this prefix. A browser cannot set headers on a WebSocket, and a URL
+/// ends up in logs and history: `Sec-WebSocket-Protocol` is the one
+/// place left. The server never echoes it back; it selects
+/// [`LIVE_SUBPROTOCOL`].
+pub const LIVE_TICKET_PREFIX: &str = "vauban-live.ticket.";
+
+/// Longest wait between the announcement of a new initial state and its
+/// first frame.
+const LIVE_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest message read from an operator's page.
+const LIVE_MAX_INBOUND_BYTES: usize = 1024;
+
+/// Budget of the farewell (the `ended` message and the close frame).
+const LIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest time one write to the operator's socket may take. Beyond it
+/// the operator cannot follow the session and is let go; the hub's own
+/// bounded queue protects everyone else in the meantime.
+const LIVE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The ticket offered with the handshake, if the offer is well formed:
+/// [`LIVE_SUBPROTOCOL`] and exactly one ticket of 64 lowercase
+/// hexadecimal digits.
+pub(crate) fn live_ticket_from_protocols(headers: &axum::http::HeaderMap) -> Option<String> {
+    let mut versioned = false;
+    let mut ticket: Option<&str> = None;
+    for value in headers.get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL) {
+        for offered in value.to_str().ok()?.split(',').map(str::trim) {
+            if offered == LIVE_SUBPROTOCOL {
+                versioned = true;
+            } else if let Some(token) = offered.strip_prefix(LIVE_TICKET_PREFIX) {
+                if ticket.is_some() {
+                    return None;
+                }
+                ticket = Some(token);
+            }
+        }
+    }
+    let ticket = ticket?;
+    let well_formed = ticket.len() == 64
+        && ticket
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (versioned && well_formed).then(|| ticket.to_owned())
+}
+
+/// Middleware guard of `/ws/sessions/{uuid}/live`: the outer layer.
+///
+/// Runs before the `WebSocketUpgrade` extractor, like
+/// [`ws_admin_view_guard`], so a caller without the rights gets its
+/// refusal whether or not the request is an upgrade. Requires an
+/// MFA-verified login, the feature switched on (404 otherwise: it does
+/// not exist), and both `admin:view` and `sessions:observe` (403, like
+/// the other role gates: the answer does not depend on the session).
+///
+/// The handler repeats these checks (inner layer) and adds the ticket
+/// and the session-access seam.
+pub async fn ws_live_observe_guard(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let Some(user) = request.extensions().get::<AuthUser>().cloned() else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !user.mfa_verified {
+        warn!(
+            user = %user.username,
+            path = %request.uri().path(),
+            "ws_live_observe_guard: rejecting pre-MFA token"
+        );
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !state.live_observation.enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let perms = request
+        .extensions()
+        .get::<crate::auth::PermissionContext>()
+        .cloned()
+        .unwrap_or_default();
+    if !(perms.admin_view && perms.sessions_observe) {
+        warn!(
+            user = %user.username,
+            path = %request.uri().path(),
+            "WebSocket live observation gate denied: admin:view and sessions:observe required"
+        );
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+/// What the operator's page may send. Anything else is ignored: this
+/// socket carries nothing towards the observed session.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum LiveCommand {
+    /// The operator stops watching.
+    Stop,
+}
+
+/// Everything the socket task needs, settled before the upgrade.
+struct LiveObservation {
+    session: ::uuid::Uuid,
+    operator: ::uuid::Uuid,
+    user: AuthUser,
+    auth_session: ::uuid::Uuid,
+    source_ip: std::net::IpAddr,
+    admission: live_observation::Admission,
+}
+
+/// Live observation WebSocket: a passive, announced view of one SSH or
+/// RDP session.
+///
+/// Before the upgrade: feature switch, rights, the single-use ticket
+/// (bound to this session, this operator and this login session; spent
+/// even when what follows refuses), then the session-access seam with
+/// the `Observe` intent. After it, see
+/// [`handle_live_observation_socket`].
+#[allow(clippy::too_many_arguments)]
+pub async fn live_observation_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    // SECURITY: see `middleware::auth::WsAuthUser`.
+    user: WsAuthUser,
+    auth_session: AuthSessionId,
+    perms: crate::auth::PermissionContext,
+    client_addr: crate::middleware::client_addr::ClientAddr,
+    headers: axum::http::HeaderMap,
+    ws_guard: WsGuard,
+) -> Response {
+    use crate::services::live_observation::journal;
+    use crate::services::session_access::{self, SessionAccessOutcome};
+    use shared::messages::SessionAccessIntent;
+
+    let user = user.0;
+    let channel_label = format!("session-observe:{session_id}");
+    info!(channel = %channel_label, user = %user.username, user_uuid = %user.uuid,
+          session_id = %session_id, "WebSocket connection requested");
+
+    // Inner layer of the route's gates.
+    if !state.live_observation.enabled() || !(perms.admin_view && perms.sessions_observe) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (Ok(session), Ok(operator)) = (
+        ::uuid::Uuid::parse_str(&session_id),
+        ::uuid::Uuid::parse_str(&user.uuid),
+    ) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let trusted = state.config.security.parsed_trusted_proxies();
+    let source_ip =
+        crate::middleware::resolve_client_ip(&headers, client_addr.addr().ip(), &trusted);
+
+    // The ticket is spent here, whatever follows.
+    let admission = live_ticket_from_protocols(&headers)
+        .ok_or(live_observation::EndCause::TicketInvalid)
+        .and_then(|token| {
+            state
+                .live_observation
+                .redeem_ticket(&token, session, operator, auth_session.0)
+        });
+    let admission = match admission {
+        Ok(admission) => admission,
+        Err(cause) => {
+            warn!(channel = %channel_label, user = %user.username,
+                  end_cause = cause.as_str(), "live observation refused before upgrade");
+            let observer = journal::Observer {
+                observation_id: ::uuid::Uuid::new_v4(),
+                operator,
+                operator_username: user.username.clone(),
+                source_ip: Some(source_ip),
+                reason: String::new(),
+            };
+            journal::write_denied(
+                &state,
+                operator,
+                session,
+                journal::denied(&observer, session, None, cause),
+            );
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    };
+
+    // Re-check of the decision taken when the ticket was issued. A
+    // refusal drops the admission, which gives the reserved place back.
+    match session_access::verify(
+        &state,
+        &session_id,
+        &user,
+        &perms,
+        SessionAccessIntent::Observe,
+    )
+    .await
+    {
+        SessionAccessOutcome::Allowed => {}
+        SessionAccessOutcome::DeniedGone => return StatusCode::GONE.into_response(),
+        SessionAccessOutcome::Denied404 => return StatusCode::NOT_FOUND.into_response(),
+    }
+
+    let observation = LiveObservation {
+        session,
+        operator,
+        user,
+        auth_session: auth_session.0,
+        source_ip,
+        admission,
+    };
+    // The operator's page only ever says "stop": nothing larger is read.
+    ws.protocols([LIVE_SUBPROTOCOL])
+        .max_message_size(LIVE_MAX_INBOUND_BYTES)
+        .max_frame_size(LIVE_MAX_INBOUND_BYTES)
+        .on_upgrade(move |socket| {
+            handle_live_observation_socket(socket, state, observation, ws_guard)
+        })
+        .into_response()
+}
+
+/// Write one frame to the operator's page, in bounded time.
+async fn live_send(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    message: Message,
+) -> Result<(), live_observation::EndCause> {
+    match tokio::time::timeout(LIVE_SEND_TIMEOUT, sender.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(live_observation::EndCause::OperatorDisconnected),
+        Err(_) => Err(live_observation::EndCause::SlowObserver),
+    }
+}
+
+/// Tell the operator's page why the view ends, then close the socket.
+///
+/// A page that stopped reading, or that is gone, is told nothing: the
+/// socket is simply dropped. The others get the whole farewell within
+/// [`LIVE_CLOSE_TIMEOUT`].
+async fn live_close(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    cause: live_observation::EndCause,
+) {
+    use live_observation::EndCause;
+    if matches!(
+        cause,
+        EndCause::SlowObserver | EndCause::OperatorDisconnected
+    ) {
+        return;
+    }
+    let _ = tokio::time::timeout(LIVE_CLOSE_TIMEOUT, live_farewell(sender, cause)).await;
+}
+
+async fn live_farewell(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    cause: live_observation::EndCause,
+) {
+    let ended = serde_json::json!({
+        "type": "ended",
+        "cause": cause.as_str(),
+        "message": cause.message(),
+    })
+    .to_string();
+    if live_send(sender, Message::Text(ended.into())).await.is_ok() {
+        let _ = live_send(
+            sender,
+            Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: cause.close_code(),
+                reason: cause.as_str().into(),
+            })),
+        )
+        .await;
+    }
+}
+
+/// The canonical `cause` of the `WebSocket closed` line for an
+/// observation that the server ended. The precise reason is logged
+/// next to it as `end_cause`.
+const fn live_server_close_cause(cause: live_observation::EndCause) -> &'static str {
+    use live_observation::EndCause;
+    match cause {
+        EndCause::AuthExpired => "auth_expired",
+        EndCause::PermissionRevoked
+        | EndCause::AccessRevoked
+        | EndCause::RevalidationUnavailable => "access_revoked",
+        EndCause::OperatorDisconnected | EndCause::SlowObserver => "send_fail",
+        _ => "server_close",
+    }
+}
+
+/// Resolve to the verdict of a re-validation in flight; never resolves
+/// when there is none.
+async fn live_revalidation(
+    pending: &mut Option<
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<live_observation::EndCause>> + Send>,
+        >,
+    >,
+) -> Option<live_observation::EndCause> {
+    match pending {
+        Some(revalidation) => revalidation.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Run one observation, from the redeemed ticket to the end-of-cycle
+/// audit event.
+///
+/// Order of the admission, each step refusing with a stable cause:
+/// description of the session, audit journal reachable, place in the
+/// hub (which announces the operator to the owner's page), the page's
+/// acknowledgement, the operator's rights once more, the durable `SessionObservationStarted` event, and
+/// only then the first image.
+///
+/// PASSIVE: this task writes to the operator's socket and to the audit
+/// journal, nothing else. It holds no proxy client. What the operator's
+/// page sends is read only to notice a stop or a disconnection.
+async fn handle_live_observation_socket(
+    socket: WebSocket,
+    state: AppState,
+    observation: LiveObservation,
+    _ws_guard: WsGuard,
+) {
+    use crate::services::live_observation::revalidate::{REVALIDATE_INTERVAL, revalidate};
+    use crate::services::live_observation::{EndCause, ObserverEvent, journal, target};
+
+    let LiveObservation {
+        session,
+        operator,
+        user,
+        auth_session,
+        source_ip,
+        admission,
+    } = observation;
+    let (mut sender, mut receiver) = socket.split();
+    let channel_label = format!("session-observe:{session}");
+    let mut close_cause: &'static str = "unknown";
+    let observation_id = admission.observation_id();
+    let observer_identity = journal::Observer {
+        observation_id,
+        operator,
+        operator_username: user.username.clone(),
+        source_ip: Some(source_ip),
+        reason: admission.reason().to_owned(),
+    };
+
+    info!(channel = %channel_label, user = %user.username, user_uuid = %user.uuid,
+          session_id = %session, observation_id = %observation_id, "WebSocket connected");
+
+    // ---- Admission: nothing is shown until every step passed ----------
+    let config = state.live_observation.config().clone();
+    let mut described: Option<journal::Target> = None;
+    // The opening event was sent and its fate is unknown: the journal
+    // may hold it although the view is refused.
+    let mut started_uncertain = false;
+    let admitted = async {
+        let target = match target::load(&state, session).await {
+            Ok(Some(target)) => target,
+            Ok(None) => return Err(EndCause::AccessRevoked),
+            Err(_) => return Err(EndCause::RevalidationUnavailable),
+        };
+        described = Some(target.clone());
+        // Asked before the owner is told anything: an observation that
+        // cannot be journaled must not even be announced.
+        if state.audit_client.is_none() {
+            return Err(EndCause::AuditUnavailable);
+        }
+        // Counted in the owner's notice from here on. Dropping the
+        // handle on any later refusal takes the operator out of it.
+        let mut observer = state.live_observation.join(admission)?;
+        observer
+            .wait_owner_ack(Duration::from_millis(config.notice_ack_timeout_ms))
+            .await?;
+        // A right withdrawn since the ticket was spent found no view to
+        // cut. From the place taken above on, the hub cuts this one.
+        if let Some(cause) = revalidate(&state, session, &user, auth_session).await {
+            return Err(cause);
+        }
+        if let Err(cause) =
+            journal::write_started(&state, journal::started(&observer_identity, &target)).await
+        {
+            started_uncertain = cause == EndCause::AuditUnavailable;
+            return Err(cause);
+        }
+        Ok((observer, target))
+    }
+    .await;
+
+    let (mut observer, target) = match admitted {
+        Ok(admitted) => admitted,
+        Err(cause) => {
+            warn!(channel = %channel_label, user = %user.username,
+                  observation_id = %observation_id, end_cause = cause.as_str(),
+                  "live observation refused");
+            journal::write_denied(
+                &state,
+                operator,
+                session,
+                journal::denied(&observer_identity, session, described.as_ref(), cause),
+            );
+            // A late write of the opening event must not stay open in
+            // the journal: close the cycle, without holding the socket.
+            if started_uncertain && let Some(target) = described.as_ref() {
+                journal::close_uncertain_start(
+                    &state,
+                    journal::ended(&observer_identity, target, cause, Duration::ZERO),
+                    observation_id,
+                );
+            }
+            live_close(&mut sender, cause).await;
+            close_cause = live_server_close_cause(cause);
+            info!(channel = %channel_label, user = %user.username, cause = %close_cause,
+                  end_cause = cause.as_str(), "WebSocket closed");
+            info!(channel = %channel_label, user = %user.username, "WebSocket disconnected");
+            return;
+        }
+    };
+
+    // ---- The observation is journaled: from here it always ends with
+    // ---- exactly one Stopped / Revoked event ---------------------------
+    let started_at = Instant::now();
+    let max_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(config.max_duration_seconds);
+    let detach_grace = Duration::from_secs(config.owner_detach_grace_seconds);
+    let mut sync_deadline: Option<tokio::time::Instant> = None;
+    let mut pause_deadline: Option<tokio::time::Instant> = None;
+    let mut revalidation = None;
+    let mut revalidate_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + REVALIDATE_INTERVAL,
+        REVALIDATE_INTERVAL,
+    );
+    let mut ping_interval = interval(Duration::from_secs(30));
+
+    // The initial state and the place in the stream are taken in one
+    // step, so no output falls between the two.
+    let mut end: Option<EndCause> = observer.go_live().err();
+
+    while end.is_none() {
+        let mut revalidate_now = false;
+        let next_deadline = [sync_deadline, pause_deadline]
+            .into_iter()
+            .flatten()
+            .fold(max_deadline, std::cmp::min);
+
+        tokio::select! {
+            msg = receiver.next() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        // Read for one thing only: a stop. Nothing the
+                        // page sends goes anywhere else.
+                        if let Ok(LiveCommand::Stop) = serde_json::from_str(&text) {
+                            close_cause = "close";
+                            end = Some(EndCause::OperatorStopped);
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        close_cause = "close";
+                        end = Some(EndCause::OperatorDisconnected);
+                    }
+                    Some(Err(e)) => {
+                        warn!(channel = %channel_label, error = %e, "WebSocket recv error");
+                        close_cause = "error";
+                        end = Some(EndCause::OperatorDisconnected);
+                    }
+                    None => {
+                        close_cause = "stream_end";
+                        end = Some(EndCause::OperatorDisconnected);
+                    }
+                    // Binary, ping, pong: ignored.
+                    Some(Ok(_)) => {}
+                }
+            }
+
+            event = observer.next_event() => {
+                let sent = match event {
+                    ObserverEvent::Sync(json) => {
+                        // A new initial state follows: the owner is
+                        // there and its page showed the notice.
+                        pause_deadline = None;
+                        sync_deadline = Some(tokio::time::Instant::now() + LIVE_SYNC_TIMEOUT);
+                        live_send(&mut sender, Message::Text(json.into())).await
+                    }
+                    ObserverEvent::Paused => {
+                        // The owner's socket went away. The session may
+                        // also be over: ask now instead of at the next
+                        // period.
+                        sync_deadline = None;
+                        pause_deadline
+                            .get_or_insert(tokio::time::Instant::now() + detach_grace);
+                        revalidate_now = true;
+                        live_send(
+                            &mut sender,
+                            Message::Text(
+                                r#"{"type":"paused","cause":"owner_disconnected"}"#.into(),
+                            ),
+                        )
+                        .await
+                    }
+                    ObserverEvent::Frame(bytes) => {
+                        sync_deadline = None;
+                        live_send(&mut sender, Message::Binary(bytes)).await
+                    }
+                    ObserverEvent::Ended(cause) => Err(cause),
+                };
+                if let Err(cause) = sent {
+                    end = Some(cause);
+                }
+            }
+
+            () = tokio::time::sleep_until(next_deadline) => {
+                let now = tokio::time::Instant::now();
+                end = Some(if now >= max_deadline {
+                    EndCause::MaxDuration
+                } else if sync_deadline.is_some_and(|deadline| now >= deadline) {
+                    EndCause::SyncTimeout
+                } else if observer.owner_attached() {
+                    // A socket took the session back but its page never
+                    // showed the notice.
+                    EndCause::OwnerClientUnsupported
+                } else {
+                    EndCause::OwnerDetached
+                });
+            }
+
+            verdict = live_revalidation(&mut revalidation) => {
+                revalidation = None;
+                end = verdict;
+            }
+
+            _ = revalidate_interval.tick() => {
+                revalidate_now = true;
+            }
+
+            _ = ping_interval.tick() => {
+                if let Err(cause) = live_send(&mut sender, Message::Ping(vec![].into())).await {
+                    end = Some(cause);
+                }
+            }
+        }
+
+        // Re-validation runs beside the stream, never in its way: a slow
+        // answer must not fill this operator's queue.
+        if revalidate_now && revalidation.is_none() && end.is_none() {
+            let state = state.clone();
+            let user = user.clone();
+            revalidation = Some(Box::pin(async move {
+                revalidate(&state, session, &user, auth_session).await
+            }));
+        }
+    }
+
+    let cause = end.unwrap_or(EndCause::SessionEnded);
+    let lasted = started_at.elapsed();
+
+    // Leave the hub first: the owner's notice is corrected at once, even
+    // if the operator's socket is slow to close.
+    drop(observer);
+    if close_cause == "unknown" {
+        close_cause = live_server_close_cause(cause);
+    }
+
+    // The one end-of-cycle event. The view is already cut: a journal
+    // that fails now is reported, it cannot bring the view back. It is
+    // written beside the farewell, not after it: an operator's page
+    // that is slow to take its last message does not delay the journal.
+    tokio::join!(
+        live_close(&mut sender, cause),
+        journal::write_ended(
+            &state,
+            journal::ended(&observer_identity, &target, cause, lasted),
+            observation_id,
+        ),
+    );
+    info!(channel = %channel_label, user = %user.username, cause = %close_cause,
+          end_cause = cause.as_str(), observation_id = %observation_id, "WebSocket closed");
+
+    info!(channel = %channel_label, user = %user.username,
+          session_id = %session, "WebSocket disconnected");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== Live observation socket ====================
+
+    fn protocols(values: &[&str]) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        for value in values {
+            headers.append(
+                axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+                unwrap_ok!(axum::http::HeaderValue::from_str(value)),
+            );
+        }
+        headers
+    }
+
+    const TICKET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn gwt_ticket_is_read_from_the_offered_subprotocols() {
+        // One header, comma separated: what a browser sends.
+        let one = protocols(&[&format!("vauban-live.v1, vauban-live.ticket.{TICKET}")]);
+        assert_eq!(live_ticket_from_protocols(&one).as_deref(), Some(TICKET));
+        // Or one header per protocol, in any order.
+        let two = protocols(&[&format!("vauban-live.ticket.{TICKET}"), "vauban-live.v1"]);
+        assert_eq!(live_ticket_from_protocols(&two).as_deref(), Some(TICKET));
+    }
+
+    #[test]
+    fn forged_ticket_offers_are_rejected() {
+        let upper = TICKET.to_uppercase();
+        let short = &TICKET[..63];
+        let long = format!("{TICKET}0");
+        let not_hex = format!("{}g", &TICKET[..63]);
+        let cases: Vec<Vec<String>> = vec![
+            // No ticket, or no version.
+            vec![],
+            vec!["vauban-live.v1".into()],
+            vec![format!("vauban-live.ticket.{TICKET}")],
+            vec![format!("vauban-live.v2, vauban-live.ticket.{TICKET}")],
+            // Malformed tickets.
+            vec![format!("vauban-live.v1, vauban-live.ticket.{upper}")],
+            vec![format!("vauban-live.v1, vauban-live.ticket.{short}")],
+            vec![format!("vauban-live.v1, vauban-live.ticket.{long}")],
+            vec![format!("vauban-live.v1, vauban-live.ticket.{not_hex}")],
+            vec!["vauban-live.v1, vauban-live.ticket.".into()],
+            // Two tickets: which one was meant is not ours to guess.
+            vec![format!(
+                "vauban-live.v1, vauban-live.ticket.{TICKET}, vauban-live.ticket.{TICKET}"
+            )],
+            // The prefix must start the protocol name.
+            vec![format!("vauban-live.v1, x-vauban-live.ticket.{TICKET}")],
+        ];
+        for case in cases {
+            let refs: Vec<&str> = case.iter().map(String::as_str).collect();
+            assert_eq!(
+                live_ticket_from_protocols(&protocols(&refs)),
+                None,
+                "{case:?} must not yield a ticket"
+            );
+        }
+    }
+
+    #[test]
+    fn live_viewer_can_only_ask_to_stop() {
+        assert!(matches!(
+            serde_json::from_str::<LiveCommand>(r#"{"type":"stop"}"#),
+            Ok(LiveCommand::Stop)
+        ));
+        // Everything an interactive page would send is not a command.
+        for other in [
+            r#"{"type":"data","data":"id\n"}"#,
+            r#"{"type":"resize","cols":80,"rows":24}"#,
+            r#"{"type":"key","code":"KeyA","key":"a","pressed":true}"#,
+            r#"{"type":"mouse_move","x":1,"y":1}"#,
+            r#"{"type":"observation_ack","generation":1}"#,
+            r#"{"type":"capabilities","video_codecs":[]}"#,
+            "id\n",
+            "",
+        ] {
+            assert!(
+                serde_json::from_str::<LiveCommand>(other).is_err(),
+                "{other} must be ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn live_socket_is_passive_by_construction() {
+        // The observation task holds no proxy client and refreshes no
+        // login session: it has no way to act on the observed session.
+        let body = function_body("handle_live_observation_socket");
+        for forbidden in [
+            "ssh_proxy",
+            "rdp_proxy",
+            "proxy_client",
+            "send_data",
+            "send_input",
+            "close_session",
+            "subscribe_session",
+            "touch_login_session",
+            "activate_proxy_session",
+            "attach_owner",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "the live observation socket must not use `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn live_socket_shows_nothing_before_the_durable_audit_event() {
+        let body = function_body("handle_live_observation_socket");
+        let pos = |needle: &str| unwrap_some!(body.find(needle), "missing {needle}");
+        let audit_reachable = pos("state.audit_client.is_none()");
+        let join = pos("live_observation.join(admission)");
+        let ack = pos(".wait_owner_ack(");
+        let started = pos("journal::write_started(");
+        let go_live = pos("observer.go_live()");
+        let first_frame = pos("Message::Binary(bytes)");
+        // The journal is asked before the owner is told anything; the
+        // owner's page acknowledges before the event is written; the
+        // event is durable before the stream is opened.
+        assert!(audit_reachable < join);
+        assert!(join < ack && ack < started && started < go_live);
+        assert!(go_live < first_frame);
+    }
+
+    #[test]
+    fn live_socket_writes_exactly_one_end_event() {
+        let body = function_body("handle_live_observation_socket");
+        assert_eq!(body.matches("journal::write_ended(").count(), 1);
+        assert_eq!(body.matches("journal::write_started(").count(), 1);
+        // The refusal path returns before the cycle is opened: it writes
+        // a Denied event and no end event, except to close an opening
+        // event whose fate is unknown.
+        let refused = unwrap_some!(body.find("journal::write_denied("));
+        let returned = unwrap_some!(body[refused..].find("return;"));
+        let ended = unwrap_some!(body.find("journal::write_ended("));
+        assert!(refused + returned < ended);
+        assert_eq!(body.matches("journal::close_uncertain_start(").count(), 1);
+        let uncertain = unwrap_some!(body.find("if started_uncertain"));
+        assert!(refused < uncertain && uncertain < refused + returned);
+        assert!(body.contains("started_uncertain = cause == EndCause::AuditUnavailable;"));
+        // The operator leaves the hub (owner's notice corrected) before
+        // the socket is closed and the event written.
+        let leave = unwrap_some!(body.find("drop(observer);"));
+        assert!(leave < ended);
+    }
+
+    #[test]
+    fn live_upgrade_spends_the_ticket_then_asks_the_seam() {
+        let body = function_body("live_observation_ws");
+        let pos = |needle: &str| unwrap_some!(body.find(needle), "missing {needle}");
+        let rights = pos("perms.admin_view && perms.sessions_observe");
+        let ticket = pos(".redeem_ticket(");
+        let seam = pos("session_access::verify(");
+        let upgrade = pos(".on_upgrade(");
+        assert!(rights < ticket && ticket < seam && seam < upgrade);
+        assert!(body.contains("SessionAccessIntent::Observe"));
+        // The ticket is never echoed: the server selects the version.
+        assert!(body.contains("ws.protocols([LIVE_SUBPROTOCOL])"));
+    }
+
+    #[test]
+    fn live_close_cause_stays_in_the_canonical_set() {
+        use live_observation::EndCause;
+        for cause in EndCause::ALL {
+            let label = live_server_close_cause(cause);
+            assert!(
+                [
+                    "auth_expired",
+                    "access_revoked",
+                    "send_fail",
+                    "server_close"
+                ]
+                .contains(&label),
+                "{cause:?} -> {label}"
+            );
+            // A withdrawn right is logged as such.
+            if cause.is_revocation() {
+                assert!(label == "auth_expired" || label == "access_revoked");
+            }
+        }
+    }
+
+    // ==================== Observation notice acknowledgement ====================
+
+    #[test]
+    fn terminal_command_observation_ack_is_recognised() {
+        let cmd: TerminalCommand = unwrap_ok!(serde_json::from_str(
+            r#"{"type":"observation_ack","generation":7}"#
+        ));
+        assert!(matches!(
+            cmd,
+            TerminalCommand::ObservationAck { generation: 7 }
+        ));
+    }
+
+    #[test]
+    fn forged_terminal_observation_ack_is_not_a_command() {
+        // A malformed acknowledgement is not a command: like any other
+        // unknown JSON, it stays terminal input and never reaches the hub.
+        for forged in [
+            r#"{"type":"observation_ack"}"#,
+            r#"{"type":"observation_ack","generation":-1}"#,
+            r#"{"type":"observation_ack","generation":"7"}"#,
+            r#"{"type":"observation_ack","generation":18446744073709551616}"#,
+            r#"{"type":"ObservationAck","generation":7}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<TerminalCommand>(forged).is_err(),
+                "{forged} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn rdp_command_observation_ack_is_recognised() {
+        let cmd: RdpCommand = unwrap_ok!(serde_json::from_str(
+            r#"{"type":"observation_ack","generation":3}"#
+        ));
+        assert!(matches!(cmd, RdpCommand::ObservationAck { generation: 3 }));
+    }
+
+    /// Body of a function of this file, from its signature to the next
+    /// top-level item.
+    fn function_body(name: &str) -> &'static str {
+        let source = include_str!("websocket.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or("");
+        let start = unwrap_some!(production.find(&format!("async fn {name}(")));
+        let rest = &production[start..];
+        let end = rest.find("\n}\n").map_or(rest.len(), |i| i + 3);
+        &rest[..end]
+    }
+
+    #[test]
+    fn terminal_observation_ack_never_reaches_the_pty_nor_refreshes_the_login() {
+        // Structural contract: the acknowledgement is handled before
+        // the activity refresh and before any write to the SSH proxy,
+        // whether or not the feature is enabled.
+        let body = function_body("handle_terminal_socket");
+        let text_arm = unwrap_some!(body.find("Some(Ok(Message::Text(text))) =>"));
+        let binary_arm = unwrap_some!(body.find("Some(Ok(Message::Binary(data))) =>"));
+        let arm = &body[text_arm..binary_arm];
+        let ack = unwrap_some!(arm.find("TerminalCommand::ObservationAck { generation }"));
+        let touch = unwrap_some!(arm.find("touch_login_session"));
+        let send = unwrap_some!(arm.find("proxy_client.send_data"));
+        assert!(ack < touch, "the ack must be told apart before the refresh");
+        assert!(
+            ack < send,
+            "the ack must be told apart before the PTY write"
+        );
+        let ack_end = unwrap_some!(arm[ack..].find("} else {"));
+        let ack_branch = &arm[ack..ack + ack_end];
+        assert!(ack_branch.contains("owner.ack(generation)"));
+        assert!(!ack_branch.contains("send_data"));
+        assert!(!ack_branch.contains("touch_login_session"));
+    }
+
+    #[test]
+    fn rdp_observation_ack_never_reaches_the_proxy() {
+        let body = function_body("handle_rdp_socket");
+        let ack = unwrap_some!(body.find("RdpCommand::ObservationAck { generation } =>"));
+        let next_arm = unwrap_some!(body[ack..].find("RdpCommand::Resize { width, height } =>"));
+        let branch = &body[ack..ack + next_arm];
+        assert!(branch.contains("owner.ack(generation)"));
+        assert!(!branch.contains("proxy_client"));
+        assert!(!branch.contains("pc."));
+        assert!(!branch.contains("touch_login_session"));
+    }
+
+    #[test]
+    fn snapshot_tiles_are_never_sent_to_the_owner() {
+        let body = function_body("handle_rdp_socket");
+        let tile = unwrap_some!(body.find("RdpSessionEvent::SnapshotTile {"));
+        let branch_end = unwrap_some!(body[tile..].find("None =>"));
+        let branch = &body[tile..tile + branch_end];
+        assert!(branch.contains("publish_rdp_tile"));
+        assert!(!branch.contains("sender.send"));
+    }
+
+    #[test]
+    fn owner_close_cause_tells_a_session_end_from_a_lost_socket() {
+        for ended in ["close", "server_close", "auth_expired", "access_revoked"] {
+            assert!(owner_close_ends_session(ended), "{ended}");
+        }
+        for lost in ["error", "stream_end", "send_fail", "ping_fail", ""] {
+            assert!(!owner_close_ends_session(lost), "{lost}");
+        }
+    }
 
     // ==================== WsChannel Tests ====================
 

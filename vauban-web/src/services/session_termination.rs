@@ -189,6 +189,13 @@ pub async fn terminate_live_session(
         std::time::Duration::from_secs(state.config.recording.hydration_enqueue_delay_secs),
     ));
 
+    // Operators watching this session are cut now, not at their next
+    // re-validation. No-op when nobody watches or the feature is off.
+    state.live_observation.end_session(
+        updated_session.uuid,
+        crate::services::live_observation::EndCause::SessionEnded,
+    );
+
     // Force-close the proxy connection and data channel so the active
     // WebSocket loop breaks (data_rx.recv() => None).
     let session_uuid_str = updated_session.uuid.to_string();

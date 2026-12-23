@@ -1220,6 +1220,10 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
             | AuditEventType::McpContestationClaimChanged
             | AuditEventType::DbMandateIssued
             | AuditEventType::DbMandateRevoked
+            | AuditEventType::SessionObservationStarted
+            | AuditEventType::SessionObservationStopped
+            | AuditEventType::SessionObservationDenied
+            | AuditEventType::SessionObservationRevoked
     )
 }
 

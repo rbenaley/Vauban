@@ -57,6 +57,14 @@ impl ActiveSessionItem {
     /// uppercasing `session_type` directly in the template (the
     /// asset-zone surface already disambiguates between protocols
     /// inside the tunnel via the `endpoint` column).
+    /// Whether this kind of session has a live view: a terminal or a
+    /// desktop. Says nothing about the viewer's rights, which the
+    /// template reads from `can_observe`, nor about this session's
+    /// access rule, which is decided when the view is asked for.
+    pub fn is_live_viewable(&self) -> bool {
+        matches!(self.session_type.as_str(), "ssh" | "rdp")
+    }
+
     pub fn session_type_label(&self) -> &'static str {
         match self.session_type.as_str() {
             "ssh" => "SSH",
@@ -95,6 +103,9 @@ pub struct ActiveListTemplate {
     pub sql_enabled: bool,
     /// MCP switch (`[mcp].enabled`): shows the MCP tile.
     pub mcp_enabled: bool,
+    /// Show the View Session button: live observation is enabled and
+    /// the viewer holds `admin:view` and `sessions:observe`.
+    pub can_observe: bool,
     /// Viewer's browser timezone (IANA), used to render `connected_at`
     /// in local time in the embedded `active_list_content.html`
     /// partial. Resolved from the `vbn_tz` cookie via the `BrowserTz`
@@ -152,6 +163,9 @@ impl ActiveListTemplate {
 #[template(path = "sessions/active_list_content.html")]
 pub struct ActiveListContentWidget {
     pub sessions: Vec<ActiveSessionItem>,
+    /// Show the View Session button. Decided per connection, from the
+    /// rights of the viewer this fragment is rendered for.
+    pub can_observe: bool,
     /// Viewer's browser timezone, set per-connection by the WebSocket
     /// handler so the live-pushed `connected_at` renders in local time.
     pub tz: chrono_tz::Tz,
@@ -328,6 +342,7 @@ mod tests {
             sftp_enabled: true,
             sql_enabled: false,
             mcp_enabled: true,
+            can_observe: false,
             tz: chrono_tz::Tz::UTC,
         };
 
@@ -349,10 +364,65 @@ mod tests {
     }
 
     // Tests for ActiveListContentWidget (WebSocket partial)
+    fn render_content(session_type: &str, can_observe: bool) -> String {
+        ActiveListContentWidget {
+            sessions: vec![create_test_active_session_item(session_type)],
+            can_observe,
+            tz: chrono_tz::Tz::UTC,
+        }
+        .render()
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn only_terminals_and_desktops_have_a_live_view() {
+        for viewable in ["ssh", "rdp"] {
+            assert!(create_test_active_session_item(viewable).is_live_viewable());
+        }
+        for other in ["iacs_tunnel", "mcp", "sftp", "mysql", "postgres", "", "SSH"] {
+            assert!(!create_test_active_session_item(other).is_live_viewable());
+        }
+    }
+
+    #[test]
+    fn gwt_view_session_button_is_shown_to_an_observer_on_ssh_and_rdp() {
+        for viewable in ["ssh", "rdp"] {
+            let html = render_content(viewable, true);
+            assert!(html.contains("View Session"), "{viewable}");
+            assert!(html.contains("/live\""), "{viewable}");
+        }
+    }
+
+    #[test]
+    fn gwt_view_session_button_is_hidden_without_the_right() {
+        for session_type in ["ssh", "rdp"] {
+            let html = render_content(session_type, false);
+            assert!(!html.contains("View Session"), "{session_type}");
+            assert!(!html.contains("/live\""), "{session_type}");
+        }
+    }
+
+    #[test]
+    fn gwt_view_session_button_is_hidden_on_other_protocols() {
+        for other in ["iacs_tunnel", "mcp", "sftp", "mysql", "postgres"] {
+            let html = render_content(other, true);
+            assert!(!html.contains("View Session"), "{other}");
+        }
+    }
+
+    #[test]
+    fn view_session_button_sits_left_of_disconnect() {
+        let html = render_content("ssh", true);
+        let view = html.find("View Session").unwrap_or(usize::MAX);
+        let disconnect = html.find("Disconnect").unwrap_or(0);
+        assert!(view < disconnect);
+    }
+
     #[test]
     fn test_active_list_content_widget_renders() {
         let widget = ActiveListContentWidget {
             sessions: vec![create_test_active_session_item("ssh")],
+            can_observe: false,
             tz: chrono_tz::Tz::UTC,
         };
         let result = widget.render();
@@ -367,6 +437,7 @@ mod tests {
     fn test_active_list_content_widget_empty() {
         let widget = ActiveListContentWidget {
             sessions: Vec::new(),
+            can_observe: false,
             tz: chrono_tz::Tz::UTC,
         };
         let result = widget.render();
@@ -386,6 +457,7 @@ mod tests {
                 create_test_active_session_item("ssh"),
                 create_test_active_session_item("rdp"),
             ],
+            can_observe: false,
             tz: chrono_tz::Tz::UTC,
         };
         let result = widget.render();

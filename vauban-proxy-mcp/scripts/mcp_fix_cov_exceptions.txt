@@ -88,7 +88,7 @@ vauban-web/src/handlers/web/mcp_access.rs:648
 # The production router in main.rs is not built by `cargo test`; tests use
 # the mirror in tests/common/mod.rs, and mcp_route_sweep_invariants_test
 # fails until every MCP POST route of main.rs is listed with its gates.
-vauban-web/src/main.rs:2196  # `.route(` of the disapprove route (same reason)
+vauban-web/src/main.rs:2228  # `.route(` of the disapprove route (same reason)
 vauban-web/src/main.rs:~"/{uuid}/disapprove-mcp-tool",
 vauban-web/src/main.rs:~post(handlers::web::disapprove_mcp_tool_web),
 
@@ -110,23 +110,23 @@ vauban-access/src/mcp_pdp.rs:~mcp mandate sweep failed
 # a recording: that path needs the SSH or RDP proxy on the other end. The
 # signal they send is pinned by test_ssh_broadcasts_recording_ready_on_success
 # and test_rdp_broadcasts_recording_ready_on_success (WsMessage::signal).
-vauban-web/src/handlers/websocket.rs:2308
-vauban-web/src/handlers/websocket.rs:2309
-vauban-web/src/handlers/websocket.rs:2310
-vauban-web/src/handlers/websocket.rs:2311
-vauban-web/src/handlers/websocket.rs:2312
-vauban-web/src/handlers/websocket.rs:2313
-vauban-web/src/handlers/websocket.rs:2844
-vauban-web/src/handlers/websocket.rs:2845
-vauban-web/src/handlers/websocket.rs:2846
-vauban-web/src/handlers/websocket.rs:2847
-vauban-web/src/handlers/websocket.rs:2848
-vauban-web/src/handlers/websocket.rs:2849
+vauban-web/src/handlers/websocket.rs:2373
+vauban-web/src/handlers/websocket.rs:2374
+vauban-web/src/handlers/websocket.rs:2375
+vauban-web/src/handlers/websocket.rs:2376
+vauban-web/src/handlers/websocket.rs:2377
+vauban-web/src/handlers/websocket.rs:2378
+vauban-web/src/handlers/websocket.rs:3045
+vauban-web/src/handlers/websocket.rs:3046
+vauban-web/src/handlers/websocket.rs:3047
+vauban-web/src/handlers/websocket.rs:3048
+vauban-web/src/handlers/websocket.rs:3049
+vauban-web/src/handlers/websocket.rs:3050
 
 # The supervision arm of /ws/notifications sets should_close when the
 # browser left between the event and the send: a race no test can time.
-vauban-web/src/handlers/websocket.rs:1273
-vauban-web/src/handlers/websocket.rs:1275
+vauban-web/src/handlers/websocket.rs:1279
+vauban-web/src/handlers/websocket.rs:1281
 
 # a tracing field is evaluated only when WARN is enabled for the
 # proxy, which `cargo test` does not install; the refusal itself and its
@@ -151,7 +151,7 @@ vauban-web/src/ipc/proxy_mcp.rs:~"MCP unverifiable dropped: runtime AppState not
 # The take-over route of the production router (same reason as the
 # disapprove route above: tests use the mirror in tests/common/mod.rs, and
 # mcp_route_sweep_invariants_test lists the route with its gates).
-vauban-web/src/main.rs:1926  # `.route(` of the take-over route
+vauban-web/src/main.rs:1958  # `.route(` of the take-over route
 vauban-web/src/main.rs:~"/contestations/{uuid}/take-over",
 vauban-web/src/main.rs:~post(handlers::web::contestation_take_over_web),
 # run_cleanup_pass runs only in the background loop main starts; the
@@ -223,14 +223,14 @@ vauban-supervisor/src/admin.rs:590  # closing brace of cmd_migrate_mcp_secrets (
 # whose TCP window stays at zero; the clean path is tested
 # (e2e_mcp_tunnel_bytes_from_the_leaf_reach_the_client) and so is the
 # web-side back-pressure (a_full_queue_closes_the_tunnel).
-vauban-web/src/handlers/websocket.rs:3011
-vauban-web/src/handlers/websocket.rs:3012
-vauban-web/src/handlers/websocket.rs:3016
-vauban-web/src/handlers/websocket.rs:3017
+vauban-web/src/handlers/websocket.rs:3215
+vauban-web/src/handlers/websocket.rs:3216
+vauban-web/src/handlers/websocket.rs:3220
+vauban-web/src/handlers/websocket.rs:3221
 # The tunnel socket's ping arm (now bounded by the same 10 s deadline)
 # loses the select race to the socket and the leaf in short tests; a
 # failed ping needs the same zero-window client as above.
-vauban-web/src/handlers/websocket.rs:3028
+vauban-web/src/handlers/websocket.rs:3232
 # The pipe closing between try_send (full) and the first poll of the
 # queued send: a race no test can time; the closed write and flush are
 # tested (a_pipe_closed_with_a_chunk_waiting_fails_cleanly).

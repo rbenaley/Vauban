@@ -17,6 +17,13 @@
 //!    terminate path. These let staff and superusers shadow or kill
 //!    a session they do not own.
 //!
+//!    The passive live view (intent `Observe`) is the exception: it
+//!    has NO OR-override. The caller is never the owner, so the
+//!    decision of vauban-access is about the session and its owner's
+//!    access rule, and this layer adds a mandatory AND:
+//!    `admin:view` and `sessions:observe`. `sessions:supervise` and
+//!    `sessions:write` grant nothing there.
+//!
 //! 3. **Response shaping, per surface**:
 //!    - Web HTML / WebSocket consumers use [`verify`]:
 //!      anti-enumeration shaping where every denial that is not a
@@ -117,6 +124,8 @@ pub enum SessionAccessDetail {
 /// | `ReadMetadata`  | `perms.sessions_supervise`                           |
 /// | `Terminate`     | `perms.sessions_write` (and the owner is **always**  |
 /// |                 | allowed to terminate, regardless of access-rule)    |
+/// | `Observe`       | none. `perms.admin_view && perms.sessions_observe`   |
+/// |                 | is REQUIRED on top of an `Allowed` decision         |
 ///
 /// `NotFound` is NEVER overridden: a probe cannot resurrect a
 /// `404` into a `200` by holding `sessions:supervise` because the
@@ -165,6 +174,45 @@ pub async fn verify_api(
     intent: SessionAccessIntent,
 ) -> SessionAccessDetail {
     decide(state, session_uuid, user, perms, intent).await
+}
+
+/// Re-check of a decision already granted, on a long-lived connection.
+///
+/// Same seam and same layered decision as [`verify`], with two
+/// differences that suit a periodic re-validation:
+///
+/// - the detailed outcome is returned, so the caller can tell a session
+///   that ended (`DeniedGone`) from a right that was withdrawn and from
+///   a decision service that cannot answer (`Unavailable`);
+/// - no `AccessDenied` event is written: nobody asked for anything. A
+///   session that simply ends would otherwise look like a refused
+///   attempt in the journal. The caller writes its own end-of-cycle
+///   event, with the cause.
+pub async fn recheck(
+    state: &AppState,
+    session_uuid: &str,
+    user: &AuthUser,
+    perms: &PermissionContext,
+    intent: SessionAccessIntent,
+) -> SessionAccessDetail {
+    match state
+        .access_client
+        .verify_session_access(session_uuid, &user.uuid, intent)
+        .await
+    {
+        Ok(decision) => apply_casbin_override(decision, perms, intent),
+        Err(e) => {
+            warn!(
+                session_uuid,
+                user = %user.username,
+                user_uuid = %user.uuid,
+                ?intent,
+                error = %e,
+                "session_access::recheck: IPC error, fail-closed",
+            );
+            SessionAccessDetail::Unavailable
+        }
+    }
 }
 
 /// Pure response-shaping for the web HTML / WebSocket surfaces:
@@ -266,6 +314,9 @@ fn apply_casbin_override(
     perms: &PermissionContext,
     intent: SessionAccessIntent,
 ) -> SessionAccessDetail {
+    if matches!(intent, SessionAccessIntent::Observe) {
+        return shape_observe(decision, perms);
+    }
     match decision {
         SessionAccessDecision::Allowed => SessionAccessDetail::Allowed,
         SessionAccessDecision::Denied(SessionDenialReason::NotFound) => {
@@ -313,6 +364,9 @@ fn apply_casbin_override(
                     SessionAccessDetail::DeniedForbidden
                 }
             }
+            // Decided by `shape_observe` above; kept so the match stays
+            // exhaustive without a wildcard. Fail-closed.
+            SessionAccessIntent::Observe => SessionAccessDetail::DeniedForbidden,
         },
         SessionAccessDecision::Denied(SessionDenialReason::AccessRuleRevoked) => match intent {
             SessionAccessIntent::Terminate => {
@@ -339,7 +393,42 @@ fn apply_casbin_override(
                     SessionAccessDetail::DeniedForbidden
                 }
             }
+            // See the `NotOwner` arm.
+            SessionAccessIntent::Observe => SessionAccessDetail::DeniedForbidden,
         },
+    }
+}
+
+/// Decision shaping for [`SessionAccessIntent::Observe`], the passive
+/// live view of someone else's SSH or RDP session.
+///
+/// SECURITY contract:
+///
+/// - Without `admin:view` AND `sessions:observe` the answer is
+///   `DeniedForbidden` whatever vauban-access said, so a caller who
+///   lacks the permission learns nothing about the session, not even
+///   that it is gone.
+/// - There is NO OR-override: `sessions:supervise` and
+///   `sessions:write` are not read here. A denial of vauban-access is
+///   never turned into an `Allowed`.
+/// - `NotOwner` cannot come back for this intent (vauban-access does
+///   not test ownership for it). If it ever does, it is a refusal.
+fn shape_observe(
+    decision: SessionAccessDecision,
+    perms: &PermissionContext,
+) -> SessionAccessDetail {
+    if !(perms.admin_view && perms.sessions_observe) {
+        return SessionAccessDetail::DeniedForbidden;
+    }
+    match decision {
+        SessionAccessDecision::Allowed => SessionAccessDetail::Allowed,
+        SessionAccessDecision::Denied(SessionDenialReason::NotFound) => {
+            SessionAccessDetail::DeniedNotFound
+        }
+        SessionAccessDecision::Denied(SessionDenialReason::Gone) => SessionAccessDetail::DeniedGone,
+        SessionAccessDecision::Denied(
+            SessionDenialReason::NotOwner | SessionDenialReason::AccessRuleRevoked,
+        ) => SessionAccessDetail::DeniedForbidden,
     }
 }
 
@@ -352,6 +441,125 @@ mod tests {
             sessions_supervise: supervise,
             sessions_write: write,
             ..PermissionContext::default()
+        }
+    }
+
+    // --- Observe: mandatory AND, no OR-override ---
+
+    fn observe_perms(admin_view: bool, observe: bool) -> PermissionContext {
+        PermissionContext {
+            admin_view,
+            sessions_observe: observe,
+            ..PermissionContext::default()
+        }
+    }
+
+    const ALL_DECISIONS: [SessionAccessDecision; 5] = [
+        SessionAccessDecision::Allowed,
+        SessionAccessDecision::Denied(SessionDenialReason::NotFound),
+        SessionAccessDecision::Denied(SessionDenialReason::Gone),
+        SessionAccessDecision::Denied(SessionDenialReason::NotOwner),
+        SessionAccessDecision::Denied(SessionDenialReason::AccessRuleRevoked),
+    ];
+
+    #[test]
+    fn test_observe_allowed_needs_both_permissions() {
+        for (admin_view, observe) in [(false, false), (true, false), (false, true), (true, true)] {
+            let detail = apply_casbin_override(
+                SessionAccessDecision::Allowed,
+                &observe_perms(admin_view, observe),
+                SessionAccessIntent::Observe,
+            );
+            let expected = if admin_view && observe {
+                SessionAccessDetail::Allowed
+            } else {
+                SessionAccessDetail::DeniedForbidden
+            };
+            assert_eq!(
+                detail, expected,
+                "admin_view={admin_view} observe={observe}"
+            );
+        }
+    }
+
+    /// Every other permission of the context, all at once, is not a
+    /// substitute for `admin:view` + `sessions:observe`.
+    #[test]
+    fn attack_observe_with_supervise_and_write_only_is_rejected() {
+        let perms = PermissionContext {
+            sessions_supervise: true,
+            sessions_write: true,
+            sessions_read: true,
+            sessions_bypass_access_rules: true,
+            admin_view: true,
+            ..PermissionContext::default()
+        };
+        for decision in ALL_DECISIONS {
+            assert_eq!(
+                apply_casbin_override(decision, &perms, SessionAccessIntent::Observe),
+                SessionAccessDetail::DeniedForbidden,
+                "sessions:supervise must not open the live view ({decision:?})",
+            );
+        }
+    }
+
+    /// Without the permission the caller learns nothing: no 410 that
+    /// would tell a finished session from an unknown one.
+    #[test]
+    fn test_observe_without_permission_hides_every_decision() {
+        for decision in ALL_DECISIONS {
+            assert_eq!(
+                collapse_for_web(apply_casbin_override(
+                    decision,
+                    &observe_perms(true, false),
+                    SessionAccessIntent::Observe,
+                )),
+                SessionAccessOutcome::Denied404,
+            );
+        }
+    }
+
+    #[test]
+    fn test_observe_never_overrides_a_denial() {
+        let perms = PermissionContext {
+            sessions_supervise: true,
+            sessions_write: true,
+            ..observe_perms(true, true)
+        };
+        let expected = [
+            SessionAccessDetail::Allowed,
+            SessionAccessDetail::DeniedNotFound,
+            SessionAccessDetail::DeniedGone,
+            SessionAccessDetail::DeniedForbidden,
+            SessionAccessDetail::DeniedForbidden,
+        ];
+        for (decision, expected) in ALL_DECISIONS.into_iter().zip(expected) {
+            assert_eq!(
+                apply_casbin_override(decision, &perms, SessionAccessIntent::Observe),
+                expected,
+                "{decision:?}",
+            );
+        }
+    }
+
+    /// `sessions:observe` opens nothing on the owner-bound intents.
+    #[test]
+    fn attack_observe_permission_does_not_open_the_interactive_intents() {
+        for intent in [
+            SessionAccessIntent::OpenViewer,
+            SessionAccessIntent::ConsumeWs,
+            SessionAccessIntent::ReadMetadata,
+            SessionAccessIntent::Terminate,
+        ] {
+            assert_eq!(
+                apply_casbin_override(
+                    SessionAccessDecision::Denied(SessionDenialReason::NotOwner),
+                    &observe_perms(true, true),
+                    intent,
+                ),
+                SessionAccessDetail::DeniedForbidden,
+                "{intent:?}",
+            );
         }
     }
 

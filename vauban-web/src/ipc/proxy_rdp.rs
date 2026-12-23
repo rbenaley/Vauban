@@ -155,6 +155,18 @@ pub enum RdpSessionEvent {
         is_keyframe: bool,
         data: Vec<u8>,
     },
+    /// One tile of a complete picture asked for an operator who starts
+    /// watching. For the observation hub only: never sent to the
+    /// owner's browser.
+    SnapshotTile {
+        sync_id: u64,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        png_data: Vec<u8>,
+        last: bool,
+    },
 }
 
 /// Async client for communicating with vauban-proxy-rdp.
@@ -313,6 +325,19 @@ impl ProxyRdpClient {
         let msg = Message::RdpSetVideoAux {
             session_id: session_id.to_string(),
             enabled,
+        };
+        self.core
+            .send_fire_and_forget(&msg)
+            .map_err(|e| e.into_app_ipc())
+    }
+
+    /// Ask the proxy for a complete picture of a session, for an
+    /// operator who starts watching it. `sync_id` comes back in every
+    /// tile of the answer.
+    pub fn request_display_sync(&self, session_id: &str, sync_id: u64) -> AppResult<()> {
+        let msg = Message::RdpRequestDisplaySync {
+            session_id: session_id.to_string(),
+            sync_id,
         };
         self.core
             .send_fire_and_forget(&msg)
@@ -674,6 +699,33 @@ impl ProxyRdpClient {
                     };
                     if tx.send(event).await.is_err() {
                         warn!(session_id = %session_id, "Failed to forward auxiliary video frame, WebSocket dropped");
+                    }
+                }
+            }
+
+            Message::RdpSnapshotTile {
+                session_id,
+                sync_id,
+                x,
+                y,
+                width,
+                height,
+                png_data,
+                last,
+            } => {
+                let senders = self.session_display_senders.lock().await;
+                if let Some(tx) = senders.get(&session_id) {
+                    let event = RdpSessionEvent::SnapshotTile {
+                        sync_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                        png_data,
+                        last,
+                    };
+                    if tx.send(event).await.is_err() {
+                        warn!(session_id = %session_id, "Failed to forward snapshot tile, WebSocket dropped");
                     }
                 }
             }

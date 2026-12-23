@@ -57,6 +57,7 @@ fn permission_context_default_denies_every_resource() {
     assert!(!ctx.assets_read_all);
     assert!(!ctx.groups_manage_members);
     assert!(!ctx.sessions_supervise);
+    assert!(!ctx.sessions_observe);
     assert!(!ctx.sessions_bypass_access_rules);
 }
 
@@ -118,6 +119,7 @@ async fn check_rbac_staff_grants_admin_set_only() {
         ("sessions", "read"),
         ("sessions", "write"),
         ("sessions", "supervise"),
+        ("sessions", "observe"),
         ("groups", "read"),
         ("groups", "write"),
         ("groups", "manage_members"),
@@ -679,6 +681,7 @@ const TRACKED_PERMS: &[(&str, &str)] = &[
     ("sessions", "read"),
     ("sessions", "write"),
     ("sessions", "supervise"),
+    ("sessions", "observe"),
     ("sessions", "bypass_access_rules"),
     ("admin", "view"),
     ("profile", "read"),
@@ -713,6 +716,7 @@ async fn manual_load(state: &vauban_web::AppState, user: &AuthUser) -> Permissio
         sessions_read: check_rbac(state, user, "sessions", "read").await,
         sessions_write: check_rbac(state, user, "sessions", "write").await,
         sessions_supervise: check_rbac(state, user, "sessions", "supervise").await,
+        sessions_observe: check_rbac(state, user, "sessions", "observe").await,
         sessions_bypass_access_rules: check_rbac(state, user, "sessions", "bypass_access_rules")
             .await,
         admin_view: check_rbac(state, user, "admin", "view").await,
@@ -786,6 +790,9 @@ async fn build_state_from(app: &TestApp) -> vauban_web::AppState {
             ),
         ),
         pending_mfa: vauban_web::services::pending_mfa::PendingMfaStore::new(),
+        live_observation: vauban_web::services::live_observation::LiveObservationHub::new(
+            &app.config.live_observation,
+        ),
         client_acl: std::sync::Arc::new(shared::client_acl::ClientAcl::default()),
         login_timing_sacrifice_hash: std::sync::Arc::new(String::new()),
         host_identity_verifier: std::sync::Arc::clone(&app.app_state.host_identity_verifier),
@@ -889,6 +896,7 @@ fn policy_csv_never_grants_admin_couples_to_role_user() {
         ("auth_sessions", "write"),
         ("sessions", "write"),
         ("sessions", "supervise"),
+        ("sessions", "observe"),
         ("sessions", "bypass_access_rules"),
         ("admin", "view"),
         ("iacs", "manage"),

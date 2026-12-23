@@ -16,6 +16,7 @@ pub mod recording_play;
 pub mod session_detail;
 /// VAUBAN Web - Sessions templates.
 pub mod session_list;
+pub mod session_live;
 pub mod sftp_journal;
 pub mod sftp_mandate;
 pub mod terminal;

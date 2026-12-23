@@ -57,6 +57,7 @@
     <!-- Canvas container -->
     <div class="rdp-canvas-wrap flex-1 overflow-hidden flex items-center justify-center bg-black relative"
          @contextmenu.prevent>
+        {% include "sessions/_observation_banner.html" %}
         <canvas x-ref="canvas"
                 style="cursor: default; max-width: 100%; max-height: 100%;"
                 :width="desktopWidth"

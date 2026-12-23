@@ -1,0 +1,29 @@
+{# Who, what, since when, for how long. Shared by the recording player and
+   the live view. Expects `info_title`, `info_user`, `info_asset`,
+   `info_connected`, `info_duration`, and `info_live`: true when the
+   surrounding component keeps `duration` running. #}
+<div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
+    <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">
+        <h3 class="text-lg font-medium leading-6 text-gray-900 dark:text-white">{{ info_title }}</h3>
+    </div>
+    <div class="px-4 py-5 sm:p-6">
+        <dl class="grid grid-cols-1 gap-x-4 gap-y-6 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+                <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">User</dt>
+                <dd class="mt-1 text-sm text-gray-900 dark:text-white break-words">{{ info_user }}</dd>
+            </div>
+            <div>
+                <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Asset</dt>
+                <dd class="mt-1 text-sm text-gray-900 dark:text-white break-words">{{ info_asset }}</dd>
+            </div>
+            <div>
+                <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Connected At</dt>
+                <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ info_connected }}</dd>
+            </div>
+            <div>
+                <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Duration</dt>
+                <dd class="mt-1 text-sm text-gray-900 dark:text-white"{% if info_live %} x-text="duration"{% endif %}>{{ info_duration }}</dd>
+            </div>
+        </dl>
+    </div>
+</div>

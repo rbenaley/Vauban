@@ -20,6 +20,7 @@ p, role:staff, iacs, read
 p, role:staff, iacs, request
 p, role:staff, profile, read
 p, role:staff, profile, write
+p, role:staff, sessions, observe
 p, role:staff, sessions, read
 p, role:staff, sessions, supervise
 p, role:staff, sessions, write

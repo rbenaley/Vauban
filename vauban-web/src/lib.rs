@@ -149,6 +149,11 @@ pub struct AppState {
     /// session (keyed by the JWT `jti` / `auth_sessions.uuid`). See
     /// [`services::pending_mfa::PendingMfaStore`].
     pub pending_mfa: services::pending_mfa::PendingMfaStore,
+    /// Live observation of SSH and RDP sessions: tickets, quotas and
+    /// the fan-out from a session's owner socket to those who watch it.
+    /// Process-local and in memory; does nothing while
+    /// `[live_observation] enabled = false`.
+    pub live_observation: services::live_observation::LiveObservationHub,
     /// Global client IP ACL (`[security] allowed_client_networks`), parsed
     /// ONCE at boot (fail-closed) and matched on every request by
     /// [`middleware::ip_acl::ip_acl_middleware`]. Disabled (allow all)
