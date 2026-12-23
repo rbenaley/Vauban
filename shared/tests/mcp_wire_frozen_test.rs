@@ -319,8 +319,8 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 parts: 2,
                 chunk: "{".into(),
             },
-            146,
-            "9201730102017b",
+            148,
+            "9401730102017b",
         ),
         (
             "McpToolDefinitionDriftAck",
@@ -329,8 +329,8 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 tool: "t".into(),
                 live_fp: "g".into(),
             },
-            147,
-            "93016101740167",
+            149,
+            "95016101740167",
         ),
         (
             "McpServerUnverifiable",
@@ -339,8 +339,8 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 asset_id: "a".into(),
                 detail: "d".into(),
             },
-            148,
-            "94017301610164",
+            150,
+            "96017301610164",
         ),
         (
             "McpSessionSigningKey",
@@ -348,8 +348,8 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 session_id: "s".into(),
                 key_blob: vec![1, 2],
             },
-            149,
-            "950173020102",
+            151,
+            "970173020102",
         ),
         (
             "VaultEncryptBound",
@@ -359,9 +359,9 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 asset_id: "a".into(),
                 plaintext: shared::messages::SensitiveString::new("p".into()),
             },
-            150,
+            152,
             // index, id, "mcp_credentials", "a", "p"
-            "96070f6d63705f63726564656e7469616c7301610170",
+            "98070f6d63705f63726564656e7469616c7301610170",
         ),
         (
             "VaultDecryptBound",
@@ -371,9 +371,9 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 asset_id: "a".into(),
                 ciphertext: "v1:x".into(),
             },
-            151,
+            153,
             // index, id, "mcp_identity", "a", "v1:x"
-            "97070c6d63705f6964656e7469747901610476313a78",
+            "99070c6d63705f6964656e7469747901610476313a78",
         ),
     ]
 }
@@ -622,7 +622,7 @@ fn mcp_audit_event_type_indices_are_frozen() {
         (McpContestationResolved, 73),
         (McpToolCallUpstreamFailed, 79),
         (McpToolDefinitionDrift, 80),
-        (McpContestationClaimChanged, 86),
+        (McpContestationClaimChanged, 90),
     ];
     for (ev, index) in cases {
         assert_eq!(encode(&ev), vec![index], "{ev:?}: WORM index moved");

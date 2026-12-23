@@ -177,3 +177,45 @@ max_concurrent_channels_per_session = 16
 waiting_client_ttl_seconds = 300
 revocation_poll_interval_seconds = 2
 allow_loopback_targets = true
+
+# ==============================================================================
+# LIVE SESSION MONITORING
+# ==============================================================================
+#
+# An operator holding admin:view and sessions:observe can watch the screen
+# of an active SSH or RDP session from Active Sessions ("View Session").
+# The view is read-only: nothing the operator does reaches the target. The
+# owner of the session is told before the first picture is sent and sees a
+# banner with the number of operators for as long as they watch. Every
+# view is written to the audit log with the reason the operator gave.
+#
+# On in the shipped configuration. Set enabled = false to remove the
+# button, the pages and the socket. Acceptance procedure:
+# docs/runbooks/live_session_monitoring_smoke_test.md.
+# Architecture: docs/technical/Vauban_Live_Session_Monitoring_Architecture_EN(1.0).md
+
+[live_observation]
+enabled = true
+# Operators that may watch one session at the same time. 1 to 16.
+max_observers_per_session = 3
+# Sessions one operator may watch at the same time. 1 to 16.
+max_observations_per_operator = 3
+# Live views open on the whole bastion at the same time. 1 to 256.
+max_total_observations = 20
+# Longest duration of one live view, in seconds. 60 to 86400.
+max_duration_seconds = 3600
+# Time the owner's browser has to acknowledge the notice, in milliseconds.
+# Past it the view is refused. 250 to 30000.
+notice_ack_timeout_ms = 2000
+# Time a view stays paused after the owner's connection is lost, in
+# seconds, before it ends. 1 to 3600.
+owner_detach_grace_seconds = 60
+# Ceiling of the memory held for live views, in bytes: half for the
+# screen states of the connected SSH sessions (about 0.6 MiB for a
+# terminal of 200 x 60), half for the frames queued for operators.
+# 1048576 to 1073741824.
+max_memory_bytes = 67108864
+# Shortest interval between two display synchronizations asked of one RDP
+# session, in milliseconds. Operators arriving within it share one.
+# 1000 to 60000.
+keyframe_cooldown_ms = 1500

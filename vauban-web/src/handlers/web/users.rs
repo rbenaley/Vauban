@@ -2375,6 +2375,14 @@ pub async fn revoke_session(
 
     // Send WebSocket notification if session was deleted
     if deleted > 0 {
+        // Live views opened from that login session are cut now. Only
+        // when a row was deleted: the identifier comes from the request
+        // and may name somebody else's login.
+        state.live_observation.end_auth_session(
+            session_uuid,
+            crate::services::live_observation::EndCause::AuthExpired,
+        );
+
         // Broadcast notification to all connected clients for this user
         // The WebSocket handler will forward this to update the UI
         broadcast_sessions_update(&state, &auth_user.uuid, user_id).await;
@@ -2983,6 +2991,12 @@ pub async fn admin_revoke_session(
         .execute(&mut conn)
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to revoke session: {}", e)))?;
+
+    // Live views opened from that login session are cut now.
+    state.live_observation.end_auth_session(
+        session_uuid,
+        crate::services::live_observation::EndCause::AuthExpired,
+    );
 
     let target_user_uuid_str = target_user_uuid.to_string();
 

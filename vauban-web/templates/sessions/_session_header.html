@@ -1,0 +1,70 @@
+{# Title block of a page about one session. Shared by the recording player
+   and the live view. Expects:
+     crumb_href, crumb_label   the list the page belongs to
+     crumb_page                the page itself
+     head_title                title
+     head_type                 session type, for the colors of the icon
+     head_glyph                "watch" (an eye) or anything else (play)
+     head_badge                text of the protocol badge, "" for none
+     head_badge_class          its colors
+     route_user, route_asset, route_host #}
+<nav class="flex overflow-x-auto" aria-label="Breadcrumb">
+    <ol class="flex items-center space-x-2 whitespace-nowrap">
+        <li>
+            <a href="/sessions" class="text-gray-400 hover:text-gray-500 dark:text-gray-500 dark:hover:text-gray-400">
+                <svg class="h-5 w-5 flex-shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path fill-rule="evenodd" d="M9.293 2.293a1 1 0 011.414 0l7 7A1 1 0 0117 11h-1v6a1 1 0 01-1 1h-2a1 1 0 01-1-1v-3a1 1 0 00-1-1H9a1 1 0 00-1 1v3a1 1 0 01-1 1H5a1 1 0 01-1-1v-6H3a1 1 0 01-.707-1.707l7-7z" clip-rule="evenodd"/>
+                </svg>
+                <span class="sr-only">Sessions</span>
+            </a>
+        </li>
+        <li>
+            <div class="flex items-center">
+                <svg class="h-5 w-5 flex-shrink-0 text-gray-300 dark:text-gray-600" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/>
+                </svg>
+                <a href="{{ crumb_href }}" class="ml-2 text-sm font-medium text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-300">{{ crumb_label }}</a>
+            </div>
+        </li>
+        <li>
+            <div class="flex items-center">
+                <svg class="h-5 w-5 flex-shrink-0 text-gray-300 dark:text-gray-600" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/>
+                </svg>
+                <span class="ml-2 text-sm font-medium text-gray-500 dark:text-gray-400">{{ crumb_page }}</span>
+            </div>
+        </li>
+    </ol>
+</nav>
+<div class="mt-2 flex items-center">
+    <span class="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg mr-3
+        {% if head_type == "ssh" %}bg-green-100 dark:bg-green-900/50
+        {% else if head_type == "rdp" %}bg-blue-100 dark:bg-blue-900/50
+        {% else if head_type == "sftp" %}bg-teal-100 dark:bg-teal-900/50{% else if head_type == "mysql" || head_type == "postgres" %}bg-sky-100 dark:bg-sky-900/50{% else if head_type == "mcp" %}bg-orange-100 dark:bg-orange-900/50
+        {% else %}bg-purple-100 dark:bg-purple-900/50{% endif %}">
+        <svg class="h-6 w-6
+            {% if head_type == "ssh" %}text-green-600 dark:text-green-400
+            {% else if head_type == "rdp" %}text-blue-600 dark:text-blue-400
+            {% else if head_type == "sftp" %}text-teal-600 dark:text-teal-400{% else if head_type == "mysql" || head_type == "postgres" %}text-sky-600 dark:text-sky-400{% else if head_type == "mcp" %}text-orange-600 dark:text-orange-400
+            {% else %}text-purple-600 dark:text-purple-400{% endif %}"
+             viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            {% if head_glyph == "watch" %}
+            <path d="M10 12.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5z"/>
+            <path fill-rule="evenodd" d="M.664 10.59a1.651 1.651 0 010-1.186A10.004 10.004 0 0110 3c4.257 0 7.893 2.66 9.336 6.41.147.381.146.804 0 1.186A10.004 10.004 0 0110 17c-4.257 0-7.893-2.66-9.336-6.41zM14 10a4 4 0 11-8 0 4 4 0 018 0z" clip-rule="evenodd"/>
+            {% else %}
+            <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z" clip-rule="evenodd"/>
+            {% endif %}
+        </svg>
+    </span>
+    <div class="min-w-0">
+        <h2 class="text-xl font-bold leading-7 text-gray-900 dark:text-white sm:truncate sm:text-2xl lg:text-3xl sm:tracking-tight">
+            {{ head_title }}
+            {% if head_badge != "" %}
+            <span class="ml-2 align-middle inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium {{ head_badge_class }}">
+                {{ head_badge }}
+            </span>
+            {% endif %}
+        </h2>
+        {% include "sessions/_session_route.html" %}
+    </div>
+</div>

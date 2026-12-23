@@ -19,3 +19,4 @@ doc-family only).
 | [011](011-sftp-mandate.md) | SFTP access is carried by a short-lived bearer mandate | Accepted (amended 2026-12-18) |
 | [012](012-db-mandate.md) | SQL access: mandate, protocol-aware proxy, three outbound routes | Accepted (partly qualified) |
 | [013](013-signed-session-tokens.md) | Session tokens are signed with a hybrid key; only `vauban-access` signs | Accepted |
+| [014](014-live-session-monitoring.md) | A live view of a session is announced, passive and rebuilt on the server | Accepted (qualified on FreeBSD, 2026-12-22) |

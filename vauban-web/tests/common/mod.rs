@@ -1025,6 +1025,9 @@ impl TestApp {
                     .with_sql_listener(config.ssh.database.enabled, proxy_db),
                 ),
             pending_mfa: vauban_web::services::pending_mfa::PendingMfaStore::new(),
+            live_observation: vauban_web::services::live_observation::LiveObservationHub::new(
+                &config.live_observation,
+            ),
             client_acl: std::sync::Arc::new(unwrap_ok!(shared::client_acl::ClientAcl::parse(
                 &config.security.allowed_client_networks
             ))),
@@ -1276,6 +1279,12 @@ pub fn build_test_router(state: AppState) -> Router {
     // rejection on missing upgrade headers).
     let ws_admin_view_layer = axum::middleware::from_fn(handlers::websocket::ws_admin_view_guard);
 
+    // Outer gate of the live observation socket.
+    let ws_live_observe_layer = axum::middleware::from_fn_with_state(
+        state.clone(),
+        handlers::websocket::ws_live_observe_guard,
+    );
+
     // WebSocket routes with connection limit middleware
     let ws_routes = Router::new()
         .route("/ws/dashboard", get(handlers::websocket::dashboard_ws))
@@ -1298,6 +1307,24 @@ pub fn build_test_router(state: AppState) -> Router {
         .route(
             "/ws/sessions/list",
             get(handlers::websocket::session_list_ws).layer(ws_admin_view_layer),
+        )
+        // Live observation: passive view of one SSH / RDP session. The
+        // guard checks the feature switch and the rights before the
+        // upgrade; the handler adds the single-use ticket and the
+        // session-access seam (`Observe`).
+        .route(
+            "/ws/sessions/{uuid}/live",
+            get(handlers::websocket::live_observation_ws).layer(ws_live_observe_layer),
+        )
+        // Interactive data plane, owner only. Inside the WS group as in
+        // production: the handlers need the connection-limit guard.
+        .route(
+            "/ws/terminal/{session_id}",
+            get(handlers::websocket::terminal_ws).layer(session_owner_guard.clone()),
+        )
+        .route(
+            "/ws/rdp/{session_id}",
+            get(handlers::websocket::rdp_ws).layer(session_owner_guard),
         )
         .layer(ws_limit_layer);
 
@@ -1609,6 +1636,21 @@ pub fn build_test_router(state: AppState) -> Router {
         .route(
             "/sessions/{uuid}/terminate",
             post(handlers::web::terminate_session_web),
+        )
+        // Live view of a session in progress: reason form, then the
+        // viewer page with its single-use ticket. Both gates are
+        // re-checked inside the handlers.
+        .route(
+            "/sessions/{uuid}/live",
+            get(handlers::web::session_live_page).layer(axum::middleware::from_fn(
+                middleware::require_permission::require_sessions_observe,
+            )),
+        )
+        .route(
+            "/sessions/{uuid}/live/start",
+            post(handlers::web::session_live_start).layer(axum::middleware::from_fn(
+                middleware::require_permission::require_sessions_observe,
+            )),
         )
         // ----------------------------------------------------------------
         // Issue #27: USER zone -- `/assets` (list filtered by access
@@ -1993,16 +2035,6 @@ pub fn build_test_router(state: AppState) -> Router {
             "/sessions/terminal/{session_id}/sftp-mandate",
             post(handlers::web::issue_sftp_mandate_from_terminal),
         )
-        // Terminal WebSocket (owner-only guard)
-        .route(
-            "/ws/terminal/{session_id}",
-            get(handlers::websocket::terminal_ws).layer(session_owner_guard.clone()),
-        )
-        // RDP WebSocket (owner-only guard)
-        .route(
-            "/ws/rdp/{session_id}",
-            get(handlers::websocket::rdp_ws).layer(session_owner_guard),
-        )
         // ----------------------------------------------------------------
         // IACS / EWS user-zone routes (palier 6). Mirrors production
         // main.rs so the integration tests exercise the same handler
@@ -2310,6 +2342,15 @@ pub mod ipc_test_service {
     }
 
     pub fn spawn(database_url: &str) -> InProcessAccessService {
+        spawn_without(database_url, &[])
+    }
+
+    /// The same service on the shipped policy minus the lines `revoked`
+    /// (role, resource, action): what a site gets with a policy of its own.
+    pub fn spawn_without(
+        database_url: &str,
+        revoked: &'static [(&'static str, &'static str, &'static str)],
+    ) -> InProcessAccessService {
         let (p2c_read, p2c_write) = nix::unistd::pipe().expect("pipe p2c");
         let (c2p_read, c2p_write) = nix::unistd::pipe().expect("pipe c2p");
 
@@ -2322,7 +2363,7 @@ pub mod ipc_test_service {
 
         let db_url = database_url.to_string();
         let service_thread = std::thread::spawn(move || {
-            run_access_service_loop(svc_channel, &db_url);
+            run_access_service_loop(svc_channel, &db_url, revoked);
         });
 
         let (client_tx, client_rx) = std::sync::mpsc::channel::<Arc<AccessIpcClient>>();
@@ -2379,7 +2420,11 @@ pub mod ipc_test_service {
             .expect("build Casbin enforcer")
     }
 
-    fn run_access_service_loop(channel: IpcChannel, database_url: &str) {
+    fn run_access_service_loop(
+        channel: IpcChannel,
+        database_url: &str,
+        revoked: &[(&str, &str, &str)],
+    ) {
         use diesel_async::AsyncPgConnection;
         use diesel_async::pooled_connection::AsyncDieselConnectionManager;
         use diesel_async::pooled_connection::deadpool::Pool;
@@ -2397,7 +2442,15 @@ pub mod ipc_test_service {
             Pool::builder(manager).max_size(2).build().expect("DB pool")
         };
 
-        let enforcer = load_test_enforcer(&rt);
+        let mut enforcer = load_test_enforcer(&rt);
+        enforcer.enable_auto_save(false);
+        for (role, resource, action) in revoked {
+            let line = vec![role.to_string(), resource.to_string(), action.to_string()];
+            assert!(
+                rt.block_on(enforcer.remove_policy(line)).expect("remove"),
+                "the shipped policy has no line {role}, {resource}, {action}"
+            );
+        }
 
         // Test-only issuer key (production loads it from the
         // supervisor, in vauban-access alone). Required so

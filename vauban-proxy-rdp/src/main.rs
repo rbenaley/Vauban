@@ -21,6 +21,7 @@
 //! This service uses Tokio for async I/O, matching the SSH proxy architecture.
 
 mod auth_failure;
+mod display_sync;
 mod error;
 mod fmp4_writer;
 mod ipc;
@@ -1249,6 +1250,16 @@ async fn handle_web_message(
             debug!(session_id = %session_id, enabled, "RDP auxiliary chroma stream request");
             if let Err(e) = sessions.set_video_aux(&session_id, enabled).await {
                 warn!(session_id = %session_id, error = %e, "Failed to set auxiliary chroma stream");
+            }
+        }
+
+        Message::RdpRequestDisplaySync {
+            session_id,
+            sync_id,
+        } => {
+            debug!(session_id = %session_id, sync_id, "RDP display synchronisation request");
+            if let Err(e) = sessions.request_display_sync(&session_id, sync_id).await {
+                warn!(session_id = %session_id, error = %e, "Failed to request a display synchronisation");
             }
         }
 

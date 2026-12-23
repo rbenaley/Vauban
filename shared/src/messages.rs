@@ -2099,6 +2099,14 @@ pub enum SessionAccessIntent {
     /// Termination request (`POST /sessions/{uuid}/terminate`, web or
     /// API). Casbin OR-override: `sessions:write`.
     Terminate,
+    /// Passive live view of someone else's SSH or RDP session
+    /// (`/sessions/{uuid}/live`, `/ws/sessions/{uuid}/live`). The
+    /// only intent whose decision does not start from ownership:
+    /// vauban-access checks the protocol, that the session is
+    /// active and connected, and that the access rule of its OWNER
+    /// still holds. No Casbin OR-override: vauban-web requires
+    /// `admin:view` and `sessions:observe` on top. Appended at END.
+    Observe,
 }
 
 /// Reason a `VerifySessionAccess` request was denied. The vauban-web
@@ -3389,6 +3397,23 @@ pub enum AuditEventType {
     /// A SQL mandate was revoked. Details carry the mandate id and the
     /// reason.
     DbMandateRevoked,
+    // ---- appended for live session monitoring ----
+    /// An operator started watching a live SSH or RDP session. Sealed
+    /// BEFORE the first picture reaches the operator. Details carry the
+    /// observation id, the owner, the asset, the protocol and the
+    /// reason the operator gave. Never any screen content.
+    SessionObservationStarted,
+    /// The operator stopped watching, or the session ended. Details
+    /// carry the observation id, the duration and the cause code.
+    SessionObservationStopped,
+    /// A live view was refused before it started (quota, no owner
+    /// attached, owner not informed, audit unavailable, ...). Details
+    /// carry the cause code.
+    SessionObservationDenied,
+    /// A running live view was cut by the bastion: permission or
+    /// access rule withdrawn, login expired, revalidation unavailable.
+    /// Details carry the observation id, the duration and the cause.
+    SessionObservationRevoked,
     // ---- appended for contestation claims ----
     /// A contestation's claim changed hands without a decision: released
     /// after 24 h (`change: "expired"`) or taken over by an administrator
@@ -3399,7 +3424,7 @@ pub enum AuditEventType {
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 87;
+    pub const COUNT: usize = 91;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -3489,6 +3514,10 @@ impl AuditEventType {
         AuditEventType::SftpMandateRevoked,
         AuditEventType::DbMandateIssued,
         AuditEventType::DbMandateRevoked,
+        AuditEventType::SessionObservationStarted,
+        AuditEventType::SessionObservationStopped,
+        AuditEventType::SessionObservationDenied,
+        AuditEventType::SessionObservationRevoked,
         AuditEventType::McpContestationClaimChanged,
     ];
 
@@ -3517,7 +3546,11 @@ impl AuditEventType {
             | AuditEventType::SftpMandateIssued
             | AuditEventType::SftpMandateRevoked
             | AuditEventType::DbMandateIssued
-            | AuditEventType::DbMandateRevoked => "session",
+            | AuditEventType::DbMandateRevoked
+            | AuditEventType::SessionObservationStarted
+            | AuditEventType::SessionObservationStopped
+            | AuditEventType::SessionObservationDenied
+            | AuditEventType::SessionObservationRevoked => "session",
             AuditEventType::UserCreated
             | AuditEventType::UserUpdated
             | AuditEventType::UserDeleted
@@ -5398,6 +5431,44 @@ pub enum Message {
         request_id: u64,
         code: Option<String>,
     },
+    // ========== Live session monitoring (appended at END) ==========
+    /// Ask for a complete picture of an RDP session (Web -> ProxyRdp).
+    ///
+    /// Sent when an operator starts watching a session that is already
+    /// running. In video mode the proxy forces a key frame, even on a
+    /// still desktop. In PNG mode it answers with the whole framebuffer
+    /// cut into [`Message::RdpSnapshotTile`]. The proxy spaces the
+    /// requests of one session: a burst is served by one picture.
+    /// Appended at END.
+    RdpRequestDisplaySync {
+        session_id: String,
+        /// Echoed in every tile, so that a picture asked earlier is
+        /// told apart from this one.
+        sync_id: u64,
+    },
+
+    /// One tile of a complete picture (ProxyRdp -> Web).
+    ///
+    /// Sent only in PNG mode, in answer to
+    /// [`Message::RdpRequestDisplaySync`]. The tiles of one picture are
+    /// sent in a row, with no display update between them. Never
+    /// forwarded to the owner of the session, never recorded.
+    /// Appended at END.
+    RdpSnapshotTile {
+        session_id: String,
+        /// The request this tile answers.
+        sync_id: u64,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        /// PNG of the tile, at most [`RDP_SNAPSHOT_TILE_MAX_BYTES`].
+        png_data: Vec<u8>,
+        /// true on the last tile of the picture.
+        last: bool,
+    },
+
+    // ========== MCP and bound vault verbs (appended at END) ==========
     /// One part of a `tool_constraints_json` too large for one message
     /// (Web -> ProxyMcp), sent before the `McpSessionOpen` that names it
     /// under `__vauban_constraints_parts`. The proxy joins the parts,
@@ -5456,6 +5527,12 @@ pub enum Message {
         ciphertext: String,
     },
 }
+
+/// Largest PNG payload of one [`Message::RdpSnapshotTile`].
+///
+/// Half of [`crate::ipc::MAX_MESSAGE_SIZE`]: the envelope and the other
+/// fields fit many times over in what is left.
+pub const RDP_SNAPSHOT_TILE_MAX_BYTES: usize = 128 * 1024;
 
 /// Largest payload of one [`Message::McpRelayBody`] or [`Message::McpTunnelData`].
 ///
@@ -5925,7 +6002,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 87);
+        assert_eq!(AuditEventType::COUNT, 91);
     }
 
     #[test]
@@ -7694,15 +7771,17 @@ mod tests {
     }
 
     #[test]
-    fn test_db_audit_events_are_appended_last() {
+    fn test_db_audit_events_keep_their_indices() {
+        // Appended last when they were added; later variants follow
+        // them and never move them.
         assert_eq!(serialize(&AuditEventType::DbMandateIssued), vec![84]);
         assert_eq!(serialize(&AuditEventType::DbMandateRevoked), vec![85]);
         assert_eq!(AuditEventType::ALL[85], AuditEventType::DbMandateRevoked);
-        // The MCP contestation event came after the release that added
-        // them, so it follows them.
+        // The MCP contestation event came after the releases that added
+        // these and the live monitoring events, so it follows them all.
         assert_eq!(
             serialize(&AuditEventType::McpContestationClaimChanged),
-            vec![86]
+            vec![90]
         );
         assert_eq!(
             AuditEventType::ALL.last(),

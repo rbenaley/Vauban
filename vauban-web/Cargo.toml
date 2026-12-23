@@ -93,7 +93,9 @@ nix.workspace = true
 
 # Security
 dashmap = "6"       # Concurrent HashMap for in-memory rate limiting
-ammonia = "4"       # HTML sanitization
+# 4.2.7 at least: RUSTSEC-2026-0716. Cargo.lock is not tracked, so the
+# floor is what brings the fix to every build.
+ammonia = "4.2.7"   # HTML sanitization
 regex = "1"         # Regular expressions for input validation
 
 # Configuration
@@ -122,6 +124,13 @@ async_zip = { version = "0.0.17", default-features = false, features = ["tokio"]
 # IACS Inspect Capture decompression for handler SCM_RIGHTS fetch.
 # Packet parse/dissection lives in `vauban-web-evidence` (etherparse).
 flate2 = "1"
+# Server-side VT screen state for live observation: the visible grid is
+# rebuilt from the proxy output stream, never from the owner's browser.
+# Pinned: the snapshot encoder mirrors this exact function set.
+avt = "=0.21.0"
+# Restates avt's width rule, to tell the characters it lays out
+# differently from the bundled xterm.js. Same crate as avt's own.
+unicode-width = "0.2"
 
 [dev-dependencies]
 vauban-mailer.workspace = true

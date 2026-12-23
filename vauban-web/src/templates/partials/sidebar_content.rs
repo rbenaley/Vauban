@@ -130,6 +130,7 @@ mod tests {
             assets_read_all: true,
             groups_manage_members: true,
             sessions_supervise: true,
+            sessions_observe: true,
             sessions_bypass_access_rules: true,
             iacs_request: true,
             iacs_read: true,

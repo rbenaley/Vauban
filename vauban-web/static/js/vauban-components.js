@@ -240,6 +240,1363 @@ function vaubanAuthHeartbeat(intervalMs) {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Live observation
+// ---------------------------------------------------------------------------
+//
+// Two sides share this section:
+//
+//   - the session owner's pages (sshTerminal, rdpViewer) show how many
+//     operators are watching and acknowledge each notice;
+//   - the operator's page (liveSshViewer, liveRdpViewer) shows the session
+//     and sends nothing towards it.
+
+// Owner side. The server sends, on the socket of the terminal or of the
+// desktop, {"type":"observation_notice","generation":N,"observer_count":K}.
+// The page shows the count and answers with the generation it displayed.
+// No answer, no observation: the server never streams to an operator the
+// owner's page did not announce.
+function vaubanObservationNotice() {
+    return {
+        observerCount: 0,
+
+        observationText: function () {
+            if (this.observerCount <= 0) return '';
+            if (this.observerCount === 1) return 'An operator is watching this session';
+            return this.observerCount + ' operators are watching this session';
+        },
+
+        // True when `msg` was a notice (and was handled).
+        handleObservationNotice: function (msg) {
+            if (!msg || msg.type !== 'observation_notice') return false;
+            var generation = msg.generation;
+            var count = msg.observer_count;
+            if (!Number.isSafeInteger(generation) || generation < 0) return true;
+            if (!Number.isSafeInteger(count) || count < 0) return true;
+            var self = this;
+            var ws = this.ws;
+            this.observerCount = count;
+            // Acknowledge once the banner is rendered, on the socket that
+            // carried the notice. Not user activity: the keepalive
+            // heartbeat is not marked.
+            this.$nextTick(function () {
+                if (self.ws === ws && ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'observation_ack', generation: generation }));
+                }
+            });
+            return true;
+        },
+
+        // The socket is gone: operators are suspended until this page is
+        // back and has acknowledged a new notice.
+        clearObservationNotice: function () {
+            this.observerCount = 0;
+        }
+    };
+}
+
+// Operator side: frame kinds of the live observation socket. Every binary
+// frame starts with kind(1) + stream_generation(u32 LE) + seq(u64 LE).
+var VAUBAN_LIVE = {
+    SUBPROTOCOL: 'vauban-live.v1',
+    TICKET_PREFIX: 'vauban-live.ticket.',
+    HEADER_LEN: 13,
+    RDP_VIDEO: 0x01,
+    RDP_AUX: 0x02,
+    RDP_REGION: 0x03,
+    RDP_TILE: 0x04,
+    SSH_SNAPSHOT: 0x10,
+    SSH_OUTPUT: 0x11,
+    SSH_RESIZE: 0x12
+};
+
+// Seconds as HH:MM:SS, like LiveView::elapsed_label on the server.
+function vaubanElapsed(seconds) {
+    var s = Math.max(0, Math.floor(seconds));
+    var pad = function (n) { return String(n).padStart(2, '0'); };
+    return pad(Math.floor(s / 3600)) + ':' + pad(Math.floor((s % 3600) / 60)) + ':' + pad(s % 60);
+}
+
+// Behaviour common to both viewers. `screen` supplies:
+//   setup()            prepare the display; return false to give up
+//   onSync(msg)        a new initial state follows
+//   onFrame(kind, buf) one frame; return false while nothing is visible yet
+//   blank()            remove what is displayed
+//   fit()              adapt the display to the fullscreen state
+//   teardown()         release decoders and listeners
+//
+// The viewer is passive by construction: the only things it ever sends are
+// the handshake and {"type":"stop"}.
+function vaubanLiveViewer(screen) {
+    var viewer = {
+        state: 'connecting',
+        detail: 'Waiting for the session owner\'s page to show the notice...',
+        ended: false,
+        // What is displayed is no longer what the session shows now.
+        behind: false,
+        duration: '',
+        fullscreen: false,
+        canFullscreen: !!document.fullscreenEnabled,
+        sessionId: '',
+        ws: null,
+        _ticket: '',
+        _clock: null,
+        _onFullscreen: null,
+        _refit: null,
+        _generation: null,
+        _lastSeq: null,
+        _hb: null,
+        _activity: null,
+        _stopTimer: null,
+
+        init: function () {
+            var self = this;
+            this.sessionId = this.$el.dataset.session || '';
+            this._ticket = this.$el.dataset.ticket || '';
+            // The ticket works once: it does not stay in the page.
+            this.$el.removeAttribute('data-ticket');
+            // Watching is not activity, but an operator moving the pointer
+            // or typing in this page is: their login session stays alive.
+            this._hb = vaubanAuthHeartbeat(60000);
+            this._hb.start();
+            this._activity = function () { self._hb.mark(); };
+            window.addEventListener('pointermove', this._activity);
+            window.addEventListener('keydown', this._activity);
+            this._startClock(Number(this.$el.dataset.elapsed) || 0);
+            this._onFullscreen = function () {
+                self.fullscreen = !!document.fullscreenElement
+                    && document.fullscreenElement === self.$refs.screen;
+                self.$nextTick(function () { self.fit(); });
+            };
+            this._refit = function () { self.fit(); };
+            document.addEventListener('fullscreenchange', this._onFullscreen);
+            window.addEventListener('resize', this._refit);
+            this.$nextTick(function () {
+                if (self.setup() === false) return;
+                self.connect();
+            });
+        },
+
+        destroy: function () {
+            if (this._hb) this._hb.stop();
+            if (this._stopTimer) clearTimeout(this._stopTimer);
+            if (this._activity) {
+                window.removeEventListener('pointermove', this._activity);
+                window.removeEventListener('keydown', this._activity);
+            }
+            this._stopClock();
+            if (this._onFullscreen) document.removeEventListener('fullscreenchange', this._onFullscreen);
+            if (this._refit) window.removeEventListener('resize', this._refit);
+            if (this.ws) this.ws.close(1000, 'Component destroyed');
+            this.teardown();
+        },
+
+        // Age of the session: what the server said when it rendered the
+        // page, plus the time spent here.
+        _startClock: function (elapsed) {
+            var self = this;
+            var origin = Date.now();
+            var tick = function () {
+                self.duration = vaubanElapsed(elapsed + (Date.now() - origin) / 1000);
+            };
+            tick();
+            this._clock = setInterval(tick, 1000);
+        },
+
+        _stopClock: function () {
+            if (this._clock) { clearInterval(this._clock); this._clock = null; }
+        },
+
+        toggleFullscreen: function () {
+            if (this.fullscreen) {
+                this._leaveFullscreen();
+            } else if (!this.ended && this.$refs.screen) {
+                this.$refs.screen.requestFullscreen().catch(function () { /* refused by the browser */ });
+            }
+        },
+
+        _leaveFullscreen: function () {
+            if (this.fullscreen && document.fullscreenElement) {
+                document.exitFullscreen().catch(function () { /* already left */ });
+            }
+        },
+
+        // The request to disconnect the session was refused or lost. The
+        // view itself goes on.
+        disconnectFailed: function () {
+            if (!this.ended) this.detail = 'The session could not be disconnected.';
+        },
+
+        stateLabel: function () {
+            switch (this.state) {
+                case 'live': return this.behind ? 'Behind the session' : 'LIVE';
+                case 'syncing': return 'Synchronizing';
+                case 'paused': return 'Paused - owner disconnected';
+                case 'ended': return 'Ended';
+                default: return 'Connecting';
+            }
+        },
+
+        stateClass: function () {
+            switch (this.state) {
+                case 'live': return this.behind
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
+                    : 'bg-green-700 text-white';
+                case 'paused': return 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300';
+                case 'ended': return 'bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300';
+                default: return 'bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300';
+            }
+        },
+
+        connect: function () {
+            var self = this;
+            var ticket = this._ticket;
+            this._ticket = '';
+            if (!ticket) {
+                this.finish('This live view request has expired. Start it again.');
+                return;
+            }
+            var protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            var url = protocol + '//' + window.location.host + '/ws/sessions/' + this.sessionId + '/live';
+            var opened = false;
+            // The ticket travels as a subprotocol, never in the URL.
+            var ws = new WebSocket(url, [VAUBAN_LIVE.SUBPROTOCOL, VAUBAN_LIVE.TICKET_PREFIX + ticket]);
+            ws.binaryType = 'arraybuffer';
+            this.ws = ws;
+
+            ws.onopen = function () { opened = true; };
+            ws.onmessage = function (event) {
+                if (typeof event.data === 'string') {
+                    self.onText(event.data);
+                } else {
+                    self.onBinary(event.data);
+                }
+            };
+            ws.onclose = function (event) {
+                // 4401 = the operator's login session expired.
+                if (event && event.code === 4401) {
+                    window.location.href = '/login?reason=session_expired';
+                    return;
+                }
+                if (self.ended) return;
+                self.finish(opened
+                    ? 'The connection to the live view was lost.'
+                    : 'The live view could not be opened. Start it again.');
+            };
+            // Never reconnects: a new view needs a new reason and ticket.
+        },
+
+        onText: function (text) {
+            var msg;
+            try { msg = JSON.parse(text); } catch (e) { return; }
+            if (!msg) return;
+            if (msg.type === 'sync') {
+                if (!Number.isSafeInteger(msg.stream_generation)) {
+                    this.fail('The live stream is malformed.');
+                    return;
+                }
+                this._generation = msg.stream_generation;
+                this._lastSeq = null;
+                this.behind = false;
+                this.state = 'syncing';
+                this.detail = 'Receiving the current screen...';
+                this.onSync(msg);
+            } else if (msg.type === 'paused') {
+                this.state = 'paused';
+                this.detail = 'The session owner is disconnected. The view resumes when they are back.';
+            } else if (msg.type === 'ended') {
+                this.finish(typeof msg.message === 'string' ? msg.message : '');
+            }
+        },
+
+        onBinary: function (data) {
+            if (this.ended || this._generation === null) return;
+            if (data.byteLength < VAUBAN_LIVE.HEADER_LEN) {
+                this.fail('The live stream is malformed.');
+                return;
+            }
+            var dv = new DataView(data);
+            var kind = dv.getUint8(0);
+            var generation = dv.getUint32(1, true);
+            var seq = dv.getUint32(5, true) + dv.getUint32(9, true) * 4294967296;
+            if (generation !== this._generation) {
+                this.fail('The live stream is out of step with its initial state.');
+                return;
+            }
+            // After the first frame that follows an initial state, the
+            // sequence has no hole. The terminal snapshot carries the
+            // current number without taking one.
+            if (kind !== VAUBAN_LIVE.SSH_SNAPSHOT
+                && this._lastSeq !== null && seq !== this._lastSeq + 1) {
+                this.fail('The live stream lost a frame.');
+                return;
+            }
+            this._lastSeq = seq;
+            var visible = this.onFrame(kind, data.slice(VAUBAN_LIVE.HEADER_LEN));
+            if (visible !== false) this.markLive();
+        },
+
+        markLive: function () {
+            if (this.ended || this.state === 'live') return;
+            this.state = 'live';
+            this.detail = '';
+        },
+
+        // The operator stops watching.
+        stop: function () {
+            var self = this;
+            if (this.ended) return;
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                this.ws.send(JSON.stringify({ type: 'stop' }));
+                // The server answers with the end of the view. If it does
+                // not, end it here.
+                this._stopTimer = setTimeout(function () {
+                    self.finish('You stopped the live view.');
+                }, 2000);
+            } else {
+                this.finish('You stopped the live view.');
+            }
+        },
+
+        // Something is wrong with the stream: stop showing it.
+        fail: function (message) {
+            this.finish(message);
+        },
+
+        finish: function (message) {
+            if (this.ended) return;
+            this.ended = true;
+            this.behind = false;
+            this.state = 'ended';
+            this.detail = message || 'The live view has ended.';
+            if (this._stopTimer) { clearTimeout(this._stopTimer); this._stopTimer = null; }
+            if (this.ws && this.ws.readyState <= WebSocket.OPEN) {
+                try { this.ws.close(1000, 'Viewer closed'); } catch (e) { /* ignore */ }
+            }
+            this._stopClock();
+            // The reason is written outside the fullscreen element.
+            this._leaveFullscreen();
+            // An ended view shows nothing of the session any more.
+            this.blank();
+            this.teardown();
+        }
+    };
+    for (var key in screen) {
+        if (Object.prototype.hasOwnProperty.call(screen, key)) viewer[key] = screen[key];
+    }
+    return viewer;
+}
+
+// Output given to the terminal and not drawn yet. The rest waits in the
+// writer, where an end of the view or a new initial state can drop it.
+var VAUBAN_LIVE_WINDOW_BYTES = 64 * 1024;
+// Output waiting to be drawn before the view gives up.
+var VAUBAN_LIVE_BACKLOG_BYTES = 32 * 1024 * 1024;
+// Age of the output being drawn from which the view is no longer live,
+// and age under which it is live again.
+var VAUBAN_LIVE_BEHIND_MS = 3000;
+var VAUBAN_LIVE_CAUGHT_UP_MS = 1500;
+
+// Applies output and steps (reset, resize) to a terminal strictly in the
+// order they were given.
+//
+// xterm.js starts a write on a timer, and a browser makes every timer turn
+// last at least 4 ms, or a second in a hidden tab. Waiting for a write
+// before giving the next one therefore caps the view at some 200 frames a
+// second whatever their size. The terminal is kept supplied instead: a
+// write is given from the callback of a previous one, inside the same turn.
+//
+//   onAge(ms)     age of the output just drawn
+//   onOverflow()  more output is waiting than the view may hold
+function vaubanTerminalWriter(term, onAge, onOverflow) {
+    var queue = [];
+    var head = 0;
+    var waiting = 0;
+    var inFlight = 0;
+
+    function take() {
+        var item = queue[head];
+        queue[head++] = undefined;
+        if (head === queue.length) {
+            queue = [];
+            head = 0;
+        } else if (head >= 1024 && head * 2 >= queue.length) {
+            queue = queue.slice(head);
+            head = 0;
+        }
+        return item;
+    }
+
+    // A hidden tab gets one timer turn a second: everything up to the next
+    // step goes in one write, which the terminal parses in one turn.
+    function takeOutput() {
+        var first = take();
+        if (!document.hidden) return first;
+        var items = [first];
+        var size = first.bytes.length;
+        while (head < queue.length && queue[head].bytes) {
+            var next = take();
+            items.push(next);
+            size += next.bytes.length;
+        }
+        if (items.length === 1) return first;
+        var bytes = new Uint8Array(size);
+        var at = 0;
+        items.forEach(function (item) {
+            bytes.set(item.bytes, at);
+            at += item.bytes.length;
+        });
+        return { bytes: bytes, at: first.at };
+    }
+
+    function give(item) {
+        var size = item.bytes.length;
+        waiting -= size;
+        inFlight += size;
+        term.write(item.bytes, function () {
+            inFlight -= size;
+            onAge(Date.now() - item.at);
+            if (head < queue.length && !queue[head].bytes) {
+                // Not from inside a write of the terminal.
+                Promise.resolve().then(pump);
+            } else {
+                pump();
+            }
+        });
+    }
+
+    function pump() {
+        while (head < queue.length) {
+            if (queue[head].bytes) {
+                if (inFlight >= VAUBAN_LIVE_WINDOW_BYTES) return;
+                give(takeOutput());
+            } else {
+                // What came before is drawn first.
+                if (inFlight > 0) return;
+                try { take().step(term); } catch (e) { /* the next ones still apply */ }
+            }
+        }
+    }
+
+    function drop() {
+        queue = [];
+        head = 0;
+        waiting = 0;
+    }
+
+    return {
+        write: function (bytes) {
+            if (bytes.length === 0) return;
+            if (waiting + bytes.length > VAUBAN_LIVE_BACKLOG_BYTES) {
+                drop();
+                onOverflow();
+                return;
+            }
+            waiting += bytes.length;
+            queue.push({ bytes: bytes, at: Date.now() });
+            pump();
+        },
+        step: function (step) {
+            queue.push({ step: step });
+            pump();
+        },
+        drop: drop
+    };
+}
+
+// Terminal of an observed SSH session. The grid has the size of the
+// owner's terminal; it is never fitted to this page, and keyboard input
+// is disabled.
+function vaubanLiveSshScreen() {
+    // Outside the component: Alpine wraps what a component holds in
+    // proxies, and a terminal that reads its own grid through them draws
+    // many times slower.
+    var terminal = null;
+    var writer = null;
+    // When the operator last moved in the history, or null: the view then
+    // follows the output.
+    var browsing = null;
+    return {
+        _terminal: function () { return terminal; },
+
+        setup: function () {
+            if (typeof Terminal === 'undefined' || !this.$refs.terminal) {
+                this.finish('The terminal viewer could not be loaded.');
+                return false;
+            }
+            terminal = new Terminal({
+                disableStdin: true,
+                cursorBlink: false,
+                cols: 80,
+                rows: 24,
+                scrollback: 1000,
+                fontSize: 14,
+                fontFamily: '"Fira Code", "Monaco", "Menlo", "Ubuntu Mono", monospace',
+                theme: { background: '#1e1e1e', foreground: '#d4d4d4', cursor: '#d4d4d4' },
+                allowProposedApi: true
+            });
+            terminal.open(this.$refs.terminal);
+            var self = this;
+            var browse = function () { browsing = Date.now(); };
+            ['wheel', 'pointerdown', 'touchmove', 'keydown'].forEach(function (name) {
+                self.$refs.terminal.addEventListener(name, browse, { capture: true, passive: true });
+            });
+            writer = vaubanTerminalWriter(terminal, function (age) {
+                self._drawn(age);
+            }, function () {
+                self.fail('This page is too slow to follow the output of this session live.');
+            });
+            return true;
+        },
+
+        // Says when the picture is late, and when it no longer is.
+        _drawn: function (age) {
+            if (this.ended) return;
+            this._follow();
+            if (!this.behind && age > VAUBAN_LIVE_BEHIND_MS) {
+                this.behind = true;
+                // A paused view keeps saying why it is paused.
+                if (this.state === 'live') this.detail = 'The session prints faster than this page can draw. The view is catching up...';
+            } else if (this.behind && age < VAUBAN_LIVE_CAUGHT_UP_MS) {
+                this.behind = false;
+                if (this.state === 'live') this.detail = '';
+            }
+        },
+
+        // Keeps the last line in sight. Under heavy output, xterm.js can
+        // take its own reset for the operator scrolling to the top, and
+        // then stays there. An operator who does scroll is left alone
+        // until back at the last line.
+        _follow: function () {
+            var buffer = terminal.buffer.active;
+            if (buffer.viewportY === buffer.baseY) {
+                if (browsing !== null && Date.now() - browsing > 1000) browsing = null;
+            } else if (browsing === null) {
+                terminal.scrollToBottom();
+            }
+        },
+
+        onSync: function (msg) {
+            var cols = msg.cols;
+            var rows = msg.rows;
+            var self = this;
+            if (!writer) return;
+            browsing = null;
+            // What was queued for the previous initial state is dropped.
+            writer.drop();
+            writer.step(function (term) {
+                term.reset();
+                if (cols > 0 && rows > 0) term.resize(cols, rows);
+                self.fit();
+            });
+        },
+
+        onFrame: function (kind, buf) {
+            if (!writer) return false;
+            if (kind === VAUBAN_LIVE.SSH_SNAPSHOT || kind === VAUBAN_LIVE.SSH_OUTPUT) {
+                writer.write(new Uint8Array(buf));
+                return true;
+            }
+            if (kind === VAUBAN_LIVE.SSH_RESIZE && buf.byteLength >= 4) {
+                var dv = new DataView(buf);
+                var cols = dv.getUint16(0, true);
+                var rows = dv.getUint16(2, true);
+                var self = this;
+                writer.step(function (term) {
+                    if (cols > 0 && rows > 0) term.resize(cols, rows);
+                    self.fit();
+                });
+                return true;
+            }
+            // A kind this viewer does not know: ignored.
+            return true;
+        },
+
+        // Fullscreen enlarges or shrinks the picture of the grid. The grid
+        // itself keeps the size of the owner's terminal.
+        fit: function () {
+            var host = this.$refs.terminal;
+            var box = this.$refs.screen;
+            if (!host) return;
+            host.style.transform = '';
+            if (!this.fullscreen || !box || !terminal || !terminal.element) return;
+            var grid = terminal.element.querySelector('.xterm-screen');
+            if (!grid || !grid.offsetWidth || !grid.offsetHeight) return;
+            var scale = Math.min(box.clientWidth / grid.offsetWidth, box.clientHeight / grid.offsetHeight);
+            var left = (box.clientWidth - grid.offsetWidth * scale) / 2;
+            var top = (box.clientHeight - grid.offsetHeight * scale) / 2;
+            host.style.transformOrigin = '0 0';
+            host.style.transform = 'translate(' + left + 'px, ' + top + 'px) scale(' + scale + ')';
+        },
+
+        blank: function () {
+            if (!terminal || !writer) return;
+            writer.drop();
+            terminal.reset();
+            // What the terminal already held is drawn after this reset:
+            // wipe it as well.
+            writer.step(function (term) { term.reset(); });
+        },
+
+        teardown: function () {
+            // The terminal object stays: Alpine may still reference it.
+        }
+    };
+}
+
+// Desktop of an observed RDP session. Decoding is borrowed from the
+// owner's viewer (same streams, same decoders); nothing else is: no
+// pointer, no keyboard, no capabilities, no resize request.
+function vaubanLiveRdpScreen() {
+    var decoding = vaubanRdpViewer('');
+    var screen = {
+        ctx: null,
+        decoder: null,
+        auxDecoder: null,
+        videoMode: false,
+        avc444: false,
+        _avc444: null,
+        _avc444Pending: {},
+        _avc444Chain: Promise.resolve(),
+        _avc444Failures: 0,
+        _videoFrameCount: 0,
+        desktopWidth: 1280,
+        desktopHeight: 720,
+        // PNG pictures are decoded in parallel and drawn in arrival order.
+        _drawChain: Promise.resolve(),
+        // Snapshot in progress: its tiles, and the regions that arrive
+        // meanwhile, are drawn together when the last tile is there.
+        _batch: null,
+        _batchTimer: null,
+        _epoch: 0,
+
+        _initVideoDecoder: decoding._initVideoDecoder,
+        _initAvc444: decoding._initAvc444,
+        _drawPlain: decoding._drawPlain,
+        _avc444Disable: decoding._avc444Disable,
+        _avc444Pair: decoding._avc444Pair,
+        _handleVideoFrame: decoding._handleVideoFrame,
+        _handleAuxFrame: decoding._handleAuxFrame,
+
+        // The canvas is sized by onSync, not by the frames.
+        _updateCanvasLayout: function () {
+            var canvas = this.$refs.canvas;
+            if (!canvas) return;
+            if (canvas.width !== this.desktopWidth) canvas.width = this.desktopWidth;
+            if (canvas.height !== this.desktopHeight) canvas.height = this.desktopHeight;
+        },
+
+        setup: function () {
+            var canvas = this.$refs.canvas;
+            if (!canvas) {
+                this.finish('The desktop viewer could not be loaded.');
+                return false;
+            }
+            this.ctx = canvas.getContext('2d');
+            return true;
+        },
+
+        _closeDecoders: function () {
+            if (this.decoder) { try { this.decoder.close(); } catch (e) { /* ignore */ } }
+            if (this.auxDecoder) { try { this.auxDecoder.close(); } catch (e) { /* ignore */ } }
+            this.decoder = null;
+            this.auxDecoder = null;
+            this._avc444 = null;
+            var pending = this._avc444Pending;
+            this._avc444Pending = {};
+            for (var ts in pending) {
+                if (pending[ts].main) pending[ts].main.close();
+                if (pending[ts].aux) pending[ts].aux.close();
+            }
+        },
+
+        onSync: function (msg) {
+            this._epoch++;
+            this._dropBatch();
+            this._closeDecoders();
+            this.avc444 = false;
+            this.videoMode = !!msg.video;
+            if (msg.width > 0 && msg.height > 0) {
+                this.desktopWidth = msg.width;
+                this.desktopHeight = msg.height;
+            }
+            var canvas = this.$refs.canvas;
+            if (canvas) {
+                // Setting the size clears the canvas: the new initial
+                // state starts from nothing.
+                canvas.width = this.desktopWidth;
+                canvas.height = this.desktopHeight;
+            }
+            if (this.videoMode) {
+                this._initVideoDecoder();
+                if (!this.decoder) {
+                    this.fail('This browser cannot decode the video of this session (WebCodecs is not available).');
+                    return;
+                }
+                this.avc444 = !!msg.avc444 && !!this._avc444;
+            }
+        },
+
+        onFrame: function (kind, buf) {
+            var bytes = new Uint8Array(buf);
+            if (kind === VAUBAN_LIVE.RDP_VIDEO) {
+                if (this.videoMode && this.decoder) this._handleVideoFrame(buf, bytes);
+                return true;
+            }
+            if (kind === VAUBAN_LIVE.RDP_AUX) {
+                if (this.videoMode && this.decoder) this._handleAuxFrame(buf, bytes);
+                return true;
+            }
+            if (kind === VAUBAN_LIVE.RDP_REGION) {
+                if (bytes.length < 8) return true;
+                var region = this._picture(buf, bytes, 0);
+                if (this._batch) { this._batch.push(region); return false; }
+                this._draw(region);
+                return true;
+            }
+            if (kind === VAUBAN_LIVE.RDP_TILE) {
+                if (bytes.length < 9) return true;
+                var self = this;
+                if (!this._batch) {
+                    this._batch = [];
+                    // A snapshot that never completes must not hold the
+                    // regions back for ever.
+                    this._batchTimer = setTimeout(function () { self._flushBatch(); }, 5000);
+                }
+                this._batch.push(this._picture(buf, bytes, 1));
+                if (bytes[0] !== 0) {
+                    this._flushBatch();
+                    return true;
+                }
+                return false;
+            }
+            return true;
+        },
+
+        // x, y, width, height (u16 LE) then a PNG, from `offset`.
+        _picture: function (buf, bytes, offset) {
+            var dv = new DataView(buf);
+            var blob = new Blob([bytes.subarray(offset + 8)], { type: 'image/png' });
+            var image;
+            if (typeof createImageBitmap === 'function') {
+                image = createImageBitmap(blob);
+            } else {
+                image = new Promise(function (resolve, reject) {
+                    var img = new Image();
+                    var url = URL.createObjectURL(blob);
+                    img.onload = function () { URL.revokeObjectURL(url); resolve(img); };
+                    img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('png')); };
+                    img.src = url;
+                });
+            }
+            // A failed decode is handled when its turn to be drawn comes.
+            image.catch(function () { /* handled in _draw */ });
+            return {
+                x: dv.getUint16(offset, true),
+                y: dv.getUint16(offset + 2, true),
+                image: image,
+                epoch: this._epoch
+            };
+        },
+
+        _draw: function (picture) {
+            var self = this;
+            this._drawChain = this._drawChain.then(function () {
+                return picture.image;
+            }).then(function (image) {
+                if (self.ctx && picture.epoch === self._epoch) {
+                    self.ctx.drawImage(image, picture.x, picture.y);
+                }
+                if (image && typeof image.close === 'function') image.close();
+            }, function () { /* one undecodable picture: skip it */ });
+        },
+
+        _flushBatch: function () {
+            var batch = this._batch;
+            this._dropBatch();
+            if (!batch) return;
+            for (var i = 0; i < batch.length; i++) this._draw(batch[i]);
+            this.markLive();
+        },
+
+        _dropBatch: function () {
+            if (this._batchTimer) { clearTimeout(this._batchTimer); this._batchTimer = null; }
+            this._batch = null;
+        },
+
+        // The stylesheet does it: `.live-screen:fullscreen .live-canvas`.
+        fit: function () {},
+
+        blank: function () {
+            this._epoch++;
+            this._dropBatch();
+            var canvas = this.$refs.canvas;
+            if (canvas && this.ctx) this.ctx.clearRect(0, 0, canvas.width, canvas.height);
+        },
+
+        teardown: function () {
+            this._dropBatch();
+            this._closeDecoders();
+        }
+    };
+    return screen;
+}
+
+// RDP Viewer component (canvas-based remote desktop). A named factory:
+// the live observation viewer borrows its decoding methods.
+function vaubanRdpViewer(sessionId) {
+    var viewer = {
+        sessionId: sessionId,
+        connected: false,
+        error: null,
+        ws: null,
+        ctx: null,
+        decoder: null,
+        videoMode: false,
+        // AVC444: second decoder, renderer, and frames waiting for
+        // their counterpart (keyed by timestamp).
+        avc444: false,
+        auxDecoder: null,
+        _avc444: null,
+        _avc444Pending: {},
+        _avc444Chain: Promise.resolve(),
+        _avc444Failures: 0,
+        desktopWidth: 1280,
+        desktopHeight: 720,
+        _lastMouseSend: 0,
+        _pendingMouseMove: null,
+        _mouseThrottleMs: 33,
+        _hb: null,
+
+        init: function () {
+            var self = this;
+            this._hb = vaubanAuthHeartbeat(60000);
+            this._hb.start();
+            this._fullscreenHandler = function () {
+                self.$nextTick(function () {
+                    if (document.fullscreenElement) {
+                        var w = screen.width;
+                        var h = screen.height;
+                        w = Math.max(200, w - (w % 2));
+                        h = Math.max(200, h - (h % 2));
+                        self.sendInput({ type: 'resize', width: w, height: h });
+                    } else {
+                        self.sendInput({ type: 'resize', width: 1280, height: 720 });
+                    }
+                    self._updateCanvasLayout();
+                    self.$refs.canvas.focus();
+                });
+            };
+            document.addEventListener('fullscreenchange', this._fullscreenHandler);
+            // Stuck-modifier fix: when the browser tab or window loses
+            // focus (Cmd+Tab, Alt+Tab, tab switch), the keyup events for
+            // held modifiers never reach the canvas, so the RDP server
+            // believes Shift/Ctrl/Alt/Meta are held forever. Ask the
+            // proxy to release every pressed key (Guacamole pattern).
+            this._blurHandler = function () { self.releaseKeys(); };
+            this._visibilityHandler = function () {
+                if (document.visibilityState === 'hidden') self.releaseKeys();
+            };
+            window.addEventListener('blur', this._blurHandler);
+            document.addEventListener('visibilitychange', this._visibilityHandler);
+            this.$nextTick(function () { self.connectWs(); });
+        },
+
+        destroy: function () {
+            if (this._hb) this._hb.stop();
+            if (this._fullscreenHandler) document.removeEventListener('fullscreenchange', this._fullscreenHandler);
+            if (this._blurHandler) window.removeEventListener('blur', this._blurHandler);
+            if (this._visibilityHandler) document.removeEventListener('visibilitychange', this._visibilityHandler);
+            if (this._pendingMouseMove) clearTimeout(this._pendingMouseMove);
+            if (this.decoder) { try { this.decoder.close(); } catch (e) { /* ignore */ } }
+            if (this.ws) this.ws.close(1000, 'Component destroyed');
+        },
+
+        _initVideoDecoder: function () {
+            var self = this;
+            if (typeof VideoDecoder === 'undefined') {
+                console.log('[RDP] WebCodecs not available, using PNG fallback');
+                return;
+            }
+            try {
+                this.decoder = new VideoDecoder({
+                    output: function (frame) {
+                        if (self.avc444) {
+                            self._avc444Pair('main', frame);
+                            return;
+                        }
+                        self._drawPlain(frame);
+                    },
+                    error: function (e) {
+                        console.error('[RDP] VideoDecoder error:', e);
+                    }
+                });
+                this.decoder.configure({
+                    codec: 'avc1.42001f',
+                    optimizeForLatency: true
+                });
+                console.log('[RDP] WebCodecs VideoDecoder initialized');
+            } catch (e) {
+                console.warn('[RDP] Failed to init VideoDecoder:', e);
+                this.decoder = null;
+            }
+            this._initAvc444();
+        },
+
+        _drawPlain: function (frame) {
+            if (this.ctx) {
+                this.ctx.drawImage(frame, 0, 0, this.desktopWidth, this.desktopHeight);
+            }
+            frame.close();
+        },
+
+        // AVC444 is offered to the server only when this succeeds.
+        _initAvc444: function () {
+            var self = this;
+            this.auxDecoder = null;
+            this._avc444 = null;
+            if (!this.decoder) return;
+            try {
+                var renderer = vaubanAvc444Renderer();
+                if (!renderer) return;
+                this.auxDecoder = new VideoDecoder({
+                    output: function (frame) {
+                        if (self.avc444) {
+                            self._avc444Pair('aux', frame);
+                            return;
+                        }
+                        frame.close();
+                    },
+                    error: function (e) {
+                        console.error('[RDP] auxiliary VideoDecoder error:', e);
+                        self._avc444Disable();
+                    }
+                });
+                this.auxDecoder.configure({
+                    codec: 'avc1.42001f',
+                    optimizeForLatency: true
+                });
+                this._avc444 = renderer;
+            } catch (e) {
+                console.warn('[RDP] AVC444 not available:', e);
+                this.auxDecoder = null;
+                this._avc444 = null;
+            }
+        },
+
+        // Fall back to the main stream alone (plain 4:2:0).
+        _avc444Disable: function () {
+            if (!this.avc444) return;
+            this.avc444 = false;
+            console.warn('[RDP] AVC444 disabled, showing the main stream only');
+            var pending = this._avc444Pending;
+            this._avc444Pending = {};
+            for (var ts in pending) {
+                if (pending[ts].main) pending[ts].main.close();
+                if (pending[ts].aux) pending[ts].aux.close();
+            }
+        },
+
+        // Store a decoded frame until its counterpart (same timestamp)
+        // is decoded too, then recombine and draw.
+        _avc444Pair: function (kind, frame) {
+            var self = this;
+            var ts = frame.timestamp;
+            var pending = this._avc444Pending;
+            var entry = pending[ts] || (pending[ts] = {});
+            if (entry[kind]) entry[kind].close();
+            entry[kind] = frame;
+
+            if (!entry.main || !entry.aux) {
+                // A counterpart that never comes must not hold the
+                // display back: show stale main frames as they are.
+                var keys = Object.keys(pending);
+                if (keys.length > 6) {
+                    keys.sort(function (a, b) { return a - b; });
+                    var old = pending[keys[0]];
+                    delete pending[keys[0]];
+                    if (old.aux) old.aux.close();
+                    if (old.main) this._drawPlain(old.main);
+                }
+                return;
+            }
+
+            delete pending[ts];
+            for (var k in pending) {
+                if (Number(k) < ts) {
+                    if (pending[k].main) pending[k].main.close();
+                    if (pending[k].aux) pending[k].aux.close();
+                    delete pending[k];
+                }
+            }
+            var main = entry.main;
+            var aux = entry.aux;
+            this._avc444Chain = this._avc444Chain.then(function () {
+                return self._avc444.render(main, aux).then(function (canvas) {
+                    self._avc444Failures = 0;
+                    if (self.ctx) {
+                        self.ctx.drawImage(canvas, 0, 0, self.desktopWidth, self.desktopHeight);
+                    }
+                    main.close();
+                }, function (e) {
+                    console.warn('[RDP] AVC444 render failed:', e);
+                    self._drawPlain(main);
+                    if (++self._avc444Failures >= 3) self._avc444Disable();
+                }).then(function () { aux.close(); });
+            });
+        },
+
+        connectWs: function () {
+            var self = this;
+            var protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            var wsUrl = protocol + '//' + window.location.host + '/ws/rdp/' + this.sessionId;
+
+            this.ws = new WebSocket(wsUrl);
+            this.ws.binaryType = 'arraybuffer';
+
+            this.ws.onopen = function () {
+                self.connected = true;
+                self.error = null;
+                self.ctx = self.$refs.canvas.getContext('2d');
+                self.$refs.canvas.focus();
+
+                // The proxy session survives WebSocket reconnects: purge
+                // any key state left over from a previous socket.
+                self.releaseKeys();
+
+                self._initVideoDecoder();
+                if (self.decoder) {
+                    self.sendInput({
+                        type: 'capabilities',
+                        video_codecs: ['avc1.42001f'],
+                        avc444: !!self._avc444
+                    });
+                    console.log('[RDP] Sent H.264 capabilities');
+                }
+            };
+
+            this._msgCount = 0;
+            this._binaryCount = 0;
+            this._videoFrameCount = 0;
+            this.ws.onmessage = function (event) {
+                self._msgCount++;
+                if (typeof event.data === 'string') {
+                    console.log('[RDP] text msg #' + self._msgCount + ':', event.data.substring(0, 200));
+                    try {
+                        var msg = JSON.parse(event.data);
+                        if (self.handleObservationNotice(msg)) {
+                            return;
+                        }
+                        if (msg.type === 'desktop_size' || msg.type === 'desktop_resize') {
+                            self.desktopWidth = msg.width;
+                            self.desktopHeight = msg.height;
+                            self._updateCanvasLayout();
+                            console.log('[RDP] desktop ' + msg.type + ': ' + msg.width + 'x' + msg.height);
+                        } else if (msg.type === 'mode' && msg.video) {
+                            self.videoMode = true;
+                            self.avc444 = !!msg.avc444 && !!self._avc444;
+                            console.log('[RDP] Server confirmed H.264 video mode' +
+                                (self.avc444 ? ' (AVC444)' : ''));
+                        } else if (msg.error) {
+                            self.error = msg.error;
+                        }
+                    } catch (e) { /* ignore */ }
+                    return;
+                }
+                self._binaryCount++;
+                var buf = new Uint8Array(event.data);
+                if (buf.length < 8) {
+                    console.warn('[RDP] binary too short:', buf.length);
+                    return;
+                }
+
+                // Discriminate: byte 0 == 0x01 => H.264 video frame, otherwise PNG region
+                if (buf[0] === 0x01 && self.decoder && self.videoMode) {
+                    self._handleVideoFrame(event.data, buf);
+                } else if (buf[0] === 0x02 && self.decoder && self.videoMode) {
+                    self._handleAuxFrame(event.data, buf);
+                } else {
+                    self._handlePngRegion(event.data, buf);
+                }
+            };
+
+            this.ws.onclose = function (event) {
+                self.connected = false;
+                self.clearObservationNotice();
+                // 4401 = login session expired mid-session. Bounce to
+                // /login. Admin termination / user disconnect use 1000
+                // and must NOT redirect.
+                if (event && event.code === 4401) {
+                    window.location.href = '/login?reason=session_expired';
+                    return;
+                }
+                // 4403 = access revoked by an administrator (JIT grant
+                // revoked / session cut server-side). The login session
+                // is still valid: surface the reason and go back to the
+                // asset list -- never to /login, never reconnect.
+                if (event && event.code === 4403) {
+                    self.error = 'Access revoked by an administrator';
+                    window.location.href = '/assets?reason=access_revoked';
+                }
+            };
+
+            this.ws.onerror = function () {
+                self.error = 'Connection error';
+                self.connected = false;
+            };
+        },
+
+        _handleVideoFrame: function (arrayBuf, buf) {
+            // Header (10 bytes): type(1) + flags(1) + timestamp_ms(4 LE) + width(2 LE) + height(2 LE)
+            if (buf.length < 10) return;
+            var dv = new DataView(arrayBuf);
+            var flags = buf[1];
+            var isKeyframe = (flags & 0x01) !== 0;
+            var timestampMs = dv.getUint32(2, true);
+            var width = dv.getUint16(6, true);
+            var height = dv.getUint16(8, true);
+            var nalData = buf.slice(10);
+
+            if (width !== this.desktopWidth || height !== this.desktopHeight) {
+                this.desktopWidth = width;
+                this.desktopHeight = height;
+                this._updateCanvasLayout();
+                if (this.decoder) {
+                    this.decoder.configure({
+                        codec: 'avc1.42001f',
+                        codedWidth: width,
+                        codedHeight: height,
+                        optimizeForLatency: true
+                    });
+                }
+                if (this.auxDecoder && this.avc444) {
+                    this.auxDecoder.configure({
+                        codec: 'avc1.42001f',
+                        codedWidth: width,
+                        codedHeight: height,
+                        optimizeForLatency: true
+                    });
+                }
+            }
+
+            this._videoFrameCount++;
+            if (this._videoFrameCount <= 10 || this._videoFrameCount % 60 === 0) {
+                console.log('[RDP] H.264 frame #' + this._videoFrameCount +
+                    ' key=' + isKeyframe + ' ' + width + 'x' + height +
+                    ' ' + nalData.length + 'B ts=' + timestampMs + 'ms');
+            }
+
+            try {
+                var chunk = new EncodedVideoChunk({
+                    type: isKeyframe ? 'key' : 'delta',
+                    timestamp: timestampMs * 1000,
+                    data: nalData
+                });
+                this.decoder.decode(chunk);
+            } catch (e) {
+                console.error('[RDP] decode error:', e);
+            }
+        },
+
+        _handleAuxFrame: function (arrayBuf, buf) {
+            // Header (6 bytes): type(1) + flags(1) + timestamp_ms(4 LE).
+            // Same timestamp as the main frame it completes.
+            if (!this.avc444 || !this.auxDecoder) return;
+            var dv = new DataView(arrayBuf);
+            var isKeyframe = (buf[1] & 0x01) !== 0;
+            var timestampMs = dv.getUint32(2, true);
+            try {
+                this.auxDecoder.decode(new EncodedVideoChunk({
+                    type: isKeyframe ? 'key' : 'delta',
+                    timestamp: timestampMs * 1000,
+                    data: buf.slice(6)
+                }));
+            } catch (e) {
+                console.error('[RDP] auxiliary decode error:', e);
+                this._avc444Disable();
+            }
+        },
+
+        _handlePngRegion: function (arrayBuf, buf) {
+            var dv = new DataView(arrayBuf);
+            var x = dv.getUint16(0, true);
+            var y = dv.getUint16(2, true);
+            var w = dv.getUint16(4, true);
+            var h = dv.getUint16(6, true);
+            var pngSize = buf.length - 8;
+
+            if (this._binaryCount <= 30 || this._binaryCount % 50 === 0) {
+                console.log('[RDP] PNG #' + this._binaryCount +
+                    ' x=' + x + ' y=' + y + ' w=' + w + ' h=' + h +
+                    ' png=' + pngSize + 'B');
+            }
+
+            var self = this;
+            var blob = new Blob([buf.slice(8)], { type: 'image/png' });
+            var img = new Image();
+            var blobUrl = URL.createObjectURL(blob);
+            img.onload = function () {
+                if (self.ctx) {
+                    self.ctx.drawImage(img, x, y);
+                }
+                URL.revokeObjectURL(blobUrl);
+            };
+            img.onerror = function () {
+                console.error('[RDP] PNG decode FAILED #' + self._binaryCount +
+                    ' size=' + pngSize + 'B');
+                URL.revokeObjectURL(blobUrl);
+            };
+            img.src = blobUrl;
+        },
+
+        _updateCanvasLayout: function () {
+            var canvas = this.$refs.canvas;
+            if (!canvas) return;
+            if (document.fullscreenElement) {
+                var vw = window.innerWidth;
+                var vh = window.innerHeight;
+                var dw = this.desktopWidth;
+                var dh = this.desktopHeight;
+                if (dw > 0 && dh > 0) {
+                    var scale = Math.min(vw / dw, vh / dh);
+                    canvas.style.width = Math.floor(dw * scale) + 'px';
+                    canvas.style.height = Math.floor(dh * scale) + 'px';
+                }
+            } else {
+                canvas.style.width = '';
+                canvas.style.height = '';
+            }
+        },
+
+        sendInput: function (input) {
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                this.ws.send(JSON.stringify(input));
+            }
+        },
+
+        onMouseMove: function (e) {
+            var self = this;
+            this._hb.mark();
+            var now = Date.now();
+            var rect = this.$refs.canvas.getBoundingClientRect();
+            var scaleX = this.desktopWidth / rect.width;
+            var scaleY = this.desktopHeight / rect.height;
+            var payload = {
+                type: 'mouse_move',
+                x: Math.round((e.clientX - rect.left) * scaleX),
+                y: Math.round((e.clientY - rect.top) * scaleY)
+            };
+            if (this._pendingMouseMove) clearTimeout(this._pendingMouseMove);
+            if (now - this._lastMouseSend >= this._mouseThrottleMs) {
+                this._lastMouseSend = now;
+                this.sendInput(payload);
+            } else {
+                this._pendingMouseMove = setTimeout(function () {
+                    self._lastMouseSend = Date.now();
+                    self._pendingMouseMove = null;
+                    self.sendInput(payload);
+                }, this._mouseThrottleMs - (now - this._lastMouseSend));
+            }
+        },
+
+        onMouseDown: function (e) {
+            this._hb.mark();
+            var rect = this.$refs.canvas.getBoundingClientRect();
+            var scaleX = this.desktopWidth / rect.width;
+            var scaleY = this.desktopHeight / rect.height;
+            this.sendInput({
+                type: 'mouse_button',
+                button: e.button,
+                pressed: true,
+                x: Math.round((e.clientX - rect.left) * scaleX),
+                y: Math.round((e.clientY - rect.top) * scaleY)
+            });
+        },
+
+        onMouseUp: function (e) {
+            this._hb.mark();
+            var rect = this.$refs.canvas.getBoundingClientRect();
+            var scaleX = this.desktopWidth / rect.width;
+            var scaleY = this.desktopHeight / rect.height;
+            this.sendInput({
+                type: 'mouse_button',
+                button: e.button,
+                pressed: false,
+                x: Math.round((e.clientX - rect.left) * scaleX),
+                y: Math.round((e.clientY - rect.top) * scaleY)
+            });
+        },
+
+        onWheel: function (e) {
+            this._hb.mark();
+            this.sendInput({
+                type: 'mouse_wheel',
+                delta_x: Math.round(e.deltaX),
+                delta_y: Math.round(e.deltaY)
+            });
+        },
+
+        onKeyDown: function (e) {
+            this._hb.mark();
+            this.sendInput({
+                type: 'key',
+                code: e.code,
+                key: e.key,
+                pressed: true,
+                shift: e.shiftKey,
+                ctrl: e.ctrlKey,
+                alt: e.altKey,
+                meta: e.metaKey,
+                // Lock-key states so the proxy can emit an RDP
+                // Synchronize Event when they drift out of sync.
+                caps_lock: e.getModifierState('CapsLock'),
+                num_lock: e.getModifierState('NumLock'),
+                scroll_lock: e.getModifierState('ScrollLock')
+            });
+        },
+
+        // Ask the proxy to release every held key/button. Sent on focus
+        // loss and WS (re)open; deliberately NOT marked as heartbeat
+        // activity (a blur is the user leaving, not interacting).
+        releaseKeys: function () {
+            this.sendInput({ type: 'release_keys' });
+        },
+
+        onKeyUp: function (e) {
+            this._hb.mark();
+            this.sendInput({
+                type: 'key',
+                code: e.code,
+                key: e.key,
+                pressed: false,
+                shift: e.shiftKey,
+                ctrl: e.ctrlKey,
+                alt: e.altKey,
+                meta: e.metaKey
+            });
+        },
+
+        toggleFullscreen: function () {
+            var self = this;
+            if (document.fullscreenElement) {
+                document.exitFullscreen();
+            } else {
+                this.$refs.container.requestFullscreen().then(function () {
+                    self.$nextTick(function () { self.$refs.canvas.focus(); });
+                });
+            }
+        },
+
+        disconnect: function () {
+            if (this.ws) this.ws.close(1000, 'User disconnected');
+            window.location.href = '/assets';
+        }
+    };
+    var notice = vaubanObservationNotice();
+    for (var key in notice) viewer[key] = notice[key];
+    return viewer;
+}
+
 document.addEventListener('alpine:init', function () {
     // Global store for JIT access request modal (issue #34).
     //
@@ -650,7 +2007,12 @@ document.addEventListener('alpine:init', function () {
 
     // SSH Terminal component (requires xterm.js loaded)
     Alpine.data('sshTerminal', function (sessionId) {
+        var notice = vaubanObservationNotice();
         return {
+            observerCount: notice.observerCount,
+            observationText: notice.observationText,
+            handleObservationNotice: notice.handleObservationNotice,
+            clearObservationNotice: notice.clearObservationNotice,
             sessionId: sessionId,
             status: 'disconnected',
             statusText: 'Disconnected',
@@ -773,6 +2135,9 @@ document.addEventListener('alpine:init', function () {
                     } else {
                         try {
                             var msg = JSON.parse(event.data);
+                            if (self.handleObservationNotice(msg)) {
+                                return;
+                            }
                             if (msg.error) {
                                 self.term.write('\r\n\x1b[31mError: ' + msg.error + '\x1b[0m\r\n');
                             }
@@ -784,6 +2149,7 @@ document.addEventListener('alpine:init', function () {
 
                 this.ws.onclose = function (event) {
                     self.setStatus('disconnected', 'Disconnected');
+                    self.clearObservationNotice();
                     self.term.write('\r\n\x1b[31mConnection closed.\x1b[0m\r\n');
 
                     // 4401 = login session expired mid-session (server-side
@@ -853,551 +2219,14 @@ document.addEventListener('alpine:init', function () {
         };
     });
 
-    // RDP Viewer component (canvas-based remote desktop)
-    Alpine.data('rdpViewer', function (sessionId) {
-        return {
-            sessionId: sessionId,
-            connected: false,
-            error: null,
-            ws: null,
-            ctx: null,
-            decoder: null,
-            videoMode: false,
-            // AVC444: second decoder, renderer, and frames waiting for
-            // their counterpart (keyed by timestamp).
-            avc444: false,
-            auxDecoder: null,
-            _avc444: null,
-            _avc444Pending: {},
-            _avc444Chain: Promise.resolve(),
-            _avc444Failures: 0,
-            desktopWidth: 1280,
-            desktopHeight: 720,
-            _lastMouseSend: 0,
-            _pendingMouseMove: null,
-            _mouseThrottleMs: 33,
-            _hb: null,
+    Alpine.data('rdpViewer', vaubanRdpViewer);
 
-            init: function () {
-                var self = this;
-                this._hb = vaubanAuthHeartbeat(60000);
-                this._hb.start();
-                this._fullscreenHandler = function () {
-                    self.$nextTick(function () {
-                        if (document.fullscreenElement) {
-                            var w = screen.width;
-                            var h = screen.height;
-                            w = Math.max(200, w - (w % 2));
-                            h = Math.max(200, h - (h % 2));
-                            self.sendInput({ type: 'resize', width: w, height: h });
-                        } else {
-                            self.sendInput({ type: 'resize', width: 1280, height: 720 });
-                        }
-                        self._updateCanvasLayout();
-                        self.$refs.canvas.focus();
-                    });
-                };
-                document.addEventListener('fullscreenchange', this._fullscreenHandler);
-                // Stuck-modifier fix: when the browser tab or window loses
-                // focus (Cmd+Tab, Alt+Tab, tab switch), the keyup events for
-                // held modifiers never reach the canvas, so the RDP server
-                // believes Shift/Ctrl/Alt/Meta are held forever. Ask the
-                // proxy to release every pressed key (Guacamole pattern).
-                this._blurHandler = function () { self.releaseKeys(); };
-                this._visibilityHandler = function () {
-                    if (document.visibilityState === 'hidden') self.releaseKeys();
-                };
-                window.addEventListener('blur', this._blurHandler);
-                document.addEventListener('visibilitychange', this._visibilityHandler);
-                this.$nextTick(function () { self.connectWs(); });
-            },
-
-            destroy: function () {
-                if (this._hb) this._hb.stop();
-                if (this._fullscreenHandler) document.removeEventListener('fullscreenchange', this._fullscreenHandler);
-                if (this._blurHandler) window.removeEventListener('blur', this._blurHandler);
-                if (this._visibilityHandler) document.removeEventListener('visibilitychange', this._visibilityHandler);
-                if (this._pendingMouseMove) clearTimeout(this._pendingMouseMove);
-                if (this.decoder) { try { this.decoder.close(); } catch (e) { /* ignore */ } }
-                if (this.ws) this.ws.close(1000, 'Component destroyed');
-            },
-
-            _initVideoDecoder: function () {
-                var self = this;
-                if (typeof VideoDecoder === 'undefined') {
-                    console.log('[RDP] WebCodecs not available, using PNG fallback');
-                    return;
-                }
-                try {
-                    this.decoder = new VideoDecoder({
-                        output: function (frame) {
-                            if (self.avc444) {
-                                self._avc444Pair('main', frame);
-                                return;
-                            }
-                            self._drawPlain(frame);
-                        },
-                        error: function (e) {
-                            console.error('[RDP] VideoDecoder error:', e);
-                        }
-                    });
-                    this.decoder.configure({
-                        codec: 'avc1.42001f',
-                        optimizeForLatency: true
-                    });
-                    console.log('[RDP] WebCodecs VideoDecoder initialized');
-                } catch (e) {
-                    console.warn('[RDP] Failed to init VideoDecoder:', e);
-                    this.decoder = null;
-                }
-                this._initAvc444();
-            },
-
-            _drawPlain: function (frame) {
-                if (this.ctx) {
-                    this.ctx.drawImage(frame, 0, 0, this.desktopWidth, this.desktopHeight);
-                }
-                frame.close();
-            },
-
-            // AVC444 is offered to the server only when this succeeds.
-            _initAvc444: function () {
-                var self = this;
-                this.auxDecoder = null;
-                this._avc444 = null;
-                if (!this.decoder) return;
-                try {
-                    var renderer = vaubanAvc444Renderer();
-                    if (!renderer) return;
-                    this.auxDecoder = new VideoDecoder({
-                        output: function (frame) {
-                            if (self.avc444) {
-                                self._avc444Pair('aux', frame);
-                                return;
-                            }
-                            frame.close();
-                        },
-                        error: function (e) {
-                            console.error('[RDP] auxiliary VideoDecoder error:', e);
-                            self._avc444Disable();
-                        }
-                    });
-                    this.auxDecoder.configure({
-                        codec: 'avc1.42001f',
-                        optimizeForLatency: true
-                    });
-                    this._avc444 = renderer;
-                } catch (e) {
-                    console.warn('[RDP] AVC444 not available:', e);
-                    this.auxDecoder = null;
-                    this._avc444 = null;
-                }
-            },
-
-            // Fall back to the main stream alone (plain 4:2:0).
-            _avc444Disable: function () {
-                if (!this.avc444) return;
-                this.avc444 = false;
-                console.warn('[RDP] AVC444 disabled, showing the main stream only');
-                var pending = this._avc444Pending;
-                this._avc444Pending = {};
-                for (var ts in pending) {
-                    if (pending[ts].main) pending[ts].main.close();
-                    if (pending[ts].aux) pending[ts].aux.close();
-                }
-            },
-
-            // Store a decoded frame until its counterpart (same timestamp)
-            // is decoded too, then recombine and draw.
-            _avc444Pair: function (kind, frame) {
-                var self = this;
-                var ts = frame.timestamp;
-                var pending = this._avc444Pending;
-                var entry = pending[ts] || (pending[ts] = {});
-                if (entry[kind]) entry[kind].close();
-                entry[kind] = frame;
-
-                if (!entry.main || !entry.aux) {
-                    // A counterpart that never comes must not hold the
-                    // display back: show stale main frames as they are.
-                    var keys = Object.keys(pending);
-                    if (keys.length > 6) {
-                        keys.sort(function (a, b) { return a - b; });
-                        var old = pending[keys[0]];
-                        delete pending[keys[0]];
-                        if (old.aux) old.aux.close();
-                        if (old.main) this._drawPlain(old.main);
-                    }
-                    return;
-                }
-
-                delete pending[ts];
-                for (var k in pending) {
-                    if (Number(k) < ts) {
-                        if (pending[k].main) pending[k].main.close();
-                        if (pending[k].aux) pending[k].aux.close();
-                        delete pending[k];
-                    }
-                }
-                var main = entry.main;
-                var aux = entry.aux;
-                this._avc444Chain = this._avc444Chain.then(function () {
-                    return self._avc444.render(main, aux).then(function (canvas) {
-                        self._avc444Failures = 0;
-                        if (self.ctx) {
-                            self.ctx.drawImage(canvas, 0, 0, self.desktopWidth, self.desktopHeight);
-                        }
-                        main.close();
-                    }, function (e) {
-                        console.warn('[RDP] AVC444 render failed:', e);
-                        self._drawPlain(main);
-                        if (++self._avc444Failures >= 3) self._avc444Disable();
-                    }).then(function () { aux.close(); });
-                });
-            },
-
-            connectWs: function () {
-                var self = this;
-                var protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                var wsUrl = protocol + '//' + window.location.host + '/ws/rdp/' + this.sessionId;
-
-                this.ws = new WebSocket(wsUrl);
-                this.ws.binaryType = 'arraybuffer';
-
-                this.ws.onopen = function () {
-                    self.connected = true;
-                    self.error = null;
-                    self.ctx = self.$refs.canvas.getContext('2d');
-                    self.$refs.canvas.focus();
-
-                    // The proxy session survives WebSocket reconnects: purge
-                    // any key state left over from a previous socket.
-                    self.releaseKeys();
-
-                    self._initVideoDecoder();
-                    if (self.decoder) {
-                        self.sendInput({
-                            type: 'capabilities',
-                            video_codecs: ['avc1.42001f'],
-                            avc444: !!self._avc444
-                        });
-                        console.log('[RDP] Sent H.264 capabilities');
-                    }
-                };
-
-                this._msgCount = 0;
-                this._binaryCount = 0;
-                this._videoFrameCount = 0;
-                this.ws.onmessage = function (event) {
-                    self._msgCount++;
-                    if (typeof event.data === 'string') {
-                        console.log('[RDP] text msg #' + self._msgCount + ':', event.data.substring(0, 200));
-                        try {
-                            var msg = JSON.parse(event.data);
-                            if (msg.type === 'desktop_size' || msg.type === 'desktop_resize') {
-                                self.desktopWidth = msg.width;
-                                self.desktopHeight = msg.height;
-                                self._updateCanvasLayout();
-                                console.log('[RDP] desktop ' + msg.type + ': ' + msg.width + 'x' + msg.height);
-                            } else if (msg.type === 'mode' && msg.video) {
-                                self.videoMode = true;
-                                self.avc444 = !!msg.avc444 && !!self._avc444;
-                                console.log('[RDP] Server confirmed H.264 video mode' +
-                                    (self.avc444 ? ' (AVC444)' : ''));
-                            } else if (msg.error) {
-                                self.error = msg.error;
-                            }
-                        } catch (e) { /* ignore */ }
-                        return;
-                    }
-                    self._binaryCount++;
-                    var buf = new Uint8Array(event.data);
-                    if (buf.length < 8) {
-                        console.warn('[RDP] binary too short:', buf.length);
-                        return;
-                    }
-
-                    // Discriminate: byte 0 == 0x01 => H.264 video frame, otherwise PNG region
-                    if (buf[0] === 0x01 && self.decoder && self.videoMode) {
-                        self._handleVideoFrame(event.data, buf);
-                    } else if (buf[0] === 0x02 && self.decoder && self.videoMode) {
-                        self._handleAuxFrame(event.data, buf);
-                    } else {
-                        self._handlePngRegion(event.data, buf);
-                    }
-                };
-
-                this.ws.onclose = function (event) {
-                    self.connected = false;
-                    // 4401 = login session expired mid-session. Bounce to
-                    // /login. Admin termination / user disconnect use 1000
-                    // and must NOT redirect.
-                    if (event && event.code === 4401) {
-                        window.location.href = '/login?reason=session_expired';
-                        return;
-                    }
-                    // 4403 = access revoked by an administrator (JIT grant
-                    // revoked / session cut server-side). The login session
-                    // is still valid: surface the reason and go back to the
-                    // asset list -- never to /login, never reconnect.
-                    if (event && event.code === 4403) {
-                        self.error = 'Access revoked by an administrator';
-                        window.location.href = '/assets?reason=access_revoked';
-                    }
-                };
-
-                this.ws.onerror = function () {
-                    self.error = 'Connection error';
-                    self.connected = false;
-                };
-            },
-
-            _handleVideoFrame: function (arrayBuf, buf) {
-                // Header (10 bytes): type(1) + flags(1) + timestamp_ms(4 LE) + width(2 LE) + height(2 LE)
-                if (buf.length < 10) return;
-                var dv = new DataView(arrayBuf);
-                var flags = buf[1];
-                var isKeyframe = (flags & 0x01) !== 0;
-                var timestampMs = dv.getUint32(2, true);
-                var width = dv.getUint16(6, true);
-                var height = dv.getUint16(8, true);
-                var nalData = buf.slice(10);
-
-                if (width !== this.desktopWidth || height !== this.desktopHeight) {
-                    this.desktopWidth = width;
-                    this.desktopHeight = height;
-                    this._updateCanvasLayout();
-                    if (this.decoder) {
-                        this.decoder.configure({
-                            codec: 'avc1.42001f',
-                            codedWidth: width,
-                            codedHeight: height,
-                            optimizeForLatency: true
-                        });
-                    }
-                    if (this.auxDecoder && this.avc444) {
-                        this.auxDecoder.configure({
-                            codec: 'avc1.42001f',
-                            codedWidth: width,
-                            codedHeight: height,
-                            optimizeForLatency: true
-                        });
-                    }
-                }
-
-                this._videoFrameCount++;
-                if (this._videoFrameCount <= 10 || this._videoFrameCount % 60 === 0) {
-                    console.log('[RDP] H.264 frame #' + this._videoFrameCount +
-                        ' key=' + isKeyframe + ' ' + width + 'x' + height +
-                        ' ' + nalData.length + 'B ts=' + timestampMs + 'ms');
-                }
-
-                try {
-                    var chunk = new EncodedVideoChunk({
-                        type: isKeyframe ? 'key' : 'delta',
-                        timestamp: timestampMs * 1000,
-                        data: nalData
-                    });
-                    this.decoder.decode(chunk);
-                } catch (e) {
-                    console.error('[RDP] decode error:', e);
-                }
-            },
-
-            _handleAuxFrame: function (arrayBuf, buf) {
-                // Header (6 bytes): type(1) + flags(1) + timestamp_ms(4 LE).
-                // Same timestamp as the main frame it completes.
-                if (!this.avc444 || !this.auxDecoder) return;
-                var dv = new DataView(arrayBuf);
-                var isKeyframe = (buf[1] & 0x01) !== 0;
-                var timestampMs = dv.getUint32(2, true);
-                try {
-                    this.auxDecoder.decode(new EncodedVideoChunk({
-                        type: isKeyframe ? 'key' : 'delta',
-                        timestamp: timestampMs * 1000,
-                        data: buf.slice(6)
-                    }));
-                } catch (e) {
-                    console.error('[RDP] auxiliary decode error:', e);
-                    this._avc444Disable();
-                }
-            },
-
-            _handlePngRegion: function (arrayBuf, buf) {
-                var dv = new DataView(arrayBuf);
-                var x = dv.getUint16(0, true);
-                var y = dv.getUint16(2, true);
-                var w = dv.getUint16(4, true);
-                var h = dv.getUint16(6, true);
-                var pngSize = buf.length - 8;
-
-                if (this._binaryCount <= 30 || this._binaryCount % 50 === 0) {
-                    console.log('[RDP] PNG #' + this._binaryCount +
-                        ' x=' + x + ' y=' + y + ' w=' + w + ' h=' + h +
-                        ' png=' + pngSize + 'B');
-                }
-
-                var self = this;
-                var blob = new Blob([buf.slice(8)], { type: 'image/png' });
-                var img = new Image();
-                var blobUrl = URL.createObjectURL(blob);
-                img.onload = function () {
-                    if (self.ctx) {
-                        self.ctx.drawImage(img, x, y);
-                    }
-                    URL.revokeObjectURL(blobUrl);
-                };
-                img.onerror = function () {
-                    console.error('[RDP] PNG decode FAILED #' + self._binaryCount +
-                        ' size=' + pngSize + 'B');
-                    URL.revokeObjectURL(blobUrl);
-                };
-                img.src = blobUrl;
-            },
-
-            _updateCanvasLayout: function () {
-                var canvas = this.$refs.canvas;
-                if (!canvas) return;
-                if (document.fullscreenElement) {
-                    var vw = window.innerWidth;
-                    var vh = window.innerHeight;
-                    var dw = this.desktopWidth;
-                    var dh = this.desktopHeight;
-                    if (dw > 0 && dh > 0) {
-                        var scale = Math.min(vw / dw, vh / dh);
-                        canvas.style.width = Math.floor(dw * scale) + 'px';
-                        canvas.style.height = Math.floor(dh * scale) + 'px';
-                    }
-                } else {
-                    canvas.style.width = '';
-                    canvas.style.height = '';
-                }
-            },
-
-            sendInput: function (input) {
-                if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-                    this.ws.send(JSON.stringify(input));
-                }
-            },
-
-            onMouseMove: function (e) {
-                var self = this;
-                this._hb.mark();
-                var now = Date.now();
-                var rect = this.$refs.canvas.getBoundingClientRect();
-                var scaleX = this.desktopWidth / rect.width;
-                var scaleY = this.desktopHeight / rect.height;
-                var payload = {
-                    type: 'mouse_move',
-                    x: Math.round((e.clientX - rect.left) * scaleX),
-                    y: Math.round((e.clientY - rect.top) * scaleY)
-                };
-                if (this._pendingMouseMove) clearTimeout(this._pendingMouseMove);
-                if (now - this._lastMouseSend >= this._mouseThrottleMs) {
-                    this._lastMouseSend = now;
-                    this.sendInput(payload);
-                } else {
-                    this._pendingMouseMove = setTimeout(function () {
-                        self._lastMouseSend = Date.now();
-                        self._pendingMouseMove = null;
-                        self.sendInput(payload);
-                    }, this._mouseThrottleMs - (now - this._lastMouseSend));
-                }
-            },
-
-            onMouseDown: function (e) {
-                this._hb.mark();
-                var rect = this.$refs.canvas.getBoundingClientRect();
-                var scaleX = this.desktopWidth / rect.width;
-                var scaleY = this.desktopHeight / rect.height;
-                this.sendInput({
-                    type: 'mouse_button',
-                    button: e.button,
-                    pressed: true,
-                    x: Math.round((e.clientX - rect.left) * scaleX),
-                    y: Math.round((e.clientY - rect.top) * scaleY)
-                });
-            },
-
-            onMouseUp: function (e) {
-                this._hb.mark();
-                var rect = this.$refs.canvas.getBoundingClientRect();
-                var scaleX = this.desktopWidth / rect.width;
-                var scaleY = this.desktopHeight / rect.height;
-                this.sendInput({
-                    type: 'mouse_button',
-                    button: e.button,
-                    pressed: false,
-                    x: Math.round((e.clientX - rect.left) * scaleX),
-                    y: Math.round((e.clientY - rect.top) * scaleY)
-                });
-            },
-
-            onWheel: function (e) {
-                this._hb.mark();
-                this.sendInput({
-                    type: 'mouse_wheel',
-                    delta_x: Math.round(e.deltaX),
-                    delta_y: Math.round(e.deltaY)
-                });
-            },
-
-            onKeyDown: function (e) {
-                this._hb.mark();
-                this.sendInput({
-                    type: 'key',
-                    code: e.code,
-                    key: e.key,
-                    pressed: true,
-                    shift: e.shiftKey,
-                    ctrl: e.ctrlKey,
-                    alt: e.altKey,
-                    meta: e.metaKey,
-                    // Lock-key states so the proxy can emit an RDP
-                    // Synchronize Event when they drift out of sync.
-                    caps_lock: e.getModifierState('CapsLock'),
-                    num_lock: e.getModifierState('NumLock'),
-                    scroll_lock: e.getModifierState('ScrollLock')
-                });
-            },
-
-            // Ask the proxy to release every held key/button. Sent on focus
-            // loss and WS (re)open; deliberately NOT marked as heartbeat
-            // activity (a blur is the user leaving, not interacting).
-            releaseKeys: function () {
-                this.sendInput({ type: 'release_keys' });
-            },
-
-            onKeyUp: function (e) {
-                this._hb.mark();
-                this.sendInput({
-                    type: 'key',
-                    code: e.code,
-                    key: e.key,
-                    pressed: false,
-                    shift: e.shiftKey,
-                    ctrl: e.ctrlKey,
-                    alt: e.altKey,
-                    meta: e.metaKey
-                });
-            },
-
-            toggleFullscreen: function () {
-                var self = this;
-                if (document.fullscreenElement) {
-                    document.exitFullscreen();
-                } else {
-                    this.$refs.container.requestFullscreen().then(function () {
-                        self.$nextTick(function () { self.$refs.canvas.focus(); });
-                    });
-                }
-            },
-
-            disconnect: function () {
-                if (this.ws) this.ws.close(1000, 'User disconnected');
-                window.location.href = '/assets';
-            }
-        };
+    // Live observation viewers (operator side, read-only).
+    Alpine.data('liveSshViewer', function () {
+        return vaubanLiveViewer(vaubanLiveSshScreen());
+    });
+    Alpine.data('liveRdpViewer', function () {
+        return vaubanLiveViewer(vaubanLiveRdpScreen());
     });
 });
 

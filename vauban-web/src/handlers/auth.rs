@@ -474,7 +474,10 @@ pub async fn login(
         )
         .await
         {
-            Ok(()) => true,
+            Ok(replaced) => {
+                end_replaced_views(&state, &replaced);
+                true
+            }
             Err(e) => {
                 tracing::warn!("Failed to create auth session: {}", e);
                 false
@@ -716,7 +719,10 @@ pub async fn login(
     )
     .await
     {
-        Ok(()) => true,
+        Ok(replaced) => {
+            end_replaced_views(&state, &replaced);
+            true
+        }
         Err(e) => {
             tracing::warn!("Failed to create auth session: {}", e);
             false
@@ -1088,24 +1094,25 @@ async fn purge_sessions_for_device(
     user_id_val: i32,
     device: &str,
     client_ip: ipnetwork::IpNetwork,
-) -> Result<usize, diesel::result::Error> {
-    let deleted = diesel::delete(
+) -> Result<Vec<::uuid::Uuid>, diesel::result::Error> {
+    let purged: Vec<::uuid::Uuid> = diesel::delete(
         auth_sessions::table
             .filter(auth_sessions::user_id.eq(user_id_val))
             .filter(auth_sessions::device_info.eq(device))
             .filter(auth_sessions::ip_address.eq(client_ip)),
     )
-    .execute(conn)
+    .returning(auth_sessions::uuid)
+    .get_results(conn)
     .await?;
-    if deleted > 0 {
+    if !purged.is_empty() {
         tracing::info!(
             user_id = user_id_val,
-            deleted,
+            deleted = purged.len(),
             device = %device,
             "Purged superseded login sessions for device on new login"
         );
     }
-    Ok(deleted)
+    Ok(purged)
 }
 
 /// Issue #8: insert a new `auth_sessions` row while enforcing the
@@ -1117,13 +1124,15 @@ async fn purge_sessions_for_device(
 /// purge and the INSERT, the UNIQUE index trips a `UniqueViolation`;
 /// we retry once after re-purging, which converges because the second
 /// purge picks up the row inserted by the other pod.
+///
+/// Returns the login sessions the new one replaced.
 async fn insert_session_with_purge(
     conn: &mut diesel_async::AsyncPgConnection,
     user_id_val: i32,
     device_info_str: String,
     client_ip: ipnetwork::IpNetwork,
     new_session: NewAuthSession,
-) -> Result<(), diesel::result::Error> {
+) -> Result<Vec<::uuid::Uuid>, diesel::result::Error> {
     use diesel::result::{DatabaseErrorKind, Error as DieselError};
     use diesel_async::AsyncConnection;
 
@@ -1145,20 +1154,25 @@ async fn insert_session_with_purge(
                     .execute(conn)
                     .await?;
 
-                    purge_sessions_for_device(conn, user_id_val, &device_info_attempt, client_ip)
-                        .await?;
+                    let replaced = purge_sessions_for_device(
+                        conn,
+                        user_id_val,
+                        &device_info_attempt,
+                        client_ip,
+                    )
+                    .await?;
 
                     diesel::insert_into(auth_sessions::table)
                         .values(&new_session_attempt)
                         .execute(conn)
                         .await?;
-                    Ok(())
+                    Ok(replaced)
                 })
             })
             .await;
 
         match result {
-            Ok(()) => return Ok(()),
+            Ok(replaced) => return Ok(replaced),
             Err(DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, _))
                 if attempt == 0 =>
             {
@@ -1174,6 +1188,17 @@ async fn insert_session_with_purge(
     // Unreachable: the loop either returns Ok, returns Err, or continues
     // exactly once before exiting on the second attempt.
     unreachable!("insert_session_with_purge retry loop exited without returning")
+}
+
+/// Live views opened from login sessions a new login replaced end now,
+/// as they do at logout.
+fn end_replaced_views(state: &AppState, replaced: &[::uuid::Uuid]) {
+    for login_session in replaced {
+        state.live_observation.end_auth_session(
+            *login_session,
+            crate::services::live_observation::EndCause::AuthExpired,
+        );
+    }
 }
 
 /// Determine progressive lockout duration based on failed attempts.
@@ -1214,6 +1239,12 @@ pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> Response {
                 .await
                 .ok();
 
+            let login_session = auth_sessions::table
+                .filter(auth_sessions::token_hash.eq(&token_hash))
+                .select(auth_sessions::uuid)
+                .first::<::uuid::Uuid>(&mut conn)
+                .await;
+
             // Delete session by token hash
             let deleted = diesel::delete(
                 auth_sessions::table.filter(auth_sessions::token_hash.eq(&token_hash)),
@@ -1221,6 +1252,17 @@ pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> Response {
             .execute(&mut conn)
             .await
             .unwrap_or(0);
+
+            // Live views opened from this login session end with it, now
+            // rather than at their next re-validation. After the delete:
+            // a view being opened either is found here or finds the
+            // login gone.
+            if let Ok(login_session) = login_session {
+                state.live_observation.end_auth_session(
+                    login_session,
+                    crate::services::live_observation::EndCause::AuthExpired,
+                );
+            }
 
             // Broadcast session update to other connected clients
             if deleted > 0

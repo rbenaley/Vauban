@@ -145,6 +145,22 @@ pub async fn revoke_auth_sessions(
         }
     }
 
+    // Live views opened from the revoked login sessions are cut now,
+    // not at their next re-validation.
+    if let Ok(operator) = Uuid::parse_str(user_uuid) {
+        use crate::services::live_observation::EndCause;
+        match keep {
+            None => state
+                .live_observation
+                .end_operator(operator, EndCause::AuthExpired),
+            Some(kept) => {
+                state
+                    .live_observation
+                    .end_operator_except(operator, kept, EndCause::AuthExpired)
+            }
+        }
+    }
+
     tracing::info!(
         user_id = user_id,
         user_uuid = %user_uuid,

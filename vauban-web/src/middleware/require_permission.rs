@@ -80,6 +80,20 @@ async fn require_flag(
     }
 }
 
+/// Reject requests that do not hold both `admin:view` and
+/// `sessions:observe`. Mounted on the live-view pages
+/// (`/sessions/{uuid}/live`, `/sessions/{uuid}/live/start`); the
+/// WebSocket has its own guard, `ws_live_observe_guard`.
+pub async fn require_sessions_observe(request: Request, next: Next) -> Response {
+    require_flag(
+        request,
+        next,
+        |p| p.admin_view && p.sessions_observe,
+        "sessions:observe",
+    )
+    .await
+}
+
 /// Reject requests whose `PermissionContext.users_read` is `false`.
 /// Mounted on the `/accounts/users` nest.
 pub async fn require_users_read(request: Request, next: Next) -> Response {
@@ -235,6 +249,7 @@ mod tests {
                 sessions_read: true,
                 sessions_write: true,
                 sessions_supervise: true,
+                sessions_observe: true,
                 sessions_bypass_access_rules: true,
                 admin_view: true,
                 profile_read: true,
