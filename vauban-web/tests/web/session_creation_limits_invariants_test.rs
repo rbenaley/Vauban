@@ -58,7 +58,7 @@ fn mcp_hop1_enforces_limits_before_insert() {
         panic!("open_mcp_session: must call enforce_session_creation (VAU-012, INV-12-1)")
     });
     let insert = body
-        .find("diesel::insert_into(crate::schema::proxy_sessions::table)")
+        .find("insert_opening_visit(&mut conn")
         .expect("open_mcp_session INSERT");
     assert!(
         enforce < insert,
@@ -82,7 +82,7 @@ fn mcp_connect_enforces_limits_before_insert() {
         panic!("connect_mcp: must call enforce_session_creation (VAU-012, INV-12-1)")
     });
     let insert = body
-        .find("diesel::insert_into(crate::schema::proxy_sessions::table)")
+        .find("insert_opening_visit(&mut conn")
         .expect("connect_mcp INSERT");
     assert!(
         enforce < insert,
