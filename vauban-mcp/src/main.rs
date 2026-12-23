@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vauban_mcp::cli::{self, Cli};
 use vauban_mcp::session::{self, known_hosts_path};
-use vauban_mcp::{hop, relay, tofu, trust};
+use vauban_mcp::{tofu, trust, visit};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -42,8 +42,21 @@ async fn run() -> Result<(), String> {
     };
     let tls = trust::client_config(&extra)?;
     let http = trust::http_client(&tls)?;
-    let hop = hop::open_session(&http, &cli.url, &key, &cli.asset, &cli.justification).await?;
-    let hosts = known_hosts_path();
+    let door = session::Bastion {
+        http,
+        tls,
+        url: cli.url,
+        origin: cli_origin,
+        key,
+        asset: cli.asset,
+        justification: cli.justification,
+        direct: cli.transport == "direct",
+        hosts: known_hosts_path(),
+    };
+    // The visit opens on the first message, and its refusal is the answer
+    // to that message: a client shows it, where it hides this process's
+    // stderr.
+    let mut shim = visit::Shim::default();
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
     let mut stdout = tokio::io::stdout();
@@ -52,16 +65,7 @@ async fn run() -> Result<(), String> {
             continue;
         }
         let body = vauban_mcp::parse_line(&line).map_err(|e| format!("stdio: {e}"))?;
-        let raw = body.to_string();
-        let response = if cli.transport == "direct" {
-            relay::relay(&body, false, || session::post_direct(&http, &hop, &raw)).await
-        } else {
-            relay::relay(&body, true, || {
-                session::post_tunnel(&hop, &cli_origin, &raw, &hosts, &tls)
-            })
-            .await
-        }?;
-        let Some(frame) = vauban_mcp::stdout_frame(&body, &response) else {
+        let Some(frame) = shim.handle(&door, &body).await else {
             continue;
         };
         stdout

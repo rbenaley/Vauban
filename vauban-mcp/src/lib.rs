@@ -15,6 +15,7 @@ pub mod relay;
 pub mod session;
 pub mod tofu;
 pub mod trust;
+pub mod visit;
 
 /// `e` and its sources, so a TLS refusal is not hidden behind
 /// "error sending request".

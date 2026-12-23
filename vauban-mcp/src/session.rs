@@ -1,8 +1,8 @@
 //! One visit: hop 1, then either direct HTTPS posts or one inner tunnel.
 
-use crate::hop::{self, Hop1};
+use crate::hop::{self, Hop1, OpenRefused};
 use crate::inner::{mcp_post, mcp_post_pinned};
-use crate::relay::PostError;
+use crate::relay::{self, PostError};
 use crate::tofu::{self, TofuDecision};
 use futures_util::{Sink, Stream};
 use secrecy::ExposeSecret;
@@ -258,6 +258,46 @@ pub async fn post_tunnel(
     .await
 }
 
+/// The bastion of the command line, and how to reach it.
+pub struct Bastion {
+    pub http: reqwest::Client,
+    pub tls: std::sync::Arc<rustls::ClientConfig>,
+    pub url: String,
+    /// [`tofu::origin_key`] of `url`.
+    pub origin: String,
+    pub key: secrecy::SecretString,
+    pub asset: String,
+    pub justification: String,
+    /// `--transport direct`; else the tunnel.
+    pub direct: bool,
+    pub hosts: PathBuf,
+}
+
+impl crate::visit::Door for Bastion {
+    async fn open(&self) -> Result<Hop1, OpenRefused> {
+        hop::open_session(
+            &self.http,
+            &self.url,
+            &self.key,
+            &self.asset,
+            &self.justification,
+        )
+        .await
+    }
+
+    async fn post(&self, hop: &Hop1, request: &serde_json::Value) -> Result<String, String> {
+        let raw = request.to_string();
+        if self.direct {
+            relay::relay(request, false, || post_direct(&self.http, hop, &raw)).await
+        } else {
+            relay::relay(request, true, || {
+                post_tunnel(hop, &self.origin, &raw, &self.hosts, &self.tls)
+            })
+            .await
+        }
+    }
+}
+
 /// Used by tests that already hold a byte stream (no WebSocket).
 pub async fn post_on_stream<S>(stream: S, bearer: &str, body: &str) -> Result<String, PostError>
 where
@@ -430,6 +470,7 @@ mod tests {
             bearer: secrecy::SecretString::from("vbw_x".to_string()),
             transport: "tunnel".into(),
             tunnel_spki: Some("SHA256:evil".into()),
+            lasts: None,
         };
         let tls = crate::trust::client_config(&[]).expect("tls");
         let err = post_tunnel(&hop, "b.example:443", "{}", &path, &tls)
