@@ -27,9 +27,12 @@ base64 = "0.22"
 secrecy = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["process"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 proptest = "1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

@@ -3,6 +3,69 @@
 use crate::tofu::origin_key;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
+use std::time::Duration;
+
+/// Longest reason of a refusal shown to the client, in characters.
+const MAX_REASON_CHARS: usize = 300;
+
+/// Why hop 1 gave no visit: what Vauban answered, or how the connection
+/// failed (no `status`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenRefused {
+    pub status: Option<u16>,
+    pub reason: String,
+}
+
+impl std::fmt::Display for OpenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            Some(status) => write!(
+                f,
+                "Vauban did not open the visit (HTTP {status}): {}",
+                self.reason
+            ),
+            None => write!(f, "Vauban did not open the visit: {}", self.reason),
+        }
+    }
+}
+
+impl From<String> for OpenRefused {
+    fn from(reason: String) -> Self {
+        Self {
+            status: None,
+            reason,
+        }
+    }
+}
+
+/// The sentence of a refused hop 1: `error` of Vauban's answer, on one
+/// line. An answer that is not Vauban's (a proxy's page) is not shown.
+fn refusal(status: u16, body: &str) -> OpenRefused {
+    let said = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+        .map(|s| {
+            s.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(MAX_REASON_CHARS)
+                .collect::<String>()
+        })
+        .filter(|s| !s.trim().is_empty());
+    OpenRefused {
+        status: Some(status),
+        reason: said.unwrap_or_else(|| "no reason given".to_string()),
+    }
+}
+
+/// How long a visit lasts: `expires_at` of hop 1 less the bastion's own
+/// clock (its `Date` header), so a wrong local clock changes nothing.
+/// `None` when the answer does not say, or says a time already past.
+fn lasts(body: &str, date: Option<&str>) -> Option<Duration> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let ends = chrono::DateTime::parse_from_rfc3339(v.get("expires_at")?.as_str()?).ok()?;
+    let now = chrono::DateTime::parse_from_rfc2822(date?).ok()?;
+    (ends - now).to_std().ok().filter(|d| !d.is_zero())
+}
 
 #[derive(Debug)]
 pub struct Hop1 {
@@ -10,6 +73,8 @@ pub struct Hop1 {
     pub bearer: SecretString,
     pub transport: String,
     pub tunnel_spki: Option<String>,
+    /// From the answer to the end of the visit; `None` when not known.
+    pub lasts: Option<Duration>,
 }
 
 /// `expected_origin` is [`origin_key`] of `--url`. A hop-2 `url` on any
@@ -47,6 +112,7 @@ pub fn parse_hop1(body: &str, expected_origin: &str) -> Result<Hop1, String> {
         bearer: SecretString::from(bearer),
         transport,
         tunnel_spki,
+        lasts: None,
     })
 }
 
@@ -64,7 +130,7 @@ pub async fn open_session(
     api_key: &SecretString,
     asset: &str,
     justification: &str,
-) -> Result<Hop1, String> {
+) -> Result<Hop1, OpenRefused> {
     let expected_origin = origin_key(bastion)?;
     let base = bastion.trim_end_matches('/');
     let response = client
@@ -81,19 +147,76 @@ pub async fn open_session(
         .await
         .map_err(|e| format!("hop 1: {}", crate::error_chain(&e)))?;
     let status = response.status();
+    let date = response
+        .headers()
+        .get("date")
+        .and_then(|d| d.to_str().ok())
+        .map(str::to_string);
     let text = response
         .text()
         .await
         .map_err(|e| format!("hop 1 body: {e}"))?;
     if !status.is_success() {
-        return Err(format!("hop 1 status {status}"));
+        return Err(refusal(status.as_u16(), &text));
     }
-    parse_hop1(&text, &expected_origin)
+    let mut hop = parse_hop1(&text, &expected_origin)?;
+    hop.lasts = lasts(&text, date.as_deref());
+    Ok(hop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn a_refusal_says_what_vauban_said() {
+        let said = refusal(
+            403,
+            r#"{"error":"No access rule grants you access to this asset","status":403}"#,
+        );
+        assert_eq!(
+            said.to_string(),
+            "Vauban did not open the visit (HTTP 403): No access rule grants you access to this asset"
+        );
+        for other in ["<html>Bad Gateway</html>", "", "{}", r#"{"error":" "}"#] {
+            assert_eq!(
+                refusal(502, other).to_string(),
+                "Vauban did not open the visit (HTTP 502): no reason given",
+                "{other}"
+            );
+        }
+        assert_eq!(
+            OpenRefused::from("hop 1: refused".to_string()).to_string(),
+            "Vauban did not open the visit: hop 1: refused"
+        );
+    }
+
+    #[test]
+    fn a_visit_lasts_by_the_bastions_clock() {
+        let body = r#"{"expires_at":"2026-12-23T20:00:00Z"}"#;
+        let at = |date| lasts(body, Some(date));
+        assert_eq!(
+            at("Wed, 23 Dec 2026 19:00:00 GMT"),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(at("Wed, 23 Dec 2026 20:00:00 GMT"), None, "already over");
+        assert_eq!(at("Wed, 23 Dec 2026 21:00:00 GMT"), None, "in the past");
+        assert_eq!(at("yesterday"), None);
+        assert_eq!(lasts(body, None), None);
+        assert_eq!(lasts("{}", Some("Wed, 23 Dec 2026 19:00:00 GMT")), None);
+    }
+
+    proptest! {
+        /// Whatever the answer holds, the reason is one bounded line.
+        #[test]
+        fn a_reason_is_one_bounded_line(said in any::<String>(), raw in any::<bool>()) {
+            let body = if raw { said } else { serde_json::json!({"error": said}).to_string() };
+            let text = refusal(500, &body).reason;
+            prop_assert!(!text.is_empty() && !text.chars().any(char::is_control));
+            prop_assert!(text.chars().count() <= MAX_REASON_CHARS);
+        }
+    }
 
     #[test]
     fn hop1_parses_url_bearer_and_pin() {

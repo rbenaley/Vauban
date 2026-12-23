@@ -110,7 +110,7 @@ async fn attack_fake_bastion_host_substitution_is_refused_and_pin_kept() {
     let err = hop::open_session(&http, &bastion.url, &key, "asset", "justification ok")
         .await
         .expect_err("a hop-2 url on another host must be refused");
-    assert!(err.contains("not on --url origin"), "{err}");
+    assert!(err.reason.contains("not on --url origin"), "{err}");
     assert_eq!(std::fs::read_to_string(&hosts).unwrap(), before);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -154,7 +154,7 @@ async fn attack_plain_http_cli_url_is_refused_before_any_request() {
     )
     .await
     .expect_err("http:// must be refused");
-    assert!(err.contains("refused"), "{err}");
+    assert!(err.reason.contains("refused"), "{err}");
 }
 
 fn legacy_store(name: &str, line: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -269,6 +269,7 @@ fn hop_to(url: &str) -> hop::Hop1 {
         bearer: SecretString::from("vbw_test".to_string()),
         transport: "direct".into(),
         tunnel_spki: None,
+        lasts: None,
     }
 }
 

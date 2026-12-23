@@ -1,0 +1,435 @@
+//! The visit the shim speaks through: opened when the client first needs
+//! it, opened again once it has expired, and never again after Vauban
+//! ended it.
+//!
+//! A visit has an end time (1 hour by default). Past it the shim opens
+//! another one through the same door: hop 1 checks the key, the rule and
+//! the approval again, and writes the same justification. A visit that
+//! was cut before its time (a supervisor, a changed rule, a sanction) is
+//! a decision: the shim relays the refusal and stays closed until a
+//! person starts it again.
+
+use crate::hop::{Hop1, OpenRefused};
+use serde_json::{Value, json};
+use std::future::Future;
+use std::time::{Duration, SystemTime};
+
+/// `error.data.reason` when no visit could be opened (frozen).
+pub const OPEN_REFUSED: &str = "vauban_open_refused";
+/// `error.data.reason` when a request did not leave this machine, or
+/// changes nothing, and got no answer (frozen).
+pub const UNREACHABLE: &str = "vauban_unreachable";
+/// `error.data.reason` when the new visit refused the client's
+/// `initialize` (frozen).
+pub const REOPEN_FAILED: &str = "vauban_reopen_failed";
+/// A visit this close to its end is replaced before the next request, so
+/// that a request does not leave in a visit about to end.
+pub const RENEW_BEFORE: Duration = Duration::from_secs(5);
+
+/// JSON-RPC codes of a request refused because its visit is gone.
+const VISIT_GONE: [i64; 2] = [-32003, -32004];
+
+/// How the shim reaches Vauban.
+pub trait Door {
+    /// Hop 1.
+    fn open(&self) -> impl Future<Output = Result<Hop1, OpenRefused>>;
+    /// One request in the visit `hop`. `Err` only for a request that did
+    /// not run (`relay::relay`).
+    fn post(&self, hop: &Hop1, request: &Value) -> impl Future<Output = Result<String, String>>;
+    /// The wall clock: it counts the time a laptop sleeps.
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+struct Visit {
+    hop: Hop1,
+    /// `None` when hop 1 did not say: such a visit is not replaced.
+    ends: Option<SystemTime>,
+    /// The server knows the client: its `initialize` went through.
+    ready: bool,
+}
+
+/// The state between two lines of stdin.
+#[derive(Default)]
+pub struct Shim {
+    visit: Option<Visit>,
+    /// Vauban ended the visit before its time.
+    cut: bool,
+    /// The client's last accepted `initialize`, said again to a new visit.
+    hello: Option<Value>,
+}
+
+/// An error the client can show, or `None` for a message without an `id`.
+fn refuse(request: &Value, reason: &str, status: Option<u16>, message: &str) -> Option<String> {
+    let id = request.get("id").filter(|id| !id.is_null())?;
+    let mut data = json!({ "reason": reason });
+    if let Some(status) = status {
+        data["status"] = json!(status);
+    }
+    Some(
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32603, "message": message, "data": data },
+        })
+        .to_string(),
+    )
+}
+
+fn answer(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+/// The request did not run: the client may send it again.
+fn unreachable(request: &Value, error: &str) -> Option<String> {
+    tracing::error!(error, "no answer from Vauban");
+    let text = format!("Vauban was not reached, the request was not run: {error}");
+    refuse(request, UNREACHABLE, None, &text)
+}
+
+impl Visit {
+    /// Over, or within [`RENEW_BEFORE`] of it.
+    fn over(&self, now: SystemTime) -> bool {
+        self.ends.is_some_and(|ends| now + RENEW_BEFORE >= ends)
+    }
+}
+
+impl Shim {
+    /// What stdout gets for `request`: one line, or nothing.
+    pub async fn handle<D: Door>(&mut self, door: &D, request: &Value) -> Option<String> {
+        let hello_now = request["method"] == "initialize";
+        let current = match self.visit.take() {
+            Some(v) if self.cut || !v.over(door.now()) => v,
+            old => match door.open().await {
+                Ok(hop) => {
+                    if old.is_some() {
+                        tracing::info!("the visit expired, a new one is open");
+                    }
+                    let ends = hop.lasts.and_then(|d| door.now().checked_add(d));
+                    Visit {
+                        hop,
+                        ends,
+                        ready: false,
+                    }
+                }
+                Err(refused) => {
+                    tracing::error!("{refused}");
+                    let text = refused.to_string();
+                    return refuse(request, OPEN_REFUSED, refused.status, &text);
+                }
+            },
+        };
+        let visit = self.visit.insert(current);
+        if !visit.ready
+            && !hello_now
+            && let Some(hello) = &self.hello
+        {
+            // The client said who it is once and will not say it again.
+            let said = match door.post(&visit.hop, hello).await {
+                Ok(text) => answer(&text),
+                Err(e) => return unreachable(request, &e),
+            };
+            if said.get("result").is_none() {
+                self.cut |= gone(&said);
+                let why = said["error"]["message"].as_str().unwrap_or("no answer");
+                let text = format!("Vauban opened a new visit, but it refused `initialize`: {why}");
+                tracing::error!("{text}");
+                return refuse(request, REOPEN_FAILED, None, &text);
+            }
+            let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            if let Err(e) = door.post(&visit.hop, &note).await {
+                return unreachable(request, &e);
+            }
+            visit.ready = true;
+        }
+        let text = match door.post(&visit.hop, request).await {
+            Ok(text) => text,
+            Err(e) => return unreachable(request, &e),
+        };
+        let said = answer(&text);
+        if hello_now && said.get("result").is_some() {
+            self.hello = Some(request.clone());
+            visit.ready = true;
+        }
+        // Before its time: somebody, or a rule, ended it.
+        if gone(&said) && !visit.over(door.now()) {
+            tracing::warn!("Vauban ended this visit; start the client again to open another");
+            self.cut = true;
+        }
+        crate::stdout_frame(request, &text)
+    }
+}
+
+/// The visit of this answer no longer exists.
+fn gone(said: &Value) -> bool {
+    said["error"]["code"]
+        .as_i64()
+        .is_some_and(|code| VISIT_GONE.contains(&code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use secrecy::{ExposeSecret, SecretString};
+    use std::cell::{Cell, RefCell};
+
+    /// A bastion on a clock the test moves. Visit `n` has the ticket
+    /// `vbw_n` and lasts `ttl` seconds; it wants `initialize` first.
+    struct Fake {
+        now: Cell<u64>,
+        ttl: Option<u64>,
+        refuse_open: RefCell<Option<OpenRefused>>,
+        opened: RefCell<Vec<u64>>,
+        greeted: RefCell<Vec<usize>>,
+        cut: Cell<bool>,
+        down: Cell<bool>,
+        refuse_hello: Cell<bool>,
+        /// (visit, method) of each request the server ran.
+        ran: RefCell<Vec<(usize, String)>>,
+    }
+
+    fn fake(ttl: Option<u64>) -> Fake {
+        Fake {
+            now: Cell::new(1_000),
+            ttl,
+            refuse_open: RefCell::new(None),
+            opened: RefCell::default(),
+            greeted: RefCell::default(),
+            cut: Cell::new(false),
+            down: Cell::new(false),
+            refuse_hello: Cell::new(false),
+            ran: RefCell::default(),
+        }
+    }
+
+    impl Fake {
+        fn opens(&self) -> usize {
+            self.opened.borrow().len()
+        }
+        fn ran(&self, method: &str) -> Vec<usize> {
+            let ran = self.ran.borrow();
+            ran.iter().filter(|r| r.1 == method).map(|r| r.0).collect()
+        }
+    }
+
+    impl Door for Fake {
+        async fn open(&self) -> Result<Hop1, OpenRefused> {
+            if let Some(r) = self.refuse_open.borrow().clone() {
+                return Err(r);
+            }
+            self.opened.borrow_mut().push(self.now.get());
+            Ok(Hop1 {
+                url: "https://b.example/mcp".into(),
+                bearer: SecretString::from(format!("vbw_{}", self.opens())),
+                transport: "direct".into(),
+                tunnel_spki: None,
+                lasts: self.ttl.map(Duration::from_secs),
+            })
+        }
+
+        async fn post(&self, hop: &Hop1, request: &Value) -> Result<String, String> {
+            if self.down.get() {
+                return Err("network is unreachable".into());
+            }
+            let n: usize = hop.bearer.expose_secret()[4..].parse().unwrap();
+            let method = request["method"].as_str().unwrap_or_default().to_string();
+            let error = |code: i64, message: &str| {
+                json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": code, "message": message}})
+                    .to_string()
+            };
+            let end = self.ttl.map(|t| self.opened.borrow()[n - 1] + t);
+            if self.cut.get() {
+                return Ok(error(-32004, "session_terminated"));
+            }
+            if end.is_some_and(|end| self.now.get() > end) {
+                return Ok(error(-32003, "session_expired_or_unknown"));
+            }
+            if method == "initialize" {
+                if self.refuse_hello.get() {
+                    return Ok(error(-32010, "upstream_timeout"));
+                }
+                self.greeted.borrow_mut().push(n);
+            } else if !self.greeted.borrow().contains(&n) {
+                return Ok(error(-32600, "initialize_required"));
+            }
+            self.ran.borrow_mut().push((n, method));
+            if request.get("id").is_none() {
+                return Ok(String::new());
+            }
+            Ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": {}}).to_string())
+        }
+
+        fn now(&self) -> SystemTime {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(self.now.get())
+        }
+    }
+
+    fn req(id: u32, method: &str) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": method})
+    }
+
+    async fn say(shim: &mut Shim, door: &Fake, request: &Value) -> Value {
+        answer(&shim.handle(door, request).await.expect("an answer"))
+    }
+
+    /// The client's handshake.
+    async fn hello(shim: &mut Shim, door: &Fake) {
+        let out = say(shim, door, &req(1, "initialize")).await;
+        assert!(out.get("result").is_some(), "{out}");
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert_eq!(shim.handle(door, &note).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_refused_open_is_the_answer_and_the_next_request_tries_again() {
+        let door = fake(Some(3600));
+        *door.refuse_open.borrow_mut() = Some(OpenRefused {
+            status: Some(403),
+            reason: "This asset requires an approval".into(),
+        });
+        let mut shim = Shim::default();
+        let out = say(&mut shim, &door, &req(1, "initialize")).await;
+        assert_eq!(
+            out,
+            json!({"jsonrpc": "2.0", "id": 1, "error": {
+                "code": -32603,
+                "message": "Vauban did not open the visit (HTTP 403): This asset requires an approval",
+                "data": {"reason": "vauban_open_refused", "status": 403},
+            }})
+        );
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert_eq!(shim.handle(&door, &note).await, None);
+        // The approval came: no restart.
+        *door.refuse_open.borrow_mut() = None;
+        hello(&mut shim, &door).await;
+        assert_eq!(door.opens(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_visit_is_replaced_and_the_client_sees_nothing() {
+        let door = fake(Some(3600));
+        let mut shim = Shim::default();
+        hello(&mut shim, &door).await;
+        door.now.set(1_000 + 3_594);
+        say(&mut shim, &door, &req(2, "tools/call")).await;
+        assert_eq!(door.opens(), 1, "still within its time");
+        for at in [3_595, 90_000] {
+            let before = door.opens();
+            door.now.set(1_000 + at);
+            let out = say(&mut shim, &door, &req(3, "tools/call")).await;
+            assert_eq!(out, json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
+            assert_eq!(door.opens(), before + 1);
+        }
+        assert_eq!(door.ran("tools/call"), [1, 2, 3], "each call ran once");
+        assert_eq!(door.ran("initialize"), [1, 2, 3]);
+        assert_eq!(door.ran("notifications/initialized"), [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn attack_a_visit_vauban_ended_is_never_opened_again() {
+        let door = fake(Some(3600));
+        let mut shim = Shim::default();
+        hello(&mut shim, &door).await;
+        door.cut.set(true);
+        let out = say(&mut shim, &door, &req(2, "tools/call")).await;
+        assert_eq!(out["error"]["code"], -32004, "Vauban's own words");
+        // Not now, not once its time is over, not on a new `initialize`.
+        for (at, method) in [
+            (10, "tools/call"),
+            (9_000, "tools/call"),
+            (9_001, "initialize"),
+        ] {
+            door.now.set(1_000 + at);
+            let out = say(&mut shim, &door, &req(3, method)).await;
+            assert_eq!(out["error"]["code"], -32004, "{out}");
+        }
+        assert_eq!(door.opens(), 1);
+        assert!(door.ran("tools/call").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_visit_whose_end_is_unknown_is_not_replaced() {
+        let door = fake(None);
+        let mut shim = Shim::default();
+        hello(&mut shim, &door).await;
+        door.now.set(900_000);
+        say(&mut shim, &door, &req(2, "tools/list")).await;
+        assert_eq!(door.opens(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_visit_that_refuses_the_client_says_so_then_tries_again() {
+        let door = fake(Some(60));
+        let mut shim = Shim::default();
+        hello(&mut shim, &door).await;
+        door.now.set(2_000);
+        door.refuse_hello.set(true);
+        let out = say(&mut shim, &door, &req(2, "tools/call")).await;
+        assert_eq!(
+            out["error"],
+            json!({"code": -32603,
+                   "message": "Vauban opened a new visit, but it refused `initialize`: upstream_timeout",
+                   "data": {"reason": "vauban_reopen_failed"}})
+        );
+        assert!(door.ran("tools/call").is_empty());
+        door.refuse_hello.set(false);
+        say(&mut shim, &door, &req(3, "tools/call")).await;
+        assert_eq!(door.opens(), 2, "the same new visit is used");
+        assert_eq!(door.ran("tools/call"), [2]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_network_is_an_answer_and_the_client_goes_on() {
+        let door = fake(Some(60));
+        let mut shim = Shim::default();
+        hello(&mut shim, &door).await;
+        let gone = json!({"code": -32603,
+            "message": "Vauban was not reached, the request was not run: network is unreachable",
+            "data": {"reason": "vauban_unreachable"}});
+        // In a visit, then while a new one greets.
+        for at in [1_001, 2_000] {
+            door.now.set(at);
+            door.down.set(true);
+            let out = say(&mut shim, &door, &req(2, "tools/call")).await;
+            assert_eq!(out["error"], gone);
+            door.down.set(false);
+            say(&mut shim, &door, &req(3, "tools/call")).await;
+        }
+        assert_eq!(door.ran("tools/call"), [1, 2]);
+    }
+
+    proptest! {
+        /// Whatever the pauses between calls and whenever Vauban ends a
+        /// visit: a call runs at most once, only in a visit still open,
+        /// and nothing opens after the cut.
+        #[test]
+        fn calls_run_once_and_a_cut_is_final(steps in proptest::collection::vec((0u64..200, 0u8..10), 1..40)) {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(async {
+                let door = fake(Some(60));
+                let mut shim = Shim::default();
+                hello(&mut shim, &door).await;
+                let (mut passed, mut opens_at_cut) = (0, None);
+                for (i, (pause, dice)) in steps.into_iter().enumerate() {
+                    door.now.set(door.now.get() + pause);
+                    if dice == 0 && opens_at_cut.is_none() {
+                        // Cut a visit still running, and let the shim read it.
+                        say(&mut shim, &door, &req(0, "tools/list")).await;
+                        door.cut.set(true);
+                        opens_at_cut = Some(door.opens());
+                        say(&mut shim, &door, &req(0, "tools/list")).await;
+                        door.cut.set(false);
+                    }
+                    let out = say(&mut shim, &door, &req(i as u32, "tools/call")).await;
+                    passed += usize::from(out.get("result").is_some());
+                }
+                assert_eq!(door.ran("tools/call").len(), passed);
+                if let Some(n) = opens_at_cut {
+                    assert_eq!(door.opens(), n);
+                }
+            });
+        }
+    }
+}
