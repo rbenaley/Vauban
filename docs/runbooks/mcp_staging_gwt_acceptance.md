@@ -804,6 +804,26 @@ because the server changed it) or a pause causes never count.
    removed from the rule's groups; the JSONL `session_end` has `reason`
    `mandate_drift`.
 
+## W4 -- the shim says why, and outlives an expiry
+
+`tools/mcp-lab/run_smoke.sh` runs step 1; the others are done by hand.
+
+1. Send `ping` in an open visit. Pass: `"result": {}`, and `/stats` of
+   the lab server counts no `ping`.
+2. Start `vauban-mcp` for an asset the user has no rule on, and send
+   `initialize`. Pass: the answer is `-32603`, *Vauban did not open the
+   visit (HTTP …)* followed by a sentence, and the process still runs.
+3. With `[mcp] session_ttl_seconds = 30` on a test instance, start
+   `vauban-mcp` on the lab asset, send `initialize`, wait past the end, then call a tool.
+   Pass: the call answers, and Vauban lists two visits with the same
+   justification.
+4. End the visit of a running `vauban-mcp` from Vauban, then call a tool
+   twice. Pass: `-32004` twice and no new visit.
+5. Stop the lab MCP server and open a visit. Pass: hop 1 answers 503,
+   *The MCP server cannot be reached. Try again in a moment; if it
+   lasts, tell an administrator.*; no visit is left in the list. Start
+   the server again: the visit opens.
+
 ## W3 -- one visit cannot hold the relay
 
 The relay slots are shared by every visit. One visit holds at most

@@ -229,6 +229,7 @@ Replay is the same player as SSH. Full audit evidence stays on the server.
 1. Authenticate with `vbn_…` (rights ≤ the human owner).
 2. `POST /api/v1/mcp/sessions` with the asset id and a justification of 10 to 1000 characters.
 3. Keep `url` + `vbw_…` + expiry.
+   A **503** means something did not answer (the MCP server cannot be reached, or the Vauban vault): try again in a moment. A **500** will not pass by itself: tell an administrator, who finds the reason in the Vauban log.
 4. Every MCP request goes to `url` (`https://<bastion>/mcp`) with that ticket. A client that can set `Authorization: Bearer` posts there directly. A client that only speaks stdio runs the `vauban-mcp` shim, which opens the same URL through the tunnel. Hosted connectors that require MCP OAuth are not supported ([ADR 009](../adr/009-mcp-no-oauth-for-now.md)).
    If the connection drops after the shim sent a `tools/call`, it never sends it again: the agent gets `-32603` `vauban_outcome_unknown`, *It may have run. Check its effect before calling again.* The shim speaks HTTPS only and follows no redirect.
 
@@ -308,6 +309,12 @@ claude mcp add --scope local vauban -- vauban-mcp \
 
 The shim writes only JSON-RPC messages on stdout, one per line: nothing for a notification. If Vauban's answer to a request is empty or not JSON, the client gets `-32603` (`vauban_empty_answer` or `vauban_answer_not_json`) instead of waiting.
 
+**When the visit cannot open.** The shim opens the visit on the client's first message, and a refusal is the answer to that message, so the client shows it: `Vauban did not open the visit (HTTP 403): …` followed by Vauban's sentence (approval required, no access rule, revoked key…). The shim keeps running: once the cause is fixed, the next request opens the visit, with nothing to restart. If Vauban cannot be reached, the request gets `Vauban was not reached, the request was not run`; send it again later.
+
+**When the visit expires.** A visit ends at its time (1 hour by default). The shim then opens another one before the next request and the client notices nothing. It is a full opening: Vauban checks the key, the rules and the approval again, and records the same justification. What belonged to the old visit does not follow: a call waiting for approval or a sealed mission must be sent again.
+
+**When Vauban ends the visit.** A visit cut before its time (a supervisor, a changed rule, a removed right, a sanction) is never reopened by the shim: every request gets Vauban's refusal until a person starts the client again.
+
 Hosted connectors that require MCP OAuth are not supported.
 
 DTO and sequence: [`Vauban_MCP_Architecture_EN(1.1).md`, §7 The Agent View](../technical/Vauban_MCP_Architecture_EN(1.1).md#7-the-agent-view).
@@ -333,7 +340,7 @@ flowchart LR
 | Suspend (temporary) | Remove the user from the **group** on the MCP rule | Live MCP sessions cut; account remains |
 | Revoke (final) | **Soft-delete** the user | Account tombstoned; sessions and keys dead; row kept for audit |
 | Hard-delete | **Forbidden** | Traceability stays |
-| Envelope | Automatic when call rate exceeds the rule | UI “Envelope paused” — Resume is ops, not IAM |
+| Envelope | Automatic above 120 calls a minute in one visit | The extra call is refused (`-32029`), the visit goes on: wait and send it again |
 | HITL Deny | Refuse one pending call | Session may continue for other tools |
 
 Re-adding someone to the group does **not** resurrect the old `vbw_`. They need a **new Connect** (or a new API open).
@@ -438,7 +445,9 @@ checked against the rules as they are now.
 - While the audit log refuses events, no call goes to the MCP server (`-32010` `recording_sync_failed`). Calls go on by themselves once it accepts events again.
 - When a tool is switched to **Require plan**, an approval given before for one call no longer passes: the agent must send a plan.
 - Removing access cuts open visits at once (see "What ends an agent's visit"). About every 30 s Vauban also rechecks rights as a safety net, and resends the cut if the proxy missed it.
-- Too many tool calls too fast may throttle or pause the session (envelope).
+- One visit may send at most **120 tool calls a minute** (`initialize` and its notification count too; `tools/list` and `ping` do not); one more gets `-32029` `rate_limited`. Wait, then send it again: nothing is cut. This limit is the same for every asset and rule; no setting changes it.
+- One tool call has **60 seconds** to answer, connection wait included; past it the agent gets `-32010` `upstream_timeout` and the call may still have run. A request, and an answer of the MCP server, hold at most **1 MiB** each. These limits are fixed too: a tool that works longer should start the job and offer a second tool that reads its result, and a tool that returns more should return it in pages.
+- Vauban relays **tools** only. MCP resources, prompts, sampling, elicitation and batches are not supported: the agent gets `-32601` `method_not_found`.
 - An agent that retries in a loop (a throttled call, a request answered `relay_busy`, a paused visit, a call still waiting for approval, a step already done, a method Vauban does not relay, a request before `initialize`) has only ten such requests a minute copied to the audit log one by one. The others are counted, by decision and reason, in one audit line (`mcp_throttle_coalesced`, or `mcp_refusals_coalesced` with the counts) written the next minute or when the visit ends. The visit's recording does the same for refused retries (throttled, `relay_busy`, paused, sent to the wrong door, unknown method, before `initialize`): ten a minute are recorded one by one, the rest in the same count line, so retrying cannot fill the recording and end the visit. Polls of a waiting call and replays of a done step are always recorded. A refusal by a rule (a tool not granted, arguments outside the schema) always reaches the audit log.
 - If the agent changes name / version (`clientInfo`) mid-session, the session may be terminated.
 - `/sessions/mcp` shows the arguments of each waiting call, to the approver and to the requester: secrets are masked, and characters that would not show or would reverse the text are written as codes (`\u{202e}`). Past 64 KiB they are cut and the first line says *INCOMPLETE*: deny the call if you need to read the rest. When something is masked, a line says *MASKED* and how many characters are hidden, for a call and for each step of a plan. If it adds that they hold command characters, the mask may cover more than a secret: deny the call if you did not expect it.
