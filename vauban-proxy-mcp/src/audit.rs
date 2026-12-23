@@ -1059,6 +1059,12 @@ impl McpAudit {
             "decision": decision,
             "args": args.map(redact_sensitive_json),
         });
+        // The agent writes the text the masks are found in: the record says
+        // how much they hide, and whether it reads like a command.
+        if let Some((chars, commands)) = args.and_then(shared::mcp_args_view::masked_part) {
+            event["args_masked_chars"] = json!(chars);
+            event["args_masked_commands"] = json!(commands);
+        }
         if let Value::Object(m) = &mut event {
             m.extend(forwarded);
         }

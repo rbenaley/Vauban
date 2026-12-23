@@ -2135,6 +2135,42 @@ fn the_audit_fix_literals_are_frozen() {
     );
 }
 
+/// What an approver reads above a call whose arguments are masked.
+#[test]
+fn the_masked_arguments_sentence_is_frozen() {
+    let first = |args: Value| {
+        let view = shared::mcp_args_view::args_view(Some(&args));
+        view.lines().next().unwrap().to_string()
+    };
+    assert_eq!(
+        first(json!({"password": "Pw-1"})),
+        "MASKED: 4 characters are hidden as secrets (***)."
+    );
+    assert_eq!(
+        first(json!({"password": "a; b"})),
+        "MASKED: 4 characters are hidden as secrets (***). They hold spaces, line breaks or command characters and may be more than a secret: deny the call if you did not expect it."
+    );
+}
+
+/// What an auditor reads of the masks on an intent line; nothing when no
+/// argument is masked.
+#[tokio::test]
+async fn the_masked_size_of_an_intent_is_frozen() {
+    let e = E2e::start(Mode::default()).await;
+    e.call("echo", json!({"password": "a; b"})).await;
+    e.call("echo", json!({"msg": "plain"})).await;
+    let intents: Vec<Value> = e
+        .tool_events()
+        .into_iter()
+        .filter(|v| v["phase"] == "intent")
+        .collect();
+    assert_eq!(intents[0]["args_masked_chars"], 4, "{}", intents[0]);
+    assert_eq!(intents[0]["args_masked_commands"], true);
+    for field in ["args_masked_chars", "args_masked_commands"] {
+        assert!(intents[1].get(field).is_none(), "{}", intents[1]);
+    }
+}
+
 /// What an approver reads first when a call's arguments are cut.
 #[test]
 fn the_incomplete_arguments_sentence_is_frozen() {
