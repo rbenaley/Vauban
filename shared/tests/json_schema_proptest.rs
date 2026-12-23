@@ -465,7 +465,7 @@ proptest! {
                         let doubled = ["&&", "--", "~~"]
                             .iter()
                             .find(|d| e.0 == format!("its pattern uses {d} inside a character class, Rust-only syntax"));
-                        let dash_by_set = ["d", "w", "s", "p"].iter().find(|s| {
+                        let dash_by_set = ["d", "w", "s", "p", "P"].iter().find(|s| {
                             e.0 == format!("its pattern uses - next to \\{s} inside a character class, which Vauban does not check")
                         });
                         prop_assert!(
