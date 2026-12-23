@@ -1055,6 +1055,7 @@ async fn attack_hitl_pending_on_deleted_asset_cannot_be_approved() {
             plan_story_json: String::new(),
             mandate_id: String::new(),
             sealed_digest: String::new(),
+            arguments_view: String::new(),
         })
         .unwrap();
     for _ in 0..50 {

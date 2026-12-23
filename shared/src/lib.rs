@@ -30,6 +30,8 @@ pub mod ldap_dn;
 pub mod ldap_filter;
 pub mod ldap_mapping;
 pub mod log_line;
+#[cfg(feature = "json-redact")]
+pub mod mcp_args_view;
 pub mod messages;
 pub mod pipe_store;
 pub mod privdrop;

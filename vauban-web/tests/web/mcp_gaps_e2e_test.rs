@@ -2105,6 +2105,7 @@ async fn hitl_page_masks_secrets_in_the_plan() {
         plan_story_json: story.to_string(),
         mandate_id: String::new(),
         sealed_digest: String::new(),
+        arguments_view: String::new(),
     })
     .unwrap();
     for _ in 0..100 {
@@ -2134,6 +2135,61 @@ async fn hitl_page_masks_secrets_in_the_plan() {
     assert!(html.contains("***"), "the masked values are shown masked");
     for secret in ["Pw-123-HITL", "xyz-hitl-bearer", "story-bearer-77"] {
         assert!(!html.contains(secret), "the HITL page leaks {secret}");
+    }
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The approver and the requester both read the arguments of a waiting
+/// call, as text: markup in them is never interpreted.
+#[tokio::test]
+#[serial]
+async fn attack_the_hitl_page_shows_a_calls_arguments_as_text() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let approver =
+        create_admin_user(&mut conn, &app.auth_service, &unique_name("gap_args_appr")).await;
+    let requester =
+        create_admin_user(&mut conn, &app.auth_service, &unique_name("gap_args_req")).await;
+    let (web_side, peer) = IpcChannel::pair().unwrap();
+    let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+    std::mem::forget(web_side);
+    let pump = Arc::clone(&client);
+    tokio::spawn(async move { pump.process_incoming().await });
+    let mut state = app.app_state.clone();
+    state.proxy_mcp = Some(Arc::clone(&client));
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let pending_id = Uuid::new_v4().to_string();
+    peer.send(&Message::McpHitlPendingNotify {
+        session_id: Uuid::new_v4().to_string(),
+        pending_id: pending_id.clone(),
+        tool: "delete_user".into(),
+        args_blake3: "00".into(),
+        expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        requester_user_id: requester.user.uuid.to_string(),
+        requester_api_key_id: String::new(),
+        plan_contract_json: String::new(),
+        plan_story_json: String::new(),
+        mandate_id: String::new(),
+        sealed_digest: String::new(),
+        arguments_view: "INCOMPLETE: cut\n{ user: admin-root <script>evil()</script> }".into(),
+    })
+    .unwrap();
+    for _ in 0..100 {
+        if client.get_hitl_pending(&pending_id).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for viewer in [&approver, &requester] {
+        let html = server
+            .get("/sessions/mcp")
+            .add_header(COOKIE, format!("access_token={}", viewer.token))
+            .await
+            .text();
+        assert_eq!(html.matches("mcp-hitl-arguments").count(), 1);
+        assert!(html.contains("user: admin-root") && html.contains("INCOMPLETE: cut"));
+        assert!(!html.contains("<script>evil()"), "shown, never run");
     }
 
     test_db::cleanup(&mut conn).await;

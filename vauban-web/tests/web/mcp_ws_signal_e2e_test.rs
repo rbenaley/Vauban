@@ -47,6 +47,7 @@ async fn attack_a_tool_named_with_markup_never_reaches_a_browser_as_markup() {
         plan_story_json: String::new(),
         mandate_id: String::new(),
         sealed_digest: String::new(),
+        arguments_view: String::new(),
     })
     .unwrap();
 

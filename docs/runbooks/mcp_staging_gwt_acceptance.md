@@ -746,6 +746,12 @@ recording; the rest are counted in one line of each.
    Approve the first, deny the second. Send the first call again. Pass:
    it runs; no `pdp_unavailable`.
 
+## W1b -- the approver reads the call
+
+1. On a **HITL** tool, call it with a text argument and a `password`
+   argument. Open `/sessions/mcp` as the approver. Pass: the arguments
+   are listed under the tool, `password` shows `***`.
+
 ## W2 -- an agent probing refusals is ended
 
 An agent that keeps asking for what its grant refuses (tools, arguments,

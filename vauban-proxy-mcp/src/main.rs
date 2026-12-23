@@ -2437,6 +2437,11 @@ async fn handle_hitl_tools_call(
                     plan_story_json: p.plan_story_json.clone(),
                     mandate_id: p.mandate_id.clone(),
                     sealed_digest: p.sealed_digest.clone(),
+                    arguments_view: if p.plan_contract_json.is_empty() {
+                        shared::mcp_args_view::args_view(args)
+                    } else {
+                        String::new()
+                    },
                 });
             }
             let err = jsonrpc_err(
