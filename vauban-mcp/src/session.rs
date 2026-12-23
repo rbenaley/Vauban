@@ -2,6 +2,7 @@
 
 use crate::hop::{self, Hop1};
 use crate::inner::{mcp_post, mcp_post_pinned};
+use crate::relay::PostError;
 use crate::tofu::{self, TofuDecision};
 use futures_util::{Sink, Stream};
 use secrecy::ExposeSecret;
@@ -199,7 +200,7 @@ pub async fn post_direct(
     client: &reqwest::Client,
     hop: &Hop1,
     body: &str,
-) -> Result<String, String> {
+) -> Result<String, PostError> {
     let response = client
         .post(&hop.url)
         .header(
@@ -210,11 +211,14 @@ pub async fn post_direct(
         .body(body.to_string())
         .send()
         .await
-        .map_err(|e| format!("direct hop 2: {}", crate::error_chain(&e)))?;
+        .map_err(|e| PostError {
+            text: format!("direct hop 2: {}", crate::error_chain(&e)),
+            maybe_sent: !(e.is_connect() || e.is_builder()),
+        })?;
     response
         .text()
         .await
-        .map_err(|e| format!("direct body: {e}"))
+        .map_err(|e| PostError::maybe_sent(format!("direct body: {e}")))
 }
 
 /// `cli_origin` is [`tofu::origin_key`] of `--url`. The pin is filed
@@ -225,7 +229,7 @@ pub async fn post_tunnel(
     body: &str,
     hosts: &Path,
     tls: &std::sync::Arc<rustls::ClientConfig>,
-) -> Result<String, String> {
+) -> Result<String, PostError> {
     let pin = hop
         .tunnel_spki
         .as_deref()
@@ -255,7 +259,7 @@ pub async fn post_tunnel(
 }
 
 /// Used by tests that already hold a byte stream (no WebSocket).
-pub async fn post_on_stream<S>(stream: S, bearer: &str, body: &str) -> Result<String, String>
+pub async fn post_on_stream<S>(stream: S, bearer: &str, body: &str) -> Result<String, PostError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -431,7 +435,8 @@ mod tests {
         let err = post_tunnel(&hop, "b.example:443", "{}", &path, &tls)
             .await
             .unwrap_err();
-        assert!(err.contains("not on the --url origin"), "{err}");
+        assert!(err.text.contains("not on the --url origin"), "{err:?}");
+        assert!(!err.maybe_sent);
         assert!(!path.exists());
 
         accept_pin("b.example:443", "SHA256:aaaa", &path).unwrap();

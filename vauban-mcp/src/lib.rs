@@ -11,6 +11,7 @@ pub mod cli;
 pub mod hop;
 pub mod inner;
 pub mod pin;
+pub mod relay;
 pub mod session;
 pub mod tofu;
 pub mod trust;

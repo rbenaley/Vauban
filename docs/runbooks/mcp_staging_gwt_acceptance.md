@@ -752,6 +752,13 @@ recording; the rest are counted in one line of each.
    argument. Open `/sessions/mcp` as the approver. Pass: the arguments
    are listed under the tool, `password` shows `***`.
 
+## W1c -- a cut never runs a call twice
+
+1. Through `vauban-mcp` in tunnel mode, call a slow granted tool and cut
+   the network before its answer. Pass: the agent gets
+   `vauban_outcome_unknown`; once back, `/stats` shows the tool ran at
+   most once.
+
 ## W2 -- an agent probing refusals is ended
 
 An agent that keeps asking for what its grant refuses (tools, arguments,
