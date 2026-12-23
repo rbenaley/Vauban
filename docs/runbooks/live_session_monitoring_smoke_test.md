@@ -112,6 +112,11 @@ protocol.
 10. Print a prompt with emoji and accented letters (`echo "🚀 déjà ✅"`)
     before O1 opens a new view. Expect O1's cursor at the same place
     as U1's after the next output.
+11. As U1, run `du /` (or `find /`) for at least 30 seconds, then
+    press Ctrl-C. Expect O1's view to scroll with U1's terminal, to
+    show the prompt within a second of U1's, and to say **LIVE**.
+12. Do it again with O1's tab in the background for 10 seconds. Back on
+    the tab, expect the current output within a few seconds.
 
 Pass: announced before shown; faithful; passive; the owner is not
 disturbed.
@@ -257,7 +262,7 @@ Repeat the review on the packaged release.
 |---------|------|----------|--------|----|
 | A | 2026-12-22 | FreeBSD | passed | |
 | B | 2026-12-22 | FreeBSD | passed | |
-| C | 2026-12-22 | FreeBSD | passed | |
+| C | 2026-12-22 | FreeBSD | passed (steps 1 to 10; 11 and 12 added later, not run yet) | |
 | D | 2026-12-22 | FreeBSD | passed | |
 | E | 2026-12-22 | FreeBSD | passed | |
 | F | 2026-12-22 | FreeBSD | passed | |

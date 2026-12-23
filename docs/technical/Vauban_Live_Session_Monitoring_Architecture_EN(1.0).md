@@ -440,6 +440,25 @@ The operator's terminal has the owner's size, no keyboard
 (`disableStdin`) and no handler that could send anything
 (`viewer_terminal_has_no_keyboard`).
 
+**High output.** xterm.js starts a write on a timer, and a browser
+makes every timer turn last at least 4 ms, or a second in a hidden
+tab. The page therefore never waits for one frame to be drawn before
+giving the next: it keeps up to 64 KiB in the terminal and gives more
+from inside the same turn
+(`battle_high_output_is_drawn_without_a_timer_turn_per_frame`,
+`gwt_hidden_tab_draws_a_burst_in_few_turns`). The terminal is also
+kept out of the reactive state of the page, whose proxies slow down
+every access to the grid
+(`viewer_terminal_is_kept_supplied_and_says_when_it_is_late`). Resizes keep their place
+between the frames (`prop_order_of_output_and_resizes_is_kept`). When
+what is drawn is more than 3 seconds old, the badge says **Behind the
+session** instead of **LIVE** (`gwt_late_picture_is_not_called_live`).
+Beyond 32 MiB waiting, the page ends the view, which the journal
+records as `operator_disconnected`
+(`limit_backlog_ends_the_view_and_blanks_it`). The view stays on the
+last line unless the operator scrolls
+(`gwt_view_follows_the_output_unless_the_operator_scrolls`).
+
 ### 6.2 RDP
 
 `vauban-web` asks the proxy for a complete picture
@@ -664,7 +683,8 @@ silences the refusals of others
 | `GET /ws/sessions/{uuid}/live` | The viewer page | The view |
 | Banner in the terminal and RDP pages | Owners | "An operator is watching this session", or "N operators are watching this session". A status region announced by screen readers, inside the fullscreen element, that does not take the pointer |
 
-The viewer shows its state in words: synchronising, live, paused,
+The viewer shows its state in words: synchronising, live, behind the
+session (§6.1), paused,
 ended with the sentence of the cause. A view that ended is blanked: a
 stale screen is never left under a live badge.
 
@@ -926,6 +946,7 @@ it.
 | Battle | Simultaneous operators, an operator that stops reading while the owner prints 28 MiB, a view opening while the session closes, a burst of arrivals on RDP, forty views in a row with descriptors, places and memory counted | `live_observation_battle_test`, under `ulimit -n 256` |
 | End to end | Real router, real sockets, real Casbin, seam and database; mock audit service that acknowledges, refuses or stays silent, and writes what it acknowledges with the WORM writer of `vauban-audit`; mock proxies. Nominal SSH and RDP, every refusal of §4.1, passivity, the cuts of §5, the disconnection from the viewer, two policies with a permission withdrawn, a change of RDP mode during a view, the journal replayed by `verify_reader` against a pinned key | `live_observation_e2e_test` |
 | Browser | Server snapshots replayed in the bundled xterm.js against the same bytes fed directly: 18 screens (shell prompt, vim, top, tab stops, scroll region, repeat, both alternate screens, CJK, emoji) | Performed by hand for this revision; described in the runbook |
+| Viewer | The operator's SSH viewer, as shipped, run on the bundled xterm.js: high output, order of output and resizes, hidden tab, late picture, bounded backlog, blank screen at the end | `live_ssh_viewer_runtime_test`; needs Node.js, and says that it is skipped without it |
 | Runbook | Acceptance on a live FreeBSD instance with real targets and several browsers | [Smoke test](../runbooks/live_session_monitoring_smoke_test.md). Passed with 0.9.67, recorded on 22 December 2026 |
 
 ---
@@ -944,6 +965,8 @@ cause of §12.3).
 | "The audit journal is unavailable" | `vauban-audit` is not running, or does not answer within 6 seconds; its own log says why |
 | The view opens then ends with `sync_timeout` | RDP: the proxy did not answer `RdpRequestDisplaySync`; look for the request in the log of `vauban-proxy-rdp` |
 | The view ends with `slow_observer` | The operator's link or browser cannot follow the session; the owner was not affected |
+| The badge says **Behind the session** | The operator's browser draws more slowly than the session prints; it catches up when the output slows down |
+| "This page is too slow to follow the output of this session live" | 32 MiB of output were waiting in the operator's page; the journal says `operator_disconnected` |
 | The view ends with `revalidation_unavailable` | The database or `vauban-access` did not answer a re-check; the owner's session went on |
 | Views are refused with a `quota_*` cause | The bounds of §12.1; a ticket never used holds its place for 30 seconds |
 | A `Denied` event is missing for a refused attempt | Within 10 seconds, at most one is written per operator and session, and eight per operator; the refusal itself is in the log of `vauban-web` |

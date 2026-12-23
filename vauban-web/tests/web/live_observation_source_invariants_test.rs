@@ -133,6 +133,45 @@ fn viewer_terminal_has_no_keyboard() {
     }
 }
 
+/// Waiting for one write before giving the next caps the view at one frame
+/// per timer turn: at high output it shows the past under a live badge.
+#[test]
+fn viewer_terminal_is_kept_supplied_and_says_when_it_is_late() {
+    let js = read("static/js/vauban-components.js");
+    let screen = between(
+        &js,
+        "function vaubanLiveSshScreen(",
+        "function vaubanLiveRdpScreen(",
+    );
+    let code = code_lines(screen).join("\n");
+    assert!(
+        !code.contains("term.write("),
+        "output goes through vaubanTerminalWriter only"
+    );
+    assert!(code.contains("vaubanTerminalWriter("));
+    // Seen in a real browser only: a terminal held by the component is
+    // wrapped in Alpine's proxies and draws many times slower.
+    assert!(
+        !code.contains("this.term"),
+        "the terminal stays out of the reactive state"
+    );
+    let writer = between(
+        &js,
+        "function vaubanTerminalWriter(",
+        "function vaubanLiveSshScreen(",
+    );
+    assert_in_order(
+        writer,
+        &[
+            "waiting + bytes.length > VAUBAN_LIVE_BACKLOG_BYTES",
+            "onOverflow();",
+            "queue.push({ bytes: bytes",
+        ],
+    );
+    let viewer = viewer_js();
+    assert!(viewer.contains("this.behind ? 'Behind the session' : 'LIVE'"));
+}
+
 #[test]
 fn viewer_desktop_listens_to_no_input() {
     let js = read("static/js/vauban-components.js");

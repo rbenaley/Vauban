@@ -332,6 +332,8 @@ function vaubanLiveViewer(screen) {
         state: 'connecting',
         detail: 'Waiting for the session owner\'s page to show the notice...',
         ended: false,
+        // What is displayed is no longer what the session shows now.
+        behind: false,
         duration: '',
         fullscreen: false,
         canFullscreen: !!document.fullscreenEnabled,
@@ -427,7 +429,7 @@ function vaubanLiveViewer(screen) {
 
         stateLabel: function () {
             switch (this.state) {
-                case 'live': return 'LIVE';
+                case 'live': return this.behind ? 'Behind the session' : 'LIVE';
                 case 'syncing': return 'Synchronizing';
                 case 'paused': return 'Paused - owner disconnected';
                 case 'ended': return 'Ended';
@@ -437,7 +439,9 @@ function vaubanLiveViewer(screen) {
 
         stateClass: function () {
             switch (this.state) {
-                case 'live': return 'bg-green-700 text-white';
+                case 'live': return this.behind
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
+                    : 'bg-green-700 text-white';
                 case 'paused': return 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300';
                 case 'ended': return 'bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300';
                 default: return 'bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300';
@@ -493,6 +497,7 @@ function vaubanLiveViewer(screen) {
                 }
                 this._generation = msg.stream_generation;
                 this._lastSeq = null;
+                this.behind = false;
                 this.state = 'syncing';
                 this.detail = 'Receiving the current screen...';
                 this.onSync(msg);
@@ -561,6 +566,7 @@ function vaubanLiveViewer(screen) {
         finish: function (message) {
             if (this.ended) return;
             this.ended = true;
+            this.behind = false;
             this.state = 'ended';
             this.detail = message || 'The live view has ended.';
             if (this._stopTimer) { clearTimeout(this._stopTimer); this._stopTimer = null; }
@@ -581,22 +587,144 @@ function vaubanLiveViewer(screen) {
     return viewer;
 }
 
+// Output given to the terminal and not drawn yet. The rest waits in the
+// writer, where an end of the view or a new initial state can drop it.
+var VAUBAN_LIVE_WINDOW_BYTES = 64 * 1024;
+// Output waiting to be drawn before the view gives up.
+var VAUBAN_LIVE_BACKLOG_BYTES = 32 * 1024 * 1024;
+// Age of the output being drawn from which the view is no longer live,
+// and age under which it is live again.
+var VAUBAN_LIVE_BEHIND_MS = 3000;
+var VAUBAN_LIVE_CAUGHT_UP_MS = 1500;
+
+// Applies output and steps (reset, resize) to a terminal strictly in the
+// order they were given.
+//
+// xterm.js starts a write on a timer, and a browser makes every timer turn
+// last at least 4 ms, or a second in a hidden tab. Waiting for a write
+// before giving the next one therefore caps the view at some 200 frames a
+// second whatever their size. The terminal is kept supplied instead: a
+// write is given from the callback of a previous one, inside the same turn.
+//
+//   onAge(ms)     age of the output just drawn
+//   onOverflow()  more output is waiting than the view may hold
+function vaubanTerminalWriter(term, onAge, onOverflow) {
+    var queue = [];
+    var head = 0;
+    var waiting = 0;
+    var inFlight = 0;
+
+    function take() {
+        var item = queue[head];
+        queue[head++] = undefined;
+        if (head === queue.length) {
+            queue = [];
+            head = 0;
+        } else if (head >= 1024 && head * 2 >= queue.length) {
+            queue = queue.slice(head);
+            head = 0;
+        }
+        return item;
+    }
+
+    // A hidden tab gets one timer turn a second: everything up to the next
+    // step goes in one write, which the terminal parses in one turn.
+    function takeOutput() {
+        var first = take();
+        if (!document.hidden) return first;
+        var items = [first];
+        var size = first.bytes.length;
+        while (head < queue.length && queue[head].bytes) {
+            var next = take();
+            items.push(next);
+            size += next.bytes.length;
+        }
+        if (items.length === 1) return first;
+        var bytes = new Uint8Array(size);
+        var at = 0;
+        items.forEach(function (item) {
+            bytes.set(item.bytes, at);
+            at += item.bytes.length;
+        });
+        return { bytes: bytes, at: first.at };
+    }
+
+    function give(item) {
+        var size = item.bytes.length;
+        waiting -= size;
+        inFlight += size;
+        term.write(item.bytes, function () {
+            inFlight -= size;
+            onAge(Date.now() - item.at);
+            if (head < queue.length && !queue[head].bytes) {
+                // Not from inside a write of the terminal.
+                Promise.resolve().then(pump);
+            } else {
+                pump();
+            }
+        });
+    }
+
+    function pump() {
+        while (head < queue.length) {
+            if (queue[head].bytes) {
+                if (inFlight >= VAUBAN_LIVE_WINDOW_BYTES) return;
+                give(takeOutput());
+            } else {
+                // What came before is drawn first.
+                if (inFlight > 0) return;
+                try { take().step(term); } catch (e) { /* the next ones still apply */ }
+            }
+        }
+    }
+
+    function drop() {
+        queue = [];
+        head = 0;
+        waiting = 0;
+    }
+
+    return {
+        write: function (bytes) {
+            if (bytes.length === 0) return;
+            if (waiting + bytes.length > VAUBAN_LIVE_BACKLOG_BYTES) {
+                drop();
+                onOverflow();
+                return;
+            }
+            waiting += bytes.length;
+            queue.push({ bytes: bytes, at: Date.now() });
+            pump();
+        },
+        step: function (step) {
+            queue.push({ step: step });
+            pump();
+        },
+        drop: drop
+    };
+}
+
 // Terminal of an observed SSH session. The grid has the size of the
 // owner's terminal; it is never fitted to this page, and keyboard input
 // is disabled.
 function vaubanLiveSshScreen() {
+    // Outside the component: Alpine wraps what a component holds in
+    // proxies, and a terminal that reads its own grid through them draws
+    // many times slower.
+    var terminal = null;
+    var writer = null;
+    // When the operator last moved in the history, or null: the view then
+    // follows the output.
+    var browsing = null;
     return {
-        term: null,
-        // Writes and resizes are applied strictly in arrival order.
-        _chain: Promise.resolve(),
-        _epoch: 0,
+        _terminal: function () { return terminal; },
 
         setup: function () {
             if (typeof Terminal === 'undefined' || !this.$refs.terminal) {
                 this.finish('The terminal viewer could not be loaded.');
                 return false;
             }
-            this.term = new Terminal({
+            terminal = new Terminal({
                 disableStdin: true,
                 cursorBlink: false,
                 cols: 80,
@@ -607,26 +735,56 @@ function vaubanLiveSshScreen() {
                 theme: { background: '#1e1e1e', foreground: '#d4d4d4', cursor: '#d4d4d4' },
                 allowProposedApi: true
             });
-            this.term.open(this.$refs.terminal);
+            terminal.open(this.$refs.terminal);
+            var self = this;
+            var browse = function () { browsing = Date.now(); };
+            ['wheel', 'pointerdown', 'touchmove', 'keydown'].forEach(function (name) {
+                self.$refs.terminal.addEventListener(name, browse, { capture: true, passive: true });
+            });
+            writer = vaubanTerminalWriter(terminal, function (age) {
+                self._drawn(age);
+            }, function () {
+                self.fail('This page is too slow to follow the output of this session live.');
+            });
             return true;
         },
 
-        _then: function (step) {
-            var self = this;
-            var epoch = this._epoch;
-            this._chain = this._chain.then(function () {
-                if (!self.term || epoch !== self._epoch) return undefined;
-                return step(self.term);
-            }).catch(function () { /* keep the chain alive */ });
+        // Says when the picture is late, and when it no longer is.
+        _drawn: function (age) {
+            if (this.ended) return;
+            this._follow();
+            if (!this.behind && age > VAUBAN_LIVE_BEHIND_MS) {
+                this.behind = true;
+                // A paused view keeps saying why it is paused.
+                if (this.state === 'live') this.detail = 'The session prints faster than this page can draw. The view is catching up...';
+            } else if (this.behind && age < VAUBAN_LIVE_CAUGHT_UP_MS) {
+                this.behind = false;
+                if (this.state === 'live') this.detail = '';
+            }
+        },
+
+        // Keeps the last line in sight. Under heavy output, xterm.js can
+        // take its own reset for the operator scrolling to the top, and
+        // then stays there. An operator who does scroll is left alone
+        // until back at the last line.
+        _follow: function () {
+            var buffer = terminal.buffer.active;
+            if (buffer.viewportY === buffer.baseY) {
+                if (browsing !== null && Date.now() - browsing > 1000) browsing = null;
+            } else if (browsing === null) {
+                terminal.scrollToBottom();
+            }
         },
 
         onSync: function (msg) {
             var cols = msg.cols;
             var rows = msg.rows;
-            // What was queued for the previous initial state is dropped.
-            this._epoch++;
             var self = this;
-            this._then(function (term) {
+            if (!writer) return;
+            browsing = null;
+            // What was queued for the previous initial state is dropped.
+            writer.drop();
+            writer.step(function (term) {
                 term.reset();
                 if (cols > 0 && rows > 0) term.resize(cols, rows);
                 self.fit();
@@ -634,12 +792,9 @@ function vaubanLiveSshScreen() {
         },
 
         onFrame: function (kind, buf) {
+            if (!writer) return false;
             if (kind === VAUBAN_LIVE.SSH_SNAPSHOT || kind === VAUBAN_LIVE.SSH_OUTPUT) {
-                if (buf.byteLength === 0) return true;
-                var bytes = new Uint8Array(buf);
-                this._then(function (term) {
-                    return new Promise(function (resolve) { term.write(bytes, resolve); });
-                });
+                writer.write(new Uint8Array(buf));
                 return true;
             }
             if (kind === VAUBAN_LIVE.SSH_RESIZE && buf.byteLength >= 4) {
@@ -647,7 +802,7 @@ function vaubanLiveSshScreen() {
                 var cols = dv.getUint16(0, true);
                 var rows = dv.getUint16(2, true);
                 var self = this;
-                this._then(function (term) {
+                writer.step(function (term) {
                     if (cols > 0 && rows > 0) term.resize(cols, rows);
                     self.fit();
                 });
@@ -664,8 +819,8 @@ function vaubanLiveSshScreen() {
             var box = this.$refs.screen;
             if (!host) return;
             host.style.transform = '';
-            if (!this.fullscreen || !box || !this.term || !this.term.element) return;
-            var grid = this.term.element.querySelector('.xterm-screen');
+            if (!this.fullscreen || !box || !terminal || !terminal.element) return;
+            var grid = terminal.element.querySelector('.xterm-screen');
             if (!grid || !grid.offsetWidth || !grid.offsetHeight) return;
             var scale = Math.min(box.clientWidth / grid.offsetWidth, box.clientHeight / grid.offsetHeight);
             var left = (box.clientWidth - grid.offsetWidth * scale) / 2;
@@ -675,8 +830,12 @@ function vaubanLiveSshScreen() {
         },
 
         blank: function () {
-            this._epoch++;
-            if (this.term) this.term.reset();
+            if (!terminal || !writer) return;
+            writer.drop();
+            terminal.reset();
+            // What the terminal already held is drawn after this reset:
+            // wipe it as well.
+            writer.step(function (term) { term.reset(); });
         },
 
         teardown: function () {

@@ -36,6 +36,7 @@ operator sees is stored.
 | **Reason** | The sentence you type before watching. It goes to the audit journal |
 | **Synchronizing** | The view is open and waits for the current screen |
 | **LIVE** | What you see is the session as it is now |
+| **Behind the session** | The session prints faster than your browser can draw: what you see is a few seconds old. It returns to **LIVE** by itself |
 | **Paused - owner disconnected** | The owner's connection was lost; the view waits |
 | **Stop Viewing** | Ends your view. The session goes on |
 | **Disconnect Session** | Ends the session itself, for its owner too |
@@ -195,6 +196,7 @@ not why.
 | The current screen of this session is not available | Vauban had no memory left to keep the screen of this session, or the session printed something too costly to follow | Tell an administrator: the log of `vauban-web` says which (`max_memory_bytes` for the first) |
 | The session has ended | The owner closed it, lost the connection, or it was disconnected | Nothing: use the recording if there is one |
 | Your connection is too slow to follow this session live | Your browser could not keep up | Check your link; the owner was not affected |
+| This page is too slow to follow the output of this session live | The session printed much more than your browser could draw | Open a new view, and keep its tab in front; the owner was not affected |
 | Your right to watch could not be re-checked | Vauban could not verify your permission and closed the view | Open it again in a moment |
 | Your login session has expired | Looking is not activity: an idle login expires as usual | Log in again |
 | The maximum duration of a live view was reached | A view lasts one hour at most by default | Open a new view, with a reason |
