@@ -763,10 +763,10 @@ async fn open_via_ipc(
                 let msg = result
                     .error
                     .unwrap_or_else(|| "Failed to establish MCP upstream TCP".to_string());
-                return Err(AppError::Internal(anyhow::anyhow!(msg)));
+                return Err(server_unreachable(msg));
             }
             Err(e) => {
-                return Err(AppError::Internal(anyhow::anyhow!(
+                return Err(server_unreachable(format!(
                     "MCP TcpConnect request failed: {e}"
                 )));
             }
@@ -888,11 +888,24 @@ async fn open_via_ipc(
             tracing::warn!(session_id = %session_uuid, "MCP visit ended while it was opening, refused by the proxy");
             Err(AppError::Conflict(ENDED_WHILE_OPENING.into()))
         }
-        Ok(opened) => Err(AppError::Internal(anyhow::anyhow!(
-            "proxy-mcp refused open: {}",
-            opened.error.unwrap_or_else(|| "unknown".to_string())
-        ))),
+        Ok(opened) => {
+            let error = opened.error.unwrap_or_else(|| "unknown".to_string());
+            let cause = format!("proxy-mcp refused open: {error}");
+            match shared::mcp_policy::open_retry_sentence(&error) {
+                Some(sentence) => Err(AppError::Unavailable { sentence, cause }),
+                None => Err(AppError::Internal(anyhow::anyhow!(cause))),
+            }
+        }
         Err(e) => Err(e),
+    }
+}
+
+/// The connection to the MCP server failed: an agent reads that it may
+/// try again, the log and the Connect page the cause.
+fn server_unreachable(cause: String) -> AppError {
+    AppError::Unavailable {
+        sentence: shared::mcp_policy::SERVER_UNREACHABLE,
+        cause,
     }
 }
 

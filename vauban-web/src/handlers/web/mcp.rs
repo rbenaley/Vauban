@@ -110,6 +110,7 @@ fn operator_message(err: &AppError) -> String {
         | AppError::NotFound(m)
         | AppError::Auth(m)
         | AppError::Conflict(m)
+        | AppError::Unavailable { cause: m, .. }
         | AppError::NotImplemented(m)
         | AppError::Config(m)
         | AppError::Ipc(m) => m.clone(),
