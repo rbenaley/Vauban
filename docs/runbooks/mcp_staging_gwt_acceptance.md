@@ -1016,11 +1016,14 @@ can be made to fail, and an asset with a stored upstream secret.
    `invalid_contract: order names an unknown step_id`; nobody is asked.
 3. Approve the plan of step 1, make the first tool fail, run it, then
    call the second. Pass: the agent reads the server's error; the second
-   call gets `-32030` or `-32033` and never reaches the server; the visit
-   is still open.
+   call never reaches the server and gets `-32602`, reason
+   `require_plan_story_for_human`: the mission is over, a new plan must be
+   approved. The visit is still open.
 4. Start a slow call and stop the agent before the answer. Pass: the
-   recording has one result line for it, `outcome` `unknown`,
-   `reason_code` `request_dropped`.
+   recording has exactly one result line for it. In tunnel mode the call
+   is cut with its connection: `outcome` `unknown`, `reason_code`
+   `request_dropped`. In direct mode vauban-web waits for the server:
+   `outcome` `ok` with the answer the agent did not read.
 5. Edit the asset, change its port, leave the secret blank, save. Pass:
    refused, the secret is asked again, the address did not change. Type
    the secret and save. Pass: saved, and the audit line names both
