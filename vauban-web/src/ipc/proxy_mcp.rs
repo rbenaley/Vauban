@@ -135,6 +135,7 @@ pub struct McpHitlPendingEntry {
     pub plan_story_json: String,
     pub mandate_id: String,
     pub sealed_digest: String,
+    pub arguments_view: String,
 }
 
 #[derive(Debug, Clone)]
@@ -555,6 +556,7 @@ impl ProxyMcpClient {
                 plan_story_json,
                 mandate_id,
                 sealed_digest,
+                arguments_view,
             } => {
                 debug!(
                     session_id = %session_id,
@@ -580,6 +582,7 @@ impl ProxyMcpClient {
                             plan_story_json,
                             mandate_id,
                             sealed_digest,
+                            arguments_view,
                         },
                     );
                 }

@@ -150,9 +150,10 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 plan_story_json: "y".into(),
                 mandate_id: "m".into(),
                 sealed_digest: "d".into(),
+                arguments_view: "a".into(),
             },
             47,
-            "2f017301700174016201650175016b01630179016d0164",
+            "2f017301700174016201650175016b01630179016d01640161",
         ),
         (
             "McpSessionStateNotify",

@@ -2109,3 +2109,13 @@ async fn the_tunnel_required_answer_is_frozen() {
                "error": {"code": -32003, "message": "tunnel_required"}})
     );
 }
+
+/// What an approver reads first when a call's arguments are cut.
+#[test]
+fn the_incomplete_arguments_sentence_is_frozen() {
+    let view = shared::mcp_args_view::args_view(Some(&json!({"t": "x".repeat(70_000)})));
+    assert_eq!(
+        view.lines().next().unwrap(),
+        "INCOMPLETE: only the first 65536 of 70013 bytes are shown. Deny the call if you need to read the rest."
+    );
+}

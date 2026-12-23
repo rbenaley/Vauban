@@ -37,6 +37,9 @@ pub struct McpHitlListItem {
     pub sealed_digest: String,
     pub story: Option<McpHitlStory>,
     pub contract_steps: Vec<McpHitlContractStep>,
+    /// The call's arguments, secrets masked (`shared::mcp_args_view`);
+    /// empty for a plan.
+    pub arguments_view: String,
 }
 
 #[derive(Template)]

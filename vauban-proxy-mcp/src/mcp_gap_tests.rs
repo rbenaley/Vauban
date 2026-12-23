@@ -1304,3 +1304,43 @@ async fn an_open_the_audit_refuses_leaves_a_sealed_recording() {
     .await;
     assert_eq!(meta["partial"], true, "{meta}");
 }
+
+/// The approver receives the arguments of a waiting call, secrets masked
+/// and hidden characters written out; a plan's are in its steps.
+#[tokio::test]
+async fn attack_an_approver_reads_what_the_call_carries() {
+    let view_of = |e: &mut E2e| {
+        std::iter::from_fn(|| e.web_rx.try_recv().ok())
+            .find_map(|m| match m {
+                Message::McpHitlPendingNotify { arguments_view, .. } => Some(arguments_view),
+                _ => None,
+            })
+            .expect("web hears of the waiting call")
+    };
+    let mut e = hitl_session(false).await;
+    let (_, out) = e
+        .call(
+            "echo",
+            json!({"msg": "delete admin \u{202e}bob", "password": "Pw-approver-1"}),
+        )
+        .await;
+    assert_eq!(out["error"]["code"], rpc_codes::APPROVAL_REQUIRED, "{out}");
+    let view = view_of(&mut e);
+    assert!(view.contains(r"delete admin \u{202e}bob"), "{view}");
+    assert!(
+        view.contains("***") && !view.contains("Pw-approver-1"),
+        "{view}"
+    );
+
+    let mut e = hitl_session(true).await;
+    let (_, out) = e.call("echo", sealed_call("one")).await;
+    assert_eq!(out["error"]["code"], rpc_codes::APPROVAL_REQUIRED, "{out}");
+    assert_eq!(view_of(&mut e), "");
+}
+
+/// The largest view and the largest plan each fit web's channel.
+#[test]
+fn a_waiting_call_always_fits_the_channel_to_web() {
+    let most = shared::mcp_args_view::MAX_ARGS_VIEW_BYTES + sealed_step::MAX_PLAN_BYTES;
+    assert!(most + 16 * 1024 < shared::ipc::MAX_MESSAGE_SIZE);
+}

@@ -309,6 +309,7 @@ async fn announce(
         plan_story_json: String::new(),
         mandate_id: String::new(),
         sealed_digest: String::new(),
+        arguments_view: String::new(),
     })
     .unwrap();
     for _ in 0..250 {

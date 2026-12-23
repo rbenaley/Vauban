@@ -320,6 +320,7 @@ async fn a_hitl_pending_whose_reviewers_cannot_be_read_is_logged_as_an_error() {
         plan_story_json: String::new(),
         mandate_id: String::new(),
         sealed_digest: String::new(),
+        arguments_view: String::new(),
     })
     .unwrap();
 

@@ -174,6 +174,7 @@ async fn enrich_pendings(
             sealed_digest: entry.sealed_digest,
             story,
             contract_steps,
+            arguments_view: entry.arguments_view,
         };
         if is_own {
             own.push(item);
@@ -407,8 +408,7 @@ fn parse_contract_steps(plan_contract_json: &str) -> Vec<McpHitlContractStep> {
         .filter_map(|s| {
             let args = s.get("arguments").cloned().unwrap_or(serde_json::json!({}));
             let redacted = shared::json_redact::redact_sensitive_json(&args);
-            let arguments_redacted =
-                serde_json::to_string(&redacted).unwrap_or_else(|_| "{}".into());
+            let arguments_redacted = shared::mcp_args_view::visible(&redacted.to_string());
             Some(McpHitlContractStep {
                 step_id: s.get("step_id")?.as_str()?.to_string(),
                 operation: s.get("operation")?.as_str()?.to_string(),

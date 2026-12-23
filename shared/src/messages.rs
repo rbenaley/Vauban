@@ -4279,6 +4279,9 @@ pub enum Message {
         plan_story_json: String,
         mandate_id: String,
         sealed_digest: String,
+        /// The call's arguments as the approver reads them
+        /// (`mcp_args_view`). Empty for a plan: its steps carry them.
+        arguments_view: String,
     },
     /// Proxy → Web: session entered/left `suspended` (envelope auto-suspend, etc.).
     McpSessionStateNotify {
@@ -6900,6 +6903,7 @@ mod tests {
             plan_story_json: "{}".into(),
             mandate_id: "m1".into(),
             sealed_digest: "dd".into(),
+            arguments_view: "{}".into(),
         };
         let decoded: Message = deserialize(&serialize(&pending));
         assert!(matches!(decoded, Message::McpHitlPendingNotify { .. }));
