@@ -2250,6 +2250,20 @@ pub async fn update_asset_web(
         effective_asset_type,
         form.mcp_forward_identity.as_deref(),
     );
+    if crate::services::mcp_session::mcp_secret_would_follow(
+        &existing,
+        effective_asset_type,
+        form.hostname.trim(),
+        form.port,
+        &connection_config,
+        password.is_some(),
+    ) {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(crate::services::mcp_session::MCP_SECRET_NEEDS_RETYPING),
+            &format!("/assets/manage/{asset_uuid}/edit"),
+        );
+    }
     // A forwarding asset gets its identity signing pair only when the vault
     // can seal it: a private key never rests in clear in the database.
     // Without a vault the open is refused until a key is sealed.
@@ -2460,11 +2474,21 @@ pub async fn update_asset_web(
             &format!("/assets/manage/{asset_uuid}/edit"),
         ),
         Ok(_) => {
+            let details = if mcp_upstream_moved {
+                crate::services::mcp_session::mcp_upstream_change_details(
+                    &existing,
+                    form.hostname.trim(),
+                    form.port,
+                    &connection_config,
+                )
+            } else {
+                format!(r#"{{"asset":"{asset_uuid}"}}"#)
+            };
             crate::services::emit_audit(
                 &state,
                 crate::ipc::AuditEvent::new(
                     shared::messages::AuditEventType::AssetUpdated,
-                    format!(r#"{{"asset":"{asset_uuid}"}}"#),
+                    details,
                 )
                 .user(auth_user.uuid.clone()),
             );
