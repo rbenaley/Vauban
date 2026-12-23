@@ -1262,10 +1262,11 @@ async fn attack_changing_ipv6_address_does_not_reset_the_rate_limit() {
     }
 }
 
-/// The handler itself refuses a body over 1 MiB, even when a router in
-/// front of it lets one through.
+/// The handler itself refuses a body over 1 MiB, a header too large and a
+/// request without a ticket, even when a router in front of it lets one
+/// through.
 #[tokio::test]
-async fn relay_refuses_an_oversize_body_on_its_own() {
+async fn relay_refuses_what_its_gate_refuses_on_its_own() {
     use axum::extract::State;
     use vauban_web::handlers::mcp_relay::relay_mcp;
     use vauban_web::middleware::client_addr::ClientAddr;
@@ -1274,16 +1275,33 @@ async fn relay_refuses_an_oversize_body_on_its_own() {
     let leaf = attach_leaf(&mut state);
     let relays = Arc::clone(&leaf.relays);
     spawn_leaf(leaf);
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert("authorization", "Bearer vbw_ticket".parse().unwrap());
-    let response = relay_mcp(
-        State(state),
-        ClientAddr("127.0.0.1:4000".parse().unwrap()),
-        headers,
-        axum::body::Bytes::from(vec![b'a'; 1_048_577]),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let cases = [
+        (
+            Some("Bearer vbw_ticket".to_string()),
+            1_048_577,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            Some(format!("Bearer vbw_{}", "a".repeat(64 * 1024))),
+            2,
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+        ),
+        (None, 2, StatusCode::UNAUTHORIZED),
+    ];
+    for (bearer, len, refusal) in cases {
+        let mut headers = axum::http::HeaderMap::new();
+        if let Some(bearer) = bearer {
+            headers.insert("authorization", bearer.parse().unwrap());
+        }
+        let response = relay_mcp(
+            State(state.clone()),
+            ClientAddr("127.0.0.1:4000".parse().unwrap()),
+            headers,
+            axum::body::Bytes::from(vec![b'a'; len]),
+        )
+        .await;
+        assert_eq!(response.status(), refusal);
+    }
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(*relays.lock().unwrap(), 0);
 }

@@ -308,6 +308,36 @@ async fn a_plan_not_sealed_waits_again_whatever_happens_meanwhile() {
     }
 }
 
+/// The visit is gone when access refuses to seal its plan: nothing is left
+/// to put back, and the decision is still corrected on record.
+#[tokio::test]
+async fn a_plan_not_sealed_for_a_visit_gone_is_corrected_on_record() {
+    let mut e = hitl_session(true).await;
+    let (state, sid) = (e.state.clone(), e.sid.clone());
+    e.state.access_guard = Some(scripted_access_guard(move |req| match req {
+        AccessRequest::SealMcpMandate { .. } => {
+            state.lock_inner().sessions.remove(&sid);
+            AccessResponse::McpMandateSealDenied {
+                reason: "store down".into(),
+            }
+        }
+        _ => AccessResponse::McpMandateAck,
+    }));
+    let pid = first_hitl_call(
+        &mut e,
+        json!({"msg": "seal-ok", "vauban": crate::mcp_fix_e2e_tests::echo_mission("Seal the echo while access is down.")}),
+    )
+    .await;
+    decide(&e, &pid, "approve", "admin-e2e").await;
+    assert!(!e.state.lock_inner().sessions.contains_key(&e.sid));
+    assert!(
+        e.jsonl().iter().any(
+            |v| v["event"] == "mcp_hitl_decided_not_applied" && v["pending_id"] == pid.as_str()
+        )
+    );
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
 // ---- envelope ----------------------------------------------------------------
 
 /// Alert mode lets the call run even when the WORM refuses the alert.
