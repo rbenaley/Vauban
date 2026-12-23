@@ -73,7 +73,7 @@ vauban-supervisor/src/main.rs:~handle_audit_log_file_request(request_id, &segmen
 # hyper hands the request back only when the connection closes between
 # `ready()` and `try_send_request` (a race); the Lost branch next to it and
 # the NotSent from `ready()` are tested. A run may hit it by chance.
-vauban-proxy-mcp/src/upstream_http.rs:419  # [race:UpstreamError::NotSent] connection closed between ready() and try_send_request
+vauban-proxy-mcp/src/upstream_http.rs:482  # [race:UpstreamError::NotSent] connection closed between ready() and try_send_request
 
 # MCP access matrix: Askama render of a fixed template cannot fail at run time.
 vauban-web/src/handlers/web/mcp_access.rs:642
@@ -137,7 +137,7 @@ vauban-proxy-mcp/src/main.rs:~reason = %refusal.detail(),
 # `if fresh` around an info! whose fields are evaluated only when INFO is
 # enabled for the proxy, which `cargo test` does not install. The path is
 # tested (a_tool_one_caller_cannot_see_stays_with_the_others).
-vauban-proxy-mcp/src/server_compare.rs:480
+vauban-proxy-mcp/src/server_compare.rs:503
 
 # Production main starts the drift mail sweep; tests start it themselves
 # (the_sweep_sends_a_mail_left_due_at_start).
@@ -163,7 +163,7 @@ vauban-web/src/tasks/cleanup.rs:~Err(e) => error!(error = %e, "Failed to release
 # refuses it; the refusal (fail closed, no unsigned request) cannot run.
 # The header itself is tested (a_signed_identity_rides_every_request_and_verifies).
 vauban-proxy-mcp/src/upstream_http.rs:~UpstreamError::Protocol("signed identity is not a header value".into())
-vauban-proxy-mcp/src/upstream_http.rs:397
+vauban-proxy-mcp/src/upstream_http.rs:460
 # Fail-closed branches of the JSON Schema checker that no input reaches:
 # - 1275: `decimal()` fails only if Rust's `{:e}` text of a finite f64 did
 #   not parse back (an integer is always exact); `num()` already refuses
@@ -249,22 +249,22 @@ vauban-proxy-mcp/src/fd_passing.rs:~Err(e) => warn!(attempt, error = %e, "mcp_pr
 # (the binary, profiled). Its dev HTTP-only mode (no supervisor, web or data
 # pipe) has no listener and never exits by itself; a killed process writes
 # no coverage profile, so the lines only that mode reaches stay unmeasured.
-vauban-proxy-mcp/src/main.rs:5794  # `}`: vault IPC absent and not supervised
-vauban-proxy-mcp/src/main.rs:5817  # `Err(e) =>` token key missing, not supervised
-vauban-proxy-mcp/src/main.rs:5818  # its `warn!(`
-vauban-proxy-mcp/src/main.rs:5843  # `Err(e) =>` AccessGuard not wired, not supervised
-vauban-proxy-mcp/src/main.rs:5844  # its `warn!(`
-vauban-proxy-mcp/src/main.rs:5849  # its `None`
-vauban-proxy-mcp/src/main.rs:5954  # `}`: `if supervised` not taken
+vauban-proxy-mcp/src/main.rs:5841  # `}`: vault IPC absent and not supervised
+vauban-proxy-mcp/src/main.rs:5864  # `Err(e) =>` token key missing, not supervised
+vauban-proxy-mcp/src/main.rs:5865  # its `warn!(`
+vauban-proxy-mcp/src/main.rs:5890  # `Err(e) =>` AccessGuard not wired, not supervised
+vauban-proxy-mcp/src/main.rs:5891  # its `warn!(`
+vauban-proxy-mcp/src/main.rs:5896  # its `None`
+vauban-proxy-mcp/src/main.rs:6002  # `}`: `if supervised` not taken
 vauban-proxy-mcp/src/main.rs:~drop(tcp_tx);  # no FD passing socket: dev mode only
-vauban-proxy-mcp/src/main.rs:6007  # its closing `}`
-vauban-proxy-mcp/src/main.rs:6019  # `} else {`: no supervisor channel, dev mode only
+vauban-proxy-mcp/src/main.rs:6055  # its closing `}`
+vauban-proxy-mcp/src/main.rs:6067  # `} else {`: no supervisor channel, dev mode only
 vauban-proxy-mcp/src/main.rs:~drop(lease_rx);  # same branch
 vauban-proxy-mcp/src/main.rs:~drop(tcp_rx);  # same branch
-vauban-proxy-mcp/src/main.rs:6022  # its closing `}`
-vauban-proxy-mcp/src/main.rs:6063  # `}`: no data pipe, dev mode only
+vauban-proxy-mcp/src/main.rs:6070  # its closing `}`
+vauban-proxy-mcp/src/main.rs:6111  # `}`: no data pipe, dev mode only
 vauban-proxy-mcp/src/main.rs:~let _ = shutdown_rx.recv().await;  # dev mode waits forever
-vauban-proxy-mcp/src/main.rs:6066  # `let _ = shutdown_tx.send(());` after it
+vauban-proxy-mcp/src/main.rs:6114  # `let _ = shutdown_tx.send(());` after it
 # The supervisor's identity never arriving takes the 30 s wall-clock
 # deadline; the wait loop, its Pong, its install and its broken-pipe exit
 # are tested (early_ping_gets_a_zero_stats_pong_then_identity_installs,
@@ -272,20 +272,20 @@ vauban-proxy-mcp/src/main.rs:6066  # `let _ = shutdown_tx.send(());` after it
 vauban-proxy-mcp/src/main.rs:~timed out waiting for McpTunnelIdentityProvision
 # The sandbox is a no-op on macOS and cannot be made to fail on FreeBSD
 # from a test; its refusal path is the generic one of every leaf.
-vauban-proxy-mcp/src/main.rs:5981  # `Err(e) =>` of setup_service_sandbox_with_listeners
+vauban-proxy-mcp/src/main.rs:6029  # `Err(e) =>` of setup_service_sandbox_with_listeners
 vauban-proxy-mcp/src/main.rs:~failed to setup service sandbox
-vauban-proxy-mcp/src/main.rs:5983  # its `return ExitCode::FAILURE;`
+vauban-proxy-mcp/src/main.rs:6031  # its `return ExitCode::FAILURE;`
 # llvm-cov never counts a tracing field written on a line of its own,
 # though the binary logs it at INFO (the boot tests read that log).
 vauban-proxy-mcp/src/main.rs:~recording_dir = %audit.recording_dir().display(),
 # Discovery: `post` answers a request with an id only with a JSON-RPC
 # response object (upstream_http::answers); the `}` is the region of the
 # `if let Value::Object` not taken.
-vauban-proxy-mcp/src/main.rs:5461
+vauban-proxy-mcp/src/main.rs:5508
 # The web IPC task ends on the shutdown broadcast, which it polls every
 # 50 ms; the process exits as soon as main() returns, often first. The
 # task's run is measured (e2e_full_topology_boots_announces_itself_to_web_and_serves).
-vauban-proxy-mcp/src/main.rs:6046  # [race:});] end of the spawned web_ipc_loop task
+vauban-proxy-mcp/src/main.rs:6094  # [race:});] end of the spawned web_ipc_loop task
 
 # web and access coverage
 # llvm-cov counts the closing brace of the write-through `if let (Some(pool),
@@ -310,10 +310,10 @@ vauban-web/src/handlers/web/mcp_access.rs:531  # Err arm of that render (list)
 vauban-web/src/handlers/web/mcp_access.rs:533  # same
 vauban-web/src/handlers/web/mcp_access.rs:535  # same
 vauban-web/src/handlers/web/mcp_access.rs:594  # Err arm of that render (create)
-vauban-web/src/handlers/web/mcp_access.rs:875  # Err arm of that render (detail)
-vauban-web/src/handlers/web/mcp_access.rs:953  # Err arm of that render (edit)
+vauban-web/src/handlers/web/mcp_access.rs:900  # Err arm of that render (detail)
+vauban-web/src/handlers/web/mcp_access.rs:978  # Err arm of that render (edit)
 vauban-web/src/handlers/web/mcp_hitl.rs:87  # Err arm of that render (HITL queue)
-vauban-web/src/handlers/web/mcp.rs:417  # Err arm of that render (session page)
+vauban-web/src/handlers/web/mcp.rs:416  # Err arm of that render (session page)
 # Defence in depth: WebAuthUser (Connect) and AuthUser (API hop 1) only
 # extract an MFA-verified principal, so neither handler sees one without MFA.
 vauban-web/src/handlers/web/mcp.rs:~return fail_connect(is_htmx, flash, "MFA verification required for this asset");  # unreachable behind WebAuthUser
@@ -327,7 +327,7 @@ vauban-web/src/ipc/proxy_mcp.rs:~Err(_) => Vec::new(),  # poisoned mutex
 vauban-web/src/handlers/mcp_relay.rs:~Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),  # RateLimiter::check never returns Err
 # The virtual "All assets" group is seeded by migration and holds every
 # asset, so an asset is never in no group at all.
-vauban-web/src/services/mcp_drift.rs:629  # return None when the asset is in no group (virtual group always present)
+vauban-web/src/services/mcp_drift.rs:663  # return None when the asset is in no group (virtual group always present)
 vauban-web/src/services/mcp_session.rs:183  # return when the asset is in no group (virtual group always present)
 vauban-web/src/services/mcp_session.rs:258  # same
 # A database error (not a refusal) from the last-superuser check, between
