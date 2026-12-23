@@ -313,7 +313,7 @@ vauban-web/src/handlers/web/mcp_access.rs:594  # Err arm of that render (create)
 vauban-web/src/handlers/web/mcp_access.rs:900  # Err arm of that render (detail)
 vauban-web/src/handlers/web/mcp_access.rs:978  # Err arm of that render (edit)
 vauban-web/src/handlers/web/mcp_hitl.rs:87  # Err arm of that render (HITL queue)
-vauban-web/src/handlers/web/mcp.rs:416  # Err arm of that render (session page)
+vauban-web/src/handlers/web/mcp.rs:417  # Err arm of that render (session page)
 # Defence in depth: WebAuthUser (Connect) and AuthUser (API hop 1) only
 # extract an MFA-verified principal, so neither handler sees one without MFA.
 vauban-web/src/handlers/web/mcp.rs:~return fail_connect(is_htmx, flash, "MFA verification required for this asset");  # unreachable behind WebAuthUser

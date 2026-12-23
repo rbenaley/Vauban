@@ -116,6 +116,35 @@ pub const RULE_TOOLS_NOT_APPROVED: &str = "tool(s) not approved on this asset gr
 /// opening it. vauban-web answers 409 to it, not an internal error.
 pub const OPEN_TERMINATED: &str = "Session terminated";
 
+/// `McpSessionOpened.error` when the proxy holds no connection to the MCP
+/// server for the visit.
+pub const OPEN_UPSTREAM_UNAVAILABLE: &str = "Upstream connection unavailable";
+
+/// What `McpSessionOpened.error` holds when the vault did not answer.
+pub const OPEN_VAULT_UNAVAILABLE: &str = "the vault is unavailable, try again";
+
+/// What the caller reads when an open failed on something that may come
+/// back by itself, or `None` for any other refusal. `error` is
+/// `McpSessionOpened.error`; its detail stays in the logs.
+#[must_use]
+pub fn open_retry_sentence(error: &str) -> Option<&'static str> {
+    if error == OPEN_UPSTREAM_UNAVAILABLE {
+        Some(SERVER_UNREACHABLE)
+    } else if error.contains(OPEN_VAULT_UNAVAILABLE) {
+        Some(VAULT_NOT_ANSWERING)
+    } else {
+        None
+    }
+}
+
+/// An open refused because the MCP server does not take connections.
+pub const SERVER_UNREACHABLE: &str =
+    "The MCP server cannot be reached. Try again in a moment; if it lasts, tell an administrator.";
+
+/// An open refused because the vault did not open the asset's secret.
+pub const VAULT_NOT_ANSWERING: &str =
+    "The Vauban vault is not answering. Try again in a moment; if it lasts, tell an administrator.";
+
 /// Tool names a rule names (any of its three columns) that `approved`
 /// does not contain. Blank entries are not names and are ignored.
 pub fn rule_tools_outside(

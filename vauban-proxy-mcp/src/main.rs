@@ -4434,7 +4434,7 @@ async fn open_with_parts(
             request_id,
             session_id,
             success: false,
-            error: Some("Upstream connection unavailable".to_string()),
+            error: Some(shared::mcp_policy::OPEN_UPSTREAM_UNAVAILABLE.to_string()),
         });
     };
     let tcp = match claim_pending_wait(&pending_map, &session_id, Duration::from_secs(2)).await {
@@ -4450,7 +4450,7 @@ async fn open_with_parts(
                     request_id,
                     session_id,
                     success: false,
-                    error: Some("Upstream connection unavailable".to_string()),
+                    error: Some(shared::mcp_policy::OPEN_UPSTREAM_UNAVAILABLE.to_string()),
                 });
             }
         },
@@ -4463,7 +4463,7 @@ async fn open_with_parts(
                 request_id,
                 session_id,
                 success: false,
-                error: Some("Upstream connection unavailable".to_string()),
+                error: Some(shared::mcp_policy::OPEN_UPSTREAM_UNAVAILABLE.to_string()),
             });
         }
     };

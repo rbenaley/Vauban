@@ -25,6 +25,7 @@ use crate::fixtures::{TestUser, create_test_user, unique_name};
 use crate::web::mcp_gaps_e2e_test::{
     MockProxy, connect, cookie, grant, hop1, load, mcp_asset, rows_of, terminates, toast,
 };
+use crate::web::mcp_handler_paths_e2e_test::supervisor;
 
 const ASKED: &str = "what the caller typed at the open";
 const APPROVED: &str = "what the approver read and approved";
@@ -355,6 +356,73 @@ async fn attack_a_visit_ended_while_it_opens_gives_no_ticket() {
         );
     }
 
+    test_db::cleanup(&mut conn).await;
+}
+
+/// What may come back by itself answers 503 with a sentence that says to
+/// try again: an MCP server that takes no connection (the supervisor or
+/// the proxy says so), a vault that does not answer. The cause stays in
+/// the log, no row and no ticket are left. A refusal that will not pass
+/// later stays a 500 that says nothing of trying again.
+#[tokio::test]
+#[serial]
+async fn attack_an_open_that_may_pass_later_says_so_and_leaks_no_cause() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_503")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let server_down = "The MCP server cannot be reached. Try again in a moment; if it lasts, tell an administrator.";
+    let vault_down = "The Vauban vault is not answering. Try again in a moment; if it lasts, tell an administrator.";
+    let refused = "Internal server error";
+
+    for (broker, answer, status, says) in [
+        (Some(false), None, 503, server_down),
+        (None, None, 503, server_down),
+        (
+            Some(true),
+            Some("Upstream connection unavailable"),
+            503,
+            server_down,
+        ),
+        (
+            Some(true),
+            Some(
+                "Credential decrypt failed: the vault is unavailable, try again: vault did not answer in time",
+            ),
+            503,
+            vault_down,
+        ),
+        (
+            Some(true),
+            Some(
+                "Identity cannot be signed: the vault is unavailable, try again: vault connection closed",
+            ),
+            503,
+            vault_down,
+        ),
+        (Some(true), Some("Credential refused: forged"), 500, refused),
+        (Some(true), Some("Access denied"), 500, refused),
+    ] {
+        let proxy = MockProxy::spawn(answer, None);
+        let mut state = proxy.state(app);
+        state.supervisor = Some(supervisor(broker));
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let resp = api_open(app, &server, &user, &asset).await;
+        assert_eq!(resp.status_code().as_u16(), status, "{}", resp.text());
+        assert_eq!(
+            resp.json::<Value>(),
+            json!({"error": says, "status": status}),
+            "{broker:?} {answer:?}"
+        );
+        let rows: i64 = proxy_sessions::table
+            .filter(proxy_sessions::user_id.eq(user.user.id))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "{broker:?} {answer:?}");
+    }
     test_db::cleanup(&mut conn).await;
 }
 

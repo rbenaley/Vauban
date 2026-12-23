@@ -55,6 +55,15 @@ pub enum AppError {
     #[error("Too many requests: {0}")]
     TooManyRequests(String),
 
+    /// 503 Service Unavailable: something the request needs did not
+    /// answer, and the same request may pass later. The caller of an API
+    /// reads `sentence`, which is fixed; `cause` goes to the log.
+    #[error("Unavailable: {cause}")]
+    Unavailable {
+        sentence: &'static str,
+        cause: String,
+    },
+
     #[error("Internal server error: {0}")]
     Internal(#[from] anyhow::Error),
 
@@ -104,6 +113,10 @@ impl IntoResponse for AppError {
             AppError::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
+            AppError::Unavailable { sentence, cause } => {
+                tracing::error!("Unavailable: {}", cause);
+                (StatusCode::SERVICE_UNAVAILABLE, sentence.to_string())
+            }
             AppError::Internal(e) => {
                 tracing::error!("Internal error: {}", e);
                 (
@@ -257,6 +270,19 @@ mod tests {
         let error = AppError::Auth("Invalid token".to_string());
         let response = error.into_response();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn an_unavailable_error_is_a_503() {
+        let error = AppError::Unavailable {
+            sentence: "Try again.",
+            cause: "refused".to_string(),
+        };
+        assert_eq!(error.to_string(), "Unavailable: refused");
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[test]

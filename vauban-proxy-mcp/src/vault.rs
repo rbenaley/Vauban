@@ -95,7 +95,7 @@ pub const SECRET_SEAL_REFUSED: &str = "the vault cannot open the secret with thi
 
 /// What an open reads first when the vault cannot answer; the detail
 /// (which way the pipe failed) follows.
-pub const VAULT_UNAVAILABLE_SENTENCE: &str = "the vault is unavailable, try again";
+pub const VAULT_UNAVAILABLE_SENTENCE: &str = shared::mcp_policy::OPEN_VAULT_UNAVAILABLE;
 
 /// How the vault words a seal its key does not open: the AES-GCM tag
 /// failed (a header rewritten over another ciphertext, a secret of the
