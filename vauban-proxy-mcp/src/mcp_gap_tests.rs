@@ -1344,3 +1344,25 @@ fn a_waiting_call_always_fits_the_channel_to_web() {
     let most = shared::mcp_args_view::MAX_ARGS_VIEW_BYTES + sealed_step::MAX_PLAN_BYTES;
     assert!(most + 16 * 1024 < shared::ipc::MAX_MESSAGE_SIZE);
 }
+
+/// Why an opening visit is over: its waiting terminate says so first, a
+/// closed or missing row otherwise; a live visit is not over.
+#[tokio::test]
+async fn an_opening_visit_ends_with_the_reason_of_its_terminate() {
+    let e = E2e::start(Mode::default()).await;
+    assert_eq!(e.state.ended_while_recording(&e.sid), None);
+    e.state.terminate_session(&e.sid, "ops");
+    let unnamed = Some("terminated_while_opening".to_string());
+    assert_eq!(e.state.ended_while_recording(&e.sid), unnamed);
+    assert_eq!(e.state.ended_while_recording("s-gone"), unnamed);
+    assert!(
+        e.state
+            .claim_visit(&e.sid, Message::McpProxyReady)
+            .is_some()
+    );
+    assert!(e.state.claim_visit(&e.sid, terminate(&e.sid)).is_none());
+    assert_eq!(
+        e.state.ended_while_recording(&e.sid).as_deref(),
+        Some("user_terminated")
+    );
+}

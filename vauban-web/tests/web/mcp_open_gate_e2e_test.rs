@@ -337,6 +337,35 @@ async fn attack_a_visit_ended_while_it_opens_gives_no_ticket() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// The database is lost while the proxy opens the visit: whether it was
+/// ended meanwhile cannot be read, so it gives no ticket and is closed.
+#[tokio::test]
+#[serial]
+async fn attack_an_open_that_cannot_be_confirmed_gives_no_ticket() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_db")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let (proxy, mut opening, go) = MockProxy::spawn_held();
+    let mut state = proxy.state(app);
+    state.db_pool = vauban_web::db::create_pool(&state.config).await.unwrap();
+    let pool = state.db_pool.clone();
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let (resp, sid) = tokio::join!(api_open(app, &server, &user, &asset), async {
+        let sid = opening.recv().await.unwrap();
+        pool.close();
+        go.send(()).unwrap();
+        sid
+    });
+    assert_eq!(resp.status_code().as_u16(), 409, "{}", resp.text());
+    assert!(!resp.text().contains("vbw_"));
+    let closed = (sid, "open_not_confirmed".to_string());
+    assert!(terminates(&proxy.received().await).contains(&closed));
+
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The safety net resends the close of an MCP visit whatever ended it,
 /// and leaves alone an SSH session its user ended and a live MCP visit.
 #[tokio::test]

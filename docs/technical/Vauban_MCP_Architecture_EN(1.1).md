@@ -2224,6 +2224,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| The reason an opening visit ended with (`an_opening_visit_ends_with_the_reason_of_its_terminate`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | The shim sends once more only what was not sent, or what changes nothing (`what_was_not_sent_or_changes_nothing_is_sent_once_more`) | `vauban-mcp/src/relay.rs` |
 | What an approver reads of a call: secrets masked, hidden characters written as codes, a long text cut with its first line saying so (`secrets_are_masked_and_hidden_characters_are_written_out`, `long_arguments_are_cut_and_the_first_line_says_so`) | `shared/src/mcp_args_view.rs` |
 | MCP open under an approval: the granted duration and the approved justification replace the rule's and the caller's (`a_visit_runs_under_what_the_approver_granted`) | `vauban-web/src/services/mcp_session.rs` |
@@ -2416,6 +2417,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Attack: the database is lost while a visit opens: no ticket, the proxy closes it (`attack_an_open_that_cannot_be_confirmed_gives_no_ticket`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
 | Attack: a server that reads the call then hangs up sees it once (`attack_a_connection_cut_after_the_call_never_runs_it_twice`); the shim follows no redirect and speaks no plain HTTP (`attack_a_redirect_never_carries_the_call_elsewhere`) | `vauban-mcp/tests/hop1_origin_e2e_test.rs` |
 | Attack: the waiting call's arguments reach web masked and unhidden, none for a plan (`attack_an_approver_reads_what_the_call_carries`); the HITL page shows them as text to approver and requester (`attack_the_hitl_page_shows_a_calls_arguments_as_text`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | Attack: refusing another call leaves the mission in progress alone, in access too (`attack_refusing_another_call_does_not_break_the_mission`); a drift whose line the audit refuses still cuts the visit and reaches web (`attack_a_drift_the_audit_refuses_still_ends_the_visit`); 150 unknown methods or early requests write ten lines and one count (`attack_a_loop_of_unknown_methods_or_early_requests_is_coalesced`). An expired mission is `mission_expired`, not an outage (`an_expired_mission_never_reads_as_an_outage`); an open the audit refuses leaves a sealed partial recording (`an_open_the_audit_refuses_leaves_a_sealed_recording`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `mcp_relay_tests.rs` |
