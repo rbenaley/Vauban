@@ -1118,6 +1118,120 @@ async fn a_drift_applies_the_harshest_iam_of_the_rules_that_grant_the_asset() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Audit: a rule that is over, or not valid yet, chose the sanction too: an
+/// account could be deleted for a stale rule. Only the rules in force count.
+#[tokio::test]
+#[serial]
+async fn attack_a_rule_out_of_its_dates_sanctions_nobody() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let now = chrono::Utc::now();
+    let day = chrono::Duration::days(1);
+    for (from, until, applies) in [
+        (None, Some(now - day), false),
+        (Some(now + day), None, false),
+        (Some(now - day), Some(now + day), true),
+    ] {
+        test_db::cleanup(&mut conn).await;
+        let fx = seed_rule(&mut conn, app, "terminate").await;
+        second_rule(&mut conn, &fx, Some(&["purge_tasks"]), "suspend_group").await;
+        diesel::update(
+            access_rules::table
+                .filter(access_rules::user_group_id.eq(fx.ug_id))
+                .filter(access_rules::uuid.ne(fx.rule_uuid)),
+        )
+        .set((
+            access_rules::valid_from.eq(from),
+            access_rules::valid_until.eq(until),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let (_, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+        drift_tool(&app.app_state, &fx, visit, "purge_tasks")
+            .await
+            .unwrap();
+        assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+        assert_eq!(
+            member_of(&mut conn, fx.subject.user.id, fx.ug_id).await,
+            !applies,
+            "{from:?} {until:?}"
+        );
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Audit: a user who ended their own visit right after a drift escaped its
+/// sanction. The drift takes the visit over, once; a visit ended long ago,
+/// or by someone else, is left as it is.
+#[tokio::test]
+#[serial]
+async fn attack_leaving_right_after_a_drift_does_not_escape_the_sanction() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for (ago, by_owner, applies) in [(1, true, true), (3600, true, false), (1, false, false)] {
+        test_db::cleanup(&mut conn).await;
+        let fx = seed_rule(&mut conn, app, "suspend_group").await;
+        let mut state = enabled_mailer_state(app);
+        let log = crate::common::fake_audit(&mut state, true);
+        let (id, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+        let row = proxy_sessions::table
+            .filter(proxy_sessions::id.eq(id))
+            .first::<vauban_web::models::session::ProxySession>(&mut conn)
+            .await
+            .unwrap();
+        vauban_web::services::session_termination::terminate_live_session(
+            &state,
+            &row,
+            "user_terminated",
+            by_owner.then_some(fx.subject.user.id),
+        )
+        .await
+        .unwrap();
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+            .set(
+                proxy_sessions::disconnected_at
+                    .eq(chrono::Utc::now() - chrono::Duration::seconds(ago)),
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        // Twice: the second notify finds the drift already applied.
+        for _ in 0..2 {
+            drift_tool(&state, &fx, visit, "purge_tasks").await.unwrap();
+        }
+        let removals = lines_of(&log, shared::messages::AuditEventType::GroupMemberRemoved);
+        assert_eq!(removals.len(), usize::from(applies), "{ago} {by_owner}");
+        assert_eq!(
+            member_of(&mut conn, fx.subject.user.id, fx.ug_id).await,
+            !applies
+        );
+        let reason = if applies {
+            "mandate_drift"
+        } else {
+            "user_terminated"
+        };
+        assert_eq!(
+            session_reason(&mut conn, visit).await,
+            ("terminated".into(), Some(reason.into()))
+        );
+        if applies {
+            // Its decision is written on the next pass, by the drift.
+            vauban_web::services::mcp_recheck::decide_undecided_cuts(&state).await;
+            let (decision, actor): (Option<String>, Option<String>) = proxy_sessions::table
+                .filter(proxy_sessions::id.eq(id))
+                .select((proxy_sessions::decision_id, proxy_sessions::decision_actor))
+                .first(&mut conn)
+                .await
+                .unwrap();
+            assert!(decision.is_some());
+            assert_eq!(actor.as_deref(), Some("system:mandate_drift"));
+        }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
 /// No rule grants the visit any more (the rule is off, then the user is in
 /// no group at all): a drift still cuts the visit and removes no group.
 #[tokio::test]

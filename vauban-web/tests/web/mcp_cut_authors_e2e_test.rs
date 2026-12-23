@@ -642,3 +642,49 @@ async fn a_member_removal_without_a_database_connection_stamps_nothing() {
     assert_eq!(stamp_of(&mut conn, visit).await, (None, None));
     test_db::cleanup(&mut conn).await;
 }
+
+/// Audit: terminating an ended visit again rewrote when, and for a visit
+/// without a decision why, it ended. The first end stays; the proxy is
+/// told again.
+#[tokio::test]
+#[serial]
+async fn attack_terminating_an_ended_visit_again_rewrites_nothing() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("again")).await;
+    let (visit, _) = crate::web::mcp_contestation_user_zone_e2e_test::seed_terminated_mcp(
+        &mut conn,
+        user.user.id,
+        user.user.id,
+    )
+    .await;
+    let ended = chrono::Utc::now() - chrono::Duration::hours(2);
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(visit)))
+        .set((
+            proxy_sessions::disconnected_at.eq(ended),
+            proxy_sessions::decision_id.eq(None::<String>),
+            proxy_sessions::termination_reason.eq("access_revoked"),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let row = crate::web::mcp_gaps_e2e_test::load(&mut conn, visit).await;
+    let proxy = crate::web::mcp_gaps_e2e_test::MockProxy::spawn(None, None);
+    let again = vauban_web::services::session_termination::terminate_live_session(
+        &proxy.state(app),
+        &row,
+        "user_terminated",
+        Some(user.user.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.uuid, visit);
+    let kept = crate::web::mcp_gaps_e2e_test::load(&mut conn, visit).await;
+    assert_eq!(kept.disconnected_at, row.disconnected_at);
+    assert_eq!(kept.termination_reason.as_deref(), Some("access_revoked"));
+    assert_eq!(
+        crate::web::mcp_gaps_e2e_test::terminates(&proxy.received().await),
+        vec![(visit.to_string(), "user_terminated".to_string())]
+    );
+    test_db::cleanup(&mut conn).await;
+}

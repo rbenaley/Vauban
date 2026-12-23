@@ -97,6 +97,12 @@ pub async fn terminate_live_session(
         }
     };
 
+    // An MCP visit already ended keeps how and when it ended.
+    let not_an_ended_visit = || {
+        proxy_sessions::session_type
+            .ne(SessionType::Mcp)
+            .or(proxy_sessions::status.ne("terminated"))
+    };
     // The flip and, for an MCP visit, its decision are one transaction:
     // a second cut of the same visit waits on the row until the first
     // one's decision is written, so the cut that ended the visit is the
@@ -106,7 +112,7 @@ pub async fn terminate_live_session(
         let reason = reason.to_string();
         conn.transaction::<_, diesel::result::Error, _>(|c| {
             Box::pin(async move {
-                let updated: ProxySession = if is_recording {
+                let written = if is_recording {
                     let path_anchor = session.connected_at.unwrap_or(now);
                     let computed = crate::services::recording_hydrator::recording_dir_for_session(
                         &state.config.recording.storage_path,
@@ -120,24 +126,44 @@ pub async fn terminate_live_session(
                         (Some(named), true) => named.clone(),
                         _ => computed,
                     };
-                    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(session.id)))
-                        .set((
-                            proxy_sessions::status.eq("terminated"),
-                            proxy_sessions::disconnected_at.eq(now),
-                            proxy_sessions::is_recorded.eq(true),
-                            proxy_sessions::recording_path.eq(&rec_path),
-                        ))
-                        .get_result::<ProxySession>(c)
-                        .await
+                    diesel::update(
+                        proxy_sessions::table
+                            .filter(proxy_sessions::id.eq(session.id))
+                            .filter(not_an_ended_visit()),
+                    )
+                    .set((
+                        proxy_sessions::status.eq("terminated"),
+                        proxy_sessions::disconnected_at.eq(now),
+                        proxy_sessions::is_recorded.eq(true),
+                        proxy_sessions::recording_path.eq(&rec_path),
+                    ))
+                    .get_result::<ProxySession>(c)
+                    .await
                 } else {
-                    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(session.id)))
-                        .set((
-                            proxy_sessions::status.eq("terminated"),
-                            proxy_sessions::disconnected_at.eq(now),
-                        ))
-                        .get_result::<ProxySession>(c)
-                        .await
-                }?;
+                    diesel::update(
+                        proxy_sessions::table
+                            .filter(proxy_sessions::id.eq(session.id))
+                            .filter(not_an_ended_visit()),
+                    )
+                    .set((
+                        proxy_sessions::status.eq("terminated"),
+                        proxy_sessions::disconnected_at.eq(now),
+                    ))
+                    .get_result::<ProxySession>(c)
+                    .await
+                };
+                let updated = match written {
+                    // Already ended (or gone, which the read says): only
+                    // the proxy is told again.
+                    Err(diesel::result::Error::NotFound) => {
+                        let row = proxy_sessions::table
+                            .filter(proxy_sessions::id.eq(session.id))
+                            .first::<ProxySession>(c)
+                            .await?;
+                        return Ok((row, None));
+                    }
+                    other => other?,
+                };
                 let minted = if updated.session_type == SessionType::Mcp {
                     record_mcp_decision(c, &updated, &reason, decided_by, now).await
                 } else {

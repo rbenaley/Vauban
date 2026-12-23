@@ -704,6 +704,34 @@ async fn mcp_recheck_cuts_a_visit_whose_tools_access_cannot_compute() {
     fresh(app).await;
 }
 
+/// Audit: rules the database cannot read were taken as "no approval
+/// needed". The visit is cut, as when vauban-access cannot answer.
+#[tokio::test]
+#[serial]
+async fn mcp_recheck_cuts_a_visit_whose_approval_rules_cannot_be_read() {
+    use vauban_web::services::mcp_recheck::run_once;
+    let app = TestApp::spawn().await;
+    fresh(app).await;
+    let g = granted(app, "mr_rules").await;
+    let proxy = MockProxy::spawn(None, None);
+    let state = proxy.state(app);
+    let (logs, _guard) = capture();
+
+    let mut hold = crate::common::RowHold::lock_table(app, "asset_groups").await;
+    let other = async {
+        hold.cancel_waiter("SELECT \"asset_groups\".\"id\"").await;
+        hold.commit().await;
+    };
+    let ((updated, terminated), ()) = tokio::join!(run_once(&state), other);
+    assert_eq!((updated, terminated), (0, 1), "{}", logs.text());
+    assert_eq!(
+        status_and_reason(app, g.visit).await,
+        ("terminated".into(), Some("access_check_failed".into()))
+    );
+    assert!(logs.text().contains("approval rules unreadable"));
+    fresh(app).await;
+}
+
 /// The narrower tool list cannot reach proxy-mcp (the link is gone): the
 /// visit is cut (`policy_update_failed`) rather than left with its old
 /// tools, and the lost terminate is logged.

@@ -170,6 +170,8 @@ async fn set_status_if_open(
     diesel::update(
         proxy_sessions
             .filter(uuid_col.eq(session_uuid))
+            // The MCP proxy speaks for MCP visits only.
+            .filter(crate::schema::proxy_sessions::session_type.eq(SessionType::Mcp))
             .filter(status_col.eq_any(SessionStatus::OPEN_AS_STR)),
     )
     .set(status_col.eq(status.as_str()))
@@ -239,6 +241,8 @@ async fn apply_proxy_termination(
     let ended = diesel::update(
         proxy_sessions
             .filter(uuid_col.eq(session_uuid))
+            // The MCP proxy speaks for MCP visits only.
+            .filter(crate::schema::proxy_sessions::session_type.eq(SessionType::Mcp))
             .filter(status_col.eq_any(SessionStatus::OPEN_AS_STR)),
     )
     .set((

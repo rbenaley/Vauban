@@ -1290,6 +1290,20 @@ async fn suspend_and_resume_need_an_mcp_visit_and_proxy_mcp() {
         err.to_string().contains("unknown MCP state notify status"),
         "{err}"
     );
+    // Audit: what vauban-proxy-mcp says of another protocol's session
+    // changes nothing: it could end or pause any session of the bastion.
+    for said in ["suspended", "active", "terminated"] {
+        apply_proxy_state_notify(&state, &ssh.uuid.to_string(), said, "r")
+            .await
+            .unwrap();
+        let kept: (String, Option<String>) = proxy_sessions::table
+            .find(ssh.id)
+            .select((proxy_sessions::status, proxy_sessions::termination_reason))
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(kept, ("active".to_string(), None), "{said}");
+    }
     let status: String = proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(mcp_uuid))
         .select(proxy_sessions::status)

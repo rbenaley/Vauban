@@ -288,12 +288,38 @@ pub async fn run_once(state: &AppState) -> (usize, usize) {
         // to proxy (T1 never-widen). Next tools/call for a removed tool → -32001;
         // newly HITL-flagged tools gate mid-session. Do NOT send
         // envelope_on_exceed=throttle (would clobber asset suspend mode).
-        let rule_hitl = resolve_rule_hitl_tools(&mut conn, row.user_id, &asset)
-            .await
-            .unwrap_or_default();
-        let rule_plan = resolve_rule_require_plan_tools(&mut conn, row.user_id, &asset)
-            .await
-            .unwrap_or_default();
+        // Rules that cannot be read are not "no approval needed": the visit
+        // ends, as when vauban-access cannot answer.
+        let gates = async {
+            let hitl = resolve_rule_hitl_tools(&mut conn, row.user_id, &asset).await?;
+            let plan = resolve_rule_require_plan_tools(&mut conn, row.user_id, &asset).await?;
+            Ok::<_, crate::error::AppError>((hitl, plan))
+        }
+        .await;
+        let (rule_hitl, rule_plan) = match gates {
+            Ok(gates) => gates,
+            Err(e) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "mcp recheck: approval rules unreadable — terminating (fail-closed)"
+                );
+                if terminate_mcp(
+                    state,
+                    &mut conn,
+                    proxy_mcp,
+                    row.id,
+                    &session_id,
+                    Some(&row.user_uuid.to_string()),
+                    "access_check_failed",
+                )
+                .await
+                {
+                    terminated += 1;
+                }
+                continue;
+            }
+        };
         let constraints = tool_constraints_json_for_session_extra(
             &catalog_from_asset(&asset),
             &rule_hitl,
