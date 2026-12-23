@@ -3122,6 +3122,16 @@ mod tests {
         }
     }
 
+    /// An auth scheme with no credential after it hides nothing, and the
+    /// text around it stays readable.
+    #[test]
+    fn a_scheme_without_its_credential_is_no_secret() {
+        for text in ["Authorization: Bearer , next", "Authorization: Basic ;"] {
+            assert_eq!(assignment_at(text), Err("Authorization".len()), "{text}");
+            assert_eq!(redact_text(text, 0), text);
+        }
+    }
+
     #[test]
     fn camel_case_names_split_into_words() {
         assert_eq!(split_camel("dataKey"), "data_Key");
