@@ -2224,6 +2224,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| The audit names an approval change only when there is one (`an_approval_change_is_named_only_when_there_is_one`) | `vauban-web/src/services/mcp_attribute_diff.rs` |
 | The reason an opening visit ended with (`an_opening_visit_ends_with_the_reason_of_its_terminate`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | The shim sends once more only what was not sent, or what changes nothing (`what_was_not_sent_or_changes_nothing_is_sent_once_more`) | `vauban-mcp/src/relay.rs` |
 | What an approver reads of a call: secrets masked, hidden characters written as codes, a long text cut with its first line saying so (`secrets_are_masked_and_hidden_characters_are_written_out`, `long_arguments_are_cut_and_the_first_line_says_so`) | `shared/src/mcp_args_view.rs` |
@@ -2274,6 +2275,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Create and edit of an MCP rule both read "Require approval" from the one form they share (`both_saves_read_the_approval_box_of_the_shared_form`) | `vauban-web/src/handlers/web/mcp_access.rs` |
 | The largest arguments view and the largest plan fit web's channel (`a_waiting_call_always_fits_the_channel_to_web`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | `method_not_found` and `initialize_required` are in the closed list of coalesced refusals and never count towards the flood (`retryable_reasons_are_recorded_and_tool_calls_are_gated`, `no_coalesced_retryable_reason_counts`) | `vauban-proxy-mcp/src/audit.rs`, `refusal_flood.rs` |
 | Every open path reads the approval flag of the token, MCP included (`attack_every_open_path_reads_the_approval_flag`); both MCP opens decide before they write their row and never delete an ended one (`every_mcp_open_asks_for_the_approval_before_it_writes_its_row`); the safety net resends every ended MCP visit (`lost_terminates_are_resent_by_the_safety_net`) | `vauban-web/src/services/access_request.rs`, `mcp_session.rs`, `vauban-web/tests/web/cutting_events_invariants_test.rs` |
@@ -2322,6 +2324,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Whatever else is posted, the approval box is on exactly when its field is there (`the_approval_box_is_on_exactly_when_posted`) | `vauban-web/src/handlers/web/mcp_access.rs` |
 | Whatever fails, a call is possibly sent at most once (`a_call_is_possibly_sent_at_most_once`) | `vauban-mcp/src/relay.rs` |
 | Whatever an agent sends, the approver's text holds no hidden character and stays bounded (`nothing_is_hidden_from_the_approver`) | `shared/src/mcp_args_view.rs` |
 | Any granted and rule durations: the approver's wins, none is made up (`the_granted_duration_wins_over_the_rule`) | `vauban-web/src/services/mcp_session.rs` |
@@ -2372,6 +2375,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Opens racing the edit that starts to require an approval: none opens once the edit is saved (`battle_no_visit_opens_once_the_requirement_is_saved`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs` |
 | A terminate landing before the first or the second file of a recording opens: the open is refused, no visit stays, the recording is sealed with the reason (`battle_a_terminate_while_the_recording_opens_seals_it`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | Eight MCP opens at once without an approval all fail and leave no row (`battle_parallel_opens_without_an_approval_all_fail`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
 | Sixteen agents sending oversized names and arguments at once are all audited, and the audit writer outlives them (`battle_oversized_calls_at_once_are_all_audited`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
@@ -2417,6 +2421,8 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| "Require approval" on the MCP rule form: ticked and unticked on create and edit, shown on the form, list and detail, named in the audit, applied to the next open (`the_box_on_the_mcp_rule_form_decides_whether_a_visit_needs_an_approval`, `a_new_mcp_rule_requires_an_approval_only_when_the_box_is_ticked`). Attack: a forged request or a user without the right does not remove it (`attack_the_requirement_is_not_removed_without_the_right`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs` |
+| Attack: an open the proxy itself refuses because the visit was ended answers 409 on hop 1 and the sentence on Connect, no ticket, the ended row kept; any other refusal stays an internal error (`attack_an_open_the_proxy_refuses_as_ended_says_so`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
 | Attack: the database is lost while a visit opens: no ticket, the proxy closes it (`attack_an_open_that_cannot_be_confirmed_gives_no_ticket`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
 | Attack: a server that reads the call then hangs up sees it once (`attack_a_connection_cut_after_the_call_never_runs_it_twice`); the shim follows no redirect and speaks no plain HTTP (`attack_a_redirect_never_carries_the_call_elsewhere`) | `vauban-mcp/tests/hop1_origin_e2e_test.rs` |
 | Attack: the waiting call's arguments reach web masked and unhidden, none for a plan (`attack_an_approver_reads_what_the_call_carries`); the HITL page shows them as text to approver and requester (`attack_the_hitl_page_shows_a_calls_arguments_as_text`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
@@ -2488,6 +2494,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| The proxy's refusal of a visit ended while opening, `Session terminated`, which vauban-web turns into the 409 (`the_refusal_of_a_visit_ended_while_opening_is_frozen`) | `shared/tests/mcp_wire_frozen_test.rs` |
 | The whole `vauban_outcome_unknown` answer, literally (`attack_a_call_that_may_have_been_sent_is_never_sent_again`) | `vauban-mcp/src/relay.rs` |
 | `McpHitlPendingNotify` with `arguments_view` last (golden bytes); the INCOMPLETE sentence (`the_incomplete_arguments_sentence_is_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The messages of these ends (`mission_expired`, `recording_sync_failed`, `recording_open_failed`, `method_not_found`, `initialize_required`, `mcp_refusals_coalesced`) are asserted literally in the same tests | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `mcp_relay_tests.rs` |
@@ -2525,6 +2532,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| "Require approval" ticked then unticked on the MCP rule form, and a visit ended while it opens (Y2) | `docs/runbooks/mcp_staging_gwt_acceptance.md` |
 | A network cut during a call: it ran at most once | `docs/runbooks/mcp_staging_gwt_acceptance.md` (W1c) |
 | The approver reads the arguments, `password` masked | `docs/runbooks/mcp_staging_gwt_acceptance.md` (W1b) |
 | A loop of unknown methods is counted (W step 4); denying one plan leaves the other's mission running (W1) | `docs/runbooks/mcp_staging_gwt_acceptance.md` |

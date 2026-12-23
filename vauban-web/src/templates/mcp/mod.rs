@@ -35,6 +35,7 @@ pub struct McpAccessRuleItem {
     pub user_group_name: String,
     pub asset_group_name: String,
     pub is_active: bool,
+    pub require_approval: bool,
     pub tools_summary: String,
     pub mixed: bool,
 }
@@ -47,6 +48,7 @@ pub struct McpAccessRuleForm {
     pub asset_group_id: String,
     pub valid_from: String,
     pub valid_until: String,
+    pub require_approval: bool,
     pub is_active: bool,
     pub priority: String,
     /// Product default `suspend_group` (see [`Default`]).
@@ -65,6 +67,7 @@ impl Default for McpAccessRuleForm {
             asset_group_id: String::new(),
             valid_from: String::new(),
             valid_until: String::new(),
+            require_approval: false,
             is_active: false,
             priority: String::new(),
             mcp_drift_iam: shared::mcp_drift_iam::default_mcp_drift_iam(),
