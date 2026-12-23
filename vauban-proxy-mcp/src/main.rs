@@ -4999,17 +4999,15 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
         }
         return;
     }
-    if effective == "approve" {
-        if !contract.is_empty() {
-            let asset = {
-                let g = state.lock_inner();
-                g.sessions
-                    .get(&session_id)
-                    .map(GatewayState::mandate_asset_id)
-                    .unwrap_or_default()
-            };
-            pdp_mirror_seal(state, &session_id, &worm_mid, &asset, &contract, unix_now()).await;
-        }
+    if effective == "approve" && !contract.is_empty() {
+        let asset = {
+            let g = state.lock_inner();
+            g.sessions
+                .get(&session_id)
+                .map(GatewayState::mandate_asset_id)
+                .unwrap_or_default()
+        };
+        pdp_mirror_seal(state, &session_id, &worm_mid, &asset, &contract, unix_now()).await;
     }
     // A refusal clears nothing in access: the call it refuses never
     // installed a mission there, and the visit may have another one in

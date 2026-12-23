@@ -77,6 +77,28 @@ pub(crate) fn capture_logs() -> (tracing::subscriber::DefaultGuard, Logs) {
     (tracing::subscriber::set_default(subscriber), logs)
 }
 
+/// A body under the size cap whose nested raw values overflow the stack of
+/// serde_json before 1.0.157 (RUSTSEC-2026-0650).
+pub(crate) fn nested_raw_values(layers: usize) -> String {
+    let mut nested = "1".to_string();
+    for _ in 0..layers {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!("{{\"$serde_json::private::RawValue\":\"{text}\"}}");
+    }
+    nested
+}
+
+/// The HTTP request of one JSON-RPC body, for a test that calls the
+/// handler directly.
+pub(crate) fn json_request(body: serde_json::Value) -> axum::extract::Request {
+    axum::http::Request::post("/mcp")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,26 +131,4 @@ mod tests {
     async fn fails_naming_what_never_came() {
         wait_until("never", || false).await;
     }
-}
-
-/// A body under the size cap whose nested raw values overflow the stack of
-/// serde_json before 1.0.157 (RUSTSEC-2026-0650).
-pub(crate) fn nested_raw_values(layers: usize) -> String {
-    let mut nested = "1".to_string();
-    for _ in 0..layers {
-        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
-            .replace('\\', "\\u005c")
-            .replace('"', "\\u0022");
-        nested = format!("{{\"$serde_json::private::RawValue\":\"{text}\"}}");
-    }
-    nested
-}
-
-/// The HTTP request of one JSON-RPC body, for a test that calls the
-/// handler directly.
-pub(crate) fn json_request(body: serde_json::Value) -> axum::extract::Request {
-    axum::http::Request::post("/mcp")
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(body.to_string()))
-        .unwrap()
 }
