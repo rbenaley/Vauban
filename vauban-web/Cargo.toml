@@ -93,7 +93,9 @@ nix.workspace = true
 
 # Security
 dashmap = "6"       # Concurrent HashMap for in-memory rate limiting
-ammonia = "4"       # HTML sanitization
+# 4.2.7 at least: RUSTSEC-2026-0716. Cargo.lock is not tracked, so the
+# floor is what brings the fix to every build.
+ammonia = "4.2.7"   # HTML sanitization
 regex = "1"         # Regular expressions for input validation
 
 # Configuration
