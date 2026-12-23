@@ -14,7 +14,7 @@ use crate::services::access_request::{
 };
 use crate::services::mcp_session::{
     MCP_PROTOCOL_VERSIONS, approval, clamp_ttl_capped, effective_tools_from_access,
-    forget_failed_open, open_on_proxy, under_approval,
+    forget_failed_open, granted_by, insert_opening_visit, open_on_proxy, under_approval,
 };
 use askama::Template;
 use axum::http::HeaderMap;
@@ -250,6 +250,7 @@ pub async fn connect_mcp(
             fail_connect(is_htmx, flash, APPROVAL_REQUIRED_MESSAGE)
         };
     }
+    let granted_by = granted_by(&gate);
     let (duration_cap, justification) =
         under_approval(gate, access_result.max_session_duration, justification);
 
@@ -332,14 +333,12 @@ pub async fn connect_mcp(
         connected_at: Some(connected_at),
     };
 
-    if let Err(e) = diesel::insert_into(crate::schema::proxy_sessions::table)
-        .values(&new_session)
-        .execute(&mut conn)
-        .await
-    {
+    if let Err(e) = insert_opening_visit(&mut conn, &new_session, granted_by).await {
         tracing::error!(error = %e, "insert MCP proxy_session failed");
         return fail_connect(is_htmx, flash, "Failed to create session");
     }
+    // Given back before the proxy opens the visit (see `open_on_proxy`).
+    drop(conn);
 
     let gateway_url = state.config.public_mcp_url();
 
@@ -358,7 +357,7 @@ pub async fn connect_mcp(
         Ok(b) => b,
         Err(e) => {
             tracing::error!(error = %e, "connect_mcp: failed to open session on proxy-mcp");
-            forget_failed_open(&mut conn, session_uuid).await;
+            forget_failed_open(&state, session_uuid).await;
             // Surface supervisor TCP detail verbatim (SSH parity), e.g.
             // "Connection to 127.0.0.1:19001 failed: Connection refused …".
             return fail_connect(is_htmx, flash, operator_message(&e));
