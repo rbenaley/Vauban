@@ -2,8 +2,7 @@
 //!
 //! Keys whose name *is* or *ends with* (case-insensitive) one of the
 //! sensitive suffixes are replaced with `"***"` at any object depth,
-//! including array elements. Free-form JWT-looking strings (`eyJ…`)
-//! are best-effort redacted.
+//! including array elements.
 //!
 //! String values are also scanned for a fixed list of credential
 //! shapes, whatever key holds them (invariant 13: not configurable):
@@ -18,7 +17,7 @@
 //! `--name value` when the name is sensitive (`PGPASSWORD=…`,
 //! `GITHUB_TOKEN=…`, YAML `password: …`, Azure `AccountKey=…;`), the
 //! credential after any auth scheme (`Authorization: Token …`,
-//! `Negotiate …`, `SSWS …`, `Digest …` to the end of the line), a
+//! `Negotiate …`, `SSWS …`, `Digest …` with its parameters), a
 //! `"key": value` pair of JSON quoted inside a text (`Response:
 //! {"access_token":"…"}`, escaped quotes too) or of a Python literal
 //! (`{'password': '…'}`), `<password>…</password>`, the password of
@@ -53,6 +52,12 @@
 //! character, a lone surrogate) is read loosely: every quoted key, of any
 //! characters and with its escapes decoded, hides its value when it is
 //! sensitive, up to the end of the text when the value never closes.
+//!
+//! The agent writes the text the masks are found in, so a mask ends where
+//! the secret ends: a separator, a line break or a `$(…)` ends a value of
+//! free text, and a private key ends with its last base64 line. What an
+//! approver reads also says how much is masked (`mcp_args_view`). A word
+//! after an escape written out (`\\n`, `\\r`, `\\t`) starts like any other.
 //!
 //! Fail closed: a value nested deeper than [`MAX_DEPTH`], or a text that
 //! is JSON nested deeper than the parser reads, is replaced whole.
@@ -400,13 +405,6 @@ fn redact_text(s: &str, depth: usize) -> String {
         }
     }
     let s = loose.as_deref().unwrap_or(s);
-    // Best-effort JWT / compact JWS detection (spec 07 §4).
-    if s.starts_with("eyJ") && s.len() > 20 {
-        charge(s.len());
-        if s.matches('.').count() >= 2 {
-            return REDACTED.to_string();
-        }
-    }
     redact_query_values(&redact_url_userinfo(&redact_shapes(s)))
 }
 
@@ -1072,7 +1070,18 @@ fn redact_shapes(s: &str) -> String {
             b'"' | b'\'' => json_pair_at(&s[i..]),
             b'\\' if b.get(i + 1) == Some(&b'"') => json_pair_at(&s[i..]),
             b'<' => xml_element_at(&s[i..]),
-            c if c.is_ascii() && (i == 0 || !is_word_byte(b[i - 1])) => {
+            // The letter of a written escape (`\\nPASSWORD=…`) is not the
+            // first letter of the word after it, unless it is one
+            // (`C:\\token=…`): both are read.
+            b'n' | b'r' | b't' if i > 0 && b[i - 1] == b'\\' => {
+                let mut own = Dead {
+                    mysql_until: dead.mysql_until,
+                    ..Dead::default()
+                };
+                secret_at(s, i, false, &mut own)
+                    .filter(|_| secret_at(s, i + 1, false, &mut Dead::default()).is_none())
+            }
+            c if c.is_ascii() && (i == 0 || !is_word_byte(b[i - 1]) || after_escape(b, i)) => {
                 // A URL query parameter (`?token=…`) is the query rule's:
                 // its value ends at `#`, an assignment's does not.
                 let in_query = i > 0 && matches!(b[i - 1], b'?' | b'&');
@@ -1094,6 +1103,11 @@ fn redact_shapes(s: &str) -> String {
     }
     out.push_str(&s[copied..]);
     out
+}
+
+/// `b[i]` follows an escape written out: `\\n`, `\\r` or `\\t`.
+fn after_escape(b: &[u8], i: usize) -> bool {
+    i >= 2 && b[i - 2] == b'\\' && matches!(b[i - 1], b'n' | b'r' | b't')
 }
 
 /// Ends a URL part: path, query, fragment, space or quote.
@@ -1343,7 +1357,15 @@ fn jwt_at(b: &[u8]) -> Result<usize, usize> {
     else {
         return fail;
     };
-    let n = head + 2 + payload + run_len(sig, is_base64url);
+    let mut n = head + 2 + payload + run_len(sig, is_base64url);
+    // An encrypted token (JWE) has two more parts.
+    for _ in 0..2 {
+        let more = b.get(n + 1..).filter(|_| b[n..].first() == Some(&b'.'));
+        match more.map_or(0, |m| run_len(m, is_base64url)) {
+            0 => break,
+            part => n += 1 + part,
+        }
+    }
     if head >= 10 && payload >= 2 && n > 20 {
         Ok(n)
     } else {
@@ -1353,7 +1375,30 @@ fn jwt_at(b: &[u8]) -> Result<usize, usize> {
 
 /// A value that ends an unquoted assignment value.
 fn ends_value(c: u8) -> bool {
-    c.is_ascii_whitespace() || b"\"'`;&,<>)".contains(&c)
+    c.is_ascii_whitespace() || b"\"'`;&|,<>)".contains(&c)
+}
+
+/// Where a quoted value ends, `body` starting after its quote and `close`
+/// being the length up to its closing quote (or the end of the text): a
+/// line break ends it too, and so does a command substitution, which a
+/// shell runs and which is no secret. The agent writes the text: without
+/// this, one quote never closed hid every line after it. A private key
+/// keeps its own line breaks.
+fn quoted_len(body: &str, close: usize) -> usize {
+    let key = pem_at(body).map_or(0, |(n, _)| n).min(close);
+    let b = &body.as_bytes()[key..close];
+    let end = b
+        .iter()
+        .enumerate()
+        .position(|(k, &c)| ends_line(c) || c == b'`' || starts_substitution(&b[k..]));
+    let len = key + end.unwrap_or(b.len());
+    charge(len);
+    len
+}
+
+/// `$(`: the text after it is a command.
+fn starts_substitution(b: &[u8]) -> bool {
+    b.starts_with(b"$(")
 }
 
 /// Spaces or tabs at the start of `b`.
@@ -1362,18 +1407,61 @@ fn blanks(b: &[u8]) -> usize {
 }
 
 /// Length of the value starting `rest`: a quoted value to its closing
-/// quote (or the end of the text), else up to a byte of [`ends_value`].
+/// quote (see [`quoted_len`]), else up to a byte of [`ends_value`] or a
+/// command substitution. 0 when it holds no secret.
 fn value_len(rest: &str) -> usize {
     match rest.as_bytes().first() {
         Some(&q @ (b'\'' | b'"')) => {
-            find_char(&rest[1..], |c| c == char::from(q)).map_or(rest.len(), |e| e + 2)
+            let body = &rest[1..];
+            let close = find_char(body, |c| c == char::from(q));
+            match quoted_len(body, close.unwrap_or(body.len())) {
+                0 if close != Some(0) => 0,
+                n if close == Some(n) => n + 2,
+                n => n + 1,
+            }
         }
-        _ => run_len(rest.as_bytes(), |c| !ends_value(c)),
+        _ => {
+            let word = run_len(rest.as_bytes(), |c| !ends_value(c));
+            find_str(&rest[..word], "$(").unwrap_or(word)
+        }
     }
 }
 
-/// An HTTP credential runs to the end of its line: `Digest` parameters
-/// hold spaces, commas and quotes.
+/// Length of the credential after an auth scheme: one word or quoted
+/// value (`Bearer abc`), or a list of parameters
+/// (`Digest username="a", response="b"`). What follows is not the
+/// credential: it stays readable.
+fn credential_len(rest: &str) -> usize {
+    let b = rest.as_bytes();
+    let mut end = 0;
+    loop {
+        let name = run_len(&b[end..], is_name_byte);
+        if name == 0 || b.get(end + name) != Some(&b'=') {
+            break;
+        }
+        let value = value_len(&rest[end + name + 1..]);
+        let next = end + name + 1 + value;
+        if value == 0 {
+            break;
+        }
+        end = next;
+        let gap = blanks(&b[end..]);
+        if b.get(end + gap) != Some(&b',') {
+            return end;
+        }
+        let after = end + gap + 1;
+        let start = after + blanks(&b[after..]);
+        // Another parameter follows, or the list ends at its last value.
+        let more = run_len(&b[start..], is_name_byte);
+        if more == 0 || b.get(start + more) != Some(&b'=') {
+            return end;
+        }
+        end = start;
+    }
+    end + value_len(&rest[end..])
+}
+
+/// A line break.
 fn ends_line(c: u8) -> bool {
     c == b'\r' || c == b'\n'
 }
@@ -1403,7 +1491,7 @@ fn scheme_len(name: &str, v: &[u8]) -> Option<usize> {
 /// name and separator kept))`, or `Err(length of the name run)` when it
 /// fails, a failure that holds for every start inside that name. After an
 /// auth scheme (`Authorization: Token …`) the scheme stays and the
-/// credential goes.
+/// credential goes ([`credential_len`]).
 fn assignment_at(t: &str) -> Result<(usize, usize), usize> {
     let b = t.as_bytes();
     let name = run_len(b, is_name_byte);
@@ -1439,7 +1527,10 @@ fn assignment_at(t: &str) -> Result<(usize, usize), usize> {
     }
     let rest = &t[value_at..];
     if let Some(at) = scheme_len(&t[..name], rest.as_bytes()) {
-        let credential = run_len(&rest.as_bytes()[at..], |c| !ends_line(c));
+        let credential = credential_len(&rest[at..]);
+        if credential == 0 {
+            return fail;
+        }
         return Ok((value_at + at + credential, value_at + at));
     }
     let value = value_len(rest);
@@ -1491,7 +1582,9 @@ fn json_string_end(b: &[u8], q: Quote) -> usize {
     j.min(b.len())
 }
 
-/// End (exclusive) of the object or array opening `b`, or `b.len()`.
+/// End (exclusive) of the object or array opening `b`, or `b.len()`. A
+/// block is data: a call or a command in it, outside its strings, ends it
+/// and stays readable.
 fn json_block_end(b: &[u8], q: Quote) -> usize {
     let mut depth = 0usize;
     let mut j = 0;
@@ -1510,6 +1603,10 @@ fn json_block_end(b: &[u8], q: Quote) -> usize {
             }
             b'\'' if q == Quote::Single => {
                 j += 1 + json_string_end(&b[j + 1..], Quote::Single);
+            }
+            b'(' | b'`' | b'$' | b';' | b'|' | b'&' => {
+                charge(j);
+                return j;
             }
             _ => {}
         }
@@ -1562,7 +1659,7 @@ fn json_pair_at(t: &str) -> Option<(usize, usize)> {
     };
     if let Some(vq) = value_quote {
         let start = j + vq.mark().len();
-        let end = start + json_string_end(&b[start..], vq);
+        let end = start + quoted_len(&t[start..], json_string_end(&b[start..], vq));
         return (end > start).then_some((end, start));
     }
     let len = match v.first()? {
@@ -1592,7 +1689,13 @@ fn xml_element_at(t: &str) -> Option<(usize, usize)> {
         return None;
     }
     let start = name + 2;
-    let len = find_char(&t[start..], |c| c == '<').unwrap_or(t.len() - start);
+    let text = &t[start..];
+    // Up to its closing tag; without one, `<password>` may be a shell
+    // redirection, and only one word goes.
+    let len = match find_char(text, |c| c == '<') {
+        Some(n) if b[start + n..].starts_with(b"</") => n,
+        _ => value_len(text),
+    };
     (len > 0).then_some((start + len, start))
 }
 
@@ -1629,22 +1732,104 @@ fn user_password_at(t: &str) -> Result<(usize, usize), usize> {
     Ok((j + password, j))
 }
 
-/// A PuTTY private key file (`PuTTY-User-Key-File-2: …`), up to the end
-/// of its `Private-MAC:` line, or the end of the text.
+/// Shortest word of a key's body that needs no `-----END` after it: a
+/// shorter one in the middle may be a command.
+const MIN_KEY_WORD: usize = 24;
+
+/// Length of the line break at the start of `b`: a real one, or one
+/// written out (`\\n`, `\\r\\n`).
+fn break_len(b: &[u8]) -> usize {
+    match b {
+        [b'\n' | b'\r' | b' ' | b'\t', ..] => 1,
+        [b'\\', b'n' | b'r' | b't', ..] => 2,
+        _ => 0,
+    }
+}
+
+/// Every line break and blank at the start of `b`.
+fn breaks_len(b: &[u8]) -> usize {
+    let mut n = 0;
+    while break_len(&b[n..]) > 0 {
+        n += break_len(&b[n..]);
+    }
+    charge(n);
+    n
+}
+
+/// Length of a private key's body, `t` starting right after its first
+/// line: base64 words and `Name: value` lines, up to `end` (kept out). A
+/// line that belongs to no key ends it, so that nothing hides behind a
+/// key that never ends: only the last word may be short.
+fn key_body_len(t: &str, end: &str) -> usize {
+    let b = t.as_bytes();
+    let (mut n, mut kept) = (0, 0);
+    loop {
+        n += breaks_len(&b[n..]);
+        if t[n..].starts_with(end) {
+            return n;
+        }
+        let word = run_len(&b[n..], |c| {
+            c.is_ascii_alphanumeric() || b"+/=".contains(&c)
+        });
+        let name = run_len(&b[n..], |c| c.is_ascii_alphanumeric() || c == b'-');
+        if name > 0 && b[n + name..].starts_with(b": ") {
+            // `DEK-Info: AES-128-CBC,…`, `Comment: rsa-key-20200101`.
+            let line = run_len(&b[n + name..], |c| {
+                c.is_ascii_alphanumeric() || b" :,./()_@+=-".contains(&c)
+            });
+            n += name + line;
+            if n < b.len() && break_len(&b[n..]) == 0 {
+                return kept;
+            }
+            kept = n;
+        } else if word >= MIN_KEY_WORD {
+            n += word;
+            kept = n;
+        } else {
+            // The last line of a key: `end`, or the end of the text, is
+            // all that may follow (a PGP checksum, `=AbCd`, before it).
+            let mut last = n;
+            for _ in 0..2 {
+                last += run_len(&b[last..], |c| {
+                    c.is_ascii_alphanumeric() || b"+/=".contains(&c)
+                });
+                let after = last + breaks_len(&b[last..]);
+                if after == b.len() || t[after..].starts_with(end) {
+                    return after;
+                }
+                last = after;
+            }
+            return kept;
+        }
+    }
+}
+
+/// A PuTTY private key file (`PuTTY-User-Key-File-2: …`) with its
+/// `Private-MAC:` line, or its private lines alone (`Private-Lines: …`),
+/// which start again after a comment of any characters.
 fn putty_at(t: &str) -> Option<(usize, usize)> {
-    if !t.starts_with("PuTTY-User-Key-File-") {
+    const MAC: &str = "Private-MAC:";
+    if !t.starts_with("PuTTY-User-Key-File-") && !t.starts_with("Private-Lines: ") {
         return None;
     }
-    let end = find_str(t, "Private-MAC:").map_or(t.len(), |mac| {
-        mac + find_char(&t[mac..], |c| c == '\n').unwrap_or(t.len() - mac)
-    });
-    Some((end, 0))
+    let first =
+        find_char(t, |c| c == '\n' || c == '\\' || ";|&`$<>\"'".contains(c)).unwrap_or(t.len());
+    let body = first + key_body_len(&t[first..], MAC);
+    if !t[body..].starts_with(MAC) {
+        return Some((body, 0));
+    }
+    let mac = body + MAC.len();
+    let gap = blanks(&t.as_bytes()[mac..]);
+    let hex = run_len(&t.as_bytes()[mac + gap..], |c| c.is_ascii_alphanumeric());
+    Some((mac + gap + hex, 0))
 }
 
 /// `(matched length, bytes to keep in clear)` for a secret starting at
 /// `s[i..]`, a word start. `dead` records the runs known to fail.
 fn secret_at(s: &str, i: usize, in_query: bool, dead: &mut Dead) -> Option<(usize, usize)> {
-    let t = &s[i..];
+    // `i` may be the end of the text, or inside a character (after a
+    // written escape): neither starts a secret.
+    let t = s.get(i..).filter(|t| !t.is_empty())?;
     let b = t.as_bytes();
     // Every shape below starts with a name byte: a run of `=` or `"`
     // costs one test per byte.
@@ -1661,7 +1846,8 @@ fn secret_at(s: &str, i: usize, in_query: bool, dead: &mut Dead) -> Option<(usiz
     {
         dead.mysql_until = i + find_char(t, |c| "\n;|&`)".contains(c)).unwrap_or(t.len());
     }
-    let after_blank = i > 0 && s.as_bytes()[i - 1].is_ascii_whitespace();
+    let after_blank =
+        i > 0 && (s.as_bytes()[i - 1].is_ascii_whitespace() || after_escape(s.as_bytes(), i));
     if after_blank && i < dead.mysql_until && t.starts_with("-p") {
         let n = value_len(&t[2..]);
         if n > 0 {
@@ -1729,7 +1915,8 @@ fn secret_at(s: &str, i: usize, in_query: bool, dead: &mut Dead) -> Option<(usiz
 }
 
 /// A `-----BEGIN …PRIVATE KEY…-----` block (PEM, PGP `PRIVATE KEY
-/// BLOCK`), up to its `-----END …-----` line or the end of the text.
+/// BLOCK`), up to its `-----END …-----` line or the end of its body
+/// ([`key_body_len`]).
 fn pem_at(t: &str) -> Option<(usize, usize)> {
     let label = t.strip_prefix("-----BEGIN ")?;
     let lb = label.as_bytes();
@@ -1741,7 +1928,10 @@ fn pem_at(t: &str) -> Option<(usize, usize)> {
         return None;
     }
     let end = format!("-----END {label}-----");
-    Some((find_str(t, &end).map_or(t.len(), |e| e + end.len()), 0))
+    let start = "-----BEGIN ".len() + end_of_label + 5;
+    let body = start + key_body_len(&t[start..], &end);
+    let closed = t[body..].starts_with(&end);
+    Some((body + if closed { end.len() } else { 0 }, 0))
 }
 
 #[cfg(test)]

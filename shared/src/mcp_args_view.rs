@@ -31,20 +31,76 @@ pub fn visible(text: &str) -> String {
     out
 }
 
+/// Characters that separate or start commands in a shell or a script.
+const COMMAND_CHARS: &[char] = &[
+    ' ', '\t', '\n', '\r', ';', '|', '&', '$', '`', '(', '<', '>',
+];
+
+/// Every text of `v`: strings, object keys, and numbers and the like as
+/// they are written.
+fn each_text(v: &Value, f: &mut impl FnMut(&str)) {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(items) => items.iter().for_each(|i| each_text(i, f)),
+        Value::Object(members) => members.iter().for_each(|(k, i)| {
+            f(k);
+            each_text(i, f);
+        }),
+        other => f(&other.to_string()),
+    }
+}
+
+/// `(characters outside the masks, command characters)` of `v`'s texts.
+fn weigh(v: &Value) -> (usize, usize) {
+    let (mut shown, mut command) = (0, 0);
+    each_text(v, &mut |s| {
+        shown += s.chars().count() - 3 * s.matches("***").count();
+        command += s.chars().filter(|c| COMMAND_CHARS.contains(c)).count();
+    });
+    (shown, command)
+}
+
+/// What the masks of `args` hide: how many characters, and whether they
+/// hold spaces, line breaks or command characters. `None` when nothing is
+/// masked. The agent writes the text the masks are found in, so a mask is
+/// never trusted to hold only a secret.
+pub fn masked_part(args: &Value) -> Option<(usize, bool)> {
+    let masked = redact_sensitive_json(args);
+    if masked == *args {
+        return None;
+    }
+    let ((all, commands), (shown, commands_shown)) = (weigh(args), weigh(&masked));
+    Some((all.saturating_sub(shown), commands_shown < commands))
+}
+
+/// [`masked_part`] in words, for whoever decides on the call.
+pub fn mask_notice(args: &Value) -> Option<String> {
+    let (hidden, commands) = masked_part(args)?;
+    let more = if commands {
+        " They hold spaces, line breaks or command characters and may be more than a secret: deny the call if you did not expect it."
+    } else {
+        ""
+    };
+    Some(format!(
+        "MASKED: {hidden} characters are hidden as secrets (***).{more}"
+    ))
+}
+
 /// The arguments, indented, secrets masked, nothing hidden, at most
 /// [`MAX_ARGS_VIEW_BYTES`] of them: past it the first line says how much
-/// is missing.
+/// is missing. When something is masked, a line says how much.
 pub fn args_view(args: Option<&Value>) -> String {
     let Some(args) = args else {
         return "{}".to_string();
     };
     let text = visible(&format!("{:#}", redact_sensitive_json(args)));
+    let notice = mask_notice(args).map_or(String::new(), |n| n + "\n");
     if text.len() <= MAX_ARGS_VIEW_BYTES {
-        return text;
+        return notice + &text;
     }
     let end = text.floor_char_boundary(MAX_ARGS_VIEW_BYTES);
     format!(
-        "INCOMPLETE: only the first {end} of {} bytes are shown. Deny the call if you need to read the rest.\n{}",
+        "INCOMPLETE: only the first {end} of {} bytes are shown. Deny the call if you need to read the rest.\n{notice}{}",
         text.len(),
         &text[..end]
     )
@@ -80,7 +136,64 @@ mod tests {
         assert!(view.len() < MAX_ARGS_VIEW_BYTES + 200);
     }
 
+    /// Audit: a mask can only be trusted if the approver knows how much it
+    /// hides, and that it hides no command.
+    #[test]
+    fn the_approver_reads_how_much_is_masked() {
+        assert_eq!(mask_notice(&json!({"path": "/etc", "n": 1})), None);
+        assert_eq!(
+            mask_notice(&json!({"password": "Pw-1"})).as_deref(),
+            Some("MASKED: 4 characters are hidden as secrets (***).")
+        );
+        // A secret sent as a number, a boolean or a list counts too.
+        for (args, size) in [
+            (json!({"pin": 1234, "n": 5}), 4),
+            (json!({"password": [12, "ab", true]}), 8),
+        ] {
+            let told = format!("MASKED: {size} characters are hidden as secrets (***).");
+            assert_eq!(mask_notice(&args), Some(told), "{args}");
+        }
+        for hides in [
+            "a b", "a;b", "a|b", "a&b", "a$b", "a`b", "a(b", "a<b", "a>b", "a\nb",
+        ] {
+            let notice = mask_notice(&json!({"password": hides})).unwrap();
+            assert_eq!(
+                notice,
+                "MASKED: 3 characters are hidden as secrets (***). They hold spaces, line breaks or command characters and may be more than a secret: deny the call if you did not expect it.",
+                "{hides:?}"
+            );
+        }
+        let view = args_view(Some(&json!({"password": "a;b", "t": "x"})));
+        assert!(view.starts_with("MASKED: 3 characters "), "{view}");
+        assert!(view.contains("\n{\n"), "the arguments follow: {view}");
+        let long = args_view(Some(
+            &json!({"password": "a;b", "text": "é".repeat(MAX_ARGS_VIEW_BYTES)}),
+        ));
+        let mut lines = long.lines();
+        assert!(lines.next().unwrap().starts_with("INCOMPLETE: "));
+        assert!(lines.next().unwrap().starts_with("MASKED: 3 "));
+    }
+
     proptest! {
+        /// No text, however built, hides a command character unannounced.
+        #[test]
+        fn a_mask_never_hides_a_command_unannounced(
+            head in prop::sample::select(vec![
+                "", "API_TOKEN=", "password: \"", "{\"token\": \"", "<password>",
+                "https://u:", "https://h/?token=", "-----BEGIN PRIVATE KEY-----",
+            ]),
+            tail in "[ -~\n]{0,40}",
+        ) {
+            let args = json!({ "cmd": format!("{head}{tail}") });
+            let masked = redact_sensitive_json(&args);
+            let count = |v: &Value| {
+                v["cmd"].as_str().unwrap().chars().filter(|c| COMMAND_CHARS.contains(c)).count()
+            };
+            let hidden = count(&masked) < count(&args);
+            let told = mask_notice(&args).is_some_and(|n| n.contains("command characters"));
+            prop_assert_eq!(hidden, told, "{}", masked);
+        }
+
         /// Whatever an agent sends, the approver reads no hidden character
         /// and the text stays bounded.
         #[test]
@@ -89,7 +202,7 @@ mod tests {
             args.insert(key, json!(value));
             let view = args_view(Some(&Value::Object(args)));
             prop_assert!(!view.chars().any(|c| c != '\n' && hidden(c)));
-            prop_assert!(view.len() < MAX_ARGS_VIEW_BYTES + 200);
+            prop_assert!(view.len() < MAX_ARGS_VIEW_BYTES + 400);
         }
     }
 }
