@@ -176,6 +176,10 @@ A rule holds **approved tools only**. The matrix never offers a pending tool, an
 
 **Valid from** and **Valid until** are read in your browser's time zone. A date that cannot be read, or an hour the clock change skips, refuses the form with *Valid until is not a date and time that exists in your time zone. Nothing was saved.* An empty **Valid until** is the only way to say "no end". The rule's page shows both dates.
 
+**Approval before a visit.** When an access rule on the asset has **Require approval**, a visit opens only under an approved access request of the same user, for that asset and for MCP. **Connect** opens the request form; an agent's hop 1 answers 403 until the request is approved. The visit then lasts at most what the approver granted and carries the justification the approver read. This is on top of HITL, which approves one call. The rule's page says *Approval required before a visit opens*.
+
+**A visit ended while it opens.** If a supervisor or a rule change ends a visit while Vauban is still opening it, no ticket is given: *The visit was ended while it was opening* (hop 1: 409). The visit stays in the list as terminated, with who ended it.
+
 Several rules: **Allow** is the **intersection** (empty ∩ → deny). **HITL** and **Require plan** are the **union**. SSH / RDP / IACS rules stay under **Access Rules** (`/assets/access`).
 
 ---

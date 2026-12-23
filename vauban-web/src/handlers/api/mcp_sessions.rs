@@ -21,8 +21,10 @@ use crate::middleware::api_key::ApiKeyAuth;
 use crate::middleware::auth::AuthUser;
 use crate::models::asset::Asset;
 use crate::models::session::{NewProxySession, SessionType};
+use crate::services::access_request::{APPROVAL_REQUIRED_MESSAGE, ApprovalGate};
 use crate::services::mcp_session::{
-    MCP_PROTOCOL_VERSIONS, clamp_ttl_capped, effective_tools_from_access, open_on_proxy,
+    MCP_PROTOCOL_VERSIONS, approval, clamp_ttl_capped, effective_tools_from_access,
+    forget_failed_open, open_on_proxy, under_approval,
 };
 
 const JUSTIFICATION_MIN: usize = 10;
@@ -130,6 +132,14 @@ pub async fn open_mcp_session(
         ));
     }
 
+    // "Require approval" on the rule: read before any row or token.
+    let gate = approval(&mut conn, user_id, asset.id, access_result.require_approval).await;
+    if gate == ApprovalGate::RequestNeeded {
+        return Err(AppError::Authorization(APPROVAL_REQUIRED_MESSAGE.into()));
+    }
+    let (duration_cap, justification) =
+        under_approval(gate, access_result.max_session_duration, justification);
+
     if effective_tools_from_access(&state, &user.uuid, &asset)
         .await?
         .is_empty()
@@ -157,7 +167,7 @@ pub async fn open_mcp_session(
 
     let ttl = clamp_ttl_capped(
         request.requested_duration_seconds,
-        access_result.max_session_duration,
+        duration_cap,
         Some(state.config.mcp.session_ttl_clamped()),
     );
     let expires_at = Utc::now() + Duration::seconds(ttl);
@@ -207,12 +217,7 @@ pub async fn open_mcp_session(
     {
         Ok(b) => b,
         Err(e) => {
-            let _ = diesel::delete(
-                crate::schema::proxy_sessions::table
-                    .filter(crate::schema::proxy_sessions::uuid.eq(session_uuid)),
-            )
-            .execute(&mut conn)
-            .await;
+            forget_failed_open(&mut conn, session_uuid).await;
             return Err(e);
         }
     };

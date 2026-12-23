@@ -331,6 +331,8 @@ fn lost_terminates_are_resent_by_the_safety_net() {
         "REASON_ASSET_RECONFIGURED",
         "ACTOR_MCP_RECHECK",
         "session_ttl_clamped",
+        // Every MCP visit ended, whatever ended it.
+        "session_type.eq(SessionType::Mcp)",
     ] {
         assert!(net.contains(verb), "the safety net must use `{verb}`");
     }

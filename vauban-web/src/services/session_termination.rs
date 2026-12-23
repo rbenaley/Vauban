@@ -397,8 +397,9 @@ pub async fn end_visits_on_reconfigured_asset(
 
 /// Safety net for cuts that mark the DB row `terminated` before telling
 /// the proxy: if that IPC was lost, no recheck would look at the row
-/// again. Resend the proxy-side close for sessions ended because their
-/// asset was deleted or reconfigured, cut by the MCP access recheck, or
+/// again. Resend the proxy-side close for every MCP visit ended, whatever
+/// ended it (a cut that raced its open included), and for sessions ended
+/// because their asset was deleted or reconfigured, cut by the MCP access recheck, or
 /// closed by an access-rule change or a tool disapproval, within the
 /// longest window a ticket could still be alive. The proxies
 /// treat a repeat as a no-op. Returns how many resends were dispatched.
@@ -418,6 +419,7 @@ pub async fn resend_lost_terminates(state: &AppState) -> usize {
         .filter(
             assets::is_deleted
                 .eq(true)
+                .or(proxy_sessions::session_type.eq(SessionType::Mcp))
                 .or(proxy_sessions::termination_reason.eq(REASON_ASSET_RECONFIGURED))
                 .or(proxy_sessions::decision_actor.eq(ACTOR_MCP_RECHECK))
                 .or(proxy_sessions::termination_reason

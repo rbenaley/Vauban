@@ -1,0 +1,379 @@
+//! E2E -- what stands between an MCP open and its `vbw_` ticket.
+//!
+//! - "Require approval" on the access rule, on hop 1 and on Connect:
+//!   without the caller's own live approved MCP request, no row, no
+//!   message to the proxy, no ticket;
+//! - a visit ended while the proxy opens it gives no ticket, its row
+//!   stays, and the proxy is told to close it;
+//! - the safety net resends the close of every MCP visit ended.
+use axum::http::header::COOKIE;
+use axum_test::{TestResponse, TestServer};
+use chrono::{DateTime, Duration, Utc};
+use diesel::{ExpressionMethods, QueryDsl};
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use serde_json::{Value, json};
+use serial_test::serial;
+use shared::messages::Message;
+use uuid::Uuid;
+use vauban_web::models::asset::Asset;
+use vauban_web::models::session::{NewProxySession, SessionType};
+use vauban_web::schema::{access_rules, proxy_sessions};
+use vauban_web::services::policy_recheck::{FailureTracker, recheck_tick};
+
+use crate::common::{TestApp, build_test_router, test_db};
+use crate::fixtures::{TestUser, create_test_user, unique_name};
+use crate::web::mcp_gaps_e2e_test::{
+    MockProxy, connect, cookie, grant, hop1, load, mcp_asset, rows_of, terminates, toast,
+};
+
+const ASKED: &str = "what the caller typed at the open";
+const APPROVED: &str = "what the approver read and approved";
+
+/// A user and an MCP asset under a rule that requires an approval.
+async fn scene(
+    app: &TestApp,
+    conn: &mut vauban_web::db::DbConnection,
+    label: &str,
+) -> (TestUser, Asset) {
+    let user = create_test_user(conn, &app.auth_service, &unique_name(label)).await;
+    let asset = mcp_asset(conn, &["echo"]).await;
+    let rule = grant(conn, user.user.id, &asset, &["echo"], &[], false).await;
+    diesel::update(access_rules::table.filter(access_rules::uuid.eq(rule)))
+        .set(access_rules::require_approval.eq(true))
+        .execute(conn)
+        .await
+        .unwrap();
+    (user, asset)
+}
+
+async fn request(
+    conn: &mut AsyncPgConnection,
+    user_id: i32,
+    asset_id: i32,
+    session_type: SessionType,
+    status: &str,
+    expires_at: DateTime<Utc>,
+    max_session_duration: Option<i32>,
+) -> Uuid {
+    let uuid = Uuid::new_v4();
+    diesel::insert_into(proxy_sessions::table)
+        .values(&NewProxySession {
+            uuid,
+            user_id,
+            asset_id,
+            credential_id: "pending".into(),
+            credential_username: "pending".into(),
+            session_type,
+            status: status.into(),
+            client_ip: "127.0.0.1".parse().unwrap(),
+            client_user_agent: None,
+            proxy_instance: None,
+            justification: Some(APPROVED.into()),
+            is_recorded: false,
+            metadata: json!({}),
+            max_session_duration,
+            industrial_protocol: None,
+            ews_uuid: None,
+            tunnel_target_addr: None,
+            expires_at: Some(expires_at),
+            connected_at: None,
+        })
+        .execute(conn)
+        .await
+        .unwrap();
+    uuid
+}
+
+fn opens(msgs: &[Message]) -> usize {
+    msgs.iter()
+        .filter(|m| matches!(m, Message::McpSessionOpen { .. }))
+        .count()
+}
+
+async fn web_connect(
+    app: &TestApp,
+    server: &TestServer,
+    user: &TestUser,
+    a: &Asset,
+) -> TestResponse {
+    let csrf = app.generate_csrf_token();
+    connect(server, user, a.uuid, &csrf, &csrf, ASKED).await
+}
+
+async fn api_open(app: &TestApp, server: &TestServer, user: &TestUser, a: &Asset) -> TestResponse {
+    hop1(
+        server,
+        app,
+        user,
+        json!({"asset_id": a.uuid, "justification": ASKED}),
+    )
+    .await
+}
+
+fn asks_for_a_request(resp: &TestResponse, asset: &Asset) {
+    let trigger: Value = serde_json::from_str(&toast(resp)).unwrap_or_default();
+    let detail = trigger
+        .as_object()
+        .and_then(|o| o.values().next())
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(detail["asset_uuid"], asset.uuid.to_string(), "{trigger}");
+    assert_eq!(detail["asset_type"], "mcp", "{trigger}");
+    assert!(!resp.text().contains("vbw_"));
+}
+
+/// The defect: MCP opened without looking at "Require approval". Neither
+/// no request, nor any request that is not the caller's own live approved
+/// MCP request for this asset, opens a visit.
+#[tokio::test]
+#[serial]
+async fn attack_no_mcp_visit_opens_without_the_callers_own_live_approval() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let (user, asset) = scene(app, &mut conn, "gate_none").await;
+    let (other, other_asset) = scene(app, &mut conn, "gate_other").await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let (uid, aid) = (user.user.id, asset.id);
+    let later = Utc::now() + Duration::hours(1);
+    let past = Utc::now() - Duration::minutes(1);
+
+    let useless = [
+        None,
+        Some((uid, aid, SessionType::Mcp, "pending", later)),
+        Some((uid, aid, SessionType::Mcp, "rejected", later)),
+        Some((uid, aid, SessionType::Mcp, "approved", past)),
+        Some((uid, aid, SessionType::Ssh, "approved", later)),
+        Some((uid, other_asset.id, SessionType::Mcp, "approved", later)),
+        Some((other.user.id, aid, SessionType::Mcp, "approved", later)),
+    ];
+    for case in useless {
+        let label = format!("{case:?}");
+        if let Some((u, a, kind, status, until)) = case {
+            request(&mut conn, u, a, kind, status, until, None).await;
+        }
+        let before = rows_of(&mut conn, uid).await;
+
+        let api = api_open(app, &server, &user, &asset).await;
+        assert_eq!(api.status_code().as_u16(), 403, "{label}: {}", api.text());
+        assert!(!api.text().contains("vbw_"), "{label}");
+
+        asks_for_a_request(&web_connect(app, &server, &user, &asset).await, &asset);
+
+        // Without HTMX the refusal is a redirect with the reason.
+        let csrf = app.generate_csrf_token();
+        let plain = server
+            .post(&format!("/assets/{}/connect-mcp", asset.uuid))
+            .add_header(COOKIE, cookie(&user, &csrf))
+            .form(&[("csrf_token", csrf.as_str()), ("justification", ASKED)])
+            .await;
+        assert!(!plain.text().contains("vbw_"), "{label}");
+        assert!(!plain.status_code().is_success(), "{label}");
+
+        assert_eq!(rows_of(&mut conn, uid).await, before, "{label}: no row");
+    }
+    assert_eq!(opens(&proxy.received().await), 0, "the proxy saw no open");
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// An approved request opens the visit, for the duration the approver
+/// granted and with the justification the approver read.
+#[tokio::test]
+#[serial]
+async fn an_approved_request_opens_the_visit_as_it_was_approved() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let (user, asset) = scene(app, &mut conn, "gate_ok").await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    request(
+        &mut conn,
+        user.user.id,
+        asset.id,
+        SessionType::Mcp,
+        "approved",
+        Utc::now() + Duration::hours(1),
+        Some(600),
+    )
+    .await;
+
+    let api = api_open(app, &server, &user, &asset).await;
+    assert!(api.status_code().is_success(), "{}", api.text());
+    let page = web_connect(app, &server, &user, &asset).await;
+    assert!(page.text().contains("vbw_"), "Connect shows the ticket");
+
+    let visits: Vec<(Option<String>, Option<DateTime<Utc>>)> = proxy_sessions::table
+        .filter(proxy_sessions::user_id.eq(user.user.id))
+        .filter(proxy_sessions::status.eq("active"))
+        .select((proxy_sessions::justification, proxy_sessions::expires_at))
+        .load(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(visits.len(), 2);
+    for (justification, expires_at) in visits {
+        assert_eq!(justification.as_deref(), Some(APPROVED));
+        let left = expires_at.unwrap() - Utc::now();
+        assert!(left <= Duration::seconds(600), "granted 600 s, left {left}");
+    }
+    assert_eq!(opens(&proxy.received().await), 2);
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The rule starts to require an approval after the open looked at it:
+/// the flag of the token refuses, before anything reaches the proxy.
+#[tokio::test]
+#[serial]
+async fn attack_the_token_flag_alone_refuses_an_unapproved_open() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let (user, asset) = scene(app, &mut conn, "gate_token").await;
+    let proxy = MockProxy::spawn(None, None);
+    let now = Utc::now();
+    let refused = vauban_web::services::mcp_session::open_on_proxy(
+        &proxy.state(app),
+        &user.user.uuid.to_string(),
+        None,
+        &asset,
+        Uuid::new_v4(),
+        now + Duration::minutes(5),
+        ASKED,
+        now,
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(vauban_web::error::AppError::Authorization(m))
+            if m == vauban_web::services::access_request::APPROVAL_REQUIRED_MESSAGE),
+        "refused for the approval"
+    );
+    assert_eq!(opens(&proxy.received().await), 0);
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Many opens at once without an approval: none slips through.
+#[tokio::test]
+#[serial]
+async fn battle_parallel_opens_without_an_approval_all_fail() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let (user, asset) = scene(app, &mut conn, "gate_battle").await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let all =
+        futures_util::future::join_all((0..8).map(|_| api_open(app, &server, &user, &asset))).await;
+    assert!(all.iter().all(|r| !r.status_code().is_success()));
+    assert_eq!(rows_of(&mut conn, user.user.id).await, 0);
+    assert_eq!(opens(&proxy.received().await), 0);
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A terminate that lands while the proxy opens the visit wins: no
+/// ticket, the row keeps who ended it, and the proxy closes the visit.
+#[tokio::test]
+#[serial]
+async fn attack_a_visit_ended_while_it_opens_gives_no_ticket() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_race")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let (proxy, mut opening, go) = MockProxy::spawn_held();
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+
+    // (Connect page or hop 1, row removed or terminated)
+    for (web, gone) in [(false, false), (true, false), (false, true)] {
+        let mut db = app.get_conn().await;
+        let cut = async {
+            let sid = Uuid::parse_str(&opening.recv().await.unwrap()).unwrap();
+            let row = proxy_sessions::table.filter(proxy_sessions::uuid.eq(sid));
+            if gone {
+                diesel::delete(row).execute(&mut db).await.unwrap();
+            } else {
+                diesel::update(row)
+                    .set((
+                        proxy_sessions::status.eq("terminated"),
+                        proxy_sessions::termination_reason.eq("cut by a supervisor"),
+                        proxy_sessions::disconnected_at.eq(Utc::now()),
+                    ))
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+            }
+            go.send(()).unwrap();
+            sid
+        };
+        let open = async {
+            if web {
+                web_connect(app, &server, &user, &asset).await
+            } else {
+                api_open(app, &server, &user, &asset).await
+            }
+        };
+        let (resp, sid) = tokio::join!(open, cut);
+        assert!(!resp.text().contains("vbw_"), "no ticket: {}", resp.text());
+        let sentence = "The visit was ended while it was opening";
+        if web {
+            assert!(toast(&resp).contains(sentence), "{}", toast(&resp));
+        } else {
+            assert_eq!(resp.status_code().as_u16(), 409, "{}", resp.text());
+            assert!(resp.text().contains(sentence), "{}", resp.text());
+        }
+        let reason = if gone {
+            "open_not_confirmed"
+        } else {
+            let row = load(&mut conn, sid).await;
+            assert_eq!(row.status, "terminated", "the ended row is kept");
+            "cut by a supervisor"
+        };
+        assert!(
+            terminates(&proxy.received().await).contains(&(sid.to_string(), reason.to_string())),
+            "the proxy closes the visit it just opened"
+        );
+    }
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The safety net resends the close of an MCP visit whatever ended it,
+/// and leaves alone an SSH session its user ended and a live MCP visit.
+#[tokio::test]
+#[serial]
+async fn the_safety_net_resends_every_ended_mcp_visit() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_net")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let later = Utc::now() + Duration::hours(1);
+    let mut seed = async |kind, status: &str| {
+        let sid = request(&mut conn, user.user.id, asset.id, kind, status, later, None).await;
+        if status == "terminated" {
+            diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(sid)))
+                .set((
+                    proxy_sessions::termination_reason.eq("user_terminated"),
+                    proxy_sessions::disconnected_at.eq(Utc::now()),
+                ))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        sid.to_string()
+    };
+    let ended = seed(SessionType::Mcp, "terminated").await;
+    let ssh = seed(SessionType::Ssh, "terminated").await;
+    let live = seed(SessionType::Mcp, "active").await;
+
+    let proxy = MockProxy::spawn(None, None);
+    recheck_tick(&proxy.state(app), &mut FailureTracker::default()).await;
+    let sent = terminates(&proxy.received().await);
+    assert!(
+        sent.contains(&(ended, "user_terminated".into())),
+        "{sent:?}"
+    );
+    assert!(sent.iter().all(|(sid, _)| *sid != ssh && *sid != live));
+
+    test_db::cleanup(&mut conn).await;
+}
