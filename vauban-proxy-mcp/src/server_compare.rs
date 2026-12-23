@@ -172,7 +172,7 @@ pub(crate) fn live_visits_of(state: &GatewayState, asset: &str) -> Vec<Session> 
 }
 
 /// Comparisons that may run at once in the whole proxy: with
-/// [`MAX_COMPARE_BYTES`], at most 16 MiB of servers' lists in memory.
+/// [`MAX_COMPARE_MEMORY`], at most 256 MiB of servers' lists in memory.
 pub(crate) const COMPARE_CONCURRENCY: usize = 4;
 /// Longest one comparison may read before it has failed.
 pub(crate) const COMPARE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -181,6 +181,9 @@ pub(crate) const COMPARE_DEADLINE: std::time::Duration = std::time::Duration::fr
 pub(crate) const MAX_COMPARE_BYTES: usize = 4 << 20;
 /// Most tools one comparison reads, all pages together.
 pub(crate) const MAX_COMPARE_TOOLS: usize = 1000;
+
+/// Most memory the tool cards of one comparison may take once parsed.
+pub(crate) const MAX_COMPARE_MEMORY: usize = 64 << 20;
 
 /// Counts the bytes a value serializes to, without keeping them.
 pub(crate) struct ByteCount(pub(crate) usize);
@@ -224,7 +227,7 @@ pub(crate) async fn read_server_tools(
     turn: Duration,
 ) -> Result<Vec<Value>, ReadFail> {
     let mut tools = Vec::new();
-    let mut bytes = 0usize;
+    let (mut bytes, mut memory) = (0usize, 0usize);
     let mut cursor: Option<Value> = None;
     for page in 0..MAX_COMPARE_PAGES {
         let mut body = json!({
@@ -261,8 +264,9 @@ pub(crate) async fn read_server_tools(
                 ReadFail::Failed
             })?;
         bytes = bytes.saturating_add(json_bytes(&out["result"]["tools"]));
+        memory = memory.saturating_add(upstream_http::value_memory(&out["result"]["tools"]));
         let count = tools.len() + page_tools.len();
-        if bytes > MAX_COMPARE_BYTES || count > MAX_COMPARE_TOOLS {
+        if bytes > MAX_COMPARE_BYTES || memory > MAX_COMPARE_MEMORY || count > MAX_COMPARE_TOOLS {
             warn!(
                 session_id = %sess.session_id,
                 bytes,
@@ -366,7 +370,20 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
     // caller's list is read, and only if no list still justifies the hold.
     let mut matched: Vec<(String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for group in reader_groups(&visits) {
+    // A visit whose agent never said `initialize` may be refused by the
+    // server: its silence says nothing of the server, and its cards are
+    // compared when it says it. Read through one only when no visit did.
+    let mut groups = reader_groups(&visits);
+    if visits.iter().any(|v| v.compared_at_open) {
+        groups.retain(|g| g.iter().any(|v| v.compared_at_open));
+        for g in &mut groups {
+            // Those that did are asked first; all are compared.
+            g.sort_by_key(|v| !v.compared_at_open);
+        }
+    }
+    // Callers whose own list could not be read.
+    let mut unread: Vec<&Session> = Vec::new();
+    for group in groups {
         let (tools, reader) = match read_through(state, &group, deadline).await {
             Ok(read) => read,
             Err(ReadFail::Busy) => {
@@ -375,6 +392,7 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
             }
             Err(ReadFail::Failed) => {
                 failed = true;
+                unread.extend(group);
                 continue;
             }
         };
@@ -414,9 +432,14 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
         } else {
             // Out of retries: nothing of this server is callable until a
             // comparison succeeds (fail-closed), and the next visit to
-            // reach it compares again.
+            // reach it compares again. A server that answered another
+            // caller is refused only to the callers it did not answer.
             state.server_watch.owe(asset);
-            server_unverifiable(state, &visits[0], asset).await;
+            if first_reader.is_some() && unread.iter().all(|v| v.identity.is_some()) {
+                refuse_unread_callers(state, &unread, asset);
+            } else {
+                server_unverifiable(state, &visits[0], asset).await;
+            }
         }
     } else if busy {
         // The agents hold the connections: no failure of the server.
@@ -487,6 +510,37 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
                 "MCP tool card changed on the server since approval; quarantined"
             );
             report_definition_drift(state, v, d);
+        }
+    }
+}
+
+/// `event` of a visit whose caller could not read the server's list, while
+/// other callers could (JSONL, frozen).
+pub(crate) const CALLER_UNVERIFIABLE: &str = "mcp_caller_unverifiable";
+
+/// The server answered other callers, not these: their visits lose their
+/// tools until they are opened again, and nobody else's do.
+fn refuse_unread_callers(state: &GatewayState, unread: &[&Session], asset: &str) {
+    for v in unread {
+        let fresh = state
+            .lock_inner()
+            .sessions
+            .get_mut(&v.session_id)
+            .filter(|live| !live.terminated)
+            .is_some_and(|live| {
+                let before = live.quarantined.len();
+                live.quarantined
+                    .extend(live.tool_constraints.keys().cloned());
+                live.quarantined.len() > before
+            });
+        if fresh {
+            warn!(asset_id = %asset, session_id = %v.session_id, "MCP server unreadable for this caller; the visit's tools are refused");
+            record_on_visits(
+                state,
+                &[v.clone_snapshot()],
+                CALLER_UNVERIFIABLE,
+                &json!({ "asset_id": asset }),
+            );
         }
     }
 }

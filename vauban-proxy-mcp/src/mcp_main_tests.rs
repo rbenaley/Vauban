@@ -209,7 +209,13 @@ async fn an_approved_plan_access_refuses_to_seal_runs_no_step() {
     let mut e = hitl_session(true).await;
     let seals = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&seals);
+    let cleared = Arc::new(AtomicUsize::new(0));
+    let clears = Arc::clone(&cleared);
     e.state.access_guard = Some(scripted_access_guard(move |req| match req {
+        AccessRequest::ClearMcpMandate { .. } => {
+            clears.fetch_add(1, Ordering::SeqCst);
+            AccessResponse::McpMandateAck
+        }
         AccessRequest::SealMcpMandate { .. } => {
             seen.fetch_add(1, Ordering::SeqCst);
             AccessResponse::McpMandateSealDenied {
@@ -228,14 +234,29 @@ async fn an_approved_plan_access_refuses_to_seal_runs_no_step() {
     .await;
     decide(&e, &pid, "approve", "admin-e2e").await;
     assert_eq!(seals.load(Ordering::SeqCst), 1, "access was asked to seal");
-    let (_, out) = e.call("echo", json!({"msg": "seal-ok"})).await;
     assert_eq!(
-        out["error"]["code"],
-        rpc_codes::UPSTREAM_OR_RECORDING,
-        "{out}"
+        cleared.load(Ordering::SeqCst),
+        1,
+        "what it may hold is gone"
     );
-    assert_eq!(out["error"]["data"]["reason"], "pdp_unavailable", "{out}");
+    // The mission did not start: its plan waits again, on record, and the
+    // agent's call is no drift.
+    let (_, out) = e.call("echo", json!({"msg": "seal-ok"})).await;
+    assert_eq!(out["error"]["code"], rpc_codes::APPROVAL_REQUIRED, "{out}");
+    assert_eq!(out["error"]["data"]["pending_id"], pid.as_str(), "{out}");
     assert_eq!(e.up.tool_calls(), 0);
+    assert!(
+        e.jsonl().iter().any(
+            |v| v["event"] == "mcp_hitl_decided_not_applied" && v["pending_id"] == pid.as_str()
+        )
+    );
+    {
+        let g = e.state.lock_inner();
+        assert!(g.sessions[&e.sid].mandate.is_none() && !g.sessions[&e.sid].terminated);
+    }
+    // The supervisor approves it again: sealed again.
+    decide(&e, &pid, "approve", "admin-e2e").await;
+    assert_eq!(seals.load(Ordering::SeqCst), 2);
 }
 
 // ---- envelope ----------------------------------------------------------------
@@ -634,7 +655,7 @@ async fn battle_a_ticket_racing_a_step_in_flight_waits_its_turn() {
         args_blake3: args_blake3(Some(&args)),
         expires_at: unix_now() + 600.0,
         status: HitlStatus::Pending,
-        plan_contract_json: String::new(),
+        plan_contract_json: seal_ok_mission("s-race").contract_json,
         plan_story_json: String::new(),
         mandate_id: String::new(),
         sealed_digest: String::new(),
@@ -680,7 +701,6 @@ async fn battle_a_ticket_racing_a_step_in_flight_waits_its_turn() {
         let live = g.sessions.get_mut("s-race").unwrap();
         let p = live.hitl_pendings.get_mut("p-1").unwrap();
         p.status = HitlStatus::Approved;
-        p.plan_contract_json = m.contract_json.clone();
         live.mandate = Some(m);
     }
     rx.recv().await.unwrap();

@@ -393,6 +393,34 @@ fn parse_story(plan_story_json: &str) -> Option<McpHitlStory> {
     })
 }
 
+/// The order the plan imposes on `step_id`, in words. Steps in the list
+/// are not run in the order they are shown unless the plan says so.
+fn step_order(contract: &serde_json::Value, step: &serde_json::Value, step_id: &str) -> String {
+    let texts = |v: Option<&serde_json::Value>| -> Vec<String> {
+        v.and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_str().map(str::to_string))
+            .collect()
+    };
+    let mut after = texts(step.get("precedes"));
+    let edges = contract.get("edges").and_then(|e| e.as_array());
+    for edge in edges.into_iter().flatten() {
+        if let [from, to] = texts(Some(edge)).as_slice()
+            && to == step_id
+        {
+            after.push(from.clone());
+        }
+    }
+    after.sort();
+    after.dedup();
+    if after.is_empty() {
+        "any order".to_string()
+    } else {
+        format!("after {}", after.join(", "))
+    }
+}
+
 fn parse_contract_steps(plan_contract_json: &str) -> Vec<McpHitlContractStep> {
     if plan_contract_json.trim().is_empty() {
         return Vec::new();
@@ -409,8 +437,10 @@ fn parse_contract_steps(plan_contract_json: &str) -> Vec<McpHitlContractStep> {
             let args = s.get("arguments").cloned().unwrap_or(serde_json::json!({}));
             let redacted = shared::json_redact::redact_sensitive_json(&args);
             let arguments_redacted = shared::mcp_args_view::visible(&redacted.to_string());
+            let step_id = s.get("step_id")?.as_str()?.to_string();
             Some(McpHitlContractStep {
-                step_id: s.get("step_id")?.as_str()?.to_string(),
+                order: step_order(&v, s, &step_id),
+                step_id,
                 operation: s.get("operation")?.as_str()?.to_string(),
                 mode: s
                     .get("mode")
@@ -426,7 +456,30 @@ fn parse_contract_steps(plan_contract_json: &str) -> Vec<McpHitlContractStep> {
 
 #[cfg(test)]
 mod tests {
-    use super::hitl_expires_utc;
+    use super::{hitl_expires_utc, parse_contract_steps};
+
+    /// Audit: the approver could not see whether the order of the steps
+    /// was imposed.
+    #[test]
+    fn each_step_says_what_it_waits_for() {
+        let step = |id: &str, precedes: serde_json::Value| {
+            serde_json::json!({"step_id": id, "operation": "echo", "intent": "Say something",
+                "mode": "literal", "arguments": {}, "precedes": precedes})
+        };
+        let plan = serde_json::json!({
+            "edges": [["backup", "purge"], ["check", "purge"], ["backup", "purge"], ["x"]],
+            "steps": [
+                step("backup", serde_json::json!([])),
+                step("check", serde_json::json!(["backup"])),
+                step("purge", serde_json::json!(["backup"])),
+            ],
+        });
+        let order: Vec<String> = parse_contract_steps(&plan.to_string())
+            .into_iter()
+            .map(|s| s.order)
+            .collect();
+        assert_eq!(order, ["any order", "after backup", "after backup, check"]);
+    }
 
     #[test]
     fn hitl_queue_sorts_soonest_expiry_first() {

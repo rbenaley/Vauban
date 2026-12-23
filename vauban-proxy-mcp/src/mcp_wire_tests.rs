@@ -2110,6 +2110,31 @@ async fn the_tunnel_required_answer_is_frozen() {
     );
 }
 
+/// What an auditor reads of a call its agent left, of a caller the server
+/// refuses, and what an agent reads while vauban-audit writes nothing or
+/// when an answer is too heavy to parse.
+#[test]
+fn the_audit_fix_literals_are_frozen() {
+    assert_eq!(audit::ToolCallOutcome::Unknown.as_str(), "unknown");
+    assert_eq!(sealed_step::REQUEST_DROPPED, "request_dropped");
+    assert_eq!(
+        server_compare::CALLER_UNVERIFIABLE,
+        "mcp_caller_unverifiable"
+    );
+    assert_eq!(
+        audit::AUDIT_REFUSES_EVENTS,
+        "vauban-audit refuses audit events"
+    );
+    let heavy = format!(r#"{{"id":1,"result":[{}0]}}"#, r#"{"":0},"#.repeat(100_000));
+    let refused = upstream_http::decode_for_tests(200, heavy.as_bytes(), Some(&json!(1)));
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .ends_with("upstream answer holds too many JSON values")
+    );
+}
+
 /// What an approver reads first when a call's arguments are cut.
 #[test]
 fn the_incomplete_arguments_sentence_is_frozen() {

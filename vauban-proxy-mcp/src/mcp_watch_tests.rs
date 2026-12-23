@@ -2544,3 +2544,85 @@ async fn every_compared_visit_records_the_comparison() {
         );
     }
 }
+
+/// Each visit forwards its own caller's identity.
+fn forward(e: &E2e, sid: &str, user: &str, said_initialize: bool) {
+    let mut g = e.state.lock_inner();
+    let s = g.sessions.get_mut(sid).unwrap();
+    s.user_id = Some(user.into());
+    s.compared_at_open = said_initialize;
+    s.identity = Some(Arc::new(
+        upstream_http::ForwardedIdentity::new(user, user, sid).unwrap(),
+    ));
+}
+
+/// Audit: a visit that never said `initialize` made the whole server
+/// unverifiable, for every user, once the server refused its list. It is
+/// not read through while another visit said it.
+#[tokio::test]
+async fn attack_an_idle_visit_takes_no_tool_from_the_others() {
+    let mut mode = Mode::default();
+    mode.lists_fail_for.push("user-idle".into());
+    let e = approved_session(mode, None).await;
+    second_visit(&e, "t-idle", "vbw_idle").await;
+    forward(&e, &e.sid, "user-a", true);
+    forward(&e, "t-idle", "user-idle", false);
+    for _ in 0..=server_watch::MAX_RETRIES {
+        compare_now(&e).await;
+    }
+    let (_, list) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(names(&list), vec!["echo", "delete_task"], "{list}");
+    let g = e.state.lock_inner();
+    assert!(g.sessions["t-idle"].quarantined.is_empty());
+}
+
+/// A caller the server refuses, while it answers the others: that
+/// caller's visit loses its tools, says why in its recording, and nobody
+/// else's does. When no caller can be read, the server is unverifiable.
+#[tokio::test]
+async fn attack_a_caller_the_server_refuses_costs_only_that_caller() {
+    let mut mode = Mode::default();
+    mode.lists_fail_for.push("user-b".into());
+    let mut e = approved_session(mode, None).await;
+    second_visit(&e, "t-user-b", "vbw_user_b").await;
+    forward(&e, &e.sid, "user-a", true);
+    forward(&e, "t-user-b", "user-b", true);
+    for _ in 0..=server_watch::MAX_RETRIES {
+        compare_now(&e).await;
+    }
+    let (_, list) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(names(&list), vec!["echo", "delete_task"], "{list}");
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let (_, theirs) = post(e.state.clone(), "vbw_user_b".into(), list).await;
+    assert!(names(&theirs).is_empty(), "{theirs}");
+    let said = |sid: &str| {
+        jsonl_of(&e, sid)
+            .iter()
+            .filter(|v| v["event"] == "mcp_caller_unverifiable")
+            .count()
+    };
+    assert_eq!((said("t-user-b"), said(&e.sid)), (1, 0));
+    assert!(
+        std::iter::from_fn(|| e.web_rx.try_recv().ok())
+            .all(|m| !matches!(m, Message::McpServerUnverifiable { .. })),
+        "no admin is told the server is down"
+    );
+    e.up.set_mode(|m| m.lists_fail_for.push("user-a".into()));
+    for _ in 0..=server_watch::MAX_RETRIES {
+        compare_now(&e).await;
+    }
+    let (_, list) = e.rpc("tools/list", json!({})).await;
+    assert!(names(&list).is_empty(), "{list}");
+}
+
+/// Audit: tool cards of many tiny JSON values took far more memory than
+/// their bytes. Past the budget, the list is not compared.
+#[test]
+fn the_memory_of_a_list_is_counted_not_only_its_bytes() {
+    let tiny = json!([{"": 0}, {"": 0}]);
+    assert!(upstream_http::value_memory(&tiny) > 50 * crate::server_compare::json_bytes(&tiny));
+    let text = json!(["x".repeat(4000)]);
+    assert!(upstream_http::value_memory(&text) < 2 * crate::server_compare::json_bytes(&text));
+    let quoted = json!(["{,[".repeat(1000)]);
+    assert!(upstream_http::value_memory(&quoted) < 2 * crate::server_compare::json_bytes(&quoted));
+}

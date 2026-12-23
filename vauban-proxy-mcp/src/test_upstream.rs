@@ -84,6 +84,8 @@ pub struct Mode {
     pub filler_tools: usize,
     /// Bytes of description given to each filler tool.
     pub filler_bytes: usize,
+    /// Callers (`x-vauban-user-id`) whose `tools/list` gets HTTP 400.
+    pub lists_fail_for: Vec<String>,
     /// Sleep before answering `tools/list`.
     pub list_delay: Option<Duration>,
 }
@@ -110,6 +112,7 @@ impl Default for Mode {
             endless_pages: false,
             filler_tools: 0,
             filler_bytes: 0,
+            lists_fail_for: Vec::new(),
             list_delay: None,
         }
     }
@@ -466,6 +469,19 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
         if method.starts_with("notifications/") {
             if write_response(&mut s, 202, Framing::ContentLength, &extra, None)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            continue;
+        }
+
+        let refused = headers
+            .get("x-vauban-user-id")
+            .is_some_and(|u| mode.lists_fail_for.contains(u));
+        if method == "tools/list" && refused {
+            if write_response(&mut s, 400, Framing::ContentLength, &extra, None)
                 .await
                 .is_err()
             {

@@ -30,12 +30,12 @@ use shared::messages::{AuditEventType, Message};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::unix::io::RawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tracing::{debug, error, info, warn};
 
 /// Longest a full Audit queue may hold one WORM event before the visit is refused.
@@ -74,6 +74,8 @@ pub enum ToolCallOutcome {
     Timeout,
     /// Refused while it waited for the connection: never sent.
     Refused,
+    /// The agent left before the answer: the call may have run.
+    Unknown,
 }
 
 impl ToolCallOutcome {
@@ -83,9 +85,14 @@ impl ToolCallOutcome {
             Self::UpstreamError => "upstream_error",
             Self::Timeout => "timeout",
             Self::Refused => "refused",
+            Self::Unknown => "unknown",
         }
     }
 }
+
+/// Why a call is refused while vauban-audit writes no event
+/// (`data.detail` of `recording_sync_failed`, frozen).
+pub const AUDIT_REFUSES_EVENTS: &str = "vauban-audit refuses audit events";
 
 /// Decisions of a refused `tools/call`: its arguments are kept as a digest.
 pub const REFUSED_DECISIONS: [&str; 4] = ["deny", "hitl_deny", "suspended", "throttle"];
@@ -440,6 +447,11 @@ struct WormOverflow {
     state: Mutex<OverflowState>,
     dropped: AtomicU64,
     send_timeout_ms: AtomicU64,
+    /// vauban-audit refused an event (`AuditNack`) and has accepted none
+    /// since.
+    refusing: AtomicBool,
+    /// An event was accepted after a refusal.
+    accepting: Notify,
 }
 
 struct Queued {
@@ -473,6 +485,42 @@ impl WormOverflow {
         self.dropped.fetch_add(1, Ordering::Relaxed);
         let total = WORM_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
         error!(?event_type, why, total, "MCP audit event refused");
+    }
+
+    /// vauban-audit did not write an event it was sent: the event is lost,
+    /// and no call runs until it writes one again ([`Self::confirmed`]).
+    fn note_nack(&self, timestamp: u64, why: &str) {
+        self.refusing.store(true, Ordering::SeqCst);
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        let total = WORM_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+        error!(timestamp, error = %why, total, "vauban-audit refused an MCP audit event: calls wait for one it accepts");
+    }
+
+    fn note_ack(&self) {
+        if self.refusing.swap(false, Ordering::SeqCst) {
+            info!("vauban-audit accepts MCP audit events again");
+            self.accepting.notify_waiters();
+        }
+    }
+
+    /// `true` unless vauban-audit is refusing events. Then the event just
+    /// sent is its chance to answer: waits for an accepted one, for at
+    /// most the time an event may wait for room.
+    async fn confirmed(&self) -> bool {
+        let wait = Duration::from_millis(self.send_timeout_ms.load(Ordering::Relaxed));
+        tokio::time::timeout(wait, async {
+            loop {
+                let accepted = self.accepting.notified();
+                tokio::pin!(accepted);
+                accepted.as_mut().enable();
+                if !self.refusing.load(Ordering::SeqCst) {
+                    return;
+                }
+                accepted.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 
     /// Keep an event the closed channel refused. True when it is queued.
@@ -989,7 +1037,8 @@ impl McpAudit {
     }
 
     /// Phase 1 of an allowed tools/call: synced before any upstream byte.
-    /// Err → the caller must refuse without contacting the upstream.
+    /// Err → the caller must refuse without contacting the upstream, also
+    /// while vauban-audit refuses events.
     /// `forwarded`: what else of the body the server receives
     /// (`request_body::recorded_fields`).
     pub async fn record_tool_call_intent(
@@ -1021,6 +1070,9 @@ impl McpAudit {
             event,
         )
         .await?;
+        if !self.inner.worm.confirmed().await {
+            return Err(std::io::Error::other(AUDIT_REFUSES_EVENTS));
+        }
         Ok(())
     }
 
@@ -1047,9 +1099,9 @@ impl McpAudit {
         let event_type = match outcome {
             ToolCallOutcome::Ok => AuditEventType::McpToolCallAllowed,
             ToolCallOutcome::Refused => AuditEventType::McpToolCallDenied,
-            ToolCallOutcome::UpstreamError | ToolCallOutcome::Timeout => {
-                AuditEventType::McpToolCallUpstreamFailed
-            }
+            ToolCallOutcome::UpstreamError
+            | ToolCallOutcome::Timeout
+            | ToolCallOutcome::Unknown => AuditEventType::McpToolCallUpstreamFailed,
         };
         // Owed whatever the cap: the intent is on record, so is its result.
         if let Err(e) = self.inner.recording.append_owed(session_id, event.clone()) {
@@ -1723,14 +1775,18 @@ pub fn open_audit_channel() -> Option<shared::ipc::IpcChannel> {
 /// vauban-audit answers every event with `AuditAck` or `AuditNack` on the
 /// same pipe. A reader thread consumes them: left unread, they fill the pipe
 /// and vauban-audit blocks on its write, which stops the audit of every
-/// service. A Nack is logged; the WORM overflow counters already track the
-/// events this proxy could not hand over.
-pub fn spawn_audit_writer(channel: shared::ipc::IpcChannel) -> mpsc::Sender<Message> {
+/// service. A Nack is an event lost: it is counted, and `audit` lets no
+/// call through until vauban-audit accepts an event again.
+pub fn spawn_audit_writer(
+    channel: shared::ipc::IpcChannel,
+    audit: &McpAudit,
+) -> mpsc::Sender<Message> {
+    let worm = Arc::clone(&audit.inner.worm);
     let channel = std::sync::Arc::new(channel);
     let reader = std::sync::Arc::clone(&channel);
     let spawned = std::thread::Builder::new()
         .name("mcp-audit-acks".into())
-        .spawn(move || drain_audit_replies(&reader));
+        .spawn(move || drain_audit_replies(&reader, &worm));
     if let Err(e) = spawned {
         warn!(error = %e, "MCP audit ack reader not started");
     }
@@ -1757,12 +1813,12 @@ pub fn spawn_audit_writer(channel: shared::ipc::IpcChannel) -> mpsc::Sender<Mess
 }
 
 /// Read vauban-audit's replies until the pipe closes.
-fn drain_audit_replies(channel: &shared::ipc::IpcChannel) {
+fn drain_audit_replies(channel: &shared::ipc::IpcChannel, worm: &WormOverflow) {
     loop {
         match channel.recv() {
-            Ok(Message::AuditAck { .. }) => {}
+            Ok(Message::AuditAck { .. }) => worm.note_ack(),
             Ok(Message::AuditNack { timestamp, error }) => {
-                warn!(timestamp, error = %error, "vauban-audit refused an MCP audit event");
+                worm.note_nack(timestamp, &error);
             }
             Ok(other) => debug!(?other, "unexpected message on the MCP audit pipe"),
             Err(e) => {
@@ -3544,7 +3600,7 @@ mod tests {
     #[tokio::test]
     async fn attack_an_oversized_event_does_not_stop_the_audit_writer() {
         let (ours, theirs) = shared::ipc::IpcChannel::pair().unwrap();
-        let tx = spawn_audit_writer(theirs);
+        let tx = spawn_audit_writer(theirs, &McpAudit::with_recording_dir(std::env::temp_dir()));
         let ev = |details: String| Message::AuditEvent {
             timestamp: 7,
             event_type: AuditEventType::McpHitlExpired,
@@ -3572,7 +3628,7 @@ mod tests {
     #[tokio::test]
     async fn audit_writer_forwards_then_stops_on_broken_pipe() {
         let (ours, theirs) = shared::ipc::IpcChannel::pair().unwrap();
-        let tx = spawn_audit_writer(theirs);
+        let tx = spawn_audit_writer(theirs, &McpAudit::with_recording_dir(std::env::temp_dir()));
         let ev = || Message::AuditEvent {
             timestamp: 1,
             event_type: AuditEventType::McpHitlExpired,
@@ -3607,7 +3663,8 @@ mod tests {
     #[tokio::test]
     async fn battle_twenty_thousand_audit_acks_never_block_vauban_audit() {
         let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
-        let _tx = spawn_audit_writer(proxy_side);
+        let audit = McpAudit::with_recording_dir(std::env::temp_dir());
+        let _tx = spawn_audit_writer(proxy_side, &audit);
         let sent = tokio::task::spawn_blocking(move || {
             for timestamp in 0..20_000 {
                 audit_side.send(&Message::AuditAck { timestamp }).unwrap();
@@ -3625,6 +3682,80 @@ mod tests {
             .expect("vauban-audit never blocks on its acks")
             .unwrap()
             .unwrap();
+        crate::test_support::wait_until("the refusal is counted", || {
+            audit.inner.worm.refusing.load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(audit.inner.worm.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    /// Audit: a refusal by vauban-audit was one log line, and the calls
+    /// went on without a trace. Now a call goes only once vauban-audit
+    /// writes events again; the call's own line is what asks it.
+    #[tokio::test]
+    async fn attack_no_call_runs_while_vauban_audit_refuses_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+        let audit = McpAudit::with_recording_dir(dir.path().to_path_buf());
+        let tx = spawn_audit_writer(proxy_side, &audit);
+        let audit = audit.with_audit_tx(tx);
+        audit
+            .inner
+            .worm
+            .send_timeout_ms
+            .store(2_000, Ordering::Relaxed);
+        let working = Arc::new(AtomicBool::new(true));
+        let works = Arc::clone(&working);
+        std::thread::spawn(move || {
+            while let Ok(Message::AuditEvent { timestamp, .. }) = audit_side.recv() {
+                let reply = if works.load(Ordering::SeqCst) {
+                    Message::AuditAck { timestamp }
+                } else {
+                    Message::AuditNack {
+                        timestamp,
+                        error: "disk full".into(),
+                    }
+                };
+                if audit_side.send(&reply).is_err() {
+                    return;
+                }
+            }
+        });
+        audit
+            .record_session_opened("s-nack", None, json!({}), 1_700_000_000)
+            .await
+            .unwrap();
+        let intent = async || {
+            audit
+                .record_tool_call_intent("s-nack", None, "echo", "allow", None, Default::default())
+                .await
+        };
+        intent().await.unwrap();
+        working.store(false, Ordering::SeqCst);
+        // The first refused line is learned of just after it was sent.
+        let _ = intent().await;
+        crate::test_support::wait_until("the refusal is known", || {
+            audit.inner.worm.refusing.load(Ordering::SeqCst)
+        })
+        .await;
+        audit
+            .inner
+            .worm
+            .send_timeout_ms
+            .store(100, Ordering::Relaxed);
+        for _ in 0..3 {
+            let refused = intent().await.unwrap_err();
+            assert_eq!(refused.to_string(), "vauban-audit refuses audit events");
+        }
+        // It writes again: the next call goes, with nothing to restart.
+        working.store(true, Ordering::SeqCst);
+        audit
+            .inner
+            .worm
+            .send_timeout_ms
+            .store(2_000, Ordering::Relaxed);
+        intent().await.unwrap();
+        assert!(!audit.inner.worm.refusing.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

@@ -1067,6 +1067,10 @@ fn access_with_a_mission() -> (Arc<AccessGuard>, Arc<std::sync::atomic::AtomicBo
             step_id: "s1".into(),
             call_digest: Default::default(),
         },
+        AccessRequest::SealMcpMandate { .. } => AccessResponse::McpMandateSealed {
+            sealed_digest: "d-access".into(),
+            expires_at: unix_now() + 900.0,
+        },
         _ => AccessResponse::McpMandateAck,
     });
     (guard, cleared)

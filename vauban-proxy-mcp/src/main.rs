@@ -1214,6 +1214,8 @@ fn upstream_failure_data(detail: &str, interrupted: bool) -> Value {
 }
 
 /// Mirror a local seal into vauban-access when AccessGuard is wired.
+/// `false` when access did not install it: access then judges the visit's
+/// calls without this mission, and would take them for a drift.
 async fn pdp_mirror_seal(
     state: &GatewayState,
     session_id: &str,
@@ -1221,20 +1223,20 @@ async fn pdp_mirror_seal(
     asset_id: &str,
     contract_json: &str,
     now: f64,
-) {
+) -> bool {
     let Some(guard) = state.access_guard.as_ref() else {
-        return;
+        return true;
     };
-    if let Err(e) = guard
+    let Err(e) = guard
         .seal_mcp_mandate(session_id, mandate_id, asset_id, contract_json, now)
         .await
-    {
-        warn!(
-            session_id,
-            error = %e,
-            "access SealMcpMandate failed (PEP will fail-closed on CheckStep)"
-        );
-    }
+    else {
+        return true;
+    };
+    error!(session_id, mandate_id, error = %e, "access did not install the mission");
+    // Its answer may have been lost, or an older mission may still be there.
+    guard.clear_mcp_mandate(session_id).await;
+    false
 }
 
 fn rfc3339_from_secs(secs: f64) -> String {
@@ -2088,15 +2090,32 @@ async fn handle_hitl_tools_call(
     }
 
     // Expired pendings are dropped and recorded first: no `.await` may run
-    // between a step put in flight below and the guard the relay arms.
+    // between a step put in flight below and the guard the relay arms. So
+    // is an approval of this one call, once the tool requires a plan: it
+    // was given under a rule that no longer applies.
     let expired = {
         let mut guard = state.lock_inner();
         guard
             .sessions
             .get_mut(&sess.session_id)
-            .map(|live| purge_expired_hitl(&mut live.hitl_pendings, now))
+            .map(|live| {
+                let mut gone = purge_expired_hitl(&mut live.hitl_pendings, now);
+                if require_plan {
+                    let outdated =
+                        |p: &HitlPending| p.tool == name && p.plan_contract_json.is_empty();
+                    gone.extend(live.hitl_pendings.values().filter(|p| outdated(p)).cloned());
+                    live.hitl_pendings.retain(|_, p| !outdated(p));
+                }
+                gone
+            })
             .unwrap_or_default()
     };
+    // The agent may still name that approval: it is asked for a plan.
+    let pending_id = pending_id.filter(|pid| {
+        !expired
+            .iter()
+            .any(|p| p.pending_id == *pid && p.expires_at >= now)
+    });
     for p in &expired {
         if let Err(e) = state
             .audit
@@ -3342,6 +3361,7 @@ async fn handle_mcp(
             ))
             .into_response();
         }
+        step.owe_result(&call_tool_name);
     }
 
     // A call is checked again once it holds the connection.
@@ -3352,6 +3372,7 @@ async fn handle_mcp(
         };
         relay_recheck::CallRecheck::new(&call_tool_name, call_args.as_ref(), hitl_allow.is_some())
             .with_ticket(ticket)
+            .with_step(step_call)
     });
     let (status, payload) = if sess.upstream_stream.is_some() {
         step.sending();
@@ -3375,6 +3396,7 @@ async fn handle_mcp(
                             UpstreamError::Cut(why).reason_code(),
                         )
                     };
+                    step.result_given();
                     if let Err(w) = state
                         .audit
                         .record_tool_call_result(
@@ -3429,6 +3451,7 @@ async fn handle_mcp(
                     } else {
                         audit::ToolCallOutcome::UpstreamError
                     };
+                    step.result_given();
                     if let Err(w) = state
                         .audit
                         .record_tool_call_result(
@@ -3628,6 +3651,7 @@ async fn handle_mcp(
         } else {
             (audit::ToolCallOutcome::Ok, "ok")
         };
+        step.result_given();
         if let Err(e) = state
             .audit
             .record_tool_call_result(
@@ -3652,8 +3676,7 @@ async fn handle_mcp(
             ))
             .into_response();
         }
-        step.settle(mandate::StepOutcome::Committed(out.clone()))
-            .await;
+        step.settle(sealed_step::answered(status, &out)).await;
     }
 
     if method == "notifications/initialized" {
@@ -5005,7 +5028,35 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
                 .map(GatewayState::mandate_asset_id)
                 .unwrap_or_default()
         };
-        pdp_mirror_seal(state, &session_id, &worm_mid, &asset, &contract, unix_now()).await;
+        if !pdp_mirror_seal(state, &session_id, &worm_mid, &asset, &contract, unix_now()).await {
+            // The mission never started: the plan waits for a decision
+            // again, and the record of this one is corrected.
+            if let Some(sess) = state.lock_inner().sessions.get_mut(&session_id)
+                && sess
+                    .mandate
+                    .as_ref()
+                    .is_some_and(|m| m.mandate_id == worm_mid)
+            {
+                sess.mandate = None;
+                if let Some(p) = sess.hitl_pendings.get_mut(&pending_id) {
+                    p.status = HitlStatus::Pending;
+                }
+            }
+            if let Err(e) = state
+                .audit
+                .record_hitl_decided_not_applied(
+                    &session_id,
+                    user_id.as_deref(),
+                    &pending_id,
+                    effective,
+                    &actor_user_id,
+                )
+                .await
+            {
+                error!(session_id = %session_id, error = %e, "MCP HITL decision correction was refused by the audit pipe");
+            }
+            return;
+        }
     }
     // A refusal clears nothing in access: the call it refuses never
     // installed a mission there, and the visit may have another one in
@@ -5888,7 +5939,8 @@ async fn main() -> ExitCode {
 
     let mut audit = McpAudit::from_env(lease_for_audit);
     if let Some(ch) = open_audit_channel() {
-        audit = audit.with_audit_tx(spawn_audit_writer(ch));
+        let tx = spawn_audit_writer(ch, &audit);
+        audit = audit.with_audit_tx(tx);
     }
     info!(
         recording_dir = %audit.recording_dir().display(),
@@ -9542,6 +9594,12 @@ mod gwt_tests {
         .unwrap();
         let contract_json = m.contract_json.clone();
         let mut sess = session_with_pending(&state, "s-plan", &args, HitlStatus::Pending, None);
+        // The call waits for a plan it submitted.
+        let of_a_plan = |s: &mut Session| {
+            s.hitl_pendings.get_mut("p-1").unwrap().plan_contract_json = contract_json.clone();
+        };
+        of_a_plan(&mut sess);
+        of_a_plan(state.lock_inner().sessions.get_mut("s-plan").unwrap());
         let expired = HitlPending {
             pending_id: "p-old".into(),
             expires_at: unix_now() - 1.0,
@@ -9582,9 +9640,7 @@ mod gwt_tests {
             let mut g = state.lock_inner();
             let live = g.sessions.get_mut("s-plan").unwrap();
             live.mandate = Some(m);
-            let p = live.hitl_pendings.get_mut("p-1").unwrap();
-            p.status = HitlStatus::Approved;
-            p.plan_contract_json = contract_json;
+            live.hitl_pendings.get_mut("p-1").unwrap().status = HitlStatus::Approved;
         }
         assert!(!call.is_finished(), "held by its audit");
         rx.recv().await.unwrap();

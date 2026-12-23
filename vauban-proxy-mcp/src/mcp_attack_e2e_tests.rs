@@ -3222,7 +3222,10 @@ fn real_audit_pipe(e: &mut E2e) -> std::sync::mpsc::Receiver<Message> {
         .state
         .audit
         .clone()
-        .with_audit_tx(audit::spawn_audit_writer(proxy_side));
+        .with_audit_tx(audit::spawn_audit_writer(
+            proxy_side,
+            &audit::McpAudit::with_recording_dir(std::env::temp_dir()),
+        ));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         while let Ok(m) = audit_side.recv() {
@@ -3368,5 +3371,44 @@ async fn battle_oversized_calls_at_once_are_all_audited() {
             Ok(Message::AuditEvent { .. }) => seen += 1,
             other => panic!("after {seen} events: {other:?}"),
         }
+    }
+}
+
+/// Audit: a step the server answered with a failure counted as done, and
+/// the next one ran: the database was dropped after a backup that failed.
+/// In every form a failure takes, the mission stops there, the agent gets
+/// the server's answer, and its next plan can be approved.
+#[tokio::test]
+async fn attack_the_drop_never_follows_a_failed_backup() {
+    let answer = |member: &str, v: Value| {
+        let mut m = json!({"jsonrpc": "2.0", "id": 7});
+        m[member] = v;
+        m
+    };
+    let failed = json!({"content": [{"type": "text", "text": "disk full"}], "isError": true});
+    let refused = json!({"code": -32000, "message": "disk full"});
+    let fine = json!({"content": []});
+    for (raw, status) in [
+        (answer("result", failed), 200),
+        (answer("error", refused.clone()), 200),
+        (answer("error", refused), 500),
+        (answer("result", fine), 500),
+    ] {
+        let mut mode = Mode::default();
+        mode.raw_replies.insert("tools/call".into(), raw.clone());
+        mode.reply_status.insert("tools/call".into(), status);
+        let e = backup_then_drop(mode).await;
+        let (_, out) = e.call("echo", json!({"msg": "backup"})).await;
+        assert_eq!(out, raw, "the agent reads the server's answer");
+        assert!(interrupted(&e), "{raw}");
+        let before = e.up.tool_calls();
+        let (_, drop) = e.call("delete_task", json!({"id": "t1"})).await;
+        assert_eq!(
+            drop["error"]["code"],
+            rpc_codes::APPROVAL_REQUIRED,
+            "{drop}"
+        );
+        assert_eq!(e.up.tool_calls(), before, "the drop never left");
+        assert!(!e.state.lock_inner().sessions[&e.sid].terminated);
     }
 }

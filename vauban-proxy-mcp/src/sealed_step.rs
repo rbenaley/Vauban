@@ -8,8 +8,11 @@
 //! way: by [`SealedStep::settle`] on every normal path, or on drop, as
 //! `NotSent` before the request could reach the server and `Unknown`
 //! after (the mission is interrupted: a step never runs twice).
+//!
+//! The same guard writes the result line of a dropped call, sealed step or
+//! not: its intent is on record, and an auditor must read how it ended.
 
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::{GatewayState, Session, finalize_mandate_upstream, mandate};
 
@@ -36,23 +39,46 @@ pub fn plan_fits(contract: mandate::Contract) -> Result<mandate::Contract, Strin
 pub const MAX_REPLAY_BYTES: usize = 128 * 1024;
 
 /// The outcome to settle: an answer over [`MAX_REPLAY_BYTES`] is replaced
-/// by a short one saying that the step is done. The agent of the call
-/// itself still receives the whole answer.
+/// by a short one saying that the step is done, or that it failed. The
+/// agent of the call itself still receives the whole answer.
 pub fn replayable(outcome: mandate::StepOutcome) -> mandate::StepOutcome {
-    let mandate::StepOutcome::Committed(body) = outcome else {
-        return outcome;
+    use mandate::StepOutcome::{Committed, Failed};
+    let short = |body: &serde_json::Value, what: &str| {
+        let bytes = body.to_string().len();
+        (bytes > MAX_REPLAY_BYTES).then(|| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "result": { "content": [{ "type": "text", "text": format!(
+                    "Vauban: this step {what}. Its answer ({bytes} bytes) was too large to keep, so it is not repeated."
+                ) }] },
+            })
+        })
     };
-    let bytes = body.to_string().len();
-    if bytes <= MAX_REPLAY_BYTES {
-        return mandate::StepOutcome::Committed(body);
+    match outcome {
+        Committed(body) => Committed(short(&body, "is already done").unwrap_or(body)),
+        Failed(body) => Failed(match short(&body, "already ran and failed") {
+            Some(mut told) => {
+                told["result"]["isError"] = true.into();
+                told
+            }
+            None => body,
+        }),
+        other => other,
     }
-    mandate::StepOutcome::Committed(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": null,
-        "result": { "content": [{ "type": "text", "text": format!(
-            "Vauban: this step is already done. Its answer ({bytes} bytes) was too large to keep, so it is not repeated."
-        ) }] },
-    }))
+}
+
+/// What the server's answer to a sealed step says of it: failed on an HTTP
+/// error, a JSON-RPC error, or a tool result marked `isError`.
+pub fn answered(status: u16, body: &serde_json::Value) -> mandate::StepOutcome {
+    let failed = status >= 400
+        || body.get("error").is_some_and(|e| !e.is_null())
+        || body.pointer("/result/isError") == Some(&serde_json::Value::Bool(true));
+    if failed {
+        mandate::StepOutcome::Failed(body.clone())
+    } else {
+        mandate::StepOutcome::Committed(body.clone())
+    }
 }
 
 pub struct SealedStep {
@@ -62,7 +88,15 @@ pub struct SealedStep {
     /// a call that is no sealed step.
     digest: Option<String>,
     may_have_sent: bool,
+    /// The tool of a call whose intent is recorded and whose result is not
+    /// yet: a dropped request writes it as `unknown`.
+    owed: Option<(String, Option<String>)>,
+    user_id: Option<String>,
 }
+
+/// `reason_code` of the result line of a call its agent left (JSONL and
+/// WORM, frozen).
+pub const REQUEST_DROPPED: &str = "request_dropped";
 
 impl SealedStep {
     pub fn arm(state: &GatewayState, sess: &Session, digest: Option<String>) -> Self {
@@ -71,7 +105,19 @@ impl SealedStep {
             session_id: sess.session_id.clone(),
             digest,
             may_have_sent: false,
+            owed: None,
+            user_id: sess.user_id.clone(),
         }
+    }
+
+    /// The call's intent is on record: its result is owed.
+    pub fn owe_result(&mut self, tool: &str) {
+        self.owed = Some((tool.to_string(), self.user_id.clone()));
+    }
+
+    /// The caller writes the result now.
+    pub fn result_given(&mut self) {
+        self.owed = None;
     }
 
     /// From here on the request may reach the server.
@@ -96,9 +142,10 @@ impl SealedStep {
 
 impl Drop for SealedStep {
     fn drop(&mut self) {
-        let Some(digest) = self.digest.take() else {
+        let (digest, owed) = (self.digest.take(), self.owed.take());
+        if digest.is_none() && owed.is_none() {
             return;
-        };
+        }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -111,7 +158,24 @@ impl Drop for SealedStep {
         let state = self.state.clone();
         let sid = self.session_id.clone();
         rt.spawn(async move {
-            finalize_mandate_upstream(&state, &sid, &digest, outcome).await;
+            if let Some((tool, user)) = owed
+                && let Err(e) = state
+                    .audit
+                    .record_tool_call_result(
+                        &sid,
+                        user.as_deref(),
+                        &tool,
+                        crate::audit::ToolCallOutcome::Unknown,
+                        REQUEST_DROPPED,
+                        None,
+                    )
+                    .await
+            {
+                error!(session_id = %sid, tool, error = %e, "result of a dropped call not recorded");
+            }
+            if let Some(digest) = digest {
+                finalize_mandate_upstream(&state, &sid, &digest, outcome).await;
+            }
         });
     }
 }
@@ -127,6 +191,40 @@ mod size_tests {
             "step_id": "1", "operation": "echo", "intent": "Echo one message",
             "mode": "literal", "arguments": {"m": "x".repeat(pad)}}]}))
         .unwrap()
+    }
+
+    #[test]
+    fn a_failure_is_read_in_every_form_a_server_gives_it() {
+        use mandate::StepOutcome::{Committed, Failed};
+        let ok = json!({"result": {"content": [], "isError": false}});
+        assert_eq!(answered(200, &ok), Committed(ok.clone()));
+        for (status, body) in [
+            (500, ok),
+            (400, json!({"result": {}})),
+            (200, json!({"result": {"isError": true}})),
+            (200, json!({"error": {"code": -32000, "message": "no"}})),
+        ] {
+            assert_eq!(answered(status, &body), Failed(body));
+        }
+        // An error member that is null is no error.
+        assert!(matches!(
+            answered(200, &json!({"error": null})),
+            Committed(_)
+        ));
+        // A failure too large to keep is still a failure.
+        let big = json!({"result": {"isError": true, "content": "x".repeat(MAX_REPLAY_BYTES)}});
+        let Failed(kept) = replayable(Failed(big)) else {
+            panic!("a failure stays one");
+        };
+        assert_eq!(kept["result"]["isError"], true);
+        assert!(
+            kept.to_string()
+                .contains("this step already ran and failed. Its answer (")
+        );
+        assert_eq!(
+            replayable(mandate::StepOutcome::NotSent),
+            mandate::StepOutcome::NotSent
+        );
     }
 
     proptest::proptest! {

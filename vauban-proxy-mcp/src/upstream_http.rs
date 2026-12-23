@@ -37,6 +37,69 @@ pub const TOOLS_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
+/// Most memory one answer may take once parsed. A JSON value weighs far
+/// more than its text: 1 MiB of `{"":0},` parses to about 100 MiB.
+pub const MAX_PARSED_BYTES: usize = 32 << 20;
+
+/// An estimate, on the high side, of the memory a JSON text takes once
+/// parsed: its bytes, and each value and object it opens.
+#[derive(Default)]
+struct ParsedSize {
+    in_string: bool,
+    escaped: bool,
+    bytes: usize,
+}
+
+impl ParsedSize {
+    /// A map with one entry allocates a whole node.
+    const OBJECT: usize = 700;
+    /// A value, in an array that may hold twice its length.
+    const VALUE: usize = 64;
+
+    fn add(&mut self, text: &[u8]) {
+        let mut n = text.len();
+        for b in text {
+            if std::mem::take(&mut self.escaped) {
+                continue;
+            }
+            match b {
+                b'\\' if self.in_string => self.escaped = true,
+                b'"' => self.in_string = !self.in_string,
+                _ if self.in_string => {}
+                b'{' => n = n.saturating_add(Self::OBJECT),
+                b'[' => n = n.saturating_add(4 * Self::VALUE),
+                b',' => n = n.saturating_add(Self::VALUE),
+                _ => {}
+            }
+        }
+        self.bytes = self.bytes.saturating_add(n);
+    }
+
+    fn of(text: &[u8]) -> usize {
+        let mut size = Self::default();
+        size.add(text);
+        size.bytes
+    }
+}
+
+impl std::io::Write for ParsedSize {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.add(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`ParsedSize`] of a value already parsed.
+pub(crate) fn value_memory(v: &Value) -> usize {
+    let mut size = ParsedSize::default();
+    // Writing a `Value` to a counter cannot fail.
+    let _ = serde_json::to_writer(&mut size, v);
+    size.bytes
+}
+
 const ACCEPT_MCP: HeaderValue = HeaderValue::from_static("application/json, text/event-stream");
 const JSON: HeaderValue = HeaderValue::from_static("application/json");
 pub(crate) const VAUBAN_USER_ID: HeaderName = HeaderName::from_static("x-vauban-user-id");
@@ -504,6 +567,9 @@ async fn body_is_over(body: &mut Incoming) -> bool {
     }
 }
 
+/// `data.detail` of an answer over [`MAX_PARSED_BYTES`].
+const TOO_MANY_VALUES: &str = "upstream answer holds too many JSON values";
+
 fn decode(
     status: u16,
     is_sse: bool,
@@ -516,6 +582,9 @@ fn decode(
             .ok_or_else(|| {
                 UpstreamError::Protocol("SSE stream ended without a JSON-RPC response".into())
             });
+    }
+    if ParsedSize::of(bytes) > MAX_PARSED_BYTES {
+        return Err(UpstreamError::Protocol(TOO_MANY_VALUES.into()));
     }
     if bytes.iter().all(u8::is_ascii_whitespace) {
         // A notification is answered by a bare status; a request with an
@@ -623,7 +692,12 @@ fn sse_messages(buf: &[u8]) -> Vec<Value> {
                 .filter_map(|l| l.strip_prefix("data:"))
                 .map(|d| d.strip_prefix(' ').unwrap_or(d))
                 .collect();
-            serde_json::from_str(&data.join("\n")).ok()
+            let data = data.join("\n");
+            // An event too heavy to parse is no answer.
+            if ParsedSize::of(data.as_bytes()) > MAX_PARSED_BYTES {
+                return None;
+            }
+            serde_json::from_str(&data).ok()
         })
         .collect()
 }
@@ -694,6 +768,42 @@ mod tests {
             assert!(
                 matches!(out, Err(UpstreamError::Protocol(_))),
                 "{is_sse}: {out:?}"
+            );
+        }
+    }
+
+    /// Audit: 1 MiB of small JSON objects took about 100 MiB of memory.
+    #[test]
+    fn attack_an_answer_of_a_million_tiny_values_is_not_parsed() {
+        let id = json!(1);
+        let answer = |unit: &str, bytes: usize| {
+            let filler = unit.repeat(bytes / unit.len());
+            format!(r#"{{"jsonrpc":"2.0","id":1,"result":[{filler}0]}}"#)
+        };
+        let whole = MAX_UPSTREAM_BODY_BYTES - 100;
+        for unit in [r#"{"":0},"#, "{},", "[],"] {
+            let body = answer(unit, whole);
+            for (is_sse, body) in [(false, body.clone()), (true, format!("data: {body}\n\n"))] {
+                let out = decode(200, is_sse, body.as_bytes(), Some(&id));
+                assert!(
+                    matches!(out, Err(UpstreamError::Protocol(_))),
+                    "{unit} {is_sse}"
+                );
+            }
+        }
+        // What a real server sends still goes: long text, numbers, rows,
+        // and the same characters inside a string.
+        let quoted = format!(r#""{}","#, r#"{\"\":0},"#.repeat(100));
+        for (unit, bytes) in [
+            (r#""a line of text","#, whole),
+            ("10,", whole),
+            (quoted.as_str(), whole),
+            (r#"{"id":1,"name":"a row of a table"},"#, whole),
+        ] {
+            let body = answer(unit, bytes);
+            assert!(
+                decode(200, false, body.as_bytes(), Some(&id)).is_ok(),
+                "{unit}"
             );
         }
     }
