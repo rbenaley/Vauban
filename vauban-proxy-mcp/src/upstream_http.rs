@@ -754,6 +754,21 @@ mod tests {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"})
     }
 
+    /// The size counted while a value is written is the size counted on its
+    /// text, and flushing the counter changes nothing.
+    #[test]
+    fn a_value_counts_as_its_text_does() {
+        use std::io::Write;
+        let v = json!({"a": [1, {"b": "x,{[\"\\"}], "c": null});
+        let text = v.to_string();
+        let mut size = ParsedSize::default();
+        size.write_all(text.as_bytes()).unwrap();
+        size.flush().unwrap();
+        assert_eq!(size.bytes, ParsedSize::of(text.as_bytes()));
+        assert_eq!(size.bytes, value_memory(&v));
+        assert!(size.bytes > text.len());
+    }
+
     /// A hostile server cannot stop the proxy with a nested answer, sent
     /// as JSON or as an SSE event: a stack overflow would abort this test
     /// process.

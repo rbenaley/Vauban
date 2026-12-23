@@ -312,11 +312,6 @@ impl BodyReads {
             ip,
         })
     }
-
-    /// Addresses with a body being received now.
-    pub fn addresses(&self) -> usize {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).len()
-    }
 }
 
 impl Drop for BodyRead {

@@ -1628,3 +1628,25 @@ async fn attack_a_call_its_agent_leaves_is_recorded_as_unknown() {
         .count();
     assert_eq!(results, 1, "one result per intent");
 }
+
+/// The audit pipe breaks while a call is at the server, then its agent
+/// leaves: the visit's recording still says what became of the call.
+#[tokio::test]
+async fn a_call_left_with_the_audit_down_is_still_in_the_recording() {
+    let mut e = E2e::start(Mode {
+        call_delay: Some(Duration::from_secs(5)),
+        ..Mode::default()
+    })
+    .await;
+    let worm = worm_tap(&mut e);
+    let call = spawn_call(&e, 7, "echo", json!({"msg": "x"}));
+    wait_until("the call is at the server", || e.up.tool_calls() == 1).await;
+    drop(worm);
+    call.abort();
+    let line = wait_for("the result line", || {
+        e.tool_events().into_iter().find(|v| v["phase"] == "result")
+    })
+    .await;
+    assert_eq!(line["outcome"], "unknown", "{line}");
+    assert_eq!(line["reason_code"], "request_dropped");
+}

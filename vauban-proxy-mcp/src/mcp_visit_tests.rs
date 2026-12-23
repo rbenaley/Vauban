@@ -459,3 +459,40 @@ async fn a_comparison_missing_a_callers_list_releases_nothing() {
         "still held"
     );
 }
+
+/// A caller whose list stays unreadable loses its tools once, on record
+/// once: later comparisons that fail again add no line, and the caller the
+/// server answers keeps its tools.
+#[tokio::test]
+async fn a_caller_that_stays_unreadable_is_refused_and_recorded_once() {
+    let e = crate::mcp_fix_e2e_tests::approved_session(Mode::default(), None).await;
+    crate::mcp_watch_tests::second_visit(&e, "t-admin", "vbw_admin").await;
+    {
+        let mut g = e.state.lock_inner();
+        for (sid, user) in [(e.sid.clone(), "user-e2e"), ("t-admin".into(), "admin-e2e")] {
+            let s = g.sessions.get_mut(&sid).unwrap();
+            s.user_id = Some(user.into());
+            s.identity = Some(Arc::new(
+                upstream_http::ForwardedIdentity::new(user, user, &sid).unwrap(),
+            ));
+        }
+        g.sessions.get_mut(&e.sid).unwrap().upstream_stream = None;
+    }
+    let refused = |sid: &str| !e.state.lock_inner().sessions[sid].quarantined.is_empty();
+    let mut after = 0;
+    for _ in 0..50 {
+        compare_server_cards(&e.state, "asset-e2e").await;
+        after += usize::from(refused(&e.sid));
+        if after == 20 {
+            break;
+        }
+    }
+    assert_eq!(after, 20, "refused after the retries, and it stays so");
+    assert!(!refused("t-admin"), "the server answers this caller");
+    let lines = e
+        .jsonl()
+        .iter()
+        .filter(|v| v["event"] == "mcp_caller_unverifiable")
+        .count();
+    assert_eq!(lines, 1);
+}
