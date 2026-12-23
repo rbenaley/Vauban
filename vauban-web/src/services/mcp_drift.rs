@@ -112,7 +112,9 @@ pub async fn apply_mandate_drift(
         ));
     }
 
-    if !LIVE.contains(&session.status.as_str()) {
+    // Ending one's own visit right after the drift does not escape it.
+    let left_first = drift_takes_over(state, &session).await?;
+    if !left_first && !LIVE.contains(&session.status.as_str()) {
         return Ok(());
     }
     if session.termination_reason.as_deref() == Some("mandate_drift") {
@@ -173,7 +175,7 @@ pub async fn apply_mandate_drift(
         )
         .await;
     }
-    if cut
+    if (cut || left_first)
         && let Err(e) = crate::services::mcp_mail::queue_mandate_drift(
             state,
             session_id,
@@ -193,6 +195,38 @@ pub async fn apply_mandate_drift(
     }
 
     Ok(())
+}
+
+/// How long after its own user ended it a visit still answers for a drift.
+/// The notify crosses one pipe: it is late by milliseconds, not minutes.
+const DRIFT_AFTER_LEAVING: chrono::Duration = chrono::Duration::seconds(60);
+
+/// `true` when the visit's own user ended it within
+/// [`DRIFT_AFTER_LEAVING`]: its end becomes the drift's, once (the update
+/// is the claim), and the sanction applies as to a live visit. Its decision
+/// is written by the next recheck pass, as for any cut left undecided. A
+/// visit anything else ended was already dealt with.
+async fn drift_takes_over(state: &AppState, session: &ProxySession) -> Result<bool, String> {
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let claimed = diesel::update(
+        proxy_sessions::table
+            .filter(proxy_sessions::id.eq(session.id))
+            .filter(proxy_sessions::status.eq("terminated"))
+            .filter(proxy_sessions::termination_reason.eq("user_terminated"))
+            .filter(proxy_sessions::decision_by_id.eq(session.user_id))
+            .filter(proxy_sessions::disconnected_at.gt(chrono::Utc::now() - DRIFT_AFTER_LEAVING)),
+    )
+    .set((
+        proxy_sessions::termination_reason.eq("mandate_drift"),
+        proxy_sessions::decision_actor.eq(ACTOR_MANDATE_DRIFT),
+        proxy_sessions::decision_id.eq(None::<String>),
+        proxy_sessions::decision_by_id.eq(None::<i32>),
+        proxy_sessions::decision_at.eq(None::<chrono::DateTime<chrono::Utc>>),
+    ))
+    .execute(&mut conn)
+    .await
+    .map_err(|e| format!("drift on an ended visit: {e}"))?;
+    Ok(claimed == 1)
 }
 
 /// Audit a refused drift notify (best effort: nothing was changed).
@@ -629,11 +663,24 @@ async fn load_matching_rules(
         return None;
     }
 
+    // Only the rules in force: an expired rule, or one not valid yet,
+    // sanctions nobody.
+    let now = chrono::Utc::now();
     type McpDriftRuleRow = (i32, Option<Vec<Option<String>>>, String);
     let rows: Vec<McpDriftRuleRow> = access_rules::table
         .filter(access_rules::user_group_id.eq_any(&member_of))
         .filter(access_rules::asset_group_id.eq_any(&asset_group_ids))
         .filter(access_rules::is_active.eq(true))
+        .filter(
+            access_rules::valid_from
+                .is_null()
+                .or(access_rules::valid_from.le(now)),
+        )
+        .filter(
+            access_rules::valid_until
+                .is_null()
+                .or(access_rules::valid_until.ge(now)),
+        )
         .filter(access_rules::allowed_protocols.contains(vec![Some("mcp".to_string())]))
         .select((
             access_rules::user_group_id,
