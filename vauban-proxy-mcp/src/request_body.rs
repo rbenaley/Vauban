@@ -49,10 +49,10 @@ pub const MAX_CLIENT_INFO_BYTES: usize = 1024;
 /// Largest `initialize` `capabilities`, serialized.
 pub const MAX_CAPABILITIES_BYTES: usize = 4096;
 
-/// The relayed requests the server answers: without an `id` one would be
-/// a notification the server still runs, and its answer could not be
-/// tied to the request. A notification (`notifications/...`) carries none.
-const ID_REQUIRED: &[&str] = &["tools/call", "initialize"];
+/// The requests that need an answer: without an `id`, a relayed one would
+/// be a notification the server still runs, and no answer could be tied
+/// to the request. A notification (`notifications/...`) carries none.
+const ID_REQUIRED: &[&str] = &["tools/call", "initialize", "ping"];
 
 const ROOT_KEYS: &[&str] = &["jsonrpc", "id", "method", "params"];
 
@@ -183,7 +183,7 @@ impl BoundRefusal {
 }
 
 /// Refuse what the server would receive unbounded or could not answer:
-/// a `tools/call` or an `initialize` without an `id`; an `id` that is not
+/// a `tools/call`, an `initialize` or a `ping` without an `id`; an `id` that is not
 /// a bounded string or an integer (`null` included); an `initialize`
 /// `clientInfo` or `capabilities` over its bound; a `tools/call` tool name
 /// over [`MAX_TOOL_NAME_BYTES`].

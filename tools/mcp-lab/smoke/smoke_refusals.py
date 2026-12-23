@@ -189,6 +189,15 @@ def section_q_bounds() -> None:
             " data.key params.clientInfo",
             f"HTTP {http} {json.dumps(out)[:240]}",
         )
+        pings_before = upstream_method("ping")
+        out = v.send({"jsonrpc": "2.0", "id": 504, "method": "ping"})
+        http = out.pop("_http")
+        check(
+            http == 200 and out == {"jsonrpc": "2.0", "id": 504, "result": {}}
+            and upstream_method("ping") == pings_before,
+            "W4.1: ping is answered by Vauban with an empty result, the server sees none",
+            f"HTTP {http} {json.dumps(out)[:240]}",
+        )
         unknown_before = upstream_method("bogus/method")
         out = v.send({"jsonrpc": "2.0", "id": 503, "method": "bogus/method", "params": {}})
         http = out.pop("_http")

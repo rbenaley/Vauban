@@ -153,12 +153,19 @@ impl AccessGuardMetrics for McpAccessMetrics {
 
 #[cfg(test)]
 use protocol_version::PROTOCOL_VERSIONS;
+/// The methods an agent may send. `tools/list` and `ping` are answered by
+/// Vauban; the others reach the server.
 const SUPPORTED_METHODS: &[&str] = &[
     "initialize",
     "notifications/initialized",
+    PING,
     "tools/list",
     "tools/call",
 ];
+
+/// Is the connection alive (MCP base protocol): the receiver must answer
+/// at once with an empty result.
+const PING: &str = "ping";
 
 #[derive(Debug)]
 struct Session {
@@ -2930,9 +2937,13 @@ async fn handle_mcp(
             "method_not_found",
             Some(json!({ "method": method })),
         ))
-    } else if sess.clientinfo_pin && sess.client_info.is_none() && method != "initialize" {
+    } else if sess.clientinfo_pin
+        && sess.client_info.is_none()
+        && !matches!(method.as_str(), "initialize" | PING)
+    {
         // Nothing but `initialize` before the client said who it is: the
         // pin is set by the first `initialize`, so no call runs unpinned.
+        // A `ping` runs nothing, and MCP allows it before `initialize`.
         Some((
             StatusCode::BAD_REQUEST,
             rpc_codes::INVALID_REQUEST,
@@ -2956,6 +2967,16 @@ async fn handle_mcp(
     // the request is refused before the visit reads its fields.
     if let Err(refused) = request_body::check_request_keys(&method, &body) {
         return refuse_unknown_key(&state, &sess, &method, &params, req_id, refused).await;
+    }
+
+    // Answered by Vauban, paused visit included: it says this connection
+    // works, nothing about the server, which never sees it.
+    if method == PING {
+        let line = json!({ "decision": "allow" });
+        if let Err(e) = state.audit.record_method(&sess.session_id, PING, line) {
+            return jsonl_sync_failed(req_id, e);
+        }
+        return Json(json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })).into_response();
     }
 
     let mut pin_on_success: Option<ClientInfo> = None;

@@ -27,13 +27,13 @@ fn runner(cases: u32) -> TestRunner {
     })
 }
 
-/// Out-of-scope MCP methods (Arch §11) and near-miss spellings of the four
+/// Out-of-scope MCP methods (Arch §11) and near-miss spellings of the
 /// supported ones are refused before any upstream byte.
 #[tokio::test]
 async fn out_of_scope_methods_are_rejected_before_upstream() {
     let e = E2e::start(Mode::default()).await;
     for method in [
-        "ping",
+        "PING",
         "resources/list",
         "resources/read",
         "prompts/list",
@@ -132,6 +132,7 @@ fn agent_frame() -> impl Strategy<Value = Value> {
     let method = prop_oneof![
         Just(json!("tools/call")),
         Just(json!("tools/list")),
+        Just(json!("ping")),
         Just(json!("notifications/initialized")),
         json_leaf(),
     ];
@@ -384,6 +385,7 @@ fn prop_agent_frames_never_widen_what_reaches_upstream() {
     for r in e.up.received() {
         let method = r.body["method"].as_str().unwrap_or_default();
         assert!(SUPPORTED_METHODS.contains(&method), "{}", r.body);
+        assert_ne!(method, PING, "a ping is answered by Vauban");
         if method == "tools/call" {
             let name = r.body["params"]["name"].as_str().unwrap_or_default();
             assert!(["echo", "delete_task"].contains(&name), "{}", r.body);

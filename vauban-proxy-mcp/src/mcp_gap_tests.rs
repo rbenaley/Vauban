@@ -159,6 +159,78 @@ async fn attack_a_suspended_visit_cannot_initialize_or_list() {
     assert_eq!(refused, 3);
 }
 
+/// `ping` is answered by Vauban with an empty result: before
+/// `initialize`, on a paused visit, and never sent to the server. Each
+/// one is a line of the visit's JSONL.
+#[tokio::test]
+async fn e2e_a_ping_is_answered_by_vauban_alone() {
+    let e = E2e::start_with(Mode::default(), |s| s.clientinfo_pin = true).await;
+    let ping = |id: Value| json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+    let (st, out) = e.send(ping(json!(1))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(out, json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .unwrap()
+        .suspended = true;
+    let (_, out) = e.send(ping(json!("b"))).await;
+    assert_eq!(out, json!({"jsonrpc": "2.0", "id": "b", "result": {}}));
+    assert!(e.up.received().is_empty());
+    let lines = e.jsonl();
+    let pings: Vec<_> = lines.iter().filter(|v| v["event"] == "ping").collect();
+    assert_eq!(pings.len(), 2);
+    assert!(pings.iter().all(|v| v["decision"] == "allow"));
+}
+
+/// A `ping` opens nothing: it sets no client pin, carries no other key,
+/// needs an `id`, and an ended visit or a visit that cannot be recorded
+/// does not answer it.
+#[tokio::test]
+async fn attack_a_ping_is_no_way_around_the_gates() {
+    let e = E2e::start_with(Mode::default(), |s| s.clientinfo_pin = true).await;
+    let (_, out) = e.rpc("ping", json!({})).await;
+    assert_eq!(out["result"], json!({}));
+    let (_, out) = e.call("echo", json!({"message": "x"})).await;
+    assert_eq!(out["error"]["message"], "initialize_required", "{out}");
+    let (_, out) = e.rpc("ping", json!({"name": "delete_task"})).await;
+    assert_eq!(out["error"]["data"]["reason"], "unknown_key", "{out}");
+    let (_, out) = e.send(json!({"jsonrpc": "2.0", "method": "ping"})).await;
+    assert_eq!(out["error"]["message"], "missing_id", "{out}");
+    e.state.terminate_session(&e.sid, "test_end");
+    let (_, out) = e.rpc("ping", json!({})).await;
+    assert_eq!(out["error"]["code"], -32004, "{out}");
+    assert!(e.up.received().is_empty());
+}
+
+/// Pings racing calls: each call reaches the server once, no ping does,
+/// and every answer keeps its `id`.
+#[tokio::test]
+async fn battle_pings_beside_calls_reach_nobody() {
+    let e = E2e::start(Mode::default()).await;
+    for round in 0..8u32 {
+        let send = |i: u32| {
+            let id = round * 10 + i;
+            let body = if i.is_multiple_of(2) {
+                json!({"jsonrpc": "2.0", "id": id, "method": "ping"})
+            } else {
+                json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                       "params": {"name": "echo", "arguments": {"message": "m"}}})
+            };
+            let e = &e;
+            async move { (id, e.send(body).await.1) }
+        };
+        let (a, b, c, d) = tokio::join!(send(0), send(1), send(2), send(3));
+        for (id, out) in [a, b, c, d] {
+            assert_eq!(out["id"], id, "{out}");
+            assert!(out.get("result").is_some(), "{out}");
+        }
+    }
+    assert_eq!(e.up.tool_calls(), 16);
+    assert_eq!(e.up.received().len(), 16);
+}
+
 /// An unknown key on `initialize` is refused before the server reads it,
 /// and recorded as a policy refusal.
 #[tokio::test]
@@ -853,7 +925,7 @@ async fn attack_two_clients_racing_initialize_end_the_visit() {
 
 /// A refusal the recording does not accept is no silent refusal: the
 /// agent reads `recording_sync_failed` (a paused visit's `initialize`, a
-/// Require plan call without its plan).
+/// Require plan call without its plan). So does a `ping`.
 #[tokio::test]
 async fn a_refusal_the_recording_refuses_fails_closed() {
     let mut e = E2e::start(Mode::default()).await;
@@ -866,8 +938,10 @@ async fn a_refusal_the_recording_refuses_fails_closed() {
     e.state.audit = crate::audit::McpAudit::with_recording(
         crate::mcp_fix_e2e_tests::refusing_lease_recording_at(e.dir.clone()),
     );
-    let (_, out) = e.rpc("initialize", initialize_params()).await;
-    assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+    for (method, params) in [("initialize", initialize_params()), ("ping", json!({}))] {
+        let (_, out) = e.rpc(method, params).await;
+        assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+    }
 
     let mut e = hitl_session(true).await;
     e.state.audit = crate::audit::McpAudit::with_recording(
