@@ -156,6 +156,8 @@ pub struct McpAccessDetailTemplate {
     pub priority: i32,
     pub valid_from: Option<String>,
     pub valid_until: Option<String>,
+    /// A visit opens only under an approved access request.
+    pub require_approval: bool,
     pub mixed: bool,
     pub other_protocols_label: String,
     /// Same matrix as the edit form — modes from this access rule only.
