@@ -573,6 +573,107 @@ async fn attack_an_abandoned_open_leaves_no_active_visit() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// The caller hangs up while the database and the proxy are both gone: the
+/// end of the visit is tried and logged, nothing panics, and the ticket,
+/// which nobody received, was never given.
+#[tokio::test]
+#[serial]
+async fn an_abandoned_open_with_everything_down_is_only_logged() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_down")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+
+    let (web_side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+    let client =
+        vauban_web::ipc::ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+    // The client owns the two ends from now on.
+    std::mem::forget(web_side);
+    let (opening, mut opened) = tokio::sync::mpsc::unbounded_channel();
+    let (cut, wait) = std::sync::mpsc::channel::<()>();
+    let gone = std::thread::spawn(move || {
+        while let Ok(msg) = peer.recv() {
+            if let Message::McpSessionOpen { session_id, .. } = msg {
+                opening.send(session_id).unwrap();
+                break;
+            }
+        }
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+        drop(peer);
+    });
+    let mut state = app.app_state.clone();
+    state.db_pool = vauban_web::db::create_pool(&state.config).await.unwrap();
+    state.proxy_mcp = Some(std::sync::Arc::clone(&client));
+    let pool = state.db_pool.clone();
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let before = std::sync::Arc::strong_count(&client);
+
+    let sid = tokio::select! {
+        _ = async {
+            let _ = api_open(app, &server, &user, &asset).await;
+        } => panic!("the proxy holds the open"),
+        sid = async {
+            let sid = opened.recv().await.unwrap();
+            pool.close();
+            cut.send(()).unwrap();
+            gone.join().unwrap();
+            sid
+        } => Uuid::parse_str(&sid).unwrap(),
+    };
+    // The task that ends the visit holds the client until it is over.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::sync::Arc::strong_count(&client) > before {
+        assert!(std::time::Instant::now() < deadline, "never over");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let row = load(&mut conn, sid).await;
+    assert_eq!(row.status, "active", "the database was out of reach");
+    assert!(row.termination_reason.is_none());
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// An open dropped where no runtime runs (the server is stopping) has
+/// nothing to run its end on: it is dropped without a panic.
+#[tokio::test]
+#[serial]
+async fn an_open_dropped_as_the_server_stops_does_not_panic() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_stop")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let (proxy, mut opening, go) = MockProxy::spawn_held();
+    let (state, user_uuid, sid) = (proxy.state(app), user.user.uuid.to_string(), Uuid::new_v4());
+    let mut open = Box::pin(async move {
+        let now = Utc::now();
+        vauban_web::services::mcp_session::open_on_proxy(
+            &state,
+            &user_uuid,
+            None,
+            &asset,
+            sid,
+            now + Duration::hours(1),
+            ASKED,
+            now,
+        )
+        .await
+        .is_ok()
+    });
+    tokio::select! {
+        _ = &mut open => panic!("the proxy holds the open"),
+        seen = opening.recv() => assert_eq!(seen.unwrap(), sid.to_string()),
+    }
+    std::thread::spawn(move || drop(open))
+        .join()
+        .expect("dropped without a panic");
+    go.send(()).unwrap();
+    assert!(terminates(&proxy.received().await).is_empty());
+
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The safety net resends the close of an MCP visit whatever ended it,
 /// and leaves alone an SSH session its user ended and a live MCP visit.
 #[tokio::test]

@@ -1508,16 +1508,23 @@ mod tests {
     fn outcomes_round_trip_on_the_wire() {
         for o in [
             StepOutcome::Committed(json!({"result": 1})),
+            StepOutcome::Failed(json!({"error": 1})),
             StepOutcome::NotSent,
             StepOutcome::Unknown,
         ] {
             let body = match &o {
-                StepOutcome::Committed(v) => v.to_string(),
+                StepOutcome::Committed(v) | StepOutcome::Failed(v) => v.to_string(),
                 _ => String::new(),
             };
             assert_eq!(StepOutcome::from_wire(o.wire(), &body), Some(o));
         }
         assert_eq!(StepOutcome::from_wire("maybe", ""), None);
+        // A body access cannot read keeps the outcome: still a failure.
+        assert_eq!(
+            StepOutcome::from_wire("failed", "{"),
+            Some(StepOutcome::Failed(Value::Null))
+        );
+        assert_eq!(OUTCOME_FAILED, "failed");
         assert_eq!(OUTCOME_COMMITTED, "committed");
         assert_eq!(OUTCOME_NOT_SENT, "not_sent");
         assert_eq!(OUTCOME_UNKNOWN, "unknown");

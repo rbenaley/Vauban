@@ -5031,13 +5031,9 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
         if !pdp_mirror_seal(state, &session_id, &worm_mid, &asset, &contract, unix_now()).await {
             // The mission never started: the plan waits for a decision
             // again, and the record of this one is corrected.
-            if let Some(sess) = state.lock_inner().sessions.get_mut(&session_id)
-                && sess
-                    .mandate
-                    .as_ref()
-                    .is_some_and(|m| m.mandate_id == worm_mid)
-            {
-                sess.mandate = None;
+            // Another mission installed meanwhile is left alone.
+            if let Some(sess) = state.lock_inner().sessions.get_mut(&session_id) {
+                sess.mandate.take_if(|m| m.mandate_id == worm_mid);
                 if let Some(p) = sess.hitl_pendings.get_mut(&pending_id) {
                     p.status = HitlStatus::Pending;
                 }

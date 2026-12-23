@@ -259,6 +259,55 @@ async fn an_approved_plan_access_refuses_to_seal_runs_no_step() {
     assert_eq!(seals.load(Ordering::SeqCst), 2);
 }
 
+/// While access refuses to seal a plan, the audit pipe breaks or another
+/// mission starts: the plan still waits for a decision again, and a
+/// mission that is not its own is left alone.
+#[tokio::test]
+async fn a_plan_not_sealed_waits_again_whatever_happens_meanwhile() {
+    for audit_breaks in [true, false] {
+        let mut e = hitl_session(true).await;
+        let gate = Arc::new(std::sync::Mutex::new(None::<mpsc::Receiver<Message>>));
+        let (state, sid, held) = (e.state.clone(), e.sid.clone(), Arc::clone(&gate));
+        e.state.access_guard = Some(scripted_access_guard(move |req| match req {
+            AccessRequest::SealMcpMandate { .. } => {
+                if audit_breaks {
+                    drop(held.lock().unwrap().take());
+                } else {
+                    let mut g = state.lock_inner();
+                    g.sessions.get_mut(&sid).unwrap().mandate = Some(two_step_echo(&sid));
+                }
+                AccessResponse::McpMandateSealDenied {
+                    reason: "store down".into(),
+                }
+            }
+            _ => AccessResponse::McpMandateAck,
+        }));
+        let pid = first_hitl_call(
+            &mut e,
+            json!({"msg": "seal-ok", "vauban": crate::mcp_fix_e2e_tests::echo_mission("Seal the echo while access is down.")}),
+        )
+        .await;
+        let (tx, rx) = mpsc::channel(64);
+        e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+        *gate.lock().unwrap() = Some(rx);
+        decide(&e, &pid, "approve", "admin-e2e").await;
+        assert_eq!(
+            crate::mcp_fix_e2e_tests::pending_status(&e, &pid),
+            Some(visit_policy::HitlStatus::Pending),
+            "audit breaks: {audit_breaks}"
+        );
+        let mission = e.state.lock_inner().sessions[&e.sid]
+            .mandate
+            .as_ref()
+            .map(|m| m.mandate_id.clone());
+        assert_eq!(mission.as_deref(), (!audit_breaks).then_some("m-two"));
+        assert!(e.jsonl().iter().any(|v| {
+            v["event"] == "mcp_hitl_decided_not_applied" && v["pending_id"] == pid.as_str()
+        }));
+        assert_eq!(e.up.tool_calls(), 0);
+    }
+}
+
 // ---- envelope ----------------------------------------------------------------
 
 /// Alert mode lets the call run even when the WORM refuses the alert.
