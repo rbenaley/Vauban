@@ -1077,6 +1077,13 @@ an equal share of the time left before the deadline: a visit whose
 connection never answers (an agent gone without ending its visit, a
 server that dropped the idle connection) fails its share and the next
 visit is read, so one silent visit never makes the server unverifiable.
+A visit whose agent never sent `initialize` is read through only when no
+visit of the server did. When visits forward their caller's identity and
+the server answers some callers but not others, only the visits of the
+callers it does not answer lose their tools, after the same retries
+(`mcp_caller_unverifiable` in their JSONL). An answer that would take more
+than 32 MiB once parsed is refused before it is parsed, and one
+comparison holds at most 64 MiB of cards.
 A read that fails is logged with its cause (`MCP comparison read
 failed`). An agent's
 `tools/list` never reaches the server (Vauban answers it).
@@ -1280,6 +1287,7 @@ by the digest it was allowed under (`SettleMcpMandateStep`), never
 | How the call ended | Step |
 |---|---|
 | The upstream answered | done; its body is kept for an idempotent replay |
+| The upstream answered with a failure: `result.isError`, a JSON-RPC `error`, or HTTP 400 and above | not run again, its body is kept for the replay; it unlocks nothing: when another step waits for it, the mission is **interrupted** |
 | The call never left Vauban: refused before the relay, intent not recorded, no connection, connection held by another call (`upstream_busy`) | given back: the step may run again |
 | The request was dropped (agent gone, tunnel relay timeout) before it could reach the upstream, including while access was still answering CheckStep | given back |
 | The call left Vauban and its result is unknown: timeout after the send, connection lost, answer unreadable or above 1 MiB, result not recorded, request dropped after it may have been sent | stays consumed; the mission is **interrupted** |
@@ -1317,6 +1325,11 @@ outside every digest.
 | MissionSeal | Contract received | PDP | The perimeter: bindings and precedence (`sealed_digest`) |
 | ApprovalSeal | Approve click | web, PDP, WORM | Who approved which digest |
 | ExecutionSeal | After execution | audit recomputes from the WORM | What actually ran, not a blind signature from the proxy |
+
+The order of a Contract (`precedes`, `edges`) names only its own steps and
+has no loop, or the Contract is refused (`invalid_contract: order names an
+unknown step_id`, `invalid_contract: steps wait for each other`). The
+approver reads it on each step: "after 1, 2" or "any order".
 
 A mismatch between the three is tamper or a bug. A CheckStep Deny is
 not a mismatch: enforcement held.
@@ -1869,7 +1882,7 @@ leaf-to-audit pipe. Drift notifications and mail do go through web.
 | `-32031` | envelope pause, on every method | Resume by operations |
 | `-32032` `hitl_denied_or_exhausted` | HITL denied, the approval already spent (its `pending_id` named again), or the visit already holds 5 open requests (a new one is stored nowhere and no approver is asked) | |
 | `-32033` | Mission Seal perimeter drift | visit cut, IAM action |
-| `-32033` `mission_interrupted` | the mission stopped on a step with an unknown result | no IAM action; a new Story + Contract replaces it |
+| `-32033` `mission_interrupted` | the mission stopped on a step with an unknown result, or on a failed step another one waits for | no IAM action; a new Story + Contract replaces it |
 | `-32034` | mission TTL expired | no IAM action |
 | `-32600` | unsupported protocol version (visit closed), `initialize_required` (any method before the server accepted an `initialize`), `clientinfo_drift` (visit closed), `unknown_key` (a key the server could read differently from Vauban, or a `_meta` key other than `progressToken`; `data.key`, `data.message`; HTTP 400), `invalid_id` (an `id` that is not a string of at most 128 bytes or an integer; `"id": null`; HTTP 400), `missing_id` (a `tools/call` or `initialize` without an `id`; `"id": null`; HTTP 400), `param_too_large` (`initialize` `clientInfo` over 1024 bytes or `capabilities` over 4096; HTTP 400) | |
 | `-32601` | method outside `initialize`, `notifications/initialized`, `tools/list`, `tools/call` (`data.method`) | recorded as `unknown_method`, JSONL and WORM |
@@ -1920,9 +1933,13 @@ missed heartbeat restarts the whole proxy group, SSH, RDP and web
 included).
 
 vauban-audit answers every MCP audit event with `AuditAck` or `AuditNack`
-on the audit pipe. The leaf reads those replies on a dedicated thread and
-logs a Nack; an unread reply would fill the pipe and block vauban-audit
-for every service.
+on the audit pipe. The leaf reads those replies on a dedicated thread; an
+unread reply would fill the pipe and block vauban-audit for every
+service. A Nack is an event lost: it is counted, and from then on a
+`tools/call` goes to the server only once vauban-audit accepted an event
+again. The call's own intent line is what asks it, so nothing has to be
+restarted; without an answer in time the agent gets
+`recording_sync_failed`.
 
 Hop 3 is hyper HTTP/1.1 over the pinned stream (`upstream_http.rs`). It
 decodes `Content-Length`, chunked and SSE responses, sends `Accept:
@@ -2224,6 +2241,9 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| A failure is read in every form a server gives it, and stays one when shortened (`a_failure_is_read_in_every_form_a_server_gives_it`); a failed step unlocks nothing, an order naming an unknown step or looping is refused (`a_failed_step_unlocks_nothing`, `an_order_that_cannot_be_followed_is_refused`); each step says what it waits for (`each_step_says_what_it_waits_for`) | `vauban-proxy-mcp/src/sealed_step.rs`, `shared/src/mcp_mandate.rs`, `vauban-web/src/handlers/web/mcp_hitl.rs` |
+| The memory of an answer is counted, not only its bytes (`the_memory_of_a_list_is_counted_not_only_its_bytes`, `attack_an_answer_of_a_million_tiny_values_is_not_parsed`); an incomplete recording is read from its seal and said on the page, other protocols unchanged (`an_mcp_seal_that_is_not_whole_is_said`, `an_incomplete_mcp_recording_says_so`) | `vauban-proxy-mcp/src/mcp_watch_tests.rs`, `vauban-proxy-mcp/src/upstream_http.rs`, `vauban-web-evidence/src/hydrator/pipeline.rs`, `vauban-web/src/templates/sessions/recording_detail.rs` |
+| Who granted a visit is read from its approval (`the_approver_of_a_visit_is_the_one_of_its_grant`) | `vauban-web/src/services/mcp_session.rs` |
 | The audit names an approval change only when there is one (`an_approval_change_is_named_only_when_there_is_one`) | `vauban-web/src/services/mcp_attribute_diff.rs` |
 | The reason an opening visit ended with (`an_opening_visit_ends_with_the_reason_of_its_terminate`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | The shim sends once more only what was not sent, or what changes nothing (`what_was_not_sent_or_changes_nothing_is_sent_once_more`) | `vauban-mcp/src/relay.rs` |
@@ -2275,6 +2295,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Both open paths give the database connection back before the proxy opens the visit, and write who granted it; the API handler still names no decision (`check_mcp_hitl_web_only.sh`) | `vauban-web/src/services/mcp_session.rs`, `vauban-proxy-mcp/scripts/check_mcp_hitl_web_only.sh` |
 | Create and edit of an MCP rule both read "Require approval" from the one form they share (`both_saves_read_the_approval_box_of_the_shared_form`) | `vauban-web/src/handlers/web/mcp_access.rs` |
 | The largest arguments view and the largest plan fit web's channel (`a_waiting_call_always_fits_the_channel_to_web`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | `method_not_found` and `initialize_required` are in the closed list of coalesced refusals and never count towards the flood (`retryable_reasons_are_recorded_and_tool_calls_are_gated`, `no_coalesced_retryable_reason_counts`) | `vauban-proxy-mcp/src/audit.rs`, `refusal_flood.rs` |
@@ -2324,6 +2345,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Calls in any order, each ending in any way, a failure included: a step never runs twice nor before every predecessor succeeded (`a_sealed_step_runs_once_and_in_order`) | `shared/tests/mcp_mandate_proptest.rs` |
 | Whatever else is posted, the approval box is on exactly when its field is there (`the_approval_box_is_on_exactly_when_posted`) | `vauban-web/src/handlers/web/mcp_access.rs` |
 | Whatever fails, a call is possibly sent at most once (`a_call_is_possibly_sent_at_most_once`) | `vauban-mcp/src/relay.rs` |
 | Whatever an agent sends, the approver's text holds no hidden character and stays bounded (`nothing_is_hidden_from_the_approver`) | `shared/src/mcp_args_view.rs` |
@@ -2375,6 +2397,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| More opens at once than the pool has connections all end, none waits for the pool timeout (`battle_more_opens_than_connections_never_freeze_the_web`); twenty thousand audit replies, a refusal last, never block vauban-audit (`battle_twenty_thousand_audit_acks_never_block_vauban_audit`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs`, `vauban-proxy-mcp/src/audit.rs` |
 | Opens racing the edit that starts to require an approval: none opens once the edit is saved (`battle_no_visit_opens_once_the_requirement_is_saved`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs` |
 | A terminate landing before the first or the second file of a recording opens: the open is refused, no visit stays, the recording is sealed with the reason (`battle_a_terminate_while_the_recording_opens_seals_it`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | Eight MCP opens at once without an approval all fail and leave no row (`battle_parallel_opens_without_an_approval_all_fail`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
@@ -2421,6 +2444,10 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Missions: a drop never follows a failed backup (`attack_the_drop_never_follows_a_failed_backup`); a step that waited past the end of its mission is not sent (`attack_a_step_waiting_past_the_end_of_its_mission_is_not_sent`); an approval of one call does not pass a tool that now requires a plan (`attack_an_old_approval_does_not_pass_a_tool_that_now_requires_a_plan`); a plan access refuses to seal waits again and starts no drift (`an_approved_plan_access_refuses_to_seal_runs_no_step`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `vauban-proxy-mcp/src/mcp_relay_tests.rs`, `vauban-proxy-mcp/src/mcp_main_tests.rs` |
+| Trace: a call its agent leaves is recorded as unknown, once (`attack_a_call_its_agent_leaves_is_recorded_as_unknown`); no call runs while vauban-audit refuses events (`attack_no_call_runs_while_vauban_audit_refuses_events`); an incomplete seal marks its visit (`an_incomplete_mcp_seal_marks_its_visit`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs`, `vauban-proxy-mcp/src/audit.rs`, `vauban-web/tests/services/recording_hydrator_test.rs` |
+| Neighbours: an idle visit takes no tool from the others, a caller the server refuses costs only that caller (`attack_an_idle_visit_takes_no_tool_from_the_others`, `attack_a_caller_the_server_refuses_costs_only_that_caller`); bodies that never come hold no relay slot, a changed IPv6 address does not reset the limit (`attack_bodies_that_never_come_hold_no_relay_slot`, `attack_changing_ipv6_address_does_not_reset_the_rate_limit`); what the proxy says of another protocol's session changes nothing (`suspend_and_resume_need_an_mcp_visit_and_proxy_mcp`) | `vauban-proxy-mcp/src/mcp_watch_tests.rs`, `vauban-web/tests/web/mcp_relay_e2e_test.rs`, `vauban-web/tests/web/mcp_handler_paths_e2e_test.rs` |
+| Administration: every change of a rule is audited, creation and deletion included (`attack_no_change_of_an_mcp_rule_goes_unaudited`); the upstream secret never follows an asset to another server, page and API (`attack_the_upstream_secret_never_follows_the_asset_to_another_server`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | "Require approval" on the MCP rule form: ticked and unticked on create and edit, shown on the form, list and detail, named in the audit, applied to the next open (`the_box_on_the_mcp_rule_form_decides_whether_a_visit_needs_an_approval`, `a_new_mcp_rule_requires_an_approval_only_when_the_box_is_ticked`). Attack: a forged request or a user without the right does not remove it (`attack_the_requirement_is_not_removed_without_the_right`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs` |
 | Attack: an open the proxy itself refuses because the visit was ended answers 409 on hop 1 and the sentence on Connect, no ticket, the ended row kept; any other refusal stays an internal error (`attack_an_open_the_proxy_refuses_as_ended_says_so`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
 | Attack: the database is lost while a visit opens: no ticket, the proxy closes it (`attack_an_open_that_cannot_be_confirmed_gives_no_ticket`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
@@ -2494,6 +2521,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Step outcome `failed` (`shared/tests/mcp_wire_frozen_test.rs`); call outcome `unknown` with `request_dropped`, `mcp_caller_unverifiable`, "vauban-audit refuses audit events", "upstream answer holds too many JSON values" (`the_audit_fix_literals_are_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The proxy's refusal of a visit ended while opening, `Session terminated`, which vauban-web turns into the 409 (`the_refusal_of_a_visit_ended_while_opening_is_frozen`) | `shared/tests/mcp_wire_frozen_test.rs` |
 | The whole `vauban_outcome_unknown` answer, literally (`attack_a_call_that_may_have_been_sent_is_never_sent_again`) | `vauban-mcp/src/relay.rs` |
 | `McpHitlPendingNotify` with `arguments_view` last (golden bytes); the INCOMPLETE sentence (`the_incomplete_arguments_sentence_is_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
@@ -2532,6 +2560,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| A failed step stops its mission, the plan shows its order, the upstream secret is asked again on a new address, an abandoned call is recorded as unknown | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section Z2) |
 | "Require approval" ticked then unticked on the MCP rule form, and a visit ended while it opens (Y2) | `docs/runbooks/mcp_staging_gwt_acceptance.md` |
 | A network cut during a call: it ran at most once | `docs/runbooks/mcp_staging_gwt_acceptance.md` (W1c) |
 | The approver reads the arguments, `password` masked | `docs/runbooks/mcp_staging_gwt_acceptance.md` (W1b) |
