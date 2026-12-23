@@ -1576,6 +1576,13 @@ async fn forwarded_bounds_and_their_records_are_frozen() {
     e.rpc("initialize", init).await;
     e.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         .await;
+    let (st, out) = e.call(&"t".repeat(513), json!({})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        out["error"]["data"],
+        json!({"reason": "param_too_large", "key": "params.name",
+               "message": "Vauban refused this request: `params.name` is over 512 bytes."})
+    );
     let (st, out) = e.rpc("bogus/method", json!({})).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
@@ -1658,6 +1665,26 @@ async fn forwarded_bounds_and_their_records_are_frozen() {
             json!("param_too_large"),
             json!("param_too_large")
         ]
+    );
+}
+
+/// The bounds of a plan and of a kept answer, and the sentence an agent
+/// reads when it repeats a step whose answer was not kept.
+#[test]
+fn plan_bound_and_unkept_answer_are_frozen() {
+    assert_eq!(sealed_step::MAX_PLAN_BYTES, 131_072);
+    assert_eq!(sealed_step::MAX_REPLAY_BYTES, 131_072);
+    assert_eq!(request_body::MAX_TOOL_NAME_BYTES, 512);
+    let body = json!("y".repeat(200_000));
+    let mandate::StepOutcome::Committed(kept) =
+        sealed_step::replayable(mandate::StepOutcome::Committed(body))
+    else {
+        panic!("still committed");
+    };
+    assert_eq!(
+        kept,
+        json!({"jsonrpc": "2.0", "id": null, "result": {"content": [{"type": "text",
+            "text": "Vauban: this step is already done. Its answer (200002 bytes) was too large to keep, so it is not repeated."}]}})
     );
 }
 

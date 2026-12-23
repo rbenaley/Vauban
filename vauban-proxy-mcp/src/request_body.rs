@@ -34,12 +34,16 @@ pub const INVALID_ID: &str = "invalid_id";
 /// `data.reason` of a `tools/call` or `initialize` without an `id`
 /// (wire, frozen).
 pub const MISSING_ID: &str = "missing_id";
-/// `data.reason` of an `initialize` whose `clientInfo` or `capabilities`
-/// is over its bound (wire, frozen).
+/// `data.reason` of an `initialize` whose `clientInfo` or `capabilities`,
+/// or a `tools/call` whose tool name, is over its bound (wire, frozen).
 pub const PARAM_TOO_LARGE: &str = "param_too_large";
 
 /// Longest string `id` or `progressToken`, in bytes.
 pub const MAX_ID_BYTES: usize = 128;
+/// Longest `tools/call` tool name, in bytes. The catalogue holds names of
+/// at most 128 characters (web, `MAX_TOOL_NAME_CHARS`), four bytes each at
+/// most: no approved tool is over it.
+pub const MAX_TOOL_NAME_BYTES: usize = 512;
 /// Largest `initialize` `clientInfo`, serialized.
 pub const MAX_CLIENT_INFO_BYTES: usize = 1024;
 /// Largest `initialize` `capabilities`, serialized.
@@ -181,7 +185,8 @@ impl BoundRefusal {
 /// Refuse what the server would receive unbounded or could not answer:
 /// a `tools/call` or an `initialize` without an `id`; an `id` that is not
 /// a bounded string or an integer (`null` included); an `initialize`
-/// `clientInfo` or `capabilities` over its bound.
+/// `clientInfo` or `capabilities` over its bound; a `tools/call` tool name
+/// over [`MAX_TOOL_NAME_BYTES`].
 pub fn check_bounds(method: &str, body: &Value) -> Result<(), BoundRefusal> {
     match body.get("id") {
         None if ID_REQUIRED.contains(&method) => {
@@ -204,6 +209,18 @@ pub fn check_bounds(method: &str, body: &Value) -> Result<(), BoundRefusal> {
         }
         _ => {}
     }
+    if method == "tools/call"
+        && let Some(name) = body.pointer("/params/name").and_then(Value::as_str)
+        && name.len() > MAX_TOOL_NAME_BYTES
+    {
+        return Err(BoundRefusal {
+            reason: PARAM_TOO_LARGE,
+            key: "params.name".into(),
+            message: format!(
+                "Vauban refused this request: `params.name` is over {MAX_TOOL_NAME_BYTES} bytes."
+            ),
+        });
+    }
     if method == "initialize" {
         for (key, cap) in [
             ("clientInfo", MAX_CLIENT_INFO_BYTES),
@@ -223,6 +240,16 @@ pub fn check_bounds(method: &str, body: &Value) -> Result<(), BoundRefusal> {
         }
     }
     Ok(())
+}
+
+/// The tool name a refused call is recorded under: as sent, or its first
+/// bytes when it is over [`MAX_TOOL_NAME_BYTES`].
+pub fn recorded_tool_name(name: &str) -> &str {
+    let end = (0..=name.len().min(MAX_TOOL_NAME_BYTES))
+        .rev()
+        .find(|i| name.is_char_boundary(*i))
+        .unwrap_or(0);
+    &name[..end]
 }
 
 /// What the line of a relayed request records of the body the server
@@ -423,6 +450,19 @@ mod tests {
         assert_eq!(fold_key("\u{212a}ey"), "KEY");
         assert_eq!(fold_key("Path"), fold_key("pATH"));
         assert_ne!(fold_key("path"), fold_key("paths"));
+    }
+
+    #[test]
+    fn a_recorded_tool_name_is_bounded_on_a_character() {
+        assert_eq!(recorded_tool_name("echo"), "echo");
+        assert_eq!(recorded_tool_name(""), "");
+        let whole = "a".repeat(MAX_TOOL_NAME_BYTES);
+        assert_eq!(recorded_tool_name(&whole), whole);
+        // The bound falls inside the last character: it is left out.
+        let split = format!("{}é", "a".repeat(MAX_TOOL_NAME_BYTES - 1));
+        assert_eq!(recorded_tool_name(&split).len(), MAX_TOOL_NAME_BYTES - 1);
+        // The longest name the catalogue can hold is under the bound.
+        assert!("\u{1f600}".repeat(128).len() <= MAX_TOOL_NAME_BYTES);
     }
 
     #[test]

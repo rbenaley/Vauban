@@ -13,6 +13,48 @@ use tracing::warn;
 
 use crate::{GatewayState, Session, finalize_mandate_upstream, mandate};
 
+/// Largest plan (Contract JSON) an agent may submit. A plan travels to web
+/// for the approver and to access for the seal, over pipes that refuse a
+/// message above [`shared::ipc::MAX_MESSAGE_SIZE`]: a larger one would
+/// wait for an approval nobody could see.
+pub const MAX_PLAN_BYTES: usize = 128 * 1024;
+
+/// The plan, or why it cannot be submitted.
+pub fn plan_fits(contract: mandate::Contract) -> Result<mandate::Contract, String> {
+    let bytes = serde_json::to_string(&contract).map_or(usize::MAX, |s| s.len());
+    if bytes > MAX_PLAN_BYTES {
+        return Err(format!(
+            "invalid_contract: plan over {MAX_PLAN_BYTES} bytes"
+        ));
+    }
+    Ok(contract)
+}
+
+/// Largest answer kept for the repeat of a finished step. Access keeps it
+/// too, over the same pipe: a larger one could not be settled, and the
+/// mission would end as interrupted although its step was done.
+pub const MAX_REPLAY_BYTES: usize = 128 * 1024;
+
+/// The outcome to settle: an answer over [`MAX_REPLAY_BYTES`] is replaced
+/// by a short one saying that the step is done. The agent of the call
+/// itself still receives the whole answer.
+pub fn replayable(outcome: mandate::StepOutcome) -> mandate::StepOutcome {
+    let mandate::StepOutcome::Committed(body) = outcome else {
+        return outcome;
+    };
+    let bytes = body.to_string().len();
+    if bytes <= MAX_REPLAY_BYTES {
+        return mandate::StepOutcome::Committed(body);
+    }
+    mandate::StepOutcome::Committed(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "result": { "content": [{ "type": "text", "text": format!(
+            "Vauban: this step is already done. Its answer ({bytes} bytes) was too large to keep, so it is not repeated."
+        ) }] },
+    }))
+}
+
 pub struct SealedStep {
     state: GatewayState,
     session_id: String,
@@ -71,6 +113,47 @@ impl Drop for SealedStep {
         rt.spawn(async move {
             finalize_mandate_upstream(&state, &sid, &digest, outcome).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+    use serde_json::json;
+
+    fn plan(pad: usize) -> mandate::Contract {
+        mandate::parse_contract(&json!({"approval": "mission", "steps": [{
+            "step_id": "1", "operation": "echo", "intent": "Echo one message",
+            "mode": "literal", "arguments": {"m": "x".repeat(pad)}}]}))
+        .unwrap()
+    }
+
+    proptest::proptest! {
+        /// Whatever a plan or an answer weighs, what is sent on fits the
+        /// pipe with room to spare, and a small one is sent unchanged.
+        #[test]
+        fn plans_and_kept_answers_always_fit_the_pipe(pad in 0usize..300_000) {
+            let c = plan(pad);
+            let len = serde_json::to_string(&c).unwrap().len();
+            proptest::prop_assert_eq!(plan_fits(c).is_ok(), len <= MAX_PLAN_BYTES);
+            let body = json!({"result": "y".repeat(pad)});
+            let mandate::StepOutcome::Committed(kept) =
+                replayable(mandate::StepOutcome::Committed(body.clone()))
+            else {
+                panic!("still committed");
+            };
+            proptest::prop_assert!(kept.to_string().len() <= MAX_REPLAY_BYTES);
+            proptest::prop_assert_eq!(kept == body, body.to_string().len() <= MAX_REPLAY_BYTES);
+        }
+    }
+
+    #[test]
+    fn only_an_answer_is_shortened() {
+        for o in [mandate::StepOutcome::NotSent, mandate::StepOutcome::Unknown] {
+            let wire = o.wire();
+            assert_eq!(replayable(o).wire(), wire);
+        }
     }
 }
 

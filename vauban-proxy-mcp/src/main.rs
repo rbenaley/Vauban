@@ -75,7 +75,7 @@ use anyhow::Result;
 use audit::{McpAudit, open_audit_channel, spawn_audit_writer};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Extension, State},
+    extract::{DefaultBodyLimit, Extension, FromRequest, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -1156,6 +1156,7 @@ async fn finalize_mandate_upstream(
     call_digest: &str,
     outcome: mandate::StepOutcome,
 ) -> bool {
+    let outcome = sealed_step::replayable(outcome);
     // access never confirmed the settle: its copy may still hold the step
     // in flight, or may have applied it. The two copies must not part ways
     // with the local one handing the step back, so the mission ends here
@@ -2153,7 +2154,9 @@ async fn handle_hitl_tools_call(
                     Err(e) => (HitlCallOutcome::BadStory(e), false),
                     Ok(story) => match mandate::extract_contract(params) {
                         None => (HitlCallOutcome::MissingContract, false),
-                        Some(raw_c) => match mandate::parse_contract(&raw_c) {
+                        Some(raw_c) => match mandate::parse_contract(&raw_c)
+                            .and_then(sealed_step::plan_fits)
+                        {
                             Err(e) => (HitlCallOutcome::BadContract(e), false),
                             Ok(contract) => {
                                 let matches_call = contract.steps.iter().any(|s| {
@@ -2773,7 +2776,7 @@ async fn refuse_request(
             .record_tool_call(
                 &sess.session_id,
                 sess.user_id.as_deref(),
-                name,
+                request_body::recorded_tool_name(name),
                 "deny",
                 reason,
                 args.as_ref(),
@@ -2798,7 +2801,7 @@ async fn handle_mcp(
     headers: HeaderMap,
     ingress: Option<Extension<McpIngress>>,
     verified: Option<Extension<tunnel::TicketVerified>>,
-    Json(body): Json<Value>,
+    request: Request,
 ) -> Response {
     let Some(Extension(ingress)) = ingress else {
         return Json(jsonrpc_err(
@@ -2812,6 +2815,12 @@ async fn handle_mcp(
     let mut sess = match state.resolve_session(&headers) {
         Ok(s) => s,
         Err(resp) => return resp.into_response(),
+    };
+    // The body is parsed only for a visit: a caller without a live ticket
+    // reaches no parser.
+    let body = match Json::<Value>::from_request(request, &state).await {
+        Ok(Json(body)) => body,
+        Err(rejection) => return rejection.into_response(),
     };
     // The ticket verified: this request may renew its tunnel's activity.
     if let Some(Extension(verified)) = &verified {
@@ -7955,7 +7964,7 @@ mod gwt_tests {
             bearer_headers(token),
             Some(direct_ingress()),
             None,
-            Json(json!({
+            crate::test_support::json_request(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
@@ -8864,7 +8873,7 @@ mod gwt_tests {
                 client_ip: "203.0.113.4".into(),
             })),
             None,
-            Json(body),
+            crate::test_support::json_request(body),
         )
         .await;
         let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
@@ -9175,7 +9184,7 @@ mod gwt_tests {
                 bearer_headers(token),
                 Some(direct_ingress()),
                 None,
-                Json(json!({
+                crate::test_support::json_request(json!({
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": method,

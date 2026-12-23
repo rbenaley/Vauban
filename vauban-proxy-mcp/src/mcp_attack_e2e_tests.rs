@@ -9,6 +9,7 @@ use crate::mcp_fix_e2e_tests::{
     E2e, approved_session, decide, drain_drifts, first_hitl_call, granting_access_guard,
     hitl_constraint, hitl_session, mint_open_token, open_session_raw, pending_status, post,
 };
+use crate::test_support::nested_raw_values;
 use crate::test_upstream::{FakeUpstream, Mode};
 
 fn fresh_state(tag: &str) -> GatewayState {
@@ -153,6 +154,58 @@ async fn attack_oversized_frame_is_rejected() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert!(e.up.received().is_empty());
+}
+
+/// `/mcp` on a worker thread of the runtime, with its production stack.
+async fn post_raw(e: &E2e, ticket: &str, body: String) -> StatusCode {
+    use tower::ServiceExt;
+    let app = build_router(e.state.clone());
+    let req = axum::http::Request::post("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(crate::data_pipe::McpIngress::Direct {
+            client_ip: "203.0.113.4".into(),
+        })
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    tokio::spawn(async move { app.oneshot(req).await.unwrap().status() })
+        .await
+        .unwrap()
+}
+
+/// One nested body, with or without a live ticket, takes no visit down: a
+/// stack overflow would abort this whole test process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_a_nested_body_does_not_stop_the_proxy() {
+    let e = E2e::start(Mode::default()).await;
+    let nested = nested_raw_values(100);
+    assert!(nested.len() < upstream_http::MAX_UPSTREAM_BODY_BYTES);
+    let wrong = post_raw(&e, "vbw_not-a-ticket", nested.clone()).await;
+    assert_eq!(wrong, StatusCode::UNAUTHORIZED);
+    let live = post_raw(&e, &e.token.clone(), nested).await;
+    assert_eq!(live, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(e.up.received().is_empty());
+    let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+    assert!(out.get("error").is_none(), "other calls still pass: {out}");
+}
+
+/// A caller without a live ticket learns nothing of the body's syntax: no
+/// parser runs for it.
+#[tokio::test]
+async fn attack_a_body_is_not_parsed_without_a_ticket() {
+    let e = E2e::start(Mode::default()).await;
+    for body in ["", "{", "[1,", "{\"id\":1}"] {
+        assert_eq!(
+            post_raw(&e, "vbw_not-a-ticket", body.into()).await,
+            StatusCode::UNAUTHORIZED,
+            "{body:?}"
+        );
+    }
+    let token = e.token.clone();
+    assert_eq!(
+        post_raw(&e, &token, "{".into()).await,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -395,7 +448,14 @@ async fn attack_direct_post_on_tunnel_visit_or_without_ingress_is_rejected() {
     let send = |ingress: Option<Extension<crate::data_pipe::McpIngress>>| {
         let (state, headers, call) = (e.state.clone(), headers.clone(), call.clone());
         async move {
-            let resp = handle_mcp(State(state), headers, ingress, None, Json(call)).await;
+            let resp = handle_mcp(
+                State(state),
+                headers,
+                ingress,
+                None,
+                crate::test_support::json_request(call),
+            )
+            .await;
             let status = resp.status();
             let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
                 .await
@@ -455,7 +515,7 @@ async fn attack_only_a_verified_ticket_renews_a_tunnel() {
                 headers,
                 tunnel(),
                 Some(Extension(mark)),
-                Json(call),
+                crate::test_support::json_request(call),
             )
             .await;
             (resp.status(), verified.is_set())
@@ -489,7 +549,7 @@ async fn post_headers(
         map,
         Some(crate::mcp_fix_e2e_tests::direct_ingress()),
         None,
-        Json(body),
+        crate::test_support::json_request(body),
     )
     .await;
     let status = resp.status();
@@ -2587,9 +2647,15 @@ async fn attack_refused_arguments_are_recorded_as_a_digest() {
 #[tokio::test]
 async fn attack_a_refusal_that_fills_the_recording_ends_the_visit_at_the_next_request() {
     let e = E2e::start_capped(Mode::default(), |_| {}, 2048).await;
-    let long_name = "n".repeat(3000);
-    let (_, first) = e.call(&long_name, json!({"k": 1})).await;
-    assert!(first.get("error").is_some(), "{first}");
+    // The longest name a call may carry, until its line no longer fits.
+    let long_name = "n".repeat(request_body::MAX_TOOL_NAME_BYTES);
+    for _ in 0..4 {
+        let (_, refused) = e.call(&long_name, json!({"k": 1})).await;
+        assert!(refused.get("error").is_some(), "{refused}");
+        if e.state.audit.recording_full(&e.sid) {
+            break;
+        }
+    }
     assert!(e.state.audit.recording_full(&e.sid));
     assert!(
         !e.state.lock_inner().sessions[&e.sid].terminated,
@@ -3146,4 +3212,161 @@ async fn a_busy_answer_that_cannot_be_recorded_fails_closed() {
         assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
     }
     assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// The visit's audit goes through the real writer to a stand-in for
+/// vauban-audit; returns what it receives.
+fn real_audit_pipe(e: &mut E2e) -> std::sync::mpsc::Receiver<Message> {
+    let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+    e.state.audit = e
+        .state
+        .audit
+        .clone()
+        .with_audit_tx(audit::spawn_audit_writer(proxy_side));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(m) = audit_side.recv() {
+            if tx.send(m).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// One agent sends an endless tool name, then arguments above the audit
+/// pipe's limit: both are on record, and the audit goes on for everyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_oversized_requests_do_not_stop_the_audit_of_other_visits() {
+    let mut e = E2e::start(Mode::default()).await;
+    let audited = real_audit_pipe(&mut e);
+    let next = || match audited.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Message::AuditEvent { details, .. }) => serde_json::from_str::<Value>(&details).unwrap(),
+        other => panic!("no audit event: {other:?}"),
+    };
+
+    let (st, out) = e.call(&"n".repeat(300_000), json!({})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(out["error"]["data"]["reason"], "param_too_large", "{out}");
+    let line = next();
+    assert_eq!(line["reason_code"], "param_too_large");
+    assert_eq!(line["tool_name"].as_str().unwrap().len(), 512);
+
+    let msg = "m".repeat(400_000);
+    let (_, out) = e.call("echo", json!({"msg": msg})).await;
+    assert!(out.get("error").is_none(), "an allowed call passes: {out}");
+    assert_eq!(e.up.tool_calls(), 1);
+    let line = next();
+    assert_eq!(line["phase"], "intent");
+    assert_eq!(line["args"]["oversized"], true, "its WORM line exists");
+    let jsonl = e.tool_events();
+    let intent = jsonl.iter().find(|v| v["phase"] == "intent").unwrap();
+    assert_eq!(intent["args"]["msg"], msg, "the JSONL holds the arguments");
+    assert_eq!(
+        line["args"]["blake3"],
+        audit::args_digest(&intent["args"])["blake3"],
+        "and the WORM digest matches them"
+    );
+
+    e.call("echo", json!({"msg": "small"})).await;
+    assert_eq!(next()["args"]["msg"], "small", "the audit still runs");
+}
+
+/// A plan too large to be shown is refused at once: no approval is opened
+/// that nobody could read.
+#[tokio::test]
+async fn attack_a_plan_over_the_pipe_is_refused_not_left_waiting() {
+    let mut e = hitl_session(true).await;
+    let mission = json!({
+        "story": {"summary": "Echo a message", "context": "A lab test run",
+                  "objective": "See the answer", "risks": "None that I know of"},
+        "contract": {"approval": "mission", "steps": [{
+            "step_id": "1", "operation": "echo", "intent": "Echo one message",
+            "mode": "literal", "arguments": {"msg": "m".repeat(200_000)}}]},
+    });
+    let (_, out) = e
+        .call(
+            "echo",
+            json!({"msg": "m".repeat(200_000), "vauban": mission}),
+        )
+        .await;
+    assert_eq!(
+        out["error"]["data"]["reason"], "invalid_contract: plan over 131072 bytes",
+        "{out}"
+    );
+    assert!(
+        e.state.lock_inner().sessions[&e.sid]
+            .hitl_pendings
+            .is_empty()
+    );
+    while let Ok(m) = e.web_rx.try_recv() {
+        assert!(!matches!(m, Message::McpHitlPendingNotify { .. }));
+    }
+}
+
+/// A sealed step answered with a large result is done, not interrupted;
+/// its repeat says so instead of running it again.
+#[tokio::test]
+async fn e2e_a_large_answer_does_not_interrupt_the_mission() {
+    let (e, seen) = crate::mcp_pyramid_tests::mission_with(false, |_, _| None).await;
+    e.up.set_mode(|m| m.huge_result = Some(300_000));
+    let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+    assert!(out.to_string().len() > 300_000, "the agent gets it whole");
+    assert_eq!(e.up.tool_calls(), 1);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|k| k == "SettleMcpMandateStep:committed")
+    );
+    let g = e.state.lock_inner();
+    let mission = g.sessions[&e.sid].mandate.as_ref().unwrap();
+    assert!(mission.interrupted.is_none());
+}
+
+/// The ticket is checked before the body is parsed, and `serde_json` is
+/// never resolved below the version that bounds nested raw values.
+#[test]
+fn no_body_is_parsed_before_its_ticket_and_the_parser_is_a_fixed_one() {
+    let src = include_str!("main.rs");
+    let body = &src[src.find("async fn handle_mcp(").unwrap()..];
+    let ticket = body.find("state.resolve_session(&headers)").unwrap();
+    let parse = body.find("Json::<Value>::from_request(").unwrap();
+    assert!(ticket < parse);
+    let floor = include_str!("../../Cargo.toml")
+        .lines()
+        .find_map(|l| l.strip_prefix("serde_json = \"1.0."))
+        .and_then(|v| v.trim_end_matches('"').parse::<u32>().ok())
+        .expect("serde_json has a full version in the workspace");
+    assert!(floor >= 157, "RUSTSEC-2026-0650 is fixed in 1.0.157");
+}
+
+/// Sixteen visits' worth of oversized calls at once: every one is on
+/// record in the audit, and the writer outlives them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_oversized_calls_at_once_are_all_audited() {
+    let mut e = E2e::start(Mode::default()).await;
+    let audited = real_audit_pipe(&mut e);
+    let e = Arc::new(e);
+    let calls: Vec<_> = (0..16)
+        .map(|i| {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move {
+                e.call("not_granted", json!({"n": i, "pad": "p".repeat(300_000)}))
+                    .await;
+                e.call(&format!("{i}-{}", "n".repeat(300_000)), json!({}))
+                    .await;
+            })
+        })
+        .collect();
+    for c in calls {
+        c.await.unwrap();
+    }
+    let mut seen = 0;
+    while seen < 32 {
+        match audited.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Message::AuditEvent { .. }) => seen += 1,
+            other => panic!("after {seen} events: {other:?}"),
+        }
+    }
 }

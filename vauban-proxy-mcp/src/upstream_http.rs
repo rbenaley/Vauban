@@ -680,6 +680,24 @@ mod tests {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"})
     }
 
+    /// A hostile server cannot stop the proxy with a nested answer, sent
+    /// as JSON or as an SSE event: a stack overflow would abort this test
+    /// process.
+    #[test]
+    fn attack_a_nested_answer_is_an_error_not_a_crash() {
+        let nested = crate::test_support::nested_raw_values(100);
+        let answer = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{nested}}}");
+        let sse = format!("data: {answer}\n\n");
+        let id = json!(1);
+        for (is_sse, body) in [(false, answer), (true, sse)] {
+            let out = decode(200, is_sse, body.as_bytes(), Some(&id));
+            assert!(
+                matches!(out, Err(UpstreamError::Protocol(_))),
+                "{is_sse}: {out:?}"
+            );
+        }
+    }
+
     #[test]
     fn timeouts_and_authority() {
         let t = Timeouts::default();

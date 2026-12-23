@@ -99,6 +99,37 @@ pub fn args_digest(args: &Value) -> Value {
     })
 }
 
+/// Largest `details` of a WORM event. The pipe to vauban-audit refuses a
+/// message over [`shared::ipc::MAX_MESSAGE_SIZE`]; the rest of the message
+/// (ids, type) fits in the margin.
+const MAX_WORM_DETAILS_BYTES: usize = shared::ipc::MAX_MESSAGE_SIZE - 8 * 1024;
+/// A field over this is recorded in the WORM log by its size and BLAKE3
+/// once the event is over [`MAX_WORM_DETAILS_BYTES`].
+const MAX_WORM_FIELD_BYTES: usize = 4 * 1024;
+
+/// The `details` text of a WORM event, or `None` when even its digest form
+/// cannot be carried. An event over the bound keeps its short fields; each
+/// long one becomes `{bytes, blake3, oversized: true}`, the digest being
+/// of the redacted value the visit's JSONL holds.
+fn worm_details(redacted: Value) -> Option<String> {
+    let whole = redacted.to_string();
+    if whole.len() <= MAX_WORM_DETAILS_BYTES {
+        return Some(whole);
+    }
+    let Value::Object(mut fields) = redacted else {
+        return None;
+    };
+    for value in fields.values_mut() {
+        if value.to_string().len() > MAX_WORM_FIELD_BYTES {
+            let mut digest = args_digest(value);
+            digest["oversized"] = json!(true);
+            *value = digest;
+        }
+    }
+    let short = Value::Object(fields).to_string();
+    (short.len() <= MAX_WORM_DETAILS_BYTES).then_some(short)
+}
+
 /// Objects/arrays are redacted in place; scalars are replaced by a digest.
 fn redact_response(r: &Value) -> Value {
     match r {
@@ -786,8 +817,11 @@ impl McpAudit {
                 kept: false,
             });
         };
-        let redacted = redact_sensitive_json(&details);
-        let details_s = redacted.to_string();
+        let Some(details_s) = worm_details(redact_sensitive_json(&details)) else {
+            let why = "audit event too large";
+            self.inner.worm.note_refused(event_type, why);
+            return Err(WormRefused { why, kept: false });
+        };
         let msg = Message::AuditEvent {
             timestamp: self.next_timestamp(),
             event_type,
@@ -1699,9 +1733,18 @@ pub fn spawn_audit_writer(channel: shared::ipc::IpcChannel) -> mpsc::Sender<Mess
     let (tx, mut rx) = mpsc::channel::<Message>(512);
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if let Err(e) = channel.send(&msg) {
-                warn!(error = %e, "Failed to send MCP audit event to vauban-audit");
-                break;
+            match channel.send(&msg) {
+                Ok(()) => {}
+                // One event the pipe cannot carry says nothing of the next
+                // ones: the pipe is fine. `worm_details` bounds every event
+                // before it is accepted, so this is a defect to report.
+                Err(e @ shared::ipc::IpcError::MessageTooLarge { .. }) => {
+                    error!(error = %e, "MCP audit event too large for vauban-audit: event lost");
+                }
+                Err(e) => {
+                    warn!(error = %e, "Failed to send MCP audit event to vauban-audit");
+                    break;
+                }
             }
         }
         debug!("MCP audit IPC writer task exiting");
@@ -3425,6 +3468,99 @@ mod tests {
         audit.finalize_recording("sess-fin-gone", Some("u1"), "terminate", false);
         until(|| audit.worm_dropped() > before).await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worm_event_over_the_pipe_keeps_its_short_fields_and_digests_the_rest() {
+        let small = json!({"event": "tools/call", "args": {"a": 1}});
+        assert_eq!(worm_details(small.clone()).unwrap(), small.to_string());
+        let args = json!({"text": "x".repeat(MAX_WORM_DETAILS_BYTES)});
+        let big = json!({"event": "tools/call", "tool_name": "echo", "args": args});
+        let got: Value = serde_json::from_str(&worm_details(big).unwrap()).unwrap();
+        assert_eq!(got["tool_name"], "echo");
+        assert_eq!(got["args"]["oversized"], true);
+        assert_eq!(got["args"]["blake3"], args_digest(&args)["blake3"]);
+        assert_eq!(got["args"]["bytes"], args.to_string().len());
+        // Nothing left to shorten: refused, never cut silently.
+        assert!(worm_details(json!("x".repeat(MAX_WORM_DETAILS_BYTES))).is_none());
+        let many: serde_json::Map<String, Value> = (0..300)
+            .map(|i| (format!("k{i}"), json!("x".repeat(1024))))
+            .collect();
+        assert!(worm_details(Value::Object(many)).is_none());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+        /// Any sizes of the fields: an accepted event always fits the pipe.
+        #[test]
+        fn an_accepted_worm_event_always_fits_the_pipe(
+            sizes in proptest::collection::vec(0usize..200_000, 1..6),
+        ) {
+            let fields: serde_json::Map<String, Value> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (format!("f{i}"), json!("x".repeat(*n))))
+                .collect();
+            let details = worm_details(Value::Object(fields)).unwrap();
+            let (ours, theirs) = shared::ipc::IpcChannel::pair().unwrap();
+            let reader = std::thread::spawn(move || ours.recv().is_ok());
+            let sent = theirs.send(&Message::AuditEvent {
+                timestamp: u64::MAX,
+                event_type: AuditEventType::McpToolCallAllowed,
+                user_id: Some("u".repeat(36)),
+                session_id: Some("s".repeat(36)),
+                source_ip: None,
+                details,
+            });
+            proptest::prop_assert!(sent.is_ok(), "{:?}", sent);
+            proptest::prop_assert!(reader.join().unwrap());
+        }
+    }
+
+    /// An event that cannot be carried is refused to the caller, so the
+    /// call it describes does not go through unrecorded.
+    #[tokio::test]
+    async fn a_worm_event_that_cannot_be_carried_is_refused() {
+        let (audit, mut rx) = worm_audit(4);
+        let huge = json!("x".repeat(MAX_WORM_DETAILS_BYTES));
+        let before = audit.worm_dropped();
+        let err = audit
+            .emit_worm(AuditEventType::McpHitlExpired, None, None, huge)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        assert!(audit.worm_dropped() > before);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// One message over the pipe's limit does not stop the audit of the
+    /// visits that follow.
+    #[tokio::test]
+    async fn attack_an_oversized_event_does_not_stop_the_audit_writer() {
+        let (ours, theirs) = shared::ipc::IpcChannel::pair().unwrap();
+        let tx = spawn_audit_writer(theirs);
+        let ev = |details: String| Message::AuditEvent {
+            timestamp: 7,
+            event_type: AuditEventType::McpHitlExpired,
+            user_id: None,
+            session_id: None,
+            source_ip: None,
+            details,
+        };
+        tx.send(ev("x".repeat(shared::ipc::MAX_MESSAGE_SIZE + 1)))
+            .await
+            .unwrap();
+        tx.send(ev("{}".into())).await.unwrap();
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || ours.recv()),
+        )
+        .await
+        .expect("the writer is still alive")
+        .unwrap()
+        .unwrap();
+        assert!(matches!(got, Message::AuditEvent { ref details, .. } if details == "{}"));
+        assert!(!tx.is_closed());
     }
 
     #[tokio::test]
