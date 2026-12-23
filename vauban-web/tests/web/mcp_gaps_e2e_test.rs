@@ -260,9 +260,20 @@ impl MockProxy {
         tokio::sync::mpsc::UnboundedReceiver<String>,
         std::sync::mpsc::Sender<()>,
     ) {
+        Self::spawn_held_answering(None)
+    }
+
+    /// [`Self::spawn_held`], for a proxy that then refuses with `error`.
+    pub(crate) fn spawn_held_answering(
+        error: Option<&str>,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        std::sync::mpsc::Sender<()>,
+    ) {
         let (opening, seen) = tokio::sync::mpsc::unbounded_channel();
         let (go, wait) = std::sync::mpsc::channel();
-        let proxy = Self::spawn_with(None, None, None, Some((opening, wait)));
+        let proxy = Self::spawn_with(error, None, None, Some((opening, wait)));
         (proxy, seen, go)
     }
 

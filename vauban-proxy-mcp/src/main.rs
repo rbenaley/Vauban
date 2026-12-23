@@ -92,6 +92,7 @@ use server_compare::compare_server_cards;
 use server_compare::{raise_signal, report_instructions_drift, watch_periodically};
 use shared::access_guard::{AccessGuard, AccessGuardMetrics, AccessGuardWiring, PROTOCOL_MCP};
 use shared::ipc::IpcChannel;
+use shared::mcp_policy::OPEN_TERMINATED;
 use shared::messages::{ControlMessage, Message, ServiceStats};
 use shared::sandbox as capsicum;
 use shared::session_token::proxy_gate as session_token_gate;
@@ -4095,9 +4096,6 @@ const CREDENTIAL_NOT_OPENED: &str = "Credential decrypt failed";
 
 /// The same, on an admin's discovery.
 const DISCOVER_CREDENTIAL_NOT_OPENED: &str = "credential decrypt";
-
-/// Why an open refused for a visit terminated while it was opening.
-const OPEN_TERMINATED: &str = "Session terminated";
 
 /// Handle `McpSessionOpen` (contract §2, IPC `Web -> ProxyMcp`).
 ///

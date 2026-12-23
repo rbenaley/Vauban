@@ -112,6 +112,10 @@ pub fn effective_callable_tools(
 /// approved on its asset group. vauban-web shows the message as-is.
 pub const RULE_TOOLS_NOT_APPROVED: &str = "tool(s) not approved on this asset group";
 
+/// `McpSessionOpened.error` when the visit was ended while the proxy was
+/// opening it. vauban-web answers 409 to it, not an internal error.
+pub const OPEN_TERMINATED: &str = "Session terminated";
+
 /// Tool names a rule names (any of its three columns) that `approved`
 /// does not contain. Blank entries are not names and are ignored.
 pub fn rule_tools_outside(
