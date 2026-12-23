@@ -99,7 +99,7 @@ pub(crate) async fn post(state: GatewayState, token: String, body: Value) -> (St
         headers,
         Some(direct_ingress()),
         None,
-        Json(body),
+        crate::test_support::json_request(body),
     )
     .await;
     let status = resp.status();
@@ -1119,7 +1119,7 @@ async fn e2e_agent_cannot_forge_forwarded_identity() {
             headers,
             Some(direct_ingress()),
             None,
-            Json(call),
+            crate::test_support::json_request(call),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
