@@ -517,6 +517,23 @@ impl GatewayState {
             })
     }
 
+    /// Why the visit ended while its recording was being created: the
+    /// reason of the terminate that waits, or of its closed row. `None`
+    /// while it lives.
+    fn ended_while_recording(&self, session_id: &str) -> Option<String> {
+        let g = self.lock_inner();
+        let waiting = g.busy_visits.get(session_id).and_then(|w| {
+            w.iter().find_map(|m| match m {
+                Message::McpSessionTerminate { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+        });
+        waiting.or_else(|| match g.sessions.get(session_id) {
+            Some(sess) if !sess.terminated => None,
+            _ => Some("terminated_while_opening".to_string()),
+        })
+    }
+
     /// The messages that waited for this visit; none left ends its busy
     /// mark (in the same lock, so no later message is left behind).
     fn next_waiting(&self, session_id: &str) -> Vec<Message> {
@@ -1571,6 +1588,41 @@ fn sync_local_mandate_after_pdp_allow(
     }
 }
 
+/// Record a call the mission refuses, and answer it with `deny`. A call
+/// outside the mission (perimeter drift) ends the visit with its sanction
+/// even when its line could not be recorded: only the answer changes.
+/// `mission` is its id and sealed digest.
+#[allow(clippy::too_many_arguments)]
+async fn refuse_step(
+    state: &GatewayState,
+    sess: &Session,
+    req_id: &Value,
+    name: &str,
+    args: Option<&Value>,
+    reason: &str,
+    mission: (&str, &str),
+    deny: Value,
+) -> Response {
+    let user_id = sess.user_id.as_deref();
+    let recorded = state
+        .record_tool_call(&sess.session_id, user_id, name, "deny", reason, args, None)
+        .await;
+    if mandate::is_perimeter_drift(reason) {
+        state.emit_mandate_perimeter_drift(
+            &sess.session_id,
+            name,
+            reason,
+            mission.0,
+            mission.1,
+            user_id.unwrap_or_default(),
+        );
+    }
+    match recorded {
+        Err(e) => jsonl_sync_failed(req_id.clone(), e),
+        Ok(()) => Json(deny).into_response(),
+    }
+}
+
 /// Supervised PDP: CheckStep lives in vauban-access (same class as
 /// AccessGuard for SSH/RDP). Local `Session.mandate` is display/fallback.
 #[allow(clippy::too_many_arguments)]
@@ -1587,24 +1639,24 @@ async fn pdp_check_via_access(
     let Some(guard) = state.access_guard.as_ref() else {
         return PdpGate::ContinueLocal;
     };
-    let (plan, mandate_id, sealed_digest) = {
+    let (plan, mandate_id, sealed_digest, expired) = {
         let g = state.lock_inner();
-        match g.sessions.get(&sess.session_id) {
-            Some(live) => match live.mandate.as_ref() {
-                Some(m) => {
-                    let plan = mandate::plan_mandate_pdp(Some(m), require_plan, params);
-                    (plan, m.mandate_id.clone(), m.sealed_digest.clone())
-                }
-                None => (
-                    mandate::MandatePdpPlan::NoMandate,
-                    String::new(),
-                    String::new(),
-                ),
-            },
-            _ => (
+        match g
+            .sessions
+            .get(&sess.session_id)
+            .and_then(|live| live.mandate.as_ref())
+        {
+            Some(m) => (
+                mandate::plan_mandate_pdp(Some(m), require_plan, params),
+                m.mandate_id.clone(),
+                m.sealed_digest.clone(),
+                mandate::is_expired(m, now),
+            ),
+            None => (
                 mandate::MandatePdpPlan::NoMandate,
                 String::new(),
                 String::new(),
+                false,
             ),
         }
     };
@@ -1623,7 +1675,10 @@ async fn pdp_check_via_access(
         );
         return PdpGate::ContinueLocal;
     }
-    if !matches!(plan, mandate::MandatePdpPlan::CheckStep) {
+    // An expired mission is ended here (local copy and access both), and
+    // the agent told so: access may hold it no more, and its "no mission"
+    // would read as an outage at every call until the visit's end.
+    if expired || !matches!(plan, mandate::MandatePdpPlan::CheckStep) {
         return PdpGate::ContinueLocal;
     }
 
@@ -1745,31 +1800,19 @@ async fn pdp_check_via_access(
                     "sealed_digest": sealed_digest,
                 })),
             );
-            if let Err(e) = state
-                .record_tool_call(
-                    &sess.session_id,
-                    sess.user_id.as_deref(),
+            PdpGate::Stop(
+                refuse_step(
+                    state,
+                    sess,
+                    req_id,
                     name,
-                    "deny",
-                    reason,
                     args,
-                    None,
-                )
-                .await
-            {
-                return PdpGate::Stop(jsonl_sync_failed(req_id.clone(), e));
-            }
-            if mandate::is_perimeter_drift(reason) {
-                state.emit_mandate_perimeter_drift(
-                    &sess.session_id,
-                    name,
                     reason,
-                    &mandate_id,
-                    &sealed_digest,
-                    sess.user_id.as_deref().unwrap_or(""),
-                );
-            }
-            PdpGate::Stop(Json(deny).into_response())
+                    (&mandate_id, &sealed_digest),
+                    deny,
+                )
+                .await,
+            )
         }
     }
 }
@@ -2308,31 +2351,7 @@ async fn handle_hitl_tools_call(
                 message,
                 Some(json!({ "tool": name, "reason": reason })),
             );
-            if let Err(e) = state
-                .record_tool_call(
-                    &sess.session_id,
-                    sess.user_id.as_deref(),
-                    name,
-                    "deny",
-                    &reason,
-                    args,
-                    None,
-                )
-                .await
-            {
-                return Err(jsonl_sync_failed(req_id.clone(), e));
-            }
-            if mandate::is_perimeter_drift(&reason) {
-                state.emit_mandate_perimeter_drift(
-                    &sess.session_id,
-                    name,
-                    &reason,
-                    "",
-                    "",
-                    sess.user_id.as_deref().unwrap_or_default(),
-                );
-            }
-            Json(deny).into_response()
+            refuse_step(state, sess, req_id, name, args, &reason, ("", ""), deny).await
         }
         HitlCallOutcome::MissingContract => {
             let reason = "require_plan_missing_contract";
@@ -4618,11 +4637,33 @@ async fn open_with_parts(
             "McpSessionOpen refused: recording open failed"
         );
         state.drop_session(&session_id);
+        // What was created of the recording is ended and sealed.
+        state.audit.finalize_recording(
+            &session_id,
+            Some(user_id.as_str()),
+            "recording_open_failed",
+            true,
+        );
         return Some(Message::McpSessionOpened {
             request_id,
             session_id,
             success: false,
             error: Some("recording_open_failed".to_string()),
+        });
+    }
+    // A terminate applied while the recording was being created found
+    // none to end: it is ended here, and the open is refused.
+    if let Some(reason) = state.ended_while_recording(&session_id) {
+        info!(session_id = %session_id, reason = %reason, "McpSessionOpen refused: terminated while its recording opened");
+        state.drop_session(&session_id);
+        state
+            .audit
+            .finalize_recording(&session_id, Some(user_id.as_str()), &reason, false);
+        return Some(Message::McpSessionOpened {
+            request_id,
+            session_id,
+            success: false,
+            error: Some(OPEN_TERMINATED.to_string()),
         });
     }
 
@@ -4964,9 +5005,10 @@ async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
             };
             pdp_mirror_seal(state, &session_id, &worm_mid, &asset, &contract, unix_now()).await;
         }
-    } else {
-        state.spawn_clear_mcp_mandate(&session_id);
     }
+    // A refusal clears nothing in access: the call it refuses never
+    // installed a mission there, and the visit may have another one in
+    // progress.
     info!(
         session_id = %session_id,
         pending_id = %pending_id,

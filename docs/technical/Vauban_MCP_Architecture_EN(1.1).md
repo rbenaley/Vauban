@@ -2271,6 +2271,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| `method_not_found` and `initialize_required` are in the closed list of coalesced refusals and never count towards the flood (`retryable_reasons_are_recorded_and_tool_calls_are_gated`, `no_coalesced_retryable_reason_counts`) | `vauban-proxy-mcp/src/audit.rs`, `refusal_flood.rs` |
 | Every open path reads the approval flag of the token, MCP included (`attack_every_open_path_reads_the_approval_flag`); both MCP opens decide before they write their row and never delete an ended one (`every_mcp_open_asks_for_the_approval_before_it_writes_its_row`); the safety net resends every ended MCP visit (`lost_terminates_are_resent_by_the_safety_net`) | `vauban-web/src/services/access_request.rs`, `mcp_session.rs`, `vauban-web/tests/web/cutting_events_invariants_test.rs` |
 | The ticket is checked before the body is parsed, and the workspace never resolves `serde_json` below 1.0.157 (RUSTSEC-2026-0650) (`no_body_is_parsed_before_its_ticket_and_the_parser_is_a_fixed_one`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | Admin MCP actions audited first: every catalogue write in the handler (Discover, Approve, Disapprove) follows its critical audit, none uses the fire-and-forget audit, and every way out after the audit that leaves the catalogue unwritten corrects the line first (`every_catalogue_write_is_audited_first`) | `vauban-web/src/handlers/web/mcp_discover.rs` |
@@ -2365,6 +2366,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| A terminate landing before the first or the second file of a recording opens: the open is refused, no visit stays, the recording is sealed with the reason (`battle_a_terminate_while_the_recording_opens_seals_it`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | Eight MCP opens at once without an approval all fail and leave no row (`battle_parallel_opens_without_an_approval_all_fail`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
 | Sixteen agents sending oversized names and arguments at once are all audited, and the audit writer outlives them (`battle_oversized_calls_at_once_are_all_audited`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | Thirty-two connects of one visit at once: exactly ten are admitted (`battle_concurrent_mcp_connects_of_one_visit_admit_exactly_the_cap`) | `vauban-supervisor/src/main.rs` |
@@ -2409,6 +2411,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Attack: refusing another call leaves the mission in progress alone, in access too (`attack_refusing_another_call_does_not_break_the_mission`); a drift whose line the audit refuses still cuts the visit and reaches web (`attack_a_drift_the_audit_refuses_still_ends_the_visit`); 150 unknown methods or early requests write ten lines and one count (`attack_a_loop_of_unknown_methods_or_early_requests_is_coalesced`). An expired mission is `mission_expired`, not an outage (`an_expired_mission_never_reads_as_an_outage`); an open the audit refuses leaves a sealed partial recording (`an_open_the_audit_refuses_leaves_a_sealed_recording`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `mcp_relay_tests.rs` |
 | MCP open gate. Attack: no request, or one pending, rejected, expired, for SSH, for another asset or of another user opens nothing on hop 1 or Connect (`attack_no_mcp_visit_opens_without_the_callers_own_live_approval`), and the token's flag alone refuses (`attack_the_token_flag_alone_refuses_an_unapproved_open`); an approved request opens as approved (`an_approved_request_opens_the_visit_as_it_was_approved`). A visit ended while it opens gives no ticket, keeps its row and is closed on the proxy (`attack_a_visit_ended_while_it_opens_gives_no_ticket`); lost closes are resent (`the_safety_net_resends_every_ended_mcp_visit`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
 | Attack: an end date that cannot be read (skipped hour, impossible day, text) refuses the MCP rule form on create and edit, writes nothing and leaves the stored end; the detail page shows the dates and the approval requirement (`attack_an_unreadable_end_date_never_becomes_no_end`) | `vauban-web/tests/web/mcp_rule_dates_e2e_test.rs` |
 | Attack: one request does not stop the leaf. A nested body under the size cap is refused with or without a ticket and other calls still pass (`attack_a_nested_body_does_not_stop_the_proxy`, `attack_a_body_is_not_parsed_without_a_ticket`); an endless tool name or arguments above the audit pipe's limit leave the audit running for every visit (`attack_oversized_requests_do_not_stop_the_audit_of_other_visits`, `attack_an_oversized_event_does_not_stop_the_audit_writer`); a plan too large to be shown is refused at once (`attack_a_plan_over_the_pipe_is_refused_not_left_waiting`); a large answer does not interrupt a mission (`e2e_a_large_answer_does_not_interrupt_the_mission`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `audit.rs` |
@@ -2476,6 +2479,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| The messages of these ends (`mission_expired`, `recording_sync_failed`, `recording_open_failed`, `method_not_found`, `initialize_required`, `mcp_refusals_coalesced`) are asserted literally in the same tests | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `mcp_relay_tests.rs` |
 | The 403 and 409 of a refused open and the sentence "The visit was ended while it was opening" are asserted literally in the open-gate suite | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
 | `params.name` over 512 bytes is `param_too_large` (`forwarded_bounds_and_their_records_are_frozen`); the plan bound, the kept-answer bound and the sentence of an answer not kept (`plan_bound_and_unkept_answer_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | Admin MCP audit lines, literally: Approve all and Approve details (`approval_details_shape_is_frozen`, bound 100), the `_not_applied` correction, its four reasons and the refusal sentence (`a_correction_names_the_action_and_the_reason`), the forwarding line and its correction (`forwarding_details_shape_is_frozen`) | `vauban-web/src/services/mcp_discover.rs`, `vauban-web/src/handlers/web/mcp_discover.rs`, `vauban-web/src/services/mcp_identity_key.rs` |
@@ -2510,6 +2514,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| A loop of unknown methods is counted (W step 4); denying one plan leaves the other's mission running (W1) | `docs/runbooks/mcp_staging_gwt_acceptance.md` |
 | A rule that requires an approval: refused, approved for 10 minutes, refused again once expired | `docs/runbooks/mcp_staging_gwt_acceptance.md` (Y2) |
 | A tunnel without a valid ticket, a trickled or stalled request, a client that stops reading, a browser upgrade and one IPv6 /64 against the per-address cap | `docs/runbooks/mcp_staging_gwt_acceptance.md` (J2) |
 | MCP decisions audited first: with the audit service stopped, a claim and an HITL decision change nothing and say so; restarted, they land with one line each; a resume is recorded before the visit runs again | `docs/runbooks/mcp_staging_gwt_acceptance.md` (section G3) |
