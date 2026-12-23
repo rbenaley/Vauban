@@ -942,17 +942,24 @@ lab's API key and CA, on the "local mcp ops" asset:
 
 ## Y2 -- a visit that needs an approval
 
-Before: an access rule with **Require approval** covers the lab asset
-(set it under **Access Rules**, `/assets/access`).
+Before: edit the lab asset's MCP rule (`/sessions/mcp/access`) and tick
+**Require approval before connection**. The list shows the **Approval**
+badge.
 
-1. Click **Connect** on the asset, then open a hop 1 with an API key.
-   Pass: the access-request form opens and no ticket is shown; hop 1
-   answers 403; `/sessions/mcp` lists no new visit.
+1. On `/assets` the asset's button reads **Request**. Click it, then open
+   a hop 1 with an API key. Pass: the access-request form opens and no
+   ticket is shown; hop 1 answers 403; `/sessions/mcp` lists no new visit.
 2. Send the request with a justification; another person approves it for
-   10 minutes. Click **Connect** again. Pass: the ticket is shown, it
-   expires within 10 minutes, and the visit carries the justification of
+   10 minutes. Click **Connect** on **My Requests**. Pass: the ticket is
+   shown, it expires within 10 minutes, and the visit carries the justification of
    the request.
 3. Once the approval has expired, connect again. Pass: refused as in 1.
+4. Untick the box and save. Pass: the badge is gone and a visit opens
+   without a request.
+5. End a visit while it opens (stop the MCP proxy process for a second
+   with `kill -STOP`, open a hop 1, terminate the visit, then
+   `kill -CONT`). Pass: hop 1 answers 409 "The visit was ended while it
+   was opening", with no ticket; the visit is listed as terminated.
 
 ## P -- the agent reads approved cards; a change is critical
 

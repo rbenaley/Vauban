@@ -39,6 +39,13 @@ pub fn mcp_rule_tool_changes(
     Value::Object(changes)
 }
 
+/// Add "Require approval" to `changes` when the edit turned it on or off.
+pub fn add_approval_change(changes: &mut Value, before: bool, after: bool) {
+    if before != after {
+        changes["require_approval"] = json!({ "before": before, "after": after });
+    }
+}
+
 /// Full AccessRuleUpdated details JSON (rule id, name, optional changes).
 pub fn access_rule_updated_details(rule_uuid: &str, name: &str, changes: &Value) -> String {
     let mut obj = serde_json::Map::new();
@@ -72,6 +79,21 @@ mod tests {
         let allowed = &obj["mcp_allowed_tools"];
         assert_eq!(allowed["before"], json!(["delete_row", "echo"]));
         assert_eq!(allowed["after"], json!(["echo"]));
+    }
+
+    #[test]
+    fn an_approval_change_is_named_only_when_there_is_one() {
+        for (before, after) in [(false, false), (true, true)] {
+            let mut changes = json!({});
+            add_approval_change(&mut changes, before, after);
+            assert_eq!(changes, json!({}));
+        }
+        let mut changes = mcp_rule_tool_changes(None, Some(&[]), None, None, None, None);
+        add_approval_change(&mut changes, true, false);
+        assert_eq!(
+            access_rule_updated_details("r1", "Rule", &changes),
+            r#"{"changes":{"mcp_allowed_tools":{"after":[],"before":null},"require_approval":{"after":false,"before":true}},"name":"Rule","rule":"r1"}"#
+        );
     }
 
     #[test]

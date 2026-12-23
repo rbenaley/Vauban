@@ -138,6 +138,7 @@ pub mod mcp_recheck_paths_e2e_test;
 pub mod mcp_relay_e2e_test;
 pub mod mcp_relay_invariants_test;
 pub mod mcp_route_sweep_invariants_test;
+pub mod mcp_rule_approval_e2e_test;
 pub mod mcp_rule_dates_e2e_test;
 pub mod mcp_rule_prune_e2e_test;
 pub mod mcp_rule_prune_invariants_test;

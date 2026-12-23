@@ -49,6 +49,9 @@
                         {% if r.mixed %}
                         <span class="ml-2 text-xs text-gray-500">mixed</span>
                         {% endif %}
+                        {% if r.require_approval %}
+                        <span class="ml-2 inline-flex items-center rounded-full bg-purple-100 dark:bg-purple-900/50 px-2 py-0.5 text-xs font-medium text-purple-800 dark:text-purple-300">Approval</span>
+                        {% endif %}
                     </td>
                     <td class="px-4 py-3 text-sm text-gray-700 dark:text-gray-300">{{ r.user_group_name }}</td>
                     <td class="px-4 py-3 text-sm text-gray-700 dark:text-gray-300">{{ r.asset_group_name }}</td>

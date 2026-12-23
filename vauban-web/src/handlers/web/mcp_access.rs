@@ -32,6 +32,7 @@ struct McpAccessFormFields {
     asset_group_id: i32,
     valid_from: Option<String>,
     valid_until: Option<String>,
+    require_approval: Option<String>,
     is_active: Option<String>,
     priority: Option<String>,
     /// One mode per tool (`mcp_tool_mode[echo]=hitl`). Last value wins.
@@ -72,6 +73,7 @@ fn parse_mcp_access_form(bytes: &[u8]) -> McpAccessFormFields {
         asset_group_id: 0,
         valid_from: None,
         valid_until: None,
+        require_approval: None,
         is_active: None,
         priority: None,
         mcp_tool_modes: Vec::new(),
@@ -87,6 +89,7 @@ fn parse_mcp_access_form(bytes: &[u8]) -> McpAccessFormFields {
             "asset_group_id" => f.asset_group_id = v.parse().unwrap_or(0),
             "valid_from" => f.valid_from = Some(v),
             "valid_until" => f.valid_until = Some(v),
+            "require_approval" => f.require_approval = Some(v),
             "is_active" => f.is_active = Some(v),
             "priority" => f.priority = Some(v),
             "mcp_drift_iam" => f.mcp_drift_iam = v,
@@ -453,6 +456,7 @@ fn rule_item(info: &AccessRuleInfo) -> McpAccessRuleItem {
         user_group_name: info.user_group_name.clone(),
         asset_group_name: info.asset_group_name.clone(),
         is_active: info.is_active,
+        require_approval: info.require_approval,
         tools_summary: tools_summary_from_columns(
             info.mcp_allowed_tools.as_deref(),
             info.mcp_hitl_tools.as_deref(),
@@ -733,7 +737,7 @@ pub async fn create_mcp_access_rule_web(
         valid_from,
         valid_until,
         require_mfa: false,
-        require_approval: false,
+        require_approval: form.require_approval.is_some(),
         max_session_duration: None,
         is_active: form.is_active.is_some(),
         priority: form
@@ -934,6 +938,7 @@ pub async fn mcp_access_edit_form(
             asset_group_id: info.asset_group_id.to_string(),
             valid_from: format_rfc3339_to_local(&info.valid_from, browser_tz.0),
             valid_until: format_rfc3339_to_local(&info.valid_until, browser_tz.0),
+            require_approval: info.require_approval,
             is_active: info.is_active,
             priority: info.priority.to_string(),
             mcp_drift_iam: shared::mcp_drift_iam::normalize_mcp_drift_iam(&info.mcp_drift_iam),
@@ -1015,7 +1020,7 @@ pub async fn update_mcp_access_rule_web(
         valid_from,
         valid_until,
         require_mfa: before.require_mfa,
-        require_approval: before.require_approval,
+        require_approval: form.require_approval.is_some(),
         max_session_duration: before.max_session_duration,
         is_active: form.is_active.is_some(),
         priority: form
@@ -1034,13 +1039,18 @@ pub async fn update_mcp_access_rule_web(
         .await
     {
         Ok(_) => {
-            let changes = crate::services::mcp_attribute_diff::mcp_rule_tool_changes(
+            let mut changes = crate::services::mcp_attribute_diff::mcp_rule_tool_changes(
                 before.mcp_allowed_tools.as_deref(),
                 data.mcp_allowed_tools.as_deref(),
                 before.mcp_hitl_tools.as_deref(),
                 data.mcp_hitl_tools.as_deref(),
                 before.mcp_require_plan_tools.as_deref(),
                 data.mcp_require_plan_tools.as_deref(),
+            );
+            crate::services::mcp_attribute_diff::add_approval_change(
+                &mut changes,
+                before.require_approval,
+                data.require_approval,
             );
             let details = crate::services::mcp_attribute_diff::access_rule_updated_details(
                 &uuid_str, &data.name, &changes,
@@ -1548,7 +1558,48 @@ mod tests {
         );
     }
 
+    /// Both saves take "Require approval" from the form, and the one form
+    /// the two pages share has the box: a rule never keeps a stored value
+    /// the page does not show.
+    #[test]
+    fn both_saves_read_the_approval_box_of_the_shared_form() {
+        let src = include_str!("mcp_access.rs");
+        let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(
+            code.matches("require_approval: form.require_approval.is_some()")
+                .count(),
+            2
+        );
+        for page in [
+            include_str!("../../../templates/mcp/access_create.html"),
+            include_str!("../../../templates/mcp/access_edit.html"),
+        ] {
+            assert!(page.contains(r#"{% include "mcp/access_form_fields.html" %}"#));
+        }
+        let form = include_str!("../../../templates/mcp/access_form_fields.html");
+        assert_eq!(form.matches(r#"name="require_approval""#).count(), 1);
+    }
+
     proptest::proptest! {
+        /// Whatever else is posted and in whatever order, the box is on
+        /// exactly when its field is there.
+        #[test]
+        fn the_approval_box_is_on_exactly_when_posted(
+            mut fields in proptest::collection::vec(("[a-z_]{1,20}", ".{0,20}"), 0..8),
+            ticked in proptest::bool::ANY,
+            at in 0usize..8,
+        ) {
+            fields.retain(|(k, _)| k != "require_approval");
+            if ticked {
+                fields.insert(at.min(fields.len()), ("require_approval".into(), "true".into()));
+            }
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(&fields)
+                .finish();
+            let form = parse_mcp_access_form(body.as_bytes());
+            proptest::prop_assert_eq!(form.require_approval.is_some(), ticked);
+        }
+
         /// Whatever is typed in the field, only a blank one means "no date".
         #[test]
         fn a_filled_date_is_never_read_as_no_date(
