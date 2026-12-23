@@ -187,7 +187,8 @@ async fn an_approved_request_opens_the_visit_as_it_was_approved() {
     let (user, asset) = scene(app, &mut conn, "gate_ok").await;
     let proxy = MockProxy::spawn(None, None);
     let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
-    request(
+    let approver = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_by")).await;
+    let asked = request(
         &mut conn,
         user.user.id,
         asset.id,
@@ -197,6 +198,11 @@ async fn an_approved_request_opens_the_visit_as_it_was_approved() {
         Some(600),
     )
     .await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(asked)))
+        .set(proxy_sessions::approved_by_id.eq(approver.user.id))
+        .execute(&mut conn)
+        .await
+        .unwrap();
 
     let api = api_open(app, &server, &user, &asset).await;
     assert!(api.status_code().is_success(), "{}", api.text());
@@ -217,6 +223,21 @@ async fn an_approved_request_opens_the_visit_as_it_was_approved() {
         assert!(left <= Duration::seconds(600), "granted 600 s, left {left}");
     }
     assert_eq!(opens(&proxy.received().await), 2);
+
+    // Audit: the visit names its approver, who never judges its end.
+    let visits: Vec<(Uuid, Option<i32>)> = proxy_sessions::table
+        .filter(proxy_sessions::user_id.eq(user.user.id))
+        .filter(proxy_sessions::status.eq("active"))
+        .select((proxy_sessions::uuid, proxy_sessions::approved_by_id))
+        .load(&mut conn)
+        .await
+        .unwrap();
+    for (visit, by) in visits {
+        assert_eq!(by, Some(approver.user.id));
+        let authors =
+            vauban_web::services::access_contestation::decision_authors_of(&app.app_state, visit);
+        assert_eq!(authors.await, vec![approver.user.id]);
+    }
 
     test_db::cleanup(&mut conn).await;
 }
@@ -427,6 +448,127 @@ async fn attack_an_open_that_cannot_be_confirmed_gives_no_ticket() {
     assert!(!resp.text().contains("vbw_"));
     let closed = (sid, "open_not_confirmed".to_string());
     assert!(terminates(&proxy.received().await).contains(&closed));
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Audit: an open kept its database connection while it asked for a
+/// second one. As many opens at once as the pool has connections, and all
+/// of vauban-web waited on them. With one connection left in the pool, an
+/// open succeeds, a refused one still removes its row, and none is kept.
+#[tokio::test]
+#[serial]
+async fn attack_an_open_never_needs_two_database_connections() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_pool")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+
+    for refusal in [None, Some("Credential decrypt failed")] {
+        let proxy = MockProxy::spawn(refusal, None);
+        let mut state = proxy.state(app);
+        state.config.database.max_connections = 4;
+        state.db_pool = vauban_web::db::create_pool(&state.config).await.unwrap();
+        let pool = state.db_pool.clone();
+        let mut held = Vec::new();
+        while held.len() + 1 < pool.status().max_size {
+            held.push(pool.get().await.unwrap());
+        }
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        for web in [false, true] {
+            let before = rows_of(&mut conn, user.user.id).await;
+            let open = async {
+                if web {
+                    web_connect(app, &server, &user, &asset).await
+                } else {
+                    api_open(app, &server, &user, &asset).await
+                }
+            };
+            let resp = tokio::time::timeout(std::time::Duration::from_secs(10), open)
+                .await
+                .expect("the open waits for a connection only it could give back");
+            assert_eq!(
+                resp.text().contains("vbw_"),
+                refusal.is_none(),
+                "web: {web}"
+            );
+            let after = rows_of(&mut conn, user.user.id).await;
+            assert_eq!(after - before, i64::from(refusal.is_none()), "web: {web}");
+        }
+        drop(held);
+    }
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// More opens at once than the pool has connections: all are answered,
+/// and an ordinary request is served meanwhile.
+#[tokio::test]
+#[serial]
+async fn battle_more_opens_than_connections_never_freeze_the_web() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_storm")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    state.config.database.max_connections = 4;
+    state.db_pool = vauban_web::db::create_pool(&state.config).await.unwrap();
+    let opens = state.db_pool.status().max_size * 3;
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let all =
+        futures_util::future::join_all((0..opens).map(|_| api_open(app, &server, &user, &asset)));
+    let answers = tokio::time::timeout(std::time::Duration::from_secs(20), all)
+        .await
+        .expect("the opens wait for each other");
+    // Opened, or refused by a session limit: never an internal error.
+    for resp in answers {
+        let status = resp.status_code().as_u16();
+        assert!(matches!(status, 200 | 429), "{status}: {}", resp.text());
+    }
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Audit: the caller hangs up while the proxy opens the visit. Nobody
+/// holds the ticket: the row does not stay active, and the proxy closes it.
+#[tokio::test]
+#[serial]
+async fn attack_an_abandoned_open_leaves_no_active_visit() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_gone")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let (proxy, mut opening, go) = MockProxy::spawn_held();
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    for web in [false, true] {
+        let open = async {
+            if web {
+                web_connect(app, &server, &user, &asset).await
+            } else {
+                api_open(app, &server, &user, &asset).await
+            }
+        };
+        // The request is dropped as soon as the proxy has the open.
+        let sid = tokio::select! {
+            _ = open => panic!("the proxy holds the open"),
+            sid = opening.recv() => Uuid::parse_str(&sid.unwrap()).unwrap(),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while load(&mut conn, sid).await.status == "active" {
+            assert!(std::time::Instant::now() < deadline, "still active");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let row = load(&mut conn, sid).await;
+        assert_eq!(row.termination_reason.as_deref(), Some("open_abandoned"));
+        assert!(row.disconnected_at.is_some());
+        go.send(()).unwrap();
+        let told = (sid.to_string(), "open_abandoned".to_string());
+        assert!(terminates(&proxy.received().await).contains(&told));
+    }
 
     test_db::cleanup(&mut conn).await;
 }

@@ -24,7 +24,7 @@ use crate::models::session::{NewProxySession, SessionType};
 use crate::services::access_request::{APPROVAL_REQUIRED_MESSAGE, ApprovalGate};
 use crate::services::mcp_session::{
     MCP_PROTOCOL_VERSIONS, approval, clamp_ttl_capped, effective_tools_from_access,
-    forget_failed_open, open_on_proxy, under_approval,
+    forget_failed_open, granted_by, insert_opening_visit, open_on_proxy, under_approval,
 };
 
 const JUSTIFICATION_MIN: usize = 10;
@@ -137,6 +137,7 @@ pub async fn open_mcp_session(
     if gate == ApprovalGate::RequestNeeded {
         return Err(AppError::Authorization(APPROVAL_REQUIRED_MESSAGE.into()));
     }
+    let granted_by = granted_by(&gate);
     let (duration_cap, justification) =
         under_approval(gate, access_result.max_session_duration, justification);
 
@@ -198,10 +199,9 @@ pub async fn open_mcp_session(
         tunnel_target_addr: None,
         connected_at: Some(connected_at),
     };
-    diesel::insert_into(crate::schema::proxy_sessions::table)
-        .values(&new_session)
-        .execute(&mut conn)
-        .await?;
+    insert_opening_visit(&mut conn, &new_session, granted_by).await?;
+    // Given back before the proxy opens the visit (see `open_on_proxy`).
+    drop(conn);
 
     let bearer = match open_on_proxy(
         &state,
@@ -217,7 +217,7 @@ pub async fn open_mcp_session(
     {
         Ok(b) => b,
         Err(e) => {
-            forget_failed_open(&mut conn, session_uuid).await;
+            forget_failed_open(&state, session_uuid).await;
             return Err(e);
         }
     };

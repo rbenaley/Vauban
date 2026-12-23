@@ -54,6 +54,8 @@ pub struct ApprovedGrant {
     pub justification: Option<String>,
     /// Session duration the approver granted, in seconds.
     pub max_session_duration: Option<i32>,
+    /// Who approved the request.
+    pub approved_by_id: Option<i32>,
 }
 
 /// Decision of the approval step of a session open.
@@ -117,14 +119,18 @@ pub async fn find_approved_grant(
         .select((
             proxy_sessions::justification,
             proxy_sessions::max_session_duration,
+            proxy_sessions::approved_by_id,
         ))
-        .first::<(Option<String>, Option<i32>)>(conn)
+        .first::<(Option<String>, Option<i32>, Option<i32>)>(conn)
         .await
         .ok()
-        .map(|(justification, max_session_duration)| ApprovedGrant {
-            justification,
-            max_session_duration,
-        })
+        .map(
+            |(justification, max_session_duration, approved_by_id)| ApprovedGrant {
+                justification,
+                max_session_duration,
+                approved_by_id,
+            },
+        )
 }
 
 /// Refusal when an industrial request is filed without a workstation.
@@ -285,6 +291,7 @@ mod tests {
         ApprovedGrant {
             justification: Some("planned maintenance".to_string()),
             max_session_duration: Some(600),
+            approved_by_id: Some(1),
         }
     }
 
@@ -411,6 +418,7 @@ mod tests {
                 let held = held.map(|(justification, max_session_duration)| ApprovedGrant {
                     justification,
                     max_session_duration,
+                    approved_by_id: None,
                 });
                 let gate = approval_gate(require_approval, held.clone());
                 match gate {

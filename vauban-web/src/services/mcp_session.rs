@@ -352,6 +352,67 @@ impl McpUpstreamIdentity {
     }
 }
 
+/// Refusal of an edit that would send the stored upstream secret to
+/// another server.
+pub const MCP_SECRET_NEEDS_RETYPING: &str = "The address, port or TLS pin of this MCP server changed: type its upstream secret again, or remove it. The stored one is only for the previous server.";
+
+/// Whether an edit would send the stored upstream secret to a server it was
+/// not typed for (another host, port or TLS pin). Whoever manages an asset
+/// could otherwise read the secret by pointing the asset at a server of
+/// their own. `retyped`: the edit brings a new secret.
+pub fn mcp_secret_would_follow(
+    existing: &Asset,
+    new_type: AssetType,
+    new_hostname: &str,
+    new_port: i32,
+    new_cfg: &serde_json::Value,
+    retyped: bool,
+) -> bool {
+    let keeps_one = new_cfg
+        .get("password")
+        .and_then(|v| v.as_str())
+        .is_some_and(|p| !p.trim().is_empty());
+    if new_type != AssetType::Mcp || retyped || !keeps_one {
+        return false;
+    }
+    let before = McpUpstreamIdentity::of(
+        &existing.hostname,
+        existing.port,
+        &existing.connection_config,
+    );
+    let after = McpUpstreamIdentity::of(new_hostname, new_port, new_cfg);
+    existing.asset_type != AssetType::Mcp
+        || (before.host, before.port, before.pin) != (after.host, after.port, after.pin)
+}
+
+/// Details of an MCP asset's update that changed its upstream: where its
+/// visits went and where they go now.
+pub fn mcp_upstream_change_details(
+    existing: &Asset,
+    new_hostname: &str,
+    new_port: i32,
+    new_cfg: &serde_json::Value,
+) -> String {
+    let upstream = |host: &str, port: i32, cfg: &serde_json::Value| {
+        let id = McpUpstreamIdentity::of(host, port, cfg);
+        serde_json::json!({
+            "host": id.host,
+            "port": id.port,
+            "transport": id.transport,
+            "tls_pin": id.pin,
+            "forward_identity": id.forward_identity,
+        })
+    };
+    serde_json::json!({
+        "asset": existing.uuid,
+        "changes": { "mcp_upstream": {
+            "before": upstream(&existing.hostname, existing.port, &existing.connection_config),
+            "after": upstream(new_hostname, new_port, new_cfg),
+        }},
+    })
+    .to_string()
+}
+
 /// Whether an edit of `existing` moves the upstream its open MCP visits
 /// froze at open (host, port, transport, pin, identity forwarding), or
 /// stops it being MCP.
@@ -410,16 +471,45 @@ pub fn under_approval(
     }
 }
 
+/// Who approved the visit opened under `gate`. Kept on the visit, so that
+/// the approver never reviews a contestation of it.
+pub fn granted_by(gate: &ApprovalGate) -> Option<i32> {
+    match gate {
+        ApprovalGate::Granted(grant) => grant.approved_by_id,
+        ApprovalGate::NotRequired | ApprovalGate::RequestNeeded => None,
+    }
+}
+
+/// The row of a visit about to open, with who granted it.
+pub async fn insert_opening_visit(
+    conn: &mut diesel_async::AsyncPgConnection,
+    visit: &crate::models::session::NewProxySession,
+    granted_by: Option<i32>,
+) -> diesel::QueryResult<usize> {
+    use crate::schema::proxy_sessions;
+    diesel::insert_into(proxy_sessions::table)
+        .values((visit, proxy_sessions::approved_by_id.eq(granted_by)))
+        .execute(conn)
+        .await
+}
+
 /// Drop the row of a visit that never opened. A row something ended
 /// meanwhile stays: it says who cut the visit, and why.
-pub async fn forget_failed_open(conn: &mut Conn, session_uuid: Uuid) {
+pub async fn forget_failed_open(state: &AppState, session_uuid: Uuid) {
     use crate::schema::proxy_sessions;
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::error!(session_id = %session_uuid, error = %e, "row of a failed MCP open not removed");
+            return;
+        }
+    };
     let deleted = diesel::delete(
         proxy_sessions::table
             .filter(proxy_sessions::uuid.eq(session_uuid))
             .filter(proxy_sessions::status.eq("active")),
     )
-    .execute(conn)
+    .execute(&mut conn)
     .await;
     if let Err(e) = deleted {
         tracing::error!(session_id = %session_uuid, error = %e, "row of a failed MCP open not removed");
@@ -452,7 +542,76 @@ async fn ended_meanwhile(state: &AppState, session_uuid: Uuid) -> Option<String>
     }
 }
 
+/// `termination_reason` of a visit whose opener left before its ticket
+/// was given: nobody holds the ticket.
+pub const REASON_OPEN_ABANDONED: &str = "open_abandoned";
+
+/// An open in progress. Dropped before [`Self::answered`] (the caller
+/// disconnected, and its request with it), it ends the visit: its row
+/// must not stay active for a ticket nobody received.
+struct OpenInProgress {
+    state: AppState,
+    session_uuid: Uuid,
+    answered: bool,
+}
+
+impl OpenInProgress {
+    fn answered(mut self) {
+        self.answered = true;
+    }
+}
+
+impl Drop for OpenInProgress {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        let (state, session_uuid) = (self.state.clone(), self.session_uuid);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { end_abandoned_open(&state, session_uuid).await });
+        }
+    }
+}
+
+/// End a visit whose open was abandoned: the row first, then the proxy (a
+/// terminate that is lost is sent again by the periodic recheck).
+async fn end_abandoned_open(state: &AppState, session_uuid: Uuid) {
+    use crate::schema::proxy_sessions;
+    let ended = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        diesel::update(
+            proxy_sessions::table
+                .filter(proxy_sessions::uuid.eq(session_uuid))
+                .filter(proxy_sessions::status.eq("active")),
+        )
+        .set((
+            proxy_sessions::status.eq("terminated"),
+            proxy_sessions::disconnected_at.eq(Utc::now()),
+            proxy_sessions::termination_reason.eq(REASON_OPEN_ABANDONED),
+        ))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())
+    }
+    .await;
+    match ended {
+        Ok(_) => tracing::info!(session_id = %session_uuid, "MCP open abandoned by its caller"),
+        Err(e) => {
+            tracing::error!(session_id = %session_uuid, error = %e, "abandoned MCP open not ended");
+        }
+    }
+    if let Some(proxy) = state.proxy_mcp.as_ref()
+        && let Err(e) = proxy.terminate_session(&session_uuid.to_string(), REASON_OPEN_ABANDONED)
+    {
+        tracing::error!(session_id = %session_uuid, error = %e, "abandoned MCP open: terminate not sent");
+    }
+}
+
 /// Push a freshly-minted MCP session to `vauban-proxy-mcp`.
+///
+/// It takes its own database connections, one at a time: the caller holds
+/// none meanwhile, or as many opens at once as the pool has connections
+/// would wait for each other and freeze all of vauban-web.
 ///
 /// Returns the normative data-plane bearer (`vbw_` + base64url(token)).
 ///
@@ -470,7 +629,12 @@ pub async fn open_on_proxy(
     connected_at: DateTime<Utc>,
 ) -> AppResult<String> {
     if let Some(ref proxy) = state.proxy_mcp {
-        open_via_ipc(
+        let opening = OpenInProgress {
+            state: state.clone(),
+            session_uuid,
+            answered: false,
+        };
+        let answer = open_via_ipc(
             state,
             proxy,
             user_uuid,
@@ -481,7 +645,9 @@ pub async fn open_on_proxy(
             justification,
             connected_at,
         )
-        .await
+        .await;
+        opening.answered();
+        answer
     } else {
         Err(AppError::Internal(anyhow::anyhow!(
             "MCP open requires proxy_mcp IPC (session token on a brokered FD)"
@@ -763,7 +929,15 @@ mod tests {
         ApprovalGate::Granted(crate::services::access_request::ApprovedGrant {
             max_session_duration: duration,
             justification: justification.map(str::to_string),
+            approved_by_id: Some(7),
         })
+    }
+
+    #[test]
+    fn the_approver_of_a_visit_is_the_one_of_its_grant() {
+        assert_eq!(granted_by(&granted(None, None)), Some(7));
+        assert_eq!(granted_by(&ApprovalGate::NotRequired), None);
+        assert_eq!(granted_by(&ApprovalGate::RequestNeeded), None);
     }
 
     #[test]
@@ -792,10 +966,15 @@ mod tests {
             ("hop 1", include_str!("../handlers/api/mcp_sessions.rs")),
         ] {
             let gate = src.find("access_result.require_approval");
-            let insert = src.find("diesel::insert_into(");
+            let insert = src.find("insert_opening_visit(&mut conn, &new_session, granted_by)");
             assert!(gate.is_some() && insert.is_some(), "{name}");
             assert!(gate < insert, "{name}: the approval comes first");
-            assert!(src.contains("forget_failed_open("), "{name}");
+            assert!(src.contains("forget_failed_open(&state"), "{name}");
+            let released = src.find("drop(conn);");
+            assert!(
+                insert < released && released < src.find("open_on_proxy(\n"),
+                "{name}: no connection is held while the proxy opens the visit"
+            );
             assert!(!src.contains("diesel::delete("), "{name}");
         }
     }
