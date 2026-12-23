@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vauban_mcp::cli::{self, Cli};
 use vauban_mcp::session::{self, known_hosts_path};
-use vauban_mcp::{hop, tofu, trust};
+use vauban_mcp::{hop, relay, tofu, trust};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -41,10 +41,7 @@ async fn run() -> Result<(), String> {
         None => Vec::new(),
     };
     let tls = trust::client_config(&extra)?;
-    let http = reqwest::Client::builder()
-        .use_preconfigured_tls((*tls).clone())
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
+    let http = trust::http_client(&tls)?;
     let hop = hop::open_session(&http, &cli.url, &key, &cli.asset, &cli.justification).await?;
     let hosts = known_hosts_path();
     let stdin = tokio::io::stdin();
@@ -57,15 +54,12 @@ async fn run() -> Result<(), String> {
         let body = vauban_mcp::parse_line(&line).map_err(|e| format!("stdio: {e}"))?;
         let raw = body.to_string();
         let response = if cli.transport == "direct" {
-            session::post_direct(&http, &hop, &raw).await
+            relay::relay(&body, false, || session::post_direct(&http, &hop, &raw)).await
         } else {
-            match session::post_tunnel(&hop, &cli_origin, &raw, &hosts, &tls).await {
-                Ok(text) => Ok(text),
-                Err(first) => {
-                    tracing::warn!(error = %first, "tunnel dropped, reconnecting once");
-                    session::post_tunnel(&hop, &cli_origin, &raw, &hosts, &tls).await
-                }
-            }
+            relay::relay(&body, true, || {
+                session::post_tunnel(&hop, &cli_origin, &raw, &hosts, &tls)
+            })
+            .await
         }?;
         let Some(frame) = vauban_mcp::stdout_frame(&body, &response) else {
             continue;

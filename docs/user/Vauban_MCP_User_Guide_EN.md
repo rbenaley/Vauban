@@ -228,6 +228,7 @@ Replay is the same player as SSH. Full audit evidence stays on the server.
 2. `POST /api/v1/mcp/sessions` with the asset id and a justification of 10 to 1000 characters.
 3. Keep `url` + `vbw_…` + expiry.
 4. Every MCP request goes to `url` (`https://<bastion>/mcp`) with that ticket. A client that can set `Authorization: Bearer` posts there directly. A client that only speaks stdio runs the `vauban-mcp` shim, which opens the same URL through the tunnel. Hosted connectors that require MCP OAuth are not supported ([ADR 009](../adr/009-mcp-no-oauth-for-now.md)).
+   If the connection drops after the shim sent a `tools/call`, it never sends it again: the agent gets `-32603` `vauban_outcome_unknown`, *It may have run. Check its effect before calling again.* The shim speaks HTTPS only and follows no redirect.
 
 When a tool has **Require plan**, hop 2 `tools/list` adds `arguments.vauban` (Story + Contract) to that tool’s `inputSchema`. The first `tools/call` must include `arguments.vauban.story` and `arguments.vauban.contract` (that call always queues `-32030` HITL). Retrying before a human Approves stays `-32030`; upstream is not called. `_meta.vauban` is still accepted (curl). After Approve, later **Contract** steps send the tool + args only — Vauban CheckSteps. During the mission, a call that is not in the Contract (even an Allow tool) is **drift** (`-32033`), not `-32001`. After every step is done, an Allow tool is a normal call; a Require plan tool without `vauban` is `-32602` (not IAM). Story+Contract again starts a **new** mission (replace).
 

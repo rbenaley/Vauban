@@ -4,6 +4,7 @@
 //! and compared to the pin from hop 1 / the TOFU store.
 
 use crate::pin::spki_matches;
+use crate::relay::PostError;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
@@ -96,7 +97,7 @@ impl ServerCertVerifier for PinVerifier {
     }
 }
 
-pub async fn mcp_post<S>(stream: S, bearer: &str, body: &[u8]) -> Result<String, String>
+pub async fn mcp_post<S>(stream: S, bearer: &str, body: &[u8]) -> Result<String, PostError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -117,14 +118,14 @@ where
     let response = sender
         .send_request(request)
         .await
-        .map_err(|e| format!("send: {e}"))?;
+        .map_err(|e| PostError::maybe_sent(format!("send: {e}")))?;
     let bytes = response
         .into_body()
         .collect()
         .await
-        .map_err(|e| format!("body: {e}"))?
+        .map_err(|e| PostError::maybe_sent(format!("body: {e}")))?
         .to_bytes();
-    String::from_utf8(bytes.to_vec()).map_err(|e| format!("utf8: {e}"))
+    String::from_utf8(bytes.to_vec()).map_err(|e| PostError::maybe_sent(format!("utf8: {e}")))
 }
 
 pub async fn mcp_post_pinned<S>(
@@ -133,7 +134,7 @@ pub async fn mcp_post_pinned<S>(
     pin: &str,
     bearer: &str,
     body: &[u8],
-) -> Result<String, String>
+) -> Result<String, PostError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
