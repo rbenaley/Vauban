@@ -565,6 +565,34 @@ async fn attack_a_throttle_loop_reaches_the_worm_coalesced() {
     );
 }
 
+/// Attack: an agent repeats a method Vauban does not relay, or any request
+/// before `initialize`. Ten a minute are written one by one, in the WORM
+/// log and the visit's JSONL; the rest are counted in one line.
+#[tokio::test]
+async fn attack_a_loop_of_unknown_methods_or_early_requests_is_coalesced() {
+    for (method, reason) in [
+        ("resources/list", "method_not_found"),
+        ("tools/list", "initialize_required"),
+    ] {
+        let mut e = E2e::start_with(Mode::default(), |s| s.clientinfo_pin = true).await;
+        e.state.audit.clock().freeze(1_000_000.0);
+        let mut rx = worm_tap(&mut e);
+        const N: usize = 150;
+        for i in 0..N {
+            let (_, out) = e.rpc(method, json!({})).await;
+            assert_eq!(out["error"]["message"], reason, "{i}: {out}");
+        }
+        let refused = |v: &Value| v["reason"] == reason;
+        assert_eq!(e.jsonl().iter().filter(|v| refused(v)).count(), 10);
+        let sent = worm_events(&mut rx);
+        assert_eq!(sent.iter().filter(|(_, d)| refused(d)).count(), 10);
+        let (_, d) = coalesced_at_end(&e, &mut rx).await;
+        assert_eq!(d["event"], "mcp_refusals_coalesced", "{d}");
+        assert_eq!(d["suppressed"], N - 10, "{d}");
+        assert!(e.up.received().is_empty());
+    }
+}
+
 /// The visit's coalesced JSONL line, once its end is written; `ts`
 /// checked then removed.
 async fn jsonl_coalesced_at_end(e: &E2e) -> Value {

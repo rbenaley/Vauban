@@ -735,6 +735,16 @@ recording; the rest are counted in one line of each.
 3. Open a visit and call a tool that is not granted twenty times. Pass:
    the WORM log holds all twenty `McpToolCallDenied` lines (a rule's
    refusal is never coalesced).
+4. Open a visit and send `resources/list` thirty times within a minute,
+   then end it. Pass: each gets `method_not_found`; the visit JSONL has
+   ten `unknown_method` lines and one `mcp_refusals_coalesced` line with
+   `suppressed` `20`.
+
+## W1 -- refusing one call leaves the mission alone
+
+1. On a **Require plan** tool, send two calls with two different plans.
+   Approve the first, deny the second. Send the first call again. Pass:
+   it runs; no `pdp_unavailable`.
 
 ## W2 -- an agent probing refusals is ended
 

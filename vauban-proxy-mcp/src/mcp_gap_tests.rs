@@ -1037,3 +1037,270 @@ async fn the_web_loop_survives_a_closed_channel_and_stops_at_shutdown() {
         .expect("the loop stops")
         .unwrap();
 }
+
+// ---- 13.5 / 13.4: how a mission and a recording end --------------------
+
+/// An access stub that keeps a mission until it is asked to clear it, as
+/// vauban-access does: once cleared, every step is `no_mandate`. The flag
+/// says whether it was cleared.
+fn access_with_a_mission() -> (Arc<AccessGuard>, Arc<std::sync::atomic::AtomicBool>) {
+    use shared::messages::{AccessRequest, AccessResponse};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cleared = Arc::new(AtomicBool::new(false));
+    let seen = cleared.clone();
+    let guard = crate::mcp_fix_e2e_tests::scripted_access_guard(move |req| match req {
+        AccessRequest::ClearMcpMandate { .. } => {
+            seen.store(true, Ordering::SeqCst);
+            AccessResponse::McpMandateAck
+        }
+        AccessRequest::CheckStepAuthorized { .. } if seen.load(Ordering::SeqCst) => {
+            AccessResponse::McpCheckStepDenied {
+                reason: "no_mandate".into(),
+            }
+        }
+        AccessRequest::CheckStepAuthorized { tool, .. } if tool != "echo" => {
+            AccessResponse::McpCheckStepDenied {
+                reason: "step_not_in_contract".into(),
+            }
+        }
+        AccessRequest::CheckStepAuthorized { .. } => AccessResponse::McpCheckStepAllowed {
+            step_id: "s1".into(),
+            call_digest: Default::default(),
+        },
+        _ => AccessResponse::McpMandateAck,
+    });
+    (guard, cleared)
+}
+
+fn sealed_call(msg: &str) -> Value {
+    let mut mission = echo_mission("A mission of its own.");
+    mission["contract"]["steps"][0]["arguments"] = json!({ "msg": msg });
+    json!({ "msg": msg, "vauban": mission })
+}
+
+/// Refusing another waiting call leaves the mission in progress alone,
+/// in access too: its next step still runs.
+#[tokio::test]
+async fn attack_refusing_another_call_does_not_break_the_mission() {
+    use crate::mcp_fix_e2e_tests::{decide, first_hitl_call, pending_status};
+    let mut e = hitl_session(true).await;
+    let first = first_hitl_call(&mut e, sealed_call("one")).await;
+    let second = first_hitl_call(&mut e, sealed_call("two")).await;
+    let third = first_hitl_call(&mut e, sealed_call("three")).await;
+    let (guard, cleared) = access_with_a_mission();
+    e.state.access_guard = Some(guard);
+    decide(&e, &first, "approve", "admin-e2e").await;
+    // One refused by a human, one because a mission is in progress.
+    decide(&e, &second, "deny", "admin-e2e").await;
+    decide(&e, &third, "approve", "admin-e2e").await;
+    for refused in [&second, &third] {
+        assert_eq!(pending_status(&e, refused), Some(HitlStatus::Denied));
+    }
+    let (_, out) = e.call("echo", json!({"msg": "one"})).await;
+    assert!(out.get("result").is_some(), "{out}");
+    assert!(!cleared.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(e.up.tool_calls(), 1);
+    // The end of the visit still clears it.
+    e.state.terminate_session(&e.sid, "ops");
+    wait_until("access forgets the mission", || {
+        cleared.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+}
+
+/// A mission past its end that access holds no more is `mission_expired`,
+/// once: not an outage at every call until the visit's end.
+#[tokio::test]
+async fn an_expired_mission_never_reads_as_an_outage() {
+    use crate::mcp_fix_e2e_tests::{decide, first_hitl_call};
+    let mut e = hitl_session(true).await;
+    let first = first_hitl_call(&mut e, sealed_call("one")).await;
+    decide(&e, &first, "approve", "admin-e2e").await;
+    let (guard, cleared) = access_with_a_mission();
+    cleared.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.state.access_guard = Some(guard);
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .and_then(|s| s.mandate.as_mut())
+        .unwrap()
+        .expires_at = 1.0;
+    let (_, out) = e.call("echo", json!({"msg": "one"})).await;
+    assert_eq!(out["error"]["message"], "mission_expired", "{out}");
+    assert!(live(&e).mandate.is_none());
+    let (_, out) = e.call("echo", sealed_call("two")).await;
+    assert_eq!(
+        out["error"]["code"],
+        rpc_codes::APPROVAL_REQUIRED,
+        "a new plan can be asked: {out}"
+    );
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// A call outside the mission ends the visit with its sanction even when
+/// the audit refuses its line: only the answer to the agent changes.
+#[tokio::test]
+async fn attack_a_drift_the_audit_refuses_still_ends_the_visit() {
+    use crate::mcp_fix_e2e_tests::{decide, first_hitl_call};
+    let mut e = hitl_session(true).await;
+    let first = first_hitl_call(&mut e, sealed_call("one")).await;
+    decide(&e, &first, "approve", "admin-e2e").await;
+    let sess = live(&e);
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    let (guard, _) = access_with_a_mission();
+    e.state.access_guard = Some(guard);
+    let gate = pdp_check_via_access(
+        &e.state,
+        &sess,
+        &json!(7),
+        "delete_task",
+        Some(&json!({"id": 1})),
+        &json!({"name": "delete_task", "arguments": {"id": 1}}),
+        true,
+        unix_now(),
+    )
+    .await;
+    let PdpGate::Stop(resp) = gate else {
+        panic!("a call outside the mission is refused");
+    };
+    let body = axum::body::to_bytes(resp.into_body(), 65_536)
+        .await
+        .unwrap();
+    let out: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+    assert!(is_terminated(&e), "the visit is cut all the same");
+    let mut drifts = Vec::new();
+    while let Ok(m) = e.web_rx.try_recv() {
+        if let Message::McpMandateDriftNotify { tool, reason, .. } = m {
+            drifts.push((tool, reason));
+        }
+    }
+    assert_eq!(
+        drifts,
+        [(
+            "delete_task".to_string(),
+            "step_not_in_contract".to_string()
+        )],
+        "web applies the sanction"
+    );
+}
+
+/// A terminate landing at any moment of the recording's creation refuses
+/// the open, leaves no visit, and the recording is ended and sealed with
+/// the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn battle_a_terminate_while_the_recording_opens_seals_it() {
+    // `cut_at`: how many of its files the supervisor opened before.
+    for cut_at in 0..2 {
+        let mut e = E2e::start(Mode::default()).await;
+        let dir = e.dir.join(format!("leased-{cut_at}"));
+        let (lease_tx, mut leases) = mpsc::channel::<mcp_recording::RecordingLeaseReq>(8);
+        let (tx, mut worm) = mpsc::channel(64);
+        e.state.audit = McpAudit::with_recording(
+            mcp_recording::McpRecording::with_storage_base_and_lease(dir.clone(), lease_tx),
+        )
+        .with_audit_tx(tx);
+        let sid = format!("s-cut-{cut_at}");
+        let (mut side, released) = send_held_open(&e, &sid).await;
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (state, web, files, id) = (e.state.clone(), side.web, dir.clone(), sid.clone());
+        let supervisor = tokio::spawn(async move {
+            let mut opened = 0;
+            while let Some(req) = leases.recv().await {
+                if opened == cut_at {
+                    web.send(&terminate(&id)).unwrap();
+                    wait_until("the terminate is applied", || {
+                        state
+                            .lock_inner()
+                            .sessions
+                            .get(&id)
+                            .is_some_and(|s| s.terminated)
+                    })
+                    .await;
+                }
+                opened += 1;
+                let path = files.join(&req.relative_path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(!req.read_only)
+                    .create(!req.read_only)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(|e| e.to_string());
+                let _ = req.reply.send(file);
+                if path.ends_with("meta.json") {
+                    break;
+                }
+            }
+            web
+        });
+        side.web = tokio::time::timeout(crate::test_support::WAIT_LIMIT, supervisor)
+            .await
+            .expect("the seal asks for its file")
+            .unwrap();
+        let Message::McpSessionOpened { success, error, .. } = side.reply_for(&sid).await else {
+            panic!("an open reply");
+        };
+        assert!(!success, "cut at {cut_at}");
+        assert_eq!(error.as_deref(), Some(OPEN_TERMINATED), "cut at {cut_at}");
+        assert!(!e.state.lock_inner().sessions.contains_key(&sid));
+        let seal = wait_for("the recording is sealed", || {
+            std::iter::from_fn(|| worm.try_recv().ok()).find_map(|m| match m {
+                Message::AuditEvent {
+                    event_type: shared::messages::AuditEventType::McpRecordingFinalized,
+                    details,
+                    ..
+                } => serde_json::from_str::<Value>(&details).ok(),
+                _ => None,
+            })
+        })
+        .await;
+        assert_eq!(seal["reason"], "user_terminated", "{seal}");
+        assert_eq!(seal["session_id"], sid);
+        side.stop().await;
+    }
+}
+
+/// An open whose first audit line is refused gives no visit, and what was
+/// created of its recording is sealed as partial.
+#[tokio::test]
+async fn an_open_the_audit_refuses_leaves_a_sealed_recording() {
+    let mut e = E2e::start(Mode::default()).await;
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    let reply = crate::mcp_fix_e2e_tests::open_session_as(
+        &e.state,
+        &e.up,
+        Some(e.up.spki_pin.clone()),
+        "s-refused".into(),
+    )
+    .await;
+    let Message::McpSessionOpened { success, error, .. } = reply else {
+        panic!("an open reply");
+    };
+    assert!(!success);
+    assert_eq!(error.as_deref(), Some("recording_open_failed"));
+    fn metas(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = f.path();
+            if p.is_dir() {
+                metas(&p, out);
+            } else if p.ends_with("s-refused/meta.json") {
+                out.push(p);
+            }
+        }
+    }
+    let meta = wait_for("the recording is sealed", || {
+        let mut found = Vec::new();
+        metas(&e.dir, &mut found);
+        let raw = std::fs::read(found.first()?).ok()?;
+        serde_json::from_slice::<Value>(&raw).ok()
+    })
+    .await;
+    assert_eq!(meta["partial"], true, "{meta}");
+}

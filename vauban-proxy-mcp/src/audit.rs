@@ -193,8 +193,10 @@ const FINISHED_VISIT_KEEP_SECS: f64 = 600.0;
 /// flight, a server that changed or cannot be verified, a paused visit,
 /// a call whose rules changed while it waited, a request of a tunnel
 /// visit sent on the direct door, a request past the visit's share of
-/// the relay.
-pub(crate) const RETRYABLE_DENY_REASONS: [&str; 8] = [
+/// the relay. Also what a client that does not speak like Vauban sends
+/// again and again: a method Vauban does not relay, a request before
+/// `initialize`.
+pub(crate) const RETRYABLE_DENY_REASONS: [&str; 10] = [
     "pdp_unavailable",
     "step_inflight",
     "server_unverifiable",
@@ -203,6 +205,8 @@ pub(crate) const RETRYABLE_DENY_REASONS: [&str; 8] = [
     crate::relay_recheck::REFUSED_WHILE_WAITING,
     "tunnel_required",
     crate::relay_busy::RELAY_BUSY,
+    "method_not_found",
+    "initialize_required",
 ];
 
 /// A line an agent retrying in a loop repeats: a throttle, a paused
@@ -2476,6 +2480,8 @@ mod tests {
                 "refused_while_waiting",
                 "tunnel_required",
                 "relay_busy",
+                "method_not_found",
+                "initialize_required",
             ]
         );
         let main = include_str!("main.rs");
