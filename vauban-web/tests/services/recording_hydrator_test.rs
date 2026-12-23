@@ -339,6 +339,7 @@ async fn test_hydrator_integrity_bundle_constructible() {
         height: 24,
         segment_count: None,
         codec: None,
+        incomplete: false,
     };
 }
 
@@ -1120,4 +1121,49 @@ async fn test_hydrate_session_id_signature_compiles() {
     {
     }
     _assert(|h, id| Box::pin(async move { h.hydrate_session_id(id).await }));
+}
+
+/// Audit: an MCP recording whose own seal says it is not whole was kept
+/// like any other. The flag the page reads is set, never cleared, and a
+/// whole recording of any protocol leaves it as it was.
+#[tokio::test]
+async fn an_incomplete_mcp_seal_marks_its_visit() {
+    use vauban_web::schema::proxy_sessions::dsl;
+    use vauban_web::services::recording_hydrator::DieselHydratorDb;
+    use vauban_web_evidence::hydrator::HydratorDb;
+
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_simple_admin_user(&mut conn, &unique_name("hyd_lossy")).await;
+    let asset = create_simple_ssh_asset(&mut conn, &unique_name("hyd-lossy"), user).await;
+    let seal = |partial: bool| {
+        format!(
+            r#"{{"format":"mcp-jsonl-v1","blake3_hex":"{}","total_bytes":1,"total_events":1,"duration_ms":1,"partial":{partial}}}"#,
+            "a".repeat(64)
+        )
+    };
+    for (already, partial, kept) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
+        let id = create_recorded_session_with_type(&mut conn, user, asset, "mcp").await;
+        diesel::update(dsl::proxy_sessions.find(id))
+            .set(dsl::recording_lossy.eq(already))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let bundle = parse_meta(SessionType::Mcp, &seal(partial)).unwrap();
+        DieselHydratorDb::new(app.app_state.db_pool.clone())
+            .persist_bundle(id, &bundle)
+            .await
+            .unwrap();
+        let lossy: bool = dsl::proxy_sessions
+            .find(id)
+            .select(dsl::recording_lossy)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(lossy, kept, "{already} {partial}");
+    }
 }
