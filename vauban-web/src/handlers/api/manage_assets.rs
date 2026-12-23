@@ -560,6 +560,31 @@ pub async fn update_asset(
         &existing.connection_config,
     );
 
+    // The API has no field for the secret: the web form retypes it.
+    if crate::services::mcp_session::mcp_secret_would_follow(
+        &existing,
+        existing.asset_type,
+        &new_hostname,
+        new_port,
+        &existing.connection_config,
+        false,
+    ) {
+        handle_error!(
+            StatusCode::BAD_REQUEST,
+            crate::services::mcp_session::MCP_SECRET_NEEDS_RETYPING
+        );
+    }
+    let audit_details = if mcp_upstream_moved {
+        crate::services::mcp_session::mcp_upstream_change_details(
+            &existing,
+            &new_hostname,
+            new_port,
+            &existing.connection_config,
+        )
+    } else {
+        format!(r#"{{"asset":"{asset_uuid}","via":"api"}}"#)
+    };
+
     let strip = |s: &str| -> String {
         ammonia::Builder::new()
             .tags(std::collections::HashSet::new())
@@ -676,7 +701,7 @@ pub async fn update_asset(
         &state,
         crate::ipc::AuditEvent::new(
             shared::messages::AuditEventType::AssetUpdated,
-            format!(r#"{{"asset":"{}","via":"api"}}"#, asset_uuid),
+            audit_details,
         )
         .user(user.uuid.clone()),
     );
