@@ -1161,6 +1161,107 @@ async fn every_slot_taken_is_answered_relay_busy() {
     held.abort();
 }
 
+/// A POST whose body never comes.
+fn stalled(authorization: Option<&str>, xff: &str) -> Request<Body> {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", xff);
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization);
+    }
+    let never = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+    request.body(Body::from_stream(never)).unwrap()
+}
+
+/// Audit: requests without a ticket whose body never came held every relay
+/// slot for two minutes. They hold none: a real relay goes through, a
+/// request without a ticket is refused at once, one address receives a
+/// bounded number of bodies, and each is given up after ten seconds.
+#[tokio::test]
+async fn attack_bodies_that_never_come_hold_no_relay_slot() {
+    use vauban_web::handlers::mcp_relay::RELAY_MAX_READS_PER_IP;
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    state.config.security.trusted_proxies = vec!["127.0.0.1".into()];
+    state.config.mcp.relay_max_inflight = 2;
+    state.config.mcp.relay_rate_limit_per_minute = 10_000;
+    let leaf = attach_leaf(&mut state);
+    spawn_leaf(leaf);
+    let router = mcp_bare_router(&state).with_state(state);
+
+    let refused = router.clone().oneshot(stalled(None, "203.0.113.7")).await;
+    assert_eq!(refused.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    let started = std::time::Instant::now();
+    let held: Vec<_> = (0..RELAY_MAX_READS_PER_IP)
+        .map(|i| {
+            let request = stalled(Some(&format!("Bearer vbw_{i}")), "203.0.113.7");
+            tokio::spawn(router.clone().oneshot(request))
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let over = router
+        .clone()
+        .oneshot(stalled(Some("Bearer vbw_x"), "203.0.113.7"))
+        .await
+        .unwrap();
+    assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(over.into_body(), 4096).await.unwrap();
+    assert_eq!(std::str::from_utf8(&body).unwrap(), RELAY_BUSY_BODY);
+    let real = router
+        .clone()
+        .oneshot(post(b"{}", "Bearer vbw_real", None, Some("203.0.113.8")))
+        .await
+        .unwrap();
+    assert_eq!(real.status(), StatusCode::OK, "another client is served");
+    for request in held {
+        let answer = request.await.unwrap().unwrap();
+        assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+    assert!(started.elapsed() < Duration::from_secs(20));
+    // The places are given back: a new body is waited for again.
+    let again = router.oneshot(stalled(Some("Bearer vbw_x"), "203.0.113.7"));
+    let waited = tokio::time::timeout(Duration::from_millis(300), again).await;
+    assert!(
+        waited.is_err(),
+        "refused: {:?}",
+        waited.unwrap().unwrap().status()
+    );
+}
+
+/// Audit: an IPv6 client owns a whole /64. Its addresses share one rate
+/// limit, on the relay and on the tunnel; another network has its own.
+#[tokio::test]
+async fn attack_changing_ipv6_address_does_not_reset_the_rate_limit() {
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    state.config.security.trusted_proxies = vec!["127.0.0.1".into()];
+    state.config.mcp.relay_rate_limit_per_minute = 2;
+    let leaf = attach_leaf(&mut state);
+    spawn_leaf(leaf);
+    let router = mcp_bare_router(&state).with_state(state);
+    for tunnel in [false, true] {
+        let mut answers = Vec::new();
+        for ip in [
+            "2001:db8:1:2::1",
+            "2001:db8:1:2::2",
+            "2001:db8:1:2::3",
+            "2001:db8:1:3::1",
+        ] {
+            let request = if tunnel {
+                tunnel_get(Some(ip), false)
+            } else {
+                post(b"{}", "Bearer vbw_t", None, Some(ip))
+            };
+            let answer = router.clone().oneshot(request).await.unwrap();
+            answers.push(answer.status() == StatusCode::TOO_MANY_REQUESTS);
+        }
+        assert_eq!(answers, [false, false, true, false], "tunnel: {tunnel}");
+    }
+}
+
 /// The handler itself refuses a body over 1 MiB, even when a router in
 /// front of it lets one through.
 #[tokio::test]

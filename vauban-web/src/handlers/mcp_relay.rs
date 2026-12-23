@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use shared::ip_bucket::ip_bucket;
 use tokio::sync::Semaphore;
 use tower_http::timeout::TimeoutLayer;
 
@@ -81,13 +82,6 @@ pub async fn relay_mcp(
         return StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.into_response();
     }
     let client_ip = hop2_client_ip(&state, &headers, client_addr.0);
-    let limit = state.config.mcp.relay_rate_limit_per_minute;
-    let key = format!("mcp:{client_ip}");
-    match state.rate_limiter.check(&key, limit).await {
-        Ok(result) if !result.allowed => return StatusCode::TOO_MANY_REQUESTS.into_response(),
-        Ok(_) => {}
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
     let Some(proxy) = state.proxy_mcp.as_ref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -163,7 +157,7 @@ async fn mcp_tunnel_gate(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let limit = state.config.mcp.relay_rate_limit_per_minute;
-    let key = format!("mcp-tunnel:{client_ip}");
+    let key = format!("mcp-tunnel:{}", ip_bucket(&client_ip.to_string()));
     match state.rate_limiter.check(&key, limit).await {
         Ok(result) if !result.allowed => return StatusCode::TOO_MANY_REQUESTS.into_response(),
         Ok(_) => {}
@@ -287,6 +281,96 @@ impl Drop for BearerSlot {
     }
 }
 
+/// Longest wait for the whole body of a relay (408 past it).
+pub const RELAY_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Most bodies of one client address (an IPv6 /64) being received at once.
+pub const RELAY_MAX_READS_PER_IP: usize = 32;
+
+/// Bodies being received per client address; one is given back on drop.
+#[derive(Default)]
+pub struct BodyReads(Mutex<HashMap<String, usize>>);
+
+/// One body being received.
+pub struct BodyRead {
+    reads: Arc<BodyReads>,
+    ip: String,
+}
+
+impl BodyReads {
+    /// Room for one more body from `ip`; `None` past
+    /// [`RELAY_MAX_READS_PER_IP`].
+    pub fn take(self: &Arc<Self>, ip: String) -> Option<BodyRead> {
+        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let n = map.entry(ip.clone()).or_default();
+        if *n >= RELAY_MAX_READS_PER_IP {
+            return None;
+        }
+        *n += 1;
+        Some(BodyRead {
+            reads: Arc::clone(self),
+            ip,
+        })
+    }
+
+    /// Addresses with a body being received now.
+    pub fn addresses(&self) -> usize {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
+impl Drop for BodyRead {
+    fn drop(&mut self) {
+        let mut map = self.reads.0.lock().unwrap_or_else(|p| p.into_inner());
+        let n = map.entry(std::mem::take(&mut self.ip)).or_default();
+        *n = n.saturating_sub(1);
+        map.retain(|_, n| *n > 0);
+    }
+}
+
+/// What a relay passes before it takes a slot every visit shares: the rate
+/// limit of its address, a ticket (checked by the leaf), and its whole
+/// body, received within [`RELAY_BODY_TIMEOUT`]. A client that never sends
+/// its body holds none of those slots.
+async fn relay_body_gate(
+    State(state): State<crate::AppState>,
+    reads: Arc<BodyReads>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // Only a POST is relayed: any other method is the router's 405.
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    let ip = hop2_client_ip(&state, request.headers(), peer_addr(&request));
+    let ip = ip_bucket(&ip.to_string());
+    let limit = state.config.mcp.relay_rate_limit_per_minute;
+    match state.rate_limiter.check(&format!("mcp:{ip}"), limit).await {
+        Ok(result) if !result.allowed => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+        Ok(_) => {}
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+    if forwarded_headers_too_large(request.headers()) {
+        return StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.into_response();
+    }
+    if !request.headers().contains_key(header::AUTHORIZATION) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(reading) = reads.take(ip) else {
+        return relay_busy(RELAY_BUSY_SENTENCE);
+    };
+    let (parts, body) = request.into_parts();
+    let received =
+        tokio::time::timeout(RELAY_BODY_TIMEOUT, axum::body::to_bytes(body, MAX_BODY)).await;
+    drop(reading);
+    match received {
+        Ok(Ok(bytes)) => next.run(Request::from_parts(parts, bytes.into())).await,
+        // Over the cap, or the connection broke while it was sent.
+        Ok(Err(_)) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+
 /// `relay_max_inflight` relays at once, and
 /// [`RELAY_MAX_INFLIGHT_PER_BEARER`] per bearer. One more is answered
 /// 503 [`RELAY_BUSY`] at once, it does not queue.
@@ -315,6 +399,7 @@ async fn relay_inflight_gate(
 pub fn mcp_bare_router(state: &crate::AppState) -> Router<crate::AppState> {
     let permits = Arc::new(Semaphore::new(state.config.mcp.relay_max_inflight as usize));
     let bearers = Arc::new(BearerSlots::default());
+    let reads = Arc::new(BodyReads::default());
     let mcp_http = Router::new()
         .route("/mcp", post(relay_mcp))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
@@ -325,6 +410,12 @@ pub fn mcp_bare_router(state: &crate::AppState) -> Router<crate::AppState> {
         .layer(axum::middleware::from_fn(
             move |request: Request, next: Next| {
                 relay_inflight_gate(Arc::clone(&permits), Arc::clone(&bearers), request, next)
+            },
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            move |state: State<crate::AppState>, request: Request, next: Next| {
+                relay_body_gate(state, Arc::clone(&reads), request, next)
             },
         ));
     let mcp_ws = Router::new()
