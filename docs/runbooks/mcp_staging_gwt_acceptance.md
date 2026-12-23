@@ -992,3 +992,24 @@ Before: approve every lab tool on the "local mcp ops" asset and grant
    "extras not approved" and an Approve; after Approve the agent's
    `tools/list` shows the title and annotations.
 
+
+## Z2 -- a failure stops the mission; the secret stays with its server
+
+Before: an MCP rule with **Require plan** on two lab tools, one of which
+can be made to fail, and an asset with a stored upstream secret.
+
+1. Send a plan of two steps with the edge `1` to `2`. Pass:
+   `/sessions/mcp` shows "any order" on step 1 and "after 1" on step 2.
+2. Send the same plan with the edge `1` to `9`. Pass: `-32602`, reason
+   `invalid_contract: order names an unknown step_id`; nobody is asked.
+3. Approve the plan of step 1, make the first tool fail, run it, then
+   call the second. Pass: the agent reads the server's error; the second
+   call gets `-32030` or `-32033` and never reaches the server; the visit
+   is still open.
+4. Start a slow call and stop the agent before the answer. Pass: the
+   recording has one result line for it, `outcome` `unknown`,
+   `reason_code` `request_dropped`.
+5. Edit the asset, change its port, leave the secret blank, save. Pass:
+   refused, the secret is asked again, the address did not change. Type
+   the secret and save. Pass: saved, and the audit line names both
+   addresses.
