@@ -1583,6 +1583,9 @@ async fn forwarded_bounds_and_their_records_are_frozen() {
         json!({"reason": "param_too_large", "key": "params.name",
                "message": "Vauban refused this request: `params.name` is over 512 bytes."})
     );
+    let (st, out) = e.rpc("ping", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(out, json!({"jsonrpc": "2.0", "id": 7, "result": {}}));
     let (st, out) = e.rpc("bogus/method", json!({})).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
