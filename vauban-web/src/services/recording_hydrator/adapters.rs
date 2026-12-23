@@ -165,6 +165,10 @@ impl HydratorDb for DieselHydratorDb {
             dsl::recording_segment_count.eq(bundle.segment_count),
             dsl::recording_codec.eq(bundle.codec.as_deref()),
             dsl::recording_finalized_at.eq(now),
+            // Only ever set: a loss already noted stays.
+            dsl::recording_lossy
+                .eq(dsl::recording_lossy
+                    .or(bundle.incomplete.into_sql::<diesel::sql_types::Bool>())),
         ))
         .execute(&mut conn)
         .await

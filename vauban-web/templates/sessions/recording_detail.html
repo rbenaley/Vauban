@@ -247,9 +247,11 @@
 
                 {% if recording.recording_lossy %}
                 <div class="mb-4 rounded-md border border-amber-300 bg-amber-50 dark:border-amber-700 dark:bg-amber-900/30 px-3 py-2 text-sm text-amber-900 dark:text-amber-100">
-                    Incomplete capture: a local recording write or FD lease failed
+                    {% if recording.session_type == "mcp" %}Incomplete recording: the visit was cut before its recording was
+                    closed, or some of its events could not be written. BLAKE3 covers
+                    only what was written.{% else %}Incomplete capture: a local recording write or FD lease failed
                     (disk full, I/O error, or broker refusal). BLAKE3 still covers
-                    the bytes that were successfully written.
+                    the bytes that were successfully written.{% endif %}
                 </div>
                 {% endif %}
 
@@ -267,12 +269,14 @@
                         </svg>
                         <span class="text-sm text-gray-900 dark:text-white">Append-only audit log entry</span>
                     </li>
+                    {% if recording.session_type != "mcp" || !recording.recording_lossy %}
                     <li class="flex items-start gap-2">
                         <svg class="h-5 w-5 flex-shrink-0 text-emerald-500 dark:text-emerald-400" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
                             <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/>
                         </svg>
                         <span class="text-sm text-gray-900 dark:text-white">Recording sealed at session end</span>
                     </li>
+                    {% endif %}
                 </ul>
                 <p class="mt-4 text-xs text-gray-500 dark:text-gray-400">
                     Hydrated at {{ intg.finalized_at_utc }}

@@ -79,6 +79,15 @@ struct McpJsonlMeta {
     /// vauban-proxy-mcp writes `total_events` in `meta.json`.
     #[serde(alias = "event_count")]
     total_events: u64,
+    /// The visit was not closed by its proxy: what came last may miss.
+    #[serde(default)]
+    partial: bool,
+    /// Events the recording did not take.
+    #[serde(default)]
+    refused_events: u64,
+    /// The replay was compared with the journal. Absent before it was
+    /// recorded: unknown, not false.
+    equivalence_verified: Option<bool>,
 }
 
 /// `meta.json` of a session journaled as JSON lines with a mandatory
@@ -115,6 +124,8 @@ pub struct IntegrityBundle {
     pub height: i16,
     pub segment_count: Option<i32>,
     pub codec: Option<String>,
+    /// The seal itself says the recording is not whole (MCP only).
+    pub incomplete: bool,
 }
 
 /// Outcome of a single tick (used by tests and metrics).
@@ -434,6 +445,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 height: meta.height as i16,
                 segment_count: None,
                 codec: None,
+                incomplete: false,
             })
         }
         SessionKind::Rdp => {
@@ -474,6 +486,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 height: last.height as i16,
                 segment_count: Some(segment_count),
                 codec: Some(first.codec_string.clone()),
+                incomplete: false,
             })
         }
         SessionKind::Iacs => {
@@ -498,6 +511,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 height: 0,
                 segment_count: Some(meta.channels.len() as i32),
                 codec: None,
+                incomplete: false,
             })
         }
         SessionKind::Mcp => {
@@ -520,6 +534,9 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 height: 0,
                 segment_count: None,
                 codec: None,
+                incomplete: meta.partial
+                    || meta.refused_events > 0
+                    || meta.equivalence_verified == Some(false),
             })
         }
         SessionKind::Sftp => {
@@ -543,6 +560,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 height: 0,
                 segment_count: None,
                 codec: None,
+                incomplete: false,
             })
         }
         SessionKind::Mysql | SessionKind::Postgres => {
@@ -571,6 +589,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 height: 0,
                 segment_count: None,
                 codec: None,
+                incomplete: false,
             })
         }
     }
@@ -734,6 +753,33 @@ mod tests {
         assert_eq!(bundle.size_bytes, 743);
         assert_eq!(bundle.duration_ms, 1006);
         assert_eq!(bundle.event_count, Some(4));
+    }
+
+    /// Audit: a recording cut short was shown with every check green.
+    #[test]
+    fn an_mcp_seal_that_is_not_whole_is_said() {
+        let seal = |extra: &str| {
+            format!(
+                r#"{{"blake3_hex":"{}","duration_ms":1,"total_bytes":1,"total_events":1{extra}}}"#,
+                "a".repeat(64)
+            )
+        };
+        for (extra, incomplete) in [
+            ("", false),
+            (
+                r#","partial":false,"refused_events":0,"equivalence_verified":true"#,
+                false,
+            ),
+            (r#","partial":true"#, true),
+            (r#","refused_events":1"#, true),
+            (r#","equivalence_verified":false"#, true),
+        ] {
+            let bundle = parse_meta(SessionKind::Mcp, &seal(extra)).unwrap();
+            assert_eq!(bundle.incomplete, incomplete, "{extra}");
+        }
+        // Only the MCP seal carries these fields: another is unchanged.
+        let sftp = seal(r#","partial":true,"format":"sftp-jsonl-v1""#);
+        assert!(!parse_meta(SessionKind::Sftp, &sftp).unwrap().incomplete);
     }
 
     #[test]
