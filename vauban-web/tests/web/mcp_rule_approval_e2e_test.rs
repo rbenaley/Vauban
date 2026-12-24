@@ -332,3 +332,152 @@ async fn battle_no_visit_opens_once_the_requirement_is_saved() {
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }
+
+/// What the rule grants: protocols, tools.
+async fn granted(app: &TestApp, rule: Uuid) -> (Vec<Option<String>>, Option<Vec<Option<String>>>) {
+    access_rules::table
+        .filter(access_rules::uuid.eq(rule))
+        .select((
+            access_rules::allowed_protocols,
+            access_rules::mcp_allowed_tools,
+        ))
+        .first(&mut app.get_conn().await)
+        .await
+        .unwrap()
+}
+
+/// GIVEN a database that fails while the approved tools are read, WHEN a
+/// rule is saved, THEN nothing is saved and the page says to try again: it
+/// read an empty catalogue, and saved the rule without its tools.
+#[tokio::test]
+#[serial]
+async fn attack_an_unreadable_catalogue_never_empties_a_rule() {
+    let app = TestApp::spawn().await;
+    let s = scene(app, "rule_db").await;
+    let before = granted(app, s.rule).await;
+    let edit = format!("/sessions/mcp/access/{}/edit", s.rule);
+    let count = || async {
+        access_rules::table
+            .count()
+            .get_result::<i64>(&mut app.get_conn().await)
+            .await
+            .unwrap()
+    };
+    let rules = count().await;
+    for path in [edit.as_str(), "/sessions/mcp/access"] {
+        let mut hold = crate::common::RowHold::lock_table(app, "asset_asset_groups").await;
+        let (r, ()) = tokio::join!(
+            save(app, &app.server, &s.admin, path, s.groups, true, true),
+            hold.cancel_waiter("SELECT"),
+        );
+        hold.commit().await;
+        assert!(
+            flash_of(&r)
+                .contains("The approved tools could not be read. Nothing was saved, try again."),
+            "{}",
+            flash_of(&r)
+        );
+    }
+    assert_eq!(granted(app, s.rule).await, before);
+    assert!(!required(app, s.rule).await);
+    assert_eq!(count().await, rules);
+
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Two rules never share their two groups: the edit form says so, as the
+/// create form does.
+#[tokio::test]
+#[serial]
+async fn a_rule_moved_onto_a_taken_pair_is_told_why() {
+    let app = TestApp::spawn().await;
+    let (one, two) = (scene(app, "pair_a").await, scene(app, "pair_b").await);
+    let edit = format!("/sessions/mcp/access/{}/edit", one.rule);
+    for path in [edit.as_str(), "/sessions/mcp/access"] {
+        let r = save(app, &app.server, &one.admin, path, two.groups, false, true).await;
+        assert!(
+            flash_of(&r)
+                .contains("A rule for this user group / asset group combination already exists"),
+            "{}",
+            flash_of(&r)
+        );
+    }
+
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The box counts for every protocol of the rule: the form names the
+/// others when there are any.
+#[tokio::test]
+#[serial]
+async fn the_form_of_a_mixed_rule_says_the_box_applies_to_all_of_it() {
+    let app = TestApp::spawn().await;
+    let s = scene(app, "rule_mixed").await;
+    let edit = format!("/sessions/mcp/access/{}/edit", s.rule);
+    let warned = "This rule also grants rdp, ssh: the box applies to those connections too.";
+    assert!(
+        !page(&app.server, &s.admin, &edit)
+            .await
+            .contains("This rule also grants")
+    );
+    let all: Vec<_> = ["mcp", "ssh", "rdp"].map(|p| Some(p.to_string())).into();
+    diesel::update(access_rules::table.filter(access_rules::uuid.eq(s.rule)))
+        .set(access_rules::allowed_protocols.eq(all))
+        .execute(&mut app.get_conn().await)
+        .await
+        .unwrap();
+    assert!(page(&app.server, &s.admin, &edit).await.contains(warned));
+
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The general rule form knows neither MCP nor its tools. Posted for a
+/// rule that grants MCP (a page opened before), it would strip both.
+#[tokio::test]
+#[serial]
+async fn attack_the_general_rule_form_never_strips_mcp() {
+    let app = TestApp::spawn().await;
+    let s = scene(app, "rule_strip").await;
+    let before = granted(app, s.rule).await;
+    let csrf = app.generate_csrf_token();
+    let (ug, ag) = (s.groups.0.to_string(), s.groups.1.to_string());
+    let send = || {
+        app.server
+            .post(&format!("/assets/access/{}/edit", s.rule))
+            .add_header(COOKIE, cookie(&s.admin, &csrf))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", "an older page"),
+                ("user_group_id", ug.as_str()),
+                ("asset_group_id", ag.as_str()),
+                ("allowed_ssh", "true"),
+                ("is_active", "true"),
+            ])
+    };
+    let r = send().await;
+    assert!(
+        flash_of(&r).contains("This rule grants MCP: nothing was saved, edit it here"),
+        "{}",
+        flash_of(&r)
+    );
+    assert_eq!(
+        r.headers()[LOCATION],
+        format!("/sessions/mcp/access/{}/edit", s.rule).as_str()
+    );
+    assert_eq!(granted(app, s.rule).await, before);
+
+    // A rule without MCP is saved as before.
+    diesel::update(access_rules::table.filter(access_rules::uuid.eq(s.rule)))
+        .set(access_rules::allowed_protocols.eq(vec![Some("ssh".to_string())]))
+        .execute(&mut app.get_conn().await)
+        .await
+        .unwrap();
+    let r = send().await;
+    assert!(flash_of(&r).contains("updated"), "{}", flash_of(&r));
+
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}

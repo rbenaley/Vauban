@@ -595,7 +595,8 @@ async fn gwt_every_grant_change_reaches_live_visits_without_waiting() {
         )
     };
 
-    // Web: a new rule for the same groups, then editing the agent's rule.
+    // Web: a new rule on the same assets, then editing it. (This form
+    // refuses a rule that grants MCP: `mcp_rule_approval_e2e_test.rs`.)
     let g = granted_visit(app, owner).await;
     let _ = received(&b.mcp).await;
     let (users_group, ag_id) = {
@@ -623,23 +624,23 @@ async fn gwt_every_grant_change_reaches_live_visits_without_waiting() {
 
     let g = granted_visit(app, owner).await;
     let _ = received(&b.mcp).await;
-    let (rule_ug, rule_ag): (i32, i32) = {
+    let new_rule: Uuid = {
         use vauban_web::schema::access_rules;
         let mut conn = app.get_conn().await;
         access_rules::table
-            .filter(access_rules::uuid.eq(g.rule))
-            .select((access_rules::user_group_id, access_rules::asset_group_id))
+            .filter(access_rules::user_group_id.eq(users_group))
+            .select(access_rules::uuid)
             .first(&mut conn)
             .await
             .unwrap()
     };
     let csrf = app.generate_csrf_token();
     b.server
-        .post(&format!("/assets/access/{}/edit", g.rule))
+        .post(&format!("/assets/access/{new_rule}/edit"))
         .add_header(COOKIE, b.cookie(&csrf))
         .form(&serde_json::json!({
             "csrf_token": csrf, "name": unique_name("cut-edited"),
-            "user_group_id": rule_ug, "asset_group_id": rule_ag,
+            "user_group_id": users_group, "asset_group_id": ag_id,
             "allowed_ssh": "true", "is_active": "true",
         }))
         .await;

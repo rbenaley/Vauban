@@ -785,13 +785,12 @@ async fn the_mcp_access_forms_say_when_vauban_access_fails() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// The catalogue cannot be read (web's database is unreachable): a new
-/// rule is still created, with no tool granted (fail closed: a tool whose
-/// approval cannot be read is never written), and the tool matrix shows
-/// no tool.
+/// The catalogue cannot be read (web's database is unreachable): no rule
+/// is created, the form says to try again, and the tool matrix shows no
+/// tool.
 #[tokio::test]
 #[serial]
-async fn a_rule_created_while_the_catalogue_cannot_be_read_grants_no_tool() {
+async fn no_rule_is_created_while_the_catalogue_cannot_be_read() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("ap_cat")).await;
@@ -814,14 +813,18 @@ async fn a_rule_created_while_the_catalogue_cannot_be_read_grants_no_tool() {
     )
     .await;
     assert_eq!(r.status_code().as_u16(), 303, "{}", r.text());
-    assert!(flash_of(&r).contains("created"), "{}", flash_of(&r));
-    let tools: Option<Vec<Option<String>>> = access_rules::table
+    assert!(
+        flash_of(&r).contains("Nothing was saved, try again."),
+        "{}",
+        flash_of(&r)
+    );
+    let rules: i64 = access_rules::table
         .filter(access_rules::name.eq(&name))
-        .select(access_rules::mcp_allowed_tools)
-        .first(&mut conn)
+        .count()
+        .get_result(&mut conn)
         .await
         .unwrap();
-    assert_eq!(tools, Some(vec![]), "no tool granted");
+    assert_eq!(rules, 0);
 
     let r = server
         .get(&format!("/sessions/mcp/access/matrix?asset_group_id={ag}"))

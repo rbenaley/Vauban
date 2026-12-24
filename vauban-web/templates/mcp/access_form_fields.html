@@ -85,6 +85,7 @@
                 </label>
                 <p id="require_approval_help" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
                     A visit opens only once another person has approved the user's access request. An agent that runs unattended waits until then.
+                    {% if !form.other_protocols.is_empty() %}<strong>This rule also grants {{ form.other_protocols }}: the box applies to those connections too.</strong>{% endif %}
                 </p>
             </div>
             <label class="flex items-center">

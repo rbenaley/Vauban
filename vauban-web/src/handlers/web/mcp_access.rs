@@ -197,20 +197,33 @@ fn with_unposted_modes(
     out
 }
 
+/// The tools a rule on this asset group may name. A catalogue that cannot
+/// be read is an error, not an empty one: the rule would be saved without
+/// its tools, and its visits cut.
 async fn approved_names_for_group(
     state: &AppState,
     asset_group_id: i32,
-) -> std::collections::HashSet<String> {
-    let mut conn = match state.db_pool.get().await {
-        Ok(c) => c,
-        Err(_) => return std::collections::HashSet::new(),
+) -> Result<std::collections::HashSet<String>, String> {
+    let read = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        load_mcp_tools_for_asset_group(&mut conn, asset_group_id)
+            .await
+            .map_err(|e| e.to_string())
     };
-    load_mcp_tools_for_asset_group(&mut conn, asset_group_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| t.name)
-        .collect()
+    let tools = read.await.map_err(|error| {
+        tracing::error!(error, "approved MCP tools unreadable, rule not saved");
+        "The approved tools could not be read. Nothing was saved, try again.".to_string()
+    })?;
+    Ok(tools.into_iter().map(|t| t.name).collect())
+}
+
+/// `Some` when the refusal is a rule already on these two groups.
+fn pair_taken(msg: &str) -> Option<&'static str> {
+    let msg = msg.to_lowercase();
+    ["unique", "duplicate", "already exists"]
+        .iter()
+        .any(|word| msg.contains(word))
+        .then_some("A rule for this user group / asset group combination already exists")
 }
 
 /// Derive the three SQL columns from one select per tool.
@@ -719,7 +732,10 @@ pub async fn create_mcp_access_rule_web(
         Ok(v) => v,
         Err(msg) => return flash_redirect(flash.error(msg), "/sessions/mcp/access/new"),
     };
-    let approved = approved_names_for_group(&state, form.asset_group_id).await;
+    let approved = match approved_names_for_group(&state, form.asset_group_id).await {
+        Ok(v) => v,
+        Err(msg) => return flash_redirect(flash.error(msg), "/sessions/mcp/access/new"),
+    };
     let (mcp_allowed_tools, mcp_hitl_tools, mcp_require_plan_tools) = {
         let (a, h, p) = columns_from_modes(&form.mcp_tool_modes);
         (
@@ -781,21 +797,10 @@ pub async fn create_mcp_access_rule_web(
         Err(AppError::Ipc(ref msg)) if is_tools_refusal(msg) => {
             flash_redirect(flash.error(msg.clone()), "/sessions/mcp/access/new")
         }
-        Err(AppError::Ipc(ref msg))
-            if msg.to_lowercase().contains("unique")
-                || msg.to_lowercase().contains("already exists") =>
-        {
-            flash_redirect(
-                flash.error("A rule for this user group / asset group combination already exists"),
-                "/sessions/mcp/access/new",
-            )
-        }
         Err(e) => {
             tracing::error!(error = %e, "MCP access create failed");
-            flash_redirect(
-                flash.error("Failed to create MCP access rule"),
-                "/sessions/mcp/access/new",
-            )
+            let said = pair_taken(&e.to_string()).unwrap_or("Failed to create MCP access rule");
+            flash_redirect(flash.error(said), "/sessions/mcp/access/new")
         }
     }
 }
@@ -968,6 +973,7 @@ pub async fn mcp_access_edit_form(
             priority: info.priority.to_string(),
             mcp_drift_iam: shared::mcp_drift_iam::normalize_mcp_drift_iam(&info.mcp_drift_iam),
             rule_uuid: uuid_str.clone(),
+            other_protocols: other_protocols_label(&info.allowed_protocols),
         },
         user_groups,
         asset_groups,
@@ -1020,7 +1026,10 @@ pub async fn update_mcp_access_rule_web(
         Ok(v) => v,
         Err(msg) => return flash_redirect(flash.error(msg), &edit_url),
     };
-    let approved = approved_names_for_group(&state, form.asset_group_id).await;
+    let approved = match approved_names_for_group(&state, form.asset_group_id).await {
+        Ok(v) => v,
+        Err(msg) => return flash_redirect(flash.error(msg), &edit_url),
+    };
     let (mcp_allowed_tools, mcp_hitl_tools, mcp_require_plan_tools) = {
         let modes = with_unposted_modes(
             &form.mcp_tool_modes,
@@ -1108,7 +1117,8 @@ pub async fn update_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access update failed");
-            flash_redirect(flash.error("Failed to update MCP access rule"), &edit_url)
+            let said = pair_taken(&e.to_string()).unwrap_or("Failed to update MCP access rule");
+            flash_redirect(flash.error(said), &edit_url)
         }
     }
 }

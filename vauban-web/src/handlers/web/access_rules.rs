@@ -955,6 +955,17 @@ pub async fn update_access_rule_web(
         return flash_redirect(flash.error("Invalid identifier"), "/assets/access");
     }
 
+    // This form knows neither MCP nor its tools: saved from here (a page
+    // opened before the rule had MCP), the rule would lose both.
+    if let Ok(existing) = state.access_client.get_access_rule(&uuid_str).await
+        && protocols_include_mcp(&existing.allowed_protocols)
+    {
+        return flash_redirect(
+            flash.error("This rule grants MCP: nothing was saved, edit it here"),
+            &mcp_access_edit_path(&uuid_str),
+        );
+    }
+
     if form.name.trim().is_empty() {
         return flash_redirect(
             flash.error("Rule name is required"),
