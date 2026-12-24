@@ -404,7 +404,11 @@ async fn e2e_the_client_reads_the_refusal_and_never_sees_an_expiry() {
 async fn attack_a_visit_refused_for_its_transport_is_not_left_open() {
     let (mut client, seen, dir) = opened("tunnel").await;
     let out = client.ask(3, "test/tunnel").await;
-    assert_eq!(out["error"]["message"], "tunnel_required", "{out}");
+    assert_eq!(
+        out["error"]["message"],
+        "tunnel_required: this server is only reached through the tunnel: start vauban-mcp with --transport tunnel.",
+        "{out}"
+    );
     let Client {
         mut shim, stdin, ..
     } = client;

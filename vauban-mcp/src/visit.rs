@@ -481,7 +481,11 @@ mod tests {
         let mut shim = Shim::default();
         for id in 1..3 {
             let out = say(&mut shim, &door, &req(id, "initialize")).await;
-            assert_eq!(out["error"]["message"], "tunnel_required", "{out}");
+            assert_eq!(
+                out["error"]["message"],
+                "tunnel_required: this server is only reached through the tunnel: start vauban-mcp with --transport tunnel.",
+                "{out}"
+            );
         }
         assert_eq!(door.opens(), 1, "one visit, not one per refusal");
         shim.close(&door).await;

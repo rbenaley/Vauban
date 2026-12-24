@@ -8,6 +8,7 @@
 //! trust-on-first-use store.
 
 pub mod cli;
+pub mod explain;
 pub mod hop;
 pub mod inner;
 pub mod pin;
@@ -98,6 +99,7 @@ pub fn stdout_frame(request: &serde_json::Value, response: &str) -> Option<Strin
             if v.is_object() && v["id"].is_null() {
                 v["id"] = id.clone();
             }
+            explain::explain(&mut v);
             Some(v.to_string())
         }
         Err(_) => refused("vauban_answer_not_json"),
