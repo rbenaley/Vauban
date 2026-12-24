@@ -108,16 +108,29 @@ def section_q() -> None:
     before = stats().get("total", 0)
     out = v.send({
         "jsonrpc": "2.0", "id": 104, "method": "tools/call",
-        "params": {"name": "list_tasks", "arguments": {}, "_meta": {"traceparent": "00-x"}},
+        "params": {"name": "list_tasks", "arguments": {}, "_meta": {
+            "claudecode/toolUseId": "toolu_x", "traceparent": "00-x"}},
+    })
+    calls = [s["body"] for s in seen() if (s.get("body") or {}).get("method") == "tools/call"]
+    sent = json.dumps(calls[-1]) if calls else ""
+    check(
+        "result" in out and calls and "claudecode" not in sent and "traceparent" not in sent,
+        "Q.4: a client's own _meta keys are answered and left out of the server's body",
+        json.dumps(out)[:200] + " / " + sent[:200],
+    )
+    before = stats().get("total", 0)
+    out = v.send({
+        "jsonrpc": "2.0", "id": 105, "method": "tools/call",
+        "params": {"name": "list_tasks", "arguments": {}, "_meta": {"progresstoken": 1}},
     })
     err = out.get("error") or {}
     data = err.get("data") or {}
     after = stats().get("total", 0)
     check(
         out["_http"] == 400 and err.get("code") == -32600
-        and data.get("reason") == "unknown_key" and data.get("key") == "_meta.traceparent"
+        and data.get("reason") == "unknown_key" and data.get("key") == "_meta.progresstoken"
         and after == before,
-        "Q.4: another _meta key gets HTTP 400, -32600 unknown_key, and reaches nothing",
+        "Q.4: progressToken in another spelling gets HTTP 400, -32600 unknown_key, and reaches nothing",
         json.dumps(out)[:240],
     )
     v.close()

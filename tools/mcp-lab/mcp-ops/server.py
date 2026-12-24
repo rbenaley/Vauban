@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import sys
 import threading
 from collections import defaultdict
@@ -287,8 +288,11 @@ LAB_MODE_DEFAULT: dict[str, Any] = {
     "list_tasks_hidden_for": "",  # take list_tasks out of tools/list for this X-Vauban-User-Name only (U)
     "empty_answer": False,  # answer tools/call with HTTP 200 and an empty body (V)
     "require_bearer": "",  # refuse (HTTP 401) any request without Authorization: Bearer <this> (Z)
+    "sessions": False,  # give an Mcp-Session-Id at initialize, forgotten at restart (V2)
 }
 LAB_MODE: dict[str, Any] = dict(LAB_MODE_DEFAULT)
+# The MCP sessions given since this process started.
+SESSIONS: set[str] = set()
 MARKUP_TOOL_NAME = "<div/x-data/x-init=alert(1)>"
 
 LAB_TOOLS = [
@@ -621,6 +625,14 @@ async def handle_mcp(request: web.Request) -> web.Response:
     if bearer_ok is False:
         return web.json_response(_err(req_id, -32001, "unauthorized"), status=401)
 
+    # MCP: 404 to a session this server does not know, whatever the mode, so
+    # a restart is seen; 400 to a request that names none when one is due.
+    session = request.headers.get("Mcp-Session-Id")
+    if session is not None and session not in SESSIONS:
+        return web.json_response(_err(req_id, -32001, "session_not_found"), status=404)
+    if session is None and LAB_MODE["sessions"] and method != "initialize":
+        return web.json_response(_err(req_id, -32600, "session_required"), status=400)
+
     if method == "initialize":
         client_version = (
             params.get("protocolVersion")
@@ -637,6 +649,10 @@ async def handle_mcp(request: web.Request) -> web.Response:
                 ),
                 status=400,
             )
+        headers = {}
+        if LAB_MODE["sessions"]:
+            headers["Mcp-Session-Id"] = secrets.token_hex(16)
+            SESSIONS.add(headers["Mcp-Session-Id"])
         return web.json_response(
             _ok(
                 req_id,
@@ -649,7 +665,8 @@ async def handle_mcp(request: web.Request) -> web.Response:
                     },
                     "instructions": LAB_MODE["instructions"],
                 },
-            )
+            ),
+            headers=headers,
         )
 
     if method == "notifications/initialized":
