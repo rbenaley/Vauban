@@ -4067,7 +4067,7 @@ async fn post_json_on_brokered_fd(
             state,
             std::slice::from_ref(sess),
             SERVER_SESSION_RENEWED,
-            &json!({}),
+            &json!({ "method": method }),
         );
     }
     // The server announced a tool list change in its answer, or restarted

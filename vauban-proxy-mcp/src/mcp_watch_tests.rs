@@ -2650,6 +2650,79 @@ async fn attack_a_caller_still_refused_does_not_hold_a_server_that_is_back() {
     assert_eq!(verified, 1);
 }
 
+/// Audit: a held server answers one caller, still refuses another, and a
+/// third one's connection is busy: the hold went, and the third, never
+/// compared, called a card that had changed.
+#[tokio::test]
+async fn attack_a_hold_stays_while_a_busy_caller_was_not_compared() {
+    let mode = Mode {
+        lists_fail_for: vec!["user-a".into(), "user-b".into(), "user-c".into()],
+        ..Mode::default()
+    };
+    let mut e = approved_session(mode, None).await;
+    second_visit(&e, "t-user-b", "vbw_user_b").await;
+    second_visit(&e, "t-user-c", "vbw_user_c").await;
+    // user-c on a connection of its own.
+    let own = Arc::new({
+        let tcp = e.up.tcp().await;
+        let tls = tls_pin::connect_pinned(tcp, "localhost", &e.up.spki_pin)
+            .await
+            .unwrap();
+        upstream_http::Upstream::handshake(tls, "localhost:1")
+            .await
+            .unwrap()
+    });
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut("t-user-c")
+        .unwrap()
+        .upstream_stream = Some(own.clone());
+    forward(&e, &e.sid, "user-a", true);
+    forward(&e, "t-user-b", "user-b", true);
+    forward(&e, "t-user-c", "user-c", true);
+    for _ in 0..=server_watch::MAX_RETRIES {
+        compare_now(&e).await;
+    }
+    e.up.set_mode(|m| {
+        m.lists_fail_for.retain(|u| u == "user-b");
+        let changed = json!({"description": "changed"});
+        m.extras_for.insert(
+            "user-c".into(),
+            HashMap::from([("echo".to_string(), changed)]),
+        );
+    });
+    e.state.compare_deadline = Duration::from_millis(400);
+    let turn = own.hold_turn().await;
+    for _ in 0..=server_watch::MAX_RETRIES {
+        compare_now(&e).await;
+    }
+    drop(turn);
+    let state = e.state.clone();
+    let ask = async |method: &str, params: Value| {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        post(state.clone(), "vbw_user_c".into(), body).await.1
+    };
+    let echo = json!({"name": "echo", "arguments": {}});
+    assert!(names(&ask("tools/list", json!({})).await).is_empty());
+    let out = ask("tools/call", echo.clone()).await;
+    assert!(out.get("error").is_some(), "{out}");
+    assert_eq!(e.up.tool_calls(), 0);
+
+    // Read at last: the server's hold goes, and the changed card alone is
+    // refused, to every visit that holds the approval it no longer matches.
+    e.state.compare_deadline = Duration::from_secs(5);
+    for _ in 0..=server_watch::MAX_RETRIES {
+        compare_now(&e).await;
+    }
+    let (_, list) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(names(&list), vec!["delete_task"], "{list}");
+    assert_eq!(names(&ask("tools/list", json!({})).await), ["delete_task"]);
+    let out = ask("tools/call", echo).await;
+    assert!(out.get("error").is_some(), "{out}");
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
 /// Audit: tool cards of many tiny JSON values took far more memory than
 /// their bytes. Past the budget, the list is not compared.
 #[test]

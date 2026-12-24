@@ -453,6 +453,8 @@ impl Upstream {
     /// forgotten it. A 404 to a request that carried a session id says that
     /// the server knows no such session: it ran nothing (MCP, "Session
     /// Management"), so the request is sent once more, after `still_live`.
+    /// A 404 that carries the result of this very request did run it: it is
+    /// the answer, and nothing is sent again.
     async fn in_session(
         &self,
         conn: &mut Connection,
@@ -475,10 +477,11 @@ impl Upstream {
             }
             let carried = !hello && self.session_id().is_some();
             let out = self.send(conn, bearer, identity, body).await;
-            let forgotten = matches!(
-                &out,
-                Ok((404, _)) | Err(UpstreamError::Http { status: 404 })
-            );
+            let forgotten = match &out {
+                Ok((404, answer)) => answer.get("result").is_none() || answer["id"] != body["id"],
+                Err(UpstreamError::Http { status: 404 }) => true,
+                _ => false,
+            };
             if hello
                 && let Ok((200..300, answer)) = &out
                 && let Some(r) = answer.get("result")
@@ -506,7 +509,10 @@ impl Upstream {
 
     /// Say the accepted `initialize` again. The request that needed it was
     /// not sent, whatever goes wrong here. A server that now answers in
-    /// another protocol version is not the one the agent agreed with.
+    /// another protocol version is not the one the agent agreed with. A
+    /// connection that died meanwhile says nothing of the server: `NotSent`,
+    /// so that the request goes on a new one instead of meeting this one for
+    /// ever.
     async fn renew(
         &self,
         conn: &mut Connection,
@@ -520,16 +526,23 @@ impl Upstream {
                 "the MCP server forgot this session and opened no other: {why}"
             ))
         };
+        let broken = |e: UpstreamError| {
+            if e.is_dead() {
+                UpstreamError::NotSent(e.to_string())
+            } else {
+                failed(e.to_string())
+            }
+        };
         match self.send(conn, bearer, identity, hello).await {
             Ok((200..300, a))
                 if a["result"].is_object() && a["result"]["protocolVersion"] == *version => {}
             Ok((status, _)) => return Err(failed(format!("HTTP {status}, `initialize` refused"))),
-            Err(e) => return Err(failed(e.to_string())),
+            Err(e) => return Err(broken(e)),
         }
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
         self.send(conn, bearer, identity, &note)
             .await
-            .map_err(|e| failed(e.to_string()))?;
+            .map_err(broken)?;
         let mut s = self.session();
         (s.lost, s.renewed) = (false, true);
         Ok(())

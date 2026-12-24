@@ -112,6 +112,17 @@ async fn e2e_a_restarted_server_gets_the_initialize_again() {
             .collect();
     assert_eq!(hellos[0], hellos[1]);
     assert_eq!(events(&e, "mcp_server_session_renewed"), 1);
+    // It names the request that was sent again.
+    let jsonl = e.jsonl();
+    let told = jsonl
+        .iter()
+        .find(|v| v["event"] == "mcp_server_session_renewed");
+    assert!(
+        told.unwrap()
+            .to_string()
+            .contains(r#""method":"tools/call""#),
+        "{told:?}"
+    );
     // Later requests go on in the new session.
     let (_, out) = e.call("echo", json!({"msg": "again"})).await;
     assert!(out.get("result").is_some(), "{out}");
@@ -428,5 +439,149 @@ async fn an_intent_the_audit_refuses_is_closed_as_not_sent() {
         assert_eq!(results.len(), 1, "{lines:?}");
         assert_eq!(results[0]["outcome"], "refused");
         assert_eq!(results[0]["reason_code"], "recording_sync_failed");
+    }
+}
+
+/// A server that restarts and closes its connection before it opens a new
+/// session: the dead connection is told as such, so that the next one is
+/// asked for. It was called unavailable, and the visit met it for ever.
+#[tokio::test]
+async fn attack_a_connection_that_dies_during_the_renewal_is_replaced() {
+    let gone = || http("404 Not Found", "one", Value::Null);
+    let closing = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    for (answers, refusals) in [
+        // The server still starts, then its idle connection is closed.
+        (vec![gone(), http("503 Busy", "one", Value::Null)], 1),
+        (vec![closing.to_string()], 0),
+        // It dies on the repeated `initialize`, or right after it.
+        (vec![gone()], 0),
+        (vec![gone(), ok("two", 1)], 0),
+    ] {
+        let mut script = vec![ok("one", 1)];
+        script.extend(answers.clone());
+        let up = scripted_until_closed(script).await;
+        up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+        let call = rpc(2, "tools/call");
+        for _ in 0..refusals {
+            let e = up.post(None, &call, LIMIT).await.unwrap_err();
+            assert!(!should_rebroker("tools/call", &e), "{e}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let e = up.post(None, &call, LIMIT).await.unwrap_err();
+        assert!(should_rebroker("tools/call", &e), "{answers:?}: {e:?}");
+        assert!(e.never_sent());
+    }
+}
+
+/// [`scripted`], whose server closes the connection after its answers.
+async fn scripted_until_closed(answers: Vec<String>) -> upstream_http::Upstream {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); // allow-post-sandbox: test fake upstream
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        for answer in answers {
+            let mut buf = vec![0u8; 8192];
+            let _ = s.read(&mut buf).await.unwrap();
+            s.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap(); // allow-post-sandbox: test fake upstream
+    upstream_http::Upstream::handshake(tcp, "h:1")
+        .await
+        .unwrap()
+}
+
+/// The same, whole: the agent's next call reaches the restarted server on
+/// a new connection, once, and nobody starts the client again.
+#[tokio::test]
+async fn e2e_a_visit_survives_a_restart_that_closes_its_connection() {
+    let e = E2e::start_with(
+        Mode {
+            session_id: Some("two".into()),
+            ..Mode::default()
+        },
+        |sess| {
+            sess.upstream_host = "localhost".into();
+            sess.session_token = b"token-of-the-visit".to_vec().into();
+        },
+    )
+    .await;
+    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let served = crate::mcp_fix_e2e_tests::wire_reconnecting_rebroker(&e.state, pending, &e.up);
+    // The connection of before the restart: it forgets, then dies.
+    let old = scripted_until_closed(vec![
+        ok("one", 7),
+        http("404 Not Found", "one", Value::Null),
+    ])
+    .await;
+    let mut first = hello();
+    first = json!({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": first});
+    old.post(None, &first, LIMIT).await.unwrap();
+    // As the fake answers `initialize`: the same server, back.
+    let (_, out) = e.rpc("initialize", hello()).await;
+    let live = e.state.lock_inner().sessions[&e.sid]
+        .upstream_stream
+        .clone()
+        .unwrap();
+    assert!(out.get("error").is_none(), "{out}");
+    let old = old
+        .with_session(live.mcp_session())
+        .with_session_id(Some("one".parse().unwrap()));
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .unwrap()
+        .upstream_stream = Some(Arc::new(old));
+    let (status, out) = e.call("echo", json!({"msg": "after"})).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(out.get("result").is_some(), "{out}");
+    assert_eq!(e.up.tool_calls(), 1);
+    assert!(served.load(Ordering::SeqCst) >= 1);
+    let told: Vec<_> = e
+        .jsonl()
+        .into_iter()
+        .filter(|v| v["event"] == "mcp_server_session_renewed")
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+}
+
+/// A server that answers a call under a 404: it ran. The call was sent
+/// again, and ran twice under one approval and one record.
+#[tokio::test]
+async fn attack_a_404_that_carries_the_answer_is_not_sent_again() {
+    let e = approved_classic_call(Mode {
+        session_id: Some("one".into()),
+        ..Mode::default()
+    })
+    .await;
+    e.rpc("initialize", hello()).await;
+    e.up.set_mode(|m| {
+        m.reply_status.insert("tools/call".into(), 404);
+        m.raw_replies.insert(
+            "tools/call".into(),
+            json!({"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": "done"}]}}),
+        );
+    });
+    e.call("echo", json!({"msg": "x"})).await;
+    assert_eq!((e.up.tool_calls(), approvals(&e)), (1, 0));
+    assert_eq!(events(&e, "mcp_server_session_renewed"), 0);
+
+    // An error, or the answer to another request, is not that call's answer.
+    for body in [
+        json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32600, "message": "no session"}}),
+        json!({"jsonrpc": "2.0", "id": 3, "result": {}}),
+    ] {
+        let (up, got) = scripted(vec![
+            ok("one", 1),
+            http("404 Not Found", "one", body),
+            ok("two", 1),
+            http("202 Accepted", "two", Value::Null),
+            ok("two", 2),
+        ])
+        .await;
+        up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+        let _ = up.post(None, &rpc(2, "tools/call"), LIMIT).await;
+        assert!(got.lock().unwrap().len() >= 2);
     }
 }
