@@ -26,6 +26,10 @@ pub const REOPEN_FAILED: &str = "vauban_reopen_failed";
 /// that a request does not leave in a visit about to end.
 pub const RENEW_BEFORE: Duration = Duration::from_secs(5);
 
+/// How long the client's stop may wait for the visit to end: a client
+/// kills the shim about two seconds after closing its stdin.
+pub const CLOSE_WITHIN: Duration = Duration::from_millis(1500);
+
 /// JSON-RPC codes of a request refused because its visit is gone.
 const VISIT_GONE: [i64; 2] = [-32003, -32004];
 
@@ -36,6 +40,8 @@ pub trait Door {
     /// One request in the visit `hop`. `Err` only for a request that did
     /// not run (`relay::relay`).
     fn post(&self, hop: &Hop1, request: &Value) -> impl Future<Output = Result<String, String>>;
+    /// End the visit `hop`.
+    fn close(&self, hop: &Hop1) -> impl Future<Output = Result<(), String>>;
     /// The wall clock: it counts the time a laptop sleeps.
     fn now(&self) -> SystemTime {
         SystemTime::now()
@@ -159,6 +165,22 @@ impl Shim {
         }
         crate::stdout_frame(request, &text)
     }
+
+    /// The client stops: its visit ends with it, instead of holding one of
+    /// the user's sessions until its time.
+    pub async fn close<D: Door>(&mut self, door: &D) {
+        let Some(visit) = self.visit.take() else {
+            return;
+        };
+        if self.cut || visit.ends.is_some_and(|ends| door.now() >= ends) {
+            return;
+        }
+        match tokio::time::timeout(CLOSE_WITHIN, door.close(&visit.hop)).await {
+            Ok(Ok(())) => tracing::info!("the client stopped, its visit is ended"),
+            Ok(Err(error)) => tracing::warn!(error, "the visit stays open until its time"),
+            Err(_) => tracing::warn!("no answer in time, the visit may stay open until its time"),
+        }
+    }
 }
 
 /// The visit of this answer no longer exists.
@@ -186,6 +208,9 @@ mod tests {
         cut: Cell<bool>,
         down: Cell<bool>,
         refuse_hello: Cell<bool>,
+        closed: RefCell<Vec<String>>,
+        /// `close` never answers.
+        hang: Cell<bool>,
         /// (visit, method) of each request the server ran.
         ran: RefCell<Vec<(usize, String)>>,
     }
@@ -200,6 +225,8 @@ mod tests {
             cut: Cell::new(false),
             down: Cell::new(false),
             refuse_hello: Cell::new(false),
+            closed: RefCell::default(),
+            hang: Cell::new(false),
             ran: RefCell::default(),
         }
     }
@@ -226,7 +253,20 @@ mod tests {
                 transport: "direct".into(),
                 tunnel_spki: None,
                 lasts: self.ttl.map(Duration::from_secs),
+                session_id: None,
             })
+        }
+
+        async fn close(&self, hop: &Hop1) -> Result<(), String> {
+            if self.hang.get() {
+                std::future::pending::<()>().await;
+            }
+            if self.down.get() {
+                return Err("network is unreachable".into());
+            }
+            let ticket = hop.bearer.expose_secret().to_string();
+            self.closed.borrow_mut().push(ticket);
+            Ok(())
         }
 
         async fn post(&self, hop: &Hop1, request: &Value) -> Result<String, String> {
@@ -240,11 +280,17 @@ mod tests {
                     .to_string()
             };
             let end = self.ttl.map(|t| self.opened.borrow()[n - 1] + t);
+            // The leaf refuses a visit that is gone before it reads the
+            // request: its answer names no `id`.
+            let gone = |code: i64, message: &str| {
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": code, "message": message}})
+                    .to_string()
+            };
             if self.cut.get() {
-                return Ok(error(-32004, "session_terminated"));
+                return Ok(gone(-32004, "session_terminated"));
             }
             if end.is_some_and(|end| self.now.get() > end) {
-                return Ok(error(-32003, "session_expired_or_unknown"));
+                return Ok(gone(-32003, "session_expired_or_unknown"));
             }
             if method == "initialize" {
                 if self.refuse_hello.get() {
@@ -344,8 +390,12 @@ mod tests {
             door.now.set(1_000 + at);
             let out = say(&mut shim, &door, &req(3, method)).await;
             assert_eq!(out["error"]["code"], -32004, "{out}");
+            assert_eq!(out["id"], 3, "tied to the request: {out}");
         }
         assert_eq!(door.opens(), 1);
+        // Already over: nothing to end.
+        shim.close(&door).await;
+        assert!(door.closed.borrow().is_empty());
         assert!(door.ran("tools/call").is_empty());
     }
 
@@ -398,6 +448,35 @@ mod tests {
             say(&mut shim, &door, &req(3, "tools/call")).await;
         }
         assert_eq!(door.ran("tools/call"), [1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_visit_ends_with_its_client() {
+        let door = fake(Some(60));
+        let mut shim = Shim::default();
+        shim.close(&door).await;
+        assert!(door.closed.borrow().is_empty(), "none was open");
+        hello(&mut shim, &door).await;
+        shim.close(&door).await;
+        shim.close(&door).await;
+        assert_eq!(*door.closed.borrow(), ["vbw_1"], "ended once");
+
+        // Expired: over by itself.
+        hello(&mut shim, &door).await;
+        door.now.set(door.now.get() + 60);
+        shim.close(&door).await;
+        assert_eq!(door.closed.borrow().len(), 1);
+
+        // A bastion out of reach, or silent, holds no client back.
+        for hang in [false, true] {
+            hello(&mut shim, &door).await;
+            door.down.set(!hang);
+            door.hang.set(hang);
+            let start = tokio::time::Instant::now();
+            shim.close(&door).await;
+            assert!(start.elapsed() <= CLOSE_WITHIN);
+            door.down.set(false);
+        }
     }
 
     proptest! {

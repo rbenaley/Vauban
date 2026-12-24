@@ -270,6 +270,7 @@ fn hop_to(url: &str) -> hop::Hop1 {
         transport: "direct".into(),
         tunnel_spki: None,
         lasts: None,
+        session_id: None,
     }
 }
 

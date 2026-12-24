@@ -8,6 +8,10 @@ use std::time::Duration;
 /// Longest reason of a refusal shown to the client, in characters.
 const MAX_REASON_CHARS: usize = 300;
 
+/// Longest wait for a visit to open. Vauban answers well before: it gives
+/// the MCP server and its own vault ten seconds each.
+const OPEN_WITHIN: Duration = Duration::from_secs(60);
+
 /// Why hop 1 gave no visit: what Vauban answered, or how the connection
 /// failed (no `status`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +77,8 @@ pub struct Hop1 {
     pub bearer: SecretString,
     pub transport: String,
     pub tunnel_spki: Option<String>,
+    /// The visit, to end it when the client stops.
+    pub session_id: Option<uuid::Uuid>,
     /// From the answer to the end of the visit; `None` when not known.
     pub lasts: Option<Duration>,
 }
@@ -107,7 +113,12 @@ pub fn parse_hop1(body: &str, expected_origin: &str) -> Result<Hop1, String> {
         .get("tunnel_spki")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let session_id = v
+        .get("session_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok());
     Ok(Hop1 {
+        session_id,
         url,
         bearer: SecretString::from(bearer),
         transport,
@@ -122,6 +133,29 @@ pub fn tunnel_ws_url(mcp_url: &str) -> Result<String, String> {
         .strip_prefix("https://")
         .ok_or_else(|| format!("hop 2 must be https://, got {mcp_url}"))?;
     Ok(format!("wss://{rest}/mcp/tunnel"))
+}
+
+/// End the visit `id`, opened with the same key.
+pub async fn close_session(
+    client: &reqwest::Client,
+    bastion: &str,
+    api_key: &SecretString,
+    id: uuid::Uuid,
+) -> Result<(), String> {
+    let base = bastion.trim_end_matches('/');
+    let response = client
+        .post(format!("{base}/api/v1/sessions/{id}/terminate"))
+        .header(
+            "authorization",
+            format!("Bearer {}", api_key.expose_secret()),
+        )
+        .send()
+        .await
+        .map_err(|e| crate::error_chain(&e))?;
+    match response.status() {
+        s if s.is_success() => Ok(()),
+        s => Err(format!("HTTP {s}")),
+    }
 }
 
 pub async fn open_session(
@@ -143,6 +177,7 @@ pub async fn open_session(
             "asset_id": asset,
             "justification": justification,
         }))
+        .timeout(OPEN_WITHIN)
         .send()
         .await
         .map_err(|e| format!("hop 1: {}", crate::error_chain(&e)))?;

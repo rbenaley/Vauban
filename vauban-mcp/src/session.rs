@@ -240,14 +240,16 @@ pub async fn post_tunnel(
     let pin = accept_pin(cli_origin, pin, hosts)?;
     let host = tofu::origin_host(cli_origin);
     let ws_url = hop::tunnel_ws_url(&hop.url)?;
-    let (ws, _) = connect_async_tls_with_config(
+    let connect = connect_async_tls_with_config(
         &ws_url,
         None,
         false,
         Some(Connector::Rustls(std::sync::Arc::clone(tls))),
-    )
-    .await
-    .map_err(|e| format!("tunnel websocket: {}", crate::error_chain(&e)))?;
+    );
+    let (ws, _) = tokio::time::timeout(crate::trust::CONNECT_WITHIN, connect)
+        .await
+        .map_err(|_| "tunnel websocket: no connection in time")?
+        .map_err(|e| format!("tunnel websocket: {}", crate::error_chain(&e)))?;
     mcp_post_pinned(
         WsIo::new(ws),
         host,
@@ -256,6 +258,24 @@ pub async fn post_tunnel(
         body.as_bytes(),
     )
     .await
+}
+
+/// Longest wait for an answer. Vauban ends a request it relays after two
+/// minutes at most: past that the network lost the answer (a laptop that
+/// slept, a changed Wi-Fi), and nothing else would ever say so.
+pub const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(150);
+
+/// `post`, given up after `within`: the request may have run.
+async fn answered_within(
+    within: std::time::Duration,
+    post: impl Future<Output = Result<String, PostError>>,
+) -> Result<String, PostError> {
+    tokio::time::timeout(within, post)
+        .await
+        .unwrap_or_else(|_| {
+            let text = format!("no answer within {} s", within.as_secs());
+            Err(PostError::maybe_sent(text))
+        })
 }
 
 /// The bastion of the command line, and how to reach it.
@@ -271,6 +291,8 @@ pub struct Bastion {
     /// `--transport direct`; else the tunnel.
     pub direct: bool,
     pub hosts: PathBuf,
+    /// [`ANSWER_WITHIN`].
+    pub answer_within: std::time::Duration,
 }
 
 impl crate::visit::Door for Bastion {
@@ -288,12 +310,23 @@ impl crate::visit::Door for Bastion {
     async fn post(&self, hop: &Hop1, request: &serde_json::Value) -> Result<String, String> {
         let raw = request.to_string();
         if self.direct {
-            relay::relay(request, false, || post_direct(&self.http, hop, &raw)).await
-        } else {
-            relay::relay(request, true, || {
-                post_tunnel(hop, &self.origin, &raw, &self.hosts, &self.tls)
+            relay::relay(request, false, || {
+                answered_within(self.answer_within, post_direct(&self.http, hop, &raw))
             })
             .await
+        } else {
+            relay::relay(request, true, || {
+                let post = post_tunnel(hop, &self.origin, &raw, &self.hosts, &self.tls);
+                answered_within(self.answer_within, post)
+            })
+            .await
+        }
+    }
+
+    async fn close(&self, hop: &Hop1) -> Result<(), String> {
+        match hop.session_id {
+            Some(id) => hop::close_session(&self.http, &self.url, &self.key, id).await,
+            None => Ok(()),
         }
     }
 }
@@ -466,6 +499,7 @@ mod tests {
         assert!(!path.exists(), "a refused origin must not create the store");
 
         let hop = Hop1 {
+            session_id: None,
             url: "https://evil.example/mcp".into(),
             bearer: secrecy::SecretString::from("vbw_x".to_string()),
             transport: "tunnel".into(),
