@@ -562,7 +562,7 @@ Before: Forward identity on for "local mcp ops"; two users A and B granted
 
 ## V -- an empty answer is not a result
 
-1. Set `{"empty_answer": true}` and call `list_tasks`. Pass: HTTP 502,
+1. Set `{"empty_answer": true}` and call `list_tasks`. Pass: HTTP 200,
    code `-32010`, `error.message` `upstream_protocol_error` (the detail
    is in `data.detail`); nothing is shown to the agent as a result; the
    JSONL `phase:"result"` line has `outcome` `upstream_error` and
@@ -859,7 +859,7 @@ asset's transport).
 
 1. On a visit of an asset in tunnel mode, start eight `slow_echo` calls
    at once and, while they run, a ninth request (`list_tasks`). Pass:
-   the ninth gets, within a second, HTTP 503, `-32029` `rate_limited`
+   the ninth gets, within a second, HTTP 200, `-32029` `rate_limited`
    under its own `id`, `data.reason` `relay_busy` and `data.message`
    "Too many requests of this session are in flight; retry once one of
    them has been answered."; the eight are answered; `/stats` shows
@@ -870,8 +870,9 @@ asset's transport).
 2. The same on an asset in direct mode, the ninth sent with the ticket
    spaced otherwise (two spaces after `Bearer`, or a tab after the
    ticket: the same visit). Pass:
-   vauban-web answers it before the proxy sees it: HTTP 503, the same
-   body with `id` `null`; `/stats` shows no new `list_tasks`.
+   the same answer under its own `id`; `/stats` shows no new
+   `list_tasks`. (Past sixteen at once vauban-web answers before the
+   proxy sees the request: HTTP 503, the same body with `id` `null`.)
 3. While a visit holds eight calls in flight, call `list_tasks` from a
    second visit (another agent). Pass: it is answered at once.
 4. On a visit of an asset in tunnel mode, send 101 `tools/call` with
@@ -971,7 +972,7 @@ lab's API key and CA, on the "local mcp ops" asset:
    speak (for example `2099-01-01`). The lab server has no switch for
    it, so this step is covered by tests
    (`attack_a_server_answering_another_protocol_version_ends_the_visit`).
-   Expected: HTTP 502, `-32010` `upstream_protocol_error`, `data.detail`
+   Expected: HTTP 200, `-32010` `upstream_protocol_error`, `data.detail`
    "upstream answered a protocol version Vauban does not speak", and the
    visit is ended (`upstream_protocol_version`).
 5. Set the lab mode `{"sessions": true}`, start a new Claude Code session
@@ -1083,3 +1084,25 @@ can be made to fail, and an asset with a stored upstream secret.
    refused, the secret is asked again, the address did not change. Type
    the secret and save. Pass: saved, and the audit line names both
    addresses.
+
+## AA -- real clients, real servers
+
+Any MCP server built on an official SDK, approved and granted, whose tools
+include one that asks the user (`elicitation`) and one whose answer is
+over the size Vauban reads.
+
+1. Connect with a client of the official Python SDK 1.x. Call the tool
+   with the oversize answer, then a normal one. Pass: the first fails with
+   `upstream_protocol_error`, the second is answered in the same session.
+2. Call the tool that asks the user. Pass: it fails within a second with
+   `upstream_asked_client`, and the next call is answered.
+3. Call a tool sixty times within a minute, three at once. Pass: all are
+   answered, and the proxy log shows no `supervisor TcpConnect retry`.
+4. Stop the server and call. Pass: `upstream_unavailable`, `data.detail`
+   says that the MCP server cannot be reached. Start it again and call
+   within a few seconds. Pass: answered, in the same visit.
+5. In Claude Code, call a tool with a missing argument, then one that is
+   not granted. Pass: the assistant reads which argument is missing and
+   that the session does not grant the tool, not a bare `invalid_params`.
+6. Let a visit expire and open its page. Pass: *Why it ended* says "Session
+   reached its end time" and its recording plays.
