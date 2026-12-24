@@ -55,12 +55,16 @@ pub struct McpAccessRuleForm {
     pub mcp_drift_iam: String,
     /// Edited rule (empty on create): the matrix reload keeps its modes.
     pub rule_uuid: String,
+    /// The other protocols the edited rule grants (`rdp, ssh`); empty for a
+    /// rule of MCP alone.
+    pub other_protocols: String,
 }
 
 impl Default for McpAccessRuleForm {
     fn default() -> Self {
         Self {
             rule_uuid: String::new(),
+            other_protocols: String::new(),
             name: String::new(),
             description: String::new(),
             user_group_id: String::new(),
