@@ -941,7 +941,9 @@ async fn a_resend_pass_whose_list_fails_resends_on_the_next_pass() {
         let state = state.clone();
         tokio::spawn(async move { resend_lost_terminates(&state).await })
     };
-    hold.cancel_waiter("SELECT").await;
+    // The resend's own list: the end above also has its recording looked up.
+    hold.cancel_waiter(r#"SELECT "proxy_sessions"."uuid""#)
+        .await;
     hold.commit().await;
     assert_eq!(pass.await.unwrap(), 0);
     assert!(resend_lost_terminates(&state).await >= 1);
