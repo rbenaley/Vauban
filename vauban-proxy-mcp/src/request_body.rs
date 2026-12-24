@@ -12,7 +12,9 @@
 //!   is refused;
 //! - `params._meta` lies outside every digest a human approves (HITL args,
 //!   Mission Seal call): only `progressToken` goes to the server, Vauban's
-//!   own `_meta.vauban` stays here, any other key is refused;
+//!   own `_meta.vauban` stays here, and any other key is left out. MCP
+//!   lets a client put its own keys there (Claude Code marks every call
+//!   with one): the request goes on, the key does not;
 //! - what the server receives beyond the checked fields is bounded and
 //!   recorded: the JSON-RPC `id` (a string of at most [`MAX_ID_BYTES`] or
 //!   an integer, required on the requests the server answers), the
@@ -57,7 +59,8 @@ const ID_REQUIRED: &[&str] = &["tools/call", "initialize", "ping"];
 const ROOT_KEYS: &[&str] = &["jsonrpc", "id", "method", "params"];
 
 /// The `_meta` keys the server may receive (wire, frozen).
-pub const FORWARDED_META_KEYS: &[&str] = &["progressToken"];
+pub const FORWARDED_META_KEYS: &[&str] = &[PROGRESS_TOKEN];
+const PROGRESS_TOKEN: &str = "progressToken";
 /// The `_meta` key Vauban reads itself and never forwards.
 const VAUBAN_META_KEY: &str = "vauban";
 
@@ -297,9 +300,11 @@ fn redacted_as(key: &str, value: &Value) -> Value {
     shared::json_redact::redact_sensitive_json(&serde_json::json!({ key: value }))[key].clone()
 }
 
-/// `params._meta`: an object holding `progressToken` (a string of at
-/// most [`MAX_ID_BYTES`] or an integer) and Vauban's own `vauban`,
-/// nothing else.
+/// `params._meta`: an object. Its `progressToken` is a string of at most
+/// [`MAX_ID_BYTES`] or an integer. Any other key is the client's own: it
+/// is never forwarded ([`upstream_request_body`]), so it is no reason to
+/// refuse, unless it is a key Vauban reads with another spelling, which
+/// would be lost without a word.
 fn check_meta(meta: &Value) -> Result<(), KeyRefusal> {
     let Value::Object(meta) = meta else {
         return Err(refusal(
@@ -308,12 +313,18 @@ fn check_meta(meta: &Value) -> Result<(), KeyRefusal> {
         ));
     };
     for (k, v) in meta {
-        let readable = match k.as_str() {
-            VAUBAN_META_KEY => true,
-            "progressToken" => bounded_token(v),
-            _ => false,
-        };
-        if !readable {
+        if let Some(known) = [VAUBAN_META_KEY, PROGRESS_TOKEN]
+            .into_iter()
+            .find(|known| k != known && fold_key(k) == fold_key(known))
+        {
+            return Err(refusal(
+                &format!("_meta.{k}"),
+                format!(
+                    "Vauban refused this request: `params._meta.{k}` must be spelled `{known}`."
+                ),
+            ));
+        }
+        if k == PROGRESS_TOKEN && !bounded_token(v) {
             return Err(refusal(
                 &format!("_meta.{k}"),
                 format!(
@@ -511,6 +522,8 @@ mod tests {
             json!({}),
             json!({"progressToken": "t"}),
             json!({"progressToken": 7, "vauban": {"pending_id": "p"}}),
+            json!({"traceparent": "x"}),
+            json!({"claudecode/toolUseId": "toolu_1", "progressToken": 2}),
         ] {
             assert!(
                 check_request_keys("tools/call", &with(ok.clone())).is_ok(),
@@ -518,7 +531,11 @@ mod tests {
             );
         }
         for (bad, key) in [
-            (json!({"traceparent": "x"}), "_meta.traceparent"),
+            (json!({"Vauban": {}}), "_meta.Vauban"),
+            (
+                json!({"progre\u{17f}sToken": 1}),
+                "_meta.progre\u{17f}sToken",
+            ),
             (json!({"progressToken": null}), "_meta.progressToken"),
             (json!({"progressToken": [1]}), "_meta.progressToken"),
             (json!("x"), "_meta"),
@@ -535,8 +552,10 @@ mod tests {
             &with(json!({"progressToken": 7, "vauban": {"pending_id": "p"}})),
         );
         assert_eq!(sent["params"]["_meta"], json!({"progressToken": 7}));
-        let sent = upstream_request_body("tools/call", &with(json!({"vauban": {}})));
-        assert!(sent["params"].get("_meta").is_none(), "{sent}");
+        for own in [json!({"vauban": {}}), json!({"traceparent": "x"})] {
+            let sent = upstream_request_body("tools/call", &with(own));
+            assert!(sent["params"].get("_meta").is_none(), "{sent}");
+        }
     }
 
     proptest::proptest! {
@@ -545,7 +564,9 @@ mod tests {
         #[test]
         fn prop_only_a_progress_token_reaches_the_server(
             keys in proptest::collection::vec(
-                proptest::sample::select(vec!["progressToken", "vauban", "trace", "x", "_meta"]),
+                proptest::sample::select(vec![
+                    "progressToken", "vauban", "trace", "x", "_meta", "VAUBAN",
+                ]),
                 0..4,
             ),
             token in proptest::prop_oneof![
@@ -567,9 +588,9 @@ mod tests {
                 });
                 proptest::prop_assert!(only_token);
             } else {
-                let unlisted = keys.iter().any(|k| *k != "vauban" && *k != "progressToken");
-                let bad_token = !bounded_token(&token);
-                proptest::prop_assert!(unlisted || bad_token);
+                let misspelled = keys.contains(&"VAUBAN");
+                let bad_token = keys.contains(&"progressToken") && !bounded_token(&token);
+                proptest::prop_assert!(misspelled || bad_token);
             }
         }
     }

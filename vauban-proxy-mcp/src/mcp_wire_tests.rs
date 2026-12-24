@@ -1010,8 +1010,8 @@ async fn not_approved_refusal_is_frozen() {
     );
 }
 
-/// What `_meta` may carry to the server, and the refusal of anything
-/// else. Frozen as literals.
+/// What `_meta` may carry to the server, and the refusal of a value or a
+/// spelling Vauban does not read. Frozen as literals.
 #[tokio::test]
 async fn forwarded_meta_and_its_refusal_are_frozen() {
     assert_eq!(request_body::FORWARDED_META_KEYS, ["progressToken"]);
@@ -1019,14 +1019,26 @@ async fn forwarded_meta_and_its_refusal_are_frozen() {
     let (st, out) = e
         .rpc(
             "tools/call",
-            json!({"name": "echo", "arguments": {}, "_meta": {"traceparent": "x"}}),
+            json!({"name": "echo", "arguments": {}, "_meta": {"progressToken": [1]}}),
         )
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(
         out["error"]["data"],
-        json!({"reason": "unknown_key", "key": "_meta.traceparent",
-               "message": "Vauban refused this request: `params._meta.traceparent` is not passed to the server (only `progressToken`, a string of at most 128 bytes or an integer)."})
+        json!({"reason": "unknown_key", "key": "_meta.progressToken",
+               "message": "Vauban refused this request: `params._meta.progressToken` is not passed to the server (only `progressToken`, a string of at most 128 bytes or an integer)."})
+    );
+    let (st, out) = e
+        .rpc(
+            "tools/call",
+            json!({"name": "echo", "arguments": {}, "_meta": {"Vauban": {}}}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        out["error"]["data"],
+        json!({"reason": "unknown_key", "key": "_meta.Vauban",
+               "message": "Vauban refused this request: `params._meta.Vauban` must be spelled `vauban`."})
     );
 }
 
