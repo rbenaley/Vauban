@@ -212,7 +212,10 @@ async fn drift_takes_over(state: &AppState, session: &ProxySession) -> Result<bo
         proxy_sessions::table
             .filter(proxy_sessions::id.eq(session.id))
             .filter(proxy_sessions::status.eq("terminated"))
-            .filter(proxy_sessions::termination_reason.eq("user_terminated"))
+            .filter(proxy_sessions::termination_reason.eq_any([
+                crate::services::access_decision::REASON_OWNER_ENDED,
+                "user_terminated",
+            ]))
             .filter(proxy_sessions::decision_by_id.eq(session.user_id))
             .filter(proxy_sessions::disconnected_at.gt(chrono::Utc::now() - DRIFT_AFTER_LEAVING)),
     )

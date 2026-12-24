@@ -15,6 +15,7 @@ use vauban_web::schema::access_rules;
 use crate::common::{TestApp, build_test_router, flash_of, test_db};
 use crate::fixtures::{TestUser, create_admin_user, create_test_user, unique_name};
 use crate::web::mcp_gaps_e2e_test::{MockProxy, cookie, grant, hop1, mcp_asset};
+use crate::web::mcp_handler_paths_e2e_test::{access_failing, bare, rules_rw};
 
 struct Scene {
     admin: TestUser,
@@ -444,8 +445,8 @@ async fn attack_the_general_rule_form_never_strips_mcp() {
     let before = granted(app, s.rule).await;
     let csrf = app.generate_csrf_token();
     let (ug, ag) = (s.groups.0.to_string(), s.groups.1.to_string());
-    let send = || {
-        app.server
+    let send = |server: &TestServer| {
+        server
             .post(&format!("/assets/access/{}/edit", s.rule))
             .add_header(COOKIE, cookie(&s.admin, &csrf))
             .form(&[
@@ -457,7 +458,7 @@ async fn attack_the_general_rule_form_never_strips_mcp() {
                 ("is_active", "true"),
             ])
     };
-    let r = send().await;
+    let r = send(&app.server).await;
     assert!(
         flash_of(&r).contains("This rule grants MCP: nothing was saved, edit it here"),
         "{}",
@@ -469,15 +470,41 @@ async fn attack_the_general_rule_form_never_strips_mcp() {
     );
     assert_eq!(granted(app, s.rule).await, before);
 
+    // A rule that cannot be read may grant MCP: nothing is saved either.
+    let mut state = app.app_state.clone();
+    state.access_client = access_failing(app, |r| {
+        matches!(r, shared::messages::AccessRequest::GetAccessRule { .. })
+    });
+    let blind = bare(state, &s.admin, rules_rw());
+    let r = send(&blind).await;
+    assert!(
+        flash_of(&r).contains("The rule could not be read: nothing was saved, try again"),
+        "{}",
+        flash_of(&r)
+    );
+    assert_eq!(granted(app, s.rule).await, before);
+
     // A rule without MCP is saved as before.
     diesel::update(access_rules::table.filter(access_rules::uuid.eq(s.rule)))
         .set(access_rules::allowed_protocols.eq(vec![Some("ssh".to_string())]))
         .execute(&mut app.get_conn().await)
         .await
         .unwrap();
-    let r = send().await;
+    let r = send(&app.server).await;
     assert!(flash_of(&r).contains("updated"), "{}", flash_of(&r));
 
+    // A rule deleted meanwhile is said so.
     let mut conn = app.get_conn().await;
+    diesel::delete(access_rules::table.filter(access_rules::uuid.eq(s.rule)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let r = send(&app.server).await;
+    assert!(
+        flash_of(&r).contains("Access rule not found"),
+        "{}",
+        flash_of(&r)
+    );
+
     test_db::cleanup(&mut conn).await;
 }

@@ -1169,7 +1169,12 @@ async fn attack_a_rule_out_of_its_dates_sanctions_nobody() {
 async fn attack_leaving_right_after_a_drift_does_not_escape_the_sanction() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
-    for (ago, by_owner, applies) in [(1, true, true), (3600, true, false), (1, false, false)] {
+    for (left_as, ago, by_owner, applies) in [
+        ("owner_ended", 1, true, true),
+        ("user_terminated", 1, true, true),
+        ("owner_ended", 3600, true, false),
+        ("user_terminated", 1, false, false),
+    ] {
         test_db::cleanup(&mut conn).await;
         let fx = seed_rule(&mut conn, app, "suspend_group").await;
         let mut state = enabled_mailer_state(app);
@@ -1183,7 +1188,7 @@ async fn attack_leaving_right_after_a_drift_does_not_escape_the_sanction() {
         vauban_web::services::session_termination::terminate_live_session(
             &state,
             &row,
-            "user_terminated",
+            left_as,
             by_owner.then_some(fx.subject.user.id),
         )
         .await
@@ -1207,11 +1212,7 @@ async fn attack_leaving_right_after_a_drift_does_not_escape_the_sanction() {
             member_of(&mut conn, fx.subject.user.id, fx.ug_id).await,
             !applies
         );
-        let reason = if applies {
-            "mandate_drift"
-        } else {
-            "user_terminated"
-        };
+        let reason = if applies { "mandate_drift" } else { left_as };
         assert_eq!(
             session_reason(&mut conn, visit).await,
             ("terminated".into(), Some(reason.into()))

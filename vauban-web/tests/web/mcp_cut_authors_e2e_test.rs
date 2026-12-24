@@ -688,3 +688,124 @@ async fn attack_terminating_an_ended_visit_again_rewrites_nothing() {
     );
     test_db::cleanup(&mut conn).await;
 }
+
+/// A user who stops their own client ends their visit: nobody decided
+/// anything against them. The page offers no Contest, the service refuses
+/// one, and an administrator's cut keeps both.
+#[tokio::test]
+#[serial]
+async fn a_visit_its_own_user_ends_is_not_a_decision_to_contest() {
+    use vauban_web::services::access_contestation as svc;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("oe_a")).await;
+    let owner = create_test_user(&mut conn, &app.auth_service, &unique_name("oe_u")).await;
+    for (who, reason, contestable) in [
+        (&owner, "owner_ended", false),
+        (&admin, "user_terminated", true),
+    ] {
+        let visit = live_visit(&mut conn, owner.user.id, admin.user.id).await;
+        // My Requests lists the visits that came with a reason.
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(visit)))
+            .set(proxy_sessions::justification.eq("quarterly close"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let r = app
+            .server
+            .post(&format!("/api/v1/sessions/{visit}/terminate"))
+            .add_header(header::AUTHORIZATION, app.api_key_header(&who.api_key))
+            .await;
+        assert_eq!(r.status_code().as_u16(), 200, "{}", r.text());
+        assert_eq!(reason_of(&mut conn, visit).await.as_deref(), Some(reason));
+        assert_eq!(cut_of(&mut conn, visit).await.1, Some(who.user.id));
+        let html = app
+            .server
+            .get("/sessions/my-requests")
+            .add_header(COOKIE, format!("access_token={}", owner.token))
+            .await
+            .text();
+        let (asset, decision): (String, Option<String>) = proxy_sessions::table
+            .inner_join(vauban_web::schema::assets::table)
+            .filter(proxy_sessions::uuid.eq(visit))
+            .select((
+                vauban_web::schema::assets::name,
+                proxy_sessions::decision_id,
+            ))
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert!(html.contains(&asset), "listed: {asset}");
+        // The trace keeps its decision id; the page shows none to contest.
+        let decision = decision.expect("a decision id on record");
+        assert_eq!(html.contains(&decision), contestable, "{reason}");
+        assert_eq!(
+            html.contains(&format!("contest-{visit}")),
+            contestable,
+            "{reason}"
+        );
+
+        let st = &app.app_state;
+        let row = svc::load_session_by_uuid(st, visit).await.unwrap();
+        let out = svc::open_contestation(st, &row, owner.user.id, "Please review this cut").await;
+        assert_eq!(out.is_ok(), contestable, "{reason}: {out:?}");
+        if let Err(e) = out {
+            assert!(e.to_string().contains(svc::ENDED_BY_ITS_USER), "{e}");
+        }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The client is killed as soon as it asked for the end of its visit: the
+/// caller hangs up while the row is being written. The visit ends all the
+/// same, with its decision and both its audit lines.
+#[tokio::test]
+#[serial]
+async fn attack_a_caller_that_hangs_up_does_not_stop_the_end_of_its_visit() {
+    use shared::messages::AuditEventType;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let owner = create_test_user(&mut conn, &app.auth_service, &unique_name("oe_kill")).await;
+    let visit = live_visit(&mut conn, owner.user.id, owner.user.id).await;
+    let id: i32 = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(visit))
+        .select(proxy_sessions::id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    let server = axum_test::TestServer::new(crate::common::build_test_router(state)).unwrap();
+    let mut hold = crate::common::RowHold::take(app, "proxy_sessions", id).await;
+    {
+        let ask = server
+            .post(&format!("/api/v1/sessions/{visit}/terminate"))
+            .add_header(header::AUTHORIZATION, app.api_key_header(&owner.api_key));
+        tokio::select! {
+            r = async { ask.await } => panic!("answered while the row is held: {}", r.text()),
+            () = hold.wait_for_waiter("UPDATE") => {}
+        }
+    }
+    hold.commit().await;
+    let seen = || {
+        let log = log.lock().unwrap();
+        [
+            AuditEventType::SessionTerminated,
+            AuditEventType::McpAccessDecision,
+        ]
+        .iter()
+        .all(|kind| log.iter().any(|line| line.0 == *kind))
+    };
+    for _ in 0..250 {
+        if seen() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(seen(), "the audit lines of the end");
+    assert_eq!(
+        cut_of(&mut conn, visit).await,
+        ("terminated".to_string(), Some(owner.user.id))
+    );
+    test_db::cleanup(&mut conn).await;
+}
