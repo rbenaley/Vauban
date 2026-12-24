@@ -763,7 +763,7 @@ fn decode(
 ) -> Result<(u16, Value), UpstreamError> {
     if is_sse {
         return pick_response(sse_messages(bytes), id)
-            .map(|v| (status, v))
+            .map(|v| (status, without_nulls(v)))
             .ok_or_else(|| {
                 UpstreamError::Protocol("SSE stream ended without a JSON-RPC response".into())
             });
@@ -794,7 +794,7 @@ fn decode(
                 "upstream answer is not the JSON-RPC response to this request".into(),
             ))
         }
-        Ok(v) => Ok((status, v)),
+        Ok(v) => Ok((status, without_nulls(v))),
         Err(_) if !(200..300).contains(&status) => Err(UpstreamError::Http { status }),
         Err(e) => Err(UpstreamError::Protocol(format!("upstream JSON body: {e}"))),
     }
@@ -811,16 +811,27 @@ pub(crate) fn decode_for_tests(
 }
 
 /// `m` is the JSON-RPC response object to the request `id`: an object with
-/// that `id` and a `result` or an `error`. Without an id, any value.
+/// that `id` and either a `result` object or an `error` object. With both,
+/// the agent and the recording could each believe another one; a result of
+/// `null` or of plain text is no MCP result. Without an id, any value.
 fn answers(m: &Value, id: Option<&Value>) -> bool {
     match id {
         Some(id) => {
             m.is_object()
                 && m.get("id") == Some(id)
-                && (m.get("result").is_some() || m.get("error").is_some())
+                && match (set(m, "result"), set(m, "error")) {
+                    (Some(only), None) | (None, Some(only)) => only.is_object(),
+                    _ => false,
+                }
         }
         None => true,
     }
+}
+
+/// `m[key]`; a key set to `null` counts as left out, as some servers write
+/// `"error": null` next to a result.
+fn set<'a>(m: &'a Value, key: &str) -> Option<&'a Value> {
+    m.get(key).filter(|v| !v.is_null())
 }
 
 /// Where the next unparsed SSE event starts in the body read so far.
@@ -896,6 +907,15 @@ fn announces_list_changed(buf: &[u8]) -> bool {
 
 /// The MCP notification a server sends when its tool list changed.
 pub const LIST_CHANGED: &str = "notifications/tools/list_changed";
+
+/// The answer without the `null` half some servers add, which strict
+/// clients refuse.
+fn without_nulls(mut answer: Value) -> Value {
+    if let Some(m) = answer.as_object_mut() {
+        m.retain(|k, v| !(v.is_null() && matches!(k.as_str(), "result" | "error")));
+    }
+    answer
+}
 
 fn pick_response(messages: Vec<Value>, id: Option<&Value>) -> Option<Value> {
     messages.into_iter().find(|m| answers(m, id))
@@ -978,7 +998,7 @@ mod tests {
         let id = json!(1);
         let answer = |unit: &str, bytes: usize| {
             let filler = unit.repeat(bytes / unit.len());
-            format!(r#"{{"jsonrpc":"2.0","id":1,"result":[{filler}0]}}"#)
+            format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"rows":[{filler}0]}}}}"#)
         };
         let whole = MAX_UPSTREAM_BODY_BYTES - 100;
         for unit in [r#"{"":0},"#, "{},", "[],"] {
@@ -1092,11 +1112,11 @@ mod tests {
     async fn chunked_json() {
         let up = upstream(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n\
-             10\r\n{\"jsonrpc\":\"2.0\"\r\n13\r\n,\"id\":1,\"result\":7}\r\n0\r\n\r\n",
+             10\r\n{\"jsonrpc\":\"2.0\"\r\n19\r\n,\"id\":1,\"result\":{\"n\":7}}\r\n0\r\n\r\n",
         )
         .await;
         let (_, v) = up.post(None, &rpc(1), DEFAULT_TIMEOUT).await.unwrap();
-        assert_eq!(v["result"], 7);
+        assert_eq!(v["result"]["n"], 7);
     }
 
     #[tokio::test]
@@ -1121,7 +1141,7 @@ mod tests {
     async fn chunked_trailers_are_skipped() {
         let up = upstream(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: X-T\r\n\r\n\
-             13\r\n{\"id\":1,\"result\":1}\r\n0\r\nX-T: 1\r\n\r\n",
+             14\r\n{\"id\":1,\"result\":{}}\r\n0\r\nX-T: 1\r\n\r\n",
         )
         .await;
         let (_, v) = up.post(None, &rpc(1), DEFAULT_TIMEOUT).await.unwrap();
@@ -1153,7 +1173,7 @@ mod tests {
     #[test]
     fn sse_parsing_rules() {
         let stream = b"event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"n\"}\r\n\r\n\
-                       data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":3,\"result\":1}\n\n\
+                       data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":3,\"result\":{\"n\":1}}\n\n\
                        data: not-json\n\ndata: {\"id\":4,\"result\":2}";
         let complete = SseCursor::default().advance(stream);
         assert_eq!(
@@ -1161,7 +1181,7 @@ mod tests {
             2,
             "the trailing event has no blank line yet"
         );
-        assert_eq!(complete[1]["result"], 1);
+        assert_eq!(complete[1]["result"]["n"], 1);
         assert_eq!(
             sse_messages(stream).len(),
             3,
@@ -1169,7 +1189,7 @@ mod tests {
         );
         let id3 = json!(3);
         assert_eq!(
-            pick_response(complete.clone(), Some(&id3)).unwrap()["result"],
+            pick_response(complete.clone(), Some(&id3)).unwrap()["result"]["n"],
             1
         );
         assert!(pick_response(complete.clone(), Some(&json!(9))).is_none());
@@ -1259,8 +1279,14 @@ mod tests {
             decode(200, true, b"data: nope\n\n", Some(&json!(1))).unwrap_err(),
             UpstreamError::Protocol(m) if m.contains("SSE")
         ));
-        let (s, v) = decode(200, true, b"data: {\"id\":1,\"result\":0}", Some(&json!(1))).unwrap();
-        assert_eq!((s, v["result"].as_i64()), (200, Some(0)));
+        let (s, v) = decode(
+            200,
+            true,
+            b"data: {\"id\":1,\"result\":{}}",
+            Some(&json!(1)),
+        )
+        .unwrap();
+        assert_eq!((s, &v["result"]), (200, &json!({})));
     }
 
     #[tokio::test]

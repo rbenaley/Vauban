@@ -468,8 +468,17 @@ mod tests {
                 .map(str::to_string)
         };
         // The variables a reason is passed through, each fed by
-        // [`dynamic_reasons`] or by a literal pair checked below.
-        let known_vars = ["reason", "&reason", "&refusal.message", "wire", "decision"];
+        // [`dynamic_reasons`] or by a literal pair checked below. The
+        // failure of a server goes with the decision `upstream_error`,
+        // never counted whatever the reason.
+        let known_vars = [
+            "reason",
+            "&reason",
+            "&refusal.message",
+            "wire",
+            "decision",
+            "e.reason_code()",
+        ];
         let mut seen = 0;
         for (f, d, r) in [
             (".record_tool_call(", Some(3), 4),

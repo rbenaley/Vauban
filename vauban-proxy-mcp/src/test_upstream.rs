@@ -90,6 +90,8 @@ pub struct Mode {
     pub lists_fail_for: Vec<String>,
     /// Sleep before answering `tools/list`.
     pub list_delay: Option<Duration>,
+    /// Say `Connection: close` and close after every answer.
+    pub close_each: bool,
 }
 
 impl Default for Mode {
@@ -116,6 +118,7 @@ impl Default for Mode {
             filler_bytes: 0,
             lists_fail_for: Vec::new(),
             list_delay: None,
+            close_each: false,
         }
     }
 }
@@ -459,6 +462,9 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
 
         let mut extra = Vec::new();
+        if mode.close_each {
+            extra.push(("Connection".to_string(), "close".to_string()));
+        }
         if let Some(sid) = &mode.session_id {
             if method == "initialize" {
                 extra.push(("Mcp-Session-Id".to_string(), sid.clone()));
@@ -592,6 +598,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         if write_response(&mut s, 200, mode.framing, &extra, Some(&resp))
             .await
             .is_err()
+            || mode.close_each
         {
             return;
         }

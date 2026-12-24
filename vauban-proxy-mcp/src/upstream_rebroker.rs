@@ -28,8 +28,10 @@ use tracing::{info, warn};
 
 use crate::fd_passing::{PendingConnections, claim_pending_wait, owned_fd_to_tcp_stream};
 
-/// Re-brokers one visit may ask for per minute.
-pub const REBROKERS_PER_MINUTE: usize = 5;
+/// Re-brokers one visit may ask for per minute: a server that closes its
+/// connection after every answer needs one per call. A dead server is
+/// slowed down by the wait after each failure.
+pub const REBROKERS_PER_MINUTE: usize = 50;
 /// Longest wait after failed re-brokers before the next one.
 pub const REBROKER_MAX_BACKOFF: Duration = Duration::from_secs(30);
 

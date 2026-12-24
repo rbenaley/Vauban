@@ -3570,6 +3570,20 @@ async fn handle_mcp(
                         error!(error = %w, "audit JSONL result sync failed after upstream error");
                     }
                 }
+                // The recording holds the intent of `initialize`: its failure
+                // goes next to it.
+                if method == "initialize"
+                    && let Err(w) = record_method_refusal(
+                        &state,
+                        &sess,
+                        &method,
+                        "upstream_error",
+                        e.reason_code(),
+                    )
+                    .await
+                {
+                    return jsonl_sync_failed(&state, &sess.session_id, req_id, w);
+                }
                 // Only a call that never left Vauban gives its step, or its
                 // approval, back.
                 if e.never_sent() {
@@ -3617,35 +3631,6 @@ async fn handle_mcp(
     };
 
     let mut out = payload;
-    // initialize is rebuilt: an answer that is neither a result object
-    // nor an error is refused, never relayed as is.
-    if method == "initialize"
-        && !out.get("result").is_some_and(Value::is_object)
-        && out.get("error").is_none()
-    {
-        warn!(session_id = %sess.session_id, method = %method, "upstream answer has no result object");
-        if let Err(e) = record_method_refusal(
-            &state,
-            &sess,
-            &method,
-            "upstream_error",
-            "upstream_protocol_error",
-        )
-        .await
-        {
-            return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
-        }
-        return (
-            ANSWERED,
-            Json(jsonrpc_err(
-                req_id,
-                rpc_codes::UPSTREAM_OR_RECORDING,
-                "upstream_protocol_error",
-                Some(json!({ "detail": "upstream answer has no result object" })),
-            )),
-        )
-            .into_response();
-    }
     if method == "initialize"
         && let Some(result) = out.get_mut("result")
     {

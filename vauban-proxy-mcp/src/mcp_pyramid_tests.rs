@@ -1522,10 +1522,21 @@ fn any_rpc_json() -> impl Strategy<Value = Value> {
             )
             .prop_map(|m| Value::Object(m.into_iter().collect())),
             // A response-shaped object, for this request or another.
-            (inner.clone(), any::<bool>(), inner).prop_map(|(id, failed, payload)| {
-                let key = if failed { "error" } else { "result" };
-                json!({"jsonrpc": "2.0", "id": id, key: payload})
-            }),
+            (
+                prop_oneof![2 => (0i64..3).prop_map(Value::from), 1 => inner.clone()],
+                any::<bool>(),
+                any::<bool>(),
+                inner
+            )
+                .prop_map(|(id, failed, whole, payload)| {
+                    let key = if failed { "error" } else { "result" };
+                    let payload = if whole {
+                        json!({"v": payload})
+                    } else {
+                        payload
+                    };
+                    json!({"jsonrpc": "2.0", "id": id, key: payload})
+                }),
         ]
     })
 }
@@ -1558,7 +1569,10 @@ proptest! {
         if let Ok((_, got)) = upstream_http::decode_for_tests(200, &body, Some(&id)) {
             prop_assert!(got.is_object(), "{got}");
             prop_assert_eq!(got.get("id"), Some(&id));
-            prop_assert!(got.get("result").is_some() || got.get("error").is_some());
+            // One outcome, never two, and always an object.
+            let outcomes: Vec<_> = ["result", "error"].iter().filter_map(|k| got.get(k)).collect();
+            prop_assert_eq!(outcomes.len(), 1);
+            prop_assert!(outcomes[0].is_object());
         }
     }
 

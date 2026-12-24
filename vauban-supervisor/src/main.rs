@@ -179,7 +179,12 @@ fn session_token_replay_cache() -> &'static Mutex<ReplayCache> {
 /// is multi-use (the proxy re-brokers on it): this second barrier caps
 /// how often one visit makes the supervisor connect, whatever the proxy
 /// asks, so a compromised or broken proxy-mcp cannot occupy the broker.
-const MCP_CONNECTS_PER_MINUTE: usize = 10;
+/// Sixty reach a server that closes its connection after every answer.
+const MCP_CONNECTS_PER_MINUTE: usize = 60;
+
+/// Of these, the ones that did not reach a server: each may hold the
+/// broker for [`MCP_CONNECT_TIMEOUT`].
+const MCP_FAILED_CONNECTS_PER_MINUTE: usize = 10;
 
 /// Connect deadline for an MCP upstream (other services keep 10 s).
 const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -187,28 +192,40 @@ const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// What a visit past its budget reads back.
 const MCP_CONNECT_BUDGET_REFUSAL: &str = "Too many upstream connects for this visit";
 
-/// Recent MCP connects per visit.
+/// Recent MCP connects per visit: when, and whether it reached the server.
 #[derive(Default)]
 struct McpConnectBudget {
-    recent: HashMap<String, std::collections::VecDeque<Instant>>,
+    recent: HashMap<String, std::collections::VecDeque<(Instant, bool)>>,
 }
 
 impl McpConnectBudget {
-    /// Count a connect for `session_id` at `now`; `false` past the cap.
+    /// Count a connect for `session_id` at `now`, as a failed one until
+    /// [`Self::reached`]; `false` past either cap.
     fn admit(&mut self, session_id: &str, now: Instant) -> bool {
         let window = Duration::from_secs(60);
         self.recent.retain(|_, q| {
-            while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            while q
+                .front()
+                .is_some_and(|(t, _)| now.duration_since(*t) >= window)
+            {
                 q.pop_front();
             }
             !q.is_empty()
         });
         let q = self.recent.entry(session_id.to_string()).or_default();
-        if q.len() >= MCP_CONNECTS_PER_MINUTE {
+        let failed = q.iter().filter(|(_, reached)| !reached).count();
+        if q.len() >= MCP_CONNECTS_PER_MINUTE || failed >= MCP_FAILED_CONNECTS_PER_MINUTE {
             return false;
         }
-        q.push_back(now);
+        q.push_back((now, false));
         true
+    }
+
+    /// The last connect counted for `session_id` reached its server.
+    fn reached(&mut self, session_id: &str) {
+        if let Some((_, reached)) = self.recent.get_mut(session_id).and_then(|q| q.back_mut()) {
+            *reached = true;
+        }
     }
 }
 
@@ -3917,6 +3934,12 @@ fn handle_tcp_connect_request(
         }
     };
 
+    if matches!(target_service, Service::ProxyMcp)
+        && let Ok(mut budget) = mcp_connect_budget().lock()
+    {
+        budget.reached(&session_id);
+    }
+
     let tcp_fd = tcp_stream.as_raw_fd();
     debug!(
         "TCP connection established to {} (fd={})",
@@ -6696,17 +6719,40 @@ mod tests {
     /// Present a session token to the real TCP broker, as vauban-web
     /// does, and return what the requester reads back.
     fn present_token(session_id: &str, target: Service, token: Vec<u8>) -> Vec<Message> {
+        present_token_at("192.0.2.1", 22, session_id, target, token)
+    }
+
+    fn present_token_at(
+        host: &str,
+        port: u16,
+        session_id: &str,
+        target: Service,
+        token: Vec<u8>,
+    ) -> Vec<Message> {
         let (web, web_channel) = broker_test_child("web");
         let mut children = HashMap::new();
+        let mut proxies = Vec::new();
         for proxy in ["proxy_ssh", "proxy_rdp", "proxy_mcp", "proxy_iacs"] {
-            children.insert(proxy.to_string(), broker_test_child(proxy).0);
+            let (child, channel) = broker_test_child(proxy);
+            children.insert(proxy.to_string(), child);
+            proxies.push(channel);
         }
+        // Only a test on loopback goes as far as a real connect.
+        let loopback = host == "127.0.0.1";
+        let passed = std::os::unix::net::UnixStream::pair().unwrap();
+        if loopback {
+            children.get_mut("proxy_mcp").unwrap().fd_passing_socket = Some(passed.0.into());
+        }
+        let mcp = crate::config::McpConfig {
+            allow_loopback_targets: loopback,
+            ..Default::default()
+        };
         handle_tcp_connect_request(
             TcpConnectPayload {
                 request_id: 21,
                 session_id: session_id.to_string(),
-                host: "192.0.2.1".to_string(),
-                port: 22,
+                host: host.to_string(),
+                port,
                 target_service: target,
                 session_token: token,
             },
@@ -6716,7 +6762,7 @@ mod tests {
             &crate::config::MailerConfig::default(),
             &crate::config::LdapConfig::default(),
             &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
-            &McpConnectGuards::from_config(&crate::config::McpConfig::default(), 443),
+            &McpConnectGuards::from_config(&mcp, 443),
         );
         let mut replies = Vec::new();
         while let Ok(reply) = web_channel.try_recv() {
@@ -6729,10 +6775,17 @@ mod tests {
     fn mcp_connects_per_visit_are_capped_per_minute() {
         let mut b = McpConnectBudget::default();
         let t0 = Instant::now();
-        for _ in 0..MCP_CONNECTS_PER_MINUTE {
+        for _ in 0..MCP_FAILED_CONNECTS_PER_MINUTE {
             assert!(b.admit("visit-a", t0));
         }
-        assert!(!b.admit("visit-a", t0), "the cap holds");
+        assert!(!b.admit("visit-a", t0), "ten that reached no server");
+        // A server that closes after every answer is reached each time.
+        for _ in 0..MCP_CONNECTS_PER_MINUTE {
+            assert!(b.admit("visit-c", t0));
+            b.reached("visit-c");
+        }
+        assert!(!b.admit("visit-c", t0), "the cap holds");
+        b.reached("unknown");
         assert!(b.admit("visit-b", t0), "another visit has its own budget");
         let later = t0 + Duration::from_secs(61);
         assert!(b.admit("visit-a", later), "the window slides");
@@ -6752,24 +6805,29 @@ mod tests {
         /// more than the cap for one visit.
         #[test]
         fn mcp_connect_budget_never_exceeds_the_cap_in_any_window(
-            gaps in proptest::collection::vec(0u64..20_000, 1..200),
+            gaps in proptest::collection::vec((0u64..5_000, proptest::bool::ANY), 1..300),
         ) {
             let mut b = McpConnectBudget::default();
             let t0 = Instant::now();
             let mut at = t0;
-            let mut admitted: Vec<Instant> = Vec::new();
-            for gap in gaps {
+            let mut admitted: Vec<(Instant, bool)> = Vec::new();
+            for (gap, reached) in gaps {
                 at += Duration::from_millis(gap);
                 if b.admit("v", at) {
-                    admitted.push(at);
+                    if reached {
+                        b.reached("v");
+                    }
+                    admitted.push((at, reached));
                 }
             }
-            for (i, start) in admitted.iter().enumerate() {
-                let within = admitted[i..]
+            for (i, (start, _)) in admitted.iter().enumerate() {
+                let within: Vec<_> = admitted[i..]
                     .iter()
-                    .take_while(|t| t.duration_since(*start) < Duration::from_secs(60))
-                    .count();
-                proptest::prop_assert!(within <= MCP_CONNECTS_PER_MINUTE);
+                    .take_while(|(t, _)| t.duration_since(*start) < Duration::from_secs(60))
+                    .collect();
+                proptest::prop_assert!(within.len() <= MCP_CONNECTS_PER_MINUTE);
+                let failed = within.iter().filter(|(_, reached)| !reached).count();
+                proptest::prop_assert!(failed <= MCP_FAILED_CONNECTS_PER_MINUTE);
             }
         }
     }
@@ -6797,12 +6855,13 @@ mod tests {
         }
         assert_eq!(
             admitted.load(std::sync::atomic::Ordering::SeqCst),
-            MCP_CONNECTS_PER_MINUTE
+            MCP_FAILED_CONNECTS_PER_MINUTE
         );
     }
 
     /// Through the real broker: an MCP visit's token is multi-use, but
-    /// its eleventh connect in a minute is refused before any DNS, and
+    /// its eleventh connect in a minute that reaches no server is refused
+    /// before any DNS, and
     /// another visit is untouched.
     #[test]
     fn attack_one_mcp_visit_cannot_storm_the_broker() {
@@ -6817,7 +6876,7 @@ mod tests {
         };
         let sid = unowned_session();
         let token = token_for(&sid, Service::ProxyMcp, "mcp");
-        for _ in 0..MCP_CONNECTS_PER_MINUTE {
+        for _ in 0..MCP_FAILED_CONNECTS_PER_MINUTE {
             let replies = present_token(&sid, Service::ProxyMcp, token.clone());
             assert!(!refused(&replies), "{replies:?}");
         }
@@ -6831,6 +6890,38 @@ mod tests {
             token_for(&other, Service::ProxyMcp, "mcp"),
         );
         assert!(!refused(&replies), "{replies:?}");
+    }
+
+    /// Through the real broker, on a server that answers: a visit gets the
+    /// whole budget, not only the share of connects that reach nothing.
+    #[test]
+    fn e2e_a_reached_mcp_server_gets_the_whole_budget() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let sid = unowned_session();
+        let token = token_for_at("127.0.0.1", port, &sid, Service::ProxyMcp, "mcp");
+        let connect =
+            || present_token_at("127.0.0.1", port, &sid, Service::ProxyMcp, token.clone());
+        for i in 0..MCP_CONNECTS_PER_MINUTE {
+            let replies = connect();
+            server.accept().unwrap();
+            assert!(
+                matches!(
+                    replies.as_slice(),
+                    [Message::TcpConnectResponse { success: true, .. }]
+                ),
+                "{i}: {replies:?}"
+            );
+        }
+        let replies = connect();
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [Message::TcpConnectResponse { success: false, error: Some(e), .. }]
+                    if e == MCP_CONNECT_BUDGET_REFUSAL
+            ),
+            "{replies:?}"
+        );
     }
 
     /// The budget is checked inside the token branch, before the
@@ -6851,6 +6942,16 @@ mod tests {
     }
 
     fn token_for(session_id: &str, target: Service, protocol: &str) -> Vec<u8> {
+        token_for_at("192.0.2.1", 22, session_id, target, protocol)
+    }
+
+    fn token_for_at(
+        host: &str,
+        port: u16,
+        session_id: &str,
+        target: Service,
+        protocol: &str,
+    ) -> Vec<u8> {
         let key = &test_session_token_keys().issuer;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -6864,8 +6965,8 @@ mod tests {
                 user_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
                 asset_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
                 protocol: protocol.to_string(),
-                host: "192.0.2.1".to_string(),
-                port: 22,
+                host: host.to_string(),
+                port,
                 target_service: target,
             },
         )

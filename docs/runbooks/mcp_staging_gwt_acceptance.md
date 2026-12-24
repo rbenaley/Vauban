@@ -1106,3 +1106,9 @@ over the size Vauban reads.
    that the session does not grant the tool, not a bare `invalid_params`.
 6. Let a visit expire and open its page. Pass: *Why it ended* says "Session
    reached its end time" and its recording plays.
+7. With the lab server (`tools/mcp-lab/mcp-ops`), call `ask_user` ten times
+   in a minute, then `whoami`. Pass: ten `upstream_asked_client`, then an
+   answer: the visit still serves.
+8. Call its tool `fail` with `how` `both`, then `null_result`. Pass:
+   `upstream_protocol_error` twice, and the recording shows two
+   `upstream_error` results, no `ok`.

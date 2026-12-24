@@ -713,49 +713,140 @@ async fn battle_calls_past_the_share_of_a_visit_can_be_retried_by_id() {
     }
 }
 
-/// Eight calls at once on a server that never ends its answers: each
-/// answer costs a connection. The calls that meet a used one wait for the
-/// next instead of failing, no call runs twice, and past the re-brokers of
-/// a minute the agent reads why.
-#[tokio::test]
-async fn battle_parallel_calls_share_each_new_connection() {
-    let e = Arc::new(
-        E2e::start_with(
-            Mode {
-                framing: crate::test_upstream::Framing::SseOpen,
-                ..Mode::default()
-            },
-            |sess| {
-                sess.upstream_host = "localhost".into();
-                sess.session_token = b"token-of-the-visit".to_vec().into();
-            },
-        )
-        .await,
-    );
+/// A visit on a server that needs a new connection after every answer.
+async fn visit_with_rebroker(mode: Mode) -> (Arc<E2e>, Arc<AtomicUsize>) {
+    let e = E2e::start_with(mode, |sess| {
+        sess.upstream_host = "localhost".into();
+        sess.session_token = b"token-of-the-visit".to_vec().into();
+    })
+    .await;
     let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let served = crate::mcp_fix_e2e_tests::wire_reconnecting_rebroker(&e.state, pending, &e.up);
+    (Arc::new(e), served)
+}
+
+/// Eight calls at once on a server that never ends its answers: each
+/// answer costs a connection. The calls that meet a used one wait for the
+/// next instead of failing, and no call runs twice.
+#[tokio::test]
+async fn battle_parallel_calls_share_each_new_connection() {
+    let (e, served) = visit_with_rebroker(Mode {
+        framing: crate::test_upstream::Framing::SseOpen,
+        ..Mode::default()
+    })
+    .await;
     let sent: Vec<_> = (0..8)
         .map(|i| {
             let e = Arc::clone(&e);
             tokio::spawn(async move { e.call("echo", json!({"msg": i})).await })
         })
         .collect();
-    let (mut ok, mut told) = (0, 0);
     for answer in sent {
         let (status, out) = answer.await.unwrap();
         assert_eq!(status, StatusCode::OK);
-        if out.get("result").is_some() {
-            ok += 1;
+        assert!(out.get("result").is_some(), "{out}");
+    }
+    assert_eq!(served.load(Ordering::SeqCst), 7);
+    assert_eq!(e.up.tool_calls(), 8, "none ran twice");
+}
+
+/// A server that closes its connection after every answer serves call after
+/// call; past the re-brokers of a minute the agent reads why, and nothing
+/// was sent.
+#[tokio::test]
+async fn e2e_a_server_that_closes_after_every_answer_serves_every_call() {
+    let (e, _) = visit_with_rebroker(Mode {
+        close_each: true,
+        ..Mode::default()
+    })
+    .await;
+    let most = 1 + crate::upstream_rebroker::REBROKERS_PER_MINUTE;
+    for i in 0..most {
+        let (_, out) = e.call("echo", json!({"msg": i})).await;
+        assert!(out.get("result").is_some(), "call {i}: {out}");
+    }
+    let (_, out) = e.call("echo", json!({"msg": "one more"})).await;
+    let detail = out["error"]["data"]["detail"].as_str().unwrap();
+    assert!(detail.contains("retry in a minute"), "{detail}");
+    assert_eq!(e.up.tool_calls() as usize, most, "none ran twice");
+}
+
+/// Every way a server can fail `initialize` leaves its outcome next to the
+/// intent, in the recording: a refused password, an error page, an answer
+/// to nobody, a closed connection.
+#[tokio::test]
+async fn e2e_a_failed_initialize_is_recorded_whatever_the_failure() {
+    let answers = |status, body: Value| {
+        let mut mode = Mode::default();
+        mode.raw_replies.insert("initialize".into(), body);
+        mode.reply_status.insert("initialize".into(), status);
+        mode
+    };
+    let closes = Mode {
+        drop_on_initialize: true,
+        ..Mode::default()
+    };
+    for (mode, reason) in [
+        (answers(401, json!({"no": 1})), "upstream_http_error"),
+        (answers(500, json!("oops")), "upstream_http_error"),
+        (answers(200, json!([])), "upstream_protocol_error"),
+        (closes, "upstream_unavailable"),
+    ] {
+        let e = E2e::start(mode).await;
+        let (_, out) = e
+            .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+            .await;
+        assert_eq!(out["error"]["message"], reason, "{out}");
+        let lines: Vec<_> = e
+            .jsonl()
+            .into_iter()
+            .filter(|v| v["event"] == "initialize")
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["phase"], "intent");
+        assert_eq!(lines[1]["decision"], "upstream_error");
+        assert_eq!(lines[1]["reason"], reason);
+    }
+}
+
+/// An answer that is both a success and a failure, or neither, reaches
+/// nobody: the agent, the recording and the approval agree on what
+/// happened. The `null` half some servers add is left out.
+#[tokio::test]
+async fn attack_an_answer_that_is_not_one_result_is_refused() {
+    let good = json!({"content": [{"type": "text", "text": "done"}]});
+    let error = json!({"code": 1, "message": "no"});
+    for (reply, served) in [
+        (json!({"result": good, "error": error}), false),
+        (json!({"result": null}), false),
+        (json!({"result": null, "error": null}), false),
+        (json!({"result": "done"}), false),
+        (json!({"result": [1]}), false),
+        (json!({"error": "no"}), false),
+        (json!({"result": good, "error": null}), true),
+        (json!({"result": null, "error": error}), true),
+    ] {
+        let mut mode = Mode::default();
+        let mut raw = reply.clone();
+        raw["jsonrpc"] = json!("2.0");
+        raw["id"] = json!(7);
+        mode.raw_replies.insert("tools/call".into(), raw);
+        let e = E2e::start(mode).await;
+        let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+        let result = e
+            .jsonl()
+            .into_iter()
+            .rfind(|v| v["phase"] == "result")
+            .unwrap();
+        if served {
+            assert_eq!(out.as_object().unwrap().len(), 3, "{reply}: {out}");
+            assert!(!out.to_string().contains("null"), "{out}");
         } else {
-            let detail = out["error"]["data"]["detail"].as_str().unwrap();
-            assert!(detail.contains("retry in a minute"), "{detail}");
-            told += 1;
+            assert_eq!(out["error"]["message"], "upstream_protocol_error", "{out}");
+            assert!(out.get("result").is_none(), "{out}");
+            assert_eq!(result["outcome"], "upstream_error", "{reply}");
         }
     }
-    let new = crate::upstream_rebroker::REBROKERS_PER_MINUTE;
-    assert_eq!((ok, told), (1 + new, 7 - new));
-    assert_eq!(served.load(Ordering::SeqCst), new);
-    assert_eq!(e.up.tool_calls() as usize, ok, "none ran twice");
 }
 
 /// The official SDKs end the stream of an answer in a packet of its own, a

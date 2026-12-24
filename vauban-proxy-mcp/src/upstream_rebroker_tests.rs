@@ -161,7 +161,7 @@ fn rebroker_open_claims_supervisor_fd() {
 }
 
 /// A dead upstream cannot make one visit storm the supervisor: one
-/// re-broker at a time, a growing wait after each failure, at most five a
+/// re-broker at a time, a growing wait after each failure, at most fifty a
 /// minute; a success resets the wait; other visits are not affected.
 #[test]
 fn rebroker_budget_spaces_and_caps_attempts() {
@@ -183,9 +183,9 @@ fn rebroker_budget_spaces_and_caps_attempts() {
             .to_string()
             .contains("did not answer a moment ago; retry in ")
     );
-    // After the wait, four quick successes fill the minute (five in all).
+    // After the wait, quick successes fill the minute.
     let mut now = t0 + Duration::from_secs(2);
-    for _ in 0..4 {
+    for _ in 1..REBROKERS_PER_MINUTE {
         rb.take_budget("v1", now).unwrap();
         rb.settle_budget("v1", true, now);
         now += Duration::from_millis(1);
@@ -194,8 +194,8 @@ fn rebroker_budget_spaces_and_caps_attempts() {
         rb.take_budget("v1", now)
             .unwrap_err()
             .to_string()
-            .contains("more than 5 new connections"),
-        "five in the last minute"
+            .contains("more than 50 new connections"),
+        "fifty in the last minute"
     );
     // The first attempt leaves the window after a minute.
     let later = t0 + Duration::from_secs(63);
@@ -216,6 +216,24 @@ fn rebroker_budget_spaces_and_caps_attempts() {
     assert_eq!(
         failures, REBROKER_MAX_BACKOFF,
         "the wait never exceeds the cap"
+    );
+}
+
+/// What the agent reads past the new connections of a minute.
+#[test]
+fn wire_the_sentence_past_the_new_connections_is_frozen() {
+    let (rb, _rx) = rb();
+    let now = Instant::now();
+    for _ in 0..50 {
+        rb.take_budget("v", now).unwrap();
+        rb.settle_budget("v", true, now);
+    }
+    let said = rb.take_budget("v", now).unwrap_err().to_string();
+    assert!(
+        said.ends_with(
+            "the MCP server needed more than 50 new connections in a minute, the most Vauban opens for one session; retry in a minute"
+        ),
+        "{said}"
     );
 }
 
