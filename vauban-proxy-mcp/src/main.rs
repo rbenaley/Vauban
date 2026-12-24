@@ -2864,8 +2864,7 @@ async fn refuse_busy_visit(
         return jsonl_sync_failed(state, &sess.session_id, req_id, e);
     }
     (
-        StatusCode::from_u16(relay_busy::RELAY_BUSY_STATUS)
-            .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+        ANSWERED,
         Json(relay_busy::body(req_id, relay_busy::VISIT_BUSY_SENTENCE)),
     )
         .into_response()
@@ -3584,7 +3583,7 @@ async fn handle_mcp(
                     })
                     .await;
                 return (
-                    StatusCode::BAD_GATEWAY,
+                    ANSWERED,
                     Json(jsonrpc_err(
                         req_id,
                         rpc_codes::UPSTREAM_OR_RECORDING,
@@ -3604,7 +3603,7 @@ async fn handle_mcp(
         relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
         step.settle(mandate::StepOutcome::NotSent).await;
         return (
-            StatusCode::BAD_GATEWAY,
+            ANSWERED,
             Json(jsonrpc_err(
                 req_id,
                 rpc_codes::UPSTREAM_OR_RECORDING,
@@ -3637,7 +3636,7 @@ async fn handle_mcp(
             return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
         }
         return (
-            StatusCode::BAD_GATEWAY,
+            ANSWERED,
             Json(jsonrpc_err(
                 req_id,
                 rpc_codes::UPSTREAM_OR_RECORDING,
@@ -3667,7 +3666,7 @@ async fn handle_mcp(
                 return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
             }
             return (
-                StatusCode::BAD_GATEWAY,
+                ANSWERED,
                 Json(jsonrpc_err(
                     req_id,
                     rpc_codes::UPSTREAM_OR_RECORDING,
@@ -3792,13 +3791,16 @@ async fn handle_mcp(
         return StatusCode::NO_CONTENT.into_response();
     }
 
-    let http_status = if status >= 500 {
-        StatusCode::OK
-    } else {
-        StatusCode::from_u16(status).unwrap_or(StatusCode::OK)
-    };
-    (http_status, Json(out)).into_response()
+    (ANSWERED, Json(out)).into_response()
 }
+
+/// HTTP status of an answer that names the request it is for, a JSON-RPC
+/// error included. The request failed, not the exchange: over a 4xx or 5xx
+/// an MCP client drops the connection and every call on it (the official
+/// Python SDK 1.x), or takes a refusal of the MCP server for one of its own
+/// ticket. Refusals of the ticket, of the visit or of a body Vauban does
+/// not read keep their 4xx.
+const ANSWERED: StatusCode = StatusCode::OK;
 
 /// JSON-RPC "method not found" and "invalid params": what a server answers
 /// a call whose tool or arguments it no longer knows.
@@ -4041,31 +4043,36 @@ async fn post_json_on_brokered_fd(
         state.still_live(&sess.session_id, method)?;
         recheck.map_or(Ok(()), |c| c.check(state, &sess.session_id))
     };
+    let mut stream = Arc::clone(stream);
     let (mut announced, mut renewed) = (false, false);
-    let out = match stream
-        .post_guarded(bearer, identity, body, turn, timeout, live)
-        .await
-    {
-        Err(e) if should_rebroker(method, &e) => {
-            let detail = e.to_string();
-            info!(
-                session_id = %sess.session_id,
-                error = %detail,
-                "mcp rebroker: hop-1 FD dead — supervisor TcpConnect retry"
-            );
-            let io = replace_brokered_upstream(state, sess, stream.mcp_session())
-                .await
-                .map_err(|e| UpstreamError::Unavailable(format!("{e:#}")))?;
-            let out = io
-                .post_guarded(bearer, identity, body, turn, timeout, live)
-                .await;
-            announced = io.take_list_changed();
-            renewed = io.take_renewed();
-            out
+    let mut attempt = 0;
+    let out = loop {
+        let out = stream
+            .post_guarded(bearer, identity, body, turn, timeout, live)
+            .await;
+        // The server announced a tool list change in its answer.
+        announced |= stream.take_list_changed();
+        renewed |= stream.take_renewed();
+        let Err(e) = &out else { break out };
+        // After the first retry, only a request that was not sent goes on
+        // again: another request of the visit used the new connection up.
+        let again = match attempt {
+            0 => should_rebroker(method, e),
+            _ => e.retry_safe() && attempt < relay_busy::MAX_INFLIGHT_PER_VISIT,
+        };
+        if !again {
+            break out;
         }
-        other => other,
+        attempt += 1;
+        info!(
+            session_id = %sess.session_id,
+            error = %e,
+            "mcp rebroker: hop-1 FD dead — supervisor TcpConnect retry"
+        );
+        stream = next_connection(state, sess, &stream, timeout)
+            .await
+            .map_err(|e| UpstreamError::Unavailable(format!("{e:#}")))?;
     };
-    renewed |= stream.take_renewed();
     if renewed {
         info!(session_id = %sess.session_id, "the MCP server forgot its session; `initialize` said again");
         record_on_visits(
@@ -4075,12 +4082,38 @@ async fn post_json_on_brokered_fd(
             &json!({ "method": method }),
         );
     }
-    // The server announced a tool list change in its answer, or restarted
-    // and may serve other cards: a signal.
-    if stream.take_list_changed() || announced || renewed {
+    // A server that announced a change, or restarted and may serve other
+    // cards: a signal.
+    if announced || renewed {
         raise_signal(state, sess, server_watch::Signal::ListChanged);
     }
     out
+}
+
+/// The connection that replaces `dead` for this visit: the one another of
+/// its requests just opened, or a new one. One request asks for it, the
+/// others wait, `within` at most.
+async fn next_connection(
+    state: &GatewayState,
+    sess: &Session,
+    dead: &Arc<upstream_http::Upstream>,
+    within: Duration,
+) -> anyhow::Result<Arc<upstream_http::Upstream>> {
+    let _one = tokio::time::timeout(within, dead.replacing.lock())
+        .await
+        .map_err(|_| anyhow::anyhow!("no new connection within {} s", within.as_secs()))?;
+    let current = state
+        .lock_inner()
+        .sessions
+        .get(&sess.session_id)
+        .filter(|s| !s.terminated)
+        .and_then(|s| s.upstream_stream.clone());
+    if let Some(current) = current
+        && !Arc::ptr_eq(&current, dead)
+    {
+        return Ok(current);
+    }
+    replace_brokered_upstream(state, sess, dead.mcp_session()).await
 }
 
 async fn replace_brokered_upstream(
@@ -4104,7 +4137,7 @@ async fn replace_brokered_upstream(
             &sess.session_token,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("rebroker open: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("no new connection to the MCP server: {e}"))?;
     let io = upstream_over_tls(
         tcp,
         &sess.upstream_host,
@@ -5533,7 +5566,9 @@ async fn discover_post(
             target.session_token,
         )
         .await
-        .map_err(|e| UpstreamError::Unavailable(format!("rebroker open: {e}")))?;
+        .map_err(|e| {
+            UpstreamError::Unavailable(format!("no new connection to the MCP server: {e}"))
+        })?;
     let fresh = upstream_over_tls(tcp, target.host, target.port, target.tls_spki_pin)
         .await
         .map_err(UpstreamError::Unavailable)?

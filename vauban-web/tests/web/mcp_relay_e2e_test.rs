@@ -238,16 +238,27 @@ async fn flood_is_429() {
     let leaf = attach_leaf(&mut state);
     spawn_leaf(leaf);
     let router = mcp_bare_router(&state).with_state(state);
-    let mut last = StatusCode::OK;
-    for _ in 0..3 {
-        let response = router
+    for _ in 0..2 {
+        let served = router
             .clone()
             .oneshot(post(b"{}", "Bearer vbw_ticket", None, None))
             .await
             .unwrap();
-        last = response.status();
+        assert_eq!(served.status(), StatusCode::OK);
     }
-    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    let refused = router
+        .oneshot(post(b"{}", "Bearer vbw_ticket", None, None))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    // Wire: what the agent reads, byte for byte.
+    let body = axum::body::to_bytes(refused.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::str::from_utf8(&body).unwrap(),
+        r#"{"error":{"code":-32029,"data":{"message":"Too many requests from this address; wait a few seconds, then retry.","reason":"rate_limited"},"message":"rate_limited"},"id":null,"jsonrpc":"2.0"}"#
+    );
 }
 
 fn tunnel_get(xff: Option<&str>, upgrade: bool) -> Request<Body> {
@@ -1080,7 +1091,7 @@ async fn battle_one_bearer_cannot_hold_every_relay() {
     let greedy = |r: &Mutex<Vec<String>>| r.lock().unwrap().iter().filter(|a| is_greedy(a)).count();
     // The refused ones answer at once; the held ones wait for the leaf.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while greedy(&reached) < 8 || refused.load(std::sync::atomic::Ordering::SeqCst) < 24 {
+    while greedy(&reached) < 16 || refused.load(std::sync::atomic::Ordering::SeqCst) < 16 {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the held relays reach the leaf, the others are refused: {} reached, {} refused",
@@ -1106,10 +1117,10 @@ async fn battle_one_bearer_cannot_hold_every_relay() {
             (other, _) => panic!("unexpected status {other}"),
         }
     }
-    assert_eq!(ok, 8);
+    assert_eq!(ok, 16);
     assert_eq!(
         greedy(&reached),
-        8,
+        16,
         "a refused relay never reaches the leaf"
     );
 }

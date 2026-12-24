@@ -38,6 +38,8 @@ pub enum Framing {
     /// sent, no final chunk follows, and the connection stays open. What
     /// a server does when it keeps the stream for later notifications.
     SseOpen,
+    /// The same stream, ended 30 ms after its answer: the official SDKs.
+    SseLateEnd,
 }
 
 /// Scenario knobs, mutable while the server runs.
@@ -338,7 +340,7 @@ async fn write_response<S: AsyncWrite + Unpin>(
             s.write_all(head.as_bytes()).await?;
             s.write_all(event.as_bytes()).await?;
         }
-        Framing::SseOpen => {
+        Framing::SseOpen | Framing::SseLateEnd => {
             let event = format!(
                 "event: message\r\ndata: {}\r\n\r\n",
                 String::from_utf8_lossy(&json)
@@ -349,8 +351,13 @@ async fn write_response<S: AsyncWrite + Unpin>(
             s.write_all(format!("{:x}\r\n", event.len()).as_bytes())
                 .await?;
             s.write_all(event.as_bytes()).await?;
-            // No final chunk: the stream is left open.
             s.write_all(b"\r\n").await?;
+            // `SseOpen` sends no final chunk: its stream is left open.
+            if framing == Framing::SseLateEnd {
+                s.flush().await?;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                s.write_all(b"0\r\n\r\n").await?;
+            }
         }
     }
     s.flush().await
@@ -439,7 +446,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             .is_some_and(|a| a.contains("text/event-stream") && a.contains("application/json"));
         if matches!(
             mode.framing,
-            Framing::Sse | Framing::SseListChanged | Framing::SseOpen
+            Framing::Sse | Framing::SseListChanged | Framing::SseOpen | Framing::SseLateEnd
         ) && !accepts_sse
         {
             if write_response(&mut s, 406, Framing::ContentLength, &[], None)

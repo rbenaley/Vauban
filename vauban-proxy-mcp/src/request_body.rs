@@ -64,6 +64,11 @@ const PROGRESS_TOKEN: &str = "progressToken";
 /// The `_meta` key Vauban reads itself and never forwards.
 const VAUBAN_META_KEY: &str = "vauban";
 
+/// The client `capabilities` the server is told. The others (`elicitation`,
+/// `sampling`, `roots`, `tasks`…) promise answers to requests Vauban does
+/// not relay: a server that reads them would wait for ever.
+const FORWARDED_CAPABILITIES: &[&str] = &["experimental"];
+
 /// The `params` keys each relayed method may carry (MCP 2025-03-26 and
 /// later). Anything else stays with Vauban.
 fn params_keys(method: &str) -> &'static [&'static str] {
@@ -438,6 +443,13 @@ pub fn upstream_request_body(method: &str, body: &Value) -> Value {
                     (!fwd.is_empty()).then(|| ("_meta".to_string(), Value::Object(fwd)))
                 }
                 ("_meta", _) => None,
+                ("capabilities", Some(Value::Object(caps))) => {
+                    let told: Map<String, Value> = FORWARDED_CAPABILITIES
+                        .iter()
+                        .filter_map(|c| caps.get(*c).map(|v| ((*c).to_string(), v.clone())))
+                        .collect();
+                    Some(("capabilities".to_string(), Value::Object(told)))
+                }
                 (k, v) => v.map(|v| (k.to_string(), v.clone())),
             })
             .collect();

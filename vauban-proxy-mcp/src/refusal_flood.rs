@@ -93,7 +93,7 @@ pub(crate) const POLICY_REASONS: [&str; 16] = [
 /// tier, is no agent's refusal and is in neither list), a request past
 /// its visit's share of the relay (`relay_busy`, to retry once one in
 /// flight is answered).
-pub(crate) const NOT_POLICY_REASONS: [&str; 22] = [
+pub(crate) const NOT_POLICY_REASONS: [&str; 23] = [
     "pdp_unavailable",
     "step_inflight",
     "server_unverifiable",
@@ -112,6 +112,7 @@ pub(crate) const NOT_POLICY_REASONS: [&str; 22] = [
     "unsupported_protocol_version",
     "missing_client_info",
     "upstream_protocol_error",
+    "upstream_asked_client",
     "tool_approval_required",
     "vault_unavailable",
     "vault_error",
@@ -265,6 +266,7 @@ mod tests {
             include_str!("tool_constraints.rs"),
             include_str!("vault.rs"),
             include_str!("relay_busy.rs"),
+            include_str!("upstream_http.rs"),
             include_str!("../../shared/src/mcp_mandate.rs"),
             include_str!("../../shared/src/access_guard.rs"),
         ]

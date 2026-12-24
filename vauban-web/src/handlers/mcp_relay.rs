@@ -173,10 +173,12 @@ async fn mcp_tunnel_gate(
     next.run(request).await
 }
 
-/// Most relays of one bearer (one visit's ticket) in flight at once, as
-/// the leaf caps one visit: one agent cannot hold the relays every visit
-/// shares.
-pub const RELAY_MAX_INFLIGHT_PER_BEARER: usize = 8;
+/// Most relays of one bearer (one visit's ticket) in flight at once: one
+/// agent cannot hold the relays every visit shares. Twice what the leaf
+/// runs for one visit (8): the leaf refuses the ones in between at once,
+/// each under its own `id`, which an MCP client can tie to the call and
+/// retry. This gate has not read the body: its 503 names no request.
+pub const RELAY_MAX_INFLIGHT_PER_BEARER: usize = 16;
 
 /// `error.data.reason` of a relay refused because too many are in flight
 /// (wire, frozen; the leaf answers the same).
@@ -198,17 +200,28 @@ const RATE_LIMITED: i32 = -32029;
 /// 503 with the JSON-RPC answer the agent reads: `-32029`, reason
 /// [`RELAY_BUSY`], `sentence`. Answered at once, never queued.
 pub fn relay_busy(sentence: &str) -> Response {
+    to_retry(StatusCode::SERVICE_UNAVAILABLE, RELAY_BUSY, sentence)
+}
+
+/// `error.data.reason` past `relay_rate_limit_per_minute` (wire, frozen).
+pub const RELAY_RATE: &str = "rate_limited";
+
+/// What the agent reads then (wire, frozen).
+pub const RELAY_RATE_SENTENCE: &str =
+    "Too many requests from this address; wait a few seconds, then retry.";
+
+fn to_retry(status: StatusCode, reason: &str, sentence: &str) -> Response {
     let answer = serde_json::json!({
         "jsonrpc": "2.0",
         "id": null,
         "error": {
             "code": RATE_LIMITED,
             "message": "rate_limited",
-            "data": { "reason": RELAY_BUSY, "message": sentence },
+            "data": { "reason": reason, "message": sentence },
         },
     });
     (
-        StatusCode::SERVICE_UNAVAILABLE,
+        status,
         [(header::CONTENT_TYPE, "application/json")],
         answer.to_string(),
     )
@@ -341,7 +354,13 @@ async fn relay_body_gate(
     let ip = ip_bucket(&ip.to_string());
     let limit = state.config.mcp.relay_rate_limit_per_minute;
     match state.rate_limiter.check(&format!("mcp:{ip}"), limit).await {
-        Ok(result) if !result.allowed => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+        Ok(result) if !result.allowed => {
+            return to_retry(
+                StatusCode::TOO_MANY_REQUESTS,
+                RELAY_RATE,
+                RELAY_RATE_SENTENCE,
+            );
+        }
         Ok(_) => {}
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -442,7 +461,7 @@ mod tests {
         headers
     }
 
-    /// Unit (M3): a bearer holds eight relays, the ninth is refused,
+    /// Unit (M3): a bearer holds sixteen relays, the next is refused,
     /// another bearer still gets one, and every slot is given back.
     #[test]
     fn a_bearers_relays_are_capped_and_given_back() {
@@ -456,7 +475,7 @@ mod tests {
         drop(other);
         assert_eq!(slots.bearers(), 0, "every slot given back");
         assert!(slots.take(b"Bearer vbw_a").is_some());
-        assert_eq!(RELAY_MAX_INFLIGHT_PER_BEARER, 8);
+        assert_eq!(RELAY_MAX_INFLIGHT_PER_BEARER, 16);
     }
 
     /// Attack (M3): the leaf reads the ticket as

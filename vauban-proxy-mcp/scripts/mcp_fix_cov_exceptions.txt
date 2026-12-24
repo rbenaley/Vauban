@@ -73,7 +73,7 @@ vauban-supervisor/src/main.rs:~handle_audit_log_file_request(request_id, &segmen
 # hyper hands the request back only when the connection closes between
 # `ready()` and `try_send_request` (a race); the Lost branch next to it and
 # the NotSent from `ready()` are tested. A run may hit it by chance.
-vauban-proxy-mcp/src/upstream_http.rs:628  # [race:UpstreamError::NotSent] connection closed between ready() and try_send_request
+vauban-proxy-mcp/src/upstream_http.rs:639  # [race:UpstreamError::NotSent] connection closed between ready() and try_send_request
 
 # MCP access matrix: Askama render of a fixed template cannot fail at run time.
 vauban-web/src/handlers/web/mcp_access.rs:655
@@ -163,7 +163,7 @@ vauban-web/src/tasks/cleanup.rs:~Err(e) => error!(error = %e, "Failed to release
 # refuses it; the refusal (fail closed, no unsigned request) cannot run.
 # The header itself is tested (a_signed_identity_rides_every_request_and_verifies).
 vauban-proxy-mcp/src/upstream_http.rs:~UpstreamError::Protocol("signed identity is not a header value".into())
-vauban-proxy-mcp/src/upstream_http.rs:605
+vauban-proxy-mcp/src/upstream_http.rs:616
 # Fail-closed branches of the JSON Schema checker that no input reaches:
 # - 1275: `decimal()` fails only if Rust's `{:e}` text of a finite f64 did
 #   not parse back (an integer is always exact); `num()` already refuses
@@ -249,22 +249,22 @@ vauban-proxy-mcp/src/fd_passing.rs:~Err(e) => warn!(attempt, error = %e, "mcp_pr
 # (the binary, profiled). Its dev HTTP-only mode (no supervisor, web or data
 # pipe) has no listener and never exits by itself; a killed process writes
 # no coverage profile, so the lines only that mode reaches stay unmeasured.
-vauban-proxy-mcp/src/main.rs:6061  # `}`: vault IPC absent and not supervised
-vauban-proxy-mcp/src/main.rs:6084  # `Err(e) =>` token key missing, not supervised
-vauban-proxy-mcp/src/main.rs:6085  # its `warn!(`
-vauban-proxy-mcp/src/main.rs:6110  # `Err(e) =>` AccessGuard not wired, not supervised
-vauban-proxy-mcp/src/main.rs:6111  # its `warn!(`
-vauban-proxy-mcp/src/main.rs:6116  # its `None`
-vauban-proxy-mcp/src/main.rs:6222  # `}`: `if supervised` not taken
+vauban-proxy-mcp/src/main.rs:6096  # `}`: vault IPC absent and not supervised
+vauban-proxy-mcp/src/main.rs:6119  # `Err(e) =>` token key missing, not supervised
+vauban-proxy-mcp/src/main.rs:6120  # its `warn!(`
+vauban-proxy-mcp/src/main.rs:6145  # `Err(e) =>` AccessGuard not wired, not supervised
+vauban-proxy-mcp/src/main.rs:6146  # its `warn!(`
+vauban-proxy-mcp/src/main.rs:6151  # its `None`
+vauban-proxy-mcp/src/main.rs:6257  # `}`: `if supervised` not taken
 vauban-proxy-mcp/src/main.rs:~drop(tcp_tx);  # no FD passing socket: dev mode only
-vauban-proxy-mcp/src/main.rs:6275  # its closing `}`
-vauban-proxy-mcp/src/main.rs:6295  # `} else {`: no supervisor channel, dev mode only
+vauban-proxy-mcp/src/main.rs:6310  # its closing `}`
+vauban-proxy-mcp/src/main.rs:6330  # `} else {`: no supervisor channel, dev mode only
 vauban-proxy-mcp/src/main.rs:~drop(lease_rx);  # same branch
 vauban-proxy-mcp/src/main.rs:~drop(tcp_rx);  # same branch
-vauban-proxy-mcp/src/main.rs:6298  # its closing `}`
-vauban-proxy-mcp/src/main.rs:6339  # `}`: no data pipe, dev mode only
+vauban-proxy-mcp/src/main.rs:6333  # its closing `}`
+vauban-proxy-mcp/src/main.rs:6374  # `}`: no data pipe, dev mode only
 vauban-proxy-mcp/src/main.rs:~let _ = shutdown_rx.recv().await;  # dev mode waits forever
-vauban-proxy-mcp/src/main.rs:6342  # `let _ = shutdown_tx.send(());` after it
+vauban-proxy-mcp/src/main.rs:6377  # `let _ = shutdown_tx.send(());` after it
 # The supervisor's identity never arriving takes the 30 s wall-clock
 # deadline; the wait loop, its Pong, its install and its broken-pipe exit
 # are tested (early_ping_gets_a_zero_stats_pong_then_identity_installs,
@@ -272,20 +272,20 @@ vauban-proxy-mcp/src/main.rs:6342  # `let _ = shutdown_tx.send(());` after it
 vauban-proxy-mcp/src/main.rs:~timed out waiting for McpTunnelIdentityProvision
 # The sandbox is a no-op on macOS and cannot be made to fail on FreeBSD
 # from a test; its refusal path is the generic one of every leaf.
-vauban-proxy-mcp/src/main.rs:6249  # `Err(e) =>` of setup_service_sandbox_with_listeners
+vauban-proxy-mcp/src/main.rs:6284  # `Err(e) =>` of setup_service_sandbox_with_listeners
 vauban-proxy-mcp/src/main.rs:~failed to setup service sandbox
-vauban-proxy-mcp/src/main.rs:6251  # its `return ExitCode::FAILURE;`
+vauban-proxy-mcp/src/main.rs:6286  # its `return ExitCode::FAILURE;`
 # llvm-cov never counts a tracing field written on a line of its own,
 # though the binary logs it at INFO (the boot tests read that log).
 vauban-proxy-mcp/src/main.rs:~recording_dir = %audit.recording_dir().display(),
 # Discovery: `post` answers a request with an id only with a JSON-RPC
 # response object (upstream_http::answers); the `}` is the region of the
 # `if let Value::Object` not taken.
-vauban-proxy-mcp/src/main.rs:5728
+vauban-proxy-mcp/src/main.rs:5763
 # The web IPC task ends on the shutdown broadcast, which it polls every
 # 50 ms; the process exits as soon as main() returns, often first. The
 # task's run is measured (e2e_full_topology_boots_announces_itself_to_web_and_serves).
-vauban-proxy-mcp/src/main.rs:6322  # [race:});] end of the spawned web_ipc_loop task
+vauban-proxy-mcp/src/main.rs:6357  # [race:});] end of the spawned web_ipc_loop task
 
 # web and access coverage
 # llvm-cov counts the closing brace of the write-through `if let (Some(pool),
@@ -367,7 +367,7 @@ vauban-supervisor/src/main.rs:2181
 # an audit client, is driven by e2e_a_start_of_web_and_a_late_cut_seal_too.
 vauban-web/src/main.rs:1267
 vauban-web/src/main.rs:1280
-vauban-web/src/tasks/recording_hydrator.rs:178
-vauban-web/src/tasks/recording_hydrator.rs:205
-vauban-web/src/tasks/recording_hydrator.rs:222
-vauban-web/src/tasks/recording_hydrator.rs:233
+vauban-web/src/tasks/recording_hydrator.rs:187
+vauban-web/src/tasks/recording_hydrator.rs:214
+vauban-web/src/tasks/recording_hydrator.rs:231
+vauban-web/src/tasks/recording_hydrator.rs:242

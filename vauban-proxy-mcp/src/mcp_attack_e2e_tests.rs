@@ -709,7 +709,7 @@ async fn attack_a_server_answering_another_protocol_version_ends_the_visit() {
         let (st, out) = e
             .rpc("initialize", initialize(Some(("agent", "1")), "2025-06-18"))
             .await;
-        assert_eq!(st, StatusCode::BAD_GATEWAY, "{out}");
+        assert_eq!(st, StatusCode::OK, "{out}");
         assert_eq!(out["error"]["message"], "upstream_protocol_error", "{out}");
         assert!(out.to_string().contains("protocol version"), "{out}");
         assert!(!out.to_string().contains("2025-06-18"), "{out}");
@@ -3129,7 +3129,7 @@ async fn battle_one_visit_cannot_hold_every_relay_slot() {
             answered += 1;
             continue;
         }
-        assert_eq!(status.as_u16(), 503, "{out}");
+        assert_eq!(status.as_u16(), 200, "{out}");
         assert_eq!(out["error"]["code"], rpc_codes::RATE_LIMITED, "{out}");
         assert_eq!(out["error"]["data"]["reason"], "relay_busy", "{out}");
         refused += 1;
