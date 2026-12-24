@@ -18,6 +18,8 @@ use tokio_rustls::TlsAcceptor;
 /// (path or method, ticket) of each request, in order.
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
+const VISIT: &str = "6f1c1f0e-3f0a-4c1e-9a54-0d3f3a1b2c3d";
+
 /// Hop 1 answers 403 once, then opens visits that end in `ttl` seconds.
 async fn bastion(ttl: i64) -> (u16, String, Seen) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -60,14 +62,23 @@ async fn answer(
     ttl: i64,
     log: Seen,
 ) -> Result<hyper::Response<Full<Bytes>>, std::convert::Infallible> {
-    let hop1 = req.uri().path() == "/api/v1/mcp/sessions";
+    let path = req.uri().path().to_string();
+    let hop1 = path == "/api/v1/mcp/sessions";
     let ticket = req.headers()["authorization"]
         .to_str()
         .unwrap()
         .trim_start_matches("Bearer ")
         .to_string();
     let body = req.into_body().collect().await.unwrap().to_bytes();
+    if path.ends_with("/terminate") {
+        assert_eq!(path, format!("/api/v1/sessions/{VISIT}/terminate"));
+        log.lock().unwrap().push(("close".into(), ticket));
+        return Ok(hyper::Response::new(Full::new(Bytes::from("{}"))));
+    }
     let body: Value = serde_json::from_slice(&body).unwrap();
+    if body["method"] == "test/silence" {
+        std::future::pending::<()>().await;
+    }
     let mut log = log.lock().unwrap();
     let opens = log.iter().filter(|s| s.0 == "open").count();
     let (status, out) = if hop1 {
@@ -79,17 +90,24 @@ async fn answer(
             ),
             n => (
                 200,
-                json!({"url": format!("https://localhost:{port}/mcp"),
+                json!({"session_id": VISIT, "url": format!("https://localhost:{port}/mcp"),
                        "bearer": format!("vbw_{n}"), "transport": "direct",
                        "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(ttl)).to_rfc3339()}),
             ),
         }
     } else {
         log.push((body["method"].as_str().unwrap().to_string(), ticket));
-        (
-            200,
-            json!({"jsonrpc": "2.0", "id": body["id"], "result": {}}),
-        )
+        match body["method"].as_str() {
+            // As the leaf refuses a visit that ended, without its `id`.
+            Some("test/ended") => (
+                401,
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32004, "message": "session_terminated"}}),
+            ),
+            _ => (
+                200,
+                json!({"jsonrpc": "2.0", "id": body["id"], "result": {}}),
+            ),
+        }
     };
     let out = if body.get("id").is_none() && !hop1 {
         String::new()
@@ -102,7 +120,7 @@ async fn answer(
 }
 
 struct Client {
-    _shim: Child,
+    shim: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
 }
@@ -124,7 +142,7 @@ impl Client {
         Self {
             stdin: shim.stdin.take().unwrap(),
             stdout: BufReader::new(shim.stdout.take().unwrap()).lines(),
-            _shim: shim,
+            shim,
         }
     }
 
@@ -138,6 +156,10 @@ impl Client {
     async fn ask(&mut self, id: u32, method: &str) -> Value {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method}))
             .await;
+        self.read().await
+    }
+
+    async fn read(&mut self) -> Value {
         let line =
             tokio::time::timeout(std::time::Duration::from_secs(20), self.stdout.next_line())
                 .await
@@ -146,6 +168,146 @@ impl Client {
                 .expect("the shim still runs");
         serde_json::from_str(&line).unwrap()
     }
+}
+
+/// A client of a bastion whose first opening, refused, is behind it.
+async fn opened(name: &str) -> (Client, Seen, std::path::PathBuf) {
+    let (port, ca_pem, seen) = bastion(600).await;
+    let dir = std::env::temp_dir().join(format!("vauban-mcp-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ca.pem"), ca_pem).unwrap();
+    let mut client = Client::start(port, &dir.join("ca.pem"));
+    client.ask(1, "initialize").await;
+    assert_eq!(client.ask(2, "initialize").await["result"], json!({}));
+    (client, seen, dir)
+}
+
+fn closes(seen: &Seen) -> usize {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|s| **s == ("close".to_string(), "vbn_test".to_string()))
+        .count()
+}
+
+/// The client stops, by closing stdin or by SIGTERM, even with a request
+/// in flight: its visit ends, before the two seconds a client waits.
+#[tokio::test]
+async fn e2e_the_visit_ends_when_the_client_stops() {
+    for signal in [false, true] {
+        let (client, seen, dir) = opened(&format!("stop-{signal}")).await;
+        let Client {
+            mut shim,
+            mut stdin,
+            stdout: _stdout,
+        } = client;
+        let start = std::time::Instant::now();
+        let kept = if signal {
+            let silent = json!({"jsonrpc": "2.0", "id": 3, "method": "test/silence"});
+            stdin
+                .write_all(format!("{silent}\n").as_bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let pid = shim.id().unwrap().to_string();
+            assert!(
+                Command::new("kill")
+                    .arg(pid)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            Some(stdin)
+        } else {
+            drop(stdin);
+            None
+        };
+        let limit = std::time::Duration::from_secs(10);
+        let status = tokio::time::timeout(limit, shim.wait()).await;
+        assert!(status.expect("the shim stops").unwrap().success());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(closes(&seen), 1);
+        drop(kept);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The network lost the answer: past the limit a call may have run, and a
+/// list is asked once more, then reported as unreachable.
+#[tokio::test]
+async fn attack_an_answer_that_never_comes_is_given_up() {
+    use vauban_mcp::{session, trust, visit::Door};
+    let (port, ca_pem, _) = bastion(600).await;
+    let ca = std::env::temp_dir().join(format!("vauban-mcp-silent-{}.pem", std::process::id()));
+    std::fs::write(&ca, ca_pem).unwrap();
+    let tls = trust::client_config(&trust::load_ca_file(&ca).unwrap()).unwrap();
+    let door = session::Bastion {
+        http: trust::http_client(&tls).unwrap(),
+        tls,
+        url: format!("https://localhost:{port}"),
+        origin: format!("localhost:{port}"),
+        key: "vbn_test".to_string().into(),
+        asset: "a-1".into(),
+        justification: "silent bastion".into(),
+        direct: true,
+        hosts: "/nonexistent".into(),
+        answer_within: std::time::Duration::from_millis(300),
+    };
+    assert!(door.open().await.is_err(), "the first opening is refused");
+    let hop = door.open().await.unwrap_or_else(|_| panic!("open"));
+    // The fake is silent on this method, whatever the message says it is.
+    let ask = json!({"jsonrpc": "2.0", "id": 4, "method": "test/silence"});
+    let out = door.post(&hop, &ask).await;
+    let text = out.unwrap_or_else(|e| e);
+    assert!(
+        text.contains("vauban_outcome_unknown") || text.contains("no answer within"),
+        "{text}"
+    );
+    let _ = std::fs::remove_file(ca);
+}
+
+/// A line that is no request, or too long, is answered; the next request
+/// is served in the same visit.
+#[tokio::test]
+async fn attack_a_bad_line_ends_neither_the_shim_nor_the_visit() {
+    let (mut client, seen, dir) = opened("lines").await;
+    client.stdin.write_all(b"\n{oops\n").await.unwrap();
+    let out = client.read().await;
+    assert_eq!(
+        (&out["id"], &out["error"]["code"]),
+        (&json!(null), &json!(-32700))
+    );
+    client.stdin.write_all(b"\"\xff\"\n").await.unwrap();
+    assert_eq!(client.read().await["error"]["code"], -32700);
+    let long = json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+        "params": {"x": "y".repeat(1_048_576)}});
+    client.send(long).await;
+    let out = client.read().await;
+    assert_eq!(
+        (&out["id"], &out["error"]["code"]),
+        (&json!(8), &json!(-32600))
+    );
+    let out = client.ask(9, "tools/call").await;
+    assert_eq!(out, json!({"jsonrpc": "2.0", "id": 9, "result": {}}));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().filter(|s| s.0 == "open").count(), 2);
+    assert_eq!(seen.iter().filter(|s| s.0 == "tools/call").count(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The refusal of an ended visit reaches the request that met it, and
+/// there is no visit left to end.
+#[tokio::test]
+async fn e2e_the_end_of_a_visit_answers_the_request() {
+    let (mut client, seen, dir) = opened("ended").await;
+    let out = client.ask(7, "test/ended").await;
+    assert_eq!(out["id"], 7, "{out}");
+    assert_eq!(out["error"]["code"], -32004, "{out}");
+    drop(client.stdin);
+    assert!(client.shim.wait().await.unwrap().success());
+    assert_eq!(closes(&seen), 0);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

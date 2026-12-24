@@ -30,23 +30,41 @@ pub fn error_chain(e: &dyn std::error::Error) -> String {
     out
 }
 
-/// One stdio line. Logs never share this stream.
-pub fn parse_line(line: &str) -> Result<serde_json::Value, String> {
-    let line = line.trim();
-    if line.is_empty() {
-        return Err("empty".into());
+/// Longest request Vauban reads, in bytes.
+pub const MAX_LINE_BYTES: usize = 1_048_576;
+
+/// One stdio line: the request, or the answer to a line that is none. A
+/// bad line is the client's error, told to the client: it ends neither the
+/// shim nor the visit. The answer names the request it is for when the
+/// line says it (JSON-RPC: `null` when it cannot be read).
+pub fn parse_line(line: &[u8]) -> Result<serde_json::Value, String> {
+    let refused = |id: &serde_json::Value, code: i64, message: String| {
+        let id = Some(id).filter(|id| id.is_string() || id.is_number());
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+            .to_string()
+    };
+    let request: serde_json::Value = serde_json::from_slice(line).map_err(|e| {
+        refused(
+            &serde_json::Value::Null,
+            -32700,
+            format!("not a JSON message: {e}"),
+        )
+    })?;
+    if line.trim_ascii().len() > MAX_LINE_BYTES {
+        let text = "the request is over 1 MiB, the most Vauban relays; it was not sent";
+        return Err(refused(&request["id"], -32600, text.to_string()));
     }
-    if line.len() > 1_048_576 {
-        return Err("line too large".into());
-    }
-    serde_json::from_str(line).map_err(|e| e.to_string())
+    Ok(request)
 }
 
 /// What the shim writes on stdout for Vauban's answer to `request`: one
 /// compact JSON-RPC message, or nothing. The stdio transport carries
 /// messages only: an empty answer (a notification's) writes nothing,
 /// and an answer that is not JSON never reaches the client; a request
-/// with an `id` then gets an error instead of waiting forever.
+/// with an `id` then gets an error instead of waiting forever. Vauban
+/// refuses some requests before it reads their `id` (a visit that ended, too
+/// many at once) and answers `"id": null`: the client ties no request to
+/// that and would wait, so the shim, which asked, puts the `id` back.
 pub fn stdout_frame(request: &serde_json::Value, response: &str) -> Option<String> {
     let response = response.trim();
     let refused = |message: &str| {
@@ -63,7 +81,13 @@ pub fn stdout_frame(request: &serde_json::Value, response: &str) -> Option<Strin
         return refused("vauban_empty_answer");
     }
     match serde_json::from_str::<serde_json::Value>(response) {
-        Ok(v) => Some(v.to_string()),
+        Ok(mut v) => {
+            let id = request.get("id").filter(|id| !id.is_null())?;
+            if v.is_object() && v["id"].is_null() {
+                v["id"] = id.clone();
+            }
+            Some(v.to_string())
+        }
         Err(_) => refused("vauban_answer_not_json"),
     }
 }
@@ -80,6 +104,53 @@ mod tests {
         assert_eq!(stdout_frame(&note, ""), None);
         assert_eq!(stdout_frame(&note, "  \n"), None);
         assert_eq!(stdout_frame(&note, "<html>"), None);
+        let refusal = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32004}}"#;
+        assert_eq!(stdout_frame(&note, refusal), None);
+    }
+
+    /// As the leaf answers a visit that ended: the client waited until its
+    /// own timeout and never read why.
+    #[test]
+    fn a_refusal_without_an_id_answers_the_request() {
+        let refusal = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32004,"message":"over"}}"#;
+        for id in [json!(7), json!("a")] {
+            let req = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call"});
+            let out: serde_json::Value =
+                serde_json::from_str(&stdout_frame(&req, refusal).unwrap()).unwrap();
+            assert_eq!(
+                out,
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32004, "message": "over"}})
+            );
+        }
+        let batch = json!([{"id": 1}]);
+        assert_eq!(stdout_frame(&batch, refusal), None);
+    }
+
+    /// What the client reads of a line that is no request (frozen).
+    #[test]
+    fn a_bad_line_is_answered() {
+        let said = |line: &[u8]| -> serde_json::Value {
+            serde_json::from_str(&parse_line(line).unwrap_err()).unwrap()
+        };
+        let out = said(b"{not json");
+        assert_eq!(out["id"], serde_json::Value::Null);
+        assert_eq!(out["error"]["code"], -32700);
+        assert!(
+            out["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("not a JSON message: ")
+        );
+        assert_eq!(said(b"\"\xff\"")["error"]["code"], -32700);
+        let big = |id: serde_json::Value| {
+            json!({"id": id, "method": "tools/call", "x": "y".repeat(MAX_LINE_BYTES)}).to_string()
+        };
+        assert_eq!(
+            said(big(json!(5)).as_bytes()),
+            json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32600,
+                "message": "the request is over 1 MiB, the most Vauban relays; it was not sent"}})
+        );
+        assert_eq!(said(big(json!({})).as_bytes())["id"], json!(null));
     }
 
     #[test]
@@ -130,7 +201,9 @@ mod tests {
     proptest! {
         #[test]
         fn random_lines_do_not_panic(raw in "\\PC{0,80}") {
-            let _ = parse_line(&raw);
+            if let Err(answer) = parse_line(raw.as_bytes()) {
+                prop_assert!(serde_json::from_str::<serde_json::Value>(&answer).is_ok());
+            }
         }
     }
 
@@ -143,12 +216,12 @@ mod tests {
 
     #[test]
     fn empty_line_is_rejected() {
-        assert!(parse_line("  ").is_err());
+        assert!(parse_line(b"  ").is_err());
     }
 
     #[test]
     fn json_line_round_trips() {
-        let v = parse_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").unwrap();
+        let v = parse_line(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").unwrap();
         assert_eq!(v["method"], "tools/list");
     }
 
@@ -161,7 +234,7 @@ mod tests {
             joins.push(std::thread::spawn(move || {
                 barrier.wait();
                 let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"tools/list\"}}");
-                let v = parse_line(&line).expect("parse");
+                let v = parse_line(line.as_bytes()).expect("parse");
                 assert_eq!(v["id"], i);
             }));
         }
