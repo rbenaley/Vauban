@@ -418,6 +418,27 @@ every line `ok`.
    is sealed with `session_expired`, or with `expired` when web's
    periodic recheck ends it first (as in N.1).
 
+## N2 -- a stop or a crash leaves no unsealed recording
+
+Both cuts end every open visit: run this on an instance nobody uses.
+
+1. Open a visit, call one tool, then stop Vauban normally (`SIGTERM` to
+   the supervisor) without closing the client. Expected: the visit's
+   directory holds a `meta.json` with `partial` `false`; the last line of
+   `session.mcp.jsonl` is `session_end` with `reason` `mcp_proxy_restart`;
+   the WORM log has its `McpRecordingFinalized` line with the same digest.
+2. Start Vauban. Expected: the visit is *terminated*, and its recording
+   page shows the digest without *Incomplete recording*.
+3. Open another visit, call one tool, then kill the MCP proxy (`kill -9`
+   on `vauban-proxy-mcp`). Expected: the visit is ended with
+   `mcp_proxy_restart`. After `hydration_missing_meta_grace_secs` (300 s)
+   plus a few seconds, its page shows a digest and *Incomplete recording*,
+   and the WORM log has a `McpRecordingFinalized` line with `sealed_by`
+   `web` and `reason` `proxy_left_no_seal`.
+4. Point a client with `--transport direct` at an asset that wants the
+   tunnel. Expected: `tunnel_required`. Close the client: the visit is no
+   longer among the open sessions.
+
 ## O -- arguments: verify or refuse
 
 1. Switch `unverifiable_tool` on, run Discover tools on the asset.

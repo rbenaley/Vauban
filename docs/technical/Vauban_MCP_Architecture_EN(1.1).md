@@ -511,7 +511,9 @@ visit before the next request and says the client's `initialize` and
 `notifications/initialized` again; hop 1 makes every check again, so
 this widens nothing. When the client stops (SIGTERM, SIGINT or SIGHUP), the
 shim ends its visit with `POST /api/v1/sessions/{id}/terminate` and the
-same key, within 1.5 s; a visit cut or expired is left alone. When stdin
+same key, within 1.5 s; a visit cut or expired is left alone. A visit
+refused because its asset wants the tunnel (`-32003` `tunnel_required`)
+still stands, and is ended the same way. When stdin
 closes, what was already asked is answered for 10 s at most, then the visit
 ends the same way. A client may kill the shim sooner (Claude Code 2.1.357
 sends SIGINT, SIGTERM 100 ms later, and kills at 500 ms): vauban-web ends
@@ -1722,6 +1724,36 @@ A result that arrives after the recording is sealed (a call still
 running when the visit ended) reaches the WORM log with `jsonl_error`
 saying why the visit's JSONL misses it.
 
+**Every recording is closed and sealed.**
+
+- *Vauban stops.* The supervisor stops the MCP proxy first, for at most
+  10 s, and goes on leasing files while vauban-audit still runs. The proxy
+  ends every open visit (`session_end`, reason `mcp_proxy_restart`), seals
+  its recording and waits for vauban-audit to answer the WORM line, for at
+  most 9 s; then the other services are told to stop. Eight recordings
+  are sealed at once, so with too many visits for that time some are
+  sealed whole, and web seals the rest as below.
+- *The proxy is killed.* The next proxy may not read a recording back, so
+  it cannot seal it. Web may read recordings, never write them: once no
+  seal can come any more (`hydration_missing_meta_grace_secs`, 300 s after
+  the end), it hashes `session.mcp.jsonl` and `session.cast`, puts a
+  `McpRecordingFinalized` line on record (`sealed_by` `web`, `reason`
+  `proxy_left_no_seal`, `partial` `true`, `equivalence_verified` `false`)
+  and only then shows the digest, with *Incomplete recording*. If the audit
+  service refuses the line, nothing is shown and the next pass tries again.
+  There is no `session_end` line and no `meta.json` in that case. An empty
+  `meta.json` counts as missing: the proxy was killed before it wrote it.
+- *Limits.* This seal proves the files did not change since web read them,
+  not since the proxy died. A visit already marked "integrity unavailable"
+  before this version stays so. If a `meta.json` could not be written, or
+  is deleted before web has read it, the WORM log holds two lines for the
+  visit, the proxy's and web's: that pair is the trace of it.
+
+**Visits that open together.** A comparison of a server's cards is written
+to every visit of that server, also to one whose recording is still being
+created: its lines are kept (64 at most) and written right after its
+`session_open`.
+
 Redaction (`shared::json_redact`, fixed list, not configurable) masks
 values under sensitive keys (`password`, `passwd`, `pwd`, `passphrase`,
 `token`, `api_key`, `authorization`, `cookie`, `credentials`,
@@ -2325,6 +2357,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| A visit refused for its transport still stands and ends with its client (`a_visit_refused_for_its_transport_still_stands`, `a_visit_refused_for_its_transport_ends_with_its_client`); a journal cut in the middle of a line is sealed as it is (`a_journal_cut_in_the_middle_of_a_line_is_sealed_as_it_is`); an unsealed MCP recording is sealed past the grace, the other kinds keep their rule (`an_unsealed_mcp_recording_is_sealed_past_the_grace`, `only_an_unsealed_mcp_recording_is_sealed_here`) | `vauban-mcp/src/visit.rs`, `vauban-web/src/services/recording_hydrator/mcp_seal.rs`, `vauban-web-evidence/src/hydrator/pipeline.rs` |
 | A call without arguments is the step with none, a call planned twice runs twice, an older mission still replays (`a_call_without_arguments_is_the_step_with_none`, `a_call_planned_twice_runs_twice`, `a_mission_without_the_order_of_its_answers_still_replays`), and a mission sealed by the version before runs and settles (`a_mission_of_the_version_before_still_runs_and_settles`) | `shared/src/mcp_mandate.rs` |
 | The server's session: an `initialize` names none (`an_initialize_names_no_session`), a forgotten one is renewed on the next connection (`a_forgotten_session_is_renewed_on_the_next_connection`) | `vauban-proxy-mcp/src/mcp_client_tests.rs` |
 | The shim answers a bad line and puts the `id` back on a refusal without one (`a_bad_line_is_answered`, `a_refusal_without_an_id_answers_the_request`), and ends its visit once (`the_visit_ends_with_its_client`) | `vauban-mcp/src/lib.rs`, `vauban-mcp/src/visit.rs` |
@@ -2383,6 +2416,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| The MCP proxy is stopped before every other service, served by the real dispatcher (`mcp_proxy_is_stopped_before_every_other_service`); the production open announces its recording, the binary seals on stop and waits less than its supervisor (`the_stop_and_the_open_keep_their_seams`) | `vauban-supervisor/src/main.rs`, `vauban-proxy-mcp/src/mcp_stop_tests.rs` |
 | Both open paths give the database connection back before the proxy opens the visit, and write who granted it; the API handler still names no decision (`check_mcp_hitl_web_only.sh`) | `vauban-web/src/services/mcp_session.rs`, `vauban-proxy-mcp/scripts/check_mcp_hitl_web_only.sh` |
 | Create and edit of an MCP rule both read "Require approval" from the one form they share (`both_saves_read_the_approval_box_of_the_shared_form`) | `vauban-web/src/handlers/web/mcp_access.rs` |
 | The largest arguments view and the largest plan fit web's channel (`a_waiting_call_always_fits_the_channel_to_web`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
@@ -2433,6 +2467,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Whatever the order of a visit's announcement, lines, opening and end, every accepted line is in the recording, `session_open` first and nothing after `session_end` (`prop_a_recording_keeps_every_accepted_line`); any file is hashed whole and its lines counted (`prop_any_file_is_hashed_whole_and_its_lines_counted`) | `vauban-proxy-mcp/src/mcp_stop_tests.rs`, `vauban-web/src/services/recording_hydrator/mcp_seal.rs` |
 | Whatever the order of calls and settles, a repeated call runs as often as it was approved, never more (`a_repeated_call_runs_as_often_as_it_was_approved`) | `shared/tests/mcp_mandate_proptest.rs` |
 | Calls in any order, each ending in any way, a failure included: a step never runs twice nor before every predecessor succeeded (`a_sealed_step_runs_once_and_in_order`) | `shared/tests/mcp_mandate_proptest.rs` |
 | Whatever else is posted, the approval box is on exactly when its field is there (`the_approval_box_is_on_exactly_when_posted`) | `vauban-web/src/handlers/web/mcp_access.rs` |
@@ -2488,6 +2523,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Thirty open visits are all ended, sealed and on record when Vauban stops (`battle_every_open_visit_is_sealed_when_vauban_stops`); comparisons racing an open lose no line (`battle_comparisons_racing_an_open_lose_no_line`); the visits a dead proxy left are ended, then sealed once each (`battle_visits_a_dead_proxy_left_are_ended_then_sealed`) | `vauban-proxy-mcp/src/mcp_stop_tests.rs`, `vauban-web/tests/web/mcp_unsealed_recording_e2e_test.rs` |
 | More opens at once than the pool has connections all end, none waits for the pool timeout (`battle_more_opens_than_connections_never_freeze_the_web`); twenty thousand audit replies, a refusal last, never block vauban-audit (`battle_twenty_thousand_audit_acks_never_block_vauban_audit`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs`, `vauban-proxy-mcp/src/audit.rs` |
 | Opens racing the edit that starts to require an approval: none opens once the edit is saved (`battle_no_visit_opens_once_the_requirement_is_saved`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs` |
 | A terminate landing before the first or the second file of a recording opens: the open is refused, no visit stays, the recording is sealed with the reason (`battle_a_terminate_while_the_recording_opens_seals_it`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
@@ -2535,6 +2571,8 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Stop and crash: the proxy gets its last leases before the others stop (`mcp_proxy_seals_its_recordings_before_the_others_stop`, `e2e_a_stop_ends_the_mcp_proxy_then_the_others`); a proxy that hangs, a supervisor that leases nothing or an audit that never answers holds the stop no longer than its time (`attack_an_mcp_proxy_that_hangs_does_not_hold_the_shutdown`, `attack_a_silent_supervisor_does_not_hold_the_stop`, `attack_an_audit_that_never_answers_does_not_hold_a_seal`, `attack_work_that_never_ends_is_left_at_its_time`, `attack_a_seal_still_waiting_does_not_hold_the_end_of_the_process`); web seals what a dead proxy left, only when no other seal can come, and shows no seal the audit refused (`e2e_a_recording_its_proxy_left_unsealed_is_sealed_as_incomplete`, `e2e_only_a_recording_without_a_seal_to_come_is_sealed_by_web`, `e2e_a_start_of_web_and_a_late_cut_seal_too`, `attack_a_seal_the_audit_refuses_is_not_shown`, `attack_an_unreadable_journal_is_not_a_lost_recording`, `attack_a_refused_seal_is_never_taken_for_a_lost_recording`) | `vauban-supervisor/src/main.rs`, `vauban-proxy-mcp/src/mcp_stop_tests.rs`, `vauban-web/tests/web/mcp_unsealed_recording_e2e_test.rs`, `vauban-web-evidence/src/hydrator/pipeline.rs` |
+| A comparison during an open is in that visit's recording (`e2e_a_comparison_during_an_open_is_in_that_visits_recording`), the lines kept meanwhile are bounded and go with a failed open (`attack_early_lines_are_bounded_and_go_with_a_failed_open`); a direct client of a tunnel asset leaves no visit open (`attack_a_visit_refused_for_its_transport_is_not_left_open`) | `vauban-proxy-mcp/src/mcp_stop_tests.rs`, `vauban-mcp/tests/visit_e2e_test.rs` |
 | Real clients: the messages of Claude Code, its own `_meta` keys included (`e2e_the_requests_of_claude_code_are_served`); another `_meta` key never reaches the server (`attack_unlisted_meta_never_reaches_the_server`) | `vauban-proxy-mcp/src/mcp_client_tests.rs`, `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | A server that restarts: the call runs once in a new session (`e2e_a_restarted_server_gets_the_initialize_again`), nothing is sent to one back in another version, after a cut, or for ever (`attack_a_server_back_in_another_version_gets_no_call`, `attack_a_visit_cut_during_the_renewal_sends_nothing_more`, `attack_a_server_that_always_forgets_is_asked_twice`); a connection that dies during the renewal is replaced (`attack_a_connection_that_dies_during_the_renewal_is_replaced`, `e2e_a_visit_survives_a_restart_that_closes_its_connection`); a 404 that carries the answer is not sent again (`attack_a_404_that_carries_the_answer_is_not_sent_again`) | `vauban-proxy-mcp/src/mcp_client_tests.rs` |
 | An approval survives a call that was not sent, never one that may have run (`an_approval_survives_a_call_that_was_not_sent`, `attack_an_approval_whose_call_may_have_run_is_spent`); an intent the audit refuses is closed (`an_intent_the_audit_refuses_is_closed_as_not_sent`) | `vauban-proxy-mcp/src/mcp_client_tests.rs` |
@@ -2623,6 +2661,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| The end line and WORM reason of a visit Vauban's stop ended (`wire_the_end_of_a_visit_vauban_stopped_is_frozen`); the whole audit line of a seal web made, `sealed_by` and `proxy_left_no_seal` included (`wire_the_audit_line_of_a_web_seal_is_frozen`) | `vauban-proxy-mcp/src/mcp_stop_tests.rs`, `vauban-web/src/services/recording_hydrator/mcp_seal.rs` |
 | The event `mcp_server_session_renewed`, the refusal of a `_meta` key spelled like Vauban's, the shim's answers to a bad line (`forwarded_meta_and_its_refusal_are_frozen`, `a_bad_line_is_answered`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs`, `vauban-mcp/src/lib.rs` |
 | Step outcome `failed` (`shared/tests/mcp_wire_frozen_test.rs`); call outcome `unknown` with `request_dropped`, `mcp_caller_unverifiable`, "vauban-audit refuses audit events", "upstream answer holds too many JSON values" (`the_audit_fix_literals_are_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The proxy's refusal of a visit ended while opening, `Session terminated`, which vauban-web turns into the 409 (`the_refusal_of_a_visit_ended_while_opening_is_frozen`) | `shared/tests/mcp_wire_frozen_test.rs` |
@@ -2666,6 +2705,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Vauban stopped, then the MCP proxy killed, during a visit: both recordings are sealed; a direct client of a tunnel asset leaves no visit open | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section N2) |
 | Claude Code lists and calls the tools, goes on after the MCP server restarted, and its visit ends with it | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section V2, steps 2, 5 and 6) |
 | A failed step stops its mission, the plan shows its order, the upstream secret is asked again on a new address, an abandoned call is recorded as unknown | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section Z2) |
 | "Require approval" ticked then unticked on the MCP rule form, and a visit ended while it opens (Y2) | `docs/runbooks/mcp_staging_gwt_acceptance.md` |
