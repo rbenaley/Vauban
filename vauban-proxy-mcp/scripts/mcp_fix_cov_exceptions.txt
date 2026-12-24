@@ -73,7 +73,7 @@ vauban-supervisor/src/main.rs:~handle_audit_log_file_request(request_id, &segmen
 # hyper hands the request back only when the connection closes between
 # `ready()` and `try_send_request` (a race); the Lost branch next to it and
 # the NotSent from `ready()` are tested. A run may hit it by chance.
-vauban-proxy-mcp/src/upstream_http.rs:615  # [race:UpstreamError::NotSent] connection closed between ready() and try_send_request
+vauban-proxy-mcp/src/upstream_http.rs:628  # [race:UpstreamError::NotSent] connection closed between ready() and try_send_request
 
 # MCP access matrix: Askama render of a fixed template cannot fail at run time.
 vauban-web/src/handlers/web/mcp_access.rs:655
@@ -137,7 +137,7 @@ vauban-proxy-mcp/src/main.rs:~reason = %refusal.detail(),
 # `if fresh` around an info! whose fields are evaluated only when INFO is
 # enabled for the proxy, which `cargo test` does not install. The path is
 # tested (a_tool_one_caller_cannot_see_stays_with_the_others).
-vauban-proxy-mcp/src/server_compare.rs:512
+vauban-proxy-mcp/src/server_compare.rs:518
 
 # Production main starts the drift mail sweep; tests start it themselves
 # (the_sweep_sends_a_mail_left_due_at_start).
@@ -163,7 +163,7 @@ vauban-web/src/tasks/cleanup.rs:~Err(e) => error!(error = %e, "Failed to release
 # refuses it; the refusal (fail closed, no unsigned request) cannot run.
 # The header itself is tested (a_signed_identity_rides_every_request_and_verifies).
 vauban-proxy-mcp/src/upstream_http.rs:~UpstreamError::Protocol("signed identity is not a header value".into())
-vauban-proxy-mcp/src/upstream_http.rs:592
+vauban-proxy-mcp/src/upstream_http.rs:605
 # Fail-closed branches of the JSON Schema checker that no input reaches:
 # - 1275: `decimal()` fails only if Rust's `{:e}` text of a finite f64 did
 #   not parse back (an integer is always exact); `num()` already refuses
@@ -327,7 +327,7 @@ vauban-web/src/ipc/proxy_mcp.rs:~Err(_) => Vec::new(),  # poisoned mutex
 vauban-web/src/handlers/mcp_relay.rs:~Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),  # RateLimiter::check never returns Err
 # The virtual "All assets" group is seeded by migration and holds every
 # asset, so an asset is never in no group at all.
-vauban-web/src/services/mcp_drift.rs:663  # return None when the asset is in no group (virtual group always present)
+vauban-web/src/services/mcp_drift.rs:666  # return None when the asset is in no group (virtual group always present)
 vauban-web/src/services/mcp_session.rs:183  # return when the asset is in no group (virtual group always present)
 vauban-web/src/services/mcp_session.rs:258  # same
 # A database error (not a refusal) from the last-superuser check, between

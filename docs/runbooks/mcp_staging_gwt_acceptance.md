@@ -959,7 +959,11 @@ lab's API key and CA, on the "local mcp ops" asset:
    after a second `initialize`; the visit JSONL has one
    `mcp_server_session_renewed`.
 6. Quit Claude Code. Pass: within two seconds the visit is no longer among
-   the open sessions.
+   the open sessions. In the audit log its reason is `owner_ended`, and
+   My Requests offers no **Contest** for it.
+7. Repeat step 5, but stop the lab server for a few seconds, call a tool
+   while it is down (an error is expected), start it and call again. Pass:
+   the last call answers without restarting Claude Code.
 
 ## Y -- drift notices are checked against the visit
 
