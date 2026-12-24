@@ -308,10 +308,10 @@ def section_v() -> None:
           f"server tools/call {calls_before} -> {calls_after}")
     err = out.get("error") or {}
     check(
-        out["_http"] == 502 and err.get("code") == -32010
+        out["_http"] == 200 and err.get("code") == -32010
         and err.get("message") == "upstream_protocol_error"
         and bool((err.get("data") or {}).get("detail")) and "result" not in out,
-        "V.1: an empty upstream answer is HTTP 502, -32010 upstream_protocol_error with"
+        "V.1: an empty upstream answer is HTTP 200, -32010 upstream_protocol_error with"
         " data.detail, never a result",
         json.dumps(out)[:240],
     )
@@ -421,16 +421,14 @@ def section_w3() -> None:
         lab_mode(None)
     check(bool(started), "W3: the first of the eight slow_echo calls reached the server")
     err = out.get("error") or {}
-    # Tunnel: the proxy answers, under the request's id. Direct: vauban-web
-    # caps one ticket before the proxy sees the ninth; it never reads the id.
-    want_id = 699 if v.mcp.transport == "tunnel" else None
+    # The proxy answers under the request's id, on both transports.
     step = "W3.1" if v.mcp.transport == "tunnel" else "W3.2"
     check(
-        http == 503 and out.get("id") == want_id and err.get("code") == -32029
+        http == 200 and out.get("id") == 699 and err.get("code") == -32029
         and err.get("message") == "rate_limited"
         and err.get("data") == {"reason": "relay_busy", "message": VISIT_BUSY_SENTENCE}
         and took < SLOW_SECONDS,
-        f"{step}: with eight calls in flight, a ninth gets HTTP 503, -32029 rate_limited,"
+        f"{step}: with eight calls in flight, a ninth gets HTTP 200, -32029 rate_limited,"
         " data.reason relay_busy and its sentence, at once",
         f"HTTP {http} in {took:.1f}s {json.dumps(out)[:240]}",
     )

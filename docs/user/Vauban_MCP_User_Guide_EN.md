@@ -294,7 +294,13 @@ Point the assistant at that command as a stdio MCP server. The first connection 
 
 A tunnel stays open while the agent sends requests with a valid ticket. It closes after 5 minutes without one, after three requests in a row answered without a valid ticket (a wrong or expired ticket, a body that is not JSON, a request whose body does not arrive within 10 seconds), and at the latest when the visit could end. A client that stops reading its socket loses the tunnel. The shim opens a new tunnel when it needs one. A browser cannot open a tunnel (403).
 
-One visit has at most 8 requests in flight at once, whatever its transport and however its `Authorization` header is spaced, so one agent cannot take the relay every other agent shares. A ninth request is answered at once, never queued: HTTP 503, `-32029` `rate_limited`, `data.reason` `relay_busy` and the message "Too many requests of this session are in flight; retry once one of them has been answered." When every relay slot of the bastion is taken, the answer is the same with "Vauban is relaying too many requests; retry in a moment." Retry once an earlier request is answered: `relay_busy` never counts as a refusal and never ends the visit.
+One visit has at most 8 requests in flight at once, whatever its transport and however its `Authorization` header is spaced, so one agent cannot take the relay every other agent shares. A ninth request is answered at once, never queued, under its own `id`: `-32029` `rate_limited`, `data.reason` `relay_busy` and the message "Too many requests of this session are in flight; retry once one of them has been answered." When every relay slot of the bastion is taken, the answer is the same with "Vauban is relaying too many requests; retry in a moment." Retry once an earlier request is answered: `relay_busy` never counts as a refusal and never ends the visit.
+
+A call that fails (the server is down, too slow, or answers badly) is a JSON-RPC error under the `id` of that call, over HTTP 200: only that call failed, the client keeps its session and its other calls. HTTP 401 means the ticket or the visit is over.
+
+Vauban relays what the agent asks the server, not what the server asks the agent. A tool that asks the user a question, or asks the client's model or folders, in the middle of a call ends with `upstream_asked_client`: nobody was asked, and the call may have run in part. Give such a tool everything it needs in its arguments, or do not approve it.
+
+`vauban-mcp` adds a sentence to the short codes Vauban answers with, because assistants show nothing else: `invalid_params: missing required argument: id`. The code itself (`error.code`, `error.data`) is unchanged for programs.
 
 A bastion whose certificate comes from a private CA needs that CA: add `--ca-file <ca.pem>`. With Claude Code, register the shim once (the key stays in its file):
 
@@ -379,6 +385,10 @@ sometimes with `-32003` if the proxy has already forgotten the visit.
 Nothing reaches the MCP server after that. The visit's page shows an
 access decision that names the reason, and the person can contest it like
 any other cut.
+
+The page of an ended visit says **Why it ended** and **Ended by**, and
+links to the access decision when there is one. Its recording is shown
+there too, also when the visit simply expired.
 
 **Deleting the asset.** Every open visit on that asset ends, including
 visits that were paused. The agent cannot open a new one either: hop 1
