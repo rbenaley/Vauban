@@ -229,7 +229,7 @@ Replay is the same player as SSH. Full audit evidence stays on the server.
 1. Authenticate with `vbn_…` (rights ≤ the human owner).
 2. `POST /api/v1/mcp/sessions` with the asset id and a justification of 10 to 1000 characters.
 3. Keep `url` + `vbw_…` + expiry.
-   A **503** means something did not answer (the MCP server cannot be reached, or the Vauban vault): try again in a moment. A **500** will not pass by itself: tell an administrator, who finds the reason in the Vauban log.
+   A **503** means something did not answer (the MCP server cannot be reached, or the Vauban vault): try again in a moment. If it says that the server does not present the certificate Vauban expects, trying again does not help: an administrator checks the server, then pins its new certificate on the asset. A **500** will not pass by itself: tell an administrator, who finds the reason in the Vauban log.
 4. Every MCP request goes to `url` (`https://<bastion>/mcp`) with that ticket. A client that can set `Authorization: Bearer` posts there directly. A client that only speaks stdio runs the `vauban-mcp` shim, which opens the same URL through the tunnel. Hosted connectors that require MCP OAuth are not supported ([ADR 009](../adr/009-mcp-no-oauth-for-now.md)).
    If the connection drops after the shim sent a `tools/call`, it never sends it again: the agent gets `-32603` `vauban_outcome_unknown`, *It may have run. Check its effect before calling again.* The shim speaks HTTPS only and follows no redirect.
 

@@ -846,7 +846,9 @@ because the server changed it) or a pause causes never count.
 5. Stop the lab MCP server and open a visit. Pass: hop 1 answers 503,
    *The MCP server cannot be reached. Try again in a moment; if it
    lasts, tell an administrator.*; no visit is left in the list. Start
-   the server again: the visit opens.
+   the server again: the visit opens. Start it with another certificate:
+   hop 1 answers 503, *The MCP server does not present the certificate
+   Vauban expects, so nothing was sent to it.* …
 
 ## W3 -- one visit cannot hold the relay
 

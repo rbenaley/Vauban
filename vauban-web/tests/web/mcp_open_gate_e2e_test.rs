@@ -361,7 +361,8 @@ async fn attack_a_visit_ended_while_it_opens_gives_no_ticket() {
 
 /// What may come back by itself answers 503 with a sentence that says to
 /// try again: an MCP server that takes no connection (the supervisor or
-/// the proxy says so), a vault that does not answer. The cause stays in
+/// the proxy says so) or no TLS handshake, a vault that does not answer. A
+/// server with another certificate says so too. The cause stays in
 /// the log, no row and no ticket are left. A refusal that will not pass
 /// later stays a 500 that says nothing of trying again.
 #[tokio::test]
@@ -374,6 +375,7 @@ async fn attack_an_open_that_may_pass_later_says_so_and_leaks_no_cause() {
     grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
     let server_down = "The MCP server cannot be reached. Try again in a moment; if it lasts, tell an administrator.";
     let vault_down = "The Vauban vault is not answering. Try again in a moment; if it lasts, tell an administrator.";
+    let other_certificate = "The MCP server does not present the certificate Vauban expects, so nothing was sent to it. Tell an administrator: they must check the server, then pin its new certificate.";
     let refused = "Internal server error";
 
     for (broker, answer, status, says) in [
@@ -400,6 +402,18 @@ async fn attack_an_open_that_may_pass_later_says_so_and_leaks_no_cause() {
             ),
             503,
             vault_down,
+        ),
+        (
+            Some(true),
+            Some("MCP upstream TLS failed: tls handshake eof"),
+            503,
+            server_down,
+        ),
+        (
+            Some(true),
+            Some("MCP upstream certificate changed: Expected pinned SPKI SHA256:abc"),
+            503,
+            other_certificate,
         ),
         (Some(true), Some("Credential refused: forged"), 500, refused),
         (Some(true), Some("Access denied"), 500, refused),

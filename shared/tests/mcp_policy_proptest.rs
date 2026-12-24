@@ -14,6 +14,18 @@ fn tool_name() -> impl Strategy<Value = String> {
 }
 
 proptest! {
+    /// Whatever a server makes a handshake fail with, the caller reads the
+    /// frozen sentence of the failure, never a word of the cause.
+    #[test]
+    fn a_failed_handshake_never_carries_the_cause(cause in "\\PC{0,60}", changed in any::<bool>()) {
+        let (start, says) = if changed {
+            ("MCP upstream certificate changed", "The MCP server does not present the certificate Vauban expects, so nothing was sent to it. Tell an administrator: they must check the server, then pin its new certificate.")
+        } else {
+            ("MCP upstream TLS failed", "The MCP server cannot be reached. Try again in a moment; if it lasts, tell an administrator.")
+        };
+        prop_assert_eq!(open_retry_sentence(&format!("{start}: {cause}")), Some(says));
+    }
+
     /// Whatever the proxy answers, the caller reads one of the two frozen
     /// sentences or nothing: never a word of the cause.
     #[test]
