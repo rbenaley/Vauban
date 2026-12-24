@@ -260,7 +260,7 @@ All under the `recording.*` prefix:
 |---|---|---|
 | `hydration_enabled` | `true` | Spawn the bootstrap + per-call-site enqueue + daily cron at boot |
 | `hydration_batch_size` | `50` | Max rows per bootstrap/cron pass |
-| `hydration_missing_meta_grace_secs` | `300` | After this delay, missing `meta.json` flips from "retry" to "marked lost" |
+| `hydration_missing_meta_grace_secs` | `300` | After this delay, missing `meta.json` flips from "retry" to "marked lost"; an MCP recording that has a journal is sealed by web as incomplete instead |
 | `hydration_enqueue_delay_secs` | `5` | PRIMARY grace between `UPDATE disconnected_at` and the actual hydrate call |
 | `recording_daily_cron_timezone` | `Europe/Brussels` | IANA timezone shared by hydrator + reaper SAFETY crons |
 | `hydration_daily_cron_hour` | `4` | Local hour (0..=23) at which the SAFETY reconciliation runs |

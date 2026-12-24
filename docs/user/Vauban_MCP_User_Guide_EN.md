@@ -309,7 +309,7 @@ claude mcp add --scope local vauban -- vauban-mcp \
 
 The shim writes only JSON-RPC messages on stdout, one per line: nothing for a notification. If Vauban's answer to a request is empty or not JSON, the client gets `-32603` (`vauban_empty_answer` or `vauban_answer_not_json`) instead of waiting. A line that is not JSON gets `-32700`, one over 1 MiB or a batch of requests gets `-32600`, and the shim goes on. When no answer comes within 150 seconds (a lost network, a laptop that slept), a call gets `vauban_outcome_unknown`: it may have run, check before calling again.
 
-**When the client stops.** The shim ends its visit, so it no longer counts among the user's open sessions. My Requests offers no **Contest** for a visit its own user ended. If the client only closes the shim's input, a call still running has 10 seconds to answer, then the visit ends. If Vauban cannot be reached at that moment, the visit ends at its time.
+**When the client stops.** The shim ends its visit, so it no longer counts among the user's open sessions. My Requests offers no **Contest** for a visit its own user ended. If the client only closes the shim's input, a call still running has 10 seconds to answer, then the visit ends. If Vauban cannot be reached at that moment, the visit ends at its time. The same holds for a client that connects directly to an asset that wants the tunnel: it is refused (`tunnel_required`), and its visit ends with it.
 
 **When the visit cannot open.** The shim opens the visit on the client's first message, and a refusal is the answer to that message, so the client shows it: `Vauban did not open the visit (HTTP 403): …` followed by Vauban's sentence (approval required, no access rule, revoked key…). The shim keeps running: once the cause is fixed, the next request opens the visit, with nothing to restart. If Vauban cannot be reached, the request gets `Vauban was not reached, the request was not run`; send it again later.
 
@@ -443,7 +443,7 @@ checked against the rules as they are now.
 - MCP justification is **always** required, even when SSH does not require one.
 - Every MCP session has an end time (default 1 hour). After that it is cut.
 - If an agent leaves before the answer to a call, the recording says `unknown` for that call: it may have run.
-- If the recording page says *Incomplete recording*, the visit was cut before its recording was closed, or some events could not be written.
+- If the recording page says *Incomplete recording*, the visit was cut before its recording was closed, or some events could not be written. When Vauban is stopped normally, the open visits are closed and sealed first, so their recordings are complete. If the MCP proxy crashed, Vauban seals what was recorded about five minutes later, and the page says *Incomplete recording*.
 - While the audit log refuses events, no call goes to the MCP server (`-32010` `recording_sync_failed`). Calls go on by themselves once it accepts events again.
 - When a tool is switched to **Require plan**, an approval given before for one call no longer passes: the agent must send a plan.
 - Removing access cuts open visits at once (see "What ends an agent's visit"). About every 30 s Vauban also rechecks rights as a safety net, and resends the cut if the proxy missed it.
