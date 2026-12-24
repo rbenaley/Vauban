@@ -35,6 +35,38 @@ pub struct SessionDetail {
     pub created_at_raw: DateTime<Utc>,
     pub connected_at_raw: Option<DateTime<Utc>>,
     pub disconnected_at_raw: Option<DateTime<Utc>>,
+    /// How an MCP visit ended; `None` while it is open and for the others.
+    pub mcp_end: Option<McpEnd>,
+}
+
+/// Why an MCP visit ended, in words, and the decision its user may contest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpEnd {
+    pub why: &'static str,
+    /// Who or what ended it, when it was a decision.
+    pub by: Option<String>,
+    pub decision_id: Option<String>,
+}
+
+impl McpEnd {
+    /// What the row of a session says about its end.
+    #[must_use]
+    pub fn of(
+        session_type: &str,
+        status: &str,
+        (reason, actor, decision_id): (Option<&str>, Option<&str>, Option<String>),
+        ended_by_its_user: bool,
+    ) -> Option<Self> {
+        use crate::services::access_decision::{actor_label, reason_label};
+        if session_type != "mcp" || status != "terminated" {
+            return None;
+        }
+        Some(Self {
+            why: reason.map_or("No reason was recorded", reason_label),
+            by: actor.filter(|_| !ended_by_its_user).map(actor_label),
+            decision_id: decision_id.filter(|_| !ended_by_its_user),
+        })
+    }
 }
 
 impl SessionDetail {
@@ -239,7 +271,26 @@ mod tests {
                     .unwrap()
                     .with_timezone(&Utc),
             ),
+            mcp_end: None,
         }
+    }
+
+    /// Only an MCP visit that is over says how it ended; its user's own end
+    /// is no decision of anybody.
+    #[test]
+    fn mcp_end_says_why_who_and_which_decision() {
+        let d = || Some("D-1".to_string());
+        let cut = (Some("refusal_flood"), Some("system:mcp_recheck"), d());
+        assert!(McpEnd::of("ssh", "terminated", cut.clone(), false).is_none());
+        assert!(McpEnd::of("mcp", "active", cut.clone(), false).is_none());
+        let end = McpEnd::of("mcp", "terminated", cut, false).unwrap();
+        assert!(end.why.contains("refused") && end.by.is_some());
+        assert_eq!(end.decision_id, d());
+        let own = (Some("owner_ended"), Some("user:7"), d());
+        let end = McpEnd::of("mcp", "terminated", own, true).unwrap();
+        assert_eq!((end.by, end.decision_id), (None, None));
+        let none = McpEnd::of("mcp", "terminated", (None, None, None), false).unwrap();
+        assert_eq!(none.why, "No reason was recorded");
     }
 
     // Tests for status_class()

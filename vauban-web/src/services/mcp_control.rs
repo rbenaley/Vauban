@@ -238,7 +238,7 @@ async fn apply_proxy_termination(
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
     let reason: String = reason.chars().take(200).collect();
-    let ended = diesel::update(
+    let ended: Option<i32> = diesel::update(
         proxy_sessions
             .filter(uuid_col.eq(session_uuid))
             // The MCP proxy speaks for MCP visits only.
@@ -250,15 +250,51 @@ async fn apply_proxy_termination(
         disconnected_at.eq(Some(chrono::Utc::now())),
         termination_reason.eq(Some(reason.clone())),
     ))
-    .execute(&mut conn)
+    .returning(crate::schema::proxy_sessions::id)
+    .get_result(&mut conn)
     .await
+    .optional()
     .map_err(AppError::Database)?;
     drop(conn);
-    if ended > 0 {
+    if let Some(id) = ended {
+        show_recording_of_ended_visit(state, id);
         info!(session_id = %session_uuid, reason = %reason, "MCP visit ended by the proxy");
         crate::services::session_termination::broadcast_session_list_updates(state).await;
     }
     Ok(())
+}
+
+/// Put the recording of a visit that just ended on its row, for every way a
+/// visit ends: a first look once the proxy has had time to seal it, and a
+/// second one once no seal can come any more, which takes a late seal or
+/// seals what a dead proxy left. A look at a visit already done is a no-op.
+pub(crate) fn show_recording_of_ended_visit(state: &AppState, session_pk: i32) {
+    use crate::services::recording_hydrator::{enqueue_hydration, mcp_place};
+    if !state.config.recording.mcp_recording_enabled() {
+        return;
+    }
+    // Its own task and connection: some callers still hold theirs.
+    let state = state.clone();
+    std::mem::drop(tokio::spawn(async move {
+        let recording = &state.config.recording;
+        let base = &recording.storage_path;
+        if let Err(e) =
+            mcp_place::place_recordings_of_ended_visits(&state.db_pool, base, Some(session_pk))
+                .await
+        {
+            tracing::warn!(session_pk, error = %e, "place of an MCP recording not written; the next start of web or daily pass writes it");
+        }
+        for wait in [
+            recording.hydration_enqueue_delay_secs,
+            recording.hydration_missing_meta_grace_secs + 5,
+        ] {
+            std::mem::drop(enqueue_hydration(
+                &state,
+                session_pk,
+                std::time::Duration::from_secs(wait),
+            ));
+        }
+    }));
 }
 
 /// Tell supervisors a visit was suspended or resumed. No id, user or
@@ -353,5 +389,47 @@ mod tests {
         assert!(body.contains("\"suspended\"") && body.contains("\"active\""));
         assert!(body.contains("unknown MCP state notify status"));
         assert!(body.contains("broadcast_session_list_updates"));
+    }
+
+    /// Every writer of the end of an MCP visit has its recording shown, and
+    /// the general cleanup, which gives no reason, never ends one.
+    #[test]
+    fn every_end_of_an_mcp_visit_shows_its_recording() {
+        for (file, src) in [
+            ("mcp_control", include_str!("mcp_control.rs")),
+            ("mcp_recheck", include_str!("mcp_recheck.rs")),
+            ("mcp_session", include_str!("mcp_session.rs")),
+            (
+                "session_termination",
+                include_str!("session_termination.rs"),
+            ),
+        ] {
+            let prod = src.split("#[cfg(test)]").next().unwrap();
+            assert!(prod.contains("show_recording_of_ended_visit("), "{file}");
+        }
+        let cleanup = include_str!("../tasks/cleanup.rs");
+        let body = cleanup
+            .split("async fn terminate_expired_proxy_sessions")
+            .nth(1);
+        let body = body.unwrap().split("async fn ").next().unwrap();
+        assert!(body.contains("session_type.ne(SessionType::Mcp)"));
+        // The other services that end sessions do it through one of these.
+        let listed = [
+            "mcp_control",
+            "mcp_recheck",
+            "mcp_session",
+            "session_termination",
+        ];
+        let services = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/services");
+        for entry in std::fs::read_dir(services).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            if !path.is_file() || !name.starts_with("mcp_") || listed.contains(&name.as_str()) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            let prod = src.split("#[cfg(test)]").next().unwrap();
+            assert!(!prod.contains("status.eq(\"terminated\"),"), "{name}");
+        }
     }
 }

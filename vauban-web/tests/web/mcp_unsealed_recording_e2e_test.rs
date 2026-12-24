@@ -344,3 +344,318 @@ async fn attack_an_unreadable_journal_is_not_a_lost_recording() {
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }
+
+const SEALED: &str = r#"{"format":"mcp-jsonl-v1","blake3_hex":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","total_bytes":1,"total_events":7,"duration_ms":1,"partial":false,"equivalence_verified":true}"#;
+
+impl Rig {
+    /// The visit is open again, as the proxy sees it just before its end.
+    async fn reopen(&mut self, app: &TestApp, expires_in_secs: i64) {
+        self.state.config.recording.hydration_enqueue_delay_secs = 0;
+        let mut conn = app.get_conn().await;
+        let now = chrono::Utc::now();
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(self.id)))
+            .set((
+                proxy_sessions::status.eq("active"),
+                proxy_sessions::connected_at.eq(now),
+                proxy_sessions::expires_at.eq(now + chrono::Duration::seconds(expires_in_secs)),
+                proxy_sessions::disconnected_at.eq(None::<chrono::DateTime<chrono::Utc>>),
+                proxy_sessions::recording_path.eq(None::<String>),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let dir = vauban_web_evidence::hydrator::recording_dir_for_session(
+            &self.state.config.recording.storage_path,
+            &self.uuid.to_string(),
+            now,
+        );
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    async fn write_here(&self, app: &TestApp, name: &str, content: &str) {
+        let at = self.row(app).await.connected_at.unwrap();
+        let dir = vauban_web_evidence::hydrator::recording_dir_for_session(
+            &self.state.config.recording.storage_path,
+            &self.uuid.to_string(),
+            at,
+        );
+        std::fs::write(Path::new(&dir).join(name), content).unwrap();
+    }
+
+    /// The row once its recording is on it, or as it is after `secs`.
+    async fn indexed(&self, app: &TestApp, secs: u64) -> ProxySession {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        loop {
+            let row = self.row(app).await;
+            if row.recording_finalized_at.is_some() || tokio::time::Instant::now() > deadline {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn proxy_says(&self, status: &str, reason: &str) {
+        vauban_web::services::mcp_control::apply_proxy_state_notify(
+            &self.state,
+            &self.uuid.to_string(),
+            status,
+            reason,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// A visit the proxy ends by itself shows its recording within seconds,
+/// whatever the reason, and keeps that reason.
+#[tokio::test]
+#[serial]
+async fn e2e_a_visit_the_proxy_ended_shows_its_recording() {
+    let app = TestApp::spawn().await;
+    for reason in [
+        "session_expired",
+        "refusal_flood",
+        "recording_limit",
+        "foreign_mcp_session_id",
+    ] {
+        let mut rig = Rig::new(app, true, 0).await;
+        rig.reopen(app, 600).await;
+        rig.write_here(app, "session.mcp.jsonl", JOURNAL).await;
+        rig.write_here(app, "meta.json", SEALED).await;
+        rig.proxy_says("terminated", reason).await;
+        let row = rig.indexed(app, 10).await;
+        assert!(row.recording_finalized_at.is_some(), "{reason}: not shown");
+        assert_eq!(row.recording_event_count, Some(7), "{reason}");
+        assert!(row.recording_path.is_some() && !row.recording_lossy);
+        assert_eq!(row.termination_reason.as_deref(), Some(reason));
+        assert!(rig.seals().is_empty(), "the proxy's own seal is kept");
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The proxy's seal comes after web looked, or never: the second look
+/// shows the first one and seals the other, both without a daily pass.
+#[tokio::test]
+#[serial]
+async fn battle_a_seal_that_comes_after_the_first_look_is_still_shown() {
+    let app = TestApp::spawn().await;
+    let mut rigs = Vec::new();
+    for _ in 0..6 {
+        let mut rig = Rig::new(app, true, 0).await;
+        rig.state.config.recording.hydration_missing_meta_grace_secs = 1;
+        rig.reopen(app, 600).await;
+        rig.write_here(app, "session.mcp.jsonl", JOURNAL).await;
+        rigs.push(rig);
+    }
+    futures_util::future::join_all(
+        rigs.iter()
+            .map(|r| r.proxy_says("terminated", "session_expired")),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for rig in rigs.iter().take(3) {
+        assert!(rig.row(app).await.recording_finalized_at.is_none());
+        rig.write_here(app, "meta.json", SEALED).await;
+    }
+    for (i, rig) in rigs.iter().enumerate() {
+        let row = rig.indexed(app, 15).await;
+        assert!(row.recording_finalized_at.is_some(), "visit {i}");
+        assert_eq!(row.recording_lossy, i >= 3, "visit {i}");
+        assert_eq!(rig.seals().len(), usize::from(i >= 3), "visit {i}");
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: a word of the proxy about a visit that is over, or paused, or a
+/// session that is not MCP, shows and seals nothing.
+#[tokio::test]
+#[serial]
+async fn attack_only_the_end_of_an_open_mcp_visit_looks_for_its_recording() {
+    let app = TestApp::spawn().await;
+    let mut rigs = Vec::new();
+    for (kind, status, says) in [
+        ("mcp", "terminated", "terminated"),
+        ("mcp", "active", "suspended"),
+        ("ssh", "active", "terminated"),
+    ] {
+        let mut rig = Rig::new(app, true, 0).await;
+        rig.reopen(app, 600).await;
+        rig.write_here(app, "session.mcp.jsonl", JOURNAL).await;
+        rig.write_here(app, "meta.json", SEALED).await;
+        let mut conn = app.get_conn().await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(rig.id)))
+            .set((
+                proxy_sessions::session_type.eq(kind),
+                proxy_sessions::status.eq(status),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        rig.proxy_says(says, "session_expired").await;
+        rigs.push(rig);
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    for rig in &rigs {
+        let row = rig.row(app).await;
+        assert!(row.recording_finalized_at.is_none(), "{}", row.status);
+        assert!(row.termination_reason.is_none(), "{}", row.status);
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Property: after any words of the proxy about one visit, its recording is
+/// on its row exactly when one of them ended it, with that first reason.
+#[tokio::test]
+#[serial]
+async fn prop_a_recording_is_shown_exactly_when_the_visit_ended() {
+    use proptest::strategy::{Strategy, ValueTree};
+    let app = TestApp::spawn().await;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let words = proptest::collection::vec(0..4usize, 0..5);
+    for _ in 0..12 {
+        let case = words.new_tree(&mut runner).unwrap().current();
+        let mut rig = Rig::new(app, true, 0).await;
+        rig.reopen(app, 600).await;
+        rig.write_here(app, "session.mcp.jsonl", JOURNAL).await;
+        rig.write_here(app, "meta.json", SEALED).await;
+        let mut first_end = None;
+        for word in &case {
+            let (status, reason) = [
+                ("suspended", "envelope"),
+                ("active", "resumed"),
+                ("terminated", "session_expired"),
+                ("terminated", "refusal_flood"),
+            ][*word];
+            rig.proxy_says(status, reason).await;
+            if status == "terminated" {
+                first_end.get_or_insert(reason);
+            }
+        }
+        let row = rig
+            .indexed(app, if first_end.is_some() { 10 } else { 0 })
+            .await;
+        assert_eq!(
+            row.recording_finalized_at.is_some(),
+            first_end.is_some(),
+            "{case:?}"
+        );
+        assert_eq!(row.termination_reason.as_deref(), first_end, "{case:?}");
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The general cleanup leaves an expired MCP visit to the MCP checks, which
+/// give its end a reason and tell the proxy; it still ends the others.
+#[tokio::test]
+#[serial]
+async fn e2e_the_general_cleanup_never_ends_an_mcp_visit_without_a_reason() {
+    let app = TestApp::spawn().await;
+    let mut mcp = Rig::new(app, true, 0).await;
+    mcp.reopen(app, -5).await;
+    let mut ssh = Rig::new(app, true, 0).await;
+    ssh.reopen(app, -5).await;
+    let mut conn = app.get_conn().await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(ssh.id)))
+        .set(proxy_sessions::session_type.eq("ssh"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    vauban_web::tasks::cleanup::run_cleanup_pass(&mcp.state, 3600).await;
+    assert_eq!(ssh.row(app).await.status, "terminated");
+    assert_eq!(mcp.row(app).await.status, "active");
+    vauban_web::services::policy_recheck::recheck_tick(&mcp.state, &mut Default::default()).await;
+    let row = mcp.row(app).await;
+    assert_eq!(row.status, "terminated");
+    assert_eq!(row.termination_reason.as_deref(), Some("expired"));
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Visits that ended before their recording was placed on their row (an
+/// older version, a crash of web in between) are repaired by the next start
+/// of web; a visit still open, or never recorded, is left alone.
+#[tokio::test]
+#[serial]
+async fn e2e_a_start_of_web_shows_the_recordings_an_older_version_lost() {
+    let app = TestApp::spawn().await;
+    let mut rigs = Vec::new();
+    for (status, recorded) in [
+        ("terminated", true),
+        ("active", true),
+        ("terminated", false),
+    ] {
+        let mut rig = Rig::new(app, true, 0).await;
+        rig.reopen(app, 600).await;
+        rig.write_here(app, "session.mcp.jsonl", JOURNAL).await;
+        rig.write_here(app, "meta.json", SEALED).await;
+        let mut conn = app.get_conn().await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(rig.id)))
+            .set((
+                proxy_sessions::status.eq(status),
+                proxy_sessions::is_recorded.eq(recorded),
+                proxy_sessions::disconnected_at.eq((status == "terminated").then(chrono::Utc::now)),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        rigs.push(rig);
+    }
+    // One supervisor and one store per visit: a start of web for each.
+    for (i, rig) in rigs.iter().enumerate() {
+        let start = || {
+            vauban_web::tasks::run_bootstrap_hydration(
+                &tokio::runtime::Handle::current(),
+                app.db_pool.clone(),
+                Arc::clone(rig.state.supervisor.as_ref().unwrap()),
+                50,
+                rig.state.config.recording.storage_path.clone(),
+                Duration::from_secs(300),
+                rig.state.broadcast.clone(),
+                rig.state.audit_client.clone(),
+            )
+        };
+        start().await.unwrap();
+        let row = rig.row(app).await;
+        assert_eq!(row.recording_path.is_some(), i == 0, "visit {i}");
+        assert_eq!(
+            row.recording_event_count,
+            (i == 0).then_some(7),
+            "visit {i}"
+        );
+        start().await.unwrap();
+        assert_eq!(rig.row(app).await.recording_path, row.recording_path);
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the audit refuses every seal at the start of web. The start
+/// goes over each recording once and ends, instead of asking for ever.
+#[tokio::test]
+#[serial]
+async fn attack_a_start_of_web_does_not_ask_a_refusing_audit_for_ever() {
+    let app = TestApp::spawn().await;
+    let rig = Rig::new(app, false, 301).await;
+    rig.write("session.mcp.jsonl", JOURNAL);
+    let start = vauban_web::tasks::run_bootstrap_hydration(
+        &tokio::runtime::Handle::current(),
+        app.db_pool.clone(),
+        Arc::clone(rig.state.supervisor.as_ref().unwrap()),
+        50,
+        rig.state.config.recording.storage_path.clone(),
+        Duration::from_secs(300),
+        rig.state.broadcast.clone(),
+        rig.state.audit_client.clone(),
+    );
+    tokio::time::timeout(Duration::from_secs(20), start)
+        .await
+        .expect("the start of web ends")
+        .unwrap();
+    assert_eq!(rig.seals().len(), 1);
+    assert!(rig.row(app).await.recording_finalized_at.is_none());
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}

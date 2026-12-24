@@ -338,6 +338,13 @@ pub async fn session_detail(
             i64,
             i32,
             chrono::DateTime<chrono::Utc>,
+            (
+                i32,
+                Option<String>,
+                Option<i32>,
+                Option<String>,
+                Option<String>,
+            ),
         ),
         diesel::result::Error,
     > = {
@@ -376,6 +383,13 @@ pub async fn session_detail(
             proxy_sessions::bytes_received,
             proxy_sessions::commands_count,
             proxy_sessions::created_at,
+            (
+                proxy_sessions::user_id,
+                proxy_sessions::termination_reason,
+                proxy_sessions::decision_by_id,
+                proxy_sessions::decision_actor,
+                proxy_sessions::decision_id,
+            ),
         ))
         .first(&mut conn)
         .await
@@ -419,6 +433,7 @@ pub async fn session_detail(
         s_bytes_received,
         s_commands_count,
         s_created_at,
+        (s_user_id, s_ended_why, s_ended_by, s_ended_actor, s_decision_id),
     ) = session_row;
 
     let user_uuid_str = s_user_uuid.to_string();
@@ -481,6 +496,21 @@ pub async fn session_detail(
         _ => None,
     };
 
+    let mcp_end = crate::templates::sessions::session_detail::McpEnd::of(
+        &s_session_type,
+        &s_status,
+        (
+            s_ended_why.as_deref(),
+            s_ended_actor.as_deref(),
+            s_decision_id,
+        ),
+        crate::services::access_decision::ended_by_its_user(
+            s_ended_why.as_deref(),
+            s_ended_by,
+            s_user_id,
+        ),
+    );
+
     let session = SessionDetail {
         id: s_id,
         uuid: s_uuid.to_string(),
@@ -513,6 +543,7 @@ pub async fn session_detail(
         created_at_raw: s_created_at,
         connected_at_raw: s_connected_at,
         disconnected_at_raw: s_disconnected_at,
+        mcp_end,
     };
 
     let base = BaseTemplate::new(format!("Session #{}", s_id), user.clone(), browser_tz.0)

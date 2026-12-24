@@ -54,7 +54,18 @@ pub fn reason_label(reason: &str) -> &'static str {
         "account_deactivated" => "User account was deactivated",
         "user_deleted" => "User account was soft-deleted (revocation)",
         "user_inactive" => "User account is inactive",
-        "session_expired" => "Session reached its end time",
+        "session_expired" | "expired" => "Session reached its end time",
+        "refusal_flood" => "Too many of its calls were refused (more than 100 in a minute)",
+        "recording_limit" => "Its recording reached the size limit",
+        "foreign_mcp_session_id" => {
+            "A request named another session (Mcp-Session-Id): ended for safety"
+        }
+        "open_abandoned" => "Its client left before it received the session",
+        "clientinfo_drift" => "The client named itself differently mid-session: ended for safety",
+        "missing_client_info" => "The client did not say who it is (clientInfo)",
+        "unsupported_protocol_version" | "upstream_protocol_version" => {
+            "The MCP server speaks no protocol version Vauban supports"
+        }
         "api_key_inactive" => "API key revoked or rotated (compromise response)",
         "asset_gone" => "Target asset is no longer available",
         "asset_deleted" => "Target asset was deleted by an administrator",
@@ -652,6 +663,97 @@ mod tests {
         assert_eq!(actor_label("user:42"), "Named user action");
         assert_eq!(actor_label("system:cleanup"), "System");
         assert_eq!(actor_label("operator console"), "operator console");
+    }
+
+    /// Wire: how the page of a visit words each end the MCP proxy or a
+    /// client causes; literals frozen.
+    #[test]
+    fn wire_the_ends_of_an_mcp_visit_read_as_sentences() {
+        for (code, sentence) in [
+            ("expired", "Session reached its end time"),
+            ("session_expired", "Session reached its end time"),
+            (
+                "refusal_flood",
+                "Too many of its calls were refused (more than 100 in a minute)",
+            ),
+            ("recording_limit", "Its recording reached the size limit"),
+            (
+                "foreign_mcp_session_id",
+                "A request named another session (Mcp-Session-Id): ended for safety",
+            ),
+            (
+                "open_abandoned",
+                "Its client left before it received the session",
+            ),
+            (
+                "unsupported_protocol_version",
+                "The MCP server speaks no protocol version Vauban supports",
+            ),
+            (
+                "clientinfo_drift",
+                "The client named itself differently mid-session: ended for safety",
+            ),
+            (
+                "missing_client_info",
+                "The client did not say who it is (clientInfo)",
+            ),
+        ] {
+            assert_eq!(reason_label(code), sentence, "{code}");
+        }
+    }
+
+    /// Every reason the MCP proxy or an MCP service of web ends a visit
+    /// with has a sentence of its own.
+    #[test]
+    fn every_mcp_end_reason_in_the_sources_has_its_own_sentence() {
+        let proxy = concat!(env!("CARGO_MANIFEST_DIR"), "/../vauban-proxy-mcp/src/");
+        let services = concat!(env!("CARGO_MANIFEST_DIR"), "/src/services/");
+        let mut seen = std::collections::BTreeSet::new();
+        for (dir, file, consts) in [
+            (
+                proxy,
+                "main.rs",
+                &["SESSION_EXPIRED", "FOREIGN_MCP_SESSION_ID", "PROXY_RESTART"][..],
+            ),
+            (proxy, "mcp_recording.rs", &["RECORDING_LIMIT"][..]),
+            (proxy, "refusal_flood.rs", &["REFUSAL_FLOOD"][..]),
+            (services, "mcp_session.rs", &["REASON_OPEN_ABANDONED"][..]),
+            (
+                services,
+                "session_termination.rs",
+                &["REASON_ASSET_DELETED", "REASON_ASSET_RECONFIGURED"][..],
+            ),
+        ] {
+            let src = std::fs::read_to_string(format!("{dir}{file}")).unwrap();
+            for name in consts {
+                let at = src.find(&format!("const {name}: &str")).expect(name);
+                seen.insert(src[at..].split('"').nth(1).unwrap().to_string());
+            }
+        }
+        // Those the proxy gives in place, as literals.
+        let main = std::fs::read_to_string(format!("{proxy}main.rs")).unwrap();
+        let prod = main.split("\nmod gwt_tests {").next().unwrap();
+        for call in prod.split("terminate_session(").skip(1) {
+            let args = call.split(')').next().unwrap();
+            if let Some(code) = args.split('"').nth(1) {
+                seen.insert(code.to_string());
+            }
+        }
+        assert!(seen.contains("upstream_protocol_version") && seen.len() >= 13);
+        for code in seen {
+            assert_ne!(reason_label(&code), "Session access ended", "{code}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Property: whatever is stored as a reason, the page never shows
+        /// it: a code or a sentence that names a rule stays in the audit.
+        #[test]
+        fn prop_a_stored_reason_is_never_shown_as_it_is(reason in "[a-z_<>\"]{1,40}") {
+            proptest::prop_assert_ne!(reason_label(&reason), reason.as_str());
+            let named = shared::access_rule_revoke::sentence(&format!("rule-{reason}"));
+            proptest::prop_assert!(!reason_label(&named).contains("rule-"));
+        }
     }
 
     #[test]
