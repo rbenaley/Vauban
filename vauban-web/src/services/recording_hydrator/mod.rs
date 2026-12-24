@@ -4,6 +4,7 @@
 //! wires Diesel, supervisor FD passing, and WebSocket notifications.
 
 mod adapters;
+pub mod mcp_place;
 pub mod mcp_seal;
 
 use std::sync::Arc;

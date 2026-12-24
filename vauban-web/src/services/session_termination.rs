@@ -183,11 +183,15 @@ pub async fn terminate_live_session(
     // bundle population after the configurable grace period so
     // vauban-audit has time to flush meta.json. Idempotent + no-op
     // when the session was not recorded.
-    std::mem::drop(crate::services::recording_hydrator::enqueue_hydration(
-        state,
-        updated_session.id,
-        std::time::Duration::from_secs(state.config.recording.hydration_enqueue_delay_secs),
-    ));
+    if updated_session.session_type == SessionType::Mcp {
+        crate::services::mcp_control::show_recording_of_ended_visit(state, updated_session.id);
+    } else {
+        std::mem::drop(crate::services::recording_hydrator::enqueue_hydration(
+            state,
+            updated_session.id,
+            std::time::Duration::from_secs(state.config.recording.hydration_enqueue_delay_secs),
+        ));
+    }
 
     // Operators watching this session are cut now, not at their next
     // re-validation. No-op when nobody watches or the feature is off.

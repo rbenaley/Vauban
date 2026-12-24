@@ -152,6 +152,7 @@ pub mod mcp_supervisor_mail_e2e_test;
 pub mod mcp_tool_disapprove_e2e_test;
 pub mod mcp_tunnel_spki_page_test;
 pub mod mcp_unsealed_recording_e2e_test;
+pub mod mcp_visit_end_page_e2e_test;
 pub mod mcp_ws_signal_e2e_test;
 pub mod mfa_audit_critical_pins_test;
 pub mod mfa_setup_vau008_test;

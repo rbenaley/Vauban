@@ -1,6 +1,7 @@
 //! Recording integrity hydration (trait-parameterized pipeline).
 
 mod deps;
+mod mcp_pace;
 mod pipeline;
 
 pub use deps::{

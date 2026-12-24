@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::deps::{HydratorDb, MetaFd, MetaFdOutcome, Notify, PendingCandidate, SessionKind};
+use super::mcp_pace::McpPace;
 
 /// Stable identifier used by [`shared::tasks::spawn_periodic`] for
 /// the recording hydrator's daily reconciliation cron.
@@ -140,6 +141,14 @@ pub struct HydrationReport {
     pub errored: usize,
 }
 
+impl HydrationReport {
+    /// Another tick now would only meet the same rows again.
+    #[must_use]
+    pub fn made_no_progress(&self) -> bool {
+        self.scanned == self.skipped_missing_meta + self.errored
+    }
+}
+
 /// Errors raised by the hydrator's tick loop.
 #[derive(Debug, thiserror::Error)]
 pub enum HydrationError {
@@ -157,6 +166,7 @@ pub struct RecordingHydrator<D, F, N> {
     storage_base: String,
     missing_meta_grace: Duration,
     notify: Option<Arc<N>>,
+    mcp_pace: tokio::sync::Mutex<McpPace>,
 }
 
 impl<D, F, N> RecordingHydrator<D, F, N>
@@ -180,6 +190,7 @@ where
             storage_base,
             missing_meta_grace,
             notify,
+            mcp_pace: tokio::sync::Mutex::default(),
         }
     }
 
@@ -197,6 +208,16 @@ where
 
         let now = Utc::now();
         for candidate in candidates {
+            if candidate.session_kind == SessionKind::Mcp {
+                let rest = self
+                    .mcp_pace
+                    .lock()
+                    .await
+                    .rest_before_next(std::time::Instant::now());
+                if let Some(rest) = rest {
+                    tokio::time::sleep(rest).await;
+                }
+            }
             self.process_candidate(&mut report, &candidate, now).await;
         }
 
@@ -1410,6 +1431,90 @@ mod unsealed_tests {
             let seen = hydrate(kind, 301, Some(meta), Ok(Some(sealed())), false).await;
             assert!(seen.asked.is_empty());
             assert_eq!(seen.report.marked_finalized_corrupt, 1);
+        }
+    }
+
+    /// Rows that can only be met again end a run of ticks.
+    #[test]
+    fn a_report_without_progress_says_so() {
+        let report = |scanned, finalized, skipped_missing_meta, errored| HydrationReport {
+            scanned,
+            finalized,
+            skipped_missing_meta,
+            errored,
+            ..HydrationReport::default()
+        };
+        assert!(report(0, 0, 0, 0).made_no_progress());
+        assert!(report(3, 0, 1, 2).made_no_progress());
+        assert!(!report(3, 1, 1, 1).made_no_progress());
+    }
+
+    /// Many MCP recordings in a row leave the supervisor alone in between;
+    /// the other kinds keep their pace.
+    #[tokio::test(start_paused = true)]
+    async fn battle_only_many_mcp_recordings_rest_between_bursts() {
+        struct Slow;
+        #[async_trait::async_trait]
+        impl MetaFd for Slow {
+            async fn read_meta(&self, _: &Uuid, _: &str) -> Result<MetaFdOutcome, String> {
+                std::thread::sleep(super::super::mcp_pace::BURST / 10);
+                Ok(MetaFdOutcome::Missing)
+            }
+            async fn seal_journal(
+                &self,
+                _: &Uuid,
+                _: &str,
+            ) -> Result<Option<IntegrityBundle>, String> {
+                Ok(None)
+            }
+        }
+        struct Many(SessionKind);
+        #[async_trait::async_trait]
+        impl HydratorDb for Many {
+            async fn load_pending_candidates(
+                &self,
+                n: i64,
+            ) -> Result<Vec<PendingCandidate>, String> {
+                let one = |id| PendingCandidate {
+                    id,
+                    uuid: Uuid::new_v4(),
+                    session_kind: self.0,
+                    recording_path: "/rec/2026/12/visit/".into(),
+                    disconnected_at: Some(Utc::now()),
+                    created_at: Utc::now(),
+                };
+                Ok((0..n as i32).map(one).collect())
+            }
+            async fn load_pending_by_id(&self, _: i32) -> Result<Option<PendingCandidate>, String> {
+                Ok(None)
+            }
+            async fn persist_bundle(&self, _: i32, _: &IntegrityBundle) -> Result<(), String> {
+                Ok(())
+            }
+            async fn mark_finalized_corrupt(&self, _: i32) -> Result<(), String> {
+                Ok(())
+            }
+            async fn mark_finalized_legacy_flat(&self, _: i32) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        for (kind, rests) in [(SessionKind::Mcp, 1), (SessionKind::Ssh, 0)] {
+            let grace = Duration::from_secs(300);
+            let hydrator = RecordingHydrator::new(
+                Many(kind),
+                Slow,
+                13,
+                "/rec".into(),
+                grace,
+                None::<Arc<Told>>,
+            );
+            let t0 = tokio::time::Instant::now();
+            assert_eq!(hydrator.tick().await.unwrap().skipped_missing_meta, 13);
+            // The clock is paused: only a rest moves it.
+            assert_eq!(
+                t0.elapsed().as_secs() / super::super::mcp_pace::REST.as_secs(),
+                rests
+            );
         }
     }
 }

@@ -589,13 +589,19 @@ async fn end_abandoned_open(state: &AppState, session_uuid: Uuid) {
             proxy_sessions::disconnected_at.eq(Utc::now()),
             proxy_sessions::termination_reason.eq(REASON_OPEN_ABANDONED),
         ))
-        .execute(&mut conn)
+        .returning(proxy_sessions::id)
+        .get_results::<i32>(&mut conn)
         .await
         .map_err(|e| e.to_string())
     }
     .await;
     match ended {
-        Ok(_) => tracing::info!(session_id = %session_uuid, "MCP open abandoned by its caller"),
+        Ok(ids) => {
+            tracing::info!(session_id = %session_uuid, "MCP open abandoned by its caller");
+            for id in ids {
+                super::mcp_control::show_recording_of_ended_visit(state, id);
+            }
+        }
         Err(e) => {
             tracing::error!(session_id = %session_uuid, error = %e, "abandoned MCP open not ended");
         }

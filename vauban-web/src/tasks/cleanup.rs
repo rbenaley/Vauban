@@ -10,6 +10,7 @@ use tracing::{debug, error, info};
 
 use crate::AppState;
 use crate::db::DbPool;
+use crate::models::session::SessionType;
 use crate::schema::{api_keys, auth_sessions, proxy_sessions};
 
 /// Interval for cleanup tasks (30 seconds).
@@ -320,6 +321,9 @@ async fn terminate_expired_proxy_sessions(db_pool: &DbPool) -> Result<Vec<i32>, 
     let terminated_ids: Vec<i32> = diesel::update(
         proxy_sessions::table
             .filter(proxy_sessions::status.eq("active"))
+            // The MCP proxy and the policy recheck end an expired MCP visit:
+            // they give the end its reason and close it on the proxy.
+            .filter(proxy_sessions::session_type.ne(SessionType::Mcp))
             .filter(proxy_sessions::expires_at.le(now)),
     )
     .set((

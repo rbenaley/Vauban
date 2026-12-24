@@ -27,4 +27,5 @@ async-trait = "0.1"
 [dev-dependencies]
 vauban-audit = { path = "../vauban-audit" }
 proptest = "1"
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
