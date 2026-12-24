@@ -26,8 +26,10 @@ pub const REOPEN_FAILED: &str = "vauban_reopen_failed";
 /// that a request does not leave in a visit about to end.
 pub const RENEW_BEFORE: Duration = Duration::from_secs(5);
 
-/// How long the client's stop may wait for the visit to end: a client
-/// kills the shim about two seconds after closing its stdin.
+/// How long the client's stop may wait for the visit to end. A client may
+/// kill the shim sooner (Claude Code 2.1.357: 500 ms after its first
+/// signal): Vauban ends the visit once the request has reached it, whoever
+/// is left to read the answer.
 pub const CLOSE_WITHIN: Duration = Duration::from_millis(1500);
 
 /// JSON-RPC codes of a request refused because its visit is gone.
