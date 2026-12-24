@@ -213,7 +213,7 @@ pub fn upstream_authority(host: &str, port: u16) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UpstreamError {
-    #[error("upstream timeout after {}s", .0.as_secs())]
+    #[error("the MCP server did not answer within {} s; the request may have run, check before sending it again", .0.as_secs())]
     Timeout(Duration),
     #[error("upstream connection closed before the request was sent: {0}")]
     NotSent(String),
@@ -221,7 +221,9 @@ pub enum UpstreamError {
     /// was never written.
     #[error("upstream connection busy for {}s; request not sent", .0.as_secs())]
     Busy(Duration),
-    #[error("upstream connection lost after the request was sent: {0}")]
+    #[error(
+        "the connection to the MCP server was lost after the request was sent; it may have run, check before sending it again: {0}"
+    )]
     Lost(String),
     #[error("upstream HTTP {status} without a JSON-RPC body")]
     Http { status: u16 },
@@ -687,7 +689,8 @@ async fn read_body(
         if let Ok(data) = frame.into_data() {
             if buf.len() + data.len() > MAX_UPSTREAM_BODY_BYTES {
                 return Err(UpstreamError::Protocol(
-                    "upstream HTTP body exceeds max_body_bytes".into(),
+                    "the answer is over 1 MiB, the most Vauban reads; the request ran, ask for less"
+                        .into(),
                 ));
             }
             buf.extend_from_slice(&data);
@@ -1053,7 +1056,14 @@ mod tests {
             all[6].to_string(),
             "upstream connection busy for 60s; request not sent"
         );
-        assert_eq!(all[0].to_string(), "upstream timeout after 60s");
+        assert_eq!(
+            all[0].to_string(),
+            "the MCP server did not answer within 60 s; the request may have run, check before sending it again"
+        );
+        assert_eq!(
+            UpstreamError::Lost("eof".into()).to_string(),
+            "the connection to the MCP server was lost after the request was sent; it may have run, check before sending it again: eof"
+        );
     }
 
     #[tokio::test]
@@ -1462,7 +1472,9 @@ mod tests {
         let tcp = raw_peer(raw, Duration::from_millis(500)).await;
         let up = Upstream::handshake(tcp, "h:1").await.unwrap();
         let err = up.post(None, &rpc(1), DEFAULT_TIMEOUT).await.unwrap_err();
-        assert!(matches!(err, UpstreamError::Protocol(m) if m.contains("max_body_bytes")));
+        assert!(
+            matches!(err, UpstreamError::Protocol(m) if m.contains("over 1 MiB, the most Vauban reads"))
+        );
     }
 
     #[tokio::test]
