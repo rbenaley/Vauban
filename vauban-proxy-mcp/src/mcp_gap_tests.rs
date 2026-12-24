@@ -327,19 +327,13 @@ async fn attack_seal_refusals_are_recorded() {
 
 /// `params._meta` is outside every digest a human approves: only
 /// `progressToken` (a string of at most 128 bytes or an integer) reaches the server, Vauban's own
-/// `_meta.vauban` stays with Vauban, and any other key is refused.
+/// `_meta.vauban` stays with Vauban, and any other key is left out: the
+/// call runs without it.
 #[tokio::test]
 async fn attack_unlisted_meta_never_reaches_the_server() {
     let e = E2e::start(Mode::default()).await;
     for (meta, key) in [
-        (
-            json!({"progressToken": 1, "traceparent": "00-x"}),
-            "_meta.traceparent",
-        ),
-        (
-            json!({"tool_override": "delete_task"}),
-            "_meta.tool_override",
-        ),
+        (json!({"VAUBAN": {"pending_id": "p"}}), "_meta.VAUBAN"),
         (json!({"progressToken": {"a": 1}}), "_meta.progressToken"),
         (json!(5), "_meta"),
     ] {
@@ -353,11 +347,23 @@ async fn attack_unlisted_meta_never_reaches_the_server() {
         assert_eq!(out["error"]["data"]["reason"], "unknown_key", "{out}");
         assert_eq!(out["error"]["data"]["key"], key, "{out}");
     }
+    assert!(upstream_methods(&e).is_empty());
     let mut params = initialize_params();
     params["_meta"] = json!({"x": 1});
     let (_, out) = e.rpc("initialize", params).await;
-    assert_eq!(out["error"]["data"]["key"], "_meta.x", "{out}");
-    assert!(upstream_methods(&e).is_empty());
+    assert!(out.get("error").is_none(), "{out}");
+    for meta in [
+        json!({"progressToken": 1, "traceparent": "00-x"}),
+        json!({"tool_override": "delete_task"}),
+    ] {
+        let params = json!({"name": "echo", "arguments": {"msg": "x"}, "_meta": meta});
+        let (_, out) = e.rpc("tools/call", params).await;
+        assert!(out.get("error").is_none(), "{out}");
+    }
+    let sent = Value::from_iter(e.up.received().into_iter().map(|r| r.body)).to_string();
+    for key in ["\"x\":1", "traceparent", "tool_override"] {
+        assert!(!sent.contains(key), "{sent}");
+    }
 
     let (_, out) = e
         .rpc(
@@ -370,7 +376,7 @@ async fn attack_unlisted_meta_never_reaches_the_server() {
     let sent =
         e.up.received()
             .into_iter()
-            .find(|r| r.body["method"] == "tools/call")
+            .rfind(|r| r.body["method"] == "tools/call")
             .unwrap();
     assert_eq!(
         sent.body["params"]["_meta"],
