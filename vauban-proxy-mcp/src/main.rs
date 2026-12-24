@@ -35,6 +35,8 @@ mod mcp_relay_tests;
 #[cfg(test)]
 mod mcp_secret_binding_tests;
 #[cfg(test)]
+mod mcp_stop_tests;
+#[cfg(test)]
 mod mcp_visit_tests;
 #[cfg(test)]
 mod mcp_watch_tests;
@@ -928,11 +930,14 @@ impl GatewayState {
 
     /// Insert unless a session with the same id exists (live, suspended or
     /// terminated): one lock for the check and the insert.
-    fn insert_new_session(&self, sess: Session) -> bool {
+    /// Its recording comes next: once the visit is known, a comparison
+    /// another visit started may already record of it.
+    fn insert_opening_session(&self, sess: Session) -> bool {
         let mut guard = self.lock_inner();
         if guard.sessions.contains_key(&sess.session_id) {
             return false;
         }
+        self.audit.expect_recording(&sess.session_id);
         guard
             .by_hash
             .insert(sess.vbw_hash.clone(), sess.session_id.clone());
@@ -4693,7 +4698,7 @@ async fn open_with_parts(
             error: Some(OPEN_TERMINATED.to_string()),
         });
     }
-    let inserted = state.insert_new_session(Session {
+    let inserted = state.insert_opening_session(Session {
         session_id: session_id.clone(),
         vbw_hash: hex::encode(vbw_hash),
         expires_at: expires_at_secs,
@@ -5205,6 +5210,87 @@ impl RecordingLeases {
     }
 }
 
+/// How long the proxy may take to seal its visits' recordings once Vauban
+/// stops. Under the supervisor's own wait (`MCP_SEAL_WAIT`, 10 s).
+const STOP_WORK_LIMIT: Duration = Duration::from_secs(9);
+
+/// Vauban stops: every open visit ends, and its recording is ended and
+/// sealed like any other. The next proxy may not read a recording back,
+/// so what is not sealed now can only be sealed by web, as incomplete.
+async fn end_visits_on_stop(state: GatewayState) {
+    let mut sealed = 0;
+    loop {
+        let ended: Vec<(String, Option<String>)> = state
+            .lock_inner()
+            .sessions
+            .values_mut()
+            .filter(|s| !s.terminated)
+            .map(|s| {
+                s.mark_terminated();
+                (s.session_id.clone(), s.user_id.clone())
+            })
+            .collect();
+        // Web may have opened a visit meanwhile: it is ended too.
+        if ended.is_empty() {
+            break;
+        }
+        sealed += ended.len();
+        seal_all(state.audit.clone(), ended).await;
+    }
+    state.audit.sealed().await;
+    info!(sealed, "Vauban stops: open visits ended, recordings sealed");
+}
+
+/// Seal the recordings of `ended`, on threads of their own: a seal waits on
+/// the disk, and must neither hold the loop that brings it its file nor,
+/// once the time is over, the end of the process.
+async fn seal_all(audit: McpAudit, ended: Vec<(String, Option<String>)>) {
+    let (done, finished) = tokio::sync::oneshot::channel::<()>();
+    let work = move || {
+        let _done = done;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(SEALS_AT_ONCE)
+            .enable_time()
+            .build();
+        let _ = threads_to_seal(runtime).map(|runtime| {
+            runtime.block_on(async {
+                let mut running = tokio::task::JoinSet::new();
+                for (session_id, user_id) in ended {
+                    if running.len() >= SEALS_AT_ONCE {
+                        running.join_next().await;
+                    }
+                    let audit = audit.clone();
+                    running.spawn(async move {
+                        audit.seal(session_id, user_id, PROXY_RESTART, false).await;
+                    });
+                }
+                while running.join_next().await.is_some() {}
+            });
+        });
+    };
+    let _ = threads_to_seal(
+        std::thread::Builder::new()
+            .name("mcp-seals".into())
+            .spawn(work),
+    );
+    // Closed when the work is over, or never began.
+    let _ = finished.await;
+}
+
+fn threads_to_seal<T>(started: std::io::Result<T>) -> Option<T> {
+    started
+        .inspect_err(|e| error!(error = %e, "no thread to seal the recordings; web seals them"))
+        .ok()
+}
+
+/// Recordings sealed at once when Vauban stops: with little time left,
+/// some are sealed whole rather than all half-way.
+const SEALS_AT_ONCE: usize = 8;
+
+/// Why a visit open when Vauban stopped ended: web's reason for the same
+/// visit (wire, frozen).
+const PROXY_RESTART: &str = "mcp_proxy_restart";
+
 /// Supervisor's own control channel (`VAUBAN_IPC_READ/WRITE`):
 /// Ping/Drain/Shutdown + `TcpConnectResponse` + recording FD leases.
 async fn supervisor_control_loop(
@@ -5213,8 +5299,14 @@ async fn supervisor_control_loop(
     fd_passing: Option<Arc<FdPassingState>>,
     mut lease_rx: tokio::sync::mpsc::Receiver<RecordingLeaseReq>,
     mut tcp_connect_rx: mpsc::UnboundedReceiver<Message>,
+    on_stop: impl Future<Output = ()> + Send + 'static,
 ) {
     use std::fs::File;
+
+    // Vauban stops: `on_stop` runs while this loop still brokers its
+    // leases and answers the supervisor, for a bounded time.
+    let mut on_stop = Some(on_stop);
+    let mut stopping: Option<(tokio::task::JoinHandle<()>, Instant)> = None;
 
     let mut st = ControlLoopState {
         start_time: Instant::now(),
@@ -5364,11 +5456,23 @@ async fn supervisor_control_loop(
             }
         }
         if st.shutdown {
-            info!("Shutdown flag set, exiting main loop to run destructors");
-            break;
+            if let Some(work) = on_stop.take() {
+                stopping = Some((tokio::spawn(work), Instant::now()));
+            }
+            let late = stopping
+                .as_ref()
+                .is_some_and(|(_, since)| since.elapsed() >= STOP_WORK_LIMIT);
+            if late {
+                warn!("the visits' recordings were not all sealed in time; web seals the rest");
+            }
+            if late || stopping.as_ref().is_none_or(|(work, _)| work.is_finished()) {
+                info!("Shutdown flag set, exiting main loop to run destructors");
+                break;
+            }
         }
         if idle {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let pause = if st.shutdown { 5 } else { 50 };
+            tokio::time::sleep(Duration::from_millis(pause)).await;
         } else {
             tokio::task::yield_now().await;
         }
@@ -6175,9 +6279,17 @@ async fn main() -> ExitCode {
     if let Some(channel) = supervisor_channel {
         let shutdown_tx_ctrl = shutdown_tx.clone();
         let fd_passing_ctrl = fd_passing.clone();
+        let on_stop = end_visits_on_stop(state.clone());
         tokio::spawn(async move {
-            supervisor_control_loop(channel, shutdown_tx_ctrl, fd_passing_ctrl, lease_rx, tcp_rx)
-                .await;
+            supervisor_control_loop(
+                channel,
+                shutdown_tx_ctrl,
+                fd_passing_ctrl,
+                lease_rx,
+                tcp_rx,
+                on_stop,
+            )
+            .await;
         });
         info!("Supervisor control channel attached");
     } else {
@@ -6290,7 +6402,8 @@ mod gwt_tests {
         let ctrl = prod
             .find("if st.shutdown")
             .expect("control-loop shutdown flag");
-        let ctrl_window = &prod[ctrl..prod.len().min(ctrl + 500)];
+        let ctrl_window = &prod[ctrl..];
+        let ctrl_window = &ctrl_window[..ctrl_window.find("if idle {").expect("the loop's sleep")];
         assert!(
             ctrl_window.contains("Shutdown flag set, exiting main loop to run destructors"),
             "control loop must log shutdown and leave the poll before the next sleep"
@@ -9241,7 +9354,7 @@ mod gwt_tests {
             "the wire flag must not be read after the policy is applied"
         );
         let insert = body
-            .find("state.insert_new_session(Session {")
+            .find("state.insert_opening_session(Session {")
             .expect("session insert");
         let fields = &body[insert..];
         let fields = &fields[..fields.find("});").expect("insert end")];

@@ -167,6 +167,24 @@ struct McpAuditInner {
     /// The same windows for the visit's JSONL ([`is_coalesced_jsonl_refusal`]).
     jsonl_coalesced: Arc<RefusalCoalescer>,
     clock: Clock,
+    /// Recordings being ended and sealed right now.
+    sealing: Arc<AtomicU64>,
+}
+
+/// One recording being sealed: counted until dropped.
+struct Sealing(Arc<AtomicU64>);
+
+impl Sealing {
+    fn start(count: &Arc<AtomicU64>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Sealing {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Retryable refused lines of one visit ([`is_retryable_refusal`]: a
@@ -452,7 +470,12 @@ struct WormOverflow {
     refusing: AtomicBool,
     /// An event was accepted after a refusal.
     accepting: Notify,
+    /// Events, by timestamp, whose answer from vauban-audit is waited for.
+    awaited: Mutex<HashMap<u64, oneshot::Sender<()>>>,
 }
+
+/// Longest wait for vauban-audit's answer to a seal.
+const SEAL_ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 struct Queued {
     event_type: AuditEventType,
@@ -478,6 +501,22 @@ impl WormOverflow {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, OverflowState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_awaited(&self) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<()>>> {
+        self.awaited.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Ask to be told when vauban-audit answers the event `timestamp`.
+    fn await_answer(&self, timestamp: u64) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.lock_awaited().insert(timestamp, tx);
+        rx
+    }
+
+    /// vauban-audit wrote or refused the event, or never will answer.
+    fn answered(&self, timestamp: u64) {
+        self.lock_awaited().remove(&timestamp);
     }
 
     /// A caller was told the event is not recorded. The event itself stays queued.
@@ -692,6 +731,7 @@ impl McpAudit {
                 coalesced: Arc::default(),
                 jsonl_coalesced: Arc::default(),
                 clock: Clock::default(),
+                sealing: Arc::default(),
             }),
         }
     }
@@ -725,6 +765,7 @@ impl McpAudit {
                 coalesced: Arc::clone(&self.inner.coalesced),
                 jsonl_coalesced: Arc::clone(&self.inner.jsonl_coalesced),
                 clock: self.inner.clock.clone(),
+                sealing: Arc::clone(&self.inner.sealing),
             }),
         }
     }
@@ -868,6 +909,19 @@ impl McpAudit {
         session_id: Option<String>,
         details: Value,
     ) -> Result<(), WormRefused> {
+        let timestamp = self.next_timestamp();
+        self.send_worm_at(timestamp, event_type, user_id, session_id, details)
+            .await
+    }
+
+    async fn send_worm_at(
+        &self,
+        timestamp: u64,
+        event_type: AuditEventType,
+        user_id: Option<String>,
+        session_id: Option<String>,
+        details: Value,
+    ) -> Result<(), WormRefused> {
         let Some(tx) = self.inner.audit_tx.clone() else {
             self.inner
                 .worm
@@ -883,7 +937,7 @@ impl McpAudit {
             return Err(WormRefused { why, kept: false });
         };
         let msg = Message::AuditEvent {
-            timestamp: self.next_timestamp(),
+            timestamp,
             event_type,
             user_id,
             session_id,
@@ -941,6 +995,12 @@ impl McpAudit {
         }
     }
 
+    /// The visit is about to be known and its recording is not open yet
+    /// (`McpRecording::expect_session`).
+    pub fn expect_recording(&self, session_id: &str) {
+        self.inner.recording.expect_session(session_id);
+    }
+
     pub async fn record_session_opened(
         &self,
         session_id: &str,
@@ -963,7 +1023,8 @@ impl McpAudit {
             m.insert("session_id".into(), json!(session_id));
             m.insert("event".into(), json!("session_open"));
         }
-        if let Err(e) = self.append_jsonl(session_id, ev.clone()) {
+        if let Err(e) = self.inner.recording.opened(session_id, ev.clone()) {
+            JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
             error!(session_id, error = %e, "JSONL session_open write failed");
             self.inner.recording.abort_session(session_id);
             return Err(e);
@@ -1656,7 +1717,14 @@ impl McpAudit {
         Ok(())
     }
 
-    /// Finalize JSONL + meta.json → WORM `McpRecordingFinalized`.
+    /// Wait until every recording being ended is sealed.
+    pub async fn sealed(&self) {
+        while self.inner.sealing.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// [`Self::seal`] in a task of its own.
     pub fn finalize_recording(
         &self,
         session_id: &str,
@@ -1668,77 +1736,91 @@ impl McpAudit {
         let sid = session_id.to_string();
         let uid = user_id.map(str::to_string);
         let reason = reason.to_string();
+        let sealing = Sealing::start(&self.inner.sealing);
         tokio::spawn(async move {
-            // The refused lines the visit's last window kept out of the
-            // WORM log are counted before its end is.
-            let counts = this.inner.coalesced.take(&sid, this.inner.clock.now());
-            if !counts.is_empty()
-                && let Err(e) = this
-                    .emit_coalesced_summary(&sid, uid.clone(), &counts)
-                    .await
-            {
-                let suppressed: u64 = counts.values().sum();
-                error!(session_id = %sid, why = e.why, suppressed, "MCP coalesced count refused by the audit pipe");
-            }
-            // The refused lines its JSONL only counted are on record
-            // before its end, whatever the recording's cap.
-            let counts = this
-                .inner
-                .jsonl_coalesced
-                .take(&sid, this.inner.clock.now());
-            if !counts.is_empty() {
-                let (_, summary) = coalesced_summary(&sid, &counts);
-                if let Err(e) = this.inner.recording.append_owed(&sid, summary) {
-                    JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                    let suppressed: u64 = counts.values().sum();
-                    error!(session_id = %sid, error = %e, suppressed, "MCP coalesced count not appended to the visit JSONL");
-                }
-            }
-            let stats = this.inner.recording.finalize(&sid, &reason, partial).await;
-            let Some(FinalizeStats {
-                blake3_hex,
-                cast_blake3_hex,
-                relative_jsonl,
-                relative_cast,
-                relative_meta,
-                total_bytes,
-                total_events,
-                partial,
-                equivalence_verified,
-                refused_events,
-            }) = stats
-            else {
-                debug!(session_id = %sid, "MCP finalize produced no stats (already finalized)");
-                return;
-            };
-            let details = json!({
-                "session_id": sid,
-                "path": relative_jsonl,
-                "cast_path": relative_cast,
-                "meta_path": relative_meta,
-                "blake3": blake3_hex,
-                "cast_blake3": cast_blake3_hex,
-                "equivalence_verified": equivalence_verified,
-                "total_bytes": total_bytes,
-                "total_events": total_events,
-                "partial": partial,
-                "refused_events": refused_events,
-                "reason": reason,
-            });
-            if let Err(e) = this
-                .emit_worm(
-                    AuditEventType::McpRecordingFinalized,
-                    uid,
-                    Some(sid.clone()),
-                    details,
-                )
-                .await
-            {
-                error!(session_id = %sid, error = %e, "MCP recording WORM finalize refused");
-            } else {
-                info!(session_id = %sid, "MCP recording WORM finalize emitted");
-            }
+            let _sealing = sealing;
+            this.seal(sid, uid, &reason, partial).await;
         });
+    }
+
+    /// Finalize JSONL + meta.json → WORM `McpRecordingFinalized`.
+    pub async fn seal(&self, sid: String, uid: Option<String>, reason: &str, partial: bool) {
+        // The refused lines the visit's last window kept out of the
+        // WORM log are counted before its end is.
+        let counts = self.inner.coalesced.take(&sid, self.inner.clock.now());
+        if !counts.is_empty()
+            && let Err(e) = self
+                .emit_coalesced_summary(&sid, uid.clone(), &counts)
+                .await
+        {
+            let suppressed: u64 = counts.values().sum();
+            error!(session_id = %sid, why = e.why, suppressed, "MCP coalesced count refused by the audit pipe");
+        }
+        // The refused lines its JSONL only counted are on record
+        // before its end, whatever the recording's cap.
+        let counts = self
+            .inner
+            .jsonl_coalesced
+            .take(&sid, self.inner.clock.now());
+        if !counts.is_empty() {
+            let (_, summary) = coalesced_summary(&sid, &counts);
+            if let Err(e) = self.inner.recording.append_owed(&sid, summary) {
+                JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                let suppressed: u64 = counts.values().sum();
+                error!(session_id = %sid, error = %e, suppressed, "MCP coalesced count not appended to the visit JSONL");
+            }
+        }
+        let stats = self.inner.recording.finalize(&sid, reason, partial).await;
+        let Some(FinalizeStats {
+            blake3_hex,
+            cast_blake3_hex,
+            relative_jsonl,
+            relative_cast,
+            relative_meta,
+            total_bytes,
+            total_events,
+            partial,
+            equivalence_verified,
+            refused_events,
+        }) = stats
+        else {
+            debug!(session_id = %sid, "MCP finalize produced no stats (already finalized)");
+            return;
+        };
+        let details = json!({
+            "session_id": sid,
+            "path": relative_jsonl,
+            "cast_path": relative_cast,
+            "meta_path": relative_meta,
+            "blake3": blake3_hex,
+            "cast_blake3": cast_blake3_hex,
+            "equivalence_verified": equivalence_verified,
+            "total_bytes": total_bytes,
+            "total_events": total_events,
+            "partial": partial,
+            "refused_events": refused_events,
+            "reason": reason,
+        });
+        let timestamp = self.next_timestamp();
+        let answer = self.inner.worm.await_answer(timestamp);
+        if let Err(e) = self
+            .send_worm_at(
+                timestamp,
+                AuditEventType::McpRecordingFinalized,
+                uid,
+                Some(sid.clone()),
+                details,
+            )
+            .await
+        {
+            error!(session_id = %sid, error = %e.why, "MCP recording WORM finalize refused");
+        } else {
+            info!(session_id = %sid, "MCP recording WORM finalize emitted");
+            // Sealed once vauban-audit has it: a proxy that stops now
+            // would leave with the line still in its queue.
+            let _ = tokio::time::timeout(SEAL_ANSWER_WAIT, answer).await;
+        }
+        self.inner.worm.answered(timestamp);
     }
 }
 
@@ -1830,9 +1912,13 @@ pub fn spawn_audit_writer(
 fn drain_audit_replies(channel: &shared::ipc::IpcChannel, worm: &WormOverflow) {
     loop {
         match channel.recv() {
-            Ok(Message::AuditAck { .. }) => worm.note_ack(),
+            Ok(Message::AuditAck { timestamp }) => {
+                worm.note_ack();
+                worm.answered(timestamp);
+            }
             Ok(Message::AuditNack { timestamp, error }) => {
                 worm.note_nack(timestamp, &error);
+                worm.answered(timestamp);
             }
             Ok(other) => debug!(?other, "unexpected message on the MCP audit pipe"),
             Err(e) => {

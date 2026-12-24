@@ -1301,7 +1301,7 @@ async fn control_loop_survives_a_bad_identity_and_stops_on_shutdown() {
     .unwrap();
     tokio::time::timeout(
         Duration::from_secs(5),
-        supervisor_control_loop(leaf, shutdown_tx, None, lease_rx, tcp_rx),
+        supervisor_control_loop(leaf, shutdown_tx, None, lease_rx, tcp_rx, async {}),
     )
     .await
     .expect("control loop exits on Shutdown after a rejected identity");
@@ -1333,6 +1333,7 @@ async fn battle_a_ping_behind_a_burst_of_broker_replies_is_answered_in_time() {
         None,
         lease_rx,
         tcp_rx,
+        async {},
     ));
     let started = Instant::now();
     let pong = loop {
