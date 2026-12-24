@@ -509,7 +509,16 @@ visit is `expires_at` less the `Date` of the hop-1 answer, so a wrong
 local clock changes nothing. Within 5 s of it, the shim opens another
 visit before the next request and says the client's `initialize` and
 `notifications/initialized` again; hop 1 makes every check again, so
-this widens nothing. An answer `-32003` or `-32004` before that end means
+this widens nothing. When the client stops (stdin closed, or SIGTERM), the
+shim ends its visit with `POST /api/v1/sessions/{id}/terminate` and the
+same key, within 1.5 s; a visit cut or expired is left alone.
+A refusal Vauban sends before it reads the request has `"id": null`: the
+shim puts the request's `id` back, because a client ties no request to
+`null` and would wait. A line that is no JSON message (`-32700`) or passes
+1 MiB (`-32600`) is answered and ends neither the shim nor the visit. The
+shim waits 15 s for a connection, 60 s for hop 1 and 150 s for an answer
+(above every limit of Vauban); past the last one a `tools/call` may have
+run and is not sent again. An answer `-32003` or `-32004` before the end means
 Vauban ended the visit: the shim relays it and opens no other visit
 until it is started again, because a cut is a decision. A request that
 did not run gets `vauban_unreachable`, and a new visit whose
@@ -1095,7 +1104,8 @@ A visit whose agent never sent `initialize` is read through only when no
 visit of the server did. When visits forward their caller's identity and
 the server answers some callers but not others, only the visits of the
 callers it does not answer lose their tools, after the same retries
-(`mcp_caller_unverifiable` in their JSONL). An answer that would take more
+(`mcp_caller_unverifiable` in their JSONL); a hold on the server is lifted
+as soon as the list of one caller is read. An answer that would take more
 than 32 MiB once parsed is refused before it is parsed, and one
 comparison holds at most 64 MiB of cards.
 A read that fails is logged with its cause (`MCP comparison read
@@ -1270,7 +1280,10 @@ call equals the digest of the exact arguments. `approval` is `mission`
 (one Approve for the whole Contract). Replay is keyed on
 `(mandate, step, blake3(body))`, never on the client's JSON-RPC id: the
 same body replays its memorised result, a different body is a
-violation.
+violation. A plan may name the same call several times: it runs as many
+times as it was approved, a step still to run goes before a replay, and a
+replay gives the latest answer. A call without `arguments` (or with
+`null`) is the step whose arguments are `{}`.
 
 After Approve the mission has its own clock (900 s by default), shorter
 than the visit.
@@ -1434,9 +1447,13 @@ body: `jsonrpc`, `id`, `method` and the `params` fields of that method
 `initialize`: `protocolVersion`, `capabilities`, `clientInfo`, `_meta`).
 `_meta` must be an object and forwards only `progressToken` (a string
 of at most 128 bytes or an integer); Vauban's own `_meta.vauban` is
-taken out, and any other key, a `progressToken` of another shape or a
-`_meta` that is not an object is refused `-32600 unknown_key` (HTTP
-400) with `data.key` `_meta.<name>` (or `_meta`).
+taken out, and any other key is left out of that body: `_meta` is where
+clients put their own notes (Claude Code sends
+`claudecode/toolUseId`), and MCP lets a receiver ignore them. A
+`progressToken` of another shape, a key that reads as `vauban` or
+`progressToken` in another spelling, or a `_meta` that is not an object is
+refused `-32600 unknown_key` (HTTP 400) with `data.key` `_meta.<name>`
+(or `_meta`).
 
 What the server receives beyond the checked fields is bounded and
 recorded (`request_body::check_bounds`, `recorded_fields`):
@@ -1667,7 +1684,9 @@ upstream, failures included, with WORM `McpToolCallUpstreamFailed` on
 failure. If the result line cannot be synced after a successful
 response, the response is withheld (`-32010`); the intent line already
 shows the call ran. A call refused once it held the connection (§3.4)
-closes its intent with `outcome` `refused`. Refusals stay single lines
+closes its intent with `outcome` `refused`, as does a call whose intent
+the audit service refused (`recording_sync_failed`). A classic approval
+whose call was not sent is given back: the agent's retry runs under it. Refusals stay single lines
 without `phase`.
 
 **A visit's recording is bounded.** One visit may write at most
@@ -1676,8 +1695,7 @@ there is no `[mcp]` setting for it yet (the supervisor would have to
 emit it). An event that would pass the
 cap is not written: the recording is full, the event is counted, and
 the request that wrote it is refused. The visit then ends with
-`recording_limit`: that request (when it was a `tools/call` intent) and
-every later one get `-32004` with `data.reason` `recording_limit` and
+`recording_limit`: that request and every later one get `-32004` with `data.reason` `recording_limit` and
 the sentence "Session closed because its recording reached the size
 limit. Open a new session to continue."; web is told
 (`McpSessionStateNotify` `terminated`, reason `recording_limit`).
@@ -1913,7 +1931,7 @@ leaf-to-audit pipe. Drift notifications and mail do go through web.
 | `-32033` | Mission Seal perimeter drift | visit cut, IAM action |
 | `-32033` `mission_interrupted` | the mission stopped on a step with an unknown result, or on a failed step another one waits for | no IAM action; a new Story + Contract replaces it |
 | `-32034` | mission TTL expired | no IAM action |
-| `-32600` | unsupported protocol version (visit closed), `initialize_required` (any method but `ping` before the server accepted an `initialize`), `clientinfo_drift` (visit closed), `unknown_key` (a key the server could read differently from Vauban, or a `_meta` key other than `progressToken`; `data.key`, `data.message`; HTTP 400), `invalid_id` (an `id` that is not a string of at most 128 bytes or an integer; `"id": null`; HTTP 400), `missing_id` (a `tools/call`, `initialize` or `ping` without an `id`; `"id": null`; HTTP 400), `param_too_large` (`initialize` `clientInfo` over 1024 bytes or `capabilities` over 4096; HTTP 400) | |
+| `-32600` | unsupported protocol version (visit closed), `initialize_required` (any method but `ping` before the server accepted an `initialize`), `clientinfo_drift` (visit closed), `unknown_key` (a key the server could read differently from Vauban, or a `_meta.progressToken` of another shape; `data.key`, `data.message`; HTTP 400), `invalid_id` (an `id` that is not a string of at most 128 bytes or an integer; `"id": null`; HTTP 400), `missing_id` (a `tools/call`, `initialize` or `ping` without an `id`; `"id": null`; HTTP 400), `param_too_large` (`initialize` `clientInfo` over 1024 bytes or `capabilities` over 4096; HTTP 400) | |
 | `-32601` | method outside `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` (`data.method`) | recorded as `unknown_method`, JSONL and WORM |
 | `-32602` | invalid Story or Contract shape, with `data.reason`: `require_plan_story_for_human` (no Story; `data.detail` says what to send), `require_plan_missing_contract`, `call_not_in_contract_or_args_mismatch`, or the parser's reason; `hitl_args_mismatch` (an approved `pending_id` named with other arguments: refused, the approval is kept for the arguments the human saw); `invalid_params` (arguments break the approved schema, `data.reason` names place and rule); `unsupported_schema` (Vauban cannot check the approved schema, `data.message` says why) | nothing queued, upstream not called |
 
@@ -1986,7 +2004,16 @@ Hop 3 is hyper HTTP/1.1 over the pinned stream (`upstream_http.rs`). It
 decodes `Content-Length`, chunked and SSE responses, sends `Accept:
 application/json, text/event-stream`, carries the upstream
 `Mcp-Session-Id` across requests and re-brokered connections, and caps
-bodies at 1 MiB.
+bodies at 1 MiB. An `initialize` never carries that id.
+
+A server that restarted answers HTTP 404 to a session it no longer knows:
+nothing ran. The proxy then repeats the `initialize` the server had
+accepted, without an id, and `notifications/initialized`, checks that the
+visit still stands, and sends the request once more in the new session.
+The visit's JSONL gets `mcp_server_session_renewed` and the server's list
+is compared again (§5.4). A server back in another protocol version, or
+one that forgets the new session too, gets nothing more: the agent reads
+the upstream error.
 
 The proxy's own session-token gate verifies the hop-1 token once and
 keeps `(session_id, nonce)` until that token's `expires_at`, so the same
@@ -2185,8 +2212,7 @@ removed entirely by tunnel mode.
   its own comparison (§5.4); `POST` JSON-RPC only, no Streamable HTTP `GET`/SSE.
   Upstream SSE responses are read until the JSON-RPC response;
   server-to-client requests and notifications on that stream are
-  dropped. A server that expires its `Mcp-Session-Id` (HTTP 404) is not
-  re-initialised automatically.
+  dropped.
 - **Authorization:** no MCP OAuth at hop 2 ([ADR 009](../adr/009-mcp-no-oauth-for-now.md)).
 - **Mission Seal:** `literal` mode only (`constrained` and `derived`
   later); `approval = mission` only.
@@ -2282,6 +2308,9 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| A call without arguments is the step with none, a call planned twice runs twice, an older mission still replays (`a_call_without_arguments_is_the_step_with_none`, `a_call_planned_twice_runs_twice`, `a_mission_without_the_order_of_its_answers_still_replays`) | `shared/src/mcp_mandate.rs` |
+| The server's session: an `initialize` names none (`an_initialize_names_no_session`), a forgotten one is renewed on the next connection (`a_forgotten_session_is_renewed_on_the_next_connection`) | `vauban-proxy-mcp/src/mcp_client_tests.rs` |
+| The shim answers a bad line and puts the `id` back on a refusal without one (`a_bad_line_is_answered`, `a_refusal_without_an_id_answers_the_request`), and ends its visit once (`the_visit_ends_with_its_client`) | `vauban-mcp/src/lib.rs`, `vauban-mcp/src/visit.rs` |
 | A failure is read in every form a server gives it, and stays one when shortened (`a_failure_is_read_in_every_form_a_server_gives_it`); a failed step unlocks nothing, an order naming an unknown step or looping is refused (`a_failed_step_unlocks_nothing`, `an_order_that_cannot_be_followed_is_refused`); each step says what it waits for (`each_step_says_what_it_waits_for`) | `vauban-proxy-mcp/src/sealed_step.rs`, `shared/src/mcp_mandate.rs`, `vauban-web/src/handlers/web/mcp_hitl.rs` |
 | The memory of an answer is counted, not only its bytes (`the_memory_of_a_list_is_counted_not_only_its_bytes`, `attack_an_answer_of_a_million_tiny_values_is_not_parsed`); an incomplete recording is read from its seal and said on the page, other protocols unchanged (`an_mcp_seal_that_is_not_whole_is_said`, `an_incomplete_mcp_recording_says_so`) | `vauban-proxy-mcp/src/mcp_watch_tests.rs`, `vauban-proxy-mcp/src/upstream_http.rs`, `vauban-web-evidence/src/hydrator/pipeline.rs`, `vauban-web/src/templates/sessions/recording_detail.rs` |
 | Who granted a visit is read from its approval (`the_approver_of_a_visit_is_the_one_of_its_grant`) | `vauban-web/src/services/mcp_session.rs` |
@@ -2387,6 +2416,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Whatever the order of calls and settles, a repeated call runs as often as it was approved, never more (`a_repeated_call_runs_as_often_as_it_was_approved`) | `shared/tests/mcp_mandate_proptest.rs` |
 | Calls in any order, each ending in any way, a failure included: a step never runs twice nor before every predecessor succeeded (`a_sealed_step_runs_once_and_in_order`) | `shared/tests/mcp_mandate_proptest.rs` |
 | Whatever else is posted, the approval box is on exactly when its field is there (`the_approval_box_is_on_exactly_when_posted`) | `vauban-web/src/handlers/web/mcp_access.rs` |
 | Whatever the pauses and whenever Vauban ends a visit, the shim runs a call at most once and opens nothing after the cut (`calls_run_once_and_a_cut_is_final`); the reason of a refusal is one bounded line (`a_reason_is_one_bounded_line`) | `vauban-mcp/src/visit.rs`, `vauban-mcp/src/hop.rs` |
@@ -2488,6 +2518,12 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Real clients: the messages of Claude Code, its own `_meta` keys included (`e2e_the_requests_of_claude_code_are_served`); another `_meta` key never reaches the server (`attack_unlisted_meta_never_reaches_the_server`) | `vauban-proxy-mcp/src/mcp_client_tests.rs`, `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
+| A server that restarts: the call runs once in a new session (`e2e_a_restarted_server_gets_the_initialize_again`), nothing is sent to one back in another version, after a cut, or for ever (`attack_a_server_back_in_another_version_gets_no_call`, `attack_a_visit_cut_during_the_renewal_sends_nothing_more`, `attack_a_server_that_always_forgets_is_asked_twice`) | `vauban-proxy-mcp/src/mcp_client_tests.rs` |
+| An approval survives a call that was not sent, never one that may have run (`an_approval_survives_a_call_that_was_not_sent`, `attack_an_approval_whose_call_may_have_run_is_spent`); an intent the audit refuses is closed (`an_intent_the_audit_refuses_is_closed_as_not_sent`) | `vauban-proxy-mcp/src/mcp_client_tests.rs` |
+| One caller the server refuses holds no other (`attack_a_caller_still_refused_does_not_hold_a_server_that_is_back`); any request that fills the recording is told the limit (`attack_any_request_that_fills_the_recording_is_told_the_limit`) | `vauban-proxy-mcp/src/mcp_watch_tests.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
+| The shim, as a process: its visit ends when the client stops, by stdin or SIGTERM (`e2e_the_visit_ends_when_the_client_stops`); a bad line ends nothing (`attack_a_bad_line_ends_neither_the_shim_nor_the_visit`); the end of a visit answers the request (`e2e_the_end_of_a_visit_answers_the_request`); an answer that never comes is given up (`attack_an_answer_that_never_comes_is_given_up`) | `vauban-mcp/tests/visit_e2e_test.rs` |
+| The rule form: an unreadable catalogue saves nothing (`attack_an_unreadable_catalogue_never_empties_a_rule`), a taken pair of groups is said (`a_rule_moved_onto_a_taken_pair_is_told_why`), a mixed rule says its approval box covers every protocol (`the_form_of_a_mixed_rule_says_the_box_applies_to_all_of_it`), the general form never strips MCP (`attack_the_general_rule_form_never_strips_mcp`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs` |
 | Missions: a drop never follows a failed backup (`attack_the_drop_never_follows_a_failed_backup`); a step that waited past the end of its mission is not sent (`attack_a_step_waiting_past_the_end_of_its_mission_is_not_sent`); an approval of one call does not pass a tool that now requires a plan (`attack_an_old_approval_does_not_pass_a_tool_that_now_requires_a_plan`); a plan access refuses to seal waits again and starts no drift (`an_approved_plan_access_refuses_to_seal_runs_no_step`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `vauban-proxy-mcp/src/mcp_relay_tests.rs`, `vauban-proxy-mcp/src/mcp_main_tests.rs` |
 | Trace: a call its agent leaves is recorded as unknown, once (`attack_a_call_its_agent_leaves_is_recorded_as_unknown`); no call runs while vauban-audit refuses events (`attack_no_call_runs_while_vauban_audit_refuses_events`); an incomplete seal marks its visit (`an_incomplete_mcp_seal_marks_its_visit`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs`, `vauban-proxy-mcp/src/audit.rs`, `vauban-web/tests/services/recording_hydrator_test.rs` |
 | Neighbours: an idle visit takes no tool from the others, a caller the server refuses costs only that caller (`attack_an_idle_visit_takes_no_tool_from_the_others`, `attack_a_caller_the_server_refuses_costs_only_that_caller`); bodies that never come hold no relay slot, a changed IPv6 address does not reset the limit (`attack_bodies_that_never_come_hold_no_relay_slot`, `attack_changing_ipv6_address_does_not_reset_the_rate_limit`); what the proxy says of another protocol's session changes nothing (`suspend_and_resume_need_an_mcp_visit_and_proxy_mcp`) | `vauban-proxy-mcp/src/mcp_watch_tests.rs`, `vauban-web/tests/web/mcp_relay_e2e_test.rs`, `vauban-web/tests/web/mcp_handler_paths_e2e_test.rs` |
@@ -2568,6 +2604,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| The event `mcp_server_session_renewed`, the refusal of a `_meta` key spelled like Vauban's, the shim's answers to a bad line (`forwarded_meta_and_its_refusal_are_frozen`, `a_bad_line_is_answered`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs`, `vauban-mcp/src/lib.rs` |
 | Step outcome `failed` (`shared/tests/mcp_wire_frozen_test.rs`); call outcome `unknown` with `request_dropped`, `mcp_caller_unverifiable`, "vauban-audit refuses audit events", "upstream answer holds too many JSON values" (`the_audit_fix_literals_are_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The proxy's refusal of a visit ended while opening, `Session terminated`, which vauban-web turns into the 409 (`the_refusal_of_a_visit_ended_while_opening_is_frozen`) | `shared/tests/mcp_wire_frozen_test.rs` |
 | The shim's `vauban_open_refused`, `vauban_reopen_failed` and `vauban_unreachable` answers, literally; the two 503 sentences of hop 1; the answer to `ping` | `vauban-mcp/src/visit.rs`, `vauban-web/tests/web/mcp_open_gate_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
@@ -2609,6 +2646,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| Claude Code lists and calls the tools, goes on after the MCP server restarted, and its visit ends with it | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section V2, steps 2, 5 and 6) |
 | A failed step stops its mission, the plan shows its order, the upstream secret is asked again on a new address, an abandoned call is recorded as unknown | [`mcp_staging_gwt_acceptance.md`](../runbooks/mcp_staging_gwt_acceptance.md) (section Z2) |
 | "Require approval" ticked then unticked on the MCP rule form, and a visit ended while it opens (Y2) | `docs/runbooks/mcp_staging_gwt_acceptance.md` |
 | A network cut during a call: it ran at most once | `docs/runbooks/mcp_staging_gwt_acceptance.md` (W1c) |

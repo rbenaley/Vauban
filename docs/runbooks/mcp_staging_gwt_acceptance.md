@@ -355,6 +355,7 @@ curl -sk -X POST $OPS/lab/mode -d '{"endless_pages": true}'         # R.2
 curl -sk -X POST $OPS/lab/mode -d '{"list_tasks_hidden_for": "alice"}' # U
 curl -sk -X POST $OPS/lab/mode -d '{"empty_answer": true}'          # V
 curl -sk -X POST $OPS/lab/mode -d '{"require_bearer": "lab-up-secret"}' # Z
+curl -sk -X POST $OPS/lab/mode -d '{"sessions": true}'              # V2.5
 curl -sk -X POST $OPS/lab/mode/reset                     # back to normal
 curl -sk $OPS/stats              # tool calls, and every method (tools/list: S)
 curl -sk $OPS/lab/seen           # last requests as received, with X-Vauban-Identity (Q, T) and bearer_ok (Z)
@@ -483,9 +484,11 @@ Before: approve every lab tool on "local mcp ops", grant `list_tasks`.
 3. A normal `list_tasks` call with `_meta` `{"progressToken": 1}`.
    Pass: answered; the lab log shows the body with `_meta.progressToken`
    and no other field than `jsonrpc`, `id`, `method`, `params`.
-4. The same call with `_meta` `{"traceparent": "00-x"}`. Pass: HTTP 400,
-   `-32600` `unknown_key`, `data.key` `_meta.traceparent`; `/stats` shows
-   no new call.
+4. The same call with `_meta` `{"claudecode/toolUseId": "toolu_x",
+   "traceparent": "00-x"}`. Pass: answered; the lab log shows a body with
+   neither key. Then with `{"progresstoken": 1}`. Pass: HTTP 400,
+   `-32600` `unknown_key`, `data.key` `_meta.progresstoken`; `/stats`
+   shows no new call.
 5. A `list_tasks` call whose `id` is `[1]`, then a 129-byte string, then
    `null`. Pass: each gets HTTP 400, `"id": null`, `-32600` `invalid_id`,
    `data.key` `id` and "Vauban refused this request: `id` must be a
@@ -926,7 +929,7 @@ recording is sealed clean (not partial).
 
 ## V2 -- a newer MCP client connects
 
-Claude Code (and other recent clients) ask for MCP `2025-06-18`; Vauban
+Claude Code (and other recent clients) ask for MCP `2025-06-18` or later; Vauban
 speaks `2024-11-05` and `2025-03-26`. Through `vauban-mcp` with the
 lab's API key and CA, on the "local mcp ops" asset:
 
@@ -950,6 +953,13 @@ lab's API key and CA, on the "local mcp ops" asset:
    Expected: HTTP 502, `-32010` `upstream_protocol_error`, `data.detail`
    "upstream answered a protocol version Vauban does not speak", and the
    visit is ended (`upstream_protocol_version`).
+5. Set the lab mode `{"sessions": true}`, start a new Claude Code session
+   and call a tool. Restart the lab MCP server (it forgets its sessions)
+   and call a tool again. Pass: it answers; the lab counts the call once,
+   after a second `initialize`; the visit JSONL has one
+   `mcp_server_session_renewed`.
+6. Quit Claude Code. Pass: within two seconds the visit is no longer among
+   the open sessions.
 
 ## Y -- drift notices are checked against the visit
 
