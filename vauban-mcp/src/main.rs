@@ -4,7 +4,9 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use clap::Parser;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
 use vauban_mcp::cli::{self, Cli};
 use vauban_mcp::session::{self, known_hosts_path};
 use vauban_mcp::{tofu, trust, visit};
@@ -66,17 +68,54 @@ async fn run() -> Result<(), String> {
     served
 }
 
-/// Answer each line of stdin until it closes.
+/// Once stdin is closed nobody asks anything more: what was asked before is
+/// still answered for this long, then the visit ends.
+const LAST_ANSWERS: Duration = Duration::from_secs(10);
+
+/// Answer each line of stdin until it closes. Stdin is read apart from the
+/// answers: a client that closes it during a long call is seen at once.
 async fn serve(shim: &mut visit::Shim, door: &session::Bastion) -> Result<(), String> {
-    let mut stdin = BufReader::new(tokio::io::stdin());
-    let mut stdout = tokio::io::stdout();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let read = stdin.read_until(b'\n', &mut line).await;
-        if read.map_err(|e| e.to_string())? == 0 {
-            return Ok(());
+    let (lines, asked) = mpsc::channel(16);
+    let (open, closed) = oneshot::channel();
+    tokio::spawn(read_lines(lines, open));
+    let over = async {
+        let _ = closed.await;
+        tokio::time::sleep(LAST_ANSWERS).await;
+    };
+    tokio::select! {
+        served = answer_lines(shim, door, asked) => served,
+        () = over => {
+            tracing::warn!("stdin is closed and the last answer did not come; leaving it");
+            Ok(())
         }
+    }
+}
+
+/// Each line of stdin; `_open` is dropped when it closes.
+async fn read_lines(lines: mpsc::Sender<Result<Vec<u8>, String>>, _open: oneshot::Sender<()>) {
+    let mut stdin = BufReader::new(tokio::io::stdin());
+    loop {
+        let mut line = Vec::new();
+        let read = match stdin.read_until(b'\n', &mut line).await {
+            Ok(0) => return,
+            Ok(_) => Ok(line),
+            Err(e) => Err(e.to_string()),
+        };
+        let last = read.is_err();
+        if lines.send(read).await.is_err() || last {
+            return;
+        }
+    }
+}
+
+async fn answer_lines(
+    shim: &mut visit::Shim,
+    door: &session::Bastion,
+    mut asked: mpsc::Receiver<Result<Vec<u8>, String>>,
+) -> Result<(), String> {
+    let mut stdout = tokio::io::stdout();
+    while let Some(line) = asked.recv().await {
+        let line = line?;
         if line.trim_ascii().is_empty() {
             continue;
         }
@@ -94,18 +133,25 @@ async fn serve(shim: &mut visit::Shim, door: &session::Bastion) -> Result<(), St
             .map_err(|e| e.to_string())?;
         stdout.flush().await.map_err(|e| e.to_string())?;
     }
+    Ok(())
 }
 
-/// SIGTERM or Ctrl-C.
+/// SIGTERM, Ctrl-C, or SIGHUP (its terminal closed).
 async fn stop_signal() {
     #[cfg(unix)]
-    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = tokio::signal::ctrl_c() => {}
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut term), Ok(mut hangup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = hangup.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
         }
-        return;
     }
     let _ = tokio::signal::ctrl_c().await;
 }

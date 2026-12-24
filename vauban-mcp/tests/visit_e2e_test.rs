@@ -190,19 +190,19 @@ fn closes(seen: &Seen) -> usize {
         .count()
 }
 
-/// The client stops, by closing stdin or by SIGTERM, even with a request
-/// in flight: its visit ends, before the two seconds a client waits.
+/// The client stops, by closing stdin or by a signal (SIGHUP: its terminal
+/// closed), even with a request in flight: its visit ends at once.
 #[tokio::test]
 async fn e2e_the_visit_ends_when_the_client_stops() {
-    for signal in [false, true] {
-        let (client, seen, dir) = opened(&format!("stop-{signal}")).await;
+    for signal in [None, Some("-TERM"), Some("-HUP"), Some("-INT")] {
+        let (client, seen, dir) = opened(&format!("stop{}", signal.unwrap_or_default())).await;
         let Client {
             mut shim,
             mut stdin,
             stdout: _stdout,
         } = client;
         let start = std::time::Instant::now();
-        let kept = if signal {
+        let kept = if let Some(signal) = signal {
             let silent = json!({"jsonrpc": "2.0", "id": 3, "method": "test/silence"});
             stdin
                 .write_all(format!("{silent}\n").as_bytes())
@@ -212,7 +212,7 @@ async fn e2e_the_visit_ends_when_the_client_stops() {
             let pid = shim.id().unwrap().to_string();
             assert!(
                 Command::new("kill")
-                    .arg(pid)
+                    .args([signal, &pid])
                     .status()
                     .await
                     .unwrap()
@@ -231,6 +231,40 @@ async fn e2e_the_visit_ends_when_the_client_stops() {
         drop(kept);
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// Stdin closes while a call runs, and no signal comes: an answer that
+/// comes soon is still written, one that does not is left and the visit
+/// ends. It stayed open until the answer, for minutes.
+#[tokio::test]
+async fn attack_stdin_closed_during_a_call_ends_the_visit() {
+    let (client, seen, dir) = opened("eof").await;
+    let Client {
+        mut shim,
+        mut stdin,
+        mut stdout,
+    } = client;
+    let lines = [(3, "tools/call"), (4, "tools/list"), (5, "test/silence")]
+        .map(|(id, method)| {
+            format!(
+                "{}\n",
+                json!({"jsonrpc": "2.0", "id": id, "method": method})
+            )
+        })
+        .concat();
+    stdin.write_all(lines.as_bytes()).await.unwrap();
+    drop(stdin);
+    let start = std::time::Instant::now();
+    for id in [3, 4] {
+        let line = stdout.next_line().await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], id);
+    }
+    let limit = std::time::Duration::from_secs(20);
+    let status = tokio::time::timeout(limit, shim.wait()).await;
+    assert!(status.expect("the shim stops").unwrap().success());
+    assert!(start.elapsed() < std::time::Duration::from_secs(13));
+    assert_eq!(closes(&seen), 1);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The network lost the answer: past the limit a call may have run, and a
@@ -280,6 +314,10 @@ async fn attack_a_bad_line_ends_neither_the_shim_nor_the_visit() {
     );
     client.stdin.write_all(b"\"\xff\"\n").await.unwrap();
     assert_eq!(client.read().await["error"]["code"], -32700);
+    client
+        .send(json!([{"jsonrpc": "2.0", "id": 5, "method": "tools/list"}]))
+        .await;
+    assert_eq!(client.read().await["error"]["code"], -32600);
     let long = json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
         "params": {"x": "y".repeat(1_048_576)}});
     client.send(long).await;

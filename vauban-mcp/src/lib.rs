@@ -54,6 +54,18 @@ pub fn parse_line(line: &[u8]) -> Result<serde_json::Value, String> {
         let text = "the request is over 1 MiB, the most Vauban relays; it was not sent";
         return Err(refused(&request["id"], -32600, text.to_string()));
     }
+    // Vauban answers these without an `id`, which no client can tie to what
+    // it asked: said here, before anything is opened or sent.
+    let none = &serde_json::Value::Null;
+    if request.is_array() {
+        let text = "batches are not supported: send one request per line; nothing was sent";
+        return Err(refused(none, -32600, text.to_string()));
+    }
+    if !request.is_object() || request.get("id") == Some(none) && request.get("method").is_some() {
+        let text =
+            "not a JSON-RPC request (an object, its id a string or a number); it was not sent";
+        return Err(refused(none, -32600, text.to_string()));
+    }
     Ok(request)
 }
 
@@ -122,8 +134,6 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32004, "message": "over"}})
             );
         }
-        let batch = json!([{"id": 1}]);
-        assert_eq!(stdout_frame(&batch, refusal), None);
     }
 
     /// What the client reads of a line that is no request (frozen).
@@ -151,6 +161,26 @@ mod tests {
                 "message": "the request is over 1 MiB, the most Vauban relays; it was not sent"}})
         );
         assert_eq!(said(big(json!({})).as_bytes())["id"], json!(null));
+        // Vauban would refuse these without an id, and the client would wait.
+        assert_eq!(
+            said(br#"[{"jsonrpc":"2.0","id":5,"method":"tools/list"}]"#),
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600,
+                "message": "batches are not supported: send one request per line; nothing was sent"}})
+        );
+        for line in ["5", "\"x\"", "null", r#"{"id":null,"method":"tools/list"}"#] {
+            assert_eq!(
+                said(line.as_bytes()),
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600,
+                    "message": "not a JSON-RPC request (an object, its id a string or a number); it was not sent"}})
+            );
+        }
+        // A notification, and the answer to a request of the server, pass.
+        for line in [
+            r#"{"method":"notifications/initialized"}"#,
+            r#"{"id":null,"error":{}}"#,
+        ] {
+            assert!(parse_line(line.as_bytes()).is_ok(), "{line}");
+        }
     }
 
     #[test]
