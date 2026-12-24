@@ -34,6 +34,9 @@ pub const CLOSE_WITHIN: Duration = Duration::from_millis(1500);
 
 /// JSON-RPC codes of a request refused because its visit is gone.
 const VISIT_GONE: [i64; 2] = [-32003, -32004];
+/// The one refusal with such a code whose visit still stands: its asset
+/// wants the tunnel, and the shim came in directly.
+const TUNNEL_REQUIRED: &str = "tunnel_required";
 
 /// How the shim reaches Vauban.
 pub trait Door {
@@ -187,9 +190,11 @@ impl Shim {
 
 /// The visit of this answer no longer exists.
 fn gone(said: &Value) -> bool {
-    said["error"]["code"]
-        .as_i64()
-        .is_some_and(|code| VISIT_GONE.contains(&code))
+    let error = &said["error"];
+    error["message"] != TUNNEL_REQUIRED
+        && error["code"]
+            .as_i64()
+            .is_some_and(|code| VISIT_GONE.contains(&code))
 }
 
 #[cfg(test)]
@@ -208,6 +213,8 @@ mod tests {
         opened: RefCell<Vec<u64>>,
         greeted: RefCell<Vec<usize>>,
         cut: Cell<bool>,
+        /// The asset wants the tunnel; this client came in directly.
+        tunnel_only: Cell<bool>,
         down: Cell<bool>,
         refuse_hello: Cell<bool>,
         closed: RefCell<Vec<String>>,
@@ -225,6 +232,7 @@ mod tests {
             opened: RefCell::default(),
             greeted: RefCell::default(),
             cut: Cell::new(false),
+            tunnel_only: Cell::new(false),
             down: Cell::new(false),
             refuse_hello: Cell::new(false),
             closed: RefCell::default(),
@@ -290,6 +298,9 @@ mod tests {
             };
             if self.cut.get() {
                 return Ok(gone(-32004, "session_terminated"));
+            }
+            if self.tunnel_only.get() {
+                return Ok(gone(-32003, "tunnel_required"));
             }
             if end.is_some_and(|end| self.now.get() > end) {
                 return Ok(gone(-32003, "session_expired_or_unknown"));
@@ -450,6 +461,31 @@ mod tests {
             say(&mut shim, &door, &req(3, "tools/call")).await;
         }
         assert_eq!(door.ran("tools/call"), [1, 2]);
+    }
+
+    /// Two refusals share a code; only one says the visit is over.
+    #[test]
+    fn a_visit_refused_for_its_transport_still_stands() {
+        let said = |code: i64, message: &str| json!({"error": {"code": code, "message": message}});
+        assert!(!gone(&said(-32003, "tunnel_required")));
+        assert!(gone(&said(-32003, "session_expired_or_unknown")));
+        assert!(gone(&said(-32004, "session_terminated")));
+        assert!(!gone(&said(-32010, "upstream_timeout")));
+        assert!(!gone(&json!({"result": {}})));
+    }
+
+    #[tokio::test]
+    async fn a_visit_refused_for_its_transport_ends_with_its_client() {
+        let door = fake(Some(3600));
+        door.tunnel_only.set(true);
+        let mut shim = Shim::default();
+        for id in 1..3 {
+            let out = say(&mut shim, &door, &req(id, "initialize")).await;
+            assert_eq!(out["error"]["message"], "tunnel_required", "{out}");
+        }
+        assert_eq!(door.opens(), 1, "one visit, not one per refusal");
+        shim.close(&door).await;
+        assert_eq!(*door.closed.borrow(), ["vbw_1"]);
     }
 
     #[tokio::test(start_paused = true)]

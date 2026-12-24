@@ -103,6 +103,11 @@ async fn answer(
                 401,
                 json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32004, "message": "session_terminated"}}),
             ),
+            // As the leaf refuses a direct client on a tunnel asset.
+            Some("test/tunnel") => (
+                403,
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32003, "message": "tunnel_required"}}),
+            ),
             _ => (
                 200,
                 json!({"jsonrpc": "2.0", "id": body["id"], "result": {}}),
@@ -390,5 +395,24 @@ async fn e2e_the_client_reads_the_refusal_and_never_sees_an_expiry() {
             ("tools/call", "vbw_2"),
         ]
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Attack: a client that comes directly to an asset that wants the tunnel
+/// is refused, and its visit does not stay open behind it.
+#[tokio::test]
+async fn attack_a_visit_refused_for_its_transport_is_not_left_open() {
+    let (mut client, seen, dir) = opened("tunnel").await;
+    let out = client.ask(3, "test/tunnel").await;
+    assert_eq!(out["error"]["message"], "tunnel_required", "{out}");
+    let Client {
+        mut shim, stdin, ..
+    } = client;
+    drop(stdin);
+    tokio::time::timeout(std::time::Duration::from_secs(20), shim.wait())
+        .await
+        .expect("the shim stops")
+        .unwrap();
+    assert_eq!(closes(&seen), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
