@@ -45,6 +45,7 @@ impl Control {
             state,
             lease_rx,
             tcp_rx,
+            async {},
         ));
         Self {
             sup,
@@ -351,7 +352,7 @@ async fn a_lease_asked_after_the_supervisor_left_fails_and_the_loop_stops() {
     });
     tokio::time::timeout(
         Duration::from_secs(5),
-        supervisor_control_loop(leaf, shutdown_tx, Some(state), lease_rx, tcp_rx),
+        supervisor_control_loop(leaf, shutdown_tx, Some(state), lease_rx, tcp_rx, async {}),
     )
     .await
     .expect("the loop stops when the supervisor is gone");

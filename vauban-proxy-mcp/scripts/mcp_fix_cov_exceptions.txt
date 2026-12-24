@@ -88,7 +88,7 @@ vauban-web/src/handlers/web/mcp_access.rs:661
 # The production router in main.rs is not built by `cargo test`; tests use
 # the mirror in tests/common/mod.rs, and mcp_route_sweep_invariants_test
 # fails until every MCP POST route of main.rs is listed with its gates.
-vauban-web/src/main.rs:2228  # `.route(` of the disapprove route (same reason)
+vauban-web/src/main.rs:2230  # `.route(` of the disapprove route (same reason)
 vauban-web/src/main.rs:~"/{uuid}/disapprove-mcp-tool",
 vauban-web/src/main.rs:~post(handlers::web::disapprove_mcp_tool_web),
 
@@ -151,7 +151,7 @@ vauban-web/src/ipc/proxy_mcp.rs:~"MCP unverifiable dropped: runtime AppState not
 # The take-over route of the production router (same reason as the
 # disapprove route above: tests use the mirror in tests/common/mod.rs, and
 # mcp_route_sweep_invariants_test lists the route with its gates).
-vauban-web/src/main.rs:1958  # `.route(` of the take-over route
+vauban-web/src/main.rs:1960  # `.route(` of the take-over route
 vauban-web/src/main.rs:~"/contestations/{uuid}/take-over",
 vauban-web/src/main.rs:~post(handlers::web::contestation_take_over_web),
 # run_cleanup_pass runs only in the background loop main starts; the
@@ -249,22 +249,22 @@ vauban-proxy-mcp/src/fd_passing.rs:~Err(e) => warn!(attempt, error = %e, "mcp_pr
 # (the binary, profiled). Its dev HTTP-only mode (no supervisor, web or data
 # pipe) has no listener and never exits by itself; a killed process writes
 # no coverage profile, so the lines only that mode reaches stay unmeasured.
-vauban-proxy-mcp/src/main.rs:5957  # `}`: vault IPC absent and not supervised
-vauban-proxy-mcp/src/main.rs:5980  # `Err(e) =>` token key missing, not supervised
-vauban-proxy-mcp/src/main.rs:5981  # its `warn!(`
-vauban-proxy-mcp/src/main.rs:6006  # `Err(e) =>` AccessGuard not wired, not supervised
-vauban-proxy-mcp/src/main.rs:6007  # its `warn!(`
-vauban-proxy-mcp/src/main.rs:6012  # its `None`
-vauban-proxy-mcp/src/main.rs:6118  # `}`: `if supervised` not taken
+vauban-proxy-mcp/src/main.rs:6061  # `}`: vault IPC absent and not supervised
+vauban-proxy-mcp/src/main.rs:6084  # `Err(e) =>` token key missing, not supervised
+vauban-proxy-mcp/src/main.rs:6085  # its `warn!(`
+vauban-proxy-mcp/src/main.rs:6110  # `Err(e) =>` AccessGuard not wired, not supervised
+vauban-proxy-mcp/src/main.rs:6111  # its `warn!(`
+vauban-proxy-mcp/src/main.rs:6116  # its `None`
+vauban-proxy-mcp/src/main.rs:6222  # `}`: `if supervised` not taken
 vauban-proxy-mcp/src/main.rs:~drop(tcp_tx);  # no FD passing socket: dev mode only
-vauban-proxy-mcp/src/main.rs:6171  # its closing `}`
-vauban-proxy-mcp/src/main.rs:6183  # `} else {`: no supervisor channel, dev mode only
+vauban-proxy-mcp/src/main.rs:6275  # its closing `}`
+vauban-proxy-mcp/src/main.rs:6295  # `} else {`: no supervisor channel, dev mode only
 vauban-proxy-mcp/src/main.rs:~drop(lease_rx);  # same branch
 vauban-proxy-mcp/src/main.rs:~drop(tcp_rx);  # same branch
-vauban-proxy-mcp/src/main.rs:6186  # its closing `}`
-vauban-proxy-mcp/src/main.rs:6227  # `}`: no data pipe, dev mode only
+vauban-proxy-mcp/src/main.rs:6298  # its closing `}`
+vauban-proxy-mcp/src/main.rs:6339  # `}`: no data pipe, dev mode only
 vauban-proxy-mcp/src/main.rs:~let _ = shutdown_rx.recv().await;  # dev mode waits forever
-vauban-proxy-mcp/src/main.rs:6230  # `let _ = shutdown_tx.send(());` after it
+vauban-proxy-mcp/src/main.rs:6342  # `let _ = shutdown_tx.send(());` after it
 # The supervisor's identity never arriving takes the 30 s wall-clock
 # deadline; the wait loop, its Pong, its install and its broken-pipe exit
 # are tested (early_ping_gets_a_zero_stats_pong_then_identity_installs,
@@ -272,20 +272,20 @@ vauban-proxy-mcp/src/main.rs:6230  # `let _ = shutdown_tx.send(());` after it
 vauban-proxy-mcp/src/main.rs:~timed out waiting for McpTunnelIdentityProvision
 # The sandbox is a no-op on macOS and cannot be made to fail on FreeBSD
 # from a test; its refusal path is the generic one of every leaf.
-vauban-proxy-mcp/src/main.rs:6145  # `Err(e) =>` of setup_service_sandbox_with_listeners
+vauban-proxy-mcp/src/main.rs:6249  # `Err(e) =>` of setup_service_sandbox_with_listeners
 vauban-proxy-mcp/src/main.rs:~failed to setup service sandbox
-vauban-proxy-mcp/src/main.rs:6147  # its `return ExitCode::FAILURE;`
+vauban-proxy-mcp/src/main.rs:6251  # its `return ExitCode::FAILURE;`
 # llvm-cov never counts a tracing field written on a line of its own,
 # though the binary logs it at INFO (the boot tests read that log).
 vauban-proxy-mcp/src/main.rs:~recording_dir = %audit.recording_dir().display(),
 # Discovery: `post` answers a request with an id only with a JSON-RPC
 # response object (upstream_http::answers); the `}` is the region of the
 # `if let Value::Object` not taken.
-vauban-proxy-mcp/src/main.rs:5624
+vauban-proxy-mcp/src/main.rs:5728
 # The web IPC task ends on the shutdown broadcast, which it polls every
 # 50 ms; the process exits as soon as main() returns, often first. The
 # task's run is measured (e2e_full_topology_boots_announces_itself_to_web_and_serves).
-vauban-proxy-mcp/src/main.rs:6210  # [race:});] end of the spawned web_ipc_loop task
+vauban-proxy-mcp/src/main.rs:6322  # [race:});] end of the spawned web_ipc_loop task
 
 # web and access coverage
 # llvm-cov counts the closing brace of the write-through `if let (Some(pool),
@@ -357,3 +357,17 @@ vauban-web/src/services/policy_recheck.rs:261  # same unreachable IACS branch
 # (the_safety_net_resends_every_ended_mcp_visit).
 vauban-web/src/services/mcp_session.rs:~"row of a failed MCP open not removed"
 vauban-web/src/services/mcp_session.rs:~"MCP visit ended while opening: terminate not sent
+
+# The supervisor's watchdog loop never runs under a test; stop_children, the
+# whole stop, is driven by e2e_a_stop_ends_the_mcp_proxy_then_the_others and
+# mcp_proxy_is_stopped_before_every_other_service pins the call.
+vauban-supervisor/src/main.rs:2181
+# The boot of web hands its audit client to the hydrator; the daily pass
+# first sleeps until a clock hour. What both run, run_bootstrap_hydration with
+# an audit client, is driven by e2e_a_start_of_web_and_a_late_cut_seal_too.
+vauban-web/src/main.rs:1267
+vauban-web/src/main.rs:1280
+vauban-web/src/tasks/recording_hydrator.rs:178
+vauban-web/src/tasks/recording_hydrator.rs:205
+vauban-web/src/tasks/recording_hydrator.rs:222
+vauban-web/src/tasks/recording_hydrator.rs:233

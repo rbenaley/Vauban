@@ -2178,7 +2178,7 @@ fn watchdog_loop(
         // Check global shutdown flag before processing.
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             info!("Shutdown flag set, initiating graceful shutdown of all children");
-            graceful_shutdown_children(children);
+            stop_children(children, config);
             return Ok(());
         }
 
@@ -2311,6 +2311,69 @@ fn watchdog_loop(
     }
 }
 
+/// Stop every service, the MCP proxy first: its recordings are sealed
+/// through this process and the audit.
+fn stop_children(children: &mut HashMap<String, ChildState>, config: &SupervisorConfig) {
+    let iacs_guards = IacsTunnelGuards::from_config(&config.industrial.iacs_tunnel);
+    let mcp_guards = McpConnectGuards::from_config(&config.mcp, config.server.port);
+    stop_proxy_mcp_first(children, MCP_SEAL_WAIT, |children| {
+        process_service_messages(
+            children,
+            &config.recording.storage_path,
+            config.audit.log_path(),
+            &config.mailer,
+            &config.auth.ldaps,
+            &config.auth.kerberos,
+            &config.server.tls,
+            &iacs_guards,
+            &mcp_guards,
+            Vec::new(),
+        );
+    });
+    graceful_shutdown_children(children);
+}
+
+/// How long the MCP proxy may take to seal its visits' recordings before
+/// the other services are stopped.
+const MCP_SEAL_WAIT: Duration = Duration::from_secs(10);
+
+/// Stop the MCP proxy before the others. It ends and seals the recordings
+/// of its open visits, which takes a write lease of this process (`serve`
+/// answers the services meanwhile) and a line of the audit.
+fn stop_proxy_mcp_first(
+    children: &mut HashMap<String, ChildState>,
+    wait: Duration,
+    mut serve: impl FnMut(&HashMap<String, ChildState>),
+) {
+    let Some(proxy) = children.get("proxy_mcp").filter(|s| s.pid > 0) else {
+        return;
+    };
+    if let Err(e) = proxy
+        .channel
+        .send(&Message::Control(ControlMessage::Shutdown))
+    {
+        warn!("proxy_mcp: Failed to send Shutdown message: {}", e);
+        return;
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        serve(children);
+        if let Some(proxy) = children.get_mut("proxy_mcp")
+            && let Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) =
+                waitpid(Pid::from_raw(proxy.pid), Some(WaitPidFlag::WNOHANG))
+        {
+            info!("proxy_mcp: Exited, stopping the other services");
+            proxy.pid = -1;
+            return;
+        }
+        if Instant::now() >= deadline {
+            warn!("proxy_mcp: still sealing recordings, stopping the other services");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Reap children that have already exited. `true` when none are still running.
 fn reap_finished_children(children: &mut HashMap<String, ChildState>) -> bool {
     let mut all_exited = true;
@@ -2337,7 +2400,7 @@ fn reap_finished_children(children: &mut HashMap<String, ChildState>) -> bool {
 /// Send Shutdown to all children and wait for them to exit gracefully.
 fn graceful_shutdown_children(children: &mut HashMap<String, ChildState>) {
     // Send ControlMessage::Shutdown to each child via IPC
-    for (service_key, state) in children.iter() {
+    for (service_key, state) in children.iter().filter(|(_, s)| s.pid > 0) {
         let shutdown_msg = Message::Control(ControlMessage::Shutdown);
         if let Err(e) = state.channel.send(&shutdown_msg) {
             warn!("{}: Failed to send Shutdown message: {}", service_key, e);
@@ -9206,6 +9269,183 @@ mod tests {
             source.contains("fn graceful_shutdown_children"),
             "supervisor must have graceful_shutdown_children function"
         );
+    }
+
+    /// A process standing for the MCP proxy, alive until its input closes.
+    fn standing_process() -> std::process::Child {
+        std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Serve the services as the watchdog does.
+    fn serve(children: &HashMap<String, ChildState>, storage: &str) {
+        process_service_messages(
+            children,
+            storage,
+            storage,
+            &crate::config::MailerConfig::default(),
+            &crate::config::LdapConfig::default(),
+            &crate::config::KerberosConfig::default(),
+            &crate::config::TlsCertPaths::default(),
+            &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
+            &McpConnectGuards::from_config(&crate::config::McpConfig::default(), 443),
+            Vec::new(),
+        );
+    }
+
+    /// The MCP proxy is stopped first: it still gets the leases its seals
+    /// need, and no other service has been told to stop when it leaves.
+    #[test]
+    fn mcp_proxy_seals_its_recordings_before_the_others_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().to_str().unwrap().to_string();
+        let sid = session_served_by("proxy_mcp");
+        let relative = format!("2026/12/{sid}/meta.json");
+        let (mut proxy, proxy_side) = broker_test_child("proxy_mcp");
+        let (supervisor_end, proxy_end) = socketpair_for_fd_passing().unwrap();
+        proxy.fd_passing_socket = Some(supervisor_end);
+        let mut process = standing_process();
+        proxy.pid = process.id() as i32;
+        let (audit, audit_side) = broker_test_child("audit");
+        let mut children = HashMap::from([
+            ("proxy_mcp".to_string(), proxy),
+            ("audit".to_string(), audit),
+        ]);
+        let asked = relative.clone();
+        let leaf = std::thread::spawn(move || {
+            assert!(matches!(
+                proxy_side.recv(),
+                Ok(Message::Control(ControlMessage::Shutdown))
+            ));
+            proxy_side
+                .send(&Message::RecordingFileRequest {
+                    request_id: 1,
+                    session_id: sid,
+                    relative_path: asked,
+                    read_only: false,
+                })
+                .unwrap();
+            let reply = proxy_side.recv().unwrap();
+            assert!(
+                matches!(reply, Message::RecordingFileResponse { success: true, .. }),
+                "{reply:?}"
+            );
+            let fd = shared::recording_fd::recv_fd_timed(
+                proxy_end.as_raw_fd(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+            std::io::Write::write_all(&mut std::fs::File::from(fd), b"sealed").unwrap();
+            // Its audit line is still taken: vauban-audit was not stopped.
+            assert!(audit_side.try_recv().is_err());
+            drop(process.stdin.take());
+            (audit_side, process)
+        });
+        let asked_at = Instant::now();
+        stop_proxy_mcp_first(&mut children, Duration::from_secs(20), |c| {
+            serve(c, &storage);
+        });
+        assert!(asked_at.elapsed() < Duration::from_secs(10));
+        let (audit_side, mut process) = leaf.join().unwrap();
+        assert!(process.wait().is_err(), "the supervisor reaped it");
+        assert_eq!(children["proxy_mcp"].pid, -1, "reaped once");
+        assert!(audit_side.try_recv().is_err());
+        assert_eq!(std::fs::read(dir.path().join(relative)).unwrap(), b"sealed");
+    }
+
+    /// The whole stop, with the shipped configuration: every service ends
+    /// and is told to once, the MCP proxy before the audit.
+    #[test]
+    fn e2e_a_stop_ends_the_mcp_proxy_then_the_others() {
+        let config = SupervisorConfig::load_from_dir_with_env(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../config"),
+            crate::config::Environment::Development,
+        )
+        .unwrap();
+        let mut children = HashMap::new();
+        let (told, order) = std::sync::mpsc::channel();
+        let mut leaves = Vec::new();
+        for key in ["audit", "proxy_mcp"] {
+            let (mut state, side) = broker_test_child(key);
+            let mut process = standing_process();
+            state.pid = process.id() as i32;
+            children.insert(key.to_string(), state);
+            let told = told.clone();
+            leaves.push(std::thread::spawn(move || {
+                let first = side.recv();
+                assert!(matches!(
+                    first,
+                    Ok(Message::Control(ControlMessage::Shutdown))
+                ));
+                told.send(key).unwrap();
+                drop(process.stdin.take());
+                (process, side)
+            }));
+        }
+        stop_children(&mut children, &config);
+        assert!(children.values().all(|c| c.pid == -1));
+        for leaf in leaves {
+            let (mut process, side) = leaf.join().unwrap();
+            assert!(process.wait().is_err(), "the supervisor reaped it");
+            assert!(side.try_recv().is_err(), "told once");
+        }
+        assert_eq!(order.try_iter().collect::<Vec<_>>(), ["proxy_mcp", "audit"]);
+    }
+
+    /// Attack: a proxy that does not stop, or cannot be told to, holds the
+    /// shutdown no longer than its time.
+    #[test]
+    fn attack_an_mcp_proxy_that_hangs_does_not_hold_the_shutdown() {
+        let wait = Duration::from_millis(200);
+        let served = std::cell::Cell::new(0);
+        let stop = |children: &mut HashMap<String, ChildState>| {
+            served.set(0);
+            let asked_at = Instant::now();
+            stop_proxy_mcp_first(children, wait, |_| served.set(served.get() + 1));
+            (served.get(), asked_at.elapsed())
+        };
+        // Not installed, then already dead.
+        assert_eq!(stop(&mut HashMap::new()).0, 0);
+        let (mut proxy, proxy_side) = broker_test_child("proxy_mcp");
+        proxy.pid = -1;
+        let mut children = HashMap::from([("proxy_mcp".to_string(), proxy)]);
+        assert_eq!(stop(&mut children).0, 0);
+        assert!(proxy_side.try_recv().is_err());
+
+        let mut process = standing_process();
+        children.get_mut("proxy_mcp").unwrap().pid = process.id() as i32;
+        let (rounds, took) = stop(&mut children);
+        assert!(rounds > 1);
+        assert!(took >= wait && took < Duration::from_secs(5), "{took:?}");
+        assert_eq!(children["proxy_mcp"].pid, process.id() as i32);
+        // Its pipe is gone: nothing to wait for.
+        drop(proxy_side);
+        assert_eq!(stop(&mut children).0, 0);
+        process.kill().unwrap();
+        process.wait().unwrap();
+    }
+
+    /// Invariant: on the way out the MCP proxy comes first, served by the
+    /// real dispatcher, and a service already gone is told nothing.
+    #[test]
+    fn mcp_proxy_is_stopped_before_every_other_service() {
+        let source = supervisor_prod_source();
+        let at = |needle: &str| source.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let first = at("stop_proxy_mcp_first(children, MCP_SEAL_WAIT, |children| {");
+        let rest = at("    graceful_shutdown_children(children);");
+        assert_eq!(
+            source
+                .matches("graceful_shutdown_children(children);")
+                .count(),
+            1
+        );
+        assert!(source.contains("            stop_children(children, config);"));
+        assert!(first < rest);
+        assert!(source[first..rest].contains("process_service_messages("));
+        assert!(source.contains("children.iter().filter(|(_, s)| s.pid > 0) {"));
     }
 
     #[test]

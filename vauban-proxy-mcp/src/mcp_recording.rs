@@ -385,7 +385,13 @@ struct McpRecordingInner {
     max_bytes: u64,
     lease_tx: Option<RecordingLeaseTx>,
     sessions: Mutex<HashMap<String, ActiveRecording>>,
+    /// Lines of visits whose recording is being created, written after
+    /// its `session_open`. Locked before `sessions`.
+    opening: Mutex<HashMap<String, Vec<Value>>>,
 }
+
+/// Most lines kept for one visit while its recording is being created.
+pub(crate) const MAX_EARLY_LINES: usize = 64;
 
 impl McpRecording {
     pub fn from_env(lease_tx: Option<RecordingLeaseTx>) -> Self {
@@ -439,6 +445,7 @@ impl McpRecording {
                 max_bytes: DEFAULT_MAX_RECORDING_BYTES,
                 lease_tx,
                 sessions: Mutex::new(HashMap::new()),
+                opening: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -522,8 +529,35 @@ impl McpRecording {
         Ok(())
     }
 
+    fn lock_opening(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Value>>> {
+        self.inner.opening.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The visit is known and its recording comes next: until
+    /// [`Self::opened`], what others record of it (a comparison of its
+    /// server that another visit started) is kept instead of refused.
+    pub fn expect_session(&self, session_id: &str) {
+        self.lock_opening()
+            .entry(session_id.to_string())
+            .or_default();
+    }
+
+    /// Write `first`, the visit's `session_open`, then the lines kept
+    /// meanwhile.
+    pub fn opened(&self, session_id: &str, first: Value) -> io::Result<()> {
+        // Held to the end: a line that comes now is written after these.
+        let mut opening = self.lock_opening();
+        let early = opening.remove(session_id).unwrap_or_default();
+        self.append_now(session_id, first, true)?;
+        for line in early {
+            self.append_now(session_id, line, true)?;
+        }
+        Ok(())
+    }
+
     /// Drop an opened recording without finalize (hop-1 rollback).
     pub fn abort_session(&self, session_id: &str) {
+        self.lock_opening().remove(session_id);
         let mut guard = self
             .inner
             .sessions
@@ -590,6 +624,19 @@ impl McpRecording {
     }
 
     fn append(&self, session_id: &str, event: Value, capped: bool) -> io::Result<()> {
+        if let Some(early) = self.lock_opening().get_mut(session_id) {
+            if early.len() >= MAX_EARLY_LINES {
+                return Err(io::Error::other(
+                    "too many lines before the recording is open",
+                ));
+            }
+            early.push(event);
+            return Ok(());
+        }
+        self.append_now(session_id, event, capped)
+    }
+
+    fn append_now(&self, session_id: &str, event: Value, capped: bool) -> io::Result<()> {
         let redacted = redact_sensitive_json(&event);
         let payload = redacted.to_string();
         let mut jsonl_line = payload.clone();
@@ -700,6 +747,8 @@ impl McpRecording {
             "reason": reason,
             "partial": partial,
         });
+
+        self.lock_opening().remove(session_id);
 
         // The end line is written before the lock is let go: a late append
         // then finds no recording and never writes between the last event
