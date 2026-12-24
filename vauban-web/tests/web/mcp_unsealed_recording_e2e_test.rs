@@ -18,7 +18,7 @@ use vauban_web::schema::proxy_sessions;
 use vauban_web::services::recording_hydrator::{enqueue_hydration, enqueue_hydration_by_uuid};
 
 use super::mcp_gaps_e2e_test::mcp_asset;
-use crate::common::{AuditLog, TestApp, fake_audit, test_db};
+use crate::common::{AuditLog, RowHold, TestApp, fake_audit, test_db};
 use crate::fixtures::{create_admin_user, create_test_session_with_uuid, unique_name};
 
 const JOURNAL: &str = "{\"ts\":\"2026-12-24T10:00:00Z\",\"event\":\"session_open\"}\n\
@@ -430,6 +430,72 @@ async fn e2e_a_visit_the_proxy_ended_shows_its_recording() {
         assert_eq!(row.termination_reason.as_deref(), Some(reason));
         assert!(rig.seals().is_empty(), "the proxy's own seal is kept");
     }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The database fails as web writes where the recording is: the visit
+/// still ends with its reason, the failure is logged, and the next start of
+/// web shows the recording.
+#[tokio::test]
+#[serial]
+async fn attack_a_place_the_database_refuses_is_logged_then_written_at_the_next_start() {
+    let app = TestApp::spawn().await;
+    let mut rig = Rig::new(app, true, 0).await;
+    rig.reopen(app, 600).await;
+    rig.write_here(app, "session.mcp.jsonl", JOURNAL).await;
+    rig.write_here(app, "meta.json", SEALED).await;
+    let (logs, _guard) = super::mcp_recheck_paths_e2e_test::capture();
+
+    let mut hold = RowHold::take(app, "proxy_sessions", rig.id).await;
+    let place = async {
+        hold.wait_for_waiter(r#"UPDATE "proxy_sessions""#).await;
+        // The end is written, then the row is held against the place.
+        let mut hold = hold.pass_on(app, "proxy_sessions", rig.id).await;
+        hold.cancel_waiter(r#"UPDATE "proxy_sessions" SET "recording_path""#)
+            .await;
+        hold.commit().await;
+    };
+    tokio::join!(rig.proxy_says("terminated", "session_expired"), place);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !logs
+        .text()
+        .contains("place of an MCP recording not written")
+    {
+        assert!(std::time::Instant::now() < deadline, "{}", logs.text());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let row = rig.row(app).await;
+    assert_eq!(row.termination_reason.as_deref(), Some("session_expired"));
+    assert_eq!(
+        (row.status.as_str(), row.recording_path),
+        ("terminated", None)
+    );
+
+    let start = || {
+        vauban_web::tasks::run_bootstrap_hydration(
+            &tokio::runtime::Handle::current(),
+            app.db_pool.clone(),
+            Arc::clone(rig.state.supervisor.as_ref().unwrap()),
+            50,
+            rig.state.config.recording.storage_path.clone(),
+            Duration::from_secs(300),
+            rig.state.broadcast.clone(),
+            rig.state.audit_client.clone(),
+        )
+    };
+    // The next start fails the same way: it is logged, the start goes on.
+    let mut hold = RowHold::take(app, "proxy_sessions", rig.id).await;
+    let refuse = async {
+        hold.cancel_waiter(r#"UPDATE "proxy_sessions" SET "recording_path""#)
+            .await;
+        hold.commit().await;
+    };
+    let (started, ()) = tokio::join!(start(), refuse);
+    started.unwrap();
+    assert!(rig.row(app).await.recording_path.is_none());
+    start().await.unwrap();
+    assert!(rig.row(app).await.recording_finalized_at.is_some());
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }
