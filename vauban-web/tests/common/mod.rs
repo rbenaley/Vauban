@@ -410,6 +410,17 @@ pub struct RowHold {
     watch: vauban_web::db::DbConnection,
 }
 
+/// One statement [`RowHold::cancel_waiter`] found waiting on the lock.
+#[derive(diesel::QueryableByName, PartialEq)]
+struct Statement {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    pid: i32,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    since: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    sent: bool,
+}
+
 impl RowHold {
     /// Lock row `id` of `table` (a fixed table name from the test).
     pub async fn take(app: &TestApp, table: &str, id: impl Into<i64>) -> Self {
@@ -449,15 +460,37 @@ impl RowHold {
     pub async fn cancel_waiter(&mut self, prefix: &str) {
         use diesel_async::RunQueryDsl;
         self.wait_for_waiter(prefix).await;
-        diesel::sql_query(
-            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
-             WHERE datname = current_database() AND wait_event_type = 'Lock' \
-             AND query ILIKE $1",
-        )
-        .bind::<diesel::sql_types::Text, _>(format!("{prefix}%"))
-        .execute(&mut self.watch)
+        let pattern = format!("{prefix}%");
+        // A cancel is a signal: until the statement has left the lock, the
+        // next call would find it again and cancel it instead of its own.
+        let waiting = "FROM pg_stat_activity WHERE datname = current_database() \
+             AND wait_event_type = 'Lock' AND query ILIKE $1";
+        let hit: Vec<Statement> = diesel::sql_query(format!(
+            "SELECT pid, xact_start::text AS since, pg_cancel_backend(pid) AS sent {waiting}"
+        ))
+        .bind::<diesel::sql_types::Text, _>(&pattern)
+        .load(&mut self.watch)
         .await
         .unwrap();
+        assert!(hit.iter().all(|s| s.sent));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let still: Vec<Statement> = diesel::sql_query(format!(
+                "SELECT pid, xact_start::text AS since, true AS sent {waiting}"
+            ))
+            .bind::<diesel::sql_types::Text, _>(&pattern)
+            .load(&mut self.watch)
+            .await
+            .unwrap();
+            if !still.iter().any(|s| hit.contains(s)) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "`{prefix}` was not cancelled"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     /// Release the row to the statement waiting on it, and hold it again
