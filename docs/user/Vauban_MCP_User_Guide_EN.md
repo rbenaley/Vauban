@@ -307,9 +307,9 @@ claude mcp add --scope local vauban -- vauban-mcp \
 
 `claude mcp list` then shows it `Connected`. Recent clients ask for MCP `2025-06-18`; Vauban speaks `2024-11-05` and `2025-03-26` and answers with `2025-03-26`, which these clients accept. A `protocolVersion` that is not a date (`YYYY-MM-DD`) closes the visit (`-32600`, `unsupported_protocol_version`).
 
-The shim writes only JSON-RPC messages on stdout, one per line: nothing for a notification. If Vauban's answer to a request is empty or not JSON, the client gets `-32603` (`vauban_empty_answer` or `vauban_answer_not_json`) instead of waiting. A line that is not JSON gets `-32700`, one over 1 MiB gets `-32600`, and the shim goes on. When no answer comes within 150 seconds (a lost network, a laptop that slept), a call gets `vauban_outcome_unknown`: it may have run, check before calling again.
+The shim writes only JSON-RPC messages on stdout, one per line: nothing for a notification. If Vauban's answer to a request is empty or not JSON, the client gets `-32603` (`vauban_empty_answer` or `vauban_answer_not_json`) instead of waiting. A line that is not JSON gets `-32700`, one over 1 MiB or a batch of requests gets `-32600`, and the shim goes on. When no answer comes within 150 seconds (a lost network, a laptop that slept), a call gets `vauban_outcome_unknown`: it may have run, check before calling again.
 
-**When the client stops.** The shim ends its visit, so it no longer counts among the user's open sessions. If Vauban cannot be reached at that moment, the visit ends at its time.
+**When the client stops.** The shim ends its visit, so it no longer counts among the user's open sessions. My Requests offers no **Contest** for a visit its own user ended. If the client only closes the shim's input, a call still running has 10 seconds to answer, then the visit ends. If Vauban cannot be reached at that moment, the visit ends at its time.
 
 **When the visit cannot open.** The shim opens the visit on the client's first message, and a refusal is the answer to that message, so the client shows it: `Vauban did not open the visit (HTTP 403): …` followed by Vauban's sentence (approval required, no access rule, revoked key…). The shim keeps running: once the cause is fixed, the next request opens the visit, with nothing to restart. If Vauban cannot be reached, the request gets `Vauban was not reached, the request was not run`; send it again later.
 
@@ -347,9 +347,9 @@ flowchart LR
 
 Re-adding someone to the group does **not** resurrect the old `vbw_`. They need a **new Connect** (or a new API open).
 
-When a session is cut, the session page shows an **Access decision**: `D-…`, reason, who, when.
+When Vauban or an administrator cuts a visit, **User Zone → My Requests** shows its decision number, `D-…`, with a **Contest** button. The reason, who and when are in the audit log.
 
-- **Subject** (the session owner): open and follow from **User Zone → My Requests** or the session page. Status is read-only at `/sessions/contestations/{uuid}`.
+- **Subject** (the session owner): open and follow from **User Zone → My Requests**. Status is read-only at `/sessions/contestations/{uuid}`.
 - **Reviewers**: claim / uphold / overturn stay under **Administration → MCP → Contestations** (separation of duties). The subject cannot open that nest.
 - **Who may decide.** These people can never claim, uphold, overturn or take over a contestation:
   - the person who opened it, and the subject;
