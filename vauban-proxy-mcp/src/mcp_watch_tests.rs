@@ -2615,6 +2615,41 @@ async fn attack_a_caller_the_server_refuses_costs_only_that_caller() {
     assert!(names(&list).is_empty(), "{list}");
 }
 
+/// Review: once a server that was down for everybody answers again, one
+/// caller it still refuses kept every tool of it closed to all the others.
+#[tokio::test]
+async fn attack_a_caller_still_refused_does_not_hold_a_server_that_is_back() {
+    let mode = Mode {
+        lists_fail_for: vec!["user-a".into(), "user-b".into()],
+        ..Mode::default()
+    };
+    let e = approved_session(mode, None).await;
+    second_visit(&e, "t-user-b", "vbw_user_b").await;
+    forward(&e, &e.sid, "user-a", true);
+    forward(&e, "t-user-b", "user-b", true);
+    let compare = async || {
+        for _ in 0..=server_watch::MAX_RETRIES {
+            compare_now(&e).await;
+        }
+    };
+    compare().await;
+    let (_, list) = e.rpc("tools/list", json!({})).await;
+    assert!(names(&list).is_empty(), "down for everybody: {list}");
+
+    e.up.set_mode(|m| m.lists_fail_for.retain(|u| u == "user-b"));
+    compare().await;
+    let (_, list) = e.rpc("tools/list", json!({})).await;
+    assert_eq!(names(&list), vec!["echo", "delete_task"], "{list}");
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let (_, theirs) = post(e.state.clone(), "vbw_user_b".into(), list).await;
+    assert!(names(&theirs).is_empty(), "still refused: {theirs}");
+    let verified = jsonl_of(&e, &e.sid)
+        .iter()
+        .filter(|v| v["event"] == "mcp_server_verified")
+        .count();
+    assert_eq!(verified, 1);
+}
+
 /// Audit: tool cards of many tiny JSON values took far more memory than
 /// their bytes. Past the budget, the list is not compared.
 #[test]

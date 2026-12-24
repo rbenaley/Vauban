@@ -672,6 +672,14 @@ impl McpAudit {
         Self::with_recording(McpRecording::with_storage(dir, None))
     }
 
+    /// As when vauban-audit refuses events: they leave, none is accepted.
+    #[cfg(test)]
+    pub(crate) fn refuse_events(&self) {
+        let worm = &self.inner.worm;
+        worm.send_timeout_ms.store(50, Ordering::Relaxed);
+        worm.refusing.store(true, Ordering::SeqCst);
+    }
+
     /// Test helper: inject a recording hub (failing FD lease, temp dir, …).
     /// Also how `from_env` builds the production hub.
     pub(crate) fn with_recording(recording: McpRecording) -> Self {

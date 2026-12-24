@@ -254,6 +254,14 @@ async fn regate(
     .await
 }
 
+/// The call was not sent, whatever stopped it: a human who approved it is
+/// not asked again.
+pub(crate) fn not_sent(state: &GatewayState, session_id: &str, allow: Option<&HitlAllow>) {
+    if let Some(HitlAllow::Ticket(ticket)) = allow {
+        give_back_ticket(state, session_id, ticket.clone());
+    }
+}
+
 /// Put back a classic approval spent by a call that was not sent. An
 /// approval that expired meanwhile is purged by the next call as usual.
 fn give_back_ticket(state: &GatewayState, session_id: &str, ticket: HitlPending) {

@@ -14,7 +14,7 @@
 //! hyper HTTP/1.1: Content-Length, chunked and SSE responses, `Mcp-Session-Id`
 //! carried across requests and re-brokered connections, one deadline per request.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -24,7 +24,7 @@ use hyper::client::conn::http1;
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -293,11 +293,28 @@ impl Drop for Connection {
     }
 }
 
+/// The MCP session a visit holds on the server. It outlives a connection.
+///
+/// A server that restarts forgets it and answers HTTP 404. No client is
+/// there to say `initialize` again (the agent said it once), so Vauban
+/// repeats the one the server had accepted, then sends the request.
+#[derive(Clone, Default)]
+pub struct McpSession {
+    /// The server's `Mcp-Session-Id`.
+    id: Option<HeaderValue>,
+    /// The accepted `initialize`, and the protocol version answered to it.
+    hello: Option<(Value, Value)>,
+    /// The server answered 404 to `id`: to renew before the next request.
+    lost: bool,
+    /// Renewed, not told yet ([`Upstream::take_renewed`]).
+    renewed: bool,
+}
+
 /// One brokered upstream connection plus the MCP session it carries.
 pub struct Upstream {
     conn: AsyncMutex<Connection>,
     authority: HeaderValue,
-    session_id: Mutex<Option<HeaderValue>>,
+    session: Mutex<McpSession>,
     /// The server announced `notifications/tools/list_changed` in an SSE
     /// answer: a change signal, taken once by [`Upstream::take_list_changed`].
     list_changed: std::sync::atomic::AtomicBool,
@@ -330,7 +347,7 @@ impl Upstream {
                 poisoned: false,
             }),
             authority,
-            session_id: Mutex::new(None),
+            session: Mutex::default(),
             list_changed: Default::default(),
         })
     }
@@ -343,18 +360,31 @@ impl Upstream {
 
     /// Keep the upstream `Mcp-Session-Id` when a dead connection is replaced.
     pub fn with_session_id(self, session_id: Option<HeaderValue>) -> Self {
-        *self
-            .session_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = session_id;
+        self.session().id = session_id;
         self
     }
 
+    /// Keep the whole MCP session of a dead connection on this one.
+    pub fn with_session(self, session: McpSession) -> Self {
+        *self.session() = session;
+        self
+    }
+
+    fn session(&self) -> MutexGuard<'_, McpSession> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn mcp_session(&self) -> McpSession {
+        self.session().clone()
+    }
+
     pub fn session_id(&self) -> Option<HeaderValue> {
-        self.session_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.session().id.clone()
+    }
+
+    /// `true` once after the server forgot the session and got another.
+    pub fn take_renewed(&self) -> bool {
+        std::mem::take(&mut self.session().renewed)
     }
 
     /// POST `/mcp`. `timeout` covers the wait for the connection and the full
@@ -397,7 +427,7 @@ impl Upstream {
         body: &Value,
         turn: Duration,
         timeout: Duration,
-        still_live: impl FnOnce() -> Result<(), UpstreamError>,
+        still_live: impl Fn() -> Result<(), UpstreamError>,
     ) -> Result<(u16, Value), UpstreamError> {
         let start = tokio::time::Instant::now();
         let deadline = start + timeout;
@@ -409,6 +439,110 @@ impl Upstream {
         if conn.poisoned {
             return Err(UpstreamError::NotSent(POISONED.into()));
         }
+        let sent = self.in_session(&mut conn, bearer, identity, body, &still_live);
+        match tokio::time::timeout_at(deadline, sent).await {
+            Ok(r) => r,
+            Err(_) => {
+                conn.poison();
+                Err(UpstreamError::Timeout(timeout))
+            }
+        }
+    }
+
+    /// Send `body` in the MCP session, renewed first when the server has
+    /// forgotten it. A 404 to a request that carried a session id says that
+    /// the server knows no such session: it ran nothing (MCP, "Session
+    /// Management"), so the request is sent once more, after `still_live`.
+    async fn in_session(
+        &self,
+        conn: &mut Connection,
+        bearer: Option<&str>,
+        identity: Option<&ForwardedIdentity>,
+        body: &Value,
+        still_live: &impl Fn() -> Result<(), UpstreamError>,
+    ) -> Result<(u16, Value), UpstreamError> {
+        let hello = body["method"] == "initialize";
+        let mut renewed = false;
+        loop {
+            let lost = {
+                let s = self.session();
+                (s.lost && !hello).then(|| s.hello.clone()).flatten()
+            };
+            if let Some((again, version)) = lost {
+                self.renew(conn, bearer, identity, &again, &version).await?;
+                renewed = true;
+                still_live()?;
+            }
+            let carried = !hello && self.session_id().is_some();
+            let out = self.send(conn, bearer, identity, body).await;
+            let forgotten = matches!(
+                &out,
+                Ok((404, _)) | Err(UpstreamError::Http { status: 404 })
+            );
+            if hello
+                && let Ok((200..300, answer)) = &out
+                && let Some(r) = answer.get("result")
+            {
+                let mut s = self.session();
+                s.hello = Some((body.clone(), r["protocolVersion"].clone()));
+                s.lost = false;
+            }
+            if !(forgotten && carried) {
+                return out;
+            }
+            {
+                let mut s = self.session();
+                s.lost = true;
+                if renewed || s.hello.is_none() {
+                    return out;
+                }
+            }
+            if conn.poisoned {
+                // Not run: a new connection renews the session.
+                return Err(UpstreamError::NotSent(POISONED.into()));
+            }
+        }
+    }
+
+    /// Say the accepted `initialize` again. The request that needed it was
+    /// not sent, whatever goes wrong here. A server that now answers in
+    /// another protocol version is not the one the agent agreed with.
+    async fn renew(
+        &self,
+        conn: &mut Connection,
+        bearer: Option<&str>,
+        identity: Option<&ForwardedIdentity>,
+        hello: &Value,
+        version: &Value,
+    ) -> Result<(), UpstreamError> {
+        let failed = |why: String| {
+            UpstreamError::Unavailable(format!(
+                "the MCP server forgot this session and opened no other: {why}"
+            ))
+        };
+        match self.send(conn, bearer, identity, hello).await {
+            Ok((200..300, a))
+                if a["result"].is_object() && a["result"]["protocolVersion"] == *version => {}
+            Ok((status, _)) => return Err(failed(format!("HTTP {status}, `initialize` refused"))),
+            Err(e) => return Err(failed(e.to_string())),
+        }
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        self.send(conn, bearer, identity, &note)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let mut s = self.session();
+        (s.lost, s.renewed) = (false, true);
+        Ok(())
+    }
+
+    /// One request and its answer, on a connection this visit holds.
+    async fn send(
+        &self,
+        conn: &mut Connection,
+        bearer: Option<&str>,
+        identity: Option<&ForwardedIdentity>,
+        body: &Value,
+    ) -> Result<(u16, Value), UpstreamError> {
         let req = self.request(bearer, identity, body)?;
         // A notification is answered by a bare status, whatever `id` the
         // agent put on it; a request must get its own response.
@@ -417,13 +551,8 @@ impl Upstream {
             .and_then(Value::as_str)
             .is_some_and(|m| m.starts_with("notifications/"));
         let id = body.get("id").filter(|_| !notification);
-        match tokio::time::timeout_at(deadline, self.exchange(&mut conn, req, id)).await {
-            Ok(r) => r,
-            Err(_) => {
-                conn.poison();
-                Err(UpstreamError::Timeout(timeout))
-            }
-        }
+        let opens = body["method"] == "initialize";
+        self.exchange(conn, req, id, opens).await
     }
 
     fn request(
@@ -439,7 +568,10 @@ impl Upstream {
         h.insert(HOST, self.authority.clone());
         h.insert(CONTENT_TYPE, JSON);
         h.insert(ACCEPT, ACCEPT_MCP);
-        if let Some(sid) = self.session_id() {
+        // An `initialize` opens a session: it names none.
+        if body["method"] != "initialize"
+            && let Some(sid) = self.session_id()
+        {
             h.insert(MCP_SESSION_ID, sid);
         }
         if let Some(token) = bearer {
@@ -470,6 +602,7 @@ impl Upstream {
         conn: &mut Connection,
         req: Request<Full<Bytes>>,
         id: Option<&Value>,
+        opens: bool,
     ) -> Result<(u16, Value), UpstreamError> {
         conn.sender
             .ready()
@@ -487,11 +620,11 @@ impl Upstream {
             }
         };
         let status = resp.status().as_u16();
-        if let Some(sid) = resp.headers().get(MCP_SESSION_ID) {
-            *self
-                .session_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(sid.clone());
+        match resp.headers().get(MCP_SESSION_ID) {
+            Some(sid) => self.session().id = Some(sid.clone()),
+            // A new session without an id: the old one is over.
+            None if opens && resp.status().is_success() => self.session().id = None,
+            None => {}
         }
         let is_sse = resp
             .headers()
