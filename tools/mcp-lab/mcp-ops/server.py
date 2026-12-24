@@ -32,6 +32,8 @@ from typing import Any, DefaultDict
 
 from aiohttp import web
 
+import ops_tools
+
 PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26"]
 CALLS: DefaultDict[str, int] = defaultdict(int)
 # Every JSON-RPC method the server was asked, tools/list included (runbook S).
@@ -329,7 +331,7 @@ LAB_TOOLS = [
 
 
 def _listed_tools(caller: str | None = None) -> list[dict[str, Any]]:
-    tools = [dict(t) for t in TOOLS] + [dict(t) for t in LAB_TOOLS]
+    tools = [dict(t) for t in TOOLS + LAB_TOOLS + ops_tools.OPS_TOOLS]
     hidden_for = LAB_MODE["list_tasks_hidden_for"]
     if LAB_MODE["hide_list_tasks"] or (hidden_for and caller == hidden_for):
         tools = [t for t in tools if t["name"] != "list_tasks"]
@@ -690,6 +692,9 @@ async def handle_mcp(request: web.Request) -> web.Response:
         arguments = params.get("arguments") or {}
         if name in ("slow_echo", "backup"):
             await asyncio.sleep(float(LAB_MODE["slow_seconds"]))
+        if name in ops_tools.OPS_NAMES:
+            CALLS[str(name)] += 1
+            return await ops_tools.call(request, req_id, str(name), arguments, await request.text())
         try:
             result = _call_tool(str(name), arguments)
             if LAB_MODE["announce_list_changed"]:

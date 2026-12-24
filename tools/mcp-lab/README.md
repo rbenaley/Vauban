@@ -6,6 +6,7 @@ uses to replay its sections on a local lab. Not packaged, never deployed.
 | Path | What it is |
 |---|---|
 | `mcp-ops/server.py` | Test MCP server (task tools, `slow_echo`, `backup`, `drop`). Its behaviour is switched from loopback through `POST /lab/mode` (see the runbook, "Lab triggers"). |
+| `mcp-ops/ops_tools.py` | Tools of a production-like server, to attack Vauban with: ones that change things (`refund_order`, `deploy_service`; `side_effects` counts what really ran), fake secrets (`read_config`), every way an answer can fail (`fail`), hostile text (`hostile_text`), big and deep answers, a server that asks the client, long work with progress |
 | `mcp-ops/start.sh` | `start`, `stop`, `status`, `seed`: runs the server on `127.0.0.1:19002` (TLS, self-signed under `.certs/`) and seeds the "local mcp ops" asset, group and rule for `$VAUBAN_LAB_USER` (default `admin`) in `$VAUBAN_DATABASE_URL` (default the lab database). |
 | `agent/` | Minimal Vauban MCP client (hop 1, direct relay and tunnel) used by the smoke scripts. |
 | `smoke/smoke_refusals.py` | Runbook O.2, Q.1 to Q.8, V.1, W2.1 to W2.3, W3.1 or W3.2 (the asset's transport): what Vauban refuses before the server, proved by its error shape and the server's counters before and after (V.1: the server did get the call whose empty answer Vauban refuses; W2: a hundred and one refusals end the visit with `refusal_flood`; W3: with eight calls of a visit in flight a ninth is answered `relay_busy` at once and never reaches the server; needs `slow_echo` granted). |
