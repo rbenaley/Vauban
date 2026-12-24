@@ -419,7 +419,7 @@ fn discover_state() -> GatewayState {
 /// sends is answered with a new TCP connection to `up`, delivered in
 /// `pending` under the session of the request. Returns how many
 /// requests it served.
-fn wire_reconnecting_rebroker(
+pub(crate) fn wire_reconnecting_rebroker(
     state: &GatewayState,
     pending: PendingConnections,
     up: &FakeUpstream,

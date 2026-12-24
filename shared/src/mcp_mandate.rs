@@ -275,6 +275,38 @@ pub fn digest_call_body(tool: &str, args: Option<&Value>) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+/// The digests (arguments, call) a call of `tool` without arguments had
+/// before it was read as `{}`: over `null`. A mission stored by that
+/// version, or a peer still running it, holds these; the call is the same.
+fn null_args_digests(tool: &str) -> (String, String) {
+    let hash = |domain: &[u8], v: &Value| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(domain);
+        hasher.update(&serde_json::to_vec(v).unwrap_or_default());
+        hasher.finalize().to_hex().to_string()
+    };
+    let body = serde_json::json!({ "name": tool, "arguments": null });
+    (
+        hash(DOMAIN_HITL_ARGS, &Value::Null),
+        hash(DOMAIN_CALL_BODY, &body),
+    )
+}
+
+/// `a` and `b` both name the call of `step_id` without arguments.
+fn same_call_without_args(mandate: &MandateState, step_id: &str, a: &str, b: &str) -> bool {
+    mandate
+        .steps
+        .iter()
+        .find(|s| s.step_id == step_id)
+        .is_some_and(|s| {
+            let names = [
+                digest_call_body(&s.operation, None),
+                null_args_digests(&s.operation).1,
+            ];
+            names.iter().any(|n| n == a) && names.iter().any(|n| n == b)
+        })
+}
+
 fn binding_digest(
     mandate_id: &str,
     step_id: &str,
@@ -595,7 +627,7 @@ pub fn settle_step(mandate: &mut MandateState, call_digest: &str, outcome: StepO
     let Some((step_id, digest)) = mandate.inflight.clone() else {
         return false;
     };
-    if digest != call_digest {
+    if digest != call_digest && !same_call_without_args(mandate, &step_id, &digest, call_digest) {
         return false;
     }
     mandate.inflight = None;
@@ -682,19 +714,25 @@ pub fn check_step(
     }
     let call_digest = digest_call_body(tool, args);
     let args_d = digest_args_raw(args);
+    let null = (args_d == digest_args_raw(None)).then(|| null_args_digests(tool));
+    let same_args = |s: &SealedStep| {
+        s.args_digest == args_d
+            || null
+                .as_ref()
+                .is_some_and(|(args, _)| &s.args_digest == args)
+    };
 
     // Same (step, body) already answered: the last answer, no upstream.
     let same: Vec<&SealedStep> = mandate
         .steps
         .iter()
-        .filter(|s| s.operation == tool && s.args_digest == args_d)
+        .filter(|s| s.operation == tool && same_args(s))
         .collect();
     let replay = same
         .iter()
         .filter_map(|s| {
-            let cached = mandate
-                .results
-                .get(&(s.step_id.clone(), call_digest.clone()))?;
+            let said = |digest: &String| mandate.results.get(&(s.step_id.clone(), digest.clone()));
+            let cached = said(&call_digest).or_else(|| said(&null.as_ref()?.1))?;
             let rank = mandate.answered.iter().rposition(|a| a == &s.step_id);
             Some((rank, s, cached))
         })
@@ -737,7 +775,7 @@ pub fn check_step(
                 reason: "mode_not_supported",
             };
         }
-        if s.args_digest != args_d {
+        if !same_args(s) {
             continue;
         }
         if s.predecessors.iter().all(|p| consumed.contains(p)) {
@@ -990,6 +1028,61 @@ mod tests {
             digest_args_raw(Some(&json!({"a": null}))),
             digest_args_raw(None)
         );
+    }
+
+    /// A mission stored by the version that hashed a call without
+    /// `arguments` over `null`, and a peer still running it: the digests
+    /// differ, the call does not. The legitimate call was a drift, and its
+    /// visit was cut.
+    #[test]
+    fn a_mission_of_the_version_before_still_runs_and_settles() {
+        // Frozen: what that version (fd98fe58) computed.
+        let old = null_args_digests("get_time");
+        assert_eq!(
+            (old.0.as_str(), old.1.as_str()),
+            (
+                "b08703c8875018b90cac397d63423a3ef0b66f8ef4c21a627dc8d35b88a72e8a",
+                "159de541822f83c28a49ebd284fd57bb9657e117c032b4a46a7ee65a1c58214e",
+            )
+        );
+        assert_ne!(old.0, digest_args_raw(None));
+        let stored = || {
+            let mut m = plan_of(&[("1", "get_time"), ("2", "other")], &[]);
+            m.steps[0].args_digest = null_args_digests("get_time").0;
+            m
+        };
+        let now = digest_call_body("get_time", None);
+        // The step runs; either version settles it, once.
+        for settled_as in [&now, &old.1] {
+            let mut m = stored();
+            let out = check_step(&mut m, "get_time", None);
+            assert!(matches!(out, CheckStepOutcome::Allow { .. }), "{out:?}");
+            let done = StepOutcome::Committed(json!("noon"));
+            // Another step's digest settles nothing.
+            settle_step(&mut m, &digest_call_body("other", None), done.clone());
+            assert!(m.inflight.is_some());
+            settle_step(&mut m, settled_as, done);
+            assert!(m.inflight.is_none());
+            let again = check_step(&mut m, "get_time", Some(&json!({})));
+            assert!(
+                matches!(again, CheckStepOutcome::Replay { .. }),
+                "{again:?}"
+            );
+        }
+        // In flight, or answered, when the version changed.
+        let mut m = stored();
+        m.steps[0].consumed = true;
+        m.inflight = Some(("1".into(), old.1.clone()));
+        settle_step(&mut m, &now, StepOutcome::Committed(json!("noon")));
+        assert_eq!(m.results.get(&("1".into(), old.1)), Some(&json!("noon")));
+        let again = check_step(&mut m, "get_time", None);
+        assert!(
+            matches!(again, CheckStepOutcome::Replay { .. }),
+            "{again:?}"
+        );
+        // Real arguments are still another call.
+        let out = check_step(&mut stored(), "get_time", Some(&json!({"tz": "UTC"})));
+        assert!(matches!(out, CheckStepOutcome::Deny { .. }), "{out:?}");
     }
 
     /// Check, change, check again: the second check runs, and what is said

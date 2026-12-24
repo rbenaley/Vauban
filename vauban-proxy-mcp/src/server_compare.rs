@@ -443,7 +443,13 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
             state.server_watch.owe(asset);
             if first_reader.is_some() && unread.iter().all(|v| v.identity.is_some()) {
                 refuse_unread_callers(state, &unread, asset);
-                only_callers = true;
+                // A caller whose connection was busy was neither compared
+                // nor refused: the hold stays until its list is read.
+                if busy {
+                    retry_on_visits(state, &visits);
+                } else {
+                    only_callers = true;
+                }
             } else {
                 server_unverifiable(state, &visits[0], asset).await;
             }
@@ -527,12 +533,12 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
 /// other callers could (JSONL, frozen).
 pub(crate) const CALLER_UNVERIFIABLE: &str = "mcp_caller_unverifiable";
 
-/// The server answered other callers, not these: their visits lose their
-/// tools until they are opened again, and nobody else's do.
 /// The server forgot a visit's session (it restarted) and Vauban said the
 /// visit's `initialize` again (JSONL event, frozen).
 pub(crate) const SERVER_SESSION_RENEWED: &str = "mcp_server_session_renewed";
 
+/// The server answered other callers, not these: their visits lose their
+/// tools until they are opened again, and nobody else's do.
 fn refuse_unread_callers(state: &GatewayState, unread: &[&Session], asset: &str) {
     for v in unread {
         let fresh = state
