@@ -37,7 +37,7 @@ use crate::fixtures::{
 // ------------------------------------------------------------- helpers
 
 /// Every MCP web page, mounted behind `user` (MFA done) and `perms` only.
-fn bare(state: AppState, user: &TestUser, perms: PermissionContext) -> TestServer {
+pub(crate) fn bare(state: AppState, user: &TestUser, perms: PermissionContext) -> TestServer {
     bare_as(state, principal(user), perms)
 }
 
@@ -78,6 +78,11 @@ fn bare_as(state: AppState, who: AuthUser, perms: PermissionContext) -> TestServ
             post(h::mcp_hitl_deny_web),
         )
         .route("/assets/{uuid}/connect-mcp", post(h::connect_mcp))
+        // The general rule form, which must leave MCP rules alone.
+        .route(
+            "/assets/access/{uuid}/edit",
+            post(h::update_access_rule_web),
+        )
         .layer(Extension(perms))
         .layer(Extension(who))
         .with_state(state);
@@ -86,7 +91,10 @@ fn bare_as(state: AppState, who: AuthUser, perms: PermissionContext) -> TestServ
 
 /// A vauban-access that answers `fails` requests with an error and every
 /// other request from the real access handlers, on its own pool.
-fn access_failing(app: &TestApp, fails: fn(&AccessRequest) -> bool) -> Arc<AccessIpcClient> {
+pub(crate) fn access_failing(
+    app: &TestApp,
+    fails: fn(&AccessRequest) -> bool,
+) -> Arc<AccessIpcClient> {
     use diesel_async::AsyncPgConnection;
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
     use diesel_async::pooled_connection::deadpool::Pool;
@@ -270,7 +278,7 @@ fn supervise() -> PermissionContext {
     }
 }
 
-fn rules_rw() -> PermissionContext {
+pub(crate) fn rules_rw() -> PermissionContext {
     PermissionContext {
         access_rules_read: true,
         access_rules_write: true,

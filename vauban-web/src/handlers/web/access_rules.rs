@@ -957,13 +957,25 @@ pub async fn update_access_rule_web(
 
     // This form knows neither MCP nor its tools: saved from here (a page
     // opened before the rule had MCP), the rule would lose both.
-    if let Ok(existing) = state.access_client.get_access_rule(&uuid_str).await
-        && protocols_include_mcp(&existing.allowed_protocols)
-    {
-        return flash_redirect(
-            flash.error("This rule grants MCP: nothing was saved, edit it here"),
-            &mcp_access_edit_path(&uuid_str),
-        );
+    // A rule that cannot be read may be one of those: nothing is saved.
+    match state.access_client.get_access_rule(&uuid_str).await {
+        Ok(existing) if protocols_include_mcp(&existing.allowed_protocols) => {
+            return flash_redirect(
+                flash.error("This rule grants MCP: nothing was saved, edit it here"),
+                &mcp_access_edit_path(&uuid_str),
+            );
+        }
+        Ok(_) => {}
+        Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => {
+            return flash_redirect(flash.error("Access rule not found"), "/assets/access");
+        }
+        Err(e) => {
+            tracing::error!("Access rule not saved, it could not be read: {}", e);
+            return flash_redirect(
+                flash.error("The rule could not be read: nothing was saved, try again"),
+                &format!("/assets/access/{}/edit", uuid_str),
+            );
+        }
     }
 
     if form.name.trim().is_empty() {

@@ -94,3 +94,33 @@ async fn claim_take_over_and_expiry_send_their_frozen_change() {
     assert_eq!(changes(&log), vec!["claimed", "taken_over", "expired"]);
     test_db::cleanup(&mut conn).await;
 }
+
+/// What an auditor and the user read of a visit its own user ended.
+#[test]
+fn the_end_of_a_visit_by_its_own_user_is_frozen() {
+    use vauban_web::services::access_decision as decision;
+    assert_eq!(decision::REASON_OWNER_ENDED, "owner_ended");
+    assert_eq!(
+        decision::reason_label("owner_ended"),
+        "Ended by its own user"
+    );
+    assert_eq!(
+        svc::ENDED_BY_ITS_USER,
+        "This visit was ended by its own user: there is no decision to contest"
+    );
+    // Only that reason, by that user: another author or cause is a decision.
+    for (reason, by, own) in [
+        (Some("owner_ended"), Some(1), true),
+        (Some("user_terminated"), Some(1), true),
+        (Some("user_terminated"), Some(2), false),
+        (Some("user_terminated"), None, false),
+        (Some("mandate_drift"), Some(1), false),
+        (None, Some(1), false),
+    ] {
+        assert_eq!(
+            decision::ended_by_its_user(reason, by, 1),
+            own,
+            "{reason:?} {by:?}"
+        );
+    }
+}

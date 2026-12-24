@@ -75,6 +75,10 @@ pub fn sod_refusal(
     None
 }
 
+/// Refusal to contest a visit its own user ended.
+pub const ENDED_BY_ITS_USER: &str =
+    "This visit was ended by its own user: there is no decision to contest";
+
 /// Open a contestation against a session's R0 `decision_id`.
 pub async fn open_contestation(
     state: &AppState,
@@ -89,6 +93,13 @@ pub async fn open_contestation(
         return Err(AppError::Validation(
             "Contestation is currently available for MCP sessions only".into(),
         ));
+    }
+    if crate::services::access_decision::ended_by_its_user(
+        session.termination_reason.as_deref(),
+        session.decision_by_id,
+        session.user_id,
+    ) {
+        return Err(AppError::Validation(ENDED_BY_ITS_USER.into()));
     }
     let reason = open_reason.trim();
     let len = reason.len();

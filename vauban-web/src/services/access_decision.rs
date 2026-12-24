@@ -50,6 +50,7 @@ pub fn reason_label(reason: &str) -> &'static str {
     }
     match reason {
         "user_terminated" => "Ended by an administrator or API call",
+        REASON_OWNER_ENDED => "Ended by its own user",
         "account_deactivated" => "User account was deactivated",
         "user_deleted" => "User account was soft-deleted (revocation)",
         "user_inactive" => "User account is inactive",
@@ -71,6 +72,18 @@ pub fn reason_label(reason: &str) -> &'static str {
         "policy_update_failed" => "Policy update did not reach the MCP proxy",
         _ => "Session access ended",
     }
+}
+
+/// `termination_reason` of an MCP visit its own user ended, from the client
+/// (which ends its visit when it stops) or the sessions page.
+pub const REASON_OWNER_ENDED: &str = "owner_ended";
+
+/// The visit's own user ended it: nobody decided anything against them, so
+/// there is nothing to contest. `user_terminated` with that author is the
+/// same end, as recorded before [`REASON_OWNER_ENDED`] existed.
+#[must_use]
+pub fn ended_by_its_user(reason: Option<&str>, decided_by: Option<i32>, owner: i32) -> bool {
+    matches!(reason, Some(REASON_OWNER_ENDED | "user_terminated")) && decided_by == Some(owner)
 }
 
 /// Operator-facing label for a stored `decision_actor` code.

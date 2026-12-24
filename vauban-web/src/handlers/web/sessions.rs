@@ -2975,6 +2975,7 @@ pub async fn my_requests(
         Option<String>,
         i32,
         uuid::Uuid,
+        (Option<String>, Option<i32>),
     )> = {
         let mut rows_query = proxy_sessions::table
             .inner_join(schema_assets::table)
@@ -3010,6 +3011,10 @@ pub async fn my_requests(
                 proxy_sessions::decision_id,
                 schema_assets::id,
                 schema_assets::uuid,
+                (
+                    proxy_sessions::termination_reason,
+                    proxy_sessions::decision_by_id,
+                ),
             ))
             .order(proxy_sessions::created_at.desc())
             .limit(window.limit_i64())
@@ -3081,7 +3086,16 @@ pub async fn my_requests(
                 decision_id,
                 asset_id,
                 asset_uuid,
+                (ended_why, ended_by),
             )| {
+                // Nothing to contest in a visit its own user ended.
+                let decision_id = decision_id.filter(|_| {
+                    !crate::services::access_decision::ended_by_its_user(
+                        ended_why.as_deref(),
+                        ended_by,
+                        user_id,
+                    )
+                });
                 let contestation = decision_id.as_ref().and_then(|did| contested.get(did)).map(
                     |(uuid, status)| crate::templates::sessions::my_requests::MyContestation {
                         uuid: uuid.to_string(),
