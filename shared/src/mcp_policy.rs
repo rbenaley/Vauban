@@ -123,13 +123,24 @@ pub const OPEN_UPSTREAM_UNAVAILABLE: &str = "Upstream connection unavailable";
 /// What `McpSessionOpened.error` holds when the vault did not answer.
 pub const OPEN_VAULT_UNAVAILABLE: &str = "the vault is unavailable, try again";
 
-/// What the caller reads when an open failed on something that may come
-/// back by itself, or `None` for any other refusal. `error` is
+/// Start of `McpSessionOpened.error` when the TLS handshake with the MCP
+/// server failed or did not end: a server that starts, stops, or does not
+/// speak HTTPS.
+pub const OPEN_TLS_FAILED: &str = "MCP upstream TLS failed";
+
+/// Start of `McpSessionOpened.error` when the MCP server presented another
+/// certificate than the pinned one.
+pub const OPEN_CERTIFICATE_CHANGED: &str = "MCP upstream certificate changed";
+
+/// What the caller reads when an open failed on the MCP server or the
+/// vault, or `None` for any other refusal. `error` is
 /// `McpSessionOpened.error`; its detail stays in the logs.
 #[must_use]
 pub fn open_retry_sentence(error: &str) -> Option<&'static str> {
-    if error == OPEN_UPSTREAM_UNAVAILABLE {
+    if error == OPEN_UPSTREAM_UNAVAILABLE || error.starts_with(OPEN_TLS_FAILED) {
         Some(SERVER_UNREACHABLE)
+    } else if error.starts_with(OPEN_CERTIFICATE_CHANGED) {
+        Some(SERVER_CERTIFICATE_CHANGED)
     } else if error.contains(OPEN_VAULT_UNAVAILABLE) {
         Some(VAULT_NOT_ANSWERING)
     } else {
@@ -140,6 +151,10 @@ pub fn open_retry_sentence(error: &str) -> Option<&'static str> {
 /// An open refused because the MCP server does not take connections.
 pub const SERVER_UNREACHABLE: &str =
     "The MCP server cannot be reached. Try again in a moment; if it lasts, tell an administrator.";
+
+/// An open refused because the MCP server is not the one an administrator
+/// pinned, or changed its key.
+pub const SERVER_CERTIFICATE_CHANGED: &str = "The MCP server does not present the certificate Vauban expects, so nothing was sent to it. Tell an administrator: they must check the server, then pin its new certificate.";
 
 /// An open refused because the vault did not open the asset's secret.
 pub const VAULT_NOT_ANSWERING: &str =

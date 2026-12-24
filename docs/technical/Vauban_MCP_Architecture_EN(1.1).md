@@ -275,7 +275,7 @@ packet of its own: the proxy gives that end 250 ms before it takes the
 connection for one kept open, which can carry no other request. Requests
 of one visit that meet the same dead connection share its replacement:
 one asks for it, the others wait for it, and none that was sent is sent
-again. A server that cannot be reached, or a visit past five new
+again. A server that cannot be reached, or a visit past fifty new
 connections a minute, is said in words in `data.detail`.
 
 Vauban relays what the agent asks the server, never what the server asks
@@ -2037,9 +2037,11 @@ refusals come back to web as `McpSessionOpened { success: false, error }`;
 and never echoes a secret.
 
 Hop 1 answers **503** when the same open may pass later: the supervisor
-or the proxy has no connection to the MCP server, or the vault did not
-answer (`shared::mcp_policy::open_retry_sentence`). The body holds one of
-two fixed sentences; the cause goes to the web log and, for a person, to
+or the proxy has no connection to the MCP server, its TLS handshake
+failed, or the vault did not answer
+(`shared::mcp_policy::open_retry_sentence`). A server whose certificate is
+not the pinned one answers 503 too, with a sentence that sends to an
+administrator. The body holds one of three fixed sentences; the cause goes to the web log and, for a person, to
 the Connect page. Any other refusal of the proxy is a 500 with no detail.
 
 **`ping`** is answered by Vauban with an empty result, before
@@ -2516,7 +2518,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Calls in any order, each ending in any way, a failure included: a step never runs twice nor before every predecessor succeeded (`a_sealed_step_runs_once_and_in_order`) | `shared/tests/mcp_mandate_proptest.rs` |
 | Whatever else is posted, the approval box is on exactly when its field is there (`the_approval_box_is_on_exactly_when_posted`) | `vauban-web/src/handlers/web/mcp_access.rs` |
 | Whatever the pauses and whenever Vauban ends a visit, the shim runs a call at most once and opens nothing after the cut (`calls_run_once_and_a_cut_is_final`); the reason of a refusal is one bounded line (`a_reason_is_one_bounded_line`) | `vauban-mcp/src/visit.rs`, `vauban-mcp/src/hop.rs` |
-| Whatever the proxy answers, hop 1 says one of two fixed retry sentences or nothing, never a word of the cause (`a_retry_sentence_never_carries_the_cause`) | `shared/tests/mcp_policy_proptest.rs` |
+| Whatever the proxy answers, hop 1 says one of three fixed sentences or nothing, never a word of the cause (`a_retry_sentence_never_carries_the_cause`, `a_failed_handshake_never_carries_the_cause`) | `shared/tests/mcp_policy_proptest.rs` |
 | Whatever fails, a call is possibly sent at most once (`a_call_is_possibly_sent_at_most_once`) | `vauban-mcp/src/relay.rs` |
 | Whatever an agent sends, the approver's text holds no hidden character and stays bounded (`nothing_is_hidden_from_the_approver`) | `shared/src/mcp_args_view.rs` |
 | Any granted and rule durations: the approver's wins, none is made up (`the_granted_duration_wins_over_the_rule`) | `vauban-web/src/services/mcp_session.rs` |
@@ -2632,7 +2634,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Administration: every change of a rule is audited, creation and deletion included (`attack_no_change_of_an_mcp_rule_goes_unaudited`); the upstream secret never follows an asset to another server, page and API (`attack_the_upstream_secret_never_follows_the_asset_to_another_server`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | "Require approval" on the MCP rule form: ticked and unticked on create and edit, shown on the form, list and detail, named in the audit, applied to the next open (`the_box_on_the_mcp_rule_form_decides_whether_a_visit_needs_an_approval`, `a_new_mcp_rule_requires_an_approval_only_when_the_box_is_ticked`). Attack: a forged request or a user without the right does not remove it (`attack_the_requirement_is_not_removed_without_the_right`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs` |
 | `ping`: answered by Vauban alone, before `initialize` and on a paused visit (`e2e_a_ping_is_answered_by_vauban_alone`); it pins no client, opens no call and an ended visit does not answer it (`attack_a_ping_is_no_way_around_the_gates`); beside racing calls none reaches the server (`battle_pings_beside_calls_reach_nobody`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
-| Attack: an open that may pass later answers 503 with its sentence, leaks no cause and leaves no row; any other refusal stays a 500 (`attack_an_open_that_may_pass_later_says_so_and_leaks_no_cause`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
+| Attack: an open that may pass later answers 503 with its sentence, leaks no cause and leaves no row; so does a server with another certificate, any other refusal stays a 500 (`attack_an_open_that_may_pass_later_says_so_and_leaks_no_cause`); a server without TLS is not said to have changed its certificate, whatever it writes (`attack_a_server_without_tls_is_not_said_to_have_changed`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
 | The shim process on stdio against a TLS bastion: the client reads the refusal, then never sees an expiry (`e2e_the_client_reads_the_refusal_and_never_sees_an_expiry`); a visit Vauban ended is never opened again (`attack_a_visit_vauban_ended_is_never_opened_again`) | `vauban-mcp/tests/visit_e2e_test.rs`, `vauban-mcp/src/visit.rs` |
 | Attack: an open the proxy itself refuses because the visit was ended answers 409 on hop 1 and the sentence on Connect, no ticket, the ended row kept; any other refusal stays an internal error (`attack_an_open_the_proxy_refuses_as_ended_says_so`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
 | Attack: the database is lost while a visit opens: no ticket, the proxy closes it (`attack_an_open_that_cannot_be_confirmed_gives_no_ticket`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
@@ -2711,7 +2713,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | The event `mcp_server_session_renewed`, the refusal of a `_meta` key spelled like Vauban's, the shim's answers to a bad line (`forwarded_meta_and_its_refusal_are_frozen`, `a_bad_line_is_answered`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs`, `vauban-mcp/src/lib.rs` |
 | Step outcome `failed` (`shared/tests/mcp_wire_frozen_test.rs`); call outcome `unknown` with `request_dropped`, `mcp_caller_unverifiable`, "vauban-audit refuses audit events", "upstream answer holds too many JSON values" (`the_audit_fix_literals_are_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The proxy's refusal of a visit ended while opening, `Session terminated`, which vauban-web turns into the 409 (`the_refusal_of_a_visit_ended_while_opening_is_frozen`) | `shared/tests/mcp_wire_frozen_test.rs` |
-| The shim's `vauban_open_refused`, `vauban_reopen_failed` and `vauban_unreachable` answers, literally; the two 503 sentences of hop 1; the answer to `ping` | `vauban-mcp/src/visit.rs`, `vauban-web/tests/web/mcp_open_gate_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
+| The shim's `vauban_open_refused`, `vauban_reopen_failed` and `vauban_unreachable` answers, literally; the three 503 sentences of hop 1; the answer to `ping` | `vauban-mcp/src/visit.rs`, `vauban-web/tests/web/mcp_open_gate_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The whole `vauban_outcome_unknown` answer, literally (`attack_a_call_that_may_have_been_sent_is_never_sent_again`) | `vauban-mcp/src/relay.rs` |
 | `McpHitlPendingNotify` with `arguments_view` last (golden bytes); the INCOMPLETE sentence (`the_incomplete_arguments_sentence_is_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The messages of these ends (`mission_expired`, `recording_sync_failed`, `recording_open_failed`, `method_not_found`, `initialize_required`, `mcp_refusals_coalesced`) are asserted literally in the same tests | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `mcp_relay_tests.rs` |
