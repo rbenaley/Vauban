@@ -84,7 +84,7 @@ fn rebroker_times_out_when_supervisor_silent() {
     rb.fd_wait = Duration::from_millis(80);
     let err = block_on(rb.open("sid-timeout", "127.0.0.1", 19001, &[1u8; 8])).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-    assert!(err.to_string().contains("no brokered FD"), "{err}");
+    assert!(err.to_string().contains("cannot be reached"), "{err}");
     let msg = rx.try_recv().expect("TcpConnectRequest");
     assert!(
         matches!(
@@ -172,7 +172,7 @@ fn rebroker_budget_spaces_and_caps_attempts() {
         rb.take_budget("v1", t0)
             .unwrap_err()
             .to_string()
-            .contains("in progress")
+            .contains("is being opened")
     );
     rb.take_budget("v2", t0).expect("another visit");
     rb.settle_budget("v2", true, t0);
@@ -181,7 +181,7 @@ fn rebroker_budget_spaces_and_caps_attempts() {
         rb.take_budget("v1", t0)
             .unwrap_err()
             .to_string()
-            .contains("backing off")
+            .contains("did not answer a moment ago; retry in ")
     );
     // After the wait, four quick successes fill the minute (five in all).
     let mut now = t0 + Duration::from_secs(2);
@@ -194,7 +194,7 @@ fn rebroker_budget_spaces_and_caps_attempts() {
         rb.take_budget("v1", now)
             .unwrap_err()
             .to_string()
-            .contains("budget exhausted"),
+            .contains("more than 5 new connections"),
         "five in the last minute"
     );
     // The first attempt leaves the window after a minute.
@@ -300,7 +300,11 @@ fn a_dropped_rebroker_releases_its_slot() {
         );
     });
     let err = rb.take_budget("sid", Instant::now()).unwrap_err();
-    assert!(err.to_string().contains("backing off"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("did not answer a moment ago; retry in "),
+        "{err}"
+    );
     rb.take_budget("sid", Instant::now() + REBROKER_MAX_BACKOFF)
         .unwrap();
 }

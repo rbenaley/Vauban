@@ -1205,7 +1205,7 @@ async fn e2e_an_initialize_the_server_answers_wrong_is_recorded() {
         let (st, out) = e
             .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
             .await;
-        assert_eq!(st, StatusCode::BAD_GATEWAY, "{reply}");
+        assert_eq!(st, StatusCode::OK, "{reply}");
         assert_eq!(out["error"]["message"], "upstream_protocol_error");
         let line = e
             .jsonl()

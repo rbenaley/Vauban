@@ -174,7 +174,7 @@ async fn attack_a_server_back_in_another_version_gets_no_call() {
     });
     for _ in 0..2 {
         let (status, out) = e.call("echo", json!({"msg": "x"})).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(out["error"]["message"], "upstream_unavailable", "{out}");
     }
     // The call that learnt the 404, and none after.
@@ -411,7 +411,7 @@ async fn attack_an_approval_whose_call_may_have_run_is_spent() {
                 .unwrap_err();
         }
         let (status, out) = e.call("echo", json!({"msg": "x"})).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{out}");
+        assert_eq!(status, StatusCode::OK, "{out}");
         assert_eq!(approvals(&e), left, "{out}");
         assert_eq!(e.up.tool_calls(), u32::from(drop_after_call));
     }
@@ -584,4 +584,203 @@ async fn attack_a_404_that_carries_the_answer_is_not_sent_again() {
         let _ = up.post(None, &rpc(2, "tools/call"), LIMIT).await;
         assert!(got.lock().unwrap().len() >= 2);
     }
+}
+
+/// The answer of a server that asks the client `method` and never answers
+/// the call.
+fn asking(method: &str) -> Mode {
+    let mut mode = Mode {
+        framing: crate::test_upstream::Framing::SseOpen,
+        ..Mode::default()
+    };
+    mode.raw_replies.insert(
+        "tools/call".into(),
+        json!({"jsonrpc": "2.0", "id": "srv-1", "method": method, "params": {"message": "Sure?"}}),
+    );
+    mode
+}
+
+/// A server that asks the user, their model or their folders in the middle
+/// of a call gets no answer from Vauban: the call ends at once with a
+/// sentence, is on record as failed, and the visit serves the next call.
+#[tokio::test]
+async fn e2e_a_server_that_asks_the_client_does_not_hold_the_visit() {
+    for (method, word) in [
+        ("elicitation/create", "elicitation/create"),
+        ("sampling/createMessage", "sampling/createMessage"),
+        ("roots/list", "roots/list"),
+        ("tasks/<b>\u{1b}[2J", "something Vauban does not relay"),
+    ] {
+        let e = E2e::start(asking(method)).await;
+        let t0 = std::time::Instant::now();
+        let (status, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert!(t0.elapsed() < Duration::from_secs(5), "{method}: held");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(out["id"], 7, "{out}");
+        assert_eq!(out["error"]["message"], "upstream_asked_client", "{out}");
+        let detail = out["error"]["data"]["detail"].as_str().unwrap();
+        assert!(detail.contains(word) && !detail.contains('<'), "{detail}");
+        let result = e
+            .jsonl()
+            .into_iter()
+            .rfind(|v| v["reason_code"] == "upstream_asked_client");
+        assert!(result.is_some(), "{method}: not on record");
+        assert_eq!(e.up.tool_calls(), 1, "sent once, never again");
+        assert!(!e.state.lock_inner().sessions[&e.sid].terminated);
+    }
+}
+
+/// The server is told only what Vauban relays, whatever the client can do.
+#[tokio::test]
+async fn attack_no_capability_vauban_does_not_relay_reaches_the_server() {
+    let e = E2e::start(Mode::default()).await;
+    let mut hello = hello();
+    hello["capabilities"] = json!({"elicitation": {"form": {}}, "sampling": {}, "roots": {"listChanged": true},
+        "tasks": {}, "experimental": {"x": {}}});
+    e.rpc("initialize", hello).await;
+    let sent = e.up.received();
+    let init = sent.iter().find(|r| r.body["method"] == "initialize");
+    assert_eq!(
+        init.unwrap().body["params"]["capabilities"],
+        json!({"experimental": {"x": {}}})
+    );
+}
+
+/// Every failure that names its request is answered over HTTP 200, so a
+/// client keeps its connection and its other calls (the official Python SDK
+/// 1.x drops both on a 4xx or 5xx); what does not verify stays a 401.
+#[tokio::test]
+async fn wire_a_failed_request_is_answered_under_its_id_over_http_200() {
+    for status in [200, 400, 401, 404, 429, 500, 503] {
+        let mut mode = Mode::default();
+        mode.raw_replies.insert(
+            "tools/call".into(),
+            json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32001, "message": "the server says no"}}),
+        );
+        mode.reply_status.insert("tools/call".into(), status);
+        let e = E2e::start(mode).await;
+        let (got, out) = e.call("echo", json!({"msg": "x"})).await;
+        assert_eq!((got.as_u16(), &out["id"]), (200, &json!(7)), "{status}");
+        assert_eq!(out["error"]["message"], "the server says no", "{status}");
+    }
+    let e = E2e::start(Mode {
+        huge_result: Some(2 << 20),
+        ..Mode::default()
+    })
+    .await;
+    let (got, out) = e.call("echo", json!({"msg": "x"})).await;
+    assert_eq!((got.as_u16(), &out["id"]), (200, &json!(7)));
+    assert_eq!(out["error"]["message"], "upstream_protocol_error");
+    e.state.terminate_session(&e.sid, "user_terminated");
+    let (got, _) = e.call("echo", json!({"msg": "x"})).await;
+    assert_eq!(got, StatusCode::UNAUTHORIZED);
+}
+
+/// Twelve calls at once, as an agent that runs its tools in parallel: eight
+/// run, four are told to retry under their own ids, and a retry passes.
+#[tokio::test]
+async fn battle_calls_past_the_share_of_a_visit_can_be_retried_by_id() {
+    let e = Arc::new(
+        E2e::start(Mode {
+            call_delay: Some(Duration::from_millis(30)),
+            ..Mode::default()
+        })
+        .await,
+    );
+    let call = |id: i32| {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move {
+            e.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "echo", "arguments": {"msg": id.to_string()}}}))
+                .await
+        })
+    };
+    let sent: Vec<_> = (0..12).map(|id| (id, call(id))).collect();
+    let mut busy = Vec::new();
+    for (id, answer) in sent {
+        let (status, out) = answer.await.unwrap();
+        assert_eq!((status, &out["id"]), (StatusCode::OK, &json!(id)));
+        if out["error"]["data"]["reason"] == "relay_busy" {
+            busy.push(id);
+        } else {
+            assert!(out.get("result").is_some(), "{out}");
+        }
+    }
+    assert_eq!(busy.len(), 4);
+    for id in busy {
+        let (_, out) = call(id).await.unwrap();
+        assert!(out.get("result").is_some(), "{out}");
+    }
+}
+
+/// Eight calls at once on a server that never ends its answers: each
+/// answer costs a connection. The calls that meet a used one wait for the
+/// next instead of failing, no call runs twice, and past the re-brokers of
+/// a minute the agent reads why.
+#[tokio::test]
+async fn battle_parallel_calls_share_each_new_connection() {
+    let e = Arc::new(
+        E2e::start_with(
+            Mode {
+                framing: crate::test_upstream::Framing::SseOpen,
+                ..Mode::default()
+            },
+            |sess| {
+                sess.upstream_host = "localhost".into();
+                sess.session_token = b"token-of-the-visit".to_vec().into();
+            },
+        )
+        .await,
+    );
+    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let served = crate::mcp_fix_e2e_tests::wire_reconnecting_rebroker(&e.state, pending, &e.up);
+    let sent: Vec<_> = (0..8)
+        .map(|i| {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move { e.call("echo", json!({"msg": i})).await })
+        })
+        .collect();
+    let (mut ok, mut told) = (0, 0);
+    for answer in sent {
+        let (status, out) = answer.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        if out.get("result").is_some() {
+            ok += 1;
+        } else {
+            let detail = out["error"]["data"]["detail"].as_str().unwrap();
+            assert!(detail.contains("retry in a minute"), "{detail}");
+            told += 1;
+        }
+    }
+    let new = crate::upstream_rebroker::REBROKERS_PER_MINUTE;
+    assert_eq!((ok, told), (1 + new, 7 - new));
+    assert_eq!(served.load(Ordering::SeqCst), new);
+    assert_eq!(e.up.tool_calls() as usize, ok, "none ran twice");
+}
+
+/// The official SDKs end the stream of an answer in a packet of its own, a
+/// moment later: the connection is kept, however many calls follow.
+#[tokio::test]
+async fn e2e_a_stream_ended_a_moment_after_its_answer_keeps_the_connection() {
+    let e = E2e::start(Mode {
+        framing: crate::test_upstream::Framing::SseLateEnd,
+        ..Mode::default()
+    })
+    .await;
+    for i in 0..12 {
+        let (_, out) = e.call("echo", json!({"msg": i})).await;
+        assert!(out.get("result").is_some(), "call {i}: {out}");
+    }
+    assert_eq!(e.up.connections(), 1);
+}
+
+/// What the agent reads when the server asks its user, byte for byte.
+#[tokio::test]
+async fn wire_a_question_of_the_server_is_frozen() {
+    let e = E2e::start(asking("elicitation/create")).await;
+    let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+    assert_eq!(
+        out.to_string(),
+        r#"{"error":{"code":-32010,"data":{"detail":"the MCP server asked the client a question for its user (elicitation/create) while it ran this call. Vauban relays tools only: nobody was asked, and the call may have run in part"},"message":"upstream_asked_client"},"id":7,"jsonrpc":"2.0"}"#
+    );
 }

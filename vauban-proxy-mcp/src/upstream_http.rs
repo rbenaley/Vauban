@@ -229,6 +229,12 @@ pub enum UpstreamError {
     Protocol(String),
     #[error("{0}")]
     Unavailable(String),
+    /// The server put a question to the client in the middle of a call. It
+    /// would wait for an answer that never comes, and hold the visit.
+    #[error(
+        "the MCP server asked the client {0} while it ran this call. Vauban relays tools only: nobody was asked, and the call may have run in part"
+    )]
+    AskedClient(&'static str),
     /// The visit was ended or paused while this request waited for the
     /// connection: it was never written. Carries `terminated` or `suspended`.
     #[error("visit {0} before the request was sent")]
@@ -262,6 +268,7 @@ impl UpstreamError {
             Self::NotSent(_) | Self::Lost(_) | Self::Unavailable(_) => "upstream_unavailable",
             Self::Http { .. } => "upstream_http_error",
             Self::Protocol(_) => "upstream_protocol_error",
+            Self::AskedClient(_) => "upstream_asked_client",
             Self::Cut("suspended") => "session_suspended",
             Self::Cut(_) => "session_terminated",
         }
@@ -318,6 +325,9 @@ pub struct Upstream {
     /// The server announced `notifications/tools/list_changed` in an SSE
     /// answer: a change signal, taken once by [`Upstream::take_list_changed`].
     list_changed: std::sync::atomic::AtomicBool,
+    /// Held while this dead connection is replaced: the requests that met
+    /// it wait for the one new connection instead of each asking for one.
+    pub(crate) replacing: AsyncMutex<()>,
 }
 
 impl std::fmt::Debug for Upstream {
@@ -349,6 +359,7 @@ impl Upstream {
             authority,
             session: Mutex::default(),
             list_changed: Default::default(),
+            replacing: AsyncMutex::new(()),
         })
     }
 
@@ -644,10 +655,11 @@ impl Upstream {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
-        let (bytes, left_open) = read_body(resp.into_body(), is_sse, id).await?;
-        if left_open {
+        let read = read_body(resp.into_body(), is_sse, id).await;
+        if !matches!(read, Ok((_, false))) {
             conn.poison();
         }
+        let (bytes, _) = read?;
         if is_sse && announces_list_changed(&bytes) {
             self.list_changed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -670,7 +682,6 @@ async fn read_body(
 ) -> Result<(Vec<u8>, bool), UpstreamError> {
     let mut buf = Vec::new();
     let mut events = SseCursor::default();
-    let mut left_open = false;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| UpstreamError::Lost(e.to_string()))?;
         if let Ok(data) = frame.into_data() {
@@ -682,27 +693,52 @@ async fn read_body(
             buf.extend_from_slice(&data);
             // Each event is parsed once, when its blank line arrives: a
             // server trickling bytes cannot make Vauban re-read the body.
-            if is_sse && events.advance(&buf).into_iter().any(|m| answers(&m, id)) {
-                left_open = !body_is_over(&mut body).await;
-                break;
+            if is_sse {
+                for m in events.advance(&buf) {
+                    if answers(&m, id) {
+                        let left_open = !body_is_over(&mut body).await;
+                        return Ok((buf, left_open));
+                    }
+                    if let Some(question) = asks_client(&m) {
+                        return Err(UpstreamError::AskedClient(question));
+                    }
+                }
             }
         }
     }
-    Ok((buf, left_open))
+    Ok((buf, false))
 }
 
-/// Whether `body` has nothing more to give, without waiting for the
-/// peer: a sized body read to its last byte, or a chunked one whose
-/// final chunk is already in the read buffer.
+/// What a server's request asks of the client, in words; `None` for an
+/// answer, a notification or a `ping`, which the server may do without.
+fn asks_client(m: &Value) -> Option<&'static str> {
+    if m.get("id").is_none_or(Value::is_null) {
+        return None;
+    }
+    Some(match m.get("method")?.as_str()? {
+        "ping" => return None,
+        "elicitation/create" => "a question for its user (elicitation/create)",
+        "sampling/createMessage" => "for its model (sampling/createMessage)",
+        "roots/list" => "for its folders (roots/list)",
+        _ => "something Vauban does not relay",
+    })
+}
+
+/// How long the end of an SSE stream may follow its answer. Servers built
+/// on the official SDKs end it in a packet of its own, a moment later: a
+/// connection given up for that would cost one re-broker a call.
+const STREAM_END_WITHIN: Duration = Duration::from_millis(250);
+
+/// Whether `body` has nothing more to give: a sized body read to its last
+/// byte, or a chunked one whose final chunk comes within
+/// [`STREAM_END_WITHIN`].
 async fn body_is_over(body: &mut Incoming) -> bool {
+    let until = tokio::time::Instant::now() + STREAM_END_WITHIN;
     loop {
         if body.is_end_stream() {
             return true;
         }
-        // Polled once: `timeout` polls the inner future before its
-        // timer, so a frame that is already decodable is returned and
-        // anything that would wait is reported as elapsed.
-        match tokio::time::timeout(Duration::ZERO, body.frame()).await {
+        match tokio::time::timeout_at(until, body.frame()).await {
             // The body ended.
             Ok(None) => return true,
             // Trailers: the end follows, look again.
@@ -1763,6 +1799,35 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
             });
+        }
+    }
+
+    proptest::proptest! {
+        /// Property: only a request of the server that wants an answer is
+        /// a question to the client; what it is called never comes out.
+        #[test]
+        fn prop_only_a_servers_request_is_a_question(
+            method in "[a-z/<>]{1,24}", id in proptest::option::of(0u32..9), text in proptest::prelude::any::<bool>(),
+        ) {
+            let mut m = json!({"jsonrpc": "2.0"});
+            if text { m["method"] = json!(method) } else { m["result"] = json!({}) }
+            if let Some(id) = id { m["id"] = json!(id) }
+            let asked = asks_client(&m);
+            proptest::prop_assert_eq!(asked.is_some(), text && id.is_some() && method != "ping");
+            proptest::prop_assert!(asked.is_none_or(|a| !a.contains('<')));
+        }
+    }
+
+    #[test]
+    fn a_ping_an_answer_and_a_notification_are_no_question() {
+        for m in [
+            json!({"id": 1, "method": "ping"}),
+            json!({"id": 1, "result": {}}),
+            json!({"id": null, "method": "roots/list"}),
+            json!({"method": "notifications/progress"}),
+            json!({"id": 1, "method": 5}),
+        ] {
+            assert_eq!(asks_client(&m), None, "{m}");
         }
     }
 

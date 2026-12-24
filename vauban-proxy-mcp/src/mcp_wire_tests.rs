@@ -1996,7 +1996,7 @@ async fn relay_busy_answers_and_lines_are_frozen() {
         .map(|_| e.state.visit_slots.take(&e.sid).unwrap())
         .collect();
     let (status, call) = e.call("echo", json!({"msg": "x"})).await;
-    assert_eq!(status.as_u16(), 503);
+    assert_eq!(status.as_u16(), 200);
     assert_eq!(
         call.to_string(),
         r#"{"error":{"code":-32029,"data":{"message":"Too many requests of this session are in flight; retry once one of them has been answered.","reason":"relay_busy"},"message":"rate_limited"},"id":7,"jsonrpc":"2.0"}"#
@@ -2004,7 +2004,7 @@ async fn relay_busy_answers_and_lines_are_frozen() {
     let (status, list) = e
         .send(json!({"jsonrpc": "2.0", "id": "l-1", "method": "tools/list"}))
         .await;
-    assert_eq!(status.as_u16(), 503);
+    assert_eq!(status.as_u16(), 200);
     assert_eq!(
         list.to_string(),
         r#"{"error":{"code":-32029,"data":{"message":"Too many requests of this session are in flight; retry once one of them has been answered.","reason":"relay_busy"},"message":"rate_limited"},"id":"l-1","jsonrpc":"2.0"}"#

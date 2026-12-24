@@ -355,13 +355,13 @@ async fn e2e_tools_call_timeout_poisons_connection() {
     let t0 = std::time::Instant::now();
     let (st, out) = e.call("echo", json!({"msg": "slow"})).await;
     assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
-    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(out["error"]["code"], -32010);
     assert_eq!(out["error"]["message"], "upstream_timeout");
 
     e.up.set_mode(|m| m.call_delay = None);
     let (st, out) = e.call("echo", json!({"msg": "next"})).await;
-    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(st, StatusCode::OK);
     assert!(
         out["error"]["data"]["detail"]
             .as_str()
@@ -382,7 +382,7 @@ async fn e2e_lost_tools_call_not_replayed() {
     })
     .await;
     let (st, out) = e.call("delete_task", json!({"id": 1})).await;
-    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(out["error"]["message"], "upstream_unavailable");
     let detail = out["error"]["data"]["detail"].as_str().unwrap();
     assert!(!detail.contains("rebroker"), "no replay attempt: {detail}");
@@ -617,7 +617,11 @@ async fn e2e_discover_on_open_sse_with_a_silent_broker_fails_closed() {
         panic!("expected McpDiscovered");
     };
     assert!(!success);
-    assert!(error.unwrap().contains("rebroker open"));
+    assert!(
+        error
+            .unwrap()
+            .contains("no new connection to the MCP server")
+    );
     // One request to the broker, for `notifications/initialized`: after
     // it fails the visit backs off, so `tools/list` is refused without
     // asking again. Never a loop.
@@ -1247,11 +1251,11 @@ fn every_visit_request_carries_the_signed_identity() {
     assert_eq!(
         fd.matches(".post_guarded(bearer, identity, body, turn, timeout, live)")
             .count(),
-        2
+        1
     );
     assert_eq!(
         main.matches(".post_guarded(").count(),
-        2,
+        1,
         "only post_json_on_brokered_fd"
     );
     assert_eq!(

@@ -73,13 +73,20 @@ impl McpUpstreamRebroker {
         });
         let b = map.entry(session_id.to_string()).or_default();
         if b.in_flight {
-            return Err(io::Error::other("mcp rebroker: already in progress"));
+            return Err(io::Error::other(
+                "another connection to the MCP server is being opened; retry in a moment",
+            ));
         }
-        if b.next_allowed.is_some_and(|t| now < t) {
-            return Err(io::Error::other("mcp rebroker: backing off"));
+        if let Some(at) = b.next_allowed.filter(|t| now < *t) {
+            return Err(io::Error::other(format!(
+                "the MCP server did not answer a moment ago; retry in {} s",
+                at.duration_since(now).as_secs() + 1
+            )));
         }
         if b.recent.len() >= REBROKERS_PER_MINUTE {
-            return Err(io::Error::other("mcp rebroker: budget exhausted"));
+            return Err(io::Error::other(format!(
+                "the MCP server needed more than {REBROKERS_PER_MINUTE} new connections in a minute, the most Vauban opens for one session; retry in a minute"
+            )));
         }
         b.in_flight = true;
         b.recent.push_back(now);
@@ -164,7 +171,7 @@ impl McpUpstreamRebroker {
                 );
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "mcp rebroker: no brokered FD",
+                    "the MCP server cannot be reached; it may be stopped or restarting",
                 ))
             }
         }

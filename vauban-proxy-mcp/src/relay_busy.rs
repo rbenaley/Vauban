@@ -3,9 +3,10 @@
 //! The relay slots are shared by every visit. One visit holds at most
 //! [`MAX_INFLIGHT_PER_VISIT`] requests at once; one more is answered at
 //! once, never queued: `-32029` with `data.reason` [`RELAY_BUSY`] and a
-//! sentence the agent reads, HTTP [`RELAY_BUSY_STATUS`]. The data pipe
-//! answers the same way when every slot of the leaf is taken, so its loop
-//! never waits for a slot.
+//! sentence the agent reads, under the id of that request (HTTP 200: the
+//! client keeps its connection and its other calls). The data pipe answers
+//! the same body, HTTP [`RELAY_BUSY_STATUS`], when every slot of the leaf is
+//! taken: it has read no id, and its loop never waits for a slot.
 //!
 //! `relay_busy` is no policy refusal: the agent is right to retry it,
 //! and it never counts towards the refusal flood.
@@ -15,15 +16,16 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-/// Most requests of one visit handled at once (web caps a bearer the
-/// same way).
+/// Most requests of one visit handled at once (web lets twice as many of
+/// one bearer in, so that this refusal, which names its request, comes
+/// first).
 pub(crate) const MAX_INFLIGHT_PER_VISIT: usize = 8;
 
 /// `error.data.reason` of a request refused because too many are in
 /// flight (wire, frozen).
 pub(crate) const RELAY_BUSY: &str = "relay_busy";
 
-/// HTTP status of that answer (wire, frozen).
+/// HTTP status of that answer when it names no request (wire, frozen).
 pub(crate) const RELAY_BUSY_STATUS: u16 = 503;
 
 /// What the agent reads when its own visit has too many requests in
