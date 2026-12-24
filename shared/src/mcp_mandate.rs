@@ -127,6 +127,10 @@ pub struct MandateState {
     /// a new Story + Contract (a new human approval) replaces it.
     #[serde(default)]
     pub interrupted: Option<String>,
+    /// The answered steps, oldest first: a plan may hold the same call
+    /// twice, and a replay gives the last answer.
+    #[serde(default)]
+    pub answered: Vec<String>,
 }
 
 /// What happened to the call of the step in flight.
@@ -242,9 +246,18 @@ pub enum CheckStepOutcome {
     },
 }
 
+/// The arguments a digest covers. A call without `arguments` (or with
+/// `null`) is a call with none: `{}`, as the schema check reads it.
+fn digested_args(args: Option<&Value>) -> Value {
+    match args {
+        None | Some(Value::Null) => Value::Object(Default::default()),
+        Some(v) => v.clone(),
+    }
+}
+
 /// BLAKE3 over domain || canonical JSON of args (raw Value, no redact).
 pub fn digest_args_raw(args: Option<&Value>) -> String {
-    let v = args.cloned().unwrap_or(Value::Null);
+    let v = digested_args(args);
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_HITL_ARGS);
     hasher.update(&serde_json::to_vec(&v).unwrap_or_default());
@@ -254,7 +267,7 @@ pub fn digest_args_raw(args: Option<&Value>) -> String {
 pub fn digest_call_body(tool: &str, args: Option<&Value>) -> String {
     let body = serde_json::json!({
         "name": tool,
-        "arguments": args.cloned().unwrap_or(Value::Null),
+        "arguments": digested_args(args),
     });
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_CALL_BODY);
@@ -510,6 +523,7 @@ pub fn seal_mandate(
         inflight: None,
         expires_at: now + MISSION_TTL_DEFAULT_SECS,
         interrupted: None,
+        answered: Vec::new(),
     })
 }
 
@@ -587,6 +601,7 @@ pub fn settle_step(mandate: &mut MandateState, call_digest: &str, outcome: StepO
     mandate.inflight = None;
     match outcome {
         StepOutcome::Committed(body) => {
+            mandate.answered.push(step_id.clone());
             mandate.results.insert((step_id, digest), body);
             false
         }
@@ -597,6 +612,7 @@ pub fn settle_step(mandate: &mut MandateState, call_digest: &str, outcome: StepO
                 .steps
                 .iter()
                 .any(|s| !s.consumed && s.predecessors.contains(&step_id));
+            mandate.answered.push(step_id.clone());
             mandate.results.insert((step_id.clone(), digest), body);
             if awaited {
                 mandate.interrupted = Some(step_id);
@@ -651,6 +667,9 @@ pub fn settle_inflight(mandate: &mut MandateState, outcome: StepOutcome) -> bool
 }
 
 /// Multiset + precedence CheckStep (literal only).
+///
+/// A plan may hold the same call twice (check, change, check again): a
+/// step still to run goes before the memorised answer of one that ran.
 pub fn check_step(
     mandate: &mut MandateState,
     tool: &str,
@@ -664,25 +683,35 @@ pub fn check_step(
     let call_digest = digest_call_body(tool, args);
     let args_d = digest_args_raw(args);
 
-    // Replay: same (step, body) already succeeded — cached body, no upstream.
-    for s in &mandate.steps {
-        if s.operation == tool
-            && s.args_digest == args_d
-            && let Some(cached) = mandate
+    // Same (step, body) already answered: the last answer, no upstream.
+    let same: Vec<&SealedStep> = mandate
+        .steps
+        .iter()
+        .filter(|s| s.operation == tool && s.args_digest == args_d)
+        .collect();
+    let replay = same
+        .iter()
+        .filter_map(|s| {
+            let cached = mandate
                 .results
-                .get(&(s.step_id.clone(), call_digest.clone()))
-        {
-            return CheckStepOutcome::Replay {
-                step_id: s.step_id.clone(),
-                cached: cached.clone(),
-            };
-        }
-    }
+                .get(&(s.step_id.clone(), call_digest.clone()))?;
+            let rank = mandate.answered.iter().rposition(|a| a == &s.step_id);
+            Some((rank, s, cached))
+        })
+        .max_by_key(|(rank, ..)| *rank)
+        .map(|(_, s, cached)| CheckStepOutcome::Replay {
+            step_id: s.step_id.clone(),
+            cached: cached.clone(),
+        });
+    let to_run_again = same.iter().any(|s| !s.consumed);
 
     // One step at a time: until the step in flight is settled, a later step
     // could run before its predecessor succeeded, and a settle could land on
     // the wrong step. Not a drift: the agent retries.
     if mandate.inflight.is_some() {
+        if let Some(replay) = replay.filter(|_| !to_run_again) {
+            return replay;
+        }
         return CheckStepOutcome::Deny {
             reason: "step_inflight",
         };
@@ -717,6 +746,9 @@ pub fn check_step(
     }
 
     if candidates.is_empty() {
+        if let Some(replay) = replay {
+            return replay;
+        }
         // Wrong args for a declared operation → explicit drift deny.
         let op_declared = mandate
             .steps
@@ -906,6 +938,107 @@ mod tests {
             CheckStepOutcome::Replay { cached, .. } => assert_eq!(cached, body),
             other => panic!("expected Replay, got {other:?}"),
         }
+    }
+
+    fn plan_of(tools: &[(&str, &str)], edges: &[[&str; 2]]) -> MandateState {
+        let steps: Vec<Value> = tools
+            .iter()
+            .map(|(id, op)| {
+                json!({"step_id": id, "operation": op, "arguments": {}, "mode": "literal",
+                       "intent": "Look, act, then look again"})
+            })
+            .collect();
+        let raw = json!({"approval": "mission", "steps": steps, "edges": edges});
+        seal_mandate("m1", "s", "a", &parse_contract(&raw).unwrap(), 0.0).unwrap()
+    }
+
+    /// Run `tool` and answer it with `body`.
+    fn run(m: &mut MandateState, tool: &str, body: &str) -> String {
+        match check_step(m, tool, None) {
+            CheckStepOutcome::Allow {
+                step_id,
+                call_digest,
+            } => {
+                settle_step(m, &call_digest, StepOutcome::Committed(json!(body)));
+                step_id
+            }
+            other => panic!("{tool}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_call_without_arguments_is_the_step_with_none() {
+        for args in [None, Some(Value::Null), Some(json!({}))] {
+            let mut m = plan_of(&[("1", "get_time")], &[]);
+            let out = check_step(&mut m, "get_time", args.as_ref());
+            assert!(matches!(out, CheckStepOutcome::Allow { .. }), "{args:?}");
+            assert_eq!(digest_args_raw(args.as_ref()), digest_args_raw(None));
+            assert_eq!(
+                digest_call_body("t", args.as_ref()),
+                digest_call_body("t", None)
+            );
+        }
+        // A plan that leaves `arguments` out is the same plan.
+        let raw = json!({"approval": "mission", "steps": [{"step_id": "1",
+            "operation": "get_time", "intent": "Fetch the clock", "mode": "literal"}]});
+        let c = parse_contract(&raw).unwrap();
+        let mut m = seal_mandate("m1", "s", "a", &c, 0.0).unwrap();
+        assert_eq!(run(&mut m, "get_time", "now"), "1");
+        // Anything else is another call.
+        assert_ne!(digest_args_raw(Some(&json!([]))), digest_args_raw(None));
+        assert_ne!(
+            digest_args_raw(Some(&json!({"a": null}))),
+            digest_args_raw(None)
+        );
+    }
+
+    /// Check, change, check again: the second check runs, and what is said
+    /// again afterwards is the last answer.
+    #[test]
+    fn a_call_planned_twice_runs_twice() {
+        let edges = [["1", "2"], ["2", "3"]];
+        let mut m = plan_of(
+            &[("1", "status"), ("2", "restart"), ("3", "status")],
+            &edges,
+        );
+        let replay = |m: &mut MandateState| match check_step(m, "status", None) {
+            CheckStepOutcome::Replay { step_id, cached } => (step_id, cached),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(run(&mut m, "status", "old"), "1");
+        // Its second run waits for step 2: until then it is a retry.
+        assert_eq!(replay(&mut m), ("1".to_string(), json!("old")));
+        let CheckStepOutcome::Allow { call_digest, .. } = check_step(&mut m, "restart", None)
+        else {
+            panic!("the change runs");
+        };
+        // The old answer is not given while the change runs.
+        assert_eq!(
+            check_step(&mut m, "status", None),
+            CheckStepOutcome::Deny {
+                reason: "step_inflight"
+            }
+        );
+        settle_step(&mut m, &call_digest, StepOutcome::Committed(json!("done")));
+        let mut m: MandateState =
+            serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(run(&mut m, "status", "new"), "3");
+        assert!(all_steps_done(&m));
+        assert_eq!(replay(&mut m), ("3".to_string(), json!("new")));
+    }
+
+    /// A mission stored before the order of the answers was kept.
+    #[test]
+    fn a_mission_without_the_order_of_its_answers_still_replays() {
+        let mut m = plan_of(&[("1", "status"), ("2", "restart")], &[]);
+        run(&mut m, "status", "old");
+        let mut stored = serde_json::to_value(&m).unwrap();
+        stored.as_object_mut().unwrap().remove("answered");
+        let mut m: MandateState = serde_json::from_value(stored).unwrap();
+        assert!(matches!(
+            check_step(&mut m, "status", None),
+            CheckStepOutcome::Replay { cached, .. } if cached == json!("old")
+        ));
     }
 
     #[test]
