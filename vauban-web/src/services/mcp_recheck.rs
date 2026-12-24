@@ -845,6 +845,14 @@ pub async fn terminate_live_mcp_on_proxy_restart(state: &AppState) {
         .await
         {
             n += 1;
+            // A proxy that died left no seal: web seals the recording once
+            // none can come any more.
+            let wait = state.config.recording.hydration_missing_meta_grace_secs + 5;
+            std::mem::drop(crate::services::recording_hydrator::enqueue_hydration(
+                state,
+                row.id,
+                Duration::from_secs(wait),
+            ));
         }
     }
     if n > 0 {

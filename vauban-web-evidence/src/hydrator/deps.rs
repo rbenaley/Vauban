@@ -67,6 +67,14 @@ pub trait MetaFd: Send + Sync {
         session_uuid: &Uuid,
         meta_relative: &str,
     ) -> Result<MetaFdOutcome, String>;
+
+    /// The visit has no seal and none will come (its proxy died): seal
+    /// what its journal holds, as incomplete. `None`: no journal to seal.
+    async fn seal_journal(
+        &self,
+        session_uuid: &Uuid,
+        meta_relative: &str,
+    ) -> Result<Option<IntegrityBundle>, String>;
 }
 
 #[async_trait]

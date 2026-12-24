@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
+use shared::messages::AuditEventType;
 use tokio::io::AsyncReadExt;
 use tracing::debug;
 use uuid::Uuid;
@@ -16,9 +17,10 @@ use vauban_web_evidence::hydrator::{
 };
 
 use crate::db::DbPool;
-use crate::ipc::SupervisorClient;
+use crate::ipc::{AuditClient, AuditEvent, SupervisorClient};
 use crate::models::session::SessionType;
 use crate::services::broadcast::{BroadcastService, WsChannel, WsMessage};
+use crate::services::recording_hydrator::mcp_seal;
 
 pub fn session_kind_from_session_type(session_type: SessionType) -> SessionKind {
     match session_type {
@@ -217,11 +219,12 @@ impl HydratorDb for DieselHydratorDb {
 
 pub struct SupervisorMetaFd {
     supervisor: Arc<SupervisorClient>,
+    audit: Option<Arc<AuditClient>>,
 }
 
 impl SupervisorMetaFd {
-    pub fn new(supervisor: Arc<SupervisorClient>) -> Self {
-        Self { supervisor }
+    pub fn new(supervisor: Arc<SupervisorClient>, audit: Option<Arc<AuditClient>>) -> Self {
+        Self { supervisor, audit }
     }
 }
 
@@ -254,6 +257,46 @@ impl MetaFd for SupervisorMetaFd {
             .await
             .map_err(|e| format!("read meta.json: {e}"))?;
         Ok(MetaFdOutcome::Found(MetaOpen { json: buf }))
+    }
+
+    async fn seal_journal(
+        &self,
+        session_uuid: &Uuid,
+        meta_relative: &str,
+    ) -> Result<Option<IntegrityBundle>, String> {
+        let sid = session_uuid.to_string();
+        let open = async |relative: String| {
+            let result = self
+                .supervisor
+                .request_recording_file(&sid, &relative)
+                .await
+                .map_err(|e| format!("supervisor: {e}"))?;
+            Ok::<_, String>(result.file.filter(|_| result.success))
+        };
+        let dir = meta_relative.strip_suffix("meta.json").unwrap_or_default();
+        let path = format!("{dir}{}", mcp_seal::JOURNAL);
+        let Some(journal) = open(path.clone()).await? else {
+            return Ok(None);
+        };
+        let cast_path = format!("{dir}{}", mcp_seal::CAST);
+        let cast = open(cast_path.clone()).await?;
+        // Up to 256 MiB each: read off the async threads.
+        let seal = tokio::task::spawn_blocking(move || mcp_seal::read(journal, cast))
+            .await
+            .map_err(std::io::Error::other)
+            .flatten()
+            .map_err(|e| format!("read journal: {e}"))?;
+        // On record before the page shows a seal.
+        if let Some(audit) = &self.audit {
+            let details = seal.details(&sid, &path, &cast_path).to_string();
+            audit
+                .emit_critical(
+                    AuditEvent::new(AuditEventType::McpRecordingFinalized, details).session(sid),
+                )
+                .await
+                .map_err(|e| format!("audit: {e}"))?;
+        }
+        Ok(Some(seal.bundle()))
     }
 }
 
@@ -327,10 +370,11 @@ pub fn build_recording_hydrator(
     storage_base: String,
     missing_meta_grace: Duration,
     broadcast: Option<BroadcastService>,
+    audit: Option<Arc<AuditClient>>,
 ) -> WebRecordingHydrator {
     hydrator::RecordingHydrator::new(
         DieselHydratorDb::new(pool),
-        SupervisorMetaFd::new(supervisor),
+        SupervisorMetaFd::new(supervisor, audit),
         batch_size,
         storage_base,
         missing_meta_grace,
