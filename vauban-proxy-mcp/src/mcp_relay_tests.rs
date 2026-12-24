@@ -40,7 +40,11 @@ fn live<R>(e: &E2e, f: impl FnOnce(&mut Session) -> R) -> R {
 
 /// A call that waits behind a held connection while `change` lands: the
 /// call is answered, and the connection was never written.
-async fn waiting_call_meets(e: &E2e, arguments: Value, change: impl AsyncFnOnce(&E2e)) -> Value {
+pub(crate) async fn waiting_call_meets(
+    e: &E2e,
+    arguments: Value,
+    change: impl AsyncFnOnce(&E2e),
+) -> Value {
     let up = upstream_of(e);
     let turn = up.hold_turn().await;
     let queued = spawn_call(e, 41, "echo", arguments);
@@ -259,7 +263,7 @@ fn echo_x_mission(sid: &str) -> mandate::MandateState {
 
 /// A visit whose `echo` needs a classic approval, with one approved for
 /// `echo {"msg": "x"}`.
-async fn approved_classic_call(mode: Mode) -> E2e {
+pub(crate) async fn approved_classic_call(mode: Mode) -> E2e {
     let mut e = E2e::start_with(mode, |s| {
         s.api_key_id = Some("key-e2e".into());
         s.tool_constraints.insert(
@@ -1149,8 +1153,8 @@ async fn e2e_an_initialize_line_claims_allow_only_once_the_answer_passed() {
 }
 
 /// E2e (M4): an `initialize` whose result line cannot be written (the
-/// recording is full) answers `recording_sync_failed`, never the
-/// server's answer.
+/// recording is full) answers `recording_limit`, never the server's
+/// answer.
 #[tokio::test]
 async fn e2e_an_initialize_whose_result_line_fails_is_not_answered() {
     let probe = E2e::start(Mode::default()).await;
@@ -1166,7 +1170,7 @@ async fn e2e_an_initialize_whose_result_line_fails_is_not_answered() {
     let (_, out) = e
         .rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
         .await;
-    assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+    assert_eq!(out["error"]["data"]["reason"], "recording_limit", "{out}");
     assert_eq!(
         e.up.received().len(),
         1,

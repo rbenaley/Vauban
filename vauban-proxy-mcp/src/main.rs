@@ -19,6 +19,8 @@
 #[cfg(test)]
 mod mcp_attack_e2e_tests;
 #[cfg(test)]
+mod mcp_client_tests;
+#[cfg(test)]
 mod mcp_control_tests;
 #[cfg(test)]
 mod mcp_fix_e2e_tests;
@@ -89,7 +91,10 @@ use mcp_recording::RecordingLeaseReq;
 use serde_json::{Value, json};
 #[cfg(test)]
 use server_compare::compare_server_cards;
-use server_compare::{raise_signal, report_instructions_drift, watch_periodically};
+use server_compare::{
+    SERVER_SESSION_RENEWED, raise_signal, record_on_visits, report_instructions_drift,
+    watch_periodically,
+};
 use shared::access_guard::{AccessGuard, AccessGuardMetrics, AccessGuardWiring, PROTOCOL_MCP};
 use shared::ipc::IpcChannel;
 use shared::mcp_policy::OPEN_TERMINATED;
@@ -1154,8 +1159,17 @@ fn unix_now() -> f64 {
 }
 
 /// Fail-closed PEP: JSONL append failure is `-32010`, never a silent deny.
-fn jsonl_sync_failed(req_id: Value, err: std::io::Error) -> Response {
+/// A recording that is full ends the visit, and the agent is told so.
+fn jsonl_sync_failed(
+    state: &GatewayState,
+    session_id: &str,
+    req_id: Value,
+    err: std::io::Error,
+) -> Response {
     error!(error = %err, "audit JSONL sync failed");
+    if state.audit.recording_full(session_id) {
+        return state.end_on_recording_limit(session_id).into_response();
+    }
     Json(jsonrpc_err(
         req_id,
         rpc_codes::UPSTREAM_OR_RECORDING,
@@ -1628,7 +1642,7 @@ async fn refuse_step(
         );
     }
     match recorded {
-        Err(e) => jsonl_sync_failed(req_id.clone(), e),
+        Err(e) => jsonl_sync_failed(state, &sess.session_id, req_id.clone(), e),
         Ok(()) => Json(deny).into_response(),
     }
 }
@@ -1727,7 +1741,12 @@ async fn pdp_check_via_access(
                 )
                 .await
             {
-                return PdpGate::Stop(jsonl_sync_failed(req_id.clone(), e));
+                return PdpGate::Stop(jsonl_sync_failed(
+                    state,
+                    &sess.session_id,
+                    req_id.clone(),
+                    e,
+                ));
             }
             PdpGate::Stop(Json(body).into_response())
         }
@@ -1758,7 +1777,12 @@ async fn pdp_check_via_access(
                     )
                     .await
                 {
-                    return PdpGate::Stop(jsonl_sync_failed(req_id.clone(), e));
+                    return PdpGate::Stop(jsonl_sync_failed(
+                        state,
+                        &sess.session_id,
+                        req_id.clone(),
+                        e,
+                    ));
                 }
                 return PdpGate::Stop(Json(deny).into_response());
             }
@@ -1787,7 +1811,12 @@ async fn pdp_check_via_access(
                     )
                     .await
                 {
-                    return PdpGate::Stop(jsonl_sync_failed(req_id.clone(), e));
+                    return PdpGate::Stop(jsonl_sync_failed(
+                        state,
+                        &sess.session_id,
+                        req_id.clone(),
+                        e,
+                    ));
                 }
                 return PdpGate::Stop(Json(deny).into_response());
             }
@@ -2004,7 +2033,7 @@ async fn handle_hitl_tools_call(
                     )
                     .await
                 {
-                    Err(e) => jsonl_sync_failed(req_id.clone(), e),
+                    Err(e) => jsonl_sync_failed(state, &sess.session_id, req_id.clone(), e),
                     Ok(()) => Json(deny).into_response(),
                 },
             );
@@ -2023,7 +2052,7 @@ async fn handle_hitl_tools_call(
                     )
                     .await
                 {
-                    Err(e) => jsonl_sync_failed(req_id.clone(), e),
+                    Err(e) => jsonl_sync_failed(state, &sess.session_id, req_id.clone(), e),
                     Ok(()) => Json(body).into_response(),
                 },
             );
@@ -2059,7 +2088,7 @@ async fn handle_hitl_tools_call(
                     )
                     .await
                 {
-                    Err(e) => jsonl_sync_failed(req_id.clone(), e),
+                    Err(e) => jsonl_sync_failed(state, &sess.session_id, req_id.clone(), e),
                     Ok(()) => Json(deny).into_response(),
                 },
             );
@@ -2336,7 +2365,12 @@ async fn handle_hitl_tools_call(
                 )
                 .await
             {
-                return Err(jsonl_sync_failed(req_id.clone(), e));
+                return Err(jsonl_sync_failed(
+                    state,
+                    &sess.session_id,
+                    req_id.clone(),
+                    e,
+                ));
             }
             Json(body).into_response()
         }
@@ -2359,7 +2393,12 @@ async fn handle_hitl_tools_call(
                 )
                 .await
             {
-                return Err(jsonl_sync_failed(req_id.clone(), e));
+                return Err(jsonl_sync_failed(
+                    state,
+                    &sess.session_id,
+                    req_id.clone(),
+                    e,
+                ));
             }
             Json(deny).into_response()
         }
@@ -2417,7 +2456,12 @@ async fn handle_hitl_tools_call(
                 )
                 .await
             {
-                return Err(jsonl_sync_failed(req_id.clone(), e));
+                return Err(jsonl_sync_failed(
+                    state,
+                    &sess.session_id,
+                    req_id.clone(),
+                    e,
+                ));
             }
             Json(deny).into_response()
         }
@@ -2450,7 +2494,12 @@ async fn handle_hitl_tools_call(
                     if let Some(live) = state.lock_inner().sessions.get_mut(&sess.session_id) {
                         live.hitl_pendings.remove(&p.pending_id);
                     }
-                    return Err(jsonl_sync_failed(req_id.clone(), e));
+                    return Err(jsonl_sync_failed(
+                        state,
+                        &sess.session_id,
+                        req_id.clone(),
+                        e,
+                    ));
                 }
                 state.notify_web(Message::McpHitlPendingNotify {
                     session_id: sess.session_id.clone(),
@@ -2489,7 +2538,12 @@ async fn handle_hitl_tools_call(
                 )
                 .await
             {
-                return Err(jsonl_sync_failed(req_id.clone(), e));
+                return Err(jsonl_sync_failed(
+                    state,
+                    &sess.session_id,
+                    req_id.clone(),
+                    e,
+                ));
             }
             Json(err).into_response()
         }
@@ -2578,7 +2632,12 @@ async fn gate_other_method(
     };
     warn!(session_id = %sess.session_id, method, decision, "request refused");
     if let Err(e) = record_method_refusal(state, sess, method, decision, reason).await {
-        return Some(jsonl_sync_failed(req_id.clone(), e));
+        return Some(jsonl_sync_failed(
+            state,
+            &sess.session_id,
+            req_id.clone(),
+            e,
+        ));
     }
     Some(Json(refused).into_response())
 }
@@ -2658,7 +2717,7 @@ async fn refuse_plan(
         )
         .await
     {
-        return jsonl_sync_failed(req_id.clone(), e);
+        return jsonl_sync_failed(state, &sess.session_id, req_id.clone(), e);
     }
     Json(jsonrpc_err(
         req_id.clone(),
@@ -2692,7 +2751,7 @@ async fn refuse_relay(
         )
         .await
     {
-        return jsonl_sync_failed(req_id, e);
+        return jsonl_sync_failed(state, &sess.session_id, req_id, e);
     }
     Json(jsonrpc_err(
         req_id,
@@ -2797,7 +2856,7 @@ async fn refuse_busy_visit(
         record_method_refusal(state, sess, method, "throttle", relay_busy::RELAY_BUSY).await
     };
     if let Err(e) = recorded {
-        return jsonl_sync_failed(req_id, e);
+        return jsonl_sync_failed(state, &sess.session_id, req_id, e);
     }
     (
         StatusCode::from_u16(relay_busy::RELAY_BUSY_STATUS)
@@ -2838,7 +2897,7 @@ async fn refuse_request(
         record_method_refusal(state, sess, method, "deny", reason).await
     };
     if let Err(e) = recorded {
-        return jsonl_sync_failed(req_id, e);
+        return jsonl_sync_failed(state, &sess.session_id, req_id, e);
     }
     (
         status,
@@ -2974,7 +3033,7 @@ async fn handle_mcp(
     if method == PING {
         let line = json!({ "decision": "allow" });
         if let Err(e) = state.audit.record_method(&sess.session_id, PING, line) {
-            return jsonl_sync_failed(req_id, e);
+            return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
         }
         return Json(json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })).into_response();
     }
@@ -2998,7 +3057,7 @@ async fn handle_mcp(
             .await;
             state.terminate_session(&sess.session_id, "unsupported_protocol_version");
             if let Err(e) = recorded {
-                return jsonl_sync_failed(req_id, e);
+                return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
             }
             return (
                 StatusCode::BAD_REQUEST,
@@ -3024,7 +3083,7 @@ async fn handle_mcp(
                     .await;
                     state.terminate_session(&sess.session_id, "missing_client_info");
                     if let Err(e) = recorded {
-                        return jsonl_sync_failed(req_id, e);
+                        return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
                     }
                     return (
                         StatusCode::BAD_REQUEST,
@@ -3068,7 +3127,7 @@ async fn handle_mcp(
             "tools/list",
             json!({ "decision": "allow" }),
         ) {
-            return jsonl_sync_failed(req_id, e);
+            return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
         }
         return Json(json!({
             "jsonrpc": "2.0",
@@ -3107,7 +3166,7 @@ async fn handle_mcp(
                 )
                 .await
             {
-                return jsonl_sync_failed(req_id.clone(), e);
+                return jsonl_sync_failed(&state, &sess.session_id, req_id.clone(), e);
             }
             return Json(deny).into_response();
         }
@@ -3141,7 +3200,7 @@ async fn handle_mcp(
                 )
                 .await
             {
-                return jsonl_sync_failed(req_id.clone(), e);
+                return jsonl_sync_failed(&state, &sess.session_id, req_id.clone(), e);
             }
             return Json(err).into_response();
         }
@@ -3169,7 +3228,7 @@ async fn handle_mcp(
                 )
                 .await
             {
-                return jsonl_sync_failed(req_id.clone(), e);
+                return jsonl_sync_failed(&state, &sess.session_id, req_id.clone(), e);
             }
             return Json(deny).into_response();
         }
@@ -3197,7 +3256,7 @@ async fn handle_mcp(
                 )
                 .await
             {
-                return jsonl_sync_failed(req_id.clone(), e);
+                return jsonl_sync_failed(&state, &sess.session_id, req_id.clone(), e);
             }
             return Json(deny).into_response();
         }
@@ -3221,7 +3280,7 @@ async fn handle_mcp(
                 )
                 .await
             {
-                return jsonl_sync_failed(req_id.clone(), e);
+                return jsonl_sync_failed(&state, &sess.session_id, req_id.clone(), e);
             }
             return Json(jsonrpc_err(
                 req_id.clone(),
@@ -3294,7 +3353,7 @@ async fn handle_mcp(
             .audit
             .record_method(&sess.session_id, &method, Value::Object(line))
         {
-            return jsonl_sync_failed(req_id, e);
+            return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
         }
     }
 
@@ -3333,6 +3392,7 @@ async fn handle_mcp(
         .map(|a| mandate::strip_vauban_args(&a));
     if let Some((refusal, reason)) = stopped {
         warn!(session_id = %sess.session_id, tool = %call_tool_name, reason = %reason, "tools/call stopped before relay");
+        relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
         step.settle(mandate::StepOutcome::NotSent).await;
         return refuse_relay(
             &state,
@@ -3373,6 +3433,23 @@ async fn handle_mcp(
                 return state
                     .end_on_recording_limit(&sess.session_id)
                     .into_response();
+            }
+            relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
+            // The intent may be on record (only its WORM line failed): the
+            // record must say that the call was not sent.
+            if let Err(w) = state
+                .audit
+                .record_tool_call_result(
+                    &sess.session_id,
+                    sess.user_id.as_deref(),
+                    &call_tool_name,
+                    audit::ToolCallOutcome::Refused,
+                    "recording_sync_failed",
+                    None,
+                )
+                .await
+            {
+                error!(error = %w, "audit JSONL result sync failed for a call not sent");
             }
             return Json(jsonrpc_err(
                 req_id,
@@ -3434,6 +3511,7 @@ async fn handle_mcp(
                     }
                 }
                 step.settle(mandate::StepOutcome::NotSent).await;
+                relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
                 if let Some(found) = recheck.as_ref().and_then(relay_recheck::CallRecheck::take) {
                     return relay_recheck::answer(
                         &state,
@@ -3488,7 +3566,11 @@ async fn handle_mcp(
                         error!(error = %w, "audit JSONL result sync failed after upstream error");
                     }
                 }
-                // Only a call that never left Vauban gives its step back.
+                // Only a call that never left Vauban gives its step, or its
+                // approval, back.
+                if e.never_sent() {
+                    relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
+                }
                 let interrupted = step
                     .settle(if e.never_sent() {
                         mandate::StepOutcome::NotSent
@@ -3514,6 +3596,7 @@ async fn handle_mcp(
             method = %method,
             "refusing upstream without brokered FD"
         );
+        relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
         step.settle(mandate::StepOutcome::NotSent).await;
         return (
             StatusCode::BAD_GATEWAY,
@@ -3546,7 +3629,7 @@ async fn handle_mcp(
         )
         .await
         {
-            return jsonl_sync_failed(req_id, e);
+            return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
         }
         return (
             StatusCode::BAD_GATEWAY,
@@ -3576,7 +3659,7 @@ async fn handle_mcp(
             .await;
             state.terminate_session(&sess.session_id, "upstream_protocol_version");
             if let Err(e) = recorded {
-                return jsonl_sync_failed(req_id, e);
+                return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
             }
             return (
                 StatusCode::BAD_GATEWAY,
@@ -3657,7 +3740,7 @@ async fn handle_mcp(
             "rpc_id": req_id,
         });
         if let Err(e) = state.audit.record_method(&sess.session_id, &method, line) {
-            return jsonl_sync_failed(req_id, e);
+            return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
         }
     }
 
@@ -3953,7 +4036,7 @@ async fn post_json_on_brokered_fd(
         state.still_live(&sess.session_id, method)?;
         recheck.map_or(Ok(()), |c| c.check(state, &sess.session_id))
     };
-    let mut announced = false;
+    let (mut announced, mut renewed) = (false, false);
     let out = match stream
         .post_guarded(bearer, identity, body, turn, timeout, live)
         .await
@@ -3965,19 +4048,31 @@ async fn post_json_on_brokered_fd(
                 error = %detail,
                 "mcp rebroker: hop-1 FD dead — supervisor TcpConnect retry"
             );
-            let io = replace_brokered_upstream(state, sess, stream.session_id())
+            let io = replace_brokered_upstream(state, sess, stream.mcp_session())
                 .await
                 .map_err(|e| UpstreamError::Unavailable(format!("{e:#}")))?;
             let out = io
                 .post_guarded(bearer, identity, body, turn, timeout, live)
                 .await;
             announced = io.take_list_changed();
+            renewed = io.take_renewed();
             out
         }
         other => other,
     };
-    // The server announced a tool list change in its answer: a signal.
-    if stream.take_list_changed() || announced {
+    renewed |= stream.take_renewed();
+    if renewed {
+        info!(session_id = %sess.session_id, "the MCP server forgot its session; `initialize` said again");
+        record_on_visits(
+            state,
+            std::slice::from_ref(sess),
+            SERVER_SESSION_RENEWED,
+            &json!({}),
+        );
+    }
+    // The server announced a tool list change in its answer, or restarted
+    // and may serve other cards: a signal.
+    if stream.take_list_changed() || announced || renewed {
         raise_signal(state, sess, server_watch::Signal::ListChanged);
     }
     out
@@ -3986,7 +4081,7 @@ async fn post_json_on_brokered_fd(
 async fn replace_brokered_upstream(
     state: &GatewayState,
     sess: &Session,
-    mcp_session_id: Option<hyper::header::HeaderValue>,
+    mcp_session: upstream_http::McpSession,
 ) -> anyhow::Result<Arc<upstream_http::Upstream>> {
     // An ended visit gets no new connection.
     state
@@ -4013,7 +4108,7 @@ async fn replace_brokered_upstream(
     )
     .await
     .map_err(anyhow::Error::msg)?
-    .with_session_id(mcp_session_id);
+    .with_session(mcp_session);
     let arc = Arc::new(io);
     {
         // Installed only on a visit still running: one ended during the
@@ -6421,8 +6516,8 @@ mod gwt_tests {
         );
         assert_eq!(
             body.matches("record_tool_call_result(").count(),
-            3,
-            "result line on upstream error, on a cut before the send, and on the response"
+            4,
+            "result line on an intent the audit refused, on upstream error, on a cut before the send, and on the response"
         );
     }
 
@@ -7237,7 +7332,7 @@ mod gwt_tests {
         sess.upstream_port = 19001;
         sess.upstream_tls_spki_pin = Some("not-a-pin".into());
         insert_session(&state, sess.clone_snapshot());
-        let err = replace_brokered_upstream(&state, &sess, None)
+        let err = replace_brokered_upstream(&state, &sess, Default::default())
             .await
             .unwrap_err();
         assert!(
@@ -7261,7 +7356,7 @@ mod gwt_tests {
         sess.upstream_port = up.addr.port();
         sess.upstream_tls_spki_pin = Some(up.spki_pin.clone());
         // A visit the proxy no longer holds gets no connection.
-        let err = replace_brokered_upstream(&state, &sess, None)
+        let err = replace_brokered_upstream(&state, &sess, Default::default())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("terminated"), "{err:#}");
@@ -7327,7 +7422,7 @@ mod gwt_tests {
         sess.upstream_port = 19001;
         sess.upstream_tls_spki_pin = None;
         insert_session(&state, sess.clone_snapshot());
-        let err = replace_brokered_upstream(&state, &sess, None)
+        let err = replace_brokered_upstream(&state, &sess, Default::default())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("TLS pin required"), "{err:#}");

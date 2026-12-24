@@ -2137,6 +2137,10 @@ fn the_audit_fix_literals_are_frozen() {
         "mcp_caller_unverifiable"
     );
     assert_eq!(
+        server_compare::SERVER_SESSION_RENEWED,
+        "mcp_server_session_renewed"
+    );
+    assert_eq!(
         audit::AUDIT_REFUSES_EVENTS,
         "vauban-audit refuses audit events"
     );

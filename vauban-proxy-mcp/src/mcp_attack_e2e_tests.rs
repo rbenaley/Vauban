@@ -1543,7 +1543,7 @@ async fn attack_rebroker_of_an_ended_visit_installs_nothing() {
     let e = E2e::start(Mode::default()).await;
     e.state.terminate_session(&e.sid, "ops");
     let snapshot = e.state.lock_inner().sessions[&e.sid].clone_snapshot();
-    let err = replace_brokered_upstream(&e.state, &snapshot, None)
+    let err = replace_brokered_upstream(&e.state, &snapshot, Default::default())
         .await
         .unwrap_err();
     assert!(err.to_string().contains("terminated"), "{err:#}");
@@ -2450,6 +2450,37 @@ async fn attack_a_visit_that_fills_its_recording_is_terminated() {
     assert_eq!(last["refused_events"], 1);
 }
 
+/// The request that finds the recording full is told so, whatever it is:
+/// it read `recording_sync_failed`, which says nothing of the visit's end.
+#[tokio::test]
+async fn attack_any_request_that_fills_the_recording_is_told_the_limit() {
+    let e = E2e::start_capped(Mode::default(), |_| {}, 700).await;
+    let hello = json!({"protocolVersion": "2025-03-26",
+                       "clientInfo": {"name": "n".repeat(900), "version": "1"}});
+    let (status, out) = e.rpc("initialize", hello).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{out}");
+    assert_eq!(out["error"]["code"], rpc_codes::SESSION_TERMINATED, "{out}");
+    assert_eq!(out["error"]["data"]["reason"], "recording_limit", "{out}");
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+    assert!(e.up.received().is_empty());
+}
+
+/// Vauban's own event fills the recording between two requests (a drift,
+/// a notice of the server): the next request ends the visit, whatever it
+/// asks, and reaches nothing.
+#[tokio::test]
+async fn attack_a_recording_filled_between_two_requests_ends_the_visit() {
+    let e = E2e::start_capped(Mode::default(), |_| {}, 2048).await;
+    let event = json!({"event": "notice", "text": "n".repeat(4096)});
+    assert!(e.state.audit.append_jsonl(&e.sid, event).is_err());
+    assert!(!e.state.lock_inner().sessions[&e.sid].terminated);
+    let (status, out) = e.call("echo", json!({"msg": "small"})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{out}");
+    assert_eq!(out["error"]["data"]["reason"], "recording_limit", "{out}");
+    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
+    assert!(e.up.received().is_empty());
+}
+
 /// A server whose answers are larger than the room left cannot make the
 /// proxy drop the result of a call that ran: the result is written past
 /// the cap, then the visit ends at its next request.
@@ -2642,25 +2673,24 @@ async fn attack_refused_arguments_are_recorded_as_a_digest() {
 }
 
 /// A refused call keeps its tool name in clear: a refusal whose line no
-/// longer fits fills the recording without running anything, and the
-/// next request ends the visit with `recording_limit`.
+/// longer fits fills the recording without running anything and ends the
+/// visit with `recording_limit`, as does the next request.
 #[tokio::test]
-async fn attack_a_refusal_that_fills_the_recording_ends_the_visit_at_the_next_request() {
+async fn attack_a_refusal_that_fills_the_recording_ends_the_visit() {
     let e = E2e::start_capped(Mode::default(), |_| {}, 2048).await;
     // The longest name a call may carry, until its line no longer fits.
     let long_name = "n".repeat(request_body::MAX_TOOL_NAME_BYTES);
     for _ in 0..4 {
         let (_, refused) = e.call(&long_name, json!({"k": 1})).await;
-        assert!(refused.get("error").is_some(), "{refused}");
-        if e.state.audit.recording_full(&e.sid) {
+        let full = e.state.audit.recording_full(&e.sid);
+        let limit = refused["error"]["data"]["reason"] == "recording_limit";
+        assert_eq!(limit, full, "{refused}");
+        assert_eq!(e.state.lock_inner().sessions[&e.sid].terminated, full);
+        if full {
             break;
         }
     }
     assert!(e.state.audit.recording_full(&e.sid));
-    assert!(
-        !e.state.lock_inner().sessions[&e.sid].terminated,
-        "the refusal itself does not end the visit"
-    );
     let (status, out) = e.call("echo", json!({"msg": "small"})).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{out}");
     assert_eq!(out["error"]["data"]["reason"], "recording_limit", "{out}");

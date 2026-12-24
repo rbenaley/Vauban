@@ -82,7 +82,12 @@ pub(crate) fn raise_signal(
 /// What a comparison found is written to the JSONL of every visit it
 /// compared, not only the one it read through: each visit's recording
 /// shows when its server was checked.
-fn record_on_visits(state: &GatewayState, visits: &[Session], event: &str, payload: &Value) {
+pub(crate) fn record_on_visits(
+    state: &GatewayState,
+    visits: &[Session],
+    event: &str,
+    payload: &Value,
+) {
     for v in visits {
         if let Err(e) = state
             .audit
@@ -425,6 +430,7 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
             }
         }
     }
+    let mut only_callers = false;
     if failed {
         if state.server_watch.failed(asset) {
             warn!(asset_id = %asset, "MCP server cards could not be read; trying again");
@@ -437,6 +443,7 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
             state.server_watch.owe(asset);
             if first_reader.is_some() && unread.iter().all(|v| v.identity.is_some()) {
                 refuse_unread_callers(state, &unread, asset);
+                only_callers = true;
             } else {
                 server_unverifiable(state, &visits[0], asset).await;
             }
@@ -465,7 +472,9 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
     if first_reader.is_none() {
         return;
     }
-    if !failed && !busy && state.asset_holds.verified(asset) {
+    // The server answers again, be it not to every caller: those it does
+    // not answer were refused above, one by one.
+    if (only_callers || (!failed && !busy)) && state.asset_holds.verified(asset) {
         info!(asset_id = %asset, "MCP server verified again; its tools are served");
         record_on_visits(
             state,
@@ -520,6 +529,10 @@ pub(crate) const CALLER_UNVERIFIABLE: &str = "mcp_caller_unverifiable";
 
 /// The server answered other callers, not these: their visits lose their
 /// tools until they are opened again, and nobody else's do.
+/// The server forgot a visit's session (it restarted) and Vauban said the
+/// visit's `initialize` again (JSONL event, frozen).
+pub(crate) const SERVER_SESSION_RENEWED: &str = "mcp_server_session_renewed";
+
 fn refuse_unread_callers(state: &GatewayState, unread: &[&Session], asset: &str) {
     for v in unread {
         let fresh = state

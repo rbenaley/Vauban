@@ -45,7 +45,7 @@ pub enum Framing {
 pub struct Mode {
     pub framing: Framing,
     /// When set, `initialize` returns this `Mcp-Session-Id` and every later
-    /// request without it gets HTTP 400.
+    /// request without it gets HTTP 400, with another one HTTP 404.
     pub session_id: Option<String>,
     /// Sleep before answering `tools/call`.
     pub call_delay: Option<Duration>,
@@ -457,7 +457,11 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 extra.push(("Mcp-Session-Id".to_string(), sid.clone()));
             } else if headers.get("mcp-session-id") != Some(sid) {
                 let err = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "missing session"}});
-                if write_response(&mut s, 400, Framing::ContentLength, &[], Some(&err))
+                let status = match headers.get("mcp-session-id") {
+                    Some(_) => 404,
+                    None => 400,
+                };
+                if write_response(&mut s, status, Framing::ContentLength, &[], Some(&err))
                     .await
                     .is_err()
                 {
