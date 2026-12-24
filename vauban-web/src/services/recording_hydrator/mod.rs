@@ -4,6 +4,7 @@
 //! wires Diesel, supervisor FD passing, and WebSocket notifications.
 
 mod adapters;
+pub mod mcp_seal;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,6 +83,7 @@ pub fn enqueue_hydration_by_uuid(
     let missing_meta_grace =
         Duration::from_secs(state.config.recording.hydration_missing_meta_grace_secs);
     let broadcast = state.broadcast.clone();
+    let audit = state.audit_client.clone();
     debug!(
         session_uuid = %session_uuid,
         grace_secs = grace.as_secs(),
@@ -119,6 +121,7 @@ pub fn enqueue_hydration_by_uuid(
             storage_base,
             missing_meta_grace,
             Some(broadcast),
+            audit,
         );
         match hydrator.hydrate_session_id(id).await {
             Ok(report) => {
@@ -160,6 +163,7 @@ pub fn enqueue_hydration(state: &AppState, session_id: i32, grace: Duration) -> 
     let missing_meta_grace =
         Duration::from_secs(state.config.recording.hydration_missing_meta_grace_secs);
     let broadcast = state.broadcast.clone();
+    let audit = state.audit_client.clone();
     debug!(
         session_id,
         grace_secs = grace.as_secs(),
@@ -174,6 +178,7 @@ pub fn enqueue_hydration(state: &AppState, session_id: i32, grace: Duration) -> 
             storage_base,
             missing_meta_grace,
             Some(broadcast),
+            audit,
         );
         match hydrator.hydrate_session_id(session_id).await {
             Ok(report) => {

@@ -48,7 +48,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info};
 
 use crate::db::DbPool;
-use crate::ipc::SupervisorClient;
+use crate::ipc::{AuditClient, SupervisorClient};
 use crate::services::broadcast::BroadcastService;
 use crate::services::recording_hydrator::{TASK_NAME, build_recording_hydrator};
 use crate::tasks::daily_cron::next_cron_instant;
@@ -78,6 +78,7 @@ pub fn run_bootstrap_hydration(
     storage_base: String,
     missing_meta_grace: Duration,
     broadcast: BroadcastService,
+    audit: Option<Arc<AuditClient>>,
 ) -> JoinHandle<()> {
     handle.spawn(async move {
         let started = std::time::Instant::now();
@@ -88,6 +89,7 @@ pub fn run_bootstrap_hydration(
             storage_base,
             missing_meta_grace,
             Some(broadcast),
+            audit,
         );
         let mut total_finalized = 0usize;
         let mut total_skipped_missing_meta = 0usize;
@@ -173,6 +175,7 @@ pub fn start_daily_reconciliation(
     cron_tz: Tz,
     cron_hour: u8,
     broadcast: BroadcastService,
+    audit: Option<Arc<AuditClient>>,
 ) {
     let now = Utc::now();
     let delay = next_cron_instant(now, cron_tz, cron_hour);
@@ -199,6 +202,7 @@ pub fn start_daily_reconciliation(
             storage_base.clone(),
             missing_meta_grace,
             broadcast.clone(),
+            audit.clone(),
         )
         .await;
         let pool = db_pool;
@@ -215,6 +219,7 @@ pub fn start_daily_reconciliation(
                 let sup = Arc::clone(&sup);
                 let base = base.clone();
                 let bcast = bcast.clone();
+                let audit = audit.clone();
                 let h = h_for_periodic.clone();
                 async move {
                     let _ = run_bootstrap_hydration(
@@ -225,6 +230,7 @@ pub fn start_daily_reconciliation(
                         base,
                         missing_meta_grace,
                         bcast,
+                        audit,
                     )
                     .await;
                 }

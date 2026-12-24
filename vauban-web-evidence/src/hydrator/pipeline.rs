@@ -294,6 +294,25 @@ where
                 let grace = chrono::Duration::from_std(self.missing_meta_grace)
                     .unwrap_or(chrono::Duration::seconds(300));
                 if age > grace {
+                    if *session_kind == SessionKind::Mcp {
+                        match self.seal_unsealed(*id, uuid, recording_path).await {
+                            Ok(true) => {
+                                report.finalized += 1;
+                                self.notify_hydrated(uuid).await;
+                                return;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                error!(
+                                    session_uuid = %uuid,
+                                    error = %e,
+                                    "hydrator: unsealed MCP recording not sealed, will retry"
+                                );
+                                report.errored += 1;
+                                return;
+                            }
+                        }
+                    }
                     match self.db.mark_finalized_corrupt(*id).await {
                         Ok(()) => {
                             warn!(
@@ -351,6 +370,25 @@ where
         }
     }
 
+    /// Seal an MCP recording its proxy left without a seal. `false`: it
+    /// has no journal.
+    async fn seal_unsealed(
+        &self,
+        id: i32,
+        uuid: &Uuid,
+        recording_path: &str,
+    ) -> Result<bool, String> {
+        let Some(meta_relative) = meta_relative_for(&self.storage_base, recording_path) else {
+            return Ok(false);
+        };
+        let Some(bundle) = self.meta_fd.seal_journal(uuid, &meta_relative).await? else {
+            return Ok(false);
+        };
+        self.db.persist_bundle(id, &bundle).await?;
+        warn!(session_uuid = %uuid, "hydrator: MCP recording sealed as incomplete, its proxy left no seal");
+        Ok(true)
+    }
+
     async fn hydrate_one(
         &self,
         uuid: &Uuid,
@@ -376,6 +414,12 @@ where
             MetaFdOutcome::Found(open) => open.json,
             MetaFdOutcome::Missing => return HydrationOutcome::MissingMeta,
         };
+
+        // The proxy leases the file, then writes it: caught in between, or
+        // killed there, the visit has no seal yet.
+        if session_kind == SessionKind::Mcp && json.trim().is_empty() {
+            return HydrationOutcome::MissingMeta;
+        }
 
         match parse_meta(session_kind, &json) {
             Ok(bundle) => HydrationOutcome::Bundle(bundle),
@@ -1147,8 +1191,8 @@ mod tests {
         let body = fn_body(src, "async fn process_candidate(");
         let count = body.matches("self.notify_hydrated(").count();
         assert_eq!(
-            count, 4,
-            "tick() must notify on EXACTLY 4 transitions; found {count}"
+            count, 5,
+            "tick() must notify on EXACTLY 5 transitions; found {count}"
         );
         let mut cursor = 0usize;
         let mut visited = 0usize;
@@ -1166,7 +1210,7 @@ mod tests {
             cursor += found + "self.notify_hydrated(".len();
             visited += 1;
         }
-        assert_eq!(visited, 4);
+        assert_eq!(visited, 5);
     }
 
     #[test]
@@ -1177,5 +1221,195 @@ mod tests {
             body.contains("self.process_candidate("),
             "hydrate_session_id must delegate to process_candidate (shared notify paths)"
         );
+    }
+}
+
+#[cfg(test)]
+mod unsealed_tests {
+    //! An MCP visit whose proxy left no seal.
+
+    use super::super::deps::MetaOpen;
+    use super::*;
+    use std::sync::Mutex;
+
+    /// What `meta.json` holds and what sealing the journal gives.
+    struct Files {
+        meta: Option<&'static str>,
+        seal: Result<Option<IntegrityBundle>, String>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MetaFd for Files {
+        async fn read_meta(&self, _: &Uuid, _: &str) -> Result<MetaFdOutcome, String> {
+            Ok(match self.meta {
+                Some(json) => MetaFdOutcome::Found(MetaOpen { json: json.into() }),
+                None => MetaFdOutcome::Missing,
+            })
+        }
+        async fn seal_journal(
+            &self,
+            _: &Uuid,
+            meta_relative: &str,
+        ) -> Result<Option<IntegrityBundle>, String> {
+            self.asked.lock().unwrap().push(meta_relative.into());
+            self.seal.clone()
+        }
+    }
+
+    #[derive(Default)]
+    struct Db {
+        candidate: Mutex<Option<PendingCandidate>>,
+        persisted: Mutex<Vec<IntegrityBundle>>,
+        lost: Mutex<usize>,
+        down: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl HydratorDb for Db {
+        async fn load_pending_candidates(&self, _: i64) -> Result<Vec<PendingCandidate>, String> {
+            Ok(self.candidate.lock().unwrap().iter().cloned().collect())
+        }
+        async fn load_pending_by_id(&self, _: i32) -> Result<Option<PendingCandidate>, String> {
+            Ok(self.candidate.lock().unwrap().clone())
+        }
+        async fn persist_bundle(&self, _: i32, bundle: &IntegrityBundle) -> Result<(), String> {
+            if self.down {
+                return Err("database down".into());
+            }
+            self.persisted.lock().unwrap().push(bundle.clone());
+            Ok(())
+        }
+        async fn mark_finalized_corrupt(&self, _: i32) -> Result<(), String> {
+            *self.lost.lock().unwrap() += 1;
+            Ok(())
+        }
+        async fn mark_finalized_legacy_flat(&self, _: i32) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Told(Mutex<usize>);
+
+    #[async_trait::async_trait]
+    impl Notify for Told {
+        async fn recording_hydrated(&self, _: &Uuid) {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+
+    fn sealed() -> IntegrityBundle {
+        IntegrityBundle {
+            blake3_hex: "ab".repeat(32),
+            size_bytes: 10,
+            duration_ms: 5,
+            event_count: Some(2),
+            format: FORMAT_MCP_JSONL.into(),
+            width: 0,
+            height: 0,
+            segment_count: None,
+            codec: None,
+            incomplete: true,
+        }
+    }
+
+    struct Seen {
+        report: HydrationReport,
+        persisted: Vec<IntegrityBundle>,
+        lost: usize,
+        told: usize,
+        asked: Vec<String>,
+    }
+
+    async fn hydrate(
+        kind: SessionKind,
+        ended_secs_ago: i64,
+        meta: Option<&'static str>,
+        seal: Result<Option<IntegrityBundle>, String>,
+        down: bool,
+    ) -> Seen {
+        let ended = Utc::now() - chrono::Duration::seconds(ended_secs_ago);
+        let db = Db {
+            down,
+            ..Db::default()
+        };
+        *db.candidate.lock().unwrap() = Some(PendingCandidate {
+            id: 1,
+            uuid: Uuid::new_v4(),
+            session_kind: kind,
+            recording_path: "/rec/2026/12/visit/".into(),
+            disconnected_at: Some(ended),
+            created_at: ended,
+        });
+        let files = Files {
+            meta,
+            seal,
+            asked: Mutex::default(),
+        };
+        let told = Arc::new(Told::default());
+        let hydrator = RecordingHydrator::new(
+            db,
+            files,
+            10,
+            "/rec".into(),
+            Duration::from_secs(300),
+            Some(Arc::clone(&told)),
+        );
+        let report = hydrator.hydrate_session_id(1).await.unwrap();
+        let persisted = hydrator.db.persisted.lock().unwrap().clone();
+        let lost = *hydrator.db.lost.lock().unwrap();
+        let asked = hydrator.meta_fd.asked.lock().unwrap().clone();
+        let told = *told.0.lock().unwrap();
+        Seen {
+            report,
+            persisted,
+            lost,
+            told,
+            asked,
+        }
+    }
+
+    /// No `meta.json`, or an empty one: sealed once none can come.
+    #[tokio::test]
+    async fn an_unsealed_mcp_recording_is_sealed_past_the_grace() {
+        for meta in [None, Some(""), Some(" \n")] {
+            let seen = hydrate(SessionKind::Mcp, 301, meta, Ok(Some(sealed())), false).await;
+            assert_eq!(seen.persisted, [sealed()], "{meta:?}");
+            assert_eq!((seen.report.finalized, seen.lost, seen.told), (1, 0, 1));
+            assert_eq!(seen.asked, ["2026/12/visit/meta.json"]);
+
+            let seen = hydrate(SessionKind::Mcp, 60, meta, Ok(Some(sealed())), false).await;
+            assert!(seen.asked.is_empty(), "the proxy may still seal it");
+            assert_eq!((seen.report.skipped_missing_meta, seen.lost), (1, 0));
+        }
+    }
+
+    /// Attack: a seal the audit or the database refuses is tried again, not
+    /// given up; only a visit without a journal is lost.
+    #[tokio::test]
+    async fn attack_a_refused_seal_is_never_taken_for_a_lost_recording() {
+        let refused = Err("audit: refused".to_string());
+        for (seal, down) in [(refused, false), (Ok(Some(sealed())), true)] {
+            let seen = hydrate(SessionKind::Mcp, 301, None, seal, down).await;
+            assert_eq!((seen.report.errored, seen.lost, seen.told), (1, 0, 0));
+            assert!(seen.persisted.is_empty());
+        }
+        let seen = hydrate(SessionKind::Mcp, 301, None, Ok(None), false).await;
+        assert_eq!((seen.report.marked_finalized_lost, seen.lost), (1, 1));
+    }
+
+    /// The other kinds keep their own rule, and a written `meta.json` that
+    /// does not read is still corrupt.
+    #[tokio::test]
+    async fn only_an_unsealed_mcp_recording_is_sealed_here() {
+        let seen = hydrate(SessionKind::Ssh, 301, None, Ok(Some(sealed())), false).await;
+        assert!(seen.asked.is_empty() && seen.persisted.is_empty());
+        assert_eq!(seen.report.marked_finalized_lost, 1);
+        for (kind, meta) in [(SessionKind::Ssh, ""), (SessionKind::Mcp, "{")] {
+            let seen = hydrate(kind, 301, Some(meta), Ok(Some(sealed())), false).await;
+            assert!(seen.asked.is_empty());
+            assert_eq!(seen.report.marked_finalized_corrupt, 1);
+        }
     }
 }

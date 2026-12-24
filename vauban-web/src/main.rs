@@ -1264,6 +1264,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
             config.recording.storage_path.clone(),
             missing_meta_grace,
             app_state.broadcast.clone(),
+            app_state.audit_client.clone(),
         ));
         // Daily reconciliation: SAFETY NET, runs once a day.
         vauban_web::tasks::start_daily_reconciliation(
@@ -1276,6 +1277,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
             cron_tz,
             config.recording.hydration_daily_cron_hour,
             app_state.broadcast.clone(),
+            app_state.audit_client.clone(),
         );
     } else if config.recording.hydration_enabled {
         tracing::info!(
