@@ -114,6 +114,39 @@ proptest! {
         }
     }
 
+    /// Whatever a plan repeats and in whatever order the agent calls: a
+    /// call runs as many times as it was approved, never more.
+    #[test]
+    fn a_repeated_call_runs_as_often_as_it_was_approved(
+        ops in prop::collection::vec(0usize..3, 1..8),
+        calls in prop::collection::vec(0usize..3, 0..40),
+    ) {
+        let steps: Vec<Value> = ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| json!({"step_id": i.to_string(), "operation": format!("op{op}"),
+                                  "intent": "a repeated step", "mode": "literal"}))
+            .collect();
+        let raw = json!({"approval": "mission", "steps": steps});
+        let mut m = seal(&parse_contract(&raw).unwrap());
+        let mut ran = [0usize; 3];
+        for op in calls {
+            let planned = ops.iter().filter(|o| **o == op).count();
+            match check_step(&mut m, &format!("op{op}"), None) {
+                CheckStepOutcome::Allow { step_id, call_digest } => {
+                    ran[op] += 1;
+                    commit_step_result(&mut m, &step_id, &call_digest, json!(ran[op]));
+                }
+                CheckStepOutcome::Replay { cached, .. } => {
+                    prop_assert_eq!(ran[op], planned);
+                    prop_assert_eq!(cached, json!(planned));
+                }
+                CheckStepOutcome::Deny { .. } => prop_assert_eq!(planned, 0),
+            }
+            prop_assert!(ran[op] <= planned);
+        }
+    }
+
     #[test]
     fn off_contract_tool_is_denied_without_state_change(c in contract(), tool in "[a-z_]{1,12}") {
         prop_assume!(!OPS.contains(&tool.as_str()));
