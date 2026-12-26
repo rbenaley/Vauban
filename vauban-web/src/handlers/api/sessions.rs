@@ -15,6 +15,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::auth::PermissionContext;
 use crate::error::{AppError, AppResult};
+use crate::middleware::api_json::ApiJson;
 use crate::middleware::auth::AuthUser;
 use crate::models::session::{CreateSessionRequest, NewProxySession, ProxySession};
 use crate::schema::proxy_sessions::dsl::*;
@@ -248,7 +249,7 @@ pub async fn create_session(
     user: AuthUser,
     perms: PermissionContext,
     client_addr: crate::middleware::ClientAddr,
-    Json(request): Json<CreateSessionRequest>,
+    ApiJson(request): ApiJson<CreateSessionRequest>,
 ) -> AppResult<Json<ProxySession>> {
     use crate::handlers::web::{AccessRequestNotice, announce_access_request};
     use crate::services::access_request::{
@@ -262,7 +263,7 @@ pub async fn create_session(
     // user can skip the per-asset access rule check.
 
     validator::Validate::validate(&request)
-        .map_err(|e| AppError::Validation(format!("Validation failed: {:?}", e)))?;
+        .map_err(|e| AppError::Validation(crate::error::validation_message(&e)))?;
 
     let mut conn = state
         .db_pool

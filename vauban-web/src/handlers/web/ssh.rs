@@ -198,6 +198,7 @@ pub async fn connect_ssh(
 
     let asset: Asset = match dsl::assets
         .filter(dsl::uuid.eq(asset_uuid))
+        .filter(dsl::is_deleted.eq(false))
         .first(&mut conn)
         .await
     {
@@ -991,6 +992,7 @@ pub async fn fetch_ssh_host_key(
 
     let asset: Asset = match dsl::assets
         .filter(dsl::uuid.eq(asset_uuid))
+        .filter(dsl::is_deleted.eq(false))
         .first(&mut conn)
         .await
     {
@@ -1253,6 +1255,7 @@ pub async fn push_ssh_public_key(
 
     let asset: Asset = match dsl::assets
         .filter(dsl::uuid.eq(asset_uuid))
+        .filter(dsl::is_deleted.eq(false))
         .first(&mut conn)
         .await
     {
@@ -1416,6 +1419,7 @@ pub async fn test_ssh_key_auth(
 
     let asset: Asset = match dsl::assets
         .filter(dsl::uuid.eq(asset_uuid))
+        .filter(dsl::is_deleted.eq(false))
         .first(&mut conn)
         .await
     {
@@ -1571,6 +1575,7 @@ pub async fn verify_ssh_host_key(
 
     let asset: Asset = match dsl::assets
         .filter(dsl::uuid.eq(asset_uuid))
+        .filter(dsl::is_deleted.eq(false))
         .first(&mut conn)
         .await
     {

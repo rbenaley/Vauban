@@ -122,6 +122,7 @@ pub async fn connect_rdp(
 
     let asset_result = schema_assets::table
         .filter(schema_assets::uuid.eq(asset_uuid))
+        .filter(schema_assets::is_deleted.eq(false))
         .select((
             schema_assets::id,
             schema_assets::uuid,
@@ -836,6 +837,7 @@ pub async fn fetch_rdp_server_cert(
 
     let asset: Asset = match dsl::assets
         .filter(dsl::uuid.eq(asset_uuid))
+        .filter(dsl::is_deleted.eq(false))
         .first(&mut conn)
         .await
     {
@@ -1007,6 +1009,7 @@ pub async fn verify_rdp_server_cert(
 
     let asset: Asset = match dsl::assets
         .filter(dsl::uuid.eq(asset_uuid))
+        .filter(dsl::is_deleted.eq(false))
         .first(&mut conn)
         .await
     {

@@ -13,6 +13,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::auth::PermissionContext;
 use crate::error::{AppError, AppResult};
+use crate::middleware::api_json::ApiJson;
 use crate::middleware::auth::AuthUser;
 use crate::models::user::{
     AuthSource, CreateUserRequest, NewUser, UpdateUserRequest, User, UserDto,
@@ -112,7 +113,7 @@ pub async fn create_user(
     State(state): State<AppState>,
     _user: AuthUser,
     perms: PermissionContext,
-    Json(mut request): Json<CreateUserRequest>,
+    ApiJson(mut request): ApiJson<CreateUserRequest>,
 ) -> AppResult<Json<UserDto>> {
     if !perms.users_write {
         return Err(AppError::forbidden("users:write"));
@@ -122,7 +123,7 @@ pub async fn create_user(
     }
 
     validator::Validate::validate(&request)
-        .map_err(|e| AppError::Validation(format!("Validation failed: {:?}", e)))?;
+        .map_err(|e| AppError::Validation(crate::error::validation_message(&e)))?;
 
     // Canonicalise the identity to its case-insensitive form so logins
     // match regardless of the casing typed at creation, and so the
@@ -201,7 +202,7 @@ pub async fn update_user(
     auth_user: AuthUser,
     perms: PermissionContext,
     Path(user_uuid_str): Path<String>,
-    Json(request): Json<UpdateUserRequest>,
+    ApiJson(request): ApiJson<UpdateUserRequest>,
 ) -> AppResult<Json<UserDto>> {
     use crate::services::role_invariants::{
         ChangeIntent, CheckError, RoleSnapshot, check_last_active_superuser, check_self_change,
@@ -220,7 +221,7 @@ pub async fn update_user(
         .map_err(|_| AppError::Validation("Invalid session".to_string()))?;
 
     validator::Validate::validate(&request)
-        .map_err(|e| AppError::Validation(format!("Validation failed: {:?}", e)))?;
+        .map_err(|e| AppError::Validation(crate::error::validation_message(&e)))?;
 
     let mut conn = state
         .db_pool

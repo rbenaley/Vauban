@@ -1037,6 +1037,9 @@ pub async fn patch_connection_config(
 ) -> QueryResult<usize> {
     let mut target = diesel::update(assets::table)
         .filter(assets::uuid.eq(asset_uuid))
+        // An asset deleted during a round trip to its target is not
+        // written to: its document was scrubbed, and stays so.
+        .filter(assets::is_deleted.eq(false))
         .into_boxed();
     if let Some((key, value)) = &patch.expect {
         target = target.filter(

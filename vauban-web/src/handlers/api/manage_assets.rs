@@ -37,6 +37,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::auth::PermissionContext;
 use crate::error::{AppError, AppResult};
+use crate::middleware::api_json::ApiJson;
 use crate::middleware::auth::AuthUser;
 use crate::models::asset::{
     Asset, AssetDetail, AssetGroup, AssetType, CreateAssetRequest, NewAsset, NewAssetAssetGroup,
@@ -95,14 +96,14 @@ pub async fn create_asset(
     State(state): State<AppState>,
     user: AuthUser,
     perms: PermissionContext,
-    Json(request): Json<CreateAssetRequest>,
+    ApiJson(request): ApiJson<CreateAssetRequest>,
 ) -> AppResult<Json<AssetDetail>> {
     if !perms.assets_manage {
         return Err(AppError::forbidden("assets:manage"));
     }
 
     validator::Validate::validate(&request)
-        .map_err(|e| AppError::Validation(format!("Validation failed: {:?}", e)))?;
+        .map_err(|e| AppError::Validation(crate::error::validation_message(&e)))?;
 
     // Hostname charset gate (DNS / IPv4 / IPv6, no whitespace).
     if !shared::validation::is_valid_hostname(request.hostname.trim()) {
@@ -323,7 +324,7 @@ pub async fn update_asset(
     perms: PermissionContext,
     headers: HeaderMap,
     Path(asset_uuid_str): Path<String>,
-    Json(request): Json<UpdateAssetRequest>,
+    ApiJson(request): ApiJson<UpdateAssetRequest>,
 ) -> Response {
     use crate::error::{htmx_error_response, is_htmx_request};
 
@@ -337,6 +338,8 @@ pub async fn update_asset(
         ($status:expr, $msg:expr) => {
             if is_htmx {
                 return htmx_error_response($status, $msg).into_response();
+            } else if $status == StatusCode::NOT_FOUND {
+                return AppError::NotFound($msg.to_string()).into_response();
             } else {
                 return AppError::Validation($msg.to_string()).into_response();
             }
@@ -351,7 +354,7 @@ pub async fn update_asset(
     };
 
     if let Err(e) = validator::Validate::validate(&request) {
-        let msg = format!("Validation failed: {:?}", e);
+        let msg = crate::error::validation_message(&e);
         if is_htmx {
             return htmx_error_response(StatusCode::BAD_REQUEST, &msg).into_response();
         } else {
@@ -388,12 +391,17 @@ pub async fn update_asset(
 
     use crate::schema::assets::dsl::{
         assets, connection_config as config_col, description as description_col,
-        hostname as hostname_col, name as name_col, port as port_col, status as status_col,
-        updated_at, updated_by_id as updated_by_col, uuid,
+        hostname as hostname_col, is_deleted, name as name_col, port as port_col,
+        status as status_col, updated_at, updated_by_id as updated_by_col, uuid,
     };
     use chrono::Utc;
 
-    let existing: Asset = match assets.filter(uuid.eq(asset_uuid)).first(&mut conn).await {
+    let existing: Asset = match assets
+        .filter(uuid.eq(asset_uuid))
+        .filter(is_deleted.eq(false))
+        .first(&mut conn)
+        .await
+    {
         Ok(a) => a,
         Err(_) => {
             handle_error!(StatusCode::NOT_FOUND, "Asset not found");
