@@ -102,6 +102,30 @@ HAVING count(*) > 1;
 An empty result is the expected state. A row here means `migrate` will
 stop on that unique index.
 
+## Upgrading past 0.9.67
+
+`20261226120000_asset_api_key_provenance` adds a nullable column and an
+index to `assets`. It needs no preparation. Three behaviors change with
+that release:
+
+- **Custom Casbin policy.** Issuing an API key with the `admin` or
+  `provision` scope needs `api_keys:issue_admin` or
+  `api_keys:issue_provision`. The shipped policy grants both to staff.
+  A policy file of your own is not touched: add the lines for the roles
+  that may issue these keys, then restart. Until then, only a role with
+  the wildcard can. Keys already issued keep working.
+- **Credentials need the vault.** The asset forms stored passwords and
+  private keys in clear when `vauban-vault` was not available. They are
+  now refused, and nothing is written. Edits that bring no new secret
+  still work. Assets saved in clear before are not converted by the
+  migration: save them again with the vault running.
+- **Refusals of the API.** A request that fails validation names the
+  field and the rule, no longer the value that was sent. Do not parse
+  the former text.
+
+Reverting the migration drops the provenance: after a new `migrate`, no
+`provision` key reaches the assets it had created.
+
 ## Failure recovery
 
 - **`migrate` failed mid-chain.** The error banner contains the failing

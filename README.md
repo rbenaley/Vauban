@@ -447,7 +447,10 @@ exclusively via **API keys** (`vbn_…` prefix, sent as `X-API-Key` or
 **not** accepted on `/api/*`. Each key carries coarse scopes (`read`, `write`,
 `admin`) intersected with the owner's Casbin permissions, plus an isolated
 `secrets` scope (outside the read/write/admin hierarchy) dedicated to the
-Vault Secrets endpoints. Keys are managed in the web UI at `/accounts/apikeys`.
+Vault Secrets endpoints. The `provision` scope is exclusive: its key creates,
+configures and tests its own assets, and nothing else
+([IAM Architecture](docs/technical/Vauban_IAM_Architecture_EN(1.2).md), §5.7).
+Issuing `admin` and `provision` keys needs a permission. Keys are managed in the web UI at `/accounts/apikeys`.
 
 Unauthenticated endpoints (`POST /api/v1/auth/login`) exist for legacy clients
 but return session JWTs usable only on **web** routes, not on subsequent
@@ -482,20 +485,21 @@ malformed identifier (e.g. bad UUID). Every `/api/*` response carries
 - `DELETE /api/v1/assets/{uuid}` - Delete asset (501 Not Implemented stub)
 
 ### Assets (Admin Zone -- `/api/v1/assets/manage/*`, requires `assets:manage`)
-- `POST /api/v1/assets/manage/` - Create asset
+- `POST /api/v1/assets/manage` - Create asset, with an optional `credentials` block (write-only)
 - `GET /api/v1/assets/manage/{uuid}` - Get asset
-- `PUT /api/v1/assets/manage/{uuid}` - Update asset
+- `PUT /api/v1/assets/manage/{uuid}` - Update asset, rotate or clear its credentials
+- `POST /api/v1/assets/manage/{uuid}/test-connection` - Test the stored destination (SSH key, SQL route, RDP certificate)
 - `GET /api/v1/assets/manage/groups` - List asset groups
 - `GET /api/v1/assets/manage/groups/{uuid}/assets` - List assets in a group
 
 ### SSH Host Key Verification (SSH assets, admin zone)
 - `GET /api/v1/assets/manage/{uuid}/ssh-host-key` - Host key status (`verified`, `mismatch`, or `no_key`)
-- `POST /api/v1/assets/manage/{uuid}/ssh-host-key` - Fetch host key from remote server (detects key changes)
+- `POST /api/v1/assets/manage/{uuid}/ssh-host-key` - Fetch host key from remote server (detects key changes). With `expected_new_fingerprint`, a first pin is stored only if it matches
 - `POST /api/v1/assets/manage/{uuid}/ssh-host-key?confirm=true&expected_old_fingerprint=...&expected_new_fingerprint=...` - Accept a changed host key: the two fingerprints are those of the `key_changed` answer (`confirm=true` alone is a 400)
 
 ### RDP Server Certificate Pinning (RDP assets, admin zone)
 - `GET /api/v1/assets/manage/{uuid}/rdp-server-cert` - Certificate status (`verified`, `mismatch`, or `no_key`)
-- `POST /api/v1/assets/manage/{uuid}/rdp-server-cert` - Fetch the server TLS certificate SPKI (detects certificate changes)
+- `POST /api/v1/assets/manage/{uuid}/rdp-server-cert` - Fetch the server TLS certificate SPKI (detects certificate changes), same use of `expected_new_fingerprint`
 - `POST /api/v1/assets/manage/{uuid}/rdp-server-cert?confirm=true&expected_old_fingerprint=...&expected_new_fingerprint=...` - Accept a changed certificate, same rule
 
 ### Access Rules
