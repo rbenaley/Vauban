@@ -23,6 +23,8 @@ mod mcp_client_tests;
 #[cfg(test)]
 mod mcp_control_tests;
 #[cfg(test)]
+mod mcp_discover_e2e_tests;
+#[cfg(test)]
 mod mcp_fix_e2e_tests;
 #[cfg(test)]
 mod mcp_gap_tests;

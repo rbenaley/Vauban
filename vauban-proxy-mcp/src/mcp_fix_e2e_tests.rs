@@ -407,7 +407,7 @@ pub(crate) fn token_key() -> &'static shared::session_token::TokenIssuerKey {
 
 /// A state with no session and no re-broker, as a leaf that only runs
 /// a discovery.
-fn discover_state() -> GatewayState {
+pub(crate) fn discover_state() -> GatewayState {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("mcp-discover-{}-{n}", std::process::id()));
@@ -461,6 +461,21 @@ async fn discover_on(
     up: &FakeUpstream,
     pin: Option<String>,
 ) -> Message {
+    discover_as(state, pending, up, pin, None).await
+}
+
+/// The asset of every test discovery.
+pub(crate) const DISCOVER_ASSET: &str = "3c0d9b1e-52a7-4f6b-9a41-6e8b7d2f1c05";
+
+/// The same, in the name of the administrator `who` when given: web sends
+/// the identity first, then the discovery.
+pub(crate) async fn discover_as(
+    state: &GatewayState,
+    pending: PendingConnections,
+    up: &FakeUpstream,
+    pin: Option<String>,
+    who: Option<crate::discover_list::DiscoverIdentity>,
+) -> Message {
     use shared::session_token::{SessionToken, SessionTokenParams};
     use std::os::fd::OwnedFd;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -475,7 +490,7 @@ async fn discover_on(
         SessionTokenParams {
             session_id: sid.clone(),
             user_uuid: "user-d".into(),
-            asset_uuid: "asset-d".into(),
+            asset_uuid: DISCOVER_ASSET.into(),
             protocol: "mcp".into(),
             host: "localhost".into(),
             port,
@@ -487,14 +502,18 @@ async fn discover_on(
     .unwrap();
     let fd = OwnedFd::from(up.tcp().await.into_std().unwrap());
     pending.lock().await.insert(sid.clone(), fd.into());
+    let vault = who.is_some().then(|| vault_answering(TEST_IDENTITY_SEED));
+    if let Some(who) = who {
+        state.keep_discover_identity(sid.clone(), who, unix_now());
+    }
     handle_mcp_discover(
         state,
         Some(pending),
-        None,
+        vault,
         Message::McpDiscover {
             request_id: 1,
             session_id: sid,
-            asset_id: "asset-d".into(),
+            asset_id: DISCOVER_ASSET.into(),
             user_id: "user-d".into(),
             upstream_host: "localhost".into(),
             upstream_port: port,
