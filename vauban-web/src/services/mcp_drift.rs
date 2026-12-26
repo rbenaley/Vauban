@@ -292,8 +292,8 @@ async fn claim_sanction(
 }
 
 /// End a claimed visit for its drift. One nobody decided against (its own
-/// user left, the proxy ended it and it is not decided yet) becomes the
-/// drift's; one an administrator or a check already cut keeps that decision, and only the
+/// user left, the proxy ended it) becomes the drift's; one an
+/// administrator or a check already cut keeps that decision, and only the
 /// sanction follows. `true` when the drift's decision is to be announced.
 async fn end_for_drift(
     state: &AppState,
@@ -319,10 +319,10 @@ async fn end_for_drift(
             "user_terminated",
         ]),
     );
-    // A decision already announced to the audit stays the visit's.
-    let by_the_proxy = proxy_sessions::decision_id
+    // Such an end blames nobody. The drift does, and takes a group: only its
+    // own decision can be contested and give that group back.
+    let by_the_proxy = proxy_sessions::decision_by_id
         .is_null()
-        .and(proxy_sessions::decision_by_id.is_null())
         .and(proxy_sessions::termination_reason.eq_any(ENDED_BY_THE_PROXY));
     diesel::update(
         proxy_sessions::table

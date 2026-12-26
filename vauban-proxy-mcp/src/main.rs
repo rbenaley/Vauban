@@ -1986,6 +1986,21 @@ pub(crate) enum HitlAllow {
     Ticket(HitlPending),
 }
 
+/// The visit of a call waiting for a human ended meanwhile: the agent hears
+/// it, and the call is recorded as refused.
+async fn refuse_ended(
+    state: &GatewayState,
+    sess: &Session,
+    req_id: &Value,
+    name: &str,
+    args: Option<&Value>,
+) -> Response {
+    let refusal =
+        live_relay_refusal(state, &sess.session_id).unwrap_or_else(|| terminated_refusal(None));
+    let reason = refusal.message.clone();
+    refuse_relay(state, sess, req_id.clone(), name, args, refusal, &reason).await
+}
+
 /// HITL / Mission Seal for `tools/call`. `Ok` = proceed to upstream, with
 /// what allowed it; `Err` = the answer to the agent.
 ///
@@ -2192,6 +2207,8 @@ async fn handle_hitl_tools_call(
         Interrupted,
         BadStory(String),
         MandateDeny(String),
+        /// The visit was cut after this call passed the door.
+        VisitEnded,
     }
 
     // Expired pendings are dropped and recorded first: no `.await` may run
@@ -2230,7 +2247,7 @@ async fn handle_hitl_tools_call(
     });
     hitl_requests::record_expired(state, &sess.session_id, sess.user_id.as_deref(), &expired).await;
 
-    let (outcome, created) = {
+    let (outcome, created) = 'judged: {
         let mut guard = state.lock_inner();
         let Some(live) = guard.sessions.get_mut(&sess.session_id) else {
             return Err(Json(jsonrpc_err(
@@ -2241,6 +2258,12 @@ async fn handle_hitl_tools_call(
             ))
             .into_response());
         };
+
+        // An ended visit opens nothing and spends nothing: no end would
+        // close it.
+        if live.terminated || live.memory.drifted() {
+            break 'judged (HitlCallOutcome::VisitEnded, false);
+        }
 
         // A retry without pending_id reuses the matching pending (Approved
         // first, else still Pending) so agent retries do not flood approvers.
@@ -2477,6 +2500,7 @@ async fn handle_hitl_tools_call(
             }
             Json(deny).into_response()
         }
+        HitlCallOutcome::VisitEnded => refuse_ended(state, sess, req_id, name, args).await,
         HitlCallOutcome::MandateDeny(reason) => {
             refuse_step(state, sess, req_id, name, args, &reason, ("", "")).await
         }
@@ -2606,19 +2630,7 @@ async fn handle_hitl_tools_call(
                 };
                 // Its visit ended while it was recorded: web never lists it.
                 if !still_waits {
-                    let refusal = live_relay_refusal(state, &sess.session_id)
-                        .unwrap_or_else(|| terminated_refusal(None));
-                    let reason = refusal.message.clone();
-                    return Err(refuse_relay(
-                        state,
-                        sess,
-                        req_id.clone(),
-                        name,
-                        args,
-                        refusal,
-                        &reason,
-                    )
-                    .await);
+                    return Err(refuse_ended(state, sess, req_id, name, args).await);
                 }
             }
             let err = jsonrpc_err(

@@ -8363,6 +8363,13 @@ mod tests {
             .await
             .unwrap();
         let (user, asset) = (fx.user_uuid.clone(), asset.to_string());
+        // A server that is not there, or no name of one, has no tool.
+        for gone in [Uuid::new_v4().to_string(), "no-uuid".to_string()] {
+            assert!(matches!(
+                compute_mcp_effective_tools(&mut conn, &user, &gone).await,
+                Err(ToolsError::Gone(_))
+            ));
+        }
         for table in [
             "users",
             "assets",

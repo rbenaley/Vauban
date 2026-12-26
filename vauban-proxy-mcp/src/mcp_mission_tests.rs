@@ -508,6 +508,26 @@ async fn attack_a_request_of_a_visit_that_ends_meanwhile_is_never_listed() {
     );
 }
 
+/// A call past the door when its visit is cut opens no request in it.
+#[tokio::test]
+async fn attack_a_cut_visit_opens_no_request() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    let pid = first_hitl_call(&mut e, json!({"msg": "old"})).await;
+    live(&e, |s| {
+        s.hitl_pendings.get_mut(&pid).unwrap().expires_at = 1.0
+    });
+    let gate = slow_audit(&mut e);
+    let call = spawn_echo(&e, "a");
+    recorded(&e, "mcp_hitl_expired").await;
+    e.state.terminate_session(&e.sid, "user_terminated");
+    told(&mut e);
+    read_all(gate);
+    let out = call.await.unwrap();
+    assert_eq!(out["error"]["code"], rpc_codes::SESSION_TERMINATED, "{out}");
+    assert!(live(&e, |s| s.hitl_pendings.is_empty()));
+    assert!(told(&mut e).is_empty());
+}
+
 /// The visit ends at any moment around the opening of its request: web is
 /// told of the end after the opening, or of no opening at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -551,6 +571,30 @@ async fn attack_a_request_expiring_during_its_decision_is_not_approved() {
     let said = outcomes(&mut e);
     assert_eq!(said, [(pid, "not_applied".into(), "expired".into(), false)]);
     recorded(&e, "mcp_hitl_decided_not_applied").await;
+}
+
+/// A plan approved over a mission whose time is over: what that mission
+/// already ran is held back in the new one, never punished.
+#[tokio::test]
+async fn a_step_of_a_replaced_mission_is_no_drift_of_the_next() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(true).await;
+    let pid = first_hitl_call(&mut e, planned("a", &["a"])).await;
+    let sid = e.sid.clone();
+    live(&e, |s| {
+        let mut old = mission("m-old", &sid, &["b"]);
+        old.steps[0].consumed = true;
+        old.expires_at = 1.0;
+        s.mandate = Some(old);
+    });
+    decide(&e, &pid, "approve", "admin").await;
+    assert_ne!(
+        live(&e, |s| s.mandate.as_ref().unwrap().mandate_id.clone()),
+        "m-old"
+    );
+    let out = spawn_echo(&e, "b").await.unwrap();
+    assert_eq!(reason(&out), "mission_in_progress", "{out}");
+    assert_eq!(drifts(&told(&mut e)), 0);
+    assert_eq!(e.up.tool_calls(), 0);
 }
 
 /// The end of one mission, told late, leaves the next one in place; a visit

@@ -594,13 +594,19 @@ async fn battle_no_action_that_cuts_visits_needs_two_connections() {
     }
 }
 
-/// A visit that ends (its time is up) while the drift of its mission waits
-/// for the database: the sanction applies all the same, and the visit
-/// keeps the end it had.
+/// A visit that ends while the drift of its mission waits for the database:
+/// the sanction applies all the same. One a check cut keeps its decision;
+/// one whose time was up becomes the drift's, which can be contested.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn attack_a_visit_ending_during_an_outage_does_not_escape_its_drift() {
     let app = TestApp::spawn().await;
+    for (end, keeps) in [("access_revoked", true), ("session_expired", false)] {
+        ended_during_the_drift(app, end, keeps).await;
+    }
+}
+
+async fn ended_during_the_drift(app: &TestApp, end: &str, keeps: bool) {
     let t = three_visits(app, "ve_drift").await;
     let mut state = app.app_state.clone();
     let log = fake_audit(&mut state, true);
@@ -619,9 +625,9 @@ async fn attack_a_visit_ending_during_an_outage_does_not_escape_its_drift() {
             .set((
                 proxy_sessions::status.eq("terminated"),
                 proxy_sessions::disconnected_at.eq(Utc::now()),
-                proxy_sessions::termination_reason.eq("session_expired"),
+                proxy_sessions::termination_reason.eq(end),
                 proxy_sessions::decision_actor.eq("system:mcp_recheck"),
-                proxy_sessions::decision_id.eq("D-expired"),
+                proxy_sessions::decision_id.eq("D-first"),
             ))
             .execute(hold.conn())
             .await
@@ -645,8 +651,14 @@ async fn attack_a_visit_ending_during_an_outage_does_not_escape_its_drift() {
             .any(|(t, _)| *t == AuditEventType::GroupMemberRemoved)
     );
     let row = row(app, visit).await;
-    assert_eq!(row.termination_reason.as_deref(), Some("session_expired"));
-    assert_eq!(row.decision_id.as_deref(), Some("D-expired"));
+    let reason = if keeps { end } else { "mandate_drift" };
+    assert_eq!(row.termination_reason.as_deref(), Some(reason));
+    assert!(row.decision_id.is_some(), "{end}");
+    assert_eq!(row.decision_id.as_deref() == Some("D-first"), keeps);
+    if !keeps {
+        let taken = row.decision_source_group_ids;
+        assert_eq!(taken.unwrap().as_array().unwrap().len(), 1);
+    }
     test_db::cleanup(&mut conn).await;
 }
 

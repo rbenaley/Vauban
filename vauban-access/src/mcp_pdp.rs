@@ -1236,6 +1236,7 @@ mod tests {
                 .unwrap();
         });
         let pool = rt.block_on(test_pool());
+        assert_eq!(IdleSweep::default().period.as_secs(), 60);
         let mut idle = IdleSweep {
             last: std::time::Instant::now(),
             period: std::time::Duration::from_millis(30),
