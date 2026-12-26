@@ -736,7 +736,7 @@ pub async fn next_frame(ws: &mut Ws, kind: u8) -> Vec<u8> {
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         match next_within(ws, left).await {
-            Some(Got::Binary(bytes)) if bytes.as_slice().first() == Some(&kind) => return bytes,
+            Some(Got::Binary(bytes)) if bytes[..].first() == Some(&kind) => return bytes,
             Some(Got::Closed(code)) => {
                 panic!("socket closed ({code:?}) while waiting for frame {kind:#04x}")
             }

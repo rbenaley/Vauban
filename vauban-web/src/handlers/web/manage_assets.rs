@@ -1308,7 +1308,7 @@ pub async fn asset_detail(
             .join(", ");
         (
             Some(names),
-            group_rows.as_slice().first().map(|(_, u)| u.to_string()),
+            group_rows[..].first().map(|(_, u)| u.to_string()),
         )
     };
 

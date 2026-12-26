@@ -369,9 +369,7 @@ fn sections_from_group_catalog(
         if shared_name {
             shared.push(tool);
         } else {
-            let heading = t
-                .asset_names
-                .as_slice()
+            let heading = t.asset_names[..]
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "Unnamed asset".into());
@@ -555,7 +553,7 @@ pub async fn mcp_access_create_form(
             return flash_redirect(flash.error("Failed to load groups"), "/sessions/mcp/access");
         }
     };
-    let asset_group_id = asset_groups.as_slice().first().map(|g| g.id).unwrap_or(0);
+    let asset_group_id = asset_groups[..].first().map(|g| g.id).unwrap_or(0);
     let sections = matrix_sections(&state, asset_group_id, None, None, None).await;
 
     let user = Some(user_context_from_auth(&auth_user));

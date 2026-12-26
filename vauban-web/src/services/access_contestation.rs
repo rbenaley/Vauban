@@ -195,7 +195,7 @@ pub async fn overturn_contestation(
     let row = get_by_uuid(state, contestation_uuid).await?;
     let session = load_session_by_uuid(state, row.session_uuid).await?;
     let restore_groups = resolve_restore_groups_for_session(state, &session).await?;
-    let Some(&(restore_group_id, _)) = restore_groups.as_slice().first() else {
+    let Some(&(restore_group_id, _)) = restore_groups[..].first() else {
         return Err(AppError::Validation(
             "Overturn has no group to restore".into(),
         ));
