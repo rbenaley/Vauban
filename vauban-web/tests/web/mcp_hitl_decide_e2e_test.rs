@@ -305,6 +305,49 @@ async fn gwt_the_supervisor_the_audit_and_the_mail_say_what_the_proxy_did() {
     }
 }
 
+/// The proxy says nothing in time: the page never says that the decision
+/// was recorded, and the answer that comes later still counts. A correction
+/// the audit refuses changes neither.
+#[tokio::test]
+#[serial]
+async fn attack_a_decision_not_confirmed_is_never_said_recorded() {
+    use shared::mcp_hitl_outcome as said;
+    let app = TestApp::spawn().await;
+    let (approver, requester) = users(app).await;
+    let csrf = app.generate_csrf_token();
+    let h = Harness::with_audit(app, |_, details| !details.contains("not_applied")).await;
+    h.peer.answer_with(|_| None);
+    let pid = h.pending(&requester).await;
+    let page = decided_page(&h, &approver, &csrf, &pid, "approve").await;
+    assert!(page.contains("has not confirmed it yet"));
+    assert!(!page.contains("HITL approve recorded"));
+    assert!(
+        h.client.get_hitl_pending(&pid).is_none(),
+        "not decided twice"
+    );
+    let request_id = h
+        .peer
+        .take_received()
+        .into_iter()
+        .find_map(|m| match m {
+            Message::McpHitlDecision { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
+    h.peer
+        .send(&Message::McpHitlOutcome {
+            request_id,
+            session_id: h.session_id.clone(),
+            pending_id: pid.clone(),
+            outcome: said::NOT_APPLIED.into(),
+            reason: said::AUDIT_REFUSED.into(),
+            still_pending: true,
+        })
+        .unwrap();
+    eventually(|| h.client.get_hitl_pending(&pid)).await;
+    eventually(|| (h.decision_lines().len() == 2).then_some(())).await;
+}
+
 async fn eventually<T>(mut ready: impl FnMut() -> Option<T>) -> T {
     for _ in 0..250 {
         if let Some(t) = ready() {
