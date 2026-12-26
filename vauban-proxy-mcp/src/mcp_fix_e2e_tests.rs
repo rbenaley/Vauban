@@ -1263,14 +1263,18 @@ fn every_visit_request_carries_the_signed_identity() {
         0
     );
     // A bare post (no identity) only in Discover, which serves no visit.
-    let discover = body(main, "async fn handle_mcp_discover(");
+    let discover = body(main, "async fn discover_catalogue(");
     let discover_post = body(main, "async fn discover_post(");
     assert_eq!(
         main.matches("stream.post(").count(),
         discover.matches("stream.post(").count() + discover_post.matches("stream.post(").count()
     );
     assert_eq!(cmp.matches(".post(").count(), 0);
-    assert_eq!(main.matches(".post_as(").count(), 0);
+    // With the administrator's identity, likewise.
+    assert_eq!(
+        main.matches(".post_as(").count(),
+        discover_post.matches(".post_as(").count()
+    );
     // One request builder, which signs whenever it can.
     assert_eq!(http.matches("Request::new(").count(), 1);
     let build = body(http, "    fn request(");

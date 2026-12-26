@@ -156,6 +156,39 @@ pub const SERVER_UNREACHABLE: &str =
 /// pinned, or changed its key.
 pub const SERVER_CERTIFICATE_CHANGED: &str = "The MCP server does not present the certificate Vauban expects, so nothing was sent to it. Tell an administrator: they must check the server, then pin its new certificate.";
 
+/// An open given up because it lasted too long.
+pub const OPEN_TOO_SLOW: &str = "The visit took too long to open and was closed. Try again in a moment; if it lasts, tell an administrator.";
+
+/// A discovery answers the administrator within this many seconds, before
+/// the page's own limit (30 s) cuts it without a word.
+pub const DISCOVER_LIMIT_SECS: u64 = 18;
+
+/// `McpDiscovered.error`, shown as it is: the server did not answer in time.
+pub const DISCOVER_TOO_SLOW: &str = "The MCP server did not give its tool list in time. Nothing was saved. Try again in a moment; if it lasts, check the server.";
+
+/// `McpDiscovered.error`, shown as it is: the server answers in a protocol
+/// version Vauban does not speak.
+pub const DISCOVER_UNKNOWN_VERSION: &str = "The MCP server speaks a version of the protocol that Vauban does not know. Nothing was saved. Vauban speaks 2024-11-05 and 2025-03-26.";
+
+/// `McpDiscovered.error`, shown as it is: the server's list does not end or
+/// is over the limits.
+pub const DISCOVER_LIST_TOO_LARGE: &str = "The MCP server's tool list is too long for Vauban to read whole. Nothing was saved. Ask the server for fewer tools or shorter definitions.";
+
+/// What the administrator reads when a discovery failed for a reason they
+/// can act on, or `None`: `error` can hold text chosen by the server, so
+/// only a sentence of Vauban's own is ever shown.
+#[must_use]
+pub fn discover_sentence(error: &str) -> Option<&'static str> {
+    [
+        DISCOVER_TOO_SLOW,
+        DISCOVER_UNKNOWN_VERSION,
+        DISCOVER_LIST_TOO_LARGE,
+    ]
+    .into_iter()
+    .find(|s| *s == error)
+    .or_else(|| open_retry_sentence(error))
+}
+
 /// An open refused because the vault did not open the asset's secret.
 pub const VAULT_NOT_ANSWERING: &str =
     "The Vauban vault is not answering. Try again in a moment; if it lasts, tell an administrator.";

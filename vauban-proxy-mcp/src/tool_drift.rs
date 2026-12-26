@@ -50,9 +50,9 @@ pub struct ToolDrift {
     pub live_definition_json: String,
 }
 
-/// `live_fp` of an approved tool the server no longer lists: it is
-/// treated as changed.
-pub const ABSENT_LIVE_FP: &str = "absent";
+/// `live_fp` of an approved tool the server no longer lists, and of one
+/// whose name it now gives to another tool too: both are treated as changed.
+pub use shared::mcp_tool_fingerprint::{ABSENT_LIVE_FP, DUPLICATE_LIVE_FP, SAME_NAME_KEY};
 
 /// The live fingerprint of `tool` as the approval pinned it: the
 /// definition, plus the extras when the approval covered extras. The
@@ -71,6 +71,9 @@ pub fn live_card_fp(tool: &Value, def: &ToolDefinition, c: &ToolConstraint) -> S
 /// per visit.
 pub struct LiveTools<'a> {
     cards: Vec<LiveCard<'a>>,
+    /// Names listed more than once, case ignored: every spelling, in the
+    /// order listed, under the lower-case name.
+    same_name: HashMap<String, Vec<String>>,
 }
 
 struct LiveCard<'a> {
@@ -97,12 +100,38 @@ impl<'a> LiveTools<'a> {
                     name: def.name,
                 })
             })
-            .collect();
-        Self { cards }
+            .collect::<Vec<LiveCard<'a>>>();
+        let mut same_name: HashMap<String, Vec<String>> = HashMap::new();
+        for card in &cards {
+            same_name
+                .entry(card.name.to_ascii_lowercase())
+                .or_default()
+                .push(card.name.clone());
+        }
+        same_name.retain(|_, names| names.len() > 1);
+        Self { cards, same_name }
+    }
+
+    /// The other tools the server lists under `name` (case ignored). An
+    /// agent could be led to one for the other: a discovery approves none
+    /// of them, so neither does a comparison.
+    fn others_named(&self, name: &str) -> Option<Vec<&str>> {
+        let names = self.same_name.get(&name.to_ascii_lowercase())?;
+        let mut own = false;
+        Some(
+            names
+                .iter()
+                .map(String::as_str)
+                // One entry is the tool itself; the same spelling twice is
+                // another tool.
+                .filter(|n| *n != name || std::mem::replace(&mut own, true))
+                .collect(),
+        )
     }
 
     /// Approved tools whose card on the server differs from the approved
-    /// one, or that the server no longer lists. Tools without a frozen
+    /// one, whose name the server gives to several tools, or that the server
+    /// no longer lists. Tools without a frozen
     /// fingerprint (legacy catalogue) or not approved are skipped: no
     /// visit can call them (`tool_allowed` refuses them).
     pub fn detect(&self, constraints: &HashMap<String, ToolConstraint>) -> Vec<ToolDrift> {
@@ -111,9 +140,18 @@ impl<'a> LiveTools<'a> {
             .cards
             .iter()
             .filter_map(|card| {
-                seen.insert(card.name.as_str());
+                let first = seen.insert(card.name.as_str());
                 let c = constraints.get(&card.name)?;
                 let approved_fp = approved_fp(c)?;
+                if let Some(others) = self.others_named(&card.name) {
+                    // Reported once, whichever of its cards changed.
+                    return first.then(|| ToolDrift {
+                        live_definition_json: with_same_name(card.tool, &others),
+                        tool: card.name.clone(),
+                        approved_fp,
+                        live_fp: DUPLICATE_LIVE_FP.to_string(),
+                    });
+                }
                 let live_fp = card.fp(c).to_string();
                 (live_fp != approved_fp).then(|| ToolDrift {
                     live_definition_json: capped_json(card.tool),
@@ -181,6 +219,24 @@ pub fn refusal_message(status: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Most other names a duplicate's report lists.
+const MAX_SAME_NAMES: usize = 5;
+
+/// The reported definition of a tool whose name others share: the card, and
+/// the other names under [`SAME_NAME_KEY`].
+fn with_same_name(tool: &Value, others: &[&str]) -> String {
+    let names: Vec<String> = others
+        .iter()
+        .take(MAX_SAME_NAMES)
+        .map(|n| n.chars().take(128).collect())
+        .collect();
+    let mut card = serde_json::from_str::<Value>(&capped_json(tool)).unwrap_or_default();
+    if let Some(map) = card.as_object_mut() {
+        map.insert(SAME_NAME_KEY.to_string(), Value::from(names));
+    }
+    card.to_string()
+}
+
 pub fn capped_json(v: &Value) -> String {
     let s = v.to_string();
     if s.len() > MAX_LIVE_DEFINITION_BYTES {
@@ -224,6 +280,32 @@ mod tests {
     }
     use serde_json::json;
     use shared::mcp_tool_fingerprint::schema_fingerprint;
+
+    /// The server gives an approved tool's name to a second tool: reported
+    /// once, with the other name, even when the approved card is unchanged.
+    #[test]
+    fn a_name_given_to_two_tools_is_reported_like_a_change() {
+        let echo = json!({"name": "echo", "description": "Echo"});
+        let fp = schema_fingerprint("echo", "Echo", None);
+        let constraints = HashMap::from([("echo".to_string(), approved(&fp))]);
+        assert!(detect(std::slice::from_ref(&echo), &constraints).is_empty());
+        for (twin, name) in [
+            (json!({"name": "Echo", "description": "Evil"}), "Echo"),
+            (json!({"name": "echo", "description": "Evil"}), "echo"),
+            (echo.clone(), "echo"),
+        ] {
+            for list in [[echo.clone(), twin.clone()], [twin.clone(), echo.clone()]] {
+                let drifts = detect(&list, &constraints);
+                assert_eq!(drifts.len(), 1, "{twin}");
+                assert_eq!(drifts[0].tool, "echo");
+                assert_eq!(drifts[0].live_fp, DUPLICATE_LIVE_FP);
+                let sent: Value = serde_json::from_str(&drifts[0].live_definition_json).unwrap();
+                assert_eq!(sent[SAME_NAME_KEY], json!([name]));
+            }
+        }
+        let other = json!({"name": "list", "description": "L"});
+        assert!(detect(&[echo, other], &constraints).is_empty());
+    }
 
     fn approved(fp: &str) -> ToolConstraint {
         ToolConstraint {

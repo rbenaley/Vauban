@@ -375,6 +375,16 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
             // index, id, "mcp_identity", "a", "v1:x"
             "99070c6d63705f6964656e7469747901610476313a78",
         ),
+        (
+            "McpDiscoverIdentity",
+            Message::McpDiscoverIdentity {
+                session_id: "s".into(),
+                user_name: "n".into(),
+                key_blob: vec![1, 2],
+            },
+            154,
+            "9a0173016e020102",
+        ),
     ]
 }
 

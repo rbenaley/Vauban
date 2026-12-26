@@ -1147,5 +1147,5 @@ fn every_mcp_secret_decrypt_is_preceded_by_the_audited_header_check() {
         checked.push(name);
     }
     checked.sort();
-    assert_eq!(checked, ["handle_mcp_discover", "open_with_parts"]);
+    assert_eq!(checked, ["discover_catalogue", "open_with_parts"]);
 }
