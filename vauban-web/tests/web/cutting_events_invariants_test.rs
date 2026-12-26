@@ -377,8 +377,14 @@ fn a_cut_visit_takes_its_hitl_calls_with_it() {
     let client = read("ipc/proxy_mcp.rs");
     let terminate = fn_body(prod(&client), "terminate_session").expect("terminate_session");
     let drop_at = terminate
-        .find("e.session_id != session_id")
+        .find("self.hitl.forget_visit(session_id)")
         .expect("terminating a visit must drop its HITL pendings from the web queue");
+    let queue = read("ipc/mcp_hitl_queue.rs");
+    let forget = fn_body(prod(&queue), "forget_visit").expect("forget_visit");
+    assert!(
+        forget.contains("e.session_id != session_id") && forget.contains("sid != session_id"),
+        "the visit's open and claimed calls both leave the queue"
+    );
     let send_at = terminate.find("send_fire_and_forget").expect("IPC send");
     assert!(
         drop_at < send_at,
