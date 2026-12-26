@@ -906,9 +906,6 @@ mod tests {
     use std::os::unix::io::IntoRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Test sink that just counts each metric callback. We use this in
-    /// every test that constructs an `AccessGuard` so we can prove the
-    /// counters are wired correctly to each decision branch.
     /// A refusal keeps its reason from access to the agent; one this proxy
     /// does not know is not passed on as it is.
     #[test]
@@ -929,6 +926,9 @@ mod tests {
         );
     }
 
+    /// Test sink that just counts each metric callback. We use this in
+    /// every test that constructs an `AccessGuard` so we can prove the
+    /// counters are wired correctly to each decision branch.
     #[derive(Default)]
     struct CountingMetrics {
         granted: AtomicU64,
