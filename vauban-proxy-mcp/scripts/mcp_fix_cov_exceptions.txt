@@ -186,7 +186,6 @@ vauban-vault/src/main.rs:~let keyrings = build_keyrings(master_key.as_bytes(), k
 # call are covered: migrate_named / run by the mcp_secret_migration tests
 # (e2e_the_operator_step_reseals_and_fails_while_a_secret_is_left), the
 # shared-domain step by the_shared_domain_migration_leaves_mcp_secrets_to_their_own_step.
-vauban-supervisor/src/admin.rs:~let mcp_keys =
 vauban-supervisor/src/admin.rs:~crate::mcp_secret_migration::MigrationKeys::new(master_key.as_bytes(), key_version);
 vauban-supervisor/src/admin.rs:~let cred_count = migrate_credential_secrets(&mut conn, &cred_keyring, dry_run, "")?;
 vauban-supervisor/src/admin.rs:~println!("\nScanning MCP asset secrets...");
@@ -204,8 +203,6 @@ vauban-supervisor/src/admin.rs:~let mut conn = load_db_connection()?;
 # mcp_secret_migration e2e tests, check_report by
 # a_report_with_a_secret_left_fails_every_caller (which also pins its call
 # in cmd_migrate_secrets), the flag by accept_shared_takes_asset_uuids.
-vauban-supervisor/src/admin.rs:32  # `dry_run,` binding of the MigrateMcpSecrets arm (llvm-cov counts the arm's pattern bindings, not its first line)
-vauban-supervisor/src/admin.rs:33  # `accept_shared,` binding of the same arm (same reason)
 vauban-supervisor/src/admin.rs:~} => cmd_migrate_mcp_secrets(dry_run, &accept_shared),
 vauban-supervisor/src/admin.rs:~let unvouched = std::collections::HashSet::new();
 vauban-supervisor/src/admin.rs:~let mcp = mcp_secret_migration::migrate_mcp_secrets(
@@ -249,22 +246,14 @@ vauban-proxy-mcp/src/fd_passing.rs:~Err(e) => warn!(attempt, error = %e, "mcp_pr
 # (the binary, profiled). Its dev HTTP-only mode (no supervisor, web or data
 # pipe) has no listener and never exits by itself; a killed process writes
 # no coverage profile, so the lines only that mode reaches stay unmeasured.
-vauban-proxy-mcp/src/main.rs:6075  # `}`: vault IPC absent and not supervised
-vauban-proxy-mcp/src/main.rs:6098  # `Err(e) =>` token key missing, not supervised
-vauban-proxy-mcp/src/main.rs:6099  # its `warn!(`
-vauban-proxy-mcp/src/main.rs:6124  # `Err(e) =>` AccessGuard not wired, not supervised
-vauban-proxy-mcp/src/main.rs:6125  # its `warn!(`
-vauban-proxy-mcp/src/main.rs:6130  # its `None`
-vauban-proxy-mcp/src/main.rs:6236  # `}`: `if supervised` not taken
+vauban-proxy-mcp/src/main.rs:6111  # `warn!(`: token key missing, not supervised
+vauban-proxy-mcp/src/main.rs:6137  # `warn!(`: AccessGuard not wired, not supervised
+vauban-proxy-mcp/src/main.rs:6142  # its `None`
 vauban-proxy-mcp/src/main.rs:~drop(tcp_tx);  # no FD passing socket: dev mode only
-vauban-proxy-mcp/src/main.rs:6289  # its closing `}`
-vauban-proxy-mcp/src/main.rs:6309  # `} else {`: no supervisor channel, dev mode only
 vauban-proxy-mcp/src/main.rs:~drop(lease_rx);  # same branch
 vauban-proxy-mcp/src/main.rs:~drop(tcp_rx);  # same branch
-vauban-proxy-mcp/src/main.rs:6312  # its closing `}`
-vauban-proxy-mcp/src/main.rs:6353  # `}`: no data pipe, dev mode only
 vauban-proxy-mcp/src/main.rs:~let _ = shutdown_rx.recv().await;  # dev mode waits forever
-vauban-proxy-mcp/src/main.rs:6356  # `let _ = shutdown_tx.send(());` after it
+vauban-proxy-mcp/src/main.rs:6368  # `let _ = shutdown_tx.send(());` after it
 # The supervisor's identity never arriving takes the 30 s wall-clock
 # deadline; the wait loop, its Pong, its install and its broken-pipe exit
 # are tested (early_ping_gets_a_zero_stats_pong_then_identity_installs,
@@ -272,16 +261,15 @@ vauban-proxy-mcp/src/main.rs:6356  # `let _ = shutdown_tx.send(());` after it
 vauban-proxy-mcp/src/main.rs:~timed out waiting for McpTunnelIdentityProvision
 # The sandbox is a no-op on macOS and cannot be made to fail on FreeBSD
 # from a test; its refusal path is the generic one of every leaf.
-vauban-proxy-mcp/src/main.rs:6263  # `Err(e) =>` of setup_service_sandbox_with_listeners
 vauban-proxy-mcp/src/main.rs:~failed to setup service sandbox
-vauban-proxy-mcp/src/main.rs:6265  # its `return ExitCode::FAILURE;`
+vauban-proxy-mcp/src/main.rs:6277  # `return ExitCode::FAILURE;`
 # llvm-cov never counts a tracing field written on a line of its own,
 # though the binary logs it at INFO (the boot tests read that log).
 vauban-proxy-mcp/src/main.rs:~recording_dir = %audit.recording_dir().display(),
 # The web IPC task ends on the shutdown broadcast, which it polls every
 # 50 ms; the process exits as soon as main() returns, often first. The
 # task's run is measured (e2e_full_topology_boots_announces_itself_to_web_and_serves).
-vauban-proxy-mcp/src/main.rs:6336  # [race:});] end of the spawned web_ipc_loop task
+vauban-proxy-mcp/src/main.rs:6348  # [race:});] end of the spawned web_ipc_loop task
 
 # web and access coverage
 # llvm-cov counts the closing brace of the write-through `if let (Some(pool),
@@ -352,10 +340,18 @@ vauban-web/src/services/policy_recheck.rs:261  # same unreachable IACS branch
 vauban-web/src/services/mcp_session.rs:~"row of a failed MCP open not removed"
 vauban-web/src/services/mcp_session.rs:~"MCP visit ended while opening: terminate not sent
 
-# The supervisor's watchdog loop never runs under a test; stop_children, the
-# whole stop, is driven by e2e_a_stop_ends_the_mcp_proxy_then_the_others and
-# mcp_proxy_is_stopped_before_every_other_service pins the call.
-vauban-supervisor/src/main.rs:2237
+# The supervisor and its connections to MCP servers: errors the OS cannot be
+# made to return under `cargo test`. poll(2) on one valid descriptor fails
+# only on EFAULT/ENOMEM (an EINTR is an empty answer, not an error); a
+# connection whose thread cannot start is answered as a failure.
+vauban-supervisor/src/main.rs:2661
+vauban-supervisor/src/main.rs:2662
+vauban-supervisor/src/mcp_connect.rs:151
+vauban-supervisor/src/mcp_connect.rs:152
+vauban-supervisor/src/mcp_connect.rs:153
+vauban-supervisor/src/mcp_connect.rs:154
+# The semaphore of the data pipe is never closed: acquire cannot fail.
+vauban-proxy-mcp/src/data_pipe.rs:511
 # The boot of web hands its audit client to the hydrator; the daily pass
 # first sleeps until a clock hour. What both run, run_bootstrap_hydration with
 # an audit client, is driven by e2e_a_start_of_web_and_a_late_cut_seal_too.
@@ -369,9 +365,7 @@ vauban-web/src/tasks/recording_hydrator.rs:242
 # One time limit per call, and the audit pipe of the MCP proxy.
 vauban-proxy-mcp/src/upstream_http.rs:650  # the time ends while the connection finishes the previous exchange: a request out of time before that is tested (limit_a_request_out_of_time_is_never_written)
 vauban-proxy-mcp/src/audit.rs:757  # the queue is emptied by nobody else between the wait for room and the pop
-vauban-proxy-mcp/src/audit.rs:2075  # only audit events are sent on this channel
-vauban-proxy-mcp/src/audit.rs:2079  # closing brace (llvm-cov gap region)
-vauban-proxy-mcp/src/audit.rs:2090  # closing brace (llvm-cov gap region)
+vauban-proxy-mcp/src/audit.rs:2074  # only audit events are sent on this channel
 vauban-proxy-mcp/src/audit.rs:~total, "vauban-audit stopped without answering an MCP audit event"  # field of a log line that runs (llvm-cov gap region)
 vauban-proxy-mcp/src/audit.rs:~MCP audit writer not started  # the OS refusing a thread cannot be provoked under `cargo test`
 
