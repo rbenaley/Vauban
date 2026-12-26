@@ -1427,8 +1427,9 @@ sequenceDiagram
     S->>S: Respawn child
 ```
 
-The Pong is waited for 2 s, whatever else the service writes first: its
-requests are kept and served, and do not count as a missed heartbeat.
+The Pong is waited for 2 s. The MCP proxy has all of it, whatever else it
+writes first: its requests are kept and served, and do not count as a missed
+heartbeat. For the other services the wait ends at their first message.
 
 An MCP proxy that is not running (it left before its first heartbeat, or
 too many times in the hour) is neither pinged nor restarted. One that runs

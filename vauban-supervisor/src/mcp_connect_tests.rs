@@ -351,6 +351,27 @@ fn a_proxy_that_asks_before_it_answers_is_not_judged_dead() {
     assert_eq!(deferred.len(), 2, "and its requests are kept");
 }
 
+/// The heartbeat of the other services is read as before: their first
+/// message ends the wait, and one without a Pong counts as missed.
+#[test]
+fn the_heartbeat_of_the_other_services_is_read_once() {
+    for key in ["proxy_ssh", "proxy_rdp", "proxy_db", "proxy_iacs", "web"] {
+        let (mut state, side) = child(key, 12);
+        let ask = Message::RecordingFileRequest {
+            request_id: 1,
+            session_id: "s".into(),
+            relative_path: "2026/12/s/session.cast".into(),
+            read_only: false,
+        };
+        side.send(&ask).unwrap();
+        let mut deferred = Vec::new();
+        let began = Instant::now();
+        send_heartbeat(key, &mut state, &mut deferred);
+        assert!(began.elapsed() < PONG_WITHIN / 2, "{key}");
+        assert_eq!((state.missed_heartbeats, deferred.len()), (1, 1), "{key}");
+    }
+}
+
 /// A proxy that writes without end and never answers does not hold the loop.
 #[test]
 fn attack_a_proxy_that_never_stops_writing_does_not_hold_the_loop() {
