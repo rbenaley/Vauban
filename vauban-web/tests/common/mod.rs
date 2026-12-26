@@ -361,6 +361,22 @@ fn fake_audit_with(
     log
 }
 
+/// Point `config` at `VAUBAN_TEST_DATABASE_URL` when it is set: two runs on
+/// one database erase each other's rows. The tests empty the database they
+/// use, so only one named `vauban_test*` is taken; `DATABASE_URL`, which a
+/// shell may set to a real one, is not read.
+pub fn use_given_database(config: &mut Config) {
+    let Ok(url) = std::env::var("VAUBAN_TEST_DATABASE_URL") else {
+        return;
+    };
+    let name = url.rsplit('/').next().unwrap_or_default();
+    assert!(
+        name.starts_with("vauban_test"),
+        "VAUBAN_TEST_DATABASE_URL must name a vauban_test* database, not `{name}`"
+    );
+    config.database.url = url.into();
+}
+
 /// An asset's `connection_config` as stored now.
 pub async fn config_of(
     app: &TestApp,
@@ -921,6 +937,7 @@ impl TestApp {
             Self::config_dir(),
             Environment::Testing
         ));
+        use_given_database(&mut config);
 
         // Per-variant config overrides (IP ACL, trusted proxies, LDAP, ...).
         // Presence of the auth stub does not enable LDAP: every TestApp
