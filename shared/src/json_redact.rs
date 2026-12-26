@@ -3315,6 +3315,24 @@ mod tests {
         }
     }
 
+    /// `\\n`, `\\r` and `\\t` may be an escape written out or the first letter
+    /// of a word: a secret is masked in both readings, and what stands
+    /// before it stays.
+    #[test]
+    fn attack_a_backslash_before_a_name_hides_no_secret() {
+        for (text, out) in [
+            (r"\nPASSWORD=S1", r"\nPASSWORD=***"),
+            (r"x\ntoken=S1 y", r"x\ntoken=*** y"),
+            (r"C:\token=S1", r"C:\token=***"),
+            (r"a\token: S1", r"a\token: ***"),
+            (r"a\refresh_token=S1", r"a\refresh_token=***"),
+            (r"dir\npm_token=S1", r"dir\npm_token=***"),
+            (r"C:\notes token", r"C:\notes token"),
+        ] {
+            assert_eq!(note(text), out);
+        }
+    }
+
     /// Every cookie of a header is a session, wherever it stands in it.
     #[test]
     fn every_cookie_of_a_header_is_masked() {

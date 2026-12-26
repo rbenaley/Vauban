@@ -1192,7 +1192,6 @@ impl McpAudit {
             "deny" | "hitl_deny" | "suspended" => AuditEventType::McpToolCallDenied,
             "throttle" => AuditEventType::McpToolCallThrottled,
             "hitl_pending" => AuditEventType::McpHitlPending,
-            "hitl_allow" => AuditEventType::McpToolCallAllowed,
             _ => AuditEventType::McpToolCallAllowed,
         };
         let told = self.emit_worm_coalesced(

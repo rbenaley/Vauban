@@ -1325,6 +1325,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The disk kept half a line of the cast: the files are sealed as they
+    /// are on the disk, the recording is said incomplete, and it is not said
+    /// that somebody changed it.
+    #[tokio::test]
+    async fn attack_a_half_line_kept_by_the_disk_is_sealed_as_incomplete() {
+        let (_guard, logs) = crate::test_support::capture_logs();
+        let dir = cap_dir("half-line");
+        let rec = McpRecording::with_storage_base(dir.clone());
+        let sid = "efefefef-abab-0101-cdcd-575757575757";
+        rec.open_session(sid).await.unwrap();
+        rec.append_jsonl(sid, json!({"event": "a"})).unwrap();
+        let cast = dir.join(&rec.lock_sessions()[sid].relative_cast);
+        let mut half = fs::OpenOptions::new().append(true).open(&cast).unwrap();
+        half.write_all(b"[0.2,\"o\",\"{\\\"ev").unwrap();
+        // Read only from now on: nothing is written nor taken back.
+        rec.lock_sessions().get_mut(sid).unwrap().cast = File::open(&cast).unwrap();
+        rec.append_jsonl(sid, json!({"event": "b"})).unwrap_err();
+        let stats = rec.finalize(sid, "test", false).await.unwrap();
+        assert!(stats.partial && !stats.equivalence_verified);
+        let on_disk = blake3::hash(&fs::read(&cast).unwrap());
+        assert_eq!(stats.cast_blake3_hex, on_disk.to_hex().to_string());
+        let text = logs.text();
+        assert!(text.contains("cast parse failed at finalize"), "{text}");
+        assert!(!text.contains("changed on disk"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Battle: events appended while the recording is finalized never
     /// break a line: the end line is written before a late append can
     /// reach the file, so every line of the JSONL stays whole.
@@ -1907,6 +1934,7 @@ mod tests {
     #[test]
     fn a_cast_the_player_cannot_read_never_mirrors() {
         let jsonl = b"{\"e\":1}\n";
+        let after_header = |line: &str| format!("{}{line}\n", cast_header_line("s"));
         let v3 = "{\"version\":3}\n[0.0,\"o\",\"{\\\"e\\\":1}\"]\n";
         let short = format!("{}[0.0,\"o\"]\n", cast_header_line("s"));
         let input = format!("{}[0.0,\"i\",\"{{\\\"e\\\":1}}\"]\n", cast_header_line("s"));
@@ -1914,6 +1942,16 @@ mod tests {
             (v3.to_string(), "cast unsupported version 3"),
             (short, "cast event 0: short array"),
             (input, "cast event 0: expected o, got i"),
+            (String::new(), "cast missing header"),
+            (after_header("{\"o\":1}"), "cast event 0: not an array"),
+            (
+                after_header("[0.0,5,\"x\"]"),
+                "cast event 0: code not string",
+            ),
+            (
+                after_header("[0.0,\"o\",5]"),
+                "cast event 0: payload not string",
+            ),
         ] {
             assert_eq!(
                 cast_mirrors_jsonl(jsonl, cast.as_bytes()),

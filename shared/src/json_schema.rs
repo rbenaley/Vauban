@@ -2296,6 +2296,17 @@ mod tests {
         assert!(!ok(json!(false), json!(1)));
     }
 
+    /// A `$ref` the compile did not read allows nothing: the value is
+    /// refused, not left unchecked.
+    #[test]
+    fn a_ref_that_was_not_read_refuses_the_value() {
+        let schema = json!({"$defs": {"s": {"type": "string"}}, "$ref": "#/$defs/s"});
+        let mut compiled = compile(&schema).unwrap();
+        assert!(compiled.validate(&json!("x")).is_ok());
+        compiled.refs.clear();
+        assert!(compiled.validate(&json!("x")).is_err());
+    }
+
     #[test]
     fn refs_composition_and_conditions() {
         let s = json!({

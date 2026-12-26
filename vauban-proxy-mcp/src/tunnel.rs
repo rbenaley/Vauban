@@ -1098,6 +1098,29 @@ mod tests {
         assert!(stream.flush().await.is_err(), "flush after close");
     }
 
+    /// The end of an answer, accepted while the queue was full, reaches the
+    /// agent though the tunnel ended before there was room for it.
+    #[tokio::test]
+    async fn the_end_of_an_answer_outlives_a_full_tunnel() {
+        use tokio::io::AsyncWriteExt;
+        let (mut stream, mut ends) = PipeStream::pair(TUNNEL_INBOUND_BYTES);
+        for _ in 0..TUNNEL_OUTBOUND_QUEUE {
+            stream.write_all(b"x").await.unwrap();
+        }
+        stream.write_all(b"the end").await.unwrap();
+        drop(stream);
+        let mut last = Vec::new();
+        let all = async {
+            while let Some(chunk) = ends.outbound.recv().await {
+                last = chunk;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), all)
+            .await
+            .expect("the tunnel closes behind it");
+        assert_eq!(last, b"the end");
+    }
+
     /// A tunnel where nothing is asked stays open its idle time, before its
     /// first request and between two: the header limit counts from the first
     /// byte of a request.

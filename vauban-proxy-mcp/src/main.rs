@@ -7591,6 +7591,22 @@ mod gwt_tests {
         );
     }
 
+    /// A visit of an asset seals its missions to it; a lab session, which
+    /// has none, seals them to a name no asset can have.
+    #[test]
+    fn a_mission_is_bound_to_the_asset_of_its_visit() {
+        let mut sess = base_session("s-asset");
+        for (asset, bound) in [
+            (Some("5d6f0b8e-1111-4222-8333-444455556666"), None),
+            (None, Some("mcp")),
+            (Some(""), Some("mcp")),
+        ] {
+            sess.asset_id = asset.map(str::to_string);
+            let expected = bound.or(asset).unwrap();
+            assert_eq!(GatewayState::mandate_asset_id(&sess), expected);
+        }
+    }
+
     #[test]
     fn gwt_allow_upstream_short_circuits_hitl() {
         let src = include_str!("main.rs");
