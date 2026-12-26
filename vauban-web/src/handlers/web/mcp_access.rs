@@ -10,6 +10,7 @@ use crate::handlers::web::access_rules::{
 };
 use crate::handlers::web::{load_mcp_group_catalog, load_mcp_tools_for_asset_group};
 use crate::services::mcp_discover::GroupCatalogTool;
+use crate::services::mcp_rule_audit::RuleChange;
 use crate::templates::assets::access_rule_create::GroupOption;
 use crate::templates::mcp::{
     McpAccessCreateTemplate, McpAccessDetailTemplate, McpAccessEditTemplate, McpAccessListTemplate,
@@ -792,6 +793,10 @@ pub async fn create_mcp_access_rule_web(
         mcp_require_plan_tools,
         mcp_drift_iam,
     };
+    let change = RuleChange::creation(&data, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return flash_redirect(flash.error(said), "/sessions/mcp/access/new");
+    }
     match state
         .access_client
         .create_access_rule(data.clone(), Some(auth_user.uuid.clone()))
@@ -821,10 +826,12 @@ pub async fn create_mcp_access_rule_web(
             )
         }
         Err(AppError::Ipc(ref msg)) if is_tools_refusal(msg) => {
+            change.not_written(&state).await;
             flash_redirect(flash.error(msg.clone()), "/sessions/mcp/access/new")
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access create failed");
+            change.not_written(&state).await;
             let said = pair_taken(&e.to_string()).unwrap_or("Failed to create MCP access rule");
             flash_redirect(flash.error(said), "/sessions/mcp/access/new")
         }
@@ -1108,27 +1115,16 @@ pub async fn update_mcp_access_rule_web(
         mcp_require_plan_tools,
         mcp_drift_iam,
     };
+    let change = RuleChange::edit(&before, &data, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return flash_redirect(flash.error(said), &edit_url);
+    }
     match state
         .access_client
         .update_access_rule(&uuid_str, data.clone(), Some(auth_user.uuid.clone()))
         .await
     {
         Ok(_) => {
-            let changes = crate::services::mcp_attribute_diff::mcp_rule_changes(
-                &crate::services::mcp_attribute_diff::rule_data(&before),
-                &data,
-            );
-            let details = crate::services::mcp_attribute_diff::access_rule_updated_details(
-                &uuid_str, &data.name, &changes,
-            );
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AccessRuleUpdated,
-                    details,
-                )
-                .user(auth_user.uuid.clone()),
-            );
             let mut cohorts = vec![crate::services::rule_revoke::RuleCohort {
                 user_group_id: before.user_group_id,
                 asset_group_id: before.asset_group_id,
@@ -1154,10 +1150,12 @@ pub async fn update_mcp_access_rule_web(
             )
         }
         Err(AppError::Ipc(ref msg)) if is_tools_refusal(msg) => {
+            change.not_written(&state).await;
             flash_redirect(flash.error(msg.clone()), &edit_url)
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access update failed");
+            change.not_written(&state).await;
             let said = pair_taken(&e.to_string()).unwrap_or("Failed to update MCP access rule");
             flash_redirect(flash.error(said), &edit_url)
         }

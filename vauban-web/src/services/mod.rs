@@ -45,6 +45,7 @@ pub mod mcp_identity_key;
 pub mod mcp_mail;
 pub mod mcp_persist;
 pub mod mcp_recheck;
+pub mod mcp_rule_audit;
 pub mod mcp_rule_prune;
 pub mod mcp_session;
 pub mod mcp_tool_drift;

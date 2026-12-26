@@ -400,9 +400,13 @@ async fn e2e_a_rule_changed_over_the_api_is_audited_whole() {
         .await;
     assert_eq!(made.status_code().as_u16(), 200, "{}", made.text());
     let id = made.json::<Value>()["uuid"].as_str().unwrap().to_string();
-    let created = api.lines(AuditEventType::AccessRuleCreated, 1).await;
-    assert_eq!(created[0]["rule"], id);
-    assert_eq!(created[0]["max_session_duration"], 3600);
+    // Announced before it exists, then named.
+    let created = api.lines(AuditEventType::AccessRuleCreated, 2).await;
+    assert_eq!(created[0]["requested"], true);
+    assert_eq!(created[1]["rule"], id);
+    for line in &created {
+        assert_eq!(line["max_session_duration"], 3600, "{line}");
+    }
 
     let r = api
         .put(

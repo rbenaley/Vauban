@@ -984,7 +984,9 @@ these steps is audited **before** it is written: when the audit log does
 not confirm the line, nothing changes (the reviewer reads "Nothing was
 changed: the audit log did not confirm this action. Try again.", and an
 expired claim stays with its reviewer until the next sweep; one the
-database refuses to release holds back no other). A step
+database refuses to release holds back no other). The note of a decision
+holds at most 1,000 characters, and a step that fails names no cause of
+the database to the reviewer: the cause is logged. A step
 whose line was confirmed but whose write did not land (another reviewer
 won the race, or the database refused) is followed by a correction:
 `change` `claimed_not_applied`, `take_over_not_applied` or
@@ -2308,9 +2310,16 @@ protocol version is unknown, it cannot be reached), or one constant
 sentence; the cause, which can be text chosen by the upstream
 server, goes to the `vauban-web` log only.
 
-An access rule written through the API is audited like one written on the
-page: a line for its creation and its deletion, and one with every setting
-an edit changed, before and after.
+The creation and the edit of an MCP access rule, on the page and through
+the API, are audited before they are made (`mcp_rule_audit`): a rule gives
+an agent its tools. An edit's line holds every setting it changes, before
+and after. A creation is announced whole with `rule` null and `requested`,
+then a second line names the rule once it exists. When the audit does not
+confirm the line, nothing is saved and the administrator reads the same
+sentence (503 for the API); a change that then fails is corrected with
+`"applied": false` and a `reason` (`not_written`, or `audit_not_confirmed`
+when the audit answered too late). A deletion only takes access away: it
+waits for nobody and its line follows.
 
 The MCP lists reload at most every 500 ms while events come, and once more
 700 ms after the last one, so the last of two close events is never
@@ -2706,7 +2715,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Ticket never cached: not applicable, a response header writes no shared row | — |
 | Review mails to supervisors: not applicable, the lookup only reads; two queues of one event are already one row (deterministic `event_id`, `Duplicate`) | — |
 | The vault pipe under stress: a wedged vault never blocks a one-thread runtime past the deadline (`battle_a_wedged_vault_pipe_never_blocks_the_runtime_past_the_deadline`); an answer after the deadline never reaches a later open (`battle_an_answer_after_the_deadline_never_reaches_a_later_open`); forged and genuine opens racing on one vault pipe each get their own verdict and secret, one critical line per forgery (`battle_forged_and_genuine_opens_on_one_vault_pipe_each_get_their_own_verdict`) | `vauban-proxy-mcp/src/vault.rs`, `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
-| The end of a visit: a cut the database refused is tried again and spares a visit opened since (`battle_a_cut_tried_again_spares_a_visit_opened_since`); two passes decide each cut once (`battle_two_passes_decide_a_cut_once`, `a_visit_is_decided_by_one_task_at_a_time`); with one connection left, no action that cuts visits waits for a second (`battle_no_action_that_cuts_visits_needs_two_connections`) | `vauban-web/tests/web/mcp_visits_end_e2e_test.rs`, `vauban-web/src/services/mcp_recheck.rs` |
+| The end of a visit: a cut the database refused is tried again and spares a visit opened since (`battle_a_cut_tried_again_spares_a_visit_opened_since`); two passes decide each cut once (`battle_two_passes_decide_a_cut_once`, `a_visit_is_decided_by_one_task_at_a_time`); with one connection left, no action that cuts visits waits for a second (`battle_no_action_that_cuts_visits_needs_two_connections`), nor does the page of a visit or of its recording (`battle_the_page_of_a_visit_needs_one_connection`) | `vauban-web/tests/web/mcp_visits_end_e2e_test.rs`, `vauban-web/src/services/mcp_recheck.rs` |
 | A cut overtaken by another announces nothing (`battle_an_mcp_cut_overtaken_by_another_announces_nothing`); a recording is sealed by one task (`battle_a_recording_is_sealed_by_one_task`); a claim the database refuses to release holds back no other (`battle_a_claim_the_database_refuses_to_release_holds_back_no_other`) | `vauban-web/tests/web`, `vauban-web-evidence/src/hydrator/pipeline.rs`, `vauban-web/tests/web/mcp_audit_late_e2e_test.rs` |
 
 ### 13.5 End-to-End and Attack
@@ -2804,6 +2813,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | The catalogue: a discovery is saved on the server it asked only (`attack_a_discovery_is_never_saved_onto_another_server`), an old asset page overwrites nothing (`attack_an_old_asset_page_overwrites_nothing`), a change seen in a visit follows the rules of a discovery (`e2e_a_change_seen_in_a_visit_follows_the_rules_of_a_discovery`) and never undoes a newer approval (`attack_an_old_signal_never_undoes_a_newer_approval`); a failed discovery says only Vauban's sentences (`attack_a_failed_discovery_says_only_vaubans_own_sentences`), one of a forwarding asset names its administrator (`e2e_a_discovery_of_a_forwarding_asset_names_its_administrator`) | `vauban-web/tests/web/mcp_catalogue_e2e_test.rs` |
 | A discovery through the real handler: every page read (`e2e_a_discovery_reads_every_page_of_the_list`), an endless list refused whole (`attack_an_endless_list_is_refused_whole`), signed for its administrator (`e2e_a_discovery_is_signed_for_its_administrator`) and never with the key of another asset (`attack_a_discovery_never_signs_with_the_key_of_another_asset`), answered before the page gives up (`limit_a_discovery_answers_before_the_page_gives_up`), an unknown version said (`e2e_a_discovery_of_an_unknown_version_says_so`) | `vauban-proxy-mcp/src/mcp_discover_e2e_tests.rs` |
 | Limits of an open: 25 s and no active visit left (`limit_an_open_too_slow_answers_and_leaves_no_active_visit`), one that cannot be confirmed keeps its row and reason (`attack_an_open_confirmed_too_late_keeps_its_row_and_its_reason`); the granted duration holds (`e2e_the_duration_an_approver_granted_is_not_cut_back`); a rule that ends or shortens during the open (`attack_a_rule_ending_during_an_open_keeps_its_approval`, `limit_a_duration_shortened_during_an_open_is_respected`) | `vauban-web/tests/web/mcp_open_limits_e2e_test.rs` |
+| An MCP rule is not saved without its audit line (`attack_no_mcp_rule_is_saved_without_its_audit_line`), a change that fails is corrected (`e2e_an_mcp_rule_change_that_fails_is_corrected_in_the_audit`); the note of a decision has a length and a failed step names no cause (`limit_the_note_of_a_decision_is_bounded_and_a_failure_names_no_cause`) | `vauban-web/tests/web/mcp_rule_audit_e2e_test.rs` |
 | An audit that answers too late: nothing is done and the line is corrected (`attack_an_audit_answering_too_late_does_nothing_and_is_corrected`); the lists reload after the last event of a burst (`e2e_the_mcp_lists_reload_after_the_last_of_two_close_events`); the drift mail keeps the name of the account it deletes (`the_drift_mail_keeps_the_real_name_of_the_account_it_deletes`) | `vauban-web/tests/web/mcp_audit_late_e2e_test.rs`, `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
 
 ### 13.6 Wire
@@ -2850,7 +2860,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | `--accept-shared` takes asset UUIDs (`accept_shared_takes_asset_uuids`); the refusal sentences (a secret left, not a string, not a secret of an MCP asset, not a 32-byte seed, an `--accept-shared` UUID naming no MCP asset) and the closing JSON line (`migration_literals_are_frozen`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
 | What an open, a discovery and an auditor read when the vault refuses, errs or does not answer: `vault_refused_seal`, `vault_error`, `vault_unavailable`, the seal sentence, "the vault is unavailable, try again", every pipe detail, the 10 s deadline, the open and discovery prefixes (`the_vault_refusal_sentences_are_frozen`); the whole `mcp_secret_refused` line of a refused seal (`the_vault_refused_seal_worm_line_is_frozen`) and the whole `mcp_secret_unopened` line, an `AccessDenied` (`the_vault_unopened_worm_lines_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The end of a visit by its own user: reason, label and refusal (`the_end_of_a_visit_by_its_own_user_is_frozen`) | `vauban-web/tests/web/mcp_contestation_wire_test.rs` |
-| `McpDiscoverIdentity` and its index; the corrections `audit_not_confirmed` and `server_changed` | `shared/tests/mcp_wire_frozen_test.rs`, `vauban-web/src/services/mcp_recheck.rs`, `vauban-web/src/services/mcp_tool_drift.rs` |
+| `McpDiscoverIdentity` and its index; the corrections `audit_not_confirmed` and `server_changed`; the announced creation of a rule and its correction (`wire_a_requested_rule_and_its_correction_are_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `vauban-web/src/services/mcp_recheck.rs`, `vauban-web/src/services/mcp_tool_drift.rs`, `vauban-web/src/services/mcp_rule_audit.rs` |
 
 ### 13.7 Smoke
 
@@ -3105,6 +3115,7 @@ Every down migration of this release loses something or refuses:
 | `McpHitlDecided` | `mcp_hitl_decision_requested`, `mcp_hitl_decision_requested_not_applied` | A supervisor's HITL decision sent from the page, or one audited but never delivered to the proxy (§6.1) |
 | `McpHitlDecided` | `mcp_hitl_decided_not_applied` | The proxy recorded a decision that the end of its visit overtook (§3.4) |
 | `McpSessionResumed` | `mcp_session_resume_not_applied` | A resume was recorded but the visit had ended meanwhile (§3.4) |
+| `AccessRuleCreated`, `AccessRuleUpdated` | `"applied": false` | An MCP rule change was audited but not made (§11) |
 | `AccessDenied` | `mcp_mandate_drift_refused` | A drift notice for an unknown visit or another user was refused (§6.7) |
 | `McpToolDefinitionDrift` | `mcp_tool_drift_refused` | A tool drift report for a visit not on the asset was refused (§5.4) |
 

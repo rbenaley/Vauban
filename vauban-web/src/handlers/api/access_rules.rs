@@ -19,6 +19,7 @@ use crate::middleware::auth::AuthUser;
 use crate::models::access_rule::{
     AccessRuleResponse, CreateAccessRuleRequest, UpdateAccessRuleRequest,
 };
+use crate::services::mcp_rule_audit::RuleChange;
 
 fn sanitize(s: &str) -> String {
     ammonia::Builder::new()
@@ -92,6 +93,32 @@ fn audit_rule(
         state,
         crate::ipc::AuditEvent::new(event, details).user(user.uuid.clone()),
     );
+}
+
+/// Announce the change of an MCP rule; `None`: a rule of other protocols.
+async fn announce(state: &AppState, change: Option<&RuleChange>) -> AppResult<()> {
+    let Some(change) = change else {
+        return Ok(());
+    };
+    change
+        .announce(state)
+        .await
+        .map_err(|sentence| AppError::Unavailable {
+            sentence,
+            cause: "audit did not confirm an MCP access rule".into(),
+        })
+}
+
+/// `written`, its announced change corrected when it failed.
+async fn corrected<T>(
+    state: &AppState,
+    change: Option<&RuleChange>,
+    written: AppResult<T>,
+) -> AppResult<T> {
+    if let (Err(_), Some(change)) = (&written, change) {
+        change.not_written(state).await;
+    }
+    written
 }
 
 /// List all access rules with enriched group names.
@@ -185,9 +212,13 @@ pub async fn create_access_rule(
         mcp_drift_iam: "suspend_group".to_string(),
     };
 
-    let info = state
+    let change = mcp.then(|| RuleChange::creation(&data, &user.uuid));
+    announce(&state, change.as_ref()).await?;
+    let created = state
         .access_client
         .create_access_rule(data.clone(), Some(user.uuid.clone()))
+        .await;
+    let info = corrected(&state, change.as_ref(), created)
         .await
         .map_err(|e| {
             if let AppError::Ipc(ref msg) = e
@@ -250,7 +281,7 @@ pub async fn update_access_rule(
         .get_access_rule(&rule_uuid_str)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
-    let before = crate::services::mcp_attribute_diff::rule_data(&info);
+    let held = info.clone();
     let was_mcp = info.allowed_protocols.iter().any(|p| p == "mcp");
     let user_group_id = info.user_group_id;
     let asset_group_id = info.asset_group_id;
@@ -295,22 +326,30 @@ pub async fn update_access_rule(
         mcp_drift_iam: info.mcp_drift_iam,
     };
 
-    let updated = state
+    let is_mcp = was_mcp || data.allowed_protocols.iter().any(|p| p == "mcp");
+    let change = is_mcp.then(|| RuleChange::edit(&held, &data, &user.uuid));
+    announce(&state, change.as_ref()).await?;
+    let written = state
         .access_client
         .update_access_rule(&rule_uuid_str, data.clone(), Some(user.uuid.clone()))
+        .await;
+    let updated = corrected(&state, change.as_ref(), written)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
-    let changes = crate::services::mcp_attribute_diff::mcp_rule_changes(&before, &data);
-    audit_rule(
-        &state,
-        &user,
-        shared::messages::AuditEventType::AccessRuleUpdated,
-        crate::services::mcp_attribute_diff::access_rule_updated_details(
-            &rule_uuid_str,
-            &data.name,
-            &changes,
-        ),
-    );
+    if change.is_none() {
+        let before = crate::services::mcp_attribute_diff::rule_data(&held);
+        let changes = crate::services::mcp_attribute_diff::mcp_rule_changes(&before, &data);
+        audit_rule(
+            &state,
+            &user,
+            shared::messages::AuditEventType::AccessRuleUpdated,
+            crate::services::mcp_attribute_diff::access_rule_updated_details(
+                &rule_uuid_str,
+                &data.name,
+                &changes,
+            ),
+        );
+    }
     if was_mcp || updated.allowed_protocols.iter().any(|p| p == "mcp") {
         crate::services::rule_revoke::revoke_sessions_for_rule_change(
             &state,
