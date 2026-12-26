@@ -525,7 +525,14 @@ async fn attack_a_cut_visit_opens_no_request() {
     let out = call.await.unwrap();
     assert_eq!(out["error"]["code"], rpc_codes::SESSION_TERMINATED, "{out}");
     assert!(live(&e, |s| s.hitl_pendings.is_empty()));
-    assert!(told(&mut e).is_empty());
+    // Only the digests of its recording may still come.
+    let after = told(&mut e);
+    assert!(
+        after
+            .iter()
+            .all(|m| matches!(m, Message::McpRecordingSealed { .. })),
+        "{after:?}"
+    );
 }
 
 /// The visit ends at any moment around the opening of its request: web is
