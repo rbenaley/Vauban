@@ -723,7 +723,7 @@ mod tests {
             assert!(exits.len() > 1, "{name} has lost-write exits");
             for (i, before) in exits[..exits.len() - 1].iter().enumerate() {
                 assert!(
-                    before.contains("not_applied(&state"),
+                    before.contains(" not_applied("),
                     "{name}: exit {i} after the audit leaves the audited line uncorrected"
                 );
             }

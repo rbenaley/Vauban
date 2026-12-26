@@ -1160,9 +1160,9 @@ mod tests {
             assert!(gate < insert, "{name}: the approval comes first");
             // `open_on_proxy` ends the row of an open that fails, for both.
             assert!(!src.contains("forget_failed_open("), "{name}");
-            let released = src.find("drop(conn);");
+            let (insert, open) = (insert.unwrap(), src.find("open_on_proxy(\n").unwrap());
             assert!(
-                insert < released && released < src.find("open_on_proxy(\n"),
+                insert < open && src[insert..open].contains("drop(conn);"),
                 "{name}: no connection is held while the proxy opens the visit"
             );
             assert!(!src.contains("diesel::delete("), "{name}");

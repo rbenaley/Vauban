@@ -440,7 +440,7 @@ fn parse_contract_steps(plan_contract_json: &str) -> Vec<McpHitlContractStep> {
             let notice =
                 shared::mcp_args_view::mask_notice(&args).map_or(String::new(), |n| n + " ");
             let arguments_redacted =
-                notice + &shared::mcp_args_view::visible(&redacted.to_string());
+                notice + shared::mcp_args_view::visible(&redacted.to_string()).as_str();
             let step_id = s.get("step_id")?.as_str()?.to_string();
             Some(McpHitlContractStep {
                 order: step_order(&v, s, &step_id),

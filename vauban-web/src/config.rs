@@ -2380,9 +2380,17 @@ mod tests {
     /// and the switch no longer does anything: there is nothing to turn off.
     #[test]
     fn an_old_mcp_recording_switch_is_read_and_ignored() {
-        let read = |text: &str| toml::from_str::<RecordingConfig>(text).map(|c| c.ssh);
-        assert_eq!(read("mcp = false"), Ok(true));
-        assert_eq!(read("mcp = false\nssh = false"), Ok(false));
+        let ssh_of = |text: &str| {
+            config::Config::builder()
+                .add_source(config::File::from_str(text, config::FileFormat::Toml))
+                .build()
+                .expect("recording snippet")
+                .try_deserialize::<RecordingConfig>()
+                .expect("an old recording section loads")
+                .ssh
+        };
+        assert!(ssh_of("mcp = false"));
+        assert!(!ssh_of("mcp = false\nssh = false"));
     }
 
     #[test]
