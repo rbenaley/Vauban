@@ -73,6 +73,25 @@ pub async fn terminate_live_session(
     reason: &str,
     decided_by: Option<i32>,
 ) -> AppResult<ProxySession> {
+    if session.session_type != SessionType::Mcp {
+        return terminate_here(state, session, reason, decided_by).await;
+    }
+    // An MCP visit whose row ended must be closed in the proxy too, even
+    // when nobody waits for the answer any more.
+    let (state, session, reason) = (state.clone(), session.clone(), reason.to_string());
+    crate::services::mcp_recheck::whole_cut(async move {
+        terminate_here(&state, &session, &reason, decided_by).await
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?
+}
+
+async fn terminate_here(
+    state: &AppState,
+    session: &ProxySession,
+    reason: &str,
+    decided_by: Option<i32>,
+) -> AppResult<ProxySession> {
     use crate::schema::proxy_sessions;
 
     let mut conn = state
@@ -86,7 +105,8 @@ pub async fn terminate_live_session(
         SessionType::Ssh => state.config.recording.ssh_recording_enabled(),
         SessionType::Rdp => state.config.recording.rdp_recording_enabled(),
         SessionType::IacsTunnel => state.config.recording.iacs_recording_enabled(),
-        SessionType::Mcp => state.config.recording.mcp_recording_enabled(),
+        // Always: no setting turns an MCP recording off.
+        SessionType::Mcp => true,
         // The SFTP journal is written by the SSH proxy and sealed over
         // the SSH recording channel.
         SessionType::Sftp => state.config.recording.ssh_recording_enabled(),
@@ -103,11 +123,11 @@ pub async fn terminate_live_session(
             .ne(SessionType::Mcp)
             .or(proxy_sessions::status.ne("terminated"))
     };
-    // The flip and, for an MCP visit, its decision are one transaction:
-    // a second cut of the same visit waits on the row until the first
-    // one's decision is written, so the cut that ended the visit is the
+    // The flip and, for an MCP visit, what its decision will say are one
+    // transaction: a second cut of the same visit waits on the row until
+    // the first one's is written, so the cut that ended the visit is the
     // decision on record (its reason, author and groups).
-    let (updated_session, minted) = {
+    let (updated_session, mcp_cut) = {
         use diesel_async::AsyncConnection;
         let reason = reason.to_string();
         conn.transaction::<_, diesel::result::Error, _>(|c| {
@@ -160,16 +180,13 @@ pub async fn terminate_live_session(
                             .filter(proxy_sessions::id.eq(session.id))
                             .first::<ProxySession>(c)
                             .await?;
-                        return Ok((row, None));
+                        return Ok((row, false));
                     }
                     other => other?,
                 };
-                let minted = if updated.session_type == SessionType::Mcp {
-                    record_mcp_decision(c, &updated, &reason, decided_by, now).await
-                } else {
-                    None
-                };
-                Ok((updated, minted))
+                let cut = updated.session_type == SessionType::Mcp
+                    && record_mcp_cut(c, &updated, &reason, decided_by).await?;
+                Ok((updated, cut))
             })
         })
         .await
@@ -178,6 +195,9 @@ pub async fn terminate_live_session(
         diesel::result::Error::NotFound => AppError::NotFound("Session not found".to_string()),
         _ => AppError::Database(e),
     })?;
+    // Given back before the proxy is told and the cut decided: deciding takes
+    // a connection of its own.
+    drop(conn);
 
     // PRIMARY hydration path (issue #29 v1.4): schedule integrity
     // bundle population after the configurable grace period so
@@ -290,15 +310,10 @@ pub async fn terminate_live_session(
                     "mcp: terminate IPC dispatch failed"
                 );
             }
-            if let Some((decision_id, shown)) = &minted {
-                crate::services::access_decision::emit_mcp_access_decision(
-                    state,
-                    decision_id,
-                    &session_uuid_str,
-                    shown,
-                    "terminate_live_session",
-                )
-                .await;
+            // The visit is closed: its decision comes now, or once the batch
+            // it is in has closed the others.
+            if mcp_cut {
+                crate::services::mcp_recheck::decide_or_defer(state, &session_uuid_str).await;
             }
         }
     }
@@ -306,28 +321,23 @@ pub async fn terminate_live_session(
     Ok(updated_session)
 }
 
-/// Write the decision of an MCP visit's cut, inside the cut's transaction
-/// (as a savepoint: a decision that cannot be written leaves the visit cut,
-/// without a decision and without its WORM line, as before). The first decision of a visit wins: a
-/// later cut (a stale list, a second click) never overwrites its id or
-/// author. Returns the minted `(decision_id, shown reason)` when this cut
-/// is the decision.
-async fn record_mcp_decision(
+/// Write what an MCP visit's cut decides (reason, author, groups), inside
+/// the cut's transaction. The decision itself is announced to the audit and
+/// numbered afterwards ([`crate::services::mcp_recheck::decide_undecided_cuts`]):
+/// until the audit confirms it, the visit is cut and undecided. The first
+/// decision of a visit wins: a later cut (a stale list, a second click)
+/// never overwrites it. `true` when this cut is the one to decide.
+async fn record_mcp_cut(
     conn: &mut crate::db::DbConnection,
     updated: &ProxySession,
     reason: &str,
     decided_by: Option<i32>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<(String, String)> {
+) -> QueryResult<bool> {
     use crate::schema::proxy_sessions;
-    use diesel_async::AsyncConnection;
     // The sentence, when this cut is an access-rule change; otherwise
     // the machine code. The IPC still carries the wire form so proxy-mcp
     // can split the code from the sentence.
-    let shown = shared::access_rule_revoke::client_message(reason)
-        .unwrap_or(reason)
-        .to_string();
-    let decision_id = crate::services::access_decision::mint_decision_id();
+    let shown = shared::access_rule_revoke::client_message(reason).unwrap_or(reason);
     // The removed groups stay on the visit only when this cut is that
     // removal's own; any other cut gives no group back.
     let (source_group_id, source_group_ids) =
@@ -337,34 +347,23 @@ async fn record_mcp_decision(
             updated.decision_source_group_ids.as_ref(),
             updated.decision_source_group_id,
         );
-    let uuid = updated.uuid;
-    let (id, text) = (decision_id.clone(), shown.clone());
-    let minted = conn
-        .transaction::<_, diesel::result::Error, _>(|c| {
-            Box::pin(async move {
-                diesel::update(
-                    proxy_sessions::table
-                        .filter(proxy_sessions::uuid.eq(uuid))
-                        .filter(proxy_sessions::decision_id.is_null()),
-                )
-                .set((
-                    proxy_sessions::decision_id.eq(&id),
-                    proxy_sessions::termination_reason.eq(&text),
-                    proxy_sessions::decision_actor
-                        .eq(crate::services::access_decision::ACTOR_TERMINATE_LIVE),
-                    // Who cut it; the administrator whose group removal took
-                    // its source away stays in `decision_removal_by_id`.
-                    proxy_sessions::decision_by_id.eq(decided_by),
-                    proxy_sessions::decision_source_group_id.eq(source_group_id),
-                    proxy_sessions::decision_source_group_ids.eq(&source_group_ids),
-                    proxy_sessions::decision_at.eq(now),
-                ))
-                .execute(c)
-                .await
-            })
-        })
-        .await;
-    matches!(minted, Ok(1)).then_some((decision_id, shown))
+    diesel::update(
+        proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(updated.uuid))
+            .filter(proxy_sessions::decision_id.is_null()),
+    )
+    .set((
+        proxy_sessions::termination_reason.eq(shown),
+        proxy_sessions::decision_actor.eq(crate::services::access_decision::ACTOR_TERMINATE_LIVE),
+        // Who cut it; the administrator whose group removal took
+        // its source away stays in `decision_removal_by_id`.
+        proxy_sessions::decision_by_id.eq(decided_by),
+        proxy_sessions::decision_source_group_id.eq(source_group_id),
+        proxy_sessions::decision_source_group_ids.eq(&source_group_ids),
+    ))
+    .execute(conn)
+    .await
+    .map(|n| n == 1)
 }
 
 /// Terminate every open session (live or suspended, any protocol) on one
@@ -394,19 +393,23 @@ pub async fn terminate_open_sessions_on_asset(
         .map_err(AppError::Database)?;
     drop(conn);
 
-    let mut ended = 0usize;
-    for session in &open {
-        match terminate_live_session(state, session, reason, decided_by).await {
-            Ok(_) => ended += 1,
-            Err(e) => tracing::warn!(
-                session_uuid = %session.uuid,
-                asset_id,
-                reason,
-                error = %e,
-                "failed to terminate an open session on the asset"
-            ),
+    let ended = crate::services::mcp_recheck::cut_then_decide(state, async {
+        let mut ended = 0usize;
+        for session in &open {
+            match terminate_live_session(state, session, reason, decided_by).await {
+                Ok(_) => ended += 1,
+                Err(e) => tracing::warn!(
+                    session_uuid = %session.uuid,
+                    asset_id,
+                    reason,
+                    error = %e,
+                    "failed to terminate an open session on the asset"
+                ),
+            }
         }
-    }
+        ended
+    })
+    .await;
     if ended > 0 {
         broadcast_session_list_updates(state).await;
     }
@@ -427,7 +430,7 @@ pub async fn end_visits_on_reconfigured_asset(
         tracing::error!(
             asset_id,
             error = %e,
-            "asset reconfigured: could not end open visits; the recheck will retry"
+            "asset reconfigured: could not end open visits; the MCP recheck ends them (their server is noted on them)"
         );
     }
 }

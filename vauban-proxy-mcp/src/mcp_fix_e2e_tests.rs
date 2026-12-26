@@ -408,7 +408,7 @@ pub(crate) fn token_key() -> &'static shared::session_token::TokenIssuerKey {
 
 /// A state with no session and no re-broker, as a leaf that only runs
 /// a discovery.
-fn discover_state() -> GatewayState {
+pub(crate) fn discover_state() -> GatewayState {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("mcp-discover-{}-{n}", std::process::id()));
@@ -462,6 +462,21 @@ async fn discover_on(
     up: &FakeUpstream,
     pin: Option<String>,
 ) -> Message {
+    discover_as(state, pending, up, pin, None).await
+}
+
+/// The asset of every test discovery.
+pub(crate) const DISCOVER_ASSET: &str = "3c0d9b1e-52a7-4f6b-9a41-6e8b7d2f1c05";
+
+/// The same, in the name of the administrator `who` when given: web sends
+/// the identity first, then the discovery.
+pub(crate) async fn discover_as(
+    state: &GatewayState,
+    pending: PendingConnections,
+    up: &FakeUpstream,
+    pin: Option<String>,
+    who: Option<crate::discover_list::DiscoverIdentity>,
+) -> Message {
     use shared::session_token::{SessionToken, SessionTokenParams};
     use std::os::fd::OwnedFd;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -476,7 +491,7 @@ async fn discover_on(
         SessionTokenParams {
             session_id: sid.clone(),
             user_uuid: "user-d".into(),
-            asset_uuid: "asset-d".into(),
+            asset_uuid: DISCOVER_ASSET.into(),
             protocol: "mcp".into(),
             host: "localhost".into(),
             port,
@@ -488,14 +503,18 @@ async fn discover_on(
     .unwrap();
     let fd = OwnedFd::from(up.tcp().await.into_std().unwrap());
     pending.lock().await.insert(sid.clone(), fd.into());
+    let vault = who.is_some().then(|| vault_answering(TEST_IDENTITY_SEED));
+    if let Some(who) = who {
+        state.keep_discover_identity(sid.clone(), who, unix_now());
+    }
     handle_mcp_discover(
         state,
         Some(pending),
-        None,
+        vault,
         Message::McpDiscover {
             request_id: 1,
             session_id: sid,
-            asset_id: "asset-d".into(),
+            asset_id: DISCOVER_ASSET.into(),
             user_id: "user-d".into(),
             upstream_host: "localhost".into(),
             upstream_port: port,
@@ -1233,8 +1252,8 @@ async fn e2e_open_freezes_forwarded_identity() {
 /// signed identity when its asset forwards identity. Visit traffic goes
 /// through `post_json_on_brokered_fd` only, which passes the visit's
 /// identity to `post_guarded`; the one request builder adds
-/// `X-Vauban-Identity` whenever the identity has a signer. The bare
-/// `.post(` (no identity) serves the administrator's Discover only.
+/// `X-Vauban-Identity` whenever the identity has a signer. A post
+/// outside a visit serves the administrator's Discover only.
 #[test]
 fn every_visit_request_carries_the_signed_identity() {
     let cut = |src: &'static str, marker: &str| src.split(marker).next().unwrap_or(src);
@@ -1264,14 +1283,18 @@ fn every_visit_request_carries_the_signed_identity() {
         0
     );
     // A bare post (no identity) only in Discover, which serves no visit.
-    let discover = body(main, "async fn handle_mcp_discover(");
+    let discover = body(main, "async fn discover_catalogue(");
     let discover_post = body(main, "async fn discover_post(");
     assert_eq!(
         main.matches("stream.post(").count(),
         discover.matches("stream.post(").count() + discover_post.matches("stream.post(").count()
     );
     assert_eq!(cmp.matches(".post(").count(), 0);
-    assert_eq!(main.matches(".post_as(").count(), 0);
+    // With the administrator's identity, likewise.
+    assert_eq!(
+        main.matches(".post_as(").count(),
+        discover_post.matches(".post_as(").count()
+    );
     // One request builder, which signs whenever it can.
     assert_eq!(http.matches("Request::new(").count(), 1);
     let build = body(http, "    fn request(");

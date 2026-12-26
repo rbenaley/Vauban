@@ -23,8 +23,8 @@ use crate::models::asset::Asset;
 use crate::models::session::{NewProxySession, SessionType};
 use crate::services::access_request::{APPROVAL_REQUIRED_MESSAGE, ApprovalGate};
 use crate::services::mcp_session::{
-    MCP_PROTOCOL_VERSIONS, approval, clamp_ttl_capped, effective_tools_from_access,
-    forget_failed_open, granted_by, insert_opening_visit, open_on_proxy, under_approval,
+    MCP_PROTOCOL_VERSIONS, approval, clamp_ttl_capped, effective_tools_from_access, granted_by,
+    insert_opening_visit, open_on_proxy, rule_cap_beside_grant, under_approval, visit_metadata,
 };
 
 const JUSTIFICATION_MIN: usize = 10;
@@ -138,9 +138,12 @@ pub async fn open_mcp_session(
         return Err(AppError::Authorization(APPROVAL_REQUIRED_MESSAGE.into()));
     }
     let granted_by = granted_by(&gate);
+    let rule_cap = rule_cap_beside_grant(&gate, access_result.max_session_duration);
     let (duration_cap, justification) =
         under_approval(gate, access_result.max_session_duration, justification);
 
+    // No connection is held while vauban-access answers.
+    drop(conn);
     if effective_tools_from_access(&state, &user.uuid, &asset)
         .await?
         .is_empty()
@@ -150,6 +153,12 @@ pub async fn open_mcp_session(
             asset.name
         )));
     }
+
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
 
     // VAU-012: same caps as SSH, RDP, and IACS. After access is granted,
     // before the proxy_sessions INSERT, so a denial allocates no row.
@@ -176,7 +185,7 @@ pub async fn open_mcp_session(
     let connected_at = Utc::now();
     let trusted = state.config.security.parsed_trusted_proxies();
     let client_ip = crate::middleware::extract_client_ip(&headers, client_addr.addr(), &trusted);
-    let metadata = hop1_metadata(&api_key_id);
+    let metadata = visit_metadata(&asset, Some(&api_key_id), rule_cap);
 
     let new_session = NewProxySession {
         uuid: session_uuid,
@@ -203,7 +212,7 @@ pub async fn open_mcp_session(
     // Given back before the proxy opens the visit (see `open_on_proxy`).
     drop(conn);
 
-    let bearer = match open_on_proxy(
+    let opened = match open_on_proxy(
         &state,
         &user.uuid,
         Some(&api_key_id),
@@ -215,9 +224,8 @@ pub async fn open_mcp_session(
     )
     .await
     {
-        Ok(b) => b,
+        Ok(opened) => opened,
         Err(e) => {
-            forget_failed_open(&state, session_uuid).await;
             return Err(e);
         }
     };
@@ -233,8 +241,10 @@ pub async fn open_mcp_session(
         Json(OpenMcpSessionResponse {
             session_id: session_uuid.to_string(),
             url,
-            bearer,
-            expires_at: expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            bearer: opened.bearer,
+            expires_at: opened
+                .expires_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             mcp_protocol_versions: MCP_PROTOCOL_VERSIONS.to_vec(),
             transport,
             tunnel_spki,
@@ -243,25 +253,14 @@ pub async fn open_mcp_session(
         .into_response())
 }
 
-/// `proxy_sessions.metadata` for a hop-1 visit. `api_key_id` is read back by
-/// `mcp_drift` (`revoke_opener_key`).
-fn hop1_metadata(api_key_id: &str) -> serde_json::Value {
-    serde_json::json!({
-        "mcp_protocol_versions": MCP_PROTOCOL_VERSIONS,
-        "api_key_id": api_key_id,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn hop1_metadata_carries_opener_key() {
-        let key = Uuid::new_v4().to_string();
-        let meta = hop1_metadata(&key);
-        assert_eq!(meta["api_key_id"].as_str(), Some(key.as_str()));
-        assert!(meta["mcp_protocol_versions"].is_array());
+    fn hop1_notes_the_key_that_opened_the_visit() {
+        let src = include_str!("mcp_sessions.rs");
+        assert!(src.contains("visit_metadata(&asset, Some(&api_key_id), rule_cap)"));
     }
 
     #[test]
@@ -271,7 +270,7 @@ mod tests {
             .find("pub async fn open_mcp_session")
             .expect("open_mcp_session");
         let body = &src[start..];
-        let end = body.find("\nfn hop1_metadata").expect("hop1_metadata");
+        let end = body.find("\n#[cfg(test)]").expect("tests");
         assert!(body[..end].contains("Some(&api_key_id)"));
         assert!(!body[..end].contains(concat!("Some(", "\"vbn\")")));
     }

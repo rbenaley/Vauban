@@ -804,6 +804,8 @@ pub async fn add_group_member_web(
         .await
         .optional()
         .unwrap_or(None);
+    // What follows takes connections of its own.
+    drop(conn);
 
     let user_id = match user_id {
         Some(id) => id,
@@ -946,6 +948,8 @@ pub async fn remove_group_member_web(
         .await
         .optional()
         .unwrap_or(None);
+    // What follows takes connections of its own.
+    drop(conn);
 
     let user_id = match user_id {
         Some(id) => id,

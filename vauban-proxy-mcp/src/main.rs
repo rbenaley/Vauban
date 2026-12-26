@@ -23,6 +23,8 @@ mod mcp_client_tests;
 #[cfg(test)]
 mod mcp_control_tests;
 #[cfg(test)]
+mod mcp_discover_e2e_tests;
+#[cfg(test)]
 mod mcp_fix_e2e_tests;
 #[cfg(test)]
 mod mcp_gap_tests;
@@ -56,6 +58,7 @@ mod asset_holds;
 mod async_ipc;
 mod audit;
 mod data_pipe;
+mod discover_list;
 mod drift_report;
 mod fd_passing;
 mod hitl_requests;
@@ -377,6 +380,8 @@ struct GatewayState {
     compare_gate: Arc<tokio::sync::Semaphore>,
     /// How long one comparison may read (tests shorten it).
     compare_deadline: Duration,
+    /// How long a discovery may take (`discover_list::DISCOVER_DEADLINE`).
+    discover_deadline: Duration,
     /// Requests of each visit in flight ([`relay_busy::MAX_INFLIGHT_PER_VISIT`]).
     visit_slots: Arc<relay_busy::VisitSlots>,
 }
@@ -407,6 +412,8 @@ struct GatewayInner {
     /// `McpSessionSigningKey` blobs (vault ciphertext) waiting for their
     /// open, by visit, with when they arrived.
     signing_keys: HashMap<String, (Vec<u8>, f64)>,
+    /// `McpDiscoverIdentity` waiting for their discovery.
+    discover_identities: discover_list::WaitingIdentities,
     /// Visits with a message of web being applied (an open, an update, a
     /// HITL decision...), with web's later messages for them in arrival
     /// order, applied once it is done.
@@ -444,6 +451,7 @@ impl GatewayState {
                 server_compare::COMPARE_CONCURRENCY,
             )),
             compare_deadline: server_compare::COMPARE_DEADLINE,
+            discover_deadline: discover_list::DISCOVER_DEADLINE,
             visit_slots: Arc::default(),
         }
     }
@@ -4400,6 +4408,9 @@ const CREDENTIAL_NOT_OPENED: &str = "Credential decrypt failed";
 /// The same, on an admin's discovery.
 const DISCOVER_CREDENTIAL_NOT_OPENED: &str = "credential decrypt";
 
+/// The asset forwards identity and the discovery cannot be signed.
+const DISCOVER_NOT_SIGNED: &str = "discovery cannot be signed";
+
 /// Handle `McpSessionOpen` (contract §2, IPC `Web -> ProxyMcp`).
 ///
 /// Fail-closed gates (04 §4 / M3–M5), in order:
@@ -5422,6 +5433,8 @@ struct DiscoverTarget<'a> {
     port: u16,
     session_token: &'a [u8],
     tls_spki_pin: Option<&'a str>,
+    /// Who asks, when the asset forwards identity.
+    identity: Option<upstream_http::ForwardedIdentity>,
 }
 
 /// One POST of a discovery.
@@ -5447,7 +5460,8 @@ async fn discover_post(
     body: &Value,
     timeout: Duration,
 ) -> Result<(u16, Value), UpstreamError> {
-    let dead = match stream.post(bearer, body, timeout).await {
+    let who = target.identity.as_ref();
+    let dead = match stream.post_as(bearer, who, body, timeout).await {
         Err(e) if e.is_dead() => e,
         other => return other,
     };
@@ -5475,7 +5489,7 @@ async fn discover_post(
         .map_err(UpstreamError::Unavailable)?
         .with_session_id(stream.session_id());
     *stream = fresh;
-    stream.post(bearer, body, timeout).await
+    stream.post_as(bearer, who, body, timeout).await
 }
 
 /// Admin discover (Phase 2.1): check the bearer is sealed for the asset,
@@ -5487,6 +5501,37 @@ async fn discover_post(
 /// read and that connection is then unusable; each of the three posts
 /// re-brokers once when it finds the connection dead (`discover_post`).
 async fn handle_mcp_discover(
+    state: &GatewayState,
+    pending: Option<PendingConnections>,
+    vault: Option<Arc<VaultDecryptClient>>,
+    msg: Message,
+) -> Option<Message> {
+    let Message::McpDiscover {
+        request_id,
+        ref session_id,
+        ..
+    } = msg
+    else {
+        return None;
+    };
+    let session_id = session_id.clone();
+    let work = discover_catalogue(state, pending, vault, msg);
+    match tokio::time::timeout(state.discover_deadline, work).await {
+        Ok(reply) => reply,
+        Err(_elapsed) => {
+            warn!(session_id = %session_id, "McpDiscover given up: the server did not answer in time");
+            Some(Message::McpDiscovered {
+                request_id,
+                session_id,
+                success: false,
+                tools_json: None,
+                error: Some(shared::mcp_policy::DISCOVER_TOO_SLOW.to_string()),
+            })
+        }
+    }
+}
+
+async fn discover_catalogue(
     state: &GatewayState,
     pending: Option<PendingConnections>,
     vault: Option<Arc<VaultDecryptClient>>,
@@ -5530,7 +5575,9 @@ async fn handle_mcp_discover(
     // touched or the vault asked, as on an open: an SSH password or
     // another asset's secret goes nowhere. Audited; a refusal the audit
     // cannot record still refuses.
-    if let Err(refused) = vault::check_open_secrets(&credential_blob, None, &asset_id) {
+    let who = state.take_discover_identity(&session_id);
+    let identity_key = who.as_ref().map(|w| w.key_blob.as_slice());
+    if let Err(refused) = vault::check_open_secrets(&credential_blob, identity_key, &asset_id) {
         warn!(
             session_id = %session_id,
             reason = refused.reason,
@@ -5538,7 +5585,11 @@ async fn handle_mcp_discover(
         );
         let ids = (session_id.as_str(), user_id.as_str(), asset_id.as_str());
         audit_secret_refused(audit, ids, &refused, true).await;
-        return fail(identity_refusal(CREDENTIAL_REFUSED, &refused));
+        let why = match refused.secret {
+            vault::SecretKind::Bearer => CREDENTIAL_REFUSED,
+            vault::SecretKind::IdentityKey => DISCOVER_NOT_SIGNED,
+        };
+        return fail(identity_refusal(why, &refused));
     }
 
     // The vault checks the seal before the upstream is touched: a forged
@@ -5555,6 +5606,26 @@ async fn handle_mcp_discover(
                 &e,
             ));
         }
+    };
+    // The server must know who asks, as in a visit: it may list its tools
+    // per caller. A discovery that cannot be signed is not made.
+    let identity = match who {
+        Some(who) => {
+            let seed =
+                vault::materialise_identity_seed(vault.as_ref(), who.key_blob.clone(), &asset_id)
+                    .await;
+            let signed = seed.and_then(|seed| {
+                discover_list::sign(&who, &seed, &user_id, &session_id, &asset_id)
+            });
+            match signed {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    report_secret_error(audit, ids, &e, true).await;
+                    return fail(identity_refusal(DISCOVER_NOT_SIGNED, &e));
+                }
+            }
+        }
+        None => None,
     };
 
     let Some(pending_map) = pending else {
@@ -5590,6 +5661,7 @@ async fn handle_mcp_discover(
         port: upstream_port,
         session_token: &session_token,
         tls_spki_pin: upstream_tls_spki_pin.as_deref(),
+        identity,
     };
 
     let bearer = bearer_secret.as_deref().map(|b| b.as_str());
@@ -5607,6 +5679,9 @@ async fn handle_mcp_discover(
     let timeout = upstream_http::DEFAULT_TIMEOUT;
     let (instructions, card) =
         match discover_post(state, &target, &mut stream, bearer, &init_body, timeout).await {
+            Ok((_, init)) if discover_list::unknown_version(&init) => {
+                return fail(shared::mcp_policy::DISCOVER_UNKNOWN_VERSION.into());
+            }
             Ok((_, init)) => {
                 let result = init.get("result").cloned().unwrap_or(Value::Null);
                 (
@@ -5629,27 +5704,19 @@ async fn handle_mcp_discover(
     });
     let _ = discover_post(state, &target, &mut stream, bearer, &initialized, timeout).await;
 
-    let list_body = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/list",
-        "params": {}
-    });
-    let (_status, listed) =
-        match discover_post(state, &target, &mut stream, bearer, &list_body, timeout).await {
-            Ok(v) => v,
-            Err(e) => return fail(format!("tools/list: {e}")),
-        };
-
-    if listed.get("error").is_some() {
-        let msg = listed
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("upstream_error");
-        return fail(format!("MCP upstream error: {msg}"));
-    }
-
-    let mut listed = listed;
+    let whole = async {
+        let stream = tokio::sync::Mutex::new(&mut stream);
+        let (stream, target) = (&stream, &target);
+        discover_list::read_whole_list(|body| async move {
+            let mut stream = stream.lock().await;
+            discover_post(state, target, &mut stream, bearer, &body, timeout).await
+        })
+        .await
+    };
+    let mut listed = match whole.await {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
     if let Value::Object(map) = &mut listed {
         if let Some(text) = instructions {
             map.insert(
@@ -5781,6 +5848,17 @@ async fn on_web_message(ctx: &WebIpc, msg: Message) {
         }
         msg @ Message::McpSessionCards { .. } => {
             state.keep_constraint_part(msg, unix_now());
+        }
+        Message::McpDiscoverIdentity {
+            session_id,
+            user_name,
+            key_blob,
+        } => {
+            let who = discover_list::DiscoverIdentity {
+                user_name,
+                key_blob,
+            };
+            state.keep_discover_identity(session_id, who, unix_now());
         }
         Message::McpSessionSigningKey {
             session_id,
@@ -6833,7 +6911,7 @@ mod gwt_tests {
             "one re-broker per post"
         );
         assert!(!post.contains("loop") && !post.contains("while "));
-        let discover = body_of("async fn handle_mcp_discover(");
+        let discover = body_of("async fn discover_catalogue(");
         assert_eq!(discover.matches("discover_post(").count(), 3);
         assert!(
             !discover.contains("stream.post("),
@@ -6860,7 +6938,7 @@ mod gwt_tests {
         };
         for sig in [
             "async fn open_with_parts(",
-            "async fn handle_mcp_discover(",
+            "async fn discover_catalogue(",
             "async fn replace_brokered_upstream(",
         ] {
             assert!(

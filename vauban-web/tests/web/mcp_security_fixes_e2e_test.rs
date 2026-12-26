@@ -472,10 +472,10 @@ async fn drift_for_unknown_or_non_mcp_asset_is_acked_and_changes_nothing() {
 
 #[tokio::test]
 #[serial]
-async fn drift_mail_skips_lone_owner_dedups_and_reports_errors() {
+async fn drift_mail_reaches_a_lone_owner_dedups_and_reports_errors() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
-    // The owner is the only approver: nobody left to mail after SoD.
+    // The owner is the only approver: told all the same, or nobody would be.
     let owner =
         create_admin_user(&mut conn, &app.auth_service, &unique_name("test_dmail_own")).await;
     let asset = seed_asset(&mut conn, owner.user.id).await;
@@ -511,7 +511,7 @@ async fn drift_mail_skips_lone_owner_dedups_and_reports_errors() {
         .execute(&mut conn)
         .await
         .unwrap();
-    assert!(outbox_for(&mut conn, &asset.name).await.is_empty());
+    assert_eq!(outbox_for(&mut conn, &asset.name).await.len(), 1);
 
     let other =
         create_admin_user(&mut conn, &app.auth_service, &unique_name("test_dmail_oth")).await;

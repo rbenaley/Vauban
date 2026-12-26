@@ -40,6 +40,15 @@ fn changes_in_source() -> Vec<String> {
         let close = rest[open + 1..].find('"').unwrap();
         out.push(rest[open + 1..open + 1 + close].to_string());
     }
+    // The corrections are named in one place, from the change they undo.
+    let undone = &prod[prod.find("fn undone(").unwrap()..];
+    let undone = &undone[..undone.find("\n}\n").unwrap()];
+    out.extend(
+        undone
+            .split('"')
+            .filter(|s| s.ends_with("_not_applied"))
+            .map(str::to_string),
+    );
     out.sort();
     out.dedup();
     out

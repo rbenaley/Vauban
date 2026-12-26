@@ -21,6 +21,8 @@
 
     <form method="post" action="/sessions/mcp/access/{{ uuid }}/edit" x-data="csrf" class="space-y-6">
         <input type="hidden" name="csrf_token" x-model="token" />
+        {# The version shown: a page older than the rule is refused. #}
+        <input type="hidden" name="version" value="{{ form.version }}" />
         {% include "mcp/access_form_fields.html" %}
         <div class="flex justify-end gap-3">
             <a href="/sessions/mcp/access/{{ uuid }}" class="rounded-md bg-white dark:bg-gray-700 px-3 py-2 text-sm font-semibold text-gray-900 dark:text-white ring-1 ring-inset ring-gray-300 dark:ring-gray-600">Cancel</a>

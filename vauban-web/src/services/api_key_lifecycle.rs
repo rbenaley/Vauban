@@ -64,64 +64,69 @@ impl ApiKeyLifecycleAction {
     }
 }
 
-/// Terminate live MCP sessions whose `metadata.api_key_id` matches.
-async fn terminate_mcp_sessions_for_api_key(
-    state: &AppState,
-    key_uuid: &Uuid,
-    decided_by: Option<i32>,
-) -> usize {
-    let Ok(mut conn) = state.db_pool.get().await else {
-        tracing::warn!("R2.2: no DB conn; cannot terminate MCP sessions for API key");
-        return 0;
-    };
+type OpenVisit = (ProxySession, Uuid);
 
-    let key_str = key_uuid.to_string();
-    let candidates: Vec<(ProxySession, Uuid)> = match proxy_sessions::table
+/// Every open MCP visit with its owner. No connection is kept.
+async fn open_visits(state: &AppState) -> Result<Vec<OpenVisit>, String> {
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    proxy_sessions::table
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
         .filter(proxy_sessions::session_type.eq("mcp"))
         .filter(proxy_sessions::status.eq_any(["connecting", "active", "suspended", "approved"]))
         .select((ProxySession::as_select(), users::uuid))
         .load(&mut conn)
         .await
-    {
-        Ok(r) => r,
+        .map_err(|e| e.to_string())
+}
+
+/// Terminate live MCP sessions whose `metadata.api_key_id` matches. A list
+/// the database does not give is left to the MCP recheck, which reads the
+/// key of every visit.
+async fn terminate_mcp_sessions_for_api_key(
+    state: &AppState,
+    key_uuid: &Uuid,
+    decided_by: Option<i32>,
+) -> usize {
+    let key_str = key_uuid.to_string();
+    let candidates = match open_visits(state).await {
+        Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(error = %e, "R2.2: list MCP sessions for API key failed");
             return 0;
         }
     };
-
-    let reason = "api_key_inactive";
-    let mut n = 0usize;
-    for (session, user_uuid) in candidates {
-        let matches =
-            session.metadata.get("api_key_id").and_then(|v| v.as_str()) == Some(key_str.as_str());
-        if !matches {
-            continue;
-        }
-        let session_id = session.uuid.to_string();
-        match crate::services::session_termination::terminate_live_session(
-            state, &session, reason, decided_by,
-        )
-        .await
-        {
-            Ok(_) => {
-                n += 1;
-                tracing::info!(
-                    session_id = %session_id,
-                    api_key_id = %key_str,
-                    user = %user_uuid,
-                    "R2.2: terminated MCP session after API key invalidation"
-                );
+    mcp_recheck::cut_then_decide(state, async {
+        let mut n = 0usize;
+        for (session, user_uuid) in candidates {
+            let opened_with = session.metadata.get("api_key_id").and_then(|v| v.as_str());
+            if opened_with != Some(key_str.as_str()) {
+                continue;
             }
-            Err(e) => {
-                tracing::warn!(
-                    session_id = %session_id,
+            match crate::services::session_termination::terminate_live_session(
+                state,
+                &session,
+                mcp_recheck::REASON_API_KEY_INACTIVE,
+                decided_by,
+            )
+            .await
+            {
+                Ok(_) => {
+                    n += 1;
+                    tracing::info!(
+                        session_id = %session.uuid,
+                        api_key_id = %key_str,
+                        user = %user_uuid,
+                        "R2.2: terminated MCP session after API key invalidation"
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    session_id = %session.uuid,
                     error = %e,
                     "R2.2: terminate after API key invalidation failed"
-                );
+                ),
             }
         }
-    }
-    n
+        n
+    })
+    .await
 }

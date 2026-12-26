@@ -122,6 +122,16 @@ pub(crate) fn access_failing(
             .unwrap();
         let key = shared::session_token::TokenIssuerKey::generate().expect("random");
         while let Ok(msg) = peer.recv() {
+            // Behind the whole router the roles are asked for too: allowed,
+            // as for the administrators these tests sign in.
+            if let Message::RbacCheck { request_id, .. } = msg {
+                let result = shared::messages::RbacResult {
+                    allowed: true,
+                    reason: None,
+                };
+                let _ = peer.send(&Message::RbacResponse { request_id, result });
+                continue;
+            }
             let Message::AccessRequest {
                 request_id,
                 request,
@@ -1334,9 +1344,7 @@ async fn suspend_and_resume_need_an_mcp_visit_and_proxy_mcp() {
 #[tokio::test]
 #[serial]
 async fn a_user_in_no_group_gets_no_rule_hitl_or_plan_tools() {
-    use vauban_web::services::mcp_session::{
-        resolve_rule_hitl_tools, resolve_rule_require_plan_tools,
-    };
+    use vauban_web::services::mcp_session::resolve_rule_gates;
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let lone = create_test_user(&mut conn, &app.auth_service, &unique_name("hp_lone")).await;
@@ -1352,21 +1360,24 @@ async fn a_user_in_no_group_gets_no_rule_hitl_or_plan_tools() {
     )
     .await;
     assert!(
-        resolve_rule_hitl_tools(&mut conn, lone.user.id, &asset)
+        resolve_rule_gates(&mut conn, lone.user.id, &asset)
             .await
             .unwrap()
+            .hitl
             .is_empty()
     );
     assert!(
-        resolve_rule_require_plan_tools(&mut conn, lone.user.id, &asset)
+        resolve_rule_gates(&mut conn, lone.user.id, &asset)
             .await
             .unwrap()
+            .plan
             .is_empty()
     );
     assert!(
-        resolve_rule_hitl_tools(&mut conn, member.user.id, &asset)
+        resolve_rule_gates(&mut conn, member.user.id, &asset)
             .await
             .unwrap()
+            .hitl
             .contains("echo")
     );
     test_db::cleanup(&mut conn).await;

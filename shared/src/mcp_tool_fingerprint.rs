@@ -24,6 +24,18 @@ pub const SERVER_UNVERIFIABLE_KEY: &str = "__vauban_server_unverifiable";
 /// (sidebar notice) when an administrator disapproves a tool.
 pub const DISAPPROVED_TOOL_MESSAGE: &str = "This tool was disapproved by an administrator and can no longer be used. Ask an administrator if you need it.";
 
+/// `live_fp` of a drift report for an approved tool the server no longer
+/// lists.
+pub const ABSENT_LIVE_FP: &str = "absent";
+
+/// `live_fp` of a drift report for an approved tool whose card is unchanged
+/// but whose name the server now gives to another tool too.
+pub const DUPLICATE_LIVE_FP: &str = "duplicate";
+
+/// Key the proxy adds to a reported definition when the server gives the
+/// tool's name (case ignored) to several tools: the other names.
+pub const SAME_NAME_KEY: &str = "__vauban_same_name";
+
 /// Text shown to the agent (`-32002` `data.message`) and to the session
 /// owner (web sidebar) when an approved tool is quarantined after an
 /// upstream definition change.

@@ -150,17 +150,14 @@ fn tools_list_reaches_the_server_only_through_a_capped_comparison() {
     );
     // Besides the admin's Discover (no visit), one place builds an
     // upstream tools/list: the comparison's reader.
-    let discover = prod.find("async fn handle_mcp_discover(").unwrap();
-    let in_main = prod
-        .match_indices("\"method\": \"tools/list\"")
-        .filter(|(i, _)| *i < discover)
-        .count();
-    assert_eq!(in_main, 0, "the visit path builds no upstream tools/list");
-    assert!(
-        prod[discover..]
-            .find("\"method\": \"tools/list\"")
-            .is_some()
-    );
+    let built = "\"method\": \"tools/list\"";
+    assert_eq!(prod.matches(built).count(), 0, "main builds none");
+    let whole = include_str!("discover_list.rs");
+    let whole = whole.split("#[cfg(test)]").next().unwrap();
+    assert_eq!(whole.matches(built).count(), 1, "Discover's own reader");
+    let users: Vec<_> = prod.match_indices("read_whole_list(").collect();
+    assert_eq!(users.len(), 1);
+    assert!(users[0].0 > prod.find("async fn discover_catalogue(").unwrap());
     let cmp = include_str!("server_compare.rs");
     let posts: Vec<_> = cmp.match_indices("\"method\": \"tools/list\"").collect();
     assert_eq!(posts.len(), 1, "one place builds an upstream tools/list");

@@ -247,23 +247,25 @@ async fn contestation_detail_inner(
     // An overturn is always possible; it gives groups back only when the
     // cut came from their removal.
     let can_overturn = can_resolve;
-    let restore_group_name = if can_resolve {
+    let to_restore = if can_resolve {
         match contest_svc::load_session_by_uuid(&state, row.session_uuid).await {
-            Ok(session) => contest_svc::resolve_restore_groups_for_session(&state, &session)
-                .await
-                .ok()
-                .filter(|groups| !groups.is_empty())
-                .map(|groups| {
-                    groups
-                        .into_iter()
-                        .map(|g| g.name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }),
-            Err(_) => None,
+            Ok(session) => contest_svc::resolve_restore_groups_for_session(&state, &session).await,
+            Err(e) => Err(e),
         }
+        .inspect_err(|e| tracing::error!(contestation = %row.uuid, error = %e, "groups of a contested cut not read"))
+        .ok()
     } else {
-        None
+        Some(Default::default())
+    };
+    let restore_groups_unread = to_restore.is_none();
+    let to_restore = to_restore.unwrap_or_default();
+    let restore_group_name = (!to_restore.groups.is_empty()).then(|| {
+        let names: Vec<String> = to_restore.groups.into_iter().map(|g| g.name).collect();
+        names.join(", ")
+    });
+    let restored_group = match row.restore_group_id {
+        Some(id) => Some(contest_svc::group_label(&state, id).await),
+        None => None,
     };
 
     let view = ContestationView {
@@ -291,7 +293,7 @@ async fn contestation_detail_inner(
             .resolved_at
             .map(|t| crate::utils::format_local(t, browser_tz.0)),
         resolution_note: row.resolution_note.clone(),
-        restore_group_id: row.restore_group_id,
+        restored_group,
         restore_applied_at: row
             .restore_applied_at
             .map(|t| crate::utils::format_local(t, browser_tz.0)),
@@ -304,6 +306,8 @@ async fn contestation_detail_inner(
         is_opener,
         can_overturn,
         restore_group_name,
+        restore_groups_gone: to_restore.gone,
+        restore_groups_unread,
     };
 
     let user = Some(user_context_from_auth(&auth_user));
@@ -404,7 +408,7 @@ pub async fn contestation_open_web(
                 &format!("/sessions/contestations/{}", created.uuid),
             )
         }
-        Err(e) => flash_redirect(flash.error(e.to_string()), &back),
+        Err(e) => flash_redirect(flash.error(failed_step_sentence(&e)), &back),
     }
 }
 
@@ -445,7 +449,7 @@ pub async fn contestation_claim_web(
             crate::handlers::web::broadcast_contestation_badge(&state).await;
             flash_redirect(flash.success("Contestation claimed for review"), &detail)
         }
-        Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
+        Err(e) => flash_redirect(flash.error(failed_step_sentence(&e)), &detail),
     }
 }
 
@@ -487,7 +491,7 @@ pub async fn contestation_take_over_web(
             notify_contestation(&state, "mcp_contestation_claimed", &row).await;
             flash_redirect(flash.success("You now review this contestation"), &detail)
         }
-        Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
+        Err(e) => flash_redirect(flash.error(failed_step_sentence(&e)), &detail),
     }
 }
 
@@ -563,7 +567,7 @@ pub async fn contestation_uphold_web(
                 &detail,
             )
         }
-        Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
+        Err(e) => flash_redirect(flash.error(failed_step_sentence(&e)), &detail),
     }
 }
 
@@ -619,7 +623,7 @@ pub async fn contestation_overturn_web(
             }
             flash_redirect(overturn_flash(flash, &outcome), &detail)
         }
-        Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
+        Err(e) => flash_redirect(flash.error(failed_step_sentence(&e)), &detail),
     }
 }
 
@@ -639,16 +643,60 @@ pub fn overturn_not_restored_sentence(groups: &[String]) -> String {
     )
 }
 
+/// Said after an overturn when `gone` of the groups the cut took away were
+/// deleted since; `restored` when others were given back.
+#[must_use]
+pub fn overturn_group_gone_sentence(gone: usize, restored: bool) -> String {
+    let which = match (gone, restored) {
+        (1, false) => "The group this cut took away no longer exists".to_string(),
+        (1, true) => "One of the groups this cut took away no longer exists".to_string(),
+        (n, _) => format!("{n} of the groups this cut took away no longer exist"),
+    };
+    let rest = if restored {
+        "; the others were given back"
+    } else {
+        ""
+    };
+    format!(
+        "Decision overturned. {which} and cannot be given back{rest}. The subject must Connect again"
+    )
+}
+
 fn overturn_flash(
     flash: crate::middleware::flash::Flash,
     outcome: &contest_svc::OverturnOutcome,
 ) -> crate::middleware::flash::Flash {
     if !outcome.not_restored.is_empty() {
         flash.error(overturn_not_restored_sentence(&outcome.not_restored))
+    } else if outcome.gone > 0 {
+        flash.warning(overturn_group_gone_sentence(
+            outcome.gone,
+            !outcome.restored.is_empty(),
+        ))
     } else if outcome.restored.is_empty() {
         flash.success(OVERTURN_NOTHING_TO_RESTORE)
     } else {
         flash.success(OVERTURN_RESTORED)
+    }
+}
+
+/// Shown when a contestation step failed for a reason the person can do
+/// nothing about; the cause is logged.
+pub const STEP_FAILED: &str =
+    "Nothing was changed: the contestation could not be saved. Try again in a moment.";
+
+/// What the person reads of a refused step: Vauban's own sentence, never
+/// the words of the database or of another process.
+fn failed_step_sentence(e: &AppError) -> String {
+    match e {
+        AppError::Validation(_)
+        | AppError::Authorization(_)
+        | AppError::NotFound(_)
+        | AppError::Conflict(_) => e.to_string(),
+        _ => {
+            tracing::error!(error = %e, "contestation step failed");
+            STEP_FAILED.to_string()
+        }
     }
 }
 
@@ -710,6 +758,14 @@ mod tests {
     /// group not added back is an error naming it (literal strings).
     #[test]
     fn an_overturn_says_what_it_gave_back() {
+        assert_eq!(
+            super::overturn_group_gone_sentence(1, false),
+            "Decision overturned. The group this cut took away no longer exists and cannot be given back. The subject must Connect again"
+        );
+        assert_eq!(
+            super::overturn_group_gone_sentence(2, true),
+            "Decision overturned. 2 of the groups this cut took away no longer exist and cannot be given back; the others were given back. The subject must Connect again"
+        );
         assert_eq!(
             super::overturn_not_restored_sentence(&["ops".into(), "dev".into()]),
             "Decision overturned, but the subject was not added back to: ops, dev. Add them to the group manually"

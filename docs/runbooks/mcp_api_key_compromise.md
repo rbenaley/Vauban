@@ -29,6 +29,9 @@ On a successful revoke:
 
 Do **not** wait for the ~30 s MCP recheck for this path.
 
+A key that reached its end date is not a compromise: the recheck ends its
+visits with the reason `api_key_expired`.
+
 ## Verify
 
 ```sql

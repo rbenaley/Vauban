@@ -1693,6 +1693,27 @@ fn escape_sql_array_literal(s: &str) -> String {
     format!("'{sanitised}'")
 }
 
+/// The shortest duration of the rules that grant an access. On an MCP rule a
+/// limit of zero or less is no limit: it neither ends the visits at once nor
+/// hides the duration of another rule.
+fn shortest_duration(protocol: &str, durations: impl Iterator<Item = Option<i32>>) -> Option<i32> {
+    durations
+        .flatten()
+        .filter(|secs| protocol != "mcp" || *secs > 0)
+        .min()
+}
+
+#[cfg(test)]
+#[test]
+fn a_zero_duration_on_an_mcp_rule_hides_no_other() {
+    let of = |protocol: &str, all: &[Option<i32>]| shortest_duration(protocol, all.iter().copied());
+    assert_eq!(of("mcp", &[Some(0), Some(600), None]), Some(600));
+    assert_eq!(of("mcp", &[Some(-1), Some(0)]), None);
+    assert_eq!(of("mcp", &[Some(1), Some(600)]), Some(1));
+    assert_eq!(of("mcp", &[]), None);
+    assert_eq!(of("ssh", &[Some(0), Some(600)]), Some(0));
+}
+
 async fn handle_check_access(
     conn: &mut DbConnection,
     user_id: i32,
@@ -1735,7 +1756,8 @@ async fn handle_check_access(
         Ok(rules) => {
             let require_mfa = rules.iter().any(|(mfa, _, _)| *mfa);
             let require_approval = rules.iter().any(|(_, just, _)| *just);
-            let max_session_duration = rules.iter().filter_map(|(_, _, dur)| *dur).min();
+            let max_session_duration =
+                shortest_duration(protocol, rules.iter().map(|(_, _, dur)| *dur));
 
             info!(
                 user_id,
@@ -1835,10 +1857,10 @@ async fn handle_check_access_multi(
                             allowed: true,
                             require_mfa: combined.iter().any(|(mfa, _, _)| *mfa),
                             require_approval: combined.iter().any(|(_, just, _)| *just),
-                            max_session_duration: combined
-                                .iter()
-                                .filter_map(|(_, _, dur)| *dur)
-                                .min(),
+                            max_session_duration: shortest_duration(
+                                protocol,
+                                combined.iter().map(|(_, _, dur)| *dur),
+                            ),
                         }
                     } else {
                         AccessCheckResult {
@@ -2054,7 +2076,8 @@ pub(crate) async fn handle_check_access_by_uuid(
 
     let require_mfa = granting.iter().any(|r| r.require_mfa);
     let require_approval = granting.iter().any(|r| r.require_approval);
-    let max_session_duration = granting.iter().filter_map(|r| r.max_session_duration).min();
+    let max_session_duration =
+        shortest_duration(protocol, granting.iter().map(|r| r.max_session_duration));
 
     info!(
         user_uuid,

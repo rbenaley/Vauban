@@ -149,22 +149,11 @@ pub async fn revoke_sessions_for_rule_change(
     let wanted = covered_ticket_ids(&tickets, &user_memberships, &asset_memberships, &scopes);
     let reason = shared::access_rule_revoke::wire_reason(rule_name);
 
-    let mut ended = 0usize;
-    for session in open.iter().filter(|session| wanted.contains(&session.id)) {
-        match terminate_live_session(state, session, &reason, decided_by).await {
-            Ok(_) => ended += 1,
-            Err(e) => tracing::warn!(
-                session_uuid = %session.uuid,
-                rule = %rule_name,
-                error = %e,
-                "access rule change: failed to revoke an open ticket"
-            ),
-        }
-    }
-    if ended > 0 {
-        broadcast_session_list_updates(state).await;
-    }
-    Ok(ended)
+    let covered: Vec<ProxySession> = open
+        .into_iter()
+        .filter(|session| wanted.contains(&session.id))
+        .collect();
+    Ok(end_visits(state, &covered, &reason, decided_by).await.len())
 }
 
 /// Open MCP visits on `asset` that are granted `tool` right now: the
@@ -218,22 +207,71 @@ pub async fn revoke_sessions_for_tool_disapproval(
     decided_by: Option<i32>,
 ) -> Vec<ProxySession> {
     let reason = shared::access_rule_revoke::tool_disapproved_wire_reason(tool, asset_name);
-    let mut ended = Vec::new();
-    for session in visits {
-        match terminate_live_session(state, session, &reason, decided_by).await {
-            Ok(_) => ended.push(session.clone()),
-            Err(e) => tracing::warn!(
-                session_uuid = %session.uuid,
-                tool,
-                error = %e,
-                "tool disapproval: failed to end an open visit"
-            ),
-        }
+    end_visits(state, visits, &reason, decided_by).await
+}
+
+/// End `visits` for one reason, close them all before any is decided, and
+/// refresh the lists once. Returns those that were ended; those the
+/// database refused are tried again in the background. The list never
+/// grows: a visit opened since the change was judged under the new state.
+async fn end_visits(
+    state: &AppState,
+    visits: &[ProxySession],
+    reason: &str,
+    decided_by: Option<i32>,
+) -> Vec<ProxySession> {
+    let (ended, left) = end_each(state, visits, reason, decided_by).await;
+    if !left.is_empty() {
+        let (state, reason) = (state.clone(), reason.to_string());
+        std::mem::drop(tokio::spawn(async move {
+            let left = std::sync::Mutex::new(left);
+            let _ = crate::services::mcp_persist::until_done(
+                "end of the visits an administrator's change closes",
+                &crate::services::mcp_persist::RETRY_WAITS,
+                || async {
+                    let now = left.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let (_, still) = end_each(&state, &now, &reason, decided_by).await;
+                    let n = still.len();
+                    *left.lock().unwrap_or_else(|e| e.into_inner()) = still;
+                    if n == 0 {
+                        Ok(())
+                    } else {
+                        Err(format!("{n} visit(s) still open"))
+                    }
+                },
+            )
+            .await;
+        }));
     }
+    ended
+}
+
+/// `(ended, refused by the database)`.
+async fn end_each(
+    state: &AppState,
+    visits: &[ProxySession],
+    reason: &str,
+    decided_by: Option<i32>,
+) -> (Vec<ProxySession>, Vec<ProxySession>) {
+    let (mut ended, mut left) = (Vec::new(), Vec::new());
+    crate::services::mcp_recheck::cut_then_decide(state, async {
+        for session in visits {
+            match terminate_live_session(state, session, reason, decided_by).await {
+                Ok(_) => ended.push(session.clone()),
+                // Gone with its account or its asset: nothing left to end.
+                Err(crate::error::AppError::NotFound(_)) => {}
+                Err(e) => {
+                    tracing::warn!(session_uuid = %session.uuid, reason, error = %e, "failed to end an open MCP visit");
+                    left.push(session.clone());
+                }
+            }
+        }
+    })
+    .await;
     if !ended.is_empty() {
         broadcast_session_list_updates(state).await;
     }
-    ended
+    (ended, left)
 }
 
 fn scopes_of(cohorts: &[RuleCohort]) -> Vec<RuleScope> {

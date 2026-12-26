@@ -13,6 +13,7 @@ pub mod require_assets_manage;
 pub mod require_iacs_manage;
 pub mod require_permission;
 pub mod require_vault_secrets_manage;
+pub mod run_to_end;
 pub mod security;
 
 pub use audit::*;

@@ -10,6 +10,7 @@ use crate::handlers::web::access_rules::{
 };
 use crate::handlers::web::{load_mcp_group_catalog, load_mcp_tools_for_asset_group};
 use crate::services::mcp_discover::GroupCatalogTool;
+use crate::services::mcp_rule_audit::RuleChange;
 use crate::templates::assets::access_rule_create::GroupOption;
 use crate::templates::mcp::{
     McpAccessCreateTemplate, McpAccessDetailTemplate, McpAccessEditTemplate, McpAccessListTemplate,
@@ -25,6 +26,8 @@ pub struct McpAccessDeleteForm {
 }
 
 struct McpAccessFormFields {
+    /// The version of the rule the page showed (edit only).
+    version: Option<String>,
     csrf_token: String,
     name: String,
     description: Option<String>,
@@ -66,6 +69,7 @@ fn parse_mcp_tool_mode_key(key: &str) -> Option<&str> {
 
 fn parse_mcp_access_form(bytes: &[u8]) -> McpAccessFormFields {
     let mut f = McpAccessFormFields {
+        version: None,
         csrf_token: String::new(),
         name: String::new(),
         description: None,
@@ -83,6 +87,7 @@ fn parse_mcp_access_form(bytes: &[u8]) -> McpAccessFormFields {
         let v = value.into_owned();
         match key.as_ref() {
             "csrf_token" => f.csrf_token = v,
+            "version" => f.version = Some(v),
             "name" => f.name = v,
             "description" => f.description = Some(v),
             "user_group_id" => f.user_group_id = v.parse().unwrap_or(0),
@@ -415,20 +420,28 @@ fn sections_from_group_catalog(
     sections
 }
 
+/// The matrix of a group, or `None` when its tools cannot be read: the page
+/// then says so, never that there is no tool.
 async fn matrix_sections(
     state: &AppState,
     asset_group_id: i32,
     allowed: Option<&[String]>,
     hitl: Option<&[String]>,
     plan: Option<&[String]>,
-) -> Vec<McpMatrixSection> {
-    let Ok(mut conn) = state.db_pool.get().await else {
-        return Vec::new();
+) -> Option<Vec<McpMatrixSection>> {
+    let read = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        load_mcp_group_catalog(&mut conn, asset_group_id)
+            .await
+            .map_err(|e| e.to_string())
     };
-    let catalog = load_mcp_group_catalog(&mut conn, asset_group_id)
-        .await
-        .unwrap_or_default();
-    sections_from_group_catalog(catalog, allowed, hitl, plan)
+    match read.await {
+        Ok(catalog) => Some(sections_from_group_catalog(catalog, allowed, hitl, plan)),
+        Err(error) => {
+            tracing::error!(asset_group_id, error, "MCP tool matrix not read");
+            None
+        }
+    }
 }
 
 /// Counts **modes**, not SQL array lengths. HITL / Require plan names
@@ -600,7 +613,8 @@ pub async fn mcp_access_create_form(
         },
         user_groups,
         asset_groups,
-        sections,
+        tools_unreadable: sections.is_none(),
+        sections: sections.unwrap_or_default(),
     };
     match template.render() {
         Ok(html) => Html(html).into_response(),
@@ -638,19 +652,32 @@ pub async fn mcp_access_matrix(
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
     let rule = match q.rule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(uuid) => load_mcp_rule(&state, uuid).await.ok(),
-        None => None,
+        Some(uuid) => load_mcp_rule(&state, uuid).await.map(Some),
+        None => Ok(None),
     };
-    let sections = matrix_sections(
-        &state,
-        asset_group_id,
-        rule.as_ref().and_then(|r| r.mcp_allowed_tools.as_deref()),
-        rule.as_ref().and_then(|r| r.mcp_hitl_tools.as_deref()),
-        rule.as_ref()
-            .and_then(|r| r.mcp_require_plan_tools.as_deref()),
-    )
-    .await;
-    match (McpAccessMatrixTemplate { sections }).render() {
+    // A rule that cannot be read is not a rule that names no tool.
+    let sections = match rule {
+        Ok(rule) => {
+            let of = |pick: fn(&AccessRuleInfo) -> Option<&[String]>| rule.as_ref().and_then(pick);
+            matrix_sections(
+                &state,
+                asset_group_id,
+                of(|r| r.mcp_allowed_tools.as_deref()),
+                of(|r| r.mcp_hitl_tools.as_deref()),
+                of(|r| r.mcp_require_plan_tools.as_deref()),
+            )
+            .await
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "MCP tool matrix: rule not read");
+            None
+        }
+    };
+    let page = McpAccessMatrixTemplate {
+        tools_unreadable: sections.is_none(),
+        sections: sections.unwrap_or_default(),
+    };
+    match page.render() {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "MCP access matrix render failed");
@@ -766,6 +793,10 @@ pub async fn create_mcp_access_rule_web(
         mcp_require_plan_tools,
         mcp_drift_iam,
     };
+    let change = RuleChange::creation(&data, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return flash_redirect(flash.error(said), "/sessions/mcp/access/new");
+    }
     match state
         .access_client
         .create_access_rule(data.clone(), Some(auth_user.uuid.clone()))
@@ -795,10 +826,12 @@ pub async fn create_mcp_access_rule_web(
             )
         }
         Err(AppError::Ipc(ref msg)) if is_tools_refusal(msg) => {
+            change.not_written(&state).await;
             flash_redirect(flash.error(msg.clone()), "/sessions/mcp/access/new")
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access create failed");
+            change.not_written(&state).await;
             let said = pair_taken(&e.to_string()).unwrap_or("Failed to create MCP access rule");
             flash_redirect(flash.error(said), "/sessions/mcp/access/new")
         }
@@ -822,6 +855,9 @@ fn audit_whole_rule(
         .user(actor_uuid.to_string()),
     );
 }
+
+/// Shown when the rule changed since the edit page was read.
+pub const RULE_CHANGED_MESSAGE: &str = "This rule was changed since the page was loaded. Nothing was saved: check it as it is now and make the change again.";
 
 async fn load_mcp_rule(state: &AppState, uuid_str: &str) -> Result<AccessRuleInfo, String> {
     let info = state
@@ -892,7 +928,8 @@ pub async fn mcp_access_detail(
         require_approval: info.require_approval,
         mixed: is_mixed(&info.allowed_protocols),
         other_protocols_label: other_protocols_label(&info.allowed_protocols),
-        sections,
+        tools_unreadable: sections.is_none(),
+        sections: sections.unwrap_or_default(),
         mcp_drift_iam: info.mcp_drift_iam.clone(),
         mcp_drift_iam_label: shared::mcp_drift_iam::McpDriftIam::parse_or_default(
             &info.mcp_drift_iam,
@@ -974,10 +1011,12 @@ pub async fn mcp_access_edit_form(
             mcp_drift_iam: shared::mcp_drift_iam::normalize_mcp_drift_iam(&info.mcp_drift_iam),
             rule_uuid: uuid_str.clone(),
             other_protocols: other_protocols_label(&info.allowed_protocols),
+            version: info.updated_at,
         },
         user_groups,
         asset_groups,
-        sections,
+        tools_unreadable: sections.is_none(),
+        sections: sections.unwrap_or_default(),
     };
     match template.render() {
         Ok(html) => Html(html).into_response(),
@@ -1015,6 +1054,15 @@ pub async fn update_mcp_access_rule_web(
         Ok(v) => v,
         Err(msg) => return flash_redirect(flash.error(msg), "/sessions/mcp/access"),
     };
+    // Saved over another version than the one it shows, the page would put
+    // back what somebody changed since: a tool taken away, a group.
+    if form
+        .version
+        .as_deref()
+        .is_some_and(|v| v != before.updated_at)
+    {
+        return flash_redirect(flash.error(RULE_CHANGED_MESSAGE), &edit_url);
+    }
     if form.name.trim().is_empty() {
         return flash_redirect(flash.error("Rule name is required"), &edit_url);
     }
@@ -1067,27 +1115,16 @@ pub async fn update_mcp_access_rule_web(
         mcp_require_plan_tools,
         mcp_drift_iam,
     };
+    let change = RuleChange::edit(&before, &data, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return flash_redirect(flash.error(said), &edit_url);
+    }
     match state
         .access_client
         .update_access_rule(&uuid_str, data.clone(), Some(auth_user.uuid.clone()))
         .await
     {
         Ok(_) => {
-            let changes = crate::services::mcp_attribute_diff::mcp_rule_changes(
-                &crate::services::mcp_attribute_diff::rule_data(&before),
-                &data,
-            );
-            let details = crate::services::mcp_attribute_diff::access_rule_updated_details(
-                &uuid_str, &data.name, &changes,
-            );
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AccessRuleUpdated,
-                    details,
-                )
-                .user(auth_user.uuid.clone()),
-            );
             let mut cohorts = vec![crate::services::rule_revoke::RuleCohort {
                 user_group_id: before.user_group_id,
                 asset_group_id: before.asset_group_id,
@@ -1113,10 +1150,12 @@ pub async fn update_mcp_access_rule_web(
             )
         }
         Err(AppError::Ipc(ref msg)) if is_tools_refusal(msg) => {
+            change.not_written(&state).await;
             flash_redirect(flash.error(msg.clone()), &edit_url)
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access update failed");
+            change.not_written(&state).await;
             let said = pair_taken(&e.to_string()).unwrap_or("Failed to update MCP access rule");
             flash_redirect(flash.error(said), &edit_url)
         }

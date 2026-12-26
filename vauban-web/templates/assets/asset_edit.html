@@ -82,6 +82,10 @@
           class="space-y-6"
           x-data="csrf">
     <input type="hidden" name="csrf_token" x-model="token" />
+    {% if let Some(version) = asset.version.as_ref() %}
+    {# The version shown: a page older than the MCP server is refused. #}
+    <input type="hidden" name="version" value="{{ version }}" />
+    {% endif %}
 
         <!-- Connection Details -->
         <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">

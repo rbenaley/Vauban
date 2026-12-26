@@ -103,8 +103,9 @@ fn build_pool() -> TestPool {
         .parent()
         .expect("workspace root")
         .join("config");
-    let config = Config::load_with_environment(config_dir, Environment::Testing)
+    let mut config = Config::load_with_environment(config_dir, Environment::Testing)
         .expect("load testing config");
+    crate::common::use_given_database(&mut config);
     let manager =
         AsyncDieselConnectionManager::<AsyncPgConnection>::new(config.database.url.expose_secret());
     Pool::builder(manager)

@@ -384,6 +384,17 @@ pub async fn queue_contestation_resolved(
     }
 }
 
+/// The account name of `user_uuid`; `None` when it cannot be read.
+pub async fn requester_name(state: &AppState, user_uuid: &str) -> Option<String> {
+    let mut conn = state.db_pool.get().await.ok()?;
+    load_user_mail_by_uuid(&mut conn, user_uuid)
+        .await
+        .map(|(_, username, _, _)| username)
+}
+
+/// `requester_name`: the account's name before the sanction, which renames
+/// a deleted account.
+#[allow(clippy::too_many_arguments)]
 pub async fn queue_mandate_drift(
     state: &AppState,
     session_id: &str,
@@ -391,6 +402,7 @@ pub async fn queue_mandate_drift(
     reason: &str,
     mandate_id: &str,
     requester_user_id: &str,
+    requester_name: Option<&str>,
     iam: McpDriftIam,
 ) -> Result<(), String> {
     if !state.mailer.is_enabled() {
@@ -439,7 +451,7 @@ pub async fn queue_mandate_drift(
         let event = EmailEvent::McpMandateDrift(McpMandateDriftEvent {
             event_id,
             recipient,
-            requester_username: requester_username.clone(),
+            requester_username: requester_name.unwrap_or(&requester_username).to_string(),
             tool: tool.to_string(),
             reason: reason.to_string(),
             iam_consequence: iam.mail_consequence().to_string(),
@@ -468,7 +480,8 @@ pub async fn queue_mandate_drift(
     }
 }
 
-/// Approvers (minus the session owner who triggered the detection) learn
+/// Approvers (minus the session owner who triggered the detection, unless
+/// they are the only approver: then nobody else could act) learn
 /// that the `changes` on `asset_uuid` went back to pending. `batch` names
 /// the hourly window (`mcp_drift_mail`): the same window is mailed once.
 pub async fn queue_tool_definition_drift(
@@ -493,11 +506,12 @@ pub async fn queue_tool_definition_drift(
         .map_err(|e| format!("approver lookup: {e}"))?;
     drop(conn);
 
-    let approvers = exclude_author(
-        approvers,
+    let others = exclude_author(
+        approvers.clone(),
         Some(owner_username.as_str()).filter(|s| !s.is_empty()),
         Some(owner_email.as_str()).filter(|s| !s.is_empty()),
     );
+    let approvers = if others.is_empty() { approvers } else { others };
     if approvers.is_empty() {
         return Ok(());
     }

@@ -17,13 +17,13 @@ use vauban_web::services::mcp_control;
 use crate::common::TestApp;
 use crate::fixtures::{create_admin_user, create_test_session_with_access, unique_name};
 
-struct Proxy {
+pub(crate) struct Proxy {
     state: vauban_web::AppState,
-    peer: IpcChannel,
+    pub(crate) peer: IpcChannel,
 }
 
 impl Proxy {
-    fn new(app: &TestApp) -> Self {
+    pub(crate) fn new(app: &TestApp) -> Self {
         let (web_side, peer) = IpcChannel::pair().unwrap();
         let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
         std::mem::forget(web_side);

@@ -764,6 +764,7 @@ fn sftp_migration_up_then_down_round_trip() {
     use diesel::migration::MigrationSource;
     let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
     let _ = MigrationSource::<diesel::pg::Pg>::migrations(&source).expect("list");
+    let applied = tracked_versions(&mut conn).len();
     let mut guard = 0;
     while tracked_versions(&mut conn)
         .iter()
@@ -771,7 +772,10 @@ fn sftp_migration_up_then_down_round_trip() {
     {
         conn.revert_last_migration(source.clone()).expect("revert");
         guard += 1;
-        assert!(guard < 40, "revert loop did not reach the SFTP migration");
+        assert!(
+            guard <= applied,
+            "revert loop did not reach the SFTP migration"
+        );
     }
 
     let table = text_rows(

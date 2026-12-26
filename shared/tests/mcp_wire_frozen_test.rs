@@ -399,6 +399,16 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
             // index, id, "s", "p", "denied", "expired", true
             "9b07017301700664656e696564076578706972656401",
         ),
+        (
+            "McpDiscoverIdentity",
+            Message::McpDiscoverIdentity {
+                session_id: "s".into(),
+                user_name: "n".into(),
+                key_blob: vec![1, 2],
+            },
+            156,
+            "9c0173016e020102",
+        ),
     ]
 }
 

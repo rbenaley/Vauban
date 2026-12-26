@@ -600,6 +600,8 @@ pub async fn create_asset_web(
         minted,
     );
 
+    // No connection is held while the vault and the audit answer.
+    drop(conn);
     let (cfg, ty) = (&mut connection_config, parsed_asset_type);
     if let Some(ref vault) = state.vault_client
         && let Err(e) = encrypt_connection_config(vault, cfg, ty, &new_uuid).await
@@ -624,6 +626,26 @@ pub async fn create_asset_web(
             "/assets/manage/new",
         );
     }
+
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::error!(error = %e, "asset not created: no database connection");
+            if let Some(ref details) = forwarding {
+                crate::services::mcp_identity_key::correct_forwarding(
+                    &state,
+                    &auth_user.uuid,
+                    details,
+                    "not_created",
+                )
+                .await;
+            }
+            return flash_redirect(
+                flash.error("Database connection error. Please try again."),
+                "/assets/manage/new",
+            );
+        }
+    };
 
     // Issue #22 — stamp the audit pair on creation so the
     // Metadata UI surfaces "Created by" / "Updated by" without
@@ -663,6 +685,7 @@ pub async fn create_asset_web(
         ))
         .execute(&mut conn)
         .await;
+    drop(conn);
 
     if result.is_err()
         && let Some(ref details) = forwarding
@@ -1554,6 +1577,7 @@ pub async fn asset_edit(
         serde_json::Value,
         String,
         (Option<String>, Option<i32>, Option<String>, Option<i32>),
+        chrono::DateTime<chrono::Utc>,
     ) = match a::assets
         .filter(a::uuid.eq(asset_uuid))
         .filter(a::is_deleted.eq(false))
@@ -1573,6 +1597,7 @@ pub async fn asset_edit(
                 a::db_tls_server_name,
                 a::db_route_revision,
             ),
+            a::updated_at,
         ))
         .first(&mut conn)
         .await
@@ -1600,6 +1625,7 @@ pub async fn asset_edit(
         asset_connection_config,
         ssh_username,
         (db_route_mode, db_gateway_id, db_tls_server_name, db_route_revision),
+        asset_updated_at,
     ) = asset_row;
 
     // Route of a SQL asset, as stored. The gateway is shown by UUID,
@@ -1750,6 +1776,7 @@ pub async fn asset_edit(
         mcp_forward_identity: crate::services::mcp_session::mcp_forward_identity(
             &asset_connection_config,
         ),
+        version: (asset_type_val == AssetType::Mcp).then(|| edit_page_version(asset_updated_at)),
         mcp_identity_public_key: crate::services::mcp_identity_key::identity_public_key(
             &asset_connection_config,
         ),
@@ -1804,6 +1831,8 @@ pub async fn asset_edit(
 /// Form data for updating an asset (admin web form).
 #[derive(Debug, serde::Deserialize)]
 pub struct UpdateAssetForm {
+    /// The version of the asset the page showed ([`edit_page_version`]).
+    pub version: Option<String>,
     pub name: String,
     pub hostname: String,
     pub port: i32,
@@ -1864,6 +1893,13 @@ pub struct DeleteAssetForm {
 #[derive(Debug, serde::Deserialize)]
 pub struct CsrfOnlyForm {
     pub csrf_token: String,
+}
+
+/// What names the version of an asset an edit page shows: `updated_at`,
+/// stamped by every edit and every pin, to the microsecond the database
+/// keeps.
+fn edit_page_version(updated_at: chrono::DateTime<chrono::Utc>) -> String {
+    updated_at.timestamp_micros().to_string()
 }
 
 /// Update asset handler (admin zone).
@@ -1974,6 +2010,10 @@ pub async fn update_asset_web(
         .first(&mut conn)
         .await;
 
+    // Given back before the vault, the audit or the visits to cut are
+    // waited for: none of them may starve the pool, or wait for it.
+    drop(conn);
+
     let existing = match existing {
         Ok(asset) => asset,
         Err(_) => {
@@ -1984,6 +2024,18 @@ pub async fn update_asset_web(
             );
         }
     };
+    // The page shows one version of the MCP server. Saved over another one,
+    // it would put back what somebody changed since.
+    if existing.asset_type == AssetType::Mcp
+        && let Some(shown) = form.version.as_deref()
+        && shown != edit_page_version(existing.updated_at)
+    {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(crate::models::asset::ASSET_CHANGED_MESSAGE),
+            &format!("/assets/manage/{asset_uuid}/edit"),
+        );
+    }
 
     // Industrial kill-switch (layer 4 of 4): anti-enumeration on
     // IACS asset update. Same flash as a missing UUID; the caller
@@ -2336,6 +2388,26 @@ pub async fn update_asset_web(
         },
     );
     let mut new_route_columns: Option<(String, Option<i32>, Option<String>, i32)> = None;
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::error!(error = %e, "asset not updated: no database connection");
+            if let Some(details) = forwarding.as_ref() {
+                crate::services::mcp_identity_key::correct_forwarding(
+                    &state,
+                    &auth_user.uuid,
+                    details,
+                    "database_error",
+                )
+                .await;
+            }
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error("Database connection error. Please try again."),
+                &edit_path,
+            );
+        }
+    };
     if effective_asset_type.is_sql() {
         let gateway_id = match db_fields.db_gateway_asset_uuid.as_deref() {
             Some(named) => match crate::services::db_route::load_gateway(&mut conn, named).await {
@@ -2448,6 +2520,7 @@ pub async fn update_asset_web(
     ))
     .execute(&mut conn)
     .await;
+    drop(conn);
 
     // An audited MCP forwarding change that was not written is corrected.
     let lost = match &result {
@@ -2502,7 +2575,7 @@ pub async fn update_asset_web(
             }
             if gateway_moved
                 && let Err(e) =
-                    crate::services::db_route::bump_dependents_of_gateway(&mut conn, existing.id)
+                    crate::services::db_route::bump_dependents_of_gateway_in(&state, existing.id)
                         .await
             {
                 tracing::error!(asset = %asset_uuid, error = %e, "route revision of dependent SQL assets not moved");
@@ -2517,7 +2590,6 @@ pub async fn update_asset_web(
             }
             crate::services::mcp_rule_prune::prune_after_asset_change(
                 &state,
-                &mut conn,
                 existing.id,
                 "asset_updated",
             )
@@ -2714,6 +2786,9 @@ pub async fn delete_asset_web(
     ))
     .execute(&mut conn)
     .await;
+    // Given back before the visits of an MCP server are ended: each cut
+    // takes its own.
+    let kept = (asset_type_val != AssetType::Mcp).then_some(conn);
 
     match result {
         Ok(_) => {
@@ -2736,37 +2811,48 @@ pub async fn delete_asset_web(
                 );
             }
 
-            // SFTP mandates that point at the asset: revoked, so the
-            // lists stop offering a secret vauban-access would refuse.
-            crate::services::sftp_mandate::revoke_for(
-                &state,
-                &mut conn,
-                None,
-                Some(asset_id),
-                &auth_user.uuid,
-            )
-            .await;
-            // The same for the SQL mandates of a SQL asset, with the
-            // tunnels they opened.
-            crate::services::db_mandate::revoke_for(
-                &state,
-                &mut conn,
-                None,
-                Some(asset_id),
-                &auth_user.uuid,
-            )
-            .await;
+            let cleaning = match kept {
+                Some(conn) => Ok(conn),
+                None => state.db_pool.get().await,
+            };
+            match cleaning {
+                Ok(mut conn) => {
+                    // SFTP mandates that point at the asset: revoked, so the
+                    // lists stop offering a secret vauban-access would refuse.
+                    crate::services::sftp_mandate::revoke_for(
+                        &state,
+                        &mut conn,
+                        None,
+                        Some(asset_id),
+                        &auth_user.uuid,
+                    )
+                    .await;
+                    // The same for the SQL mandates of a SQL asset, with the
+                    // tunnels they opened.
+                    crate::services::db_mandate::revoke_for(
+                        &state,
+                        &mut conn,
+                        None,
+                        Some(asset_id),
+                        &auth_user.uuid,
+                    )
+                    .await;
 
-            if let Err(err) = diesel::update(
-                ps::proxy_sessions
-                    .filter(ps::asset_id.eq(asset_id))
-                    .filter(ps::status.eq("pending")),
-            )
-            .set((ps::status.eq("orphaned"), ps::updated_at.eq(now)))
-            .execute(&mut conn)
-            .await
-            {
-                tracing::error!("Failed to orphan approvals after delete: {}", err);
+                    if let Err(err) = diesel::update(
+                        ps::proxy_sessions
+                            .filter(ps::asset_id.eq(asset_id))
+                            .filter(ps::status.eq("pending")),
+                    )
+                    .set((ps::status.eq("orphaned"), ps::updated_at.eq(now)))
+                    .execute(&mut conn)
+                    .await
+                    {
+                        tracing::error!("Failed to orphan approvals after delete: {}", err);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(asset_id, error = %e, "asset delete: mandates and approvals not cleaned; vauban-access refuses them");
+                }
             }
 
             if asset_type_val == AssetType::Mcp {

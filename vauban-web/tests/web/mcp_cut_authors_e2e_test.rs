@@ -276,19 +276,19 @@ async fn an_unknown_actor_gives_no_author() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// With MCP recording off, a proxy restart still ends a live visit with a
-/// decision (no human author: nobody cut it), and records no recording.
+/// With recording switched off, a proxy restart still ends a live visit with
+/// a decision (no human author: nobody cut it) and keeps its recording: the
+/// proxy always records an MCP visit.
 #[tokio::test]
 #[serial]
-async fn a_restart_reap_without_recording_still_decides() {
+async fn a_restart_reap_with_recording_switched_off_decides_and_keeps_the_recording() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let owner = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_rr_o")).await;
     let user = create_test_user(&mut conn, &app.auth_service, &unique_name("ca_rr_u")).await;
     let visit = live_visit(&mut conn, user.user.id, owner.user.id).await;
     let mut state = app.app_state.clone();
-    state.config.recording.mcp = false;
-    assert!(!state.config.recording.mcp_recording_enabled());
+    state.config.recording.enabled = false;
 
     vauban_web::services::mcp_recheck::terminate_live_mcp_on_proxy_restart(&state).await;
 
@@ -299,7 +299,7 @@ async fn a_restart_reap_without_recording_still_decides() {
         .await
         .unwrap();
     assert!(decision.is_some(), "the reap mints a decision");
-    assert!(path.is_none(), "no recording path without recording");
+    assert!(path.is_some(), "no setting hides an MCP recording");
     assert_eq!(
         cut_of(&mut conn, visit).await,
         ("terminated".to_string(), None)
@@ -307,19 +307,18 @@ async fn a_restart_reap_without_recording_still_decides() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// With MCP recording off, a human cut of a live visit still ends it with
-/// its decision and its author, and records no recording (no path, not
-/// marked recorded).
+/// With recording switched off, a human cut of a live visit ends it with its
+/// decision, its author and its recording.
 #[tokio::test]
 #[serial]
-async fn a_cut_without_recording_still_decides_with_its_author() {
+async fn a_cut_with_recording_switched_off_decides_and_keeps_the_recording() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let owner = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_nr_o")).await;
     let user = create_test_user(&mut conn, &app.auth_service, &unique_name("ca_nr_u")).await;
     let visit = live_visit(&mut conn, user.user.id, owner.user.id).await;
     let mut state = app.app_state.clone();
-    state.config.recording.mcp = false;
+    state.config.recording.enabled = false;
     let live = vauban_web::services::access_contestation::load_session_by_uuid(&state, visit)
         .await
         .unwrap();
@@ -346,8 +345,8 @@ async fn a_cut_without_recording_still_decides_with_its_author() {
         .await
         .unwrap();
     assert!(decision.is_some(), "the cut mints a decision");
-    assert!(path.is_none(), "no recording path without recording");
-    assert!(!recorded, "not marked recorded");
+    assert!(path.is_some(), "no setting hides an MCP recording");
+    assert!(recorded, "marked recorded");
     assert_eq!(
         cut_of(&mut conn, visit).await,
         ("terminated".to_string(), Some(owner.user.id))

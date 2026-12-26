@@ -5563,6 +5563,16 @@ pub enum Message {
         /// The call still waits for a decision.
         still_pending: bool,
     },
+    /// Who a discovery is made for (Web -> Proxy-MCP), sent before its
+    /// `McpDiscover` when the asset forwards identity: the administrator's
+    /// name and the asset's signing key as vault ciphertext. The proxy signs
+    /// the discovery's requests as it signs a visit's. Appended at END.
+    McpDiscoverIdentity {
+        /// The `session_id` of the discovery.
+        session_id: String,
+        user_name: String,
+        key_blob: Vec<u8>,
+    },
 }
 
 /// Largest PNG payload of one [`Message::RdpSnapshotTile`].

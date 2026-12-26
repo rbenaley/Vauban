@@ -20,7 +20,9 @@ pub struct ContestationView {
     pub resolved_by_username: Option<String>,
     pub resolved_at: Option<String>,
     pub resolution_note: Option<String>,
-    pub restore_group_id: Option<i32>,
+    /// The first group an overturn gave back, by name; a sentence when the
+    /// group no longer exists.
+    pub restored_group: Option<String>,
     pub restore_applied_at: Option<String>,
     pub can_claim: bool,
     pub can_resolve: bool,
@@ -30,6 +32,11 @@ pub struct ContestationView {
     /// IAM suspension 1:1 — group that will be restored on overturn.
     pub can_overturn: bool,
     pub restore_group_name: Option<String>,
+    /// Groups the cut took away that were deleted since.
+    pub restore_groups_gone: usize,
+    /// The groups of the cut could not be read: the page says so instead of
+    /// saying there is none.
+    pub restore_groups_unread: bool,
 }
 
 #[derive(Template)]
@@ -76,7 +83,7 @@ mod tests {
                 resolved_by_username: None,
                 resolved_at: None,
                 resolution_note: None,
-                restore_group_id: None,
+                restored_group: None,
                 restore_applied_at: None,
                 can_claim: false,
                 can_resolve: false,
@@ -84,6 +91,8 @@ mod tests {
                 is_opener: false,
                 can_overturn: false,
                 restore_group_name: None,
+                restore_groups_gone: 0,
+                restore_groups_unread: false,
             },
             mcp_nav: "contestations".into(),
             mcp_can_supervise: true,

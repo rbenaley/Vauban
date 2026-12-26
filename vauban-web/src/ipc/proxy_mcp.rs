@@ -150,6 +150,9 @@ pub struct McpDiscoverRequest {
     pub session_token: Vec<u8>,
     /// `SHA256:<base64>` SPKI pin → HTTPS discover. `None` = lab HTTP.
     pub upstream_tls_spki_pin: Option<String>,
+    /// When the asset forwards identity: the administrator's name and the
+    /// asset's signing key (vault ciphertext), sent as `McpDiscoverIdentity`.
+    pub identity: Option<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +166,9 @@ pub struct McpDiscovered {
 
 pub struct ProxyMcpClient {
     core: CorrelatedIpcCore,
+    /// When this link was made: web and the proxy start together, so a
+    /// visit opened since is one the proxy at the other end knows.
+    linked_at: chrono::DateTime<chrono::Utc>,
     pending_open_requests: StdMutex<HashMap<u64, oneshot::Sender<McpSessionOpened>>>,
     pending_discover_requests: StdMutex<HashMap<u64, oneshot::Sender<McpDiscovered>>>,
     hitl: HitlQueue,
@@ -178,12 +184,18 @@ impl ProxyMcpClient {
     pub fn new(read_fd: RawFd, write_fd: RawFd) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             core: CorrelatedIpcCore::from_fds(read_fd, write_fd)?,
+            linked_at: chrono::Utc::now(),
             pending_open_requests: StdMutex::new(HashMap::new()),
             pending_discover_requests: StdMutex::new(HashMap::new()),
             hitl: HitlQueue::default(),
             runtime: StdMutex::new(None),
             data: StdMutex::new(None),
         }))
+    }
+
+    /// When the link to this proxy was made.
+    pub fn linked_at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.linked_at
     }
 
     pub fn set_data(&self, data: Arc<crate::ipc::proxy_mcp_data::ProxyMcpDataClient>) {
@@ -283,6 +295,16 @@ impl ProxyMcpClient {
             port = request.upstream_port,
             "MCP discover via proxy"
         );
+        if let Some((user_name, key_blob)) = request.identity {
+            // Same pipe, before the discovery: the proxy holds it for it.
+            self.core
+                .send_fire_and_forget(&Message::McpDiscoverIdentity {
+                    session_id: session_id.clone(),
+                    user_name,
+                    key_blob,
+                })
+                .map_err(|e| e.into_app_ipc())?;
+        }
         let msg = Message::McpDiscover {
             request_id,
             session_id,
@@ -821,10 +843,10 @@ impl ProxyMcpClient {
                 debug!("MCP proxy ready — reaping leftover live MCP rows");
                 self.hitl.clear();
                 let runtime = self.runtime.lock().ok().and_then(|g| g.clone());
+                let since = self.linked_at;
                 if let Some(state) = runtime {
                     tokio::spawn(async move {
-                        crate::services::mcp_recheck::terminate_live_mcp_on_proxy_restart(&state)
-                            .await;
+                        crate::services::mcp_recheck::reap_left_over_visits(&state, since).await;
                     });
                 } else {
                     warn!("McpProxyReady dropped: runtime AppState not bound yet");

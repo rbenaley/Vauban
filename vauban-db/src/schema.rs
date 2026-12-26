@@ -573,7 +573,6 @@ diesel::table! {
     }
 }
 
-diesel::joinable!(access_contestations -> vauban_groups (restore_group_id));
 diesel::joinable!(access_rules -> asset_groups (asset_group_id));
 diesel::joinable!(access_rules -> vauban_groups (user_group_id));
 diesel::joinable!(api_keys -> users (user_id));
@@ -587,7 +586,6 @@ diesel::joinable!(proxy_sessions -> db_mandates (db_mandate_id));
 diesel::joinable!(proxy_sessions -> db_transports (db_transport_id));
 diesel::joinable!(db_mandates -> assets (asset_id));
 diesel::joinable!(db_transports -> db_mandates (mandate_id));
-diesel::joinable!(proxy_sessions -> vauban_groups (decision_source_group_id));
 diesel::joinable!(secret_access_rules -> asset_groups (asset_group_id));
 diesel::joinable!(secret_access_rules -> secret_groups (secret_group_id));
 diesel::joinable!(secret_access_rules -> vauban_groups (user_group_id));

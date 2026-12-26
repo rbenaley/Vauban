@@ -31,7 +31,7 @@ const ASKED: &str = "what the caller typed at the open";
 const APPROVED: &str = "what the approver read and approved";
 
 /// A user and an MCP asset under a rule that requires an approval.
-async fn scene(
+pub(crate) async fn scene(
     app: &TestApp,
     conn: &mut vauban_web::db::DbConnection,
     label: &str,
@@ -47,7 +47,7 @@ async fn scene(
     (user, asset)
 }
 
-async fn request(
+pub(crate) async fn request(
     conn: &mut AsyncPgConnection,
     user_id: i32,
     asset_id: i32,
@@ -703,12 +703,15 @@ async fn an_abandoned_open_with_everything_down_is_only_logged() {
             sid
         } => Uuid::parse_str(&sid).unwrap(),
     };
-    // The task that ends the visit holds the client until it is over.
+    // The task that ends the visit holds the client until it is over; its
+    // waits between two tries pass at once here.
+    tokio::time::pause();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::sync::Arc::strong_count(&client) > before {
         assert!(std::time::Instant::now() < deadline, "never over");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    tokio::time::resume();
     let row = load(&mut conn, sid).await;
     assert_eq!(row.status, "active", "the database was out of reach");
     assert!(row.termination_reason.is_none());
@@ -727,7 +730,18 @@ async fn an_open_dropped_as_the_server_stops_does_not_panic() {
     let asset = mcp_asset(&mut conn, &["echo"]).await;
     grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
     let (proxy, mut opening, go) = MockProxy::spawn_held();
-    let (state, user_uuid, sid) = (proxy.state(app), user.user.uuid.to_string(), Uuid::new_v4());
+    let later = Utc::now() + Duration::hours(1);
+    let sid = request(
+        &mut conn,
+        user.user.id,
+        asset.id,
+        SessionType::Mcp,
+        "active",
+        later,
+        None,
+    )
+    .await;
+    let (state, user_uuid) = (proxy.state(app), user.user.uuid.to_string());
     let mut open = Box::pin(async move {
         let now = Utc::now();
         vauban_web::services::mcp_session::open_on_proxy(

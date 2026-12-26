@@ -1442,13 +1442,31 @@ fn render_mcp_tool_definition_drift(
             }
         })
         .collect();
+    let to_approve = e.changes.iter().filter(|c| c.awaits_approval()).count();
+    let (subject, ask) = if to_approve == e.changes.len() {
+        (
+            "[Vauban] MCP tool changed upstream, re-approval required",
+            "Each is quarantined and back to pending: review the change and approve it again.",
+        )
+    } else if to_approve == 0 {
+        (
+            "[Vauban] MCP tool changed upstream",
+            "Each is quarantined and no approval can bring it back: the server must change first, \
+             then run Discover on the asset.",
+        )
+    } else {
+        (
+            "[Vauban] MCP tool changed upstream, re-approval required",
+            "Each is quarantined: review and approve again those that can be. For the others the \
+             server must change first, then run Discover on the asset.",
+        )
+    };
     mcp_plain(
         &e.from_brand,
         &e.base_url,
-        "[Vauban] MCP tool changed upstream, re-approval required",
+        subject,
         &format!(
-            "These definitions on {} changed on the upstream server:\n{lines}\
-             Each is quarantined and back to pending: review the change and approve it again.\n\
+            "These definitions on {} changed on the upstream server:\n{lines}{ask}\n\
              Vauban sends at most one such mail per server per hour; later changes come together.\n\
              Review: {}\n",
             e.asset_name, e.asset_url
@@ -1521,6 +1539,37 @@ mod tests {
                 .contains("at most one such mail per server per hour")
         );
         assert!(r.body_text.contains("/assets/manage/u/edit"));
+        assert!(r.body_text.contains("approve it again"));
+
+        // Nothing to approve: the mail does not ask for it.
+        let gone = |tool: &str, fields: &str| DriftChange {
+            tool: tool.into(),
+            fields: fields.into(),
+        };
+        let mut e = e;
+        let kept = e.changes.clone();
+        e.changes = vec![
+            gone("a", crate::services::mcp_tool_drift::FIELDS_NOT_OFFERED),
+            gone(
+                "b",
+                "cannot be approved: Its definition is larger than 16 KiB.",
+            ),
+            gone(
+                "every tool",
+                crate::services::mcp_tool_drift::UNVERIFIABLE_CHANGE_FIELDS,
+            ),
+        ];
+        let r = EmailEvent::McpToolDefinitionDrift(e.clone())
+            .render()
+            .unwrap();
+        assert!(!r.subject.contains("re-approval"));
+        assert!(r.body_text.contains("no approval can bring it back"));
+        assert!(!r.body_text.contains("approve it again"));
+        // Some can: the mail asks for those only.
+        e.changes.extend(kept);
+        let r = EmailEvent::McpToolDefinitionDrift(e).render().unwrap();
+        assert!(r.subject.contains("re-approval required"));
+        assert!(r.body_text.contains("approve again those that can be"));
     }
 
     #[test]

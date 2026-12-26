@@ -58,6 +58,8 @@ pub struct McpAccessRuleForm {
     /// The other protocols the edited rule grants (`rdp, ssh`); empty for a
     /// rule of MCP alone.
     pub other_protocols: String,
+    /// The version of the rule the page shows, sent back with the form.
+    pub version: String,
 }
 
 impl Default for McpAccessRuleForm {
@@ -65,6 +67,7 @@ impl Default for McpAccessRuleForm {
         Self {
             rule_uuid: String::new(),
             other_protocols: String::new(),
+            version: String::new(),
             name: String::new(),
             description: String::new(),
             user_group_id: String::new(),
@@ -84,6 +87,8 @@ impl Default for McpAccessRuleForm {
 #[template(path = "mcp/access_matrix.html")]
 pub struct McpAccessMatrixTemplate {
     pub sections: Vec<McpMatrixSection>,
+    /// The tools could not be read: the page says so, and shows none.
+    pub tools_unreadable: bool,
 }
 
 #[derive(Template)]
@@ -119,6 +124,8 @@ pub struct McpAccessCreateTemplate {
     pub user_groups: Vec<GroupOption>,
     pub asset_groups: Vec<GroupOption>,
     pub sections: Vec<McpMatrixSection>,
+    /// The tools could not be read: the page says so, and shows none.
+    pub tools_unreadable: bool,
 }
 
 #[derive(Template)]
@@ -139,6 +146,8 @@ pub struct McpAccessEditTemplate {
     pub user_groups: Vec<GroupOption>,
     pub asset_groups: Vec<GroupOption>,
     pub sections: Vec<McpMatrixSection>,
+    /// The tools could not be read: the page says so, and shows none.
+    pub tools_unreadable: bool,
 }
 
 #[derive(Template)]
@@ -169,6 +178,8 @@ pub struct McpAccessDetailTemplate {
     pub other_protocols_label: String,
     /// Same matrix as the edit form — modes from this access rule only.
     pub sections: Vec<McpMatrixSection>,
+    /// The tools could not be read: the page says so, and shows none.
+    pub tools_unreadable: bool,
     pub mcp_drift_iam: String,
     pub mcp_drift_iam_label: String,
 }
