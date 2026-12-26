@@ -142,6 +142,8 @@ pub async fn open_mcp_session(
     let (duration_cap, justification) =
         under_approval(gate, access_result.max_session_duration, justification);
 
+    // No connection is held while vauban-access answers.
+    drop(conn);
     if effective_tools_from_access(&state, &user.uuid, &asset)
         .await?
         .is_empty()
@@ -151,6 +153,12 @@ pub async fn open_mcp_session(
             asset.name
         )));
     }
+
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
 
     // VAU-012: same caps as SSH, RDP, and IACS. After access is granted,
     // before the proxy_sessions INSERT, so a denial allocates no row.

@@ -268,6 +268,8 @@ pub async fn connect_mcp(
         Some(state.config.mcp.session_ttl_clamped()),
     );
     let expires_at = Utc::now() + Duration::seconds(ttl);
+    // No connection is held while vauban-access answers.
+    drop(conn);
     let allowed_tools = match effective_tools_from_access(&state, &auth_user.uuid, &asset).await {
         Ok(t) => t,
         Err(e) => {
@@ -285,6 +287,14 @@ pub async fn connect_mcp(
             ),
         );
     }
+
+    let mut conn = match state.db_pool.get().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "DB pool for connect_mcp");
+            return fail_connect(is_htmx, flash, "Database unavailable");
+        }
+    };
 
     // VAU-012: same caps as SSH, RDP, and IACS. After access is granted,
     // before the proxy_sessions INSERT, so a denial allocates no row.

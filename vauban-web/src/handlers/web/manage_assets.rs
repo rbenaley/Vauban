@@ -600,6 +600,8 @@ pub async fn create_asset_web(
         minted,
     );
 
+    // No connection is held while the vault and the audit answer.
+    drop(conn);
     let (cfg, ty) = (&mut connection_config, parsed_asset_type);
     if let Some(ref vault) = state.vault_client
         && let Err(e) = encrypt_connection_config(vault, cfg, ty, &new_uuid).await
@@ -624,6 +626,26 @@ pub async fn create_asset_web(
             "/assets/manage/new",
         );
     }
+
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::error!(error = %e, "asset not created: no database connection");
+            if let Some(ref details) = forwarding {
+                crate::services::mcp_identity_key::correct_forwarding(
+                    &state,
+                    &auth_user.uuid,
+                    details,
+                    "not_created",
+                )
+                .await;
+            }
+            return flash_redirect(
+                flash.error("Database connection error. Please try again."),
+                "/assets/manage/new",
+            );
+        }
+    };
 
     // Issue #22 — stamp the audit pair on creation so the
     // Metadata UI surfaces "Created by" / "Updated by" without
@@ -663,6 +685,7 @@ pub async fn create_asset_web(
         ))
         .execute(&mut conn)
         .await;
+    drop(conn);
 
     if result.is_err()
         && let Some(ref details) = forwarding

@@ -122,6 +122,16 @@ pub(crate) fn access_failing(
             .unwrap();
         let key = shared::session_token::TokenIssuerKey::generate().expect("random");
         while let Ok(msg) = peer.recv() {
+            // Behind the whole router the roles are asked for too: allowed,
+            // as for the administrators these tests sign in.
+            if let Message::RbacCheck { request_id, .. } = msg {
+                let result = shared::messages::RbacResult {
+                    allowed: true,
+                    reason: None,
+                };
+                let _ = peer.send(&Message::RbacResponse { request_id, result });
+                continue;
+            }
             let Message::AccessRequest {
                 request_id,
                 request,

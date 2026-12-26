@@ -2376,6 +2376,15 @@ pub mod test_fixtures {
 mod tests {
     use super::*;
 
+    /// A configuration written when MCP had a recording switch still loads,
+    /// and the switch no longer does anything: there is nothing to turn off.
+    #[test]
+    fn an_old_mcp_recording_switch_is_read_and_ignored() {
+        let read = |text: &str| toml::from_str::<RecordingConfig>(text).map(|c| c.ssh);
+        assert_eq!(read("mcp = false"), Ok(true));
+        assert_eq!(read("mcp = false\nssh = false"), Ok(false));
+    }
+
     #[test]
     fn mcp_require_seal_defaults_on_and_bind_addr_is_obsolete() {
         let fresh = McpSettings::default();

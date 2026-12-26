@@ -817,6 +817,28 @@ pub async fn reap_left_over_visits(state: &AppState, since: chrono::DateTime<Utc
 
 #[cfg(test)]
 mod tests {
+    /// The second task is told no at once (it does not wait), and the
+    /// visit can be decided again once the first is done or gone.
+    #[test]
+    fn a_visit_is_decided_by_one_task_at_a_time() {
+        use super::Deciding;
+        let (visit, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let first = Deciding::claim(visit);
+        assert!(first.is_some());
+        assert!(Deciding::claim(visit).is_none());
+        // A refused claim gives nothing back: the first still holds it.
+        assert!(Deciding::claim(visit).is_none());
+        assert!(Deciding::claim(other).is_some());
+        drop(first);
+        assert!(Deciding::claim(visit).is_some());
+        let gone = std::thread::spawn(move || {
+            let _held = Deciding::claim(visit);
+            std::panic::panic_any("the task died");
+        });
+        assert!(gone.join().is_err());
+        assert!(Deciding::claim(visit).is_some());
+    }
+
     /// Wire: a cut's decision line and its correction, and the actors an
     /// undecided cut keeps (stored, then read by the deferred pass).
     #[test]

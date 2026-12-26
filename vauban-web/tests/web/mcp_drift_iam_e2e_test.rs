@@ -1463,3 +1463,36 @@ async fn a_drift_notify_over_the_proxy_link_cuts_the_visit() {
     assert_eq!(got, ("terminated".into(), Some("mandate_drift".into())));
     test_db::cleanup(&mut conn).await;
 }
+
+/// The account a drift deletes is renamed; the mail still names the person
+/// by the name the approvers know.
+#[tokio::test]
+#[serial]
+async fn the_drift_mail_keeps_the_real_name_of_the_account_it_deletes() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let approver =
+        create_admin_user(&mut conn, &app.auth_service, &unique_name("drift_reader")).await;
+    let fx = seed_rule(&mut conn, app, "soft_delete_user").await;
+    let state = enabled_mailer_state(app);
+    let (_, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    drift_tool(&state, &fx, visit, "purge_tasks").await.unwrap();
+    let now: String = users::table
+        .filter(users::id.eq(fx.subject.user.id))
+        .select(users::username)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(now.contains("_deleted_"), "{now}");
+    let bodies: Vec<String> = email_outbox::table
+        .filter(email_outbox::recipient.eq(&approver.user.email))
+        .select(email_outbox::body_text)
+        .load(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!(bodies[0].contains(&fx.subject.user.username));
+    assert!(!bodies[0].contains("_deleted_"), "{}", bodies[0]);
+    test_db::cleanup(&mut conn).await;
+}
