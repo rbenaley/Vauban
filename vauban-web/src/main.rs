@@ -358,8 +358,8 @@ fn init_access_client() -> anyhow::Result<Arc<AccessIpcClient>> {
 /// LDAPS have no in-process fallback: if the channel is missing or the
 /// descriptor does not parse, vauban-web refuses to start.
 fn init_auth_client() -> anyhow::Result<Arc<AuthIpcClient>> {
-    let read_fd = required_auth_fd("VAUBAN_AUTH_IPC_READ")?;
-    let write_fd = required_auth_fd("VAUBAN_AUTH_IPC_WRITE")?;
+    let read_fd = required_ipc_fd("VAUBAN_AUTH_IPC_READ")?;
+    let write_fd = required_ipc_fd("VAUBAN_AUTH_IPC_WRITE")?;
 
     // SAFETY: We are early in startup, before spawning async tasks.
     // Both descriptors are parsed before either variable is removed, so a
@@ -378,14 +378,14 @@ fn init_auth_client() -> anyhow::Result<Arc<AuthIpcClient>> {
     Ok(client)
 }
 
-/// Read one supervisor-injected auth IPC descriptor.
-fn required_auth_fd(var: &str) -> anyhow::Result<std::os::unix::io::RawFd> {
+/// Read one supervisor-injected IPC descriptor.
+fn required_ipc_fd(var: &str) -> anyhow::Result<std::os::unix::io::RawFd> {
     let raw = match std::env::var(var) {
         Ok(raw) => raw,
         Err(_) => {
             let err = anyhow::anyhow!(
                 "{var} is not set. vauban-web must be launched under vauban-supervisor \
-                 with vauban-auth wired up; standalone execution is not supported."
+                 with every service wired up; standalone execution is not supported."
             );
             tracing::error!("{err:#}");
             return Err(err);
@@ -445,47 +445,28 @@ fn init_vault_client() -> Option<Arc<VaultCryptoClient>> {
     }
 }
 
-/// Initialize the audit client if running under supervisor.
+/// Initialize the audit client.
 ///
-/// Returns `Some(Arc<AuditClient>)` if `VAUBAN_AUDIT_IPC_READ` and
-/// `VAUBAN_AUDIT_IPC_WRITE` are set (running under supervisor), `None`
-/// otherwise. When `None`, audit emissions become no-ops (dev/test).
-fn init_audit_client() -> Option<Arc<vauban_web::ipc::AuditClient>> {
-    use std::os::unix::io::RawFd;
+/// Without `VAUBAN_AUDIT_IPC_READ` and `VAUBAN_AUDIT_IPC_WRITE`, set by the
+/// supervisor, vauban-web refuses to start: an action whose audit line must
+/// come first would otherwise run and leave no trace.
+fn init_audit_client() -> anyhow::Result<Arc<vauban_web::ipc::AuditClient>> {
+    let read_fd = required_ipc_fd("VAUBAN_AUDIT_IPC_READ")?;
+    let write_fd = required_ipc_fd("VAUBAN_AUDIT_IPC_WRITE")?;
 
-    let read_fd: RawFd = match std::env::var("VAUBAN_AUDIT_IPC_READ") {
-        Ok(val) => match val.parse() {
-            Ok(fd) => fd,
-            Err(_) => return None,
-        },
-        Err(_) => return None,
-    };
-
-    let write_fd: RawFd = match std::env::var("VAUBAN_AUDIT_IPC_WRITE") {
-        Ok(val) => match val.parse() {
-            Ok(fd) => fd,
-            Err(_) => return None,
-        },
-        Err(_) => return None,
-    };
-
-    // Clear environment variables immediately for security.
     // SAFETY: We are early in startup, before spawning async tasks.
     unsafe {
         std::env::remove_var("VAUBAN_AUDIT_IPC_READ");
         std::env::remove_var("VAUBAN_AUDIT_IPC_WRITE");
     }
 
-    match vauban_web::ipc::AuditClient::new(read_fd, write_fd) {
-        Ok(client) => {
-            tracing::info!("Audit client initialized (running under supervisor)");
-            Some(client)
-        }
-        Err(e) => {
-            tracing::warn!("Failed to initialize audit client: {}", e);
-            None
-        }
-    }
+    let client = vauban_web::ipc::AuditClient::new(read_fd, write_fd).map_err(|e| {
+        let err = anyhow::anyhow!("Failed to initialize Audit IPC client: {e}");
+        tracing::error!("{err:#}");
+        err
+    })?;
+    tracing::info!("Audit client initialized (running under supervisor)");
+    Ok(client)
 }
 
 // Early startup uses eprintln! because tracing may not be initialized yet.
@@ -917,11 +898,11 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         tracing::info!("Vault IPC processing task started");
     }
 
-    // Create audit client if running under supervisor and spawn its ack/nack
-    // reader. Emissions flow through `services::audit::emit_audit{,_critical}`.
-    let audit_client = init_audit_client();
-    if let Some(ref client) = audit_client {
-        let client_clone = Arc::clone(client);
+    // Create the audit client (mandatory) and spawn its ack/nack reader.
+    // Emissions flow through `services::audit::emit_audit{,_critical}`.
+    let audit_client = init_audit_client()?;
+    {
+        let client_clone = Arc::clone(&audit_client);
         spawn_ipc_pump(
             "audit",
             async move { client_clone.process_incoming().await },
@@ -1030,7 +1011,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         proxy_db: proxy_db.clone(),
         supervisor: supervisor_client.clone(),
         vault_client,
-        audit_client,
+        audit_client: Some(audit_client),
         access_client,
         auth_ipc_client: Some(auth_ipc_client),
         mailer,
@@ -3255,15 +3236,26 @@ mod auth_ipc_boot_tests {
         write: Option<&str>,
         body: impl FnOnce() -> T,
     ) -> T {
+        with_ipc_env("AUTH", read, write, body)
+    }
+
+    fn with_ipc_env<T>(
+        service: &str,
+        read: Option<&str>,
+        write: Option<&str>,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        let read_var = &format!("VAUBAN_{service}_IPC_READ");
+        let write_var = &format!("VAUBAN_{service}_IPC_WRITE");
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        let prev_read = std::env::var("VAUBAN_AUTH_IPC_READ").ok();
-        let prev_write = std::env::var("VAUBAN_AUTH_IPC_WRITE").ok();
-        apply_env("VAUBAN_AUTH_IPC_READ", read);
-        apply_env("VAUBAN_AUTH_IPC_WRITE", write);
+        let prev_read = std::env::var(read_var).ok();
+        let prev_write = std::env::var(write_var).ok();
+        apply_env(read_var, read);
+        apply_env(write_var, write);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
-        restore_env("VAUBAN_AUTH_IPC_READ", prev_read);
-        restore_env("VAUBAN_AUTH_IPC_WRITE", prev_write);
+        restore_env(read_var, prev_read);
+        restore_env(write_var, prev_write);
         match result {
             Ok(value) => value,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -3271,7 +3263,7 @@ mod auth_ipc_boot_tests {
     }
 
     fn apply_env(var: &str, value: Option<&str>) {
-        // SAFETY: `with_auth_ipc_env` holds the env lock and restores the
+        // SAFETY: `with_ipc_env` holds the env lock and restores the
         // previous values before releasing it.
         match value {
             Some(value) => unsafe { std::env::set_var(var, value) },
@@ -3280,7 +3272,7 @@ mod auth_ipc_boot_tests {
     }
 
     fn restore_env(var: &str, value: Option<String>) {
-        // SAFETY: `with_auth_ipc_env` holds the env lock and restores the
+        // SAFETY: `with_ipc_env` holds the env lock and restores the
         // previous values before releasing it.
         match value {
             Some(value) => unsafe { std::env::set_var(var, value) },
@@ -3303,6 +3295,27 @@ mod auth_ipc_boot_tests {
             message.contains("VAUBAN_AUTH_IPC_READ is not set"),
             "{message}"
         );
+    }
+
+    /// Without its audit channel web does not start: it never serves
+    /// actions that leave no trace.
+    #[test]
+    fn attack_a_web_without_its_audit_channel_is_rejected() {
+        let cases = [
+            (None, None, "VAUBAN_AUDIT_IPC_READ is not set"),
+            (Some("4"), None, "VAUBAN_AUDIT_IPC_WRITE is not set"),
+            (
+                Some("x"),
+                Some("4"),
+                "VAUBAN_AUDIT_IPC_READ must be a valid",
+            ),
+        ];
+        for (read, write, expected) in cases {
+            let refused = with_ipc_env("AUDIT", read, write, || {
+                super::init_audit_client().map(|_| ()).unwrap_err()
+            });
+            assert!(format!("{refused:#}").contains(expected), "{refused:#}");
+        }
     }
 
     #[test]
