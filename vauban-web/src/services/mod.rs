@@ -22,6 +22,7 @@ pub mod auth;
 pub mod broadcast;
 pub mod broker_latency;
 pub mod connect_mfa;
+pub mod connection_test;
 pub mod connections;
 pub mod dashboard;
 pub mod db_mandate;

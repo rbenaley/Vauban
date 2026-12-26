@@ -46,7 +46,7 @@ use crate::models::asset::{
 };
 use crate::schema::asset_asset_groups::dsl as aag;
 use crate::schema::assets::dsl::*;
-use crate::services::{asset_credentials, provision_scope};
+use crate::services::{asset_credentials, connection_test, provision_scope};
 
 /// Get asset by UUID handler (admin zone).
 ///
@@ -1051,6 +1051,162 @@ pub async fn list_group_assets(
     Ok(Json(response))
 }
 
+/// A provisioning key did not say which identity it expects.
+const EXPECTED_FINGERPRINT_REQUIRED: &str = "expected_new_fingerprint is required: the fingerprint of the target, obtained from the target itself and not over this connection";
+
+/// The target is not who the caller expected.
+const UNEXPECTED_FINGERPRINT: &str = "The target does not present the expected fingerprint. Nothing was stored: check the address, and the fingerprint on the target itself.";
+
+/// A provisioning key asked for another identity than the pinned one.
+const PIN_REPLACEMENT_REFUSED: &str = "Another identity is pinned on this asset: a provision key cannot replace it. Use the web pages or an admin key.";
+
+/// One fingerprint, with or without the padding of its base64.
+fn same_fingerprint(a: &str, b: &str) -> bool {
+    a.trim_end_matches('=') == b.trim_end_matches('=')
+}
+
+/// What a pin that is already there means for a provisioning key. It is
+/// done if it is the one expected, and refused if it is another: the
+/// target is asked nothing in either case. `None`: nothing is pinned,
+/// or the caller is not held to this rule.
+fn existing_pin(
+    asset: &Asset,
+    flag: crate::models::asset::TrustAnchorFlag,
+    expected: Option<&str>,
+    caller: ApiCaller,
+) -> AppResult<Option<serde_json::Value>> {
+    if caller.provision_key().is_none() || flag.pin_in(&asset.connection_config).is_none() {
+        return Ok(None);
+    }
+    let config = &asset.connection_config;
+    let mismatch = config
+        .get(flag.key())
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let fingerprint = config
+        .get(flag.fingerprint_key())
+        .and_then(serde_json::Value::as_str);
+    match (fingerprint, expected) {
+        (Some(pinned), Some(expected)) if !mismatch && same_fingerprint(pinned, expected) => {
+            Ok(Some(serde_json::json!({
+                "success": true,
+                "already_pinned": true,
+                "fingerprint": pinned,
+            })))
+        }
+        _ => Err(AppError::Conflict(PIN_REPLACEMENT_REFUSED.to_string())),
+    }
+}
+
+/// Write what became of a request to pin an identity. An asset that is
+/// unknown, or not within reach, is not named in the log.
+fn audit_pin(
+    state: &AppState,
+    user: &AuthUser,
+    caller: ApiCaller,
+    asset_uuid_str: &str,
+    anchor: &'static str,
+    expected: Option<&str>,
+    pinned: &AppResult<(&'static str, serde_json::Value)>,
+) {
+    let Ok(asset_uuid) = Uuid::parse_str(asset_uuid_str) else {
+        return;
+    };
+    let (outcome, fingerprint) = match pinned {
+        Ok((outcome, answer)) => (
+            *outcome,
+            answer.get("fingerprint").or(answer.get("new_fingerprint")),
+        ),
+        Err(AppError::NotFound(_)) => return,
+        Err(AppError::Ipc(_)) => ("unreachable", None),
+        Err(AppError::Validation(_) | AppError::Conflict(_)) => ("refused", None),
+        Err(_) => ("failed", None),
+    };
+    connection_test::audit(
+        state,
+        shared::messages::AuditEventType::AssetAnchorPinned,
+        &user.uuid,
+        caller,
+        asset_uuid,
+        serde_json::json!({
+            "anchor": anchor,
+            "outcome": outcome,
+            "fingerprint": fingerprint,
+            // Free text of the request: kept only if it is one.
+            "expected_fingerprint": expected
+                .filter(|f| crate::services::pin_shape::is_fingerprint(f)),
+        }),
+    );
+}
+
+/// Test the connection of an asset (admin zone).
+///
+/// POST /api/v1/assets/manage/{uuid}/test-connection
+///
+/// Runs the test its type has ([`connection_test`]) against the stored
+/// destination. 200 when a test ran, whatever it found: `success`,
+/// `check`, `code` and `message` say it. 429 with `Retry-After` when the
+/// key or the asset is over its limit, or when every slot is taken; 503
+/// when the service that runs the test is not there. An asset in a group
+/// can still be tested.
+pub async fn test_connection(
+    State(state): State<AppState>,
+    user: AuthUser,
+    perms: PermissionContext,
+    caller: ApiCaller,
+    Path(asset_uuid_str): Path<String>,
+) -> AppResult<Response> {
+    if !perms.assets_manage {
+        return Err(AppError::forbidden("assets:manage"));
+    }
+    let asset_uuid = Uuid::parse_str(&asset_uuid_str)
+        .map_err(|_| AppError::Validation("Invalid UUID format".to_string()))?;
+    if let Some(seconds) = connection_test::key_must_wait(&state, caller).await? {
+        return Ok(connection_test::wait_response(seconds));
+    }
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
+    // Kill-switch, as for the detail of an asset.
+    if !state.config.industrial.enabled && asset.asset_type.is_iacs() {
+        return Err(AppError::NotFound("Asset not found".to_string()));
+    }
+    if let Some(seconds) = connection_test::asset_must_wait(&state, asset_uuid).await? {
+        return Ok(connection_test::wait_response(seconds));
+    }
+
+    let outcome =
+        connection_test::run(&state, &mut conn, &asset, &user.uuid, perms.assets_manage).await;
+    connection_test::audit(
+        &state,
+        shared::messages::AuditEventType::AssetConnectionTested,
+        &user.uuid,
+        caller,
+        asset_uuid,
+        match &outcome {
+            Some(o) => serde_json::json!({ "check": o.check, "outcome": o.code }),
+            None => serde_json::json!({ "outcome": "service_unavailable" }),
+        },
+    );
+    Ok(match outcome {
+        Some(o) if o.code == connection_test::CODE_BUSY => {
+            connection_test::wait_response(connection_test::BUSY_RETRY_SECONDS)
+        }
+        Some(o) => Json(o).into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "The service that runs this test is not available",
+                "status": 503,
+            })),
+        )
+            .into_response(),
+    })
+}
+
 /// Fetch SSH host key API endpoint (admin zone).
 ///
 /// POST /api/v1/assets/manage/{uuid}/ssh-host-key
@@ -1070,24 +1226,59 @@ pub async fn fetch_ssh_host_key_api(
     caller: ApiCaller,
     Path(asset_uuid_str): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
-) -> AppResult<Json<serde_json::Value>> {
+) -> AppResult<Response> {
     if !perms.assets_manage {
         return Err(AppError::forbidden("assets:manage"));
     }
+    // A provisioning key counts its fetches with its tests; the other
+    // keys never had a limit here.
+    if caller.provision_key().is_some()
+        && let Some(seconds) = connection_test::key_must_wait(&state, caller).await?
+    {
+        return Ok(connection_test::wait_response(seconds));
+    }
+    let expected = params.get("expected_new_fingerprint").cloned();
+    let pinned = pin_ssh_host_key(&state, &user, &perms, caller, &asset_uuid_str, &params).await;
+    audit_pin(
+        &state,
+        &user,
+        caller,
+        &asset_uuid_str,
+        "ssh_host_key",
+        expected.as_deref(),
+        &pinned,
+    );
+    pinned.map(|(_, answer)| Json(answer).into_response())
+}
 
+/// The work of [`fetch_ssh_host_key_api`]: what happened, for the audit log, and the
+/// answer.
+async fn pin_ssh_host_key(
+    state: &AppState,
+    user: &AuthUser,
+    perms: &PermissionContext,
+    caller: ApiCaller,
+    asset_uuid_str: &str,
+    params: &std::collections::HashMap<String, String>,
+) -> AppResult<(&'static str, serde_json::Value)> {
     let confirm = params.get("confirm").map(|v| v == "true").unwrap_or(false);
     // A confirmation names the change it accepts: the two fingerprints
     // the `key_changed` answer reported. Refused before the target is
     // asked anything.
     let expected_old = params.get("expected_old_fingerprint").map(String::as_str);
     let expected_new = params.get("expected_new_fingerprint").map(String::as_str);
+    if caller.provision_key().is_some() && expected_new.is_none() {
+        return Err(AppError::Validation(
+            EXPECTED_FINGERPRINT_REQUIRED.to_string(),
+        ));
+    }
     if confirm && (expected_old.is_none() || expected_new.is_none()) {
         return Err(AppError::Validation(
             crate::models::asset::PIN_CONFIRM_PARAMS_MESSAGE.to_string(),
         ));
     }
 
-    let asset_uuid = Uuid::parse_str(&asset_uuid_str)
+    let asset_uuid = Uuid::parse_str(asset_uuid_str)
         .map_err(|_| AppError::Validation("Invalid UUID format".to_string()))?;
 
     let proxy_client = state
@@ -1124,6 +1315,15 @@ pub async fn fetch_ssh_host_key_api(
         .and_then(|v| v.as_str())
         .map(String::from);
 
+    if let Some(answer) = existing_pin(
+        &asset,
+        crate::models::asset::TrustAnchorFlag::SshHostKeyMismatch,
+        expected_new,
+        caller,
+    )? {
+        return Ok(("already_pinned", answer));
+    }
+
     // In sandboxed mode (Capsicum), the supervisor brokers the TCP
     // connection and passes the FD to the SSH proxy via SCM_RIGHTS.
     let supervisor_ref = state.supervisor.as_deref();
@@ -1149,6 +1349,18 @@ pub async fn fetch_ssh_host_key_api(
         )
         .await?;
 
+    // The first pin is the one nothing vouches for: it is what the
+    // caller expected, or it is not stored.
+    if stored_host_key.is_none()
+        && expected_new.is_some_and(|expected| !same_fingerprint(expected, &fingerprint))
+    {
+        tracing::warn!(
+            asset_uuid = %asset_uuid,
+            "The target does not present the expected identity: nothing is pinned"
+        );
+        return Err(AppError::Conflict(UNEXPECTED_FINGERPRINT.to_string()));
+    }
+
     let old_fp = stored_fingerprint.as_deref().unwrap_or("unknown");
     if let Some(ref old_key) = stored_host_key
         && old_key != &host_key
@@ -1167,17 +1379,20 @@ pub async fn fetch_ssh_host_key_api(
             new_fingerprint = %fingerprint,
             "SSH host key CHANGED on remote server - possible MITM attack"
         );
-        return Ok(Json(serde_json::json!({
-            "success": false,
-            "key_changed": true,
-            "old_fingerprint": old_fp,
-            "new_fingerprint": fingerprint,
-            "message": "The remote server's SSH host key has changed. \
-                This could indicate a man-in-the-middle attack. \
-                To accept the new key, repeat the request with confirm=true, \
-                expected_old_fingerprint and expected_new_fingerprint set to \
-                the two fingerprints of this answer."
-        })));
+        return Ok((
+            "changed",
+            serde_json::json!({
+                "success": false,
+                "key_changed": true,
+                "old_fingerprint": old_fp,
+                "new_fingerprint": fingerprint,
+                "message": "The remote server's SSH host key has changed. \
+                    This could indicate a man-in-the-middle attack. \
+                    To accept the new key, repeat the request with confirm=true, \
+                    expected_old_fingerprint and expected_new_fingerprint set to \
+                    the two fingerprints of this answer."
+            }),
+        ));
     }
 
     // Issue #22 — fetching/refreshing the SSH host key mutates
@@ -1202,11 +1417,14 @@ pub async fn fetch_ssh_host_key_api(
         ));
     }
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "host_key": host_key,
-        "fingerprint": fingerprint,
-    })))
+    Ok((
+        "pinned",
+        serde_json::json!({
+            "success": true,
+            "host_key": host_key,
+            "fingerprint": fingerprint,
+        }),
+    ))
 }
 
 /// The detail of an asset, with the UUID of its SQL gateway when it
@@ -1304,24 +1522,59 @@ pub async fn fetch_rdp_server_cert_api(
     caller: ApiCaller,
     Path(asset_uuid_str): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
-) -> AppResult<Json<serde_json::Value>> {
+) -> AppResult<Response> {
     if !perms.assets_manage {
         return Err(AppError::forbidden("assets:manage"));
     }
+    // A provisioning key counts its fetches with its tests; the other
+    // keys never had a limit here.
+    if caller.provision_key().is_some()
+        && let Some(seconds) = connection_test::key_must_wait(&state, caller).await?
+    {
+        return Ok(connection_test::wait_response(seconds));
+    }
+    let expected = params.get("expected_new_fingerprint").cloned();
+    let pinned = pin_rdp_server_cert(&state, &user, &perms, caller, &asset_uuid_str, &params).await;
+    audit_pin(
+        &state,
+        &user,
+        caller,
+        &asset_uuid_str,
+        "rdp_server_cert",
+        expected.as_deref(),
+        &pinned,
+    );
+    pinned.map(|(_, answer)| Json(answer).into_response())
+}
 
+/// The work of [`fetch_rdp_server_cert_api`]: what happened, for the audit log, and the
+/// answer.
+async fn pin_rdp_server_cert(
+    state: &AppState,
+    user: &AuthUser,
+    perms: &PermissionContext,
+    caller: ApiCaller,
+    asset_uuid_str: &str,
+    params: &std::collections::HashMap<String, String>,
+) -> AppResult<(&'static str, serde_json::Value)> {
     let confirm = params.get("confirm").map(|v| v == "true").unwrap_or(false);
     // A confirmation names the change it accepts: the two fingerprints
     // the `key_changed` answer reported. Refused before the target is
     // asked anything.
     let expected_old = params.get("expected_old_fingerprint").map(String::as_str);
     let expected_new = params.get("expected_new_fingerprint").map(String::as_str);
+    if caller.provision_key().is_some() && expected_new.is_none() {
+        return Err(AppError::Validation(
+            EXPECTED_FINGERPRINT_REQUIRED.to_string(),
+        ));
+    }
     if confirm && (expected_old.is_none() || expected_new.is_none()) {
         return Err(AppError::Validation(
             crate::models::asset::PIN_CONFIRM_PARAMS_MESSAGE.to_string(),
         ));
     }
 
-    let asset_uuid = Uuid::parse_str(&asset_uuid_str)
+    let asset_uuid = Uuid::parse_str(asset_uuid_str)
         .map_err(|_| AppError::Validation("Invalid UUID format".to_string()))?;
 
     let proxy_client = state
@@ -1358,6 +1611,15 @@ pub async fn fetch_rdp_server_cert_api(
         .and_then(|v| v.as_str())
         .map(String::from);
 
+    if let Some(answer) = existing_pin(
+        &asset,
+        crate::models::asset::TrustAnchorFlag::RdpServerCertMismatch,
+        expected_new,
+        caller,
+    )? {
+        return Ok(("already_pinned", answer));
+    }
+
     let supervisor_ref = state.supervisor.as_deref();
     let asset_uuid_str_for_token = asset_uuid.to_string();
     let identity = crate::ipc::CertFetchIdentity {
@@ -1375,6 +1637,18 @@ pub async fn fetch_rdp_server_cert_api(
             Some(identity),
         )
         .await?;
+
+    // The first pin is the one nothing vouches for: it is what the
+    // caller expected, or it is not stored.
+    if stored_spki.is_none()
+        && expected_new.is_some_and(|expected| !same_fingerprint(expected, &fingerprint))
+    {
+        tracing::warn!(
+            asset_uuid = %asset_uuid,
+            "The target does not present the expected identity: nothing is pinned"
+        );
+        return Err(AppError::Conflict(UNEXPECTED_FINGERPRINT.to_string()));
+    }
 
     let old_fp = stored_fingerprint.as_deref().unwrap_or("unknown");
     if let Some(ref old_spki) = stored_spki
@@ -1394,18 +1668,21 @@ pub async fn fetch_rdp_server_cert_api(
             new_fingerprint = %fingerprint,
             "RDP server certificate CHANGED on remote server - possible MITM attack"
         );
-        return Ok(Json(serde_json::json!({
-            "success": false,
-            "key_changed": true,
-            "old_fingerprint": old_fp,
-            "new_fingerprint": fingerprint,
-            "message": "The remote server's RDP TLS certificate has changed. \
-                This could indicate a man-in-the-middle attack. \
-                To accept the new certificate, repeat the request with \
-                confirm=true, expected_old_fingerprint and \
-                expected_new_fingerprint set to the two fingerprints of this \
-                answer."
-        })));
+        return Ok((
+            "changed",
+            serde_json::json!({
+                "success": false,
+                "key_changed": true,
+                "old_fingerprint": old_fp,
+                "new_fingerprint": fingerprint,
+                "message": "The remote server's RDP TLS certificate has changed. \
+                    This could indicate a man-in-the-middle attack. \
+                    To accept the new certificate, repeat the request with \
+                    confirm=true, expected_old_fingerprint and \
+                    expected_new_fingerprint set to the two fingerprints of this \
+                    answer."
+            }),
+        ));
     }
 
     let actor_id = crate::services::audit_authors::resolve_actor_id(&mut conn, &user.uuid).await;
@@ -1424,11 +1701,14 @@ pub async fn fetch_rdp_server_cert_api(
         ));
     }
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "server_spki": server_spki,
-        "fingerprint": fingerprint,
-    })))
+    Ok((
+        "pinned",
+        serde_json::json!({
+            "success": true,
+            "server_spki": server_spki,
+            "fingerprint": fingerprint,
+        }),
+    ))
 }
 
 /// VAU-001: get the RDP server-certificate verification status for an asset

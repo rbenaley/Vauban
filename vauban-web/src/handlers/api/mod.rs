@@ -66,7 +66,7 @@ pub use groups::list_group_members;
 pub use manage_assets::{
     create_asset, fetch_rdp_server_cert_api, fetch_ssh_host_key_api, get_asset,
     get_rdp_server_cert_status, get_ssh_host_key_status, list_asset_groups, list_group_assets,
-    update_asset,
+    test_connection, update_asset,
 };
 pub use sessions::{create_session, get_session, list_sessions, terminate_session};
 pub use vault_secrets::{get_vault_secret, get_vault_secret_value, list_vault_secrets};

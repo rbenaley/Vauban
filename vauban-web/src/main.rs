@@ -2592,6 +2592,10 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
                         get(handlers::api::get_rdp_server_cert_status)
                             .post(handlers::api::fetch_rdp_server_cert_api),
                     )
+                    .route(
+                        "/{uuid}/test-connection",
+                        post(handlers::api::test_connection),
+                    )
                     .route_layer(axum::middleware::from_fn(
                         middleware::require_assets_manage::require_assets_manage,
                     )),

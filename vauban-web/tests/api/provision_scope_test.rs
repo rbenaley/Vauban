@@ -16,6 +16,9 @@ use crate::fixtures::{
 };
 use vauban_web::models::api_key::ApiKeyScope;
 
+/// What a provisioning key must send to pin an identity.
+const EXPECTING: &str = "expected_new_fingerprint=SHA256:expected";
+
 pub struct Scene {
     pub app: &'static TestApp,
     pub conn: vauban_web::db::DbConnection,
@@ -148,9 +151,17 @@ async fn attack_provision_key_on_an_asset_that_is_not_its_own_is_rejected() {
                 Some(json!({ "description": "x" })),
             ),
             (Method::GET, format!("/{id}/ssh-host-key"), None),
-            (Method::POST, format!("/{id}/ssh-host-key"), None),
+            (
+                Method::POST,
+                format!("/{id}/ssh-host-key?{EXPECTING}"),
+                None,
+            ),
             (Method::GET, format!("/{id}/rdp-server-cert"), None),
-            (Method::POST, format!("/{id}/rdp-server-cert"), None),
+            (
+                Method::POST,
+                format!("/{id}/rdp-server-cert?{EXPECTING}"),
+                None,
+            ),
         ] {
             let (status, body) = s.key.call(method.clone(), &path, body).await;
             assert_eq!(status, 404, "{method} {path}: {body}");
@@ -198,7 +209,7 @@ async fn an_asset_in_a_group_is_read_only_until_it_leaves() {
     }
     let (status, body) = s.key.put(&id, json!({ "description": "late" })).await;
     assert_eq!(status, 409, "{body}");
-    let (status, body) = s.key.post(&format!("/{id}/ssh-host-key")).await;
+    let (status, body) = s.key.post(&format!("/{id}/ssh-host-key?{EXPECTING}")).await;
     assert_eq!(status, 409, "{body}");
     assert_eq!(s.admin.put(&id, json!({ "description": "x" })).await.0, 200);
 

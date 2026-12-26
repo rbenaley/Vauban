@@ -44,7 +44,7 @@ pub struct ConnectSshResponse {
 /// raised only if its pin is still the stored one: a mismatch against a
 /// pin that an administrator has replaced meanwhile says nothing about
 /// the new one.
-async fn flag_ssh_host_key_mismatch(
+pub(crate) async fn flag_ssh_host_key_mismatch(
     conn: &mut diesel_async::AsyncPgConnection,
     asset_uuid: ::uuid::Uuid,
     seen_config: &serde_json::Value,
@@ -1174,7 +1174,7 @@ pub struct TestKeyAuthForm {
 }
 
 /// Resolve the effective SSH username for a one-shot admin operation.
-fn resolve_ssh_username(asset: &crate::models::asset::Asset) -> String {
+pub(crate) fn resolve_ssh_username(asset: &crate::models::asset::Asset) -> String {
     asset
         .connection_config
         .get("username")
@@ -1435,71 +1435,33 @@ pub async fn test_ssh_key_auth(
         return htmx_error_response("Key-based auth test is only available for SSH assets");
     }
 
-    let private_key_ciphertext = match asset
-        .connection_config
-        .get("private_key")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+    // The same test as the API; only the words are the page's.
+    use crate::services::connection_test::{SshKeyTestRefusal, ssh_key};
+    let username = resolve_ssh_username(&asset);
+    match ssh_key(
+        &state,
+        &proxy_client,
+        &mut conn,
+        &asset,
+        &auth_user.uuid,
+        perms.assets_manage,
+    )
+    .await
     {
-        Some(c) => c.to_string(),
-        None => {
+        Ok(()) => {}
+        Err(SshKeyTestRefusal::NoPrivateKey) => {
             return htmx_error_response(
                 "This asset has no SSH private key to test. Import or generate a key pair first.",
             );
         }
-    };
-    let passphrase_ciphertext = asset
-        .connection_config
-        .get("passphrase")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-
-    let expected_host_key = match asset
-        .connection_config
-        .get("ssh_host_key")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(k) => k.to_string(),
-        None => {
+        Err(SshKeyTestRefusal::NoPinnedHostKey) => {
             return htmx_error_response(
                 "Pin the SSH host key first (Fetch Host Key) before testing authentication.",
             );
         }
-    };
-
-    let username = resolve_ssh_username(&asset);
-    let supervisor_ref = state.supervisor.as_deref();
-    let asset_uuid_str_for_token = asset_uuid.to_string();
-    let identity = crate::ipc::HostKeyFetchIdentity {
-        access_client: state.access_client.as_ref(),
-        user_uuid: &auth_user.uuid,
-        asset_uuid: &asset_uuid_str_for_token,
-        caller_has_assets_manage: perms.assets_manage,
-        probe: false,
-    };
-
-    if let Err(e) = proxy_client
-        .test_key_auth(
-            &asset.hostname,
-            asset.port as u16,
-            &username,
-            &private_key_ciphertext,
-            passphrase_ciphertext,
-            Some(expected_host_key),
-            supervisor_ref,
-            Some(identity),
-        )
-        .await
-    {
-        tracing::info!(asset_uuid = %asset_uuid, error = %e, "SSH key-based auth test failed");
-        if crate::services::ssh_open_failure::of_error(&e)
-            == Some(shared::messages::SshOpenFailure::HostKeyMismatch)
-        {
-            flag_ssh_host_key_mismatch(&mut conn, asset_uuid, &asset.connection_config).await;
+        Err(SshKeyTestRefusal::Failed(e)) => {
+            return htmx_error_response(crate::services::ssh_open_failure::operation_message(&e));
         }
-        return htmx_error_response(crate::services::ssh_open_failure::operation_message(&e));
     }
 
     tracing::info!(asset_uuid = %asset_uuid, "SSH key-based auth test succeeded");

@@ -661,7 +661,7 @@ pub async fn connect_rdp(
 /// The caller decides that this is a mismatch from the proxy's typed code
 /// (`rdp_open_failure::is_certificate_mismatch`), never from the wording
 /// of an error: text can be written by the target.
-async fn flag_rdp_cert_mismatch(
+pub(crate) async fn flag_rdp_cert_mismatch(
     conn: &mut diesel_async::AsyncPgConnection,
     asset_uuid: uuid::Uuid,
     seen_config: &serde_json::Value,
