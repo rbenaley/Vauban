@@ -1008,7 +1008,7 @@ async fn policy_recheck_cuts_every_protocol_with_no_rule_left() {
 
 /// A web client of a fake proxy-mcp whose pump runs; the peer is the
 /// proxy's end.
-fn proxy_link() -> (Arc<ProxyMcpClient>, IpcChannel) {
+pub(crate) fn proxy_link() -> (Arc<ProxyMcpClient>, IpcChannel) {
     let (web_side, peer) = IpcChannel::pair().unwrap();
     let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
     std::mem::forget(web_side);

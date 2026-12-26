@@ -7,9 +7,14 @@ use axum_test::{TestResponse, TestServer};
 use diesel::QueryDsl;
 use diesel_async::RunQueryDsl;
 use serial_test::serial;
+use shared::messages::Message;
 use vauban_web::schema::mcp_recording_seals as seals;
-use vauban_web::services::mcp_evidence::{ALTERED_MESSAGE, keep_from_proxy};
+use vauban_web::services::mcp_evidence::{
+    ALTERED_MESSAGE, Integrity, Part, body, check, keep_from_proxy, note_alteration, read,
+};
 
+use super::mcp_failure_paths_e2e_test::dead_pool;
+use super::mcp_recheck_paths_e2e_test::{capture, logged, proxy_link};
 use super::mcp_unsealed_recording_e2e_test::Rig;
 use crate::common::{TestApp, build_test_router, fake_audit, test_db};
 use crate::fixtures::{create_admin_user, create_test_user, unique_name};
@@ -314,6 +319,120 @@ async fn attack_a_replay_without_a_digest_is_not_said_verified() {
     let page = reader.page().await.text();
     assert!(page.contains("Verified: the journal."));
     assert!(!page.contains("Verified: the files"));
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The proxy's word travels over its real link: lost while web starts, kept
+/// once web is ready, refused and logged when it names no visit.
+#[tokio::test]
+#[serial]
+async fn e2e_the_word_of_the_proxy_is_kept_from_its_link() {
+    let app = TestApp::spawn().await;
+    let rig = sealed(app).await;
+    let (logs, _guard) = capture();
+    let (client, proxy) = proxy_link();
+    let word = |session_id: &str| Message::McpRecordingSealed {
+        session_id: session_id.into(),
+        journal_blake3: hex(JOURNAL),
+        replay_blake3: hex(REPLAY),
+    };
+    let uuid = rig.uuid.to_string();
+    proxy.send(&word(&uuid)).unwrap();
+    logged(&logs, "MCP recording digests dropped").await;
+    client.set_runtime(rig.state.clone());
+    proxy.send(&word("no-uuid")).unwrap();
+    logged(&logs, "MCP recording digests not kept").await;
+    proxy.send(&word(&uuid)).unwrap();
+    let mut conn = app.get_conn().await;
+    let mut kept = None;
+    for _ in 0..500 {
+        kept = read(&mut conn, rig.uuid).await.unwrap();
+        if kept.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let kept = kept.expect("the proxy's word is kept");
+    assert_eq!(kept.journal_blake3, hex(JOURNAL));
+    assert_eq!(kept.replay_blake3, Some(hex(REPLAY)));
+    write(&rig, FORGED, REPLAY);
+    rig.hydrate(app).await;
+    Reader::new(app, &rig, true)
+        .await
+        .sees_an_alteration()
+        .await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the file is rewritten after its check, while it is sent. The
+/// reader never gets a complete answer, and the recording is marked.
+#[tokio::test]
+#[serial]
+async fn attack_a_recording_rewritten_while_it_is_sent_is_cut_and_marked() {
+    let app = TestApp::spawn().await;
+    let rig = sealed(app).await;
+    proxy_seals(&rig).await;
+    let dir = format!("2026/12/{}/", rig.uuid);
+    let sending = body(&rig.state, rig.uuid, &dir, Part::Journal)
+        .await
+        .unwrap();
+    // In place: the file already open is the one that changes.
+    rig.write("session.mcp.jsonl", FORGED);
+    assert!(axum::body::to_bytes(sending, usize::MAX).await.is_err());
+    for _ in 0..500 {
+        if marked(app, &rig).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(marked(app, &rig).await);
+    assert_eq!(alterations(&rig), 1);
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The database, the supervisor or the disk does not answer: nothing is
+/// served, and nothing is said verified.
+#[tokio::test]
+#[serial]
+async fn attack_a_recording_that_cannot_be_checked_is_not_shown() {
+    let app = TestApp::spawn().await;
+    let rig = sealed(app).await;
+    proxy_seals(&rig).await;
+    let dir = format!("2026/12/{}/", rig.uuid);
+
+    let mut down = rig.state.clone();
+    down.db_pool = dead_pool(app).db_pool;
+    assert!(body(&down, rig.uuid, &dir, Part::Journal).await.is_err());
+    assert_eq!(check(&down, rig.uuid, &dir).await, Integrity::Unreadable);
+    let (uuid, digest) = (rig.uuid.to_string(), hex(JOURNAL));
+    assert!(keep_from_proxy(&down, &uuid, &digest, "").await.is_err());
+    // Its alteration is said in the audit log, and not marked.
+    note_alteration(
+        &down.db_pool,
+        down.audit_client.as_deref(),
+        rig.uuid,
+        "session.cast",
+    )
+    .await;
+    assert_eq!(alterations(&rig), 1);
+    assert!(!marked(app, &rig).await);
+
+    let mut alone = rig.state.clone();
+    alone.supervisor = None;
+    assert!(body(&alone, rig.uuid, &dir, Part::Journal).await.is_err());
+
+    // A folder in place of the file: opened, never read.
+    let journal = rig.dir.path().join(&dir).join("session.mcp.jsonl");
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    assert!(
+        body(&rig.state, rig.uuid, &dir, Part::Journal)
+            .await
+            .is_err()
+    );
+    assert!(!marked(app, &rig).await, "unreadable is not altered");
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }

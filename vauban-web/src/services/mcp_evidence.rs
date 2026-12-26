@@ -483,6 +483,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_that_cannot_be_read_ends_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let sent = guarded(File::open(dir.path()).unwrap(), hex(b""), || {
+            panic!("unreadable is not altered")
+        });
+        let pieces: Vec<_> = futures_util::StreamExt::collect(sent).await;
+        assert!(matches!(&pieces[..], [Err(_)]));
+    }
+
+    #[tokio::test]
     async fn an_empty_file_is_sent_empty() {
         assert_eq!(received(file(b""), hex(b"")).await, (vec![], true, 0));
     }
