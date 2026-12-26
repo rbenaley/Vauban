@@ -6,6 +6,9 @@
                 <h3 class="text-lg font-medium text-gray-900 dark:text-white">Create API Key</h3>
             </div>
             <div class="px-6 py-4 space-y-4">
+                {% if let Some(message) = error %}
+                <p role="alert" class="rounded-md bg-red-50 dark:bg-red-900/20 p-3 text-sm text-red-700 dark:text-red-300">{{ message }}</p>
+                {% endif %}
                 <div>
                     <label for="name" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Name</label>
                     <input type="text" name="name" id="name" required
@@ -30,11 +33,37 @@
                                    class="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 dark:border-gray-600 dark:bg-gray-700">
                             <span class="ml-2 text-sm text-gray-600 dark:text-gray-400">Secrets</span>
                         </label>
+                        {% if can_issue_admin %}
+                        <label class="inline-flex items-center ml-4">
+                            <input type="checkbox" name="scopes" value="admin"
+                                   class="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 dark:border-gray-600 dark:bg-gray-700">
+                            <span class="ml-2 text-sm text-gray-600 dark:text-gray-400">Admin</span>
+                        </label>
+                        {% endif %}
+                        {% if can_issue_provision %}
+                        <label class="inline-flex items-center ml-4">
+                            <input type="checkbox" name="scopes" value="provision"
+                                   class="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 dark:border-gray-600 dark:bg-gray-700">
+                            <span class="ml-2 text-sm text-gray-600 dark:text-gray-400">Provision</span>
+                        </label>
+                        {% endif %}
                     </div>
                     <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
                         The <span class="font-medium">Secrets</span> scope only grants the Vault Secrets API
                         (<code class="text-xs">/api/v1/vault/*</code>) and nothing else; the other scopes never grant it.
                     </p>
+                    {% if can_issue_admin %}
+                    <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                        The <span class="font-medium">Admin</span> scope reaches every API route your own rights allow, except the Vault Secrets API.
+                    </p>
+                    {% endif %}
+                    {% if can_issue_provision %}
+                    <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                        The <span class="font-medium">Provision</span> scope is used alone. The key creates, configures and tests its own assets, and nothing else.
+                        It can no longer change an asset once that asset joins a group.
+                        Access rules on <span class="font-medium">All assets</span> apply to a new asset at once, before it has a group.
+                    </p>
+                    {% endif %}
                 </div>
                 <div>
                     <label for="expires_in_days" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Expires in (days)</label>

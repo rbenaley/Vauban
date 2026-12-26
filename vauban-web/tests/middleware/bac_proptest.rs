@@ -34,8 +34,8 @@ use vauban_web::middleware::AuthUser;
 /// Map a 31-bit mask onto the 31 boolean fields of
 /// [`PermissionContext`]. The mapping is arbitrary but FIXED; the
 /// properties only rely on being able to reach any combination.
-fn perms_from_bits(bits: u32) -> PermissionContext {
-    let b = |i: u32| bits & (1 << i) != 0;
+fn perms_from_bits(bits: u64) -> PermissionContext {
+    let b = |i: u64| bits & (1_u64 << i) != 0;
     PermissionContext {
         users_read: b(0),
         users_write: b(1),
@@ -68,6 +68,8 @@ fn perms_from_bits(bits: u32) -> PermissionContext {
         assets_connect_mysql: b(28),
         assets_connect_postgres: b(29),
         sessions_observe: b(30),
+        api_keys_issue_admin: b(31),
+        api_keys_issue_provision: b(32),
     }
 }
 
@@ -174,7 +176,7 @@ proptest! {
     /// flip the decision (a `role:user` granted a bag of unrelated
     /// permissions still cannot cross a fence it does not hold).
     #[test]
-    fn gate_decision_depends_only_on_its_flag(bits in any::<u32>()) {
+    fn gate_decision_depends_only_on_its_flag(bits in any::<u64>()) {
         let rt = runtime();
         for (name, gate, flag) in gates() {
             let perms = perms_from_bits(bits);
@@ -202,7 +204,7 @@ proptest! {
     /// the path leaks through the 403.
     #[test]
     fn denied_response_is_path_independent(
-        bits in any::<u32>(),
+        bits in any::<u64>(),
         segments in prop::collection::vec("[a-zA-Z0-9._~-]{1,24}", 1..4),
     ) {
         let rt = runtime();
@@ -268,11 +270,11 @@ fn perms_from_bits_covers_every_field() {
     // All bits set -> every field true. A newly added field would
     // stay at its `Default::default()` (false) and trip the debug
     // formatting comparison below.
-    let all = perms_from_bits(u32::MAX);
+    let all = perms_from_bits(u64::MAX);
     let dump = format!("{:?}", all);
     assert!(
         !dump.contains("false"),
-        "perms_from_bits(u32::MAX) left at least one field false — a new \
+        "perms_from_bits(u64::MAX) left at least one field false — a new \
          PermissionContext field was added without extending the proptest \
          mapping: {}",
         dump

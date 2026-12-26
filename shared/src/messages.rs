@@ -3404,11 +3404,22 @@ pub enum AuditEventType {
     /// access rule withdrawn, login expired, revalidation unavailable.
     /// Details carry the observation id, the duration and the cause.
     SessionObservationRevoked,
+    // ---- appended for asset provisioning over the API ----
+    /// API key (`vbn_`) issued from the account pages. Details carry the
+    /// key UUID, its scopes and its expiry. Never the key nor its hash.
+    ApiKeyIssued,
+    /// The API was asked to pin the identity of an asset (SSH host key,
+    /// RDP certificate). Details carry the asset, the key and the
+    /// outcome, whether it was stored or refused.
+    AssetAnchorPinned,
+    /// The API was asked to test the connection of an asset. Details
+    /// carry the asset, the key and the outcome code.
+    AssetConnectionTested,
 }
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 90;
+    pub const COUNT: usize = 93;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -3502,6 +3513,9 @@ impl AuditEventType {
         AuditEventType::SessionObservationStopped,
         AuditEventType::SessionObservationDenied,
         AuditEventType::SessionObservationRevoked,
+        AuditEventType::ApiKeyIssued,
+        AuditEventType::AssetAnchorPinned,
+        AuditEventType::AssetConnectionTested,
     ];
 
     /// Coarse category, for log pivoting and the drift test. EXHAUSTIVE match
@@ -3557,7 +3571,9 @@ impl AuditEventType {
             | AuditEventType::PolicyChange => "policy",
             AuditEventType::AssetCreated
             | AuditEventType::AssetUpdated
-            | AuditEventType::AssetDeleted => "asset",
+            | AuditEventType::AssetDeleted
+            | AuditEventType::AssetAnchorPinned
+            | AuditEventType::AssetConnectionTested => "asset",
             AuditEventType::ApprovalRequested
             | AuditEventType::ApprovalGranted
             | AuditEventType::ApprovalDenied
@@ -3597,7 +3613,9 @@ impl AuditEventType {
             | AuditEventType::McpContestationResolved
             | AuditEventType::McpToolCallUpstreamFailed
             | AuditEventType::McpToolDefinitionDrift => "mcp",
-            AuditEventType::ApiKeyRevoked | AuditEventType::ApiKeyRotated => "user",
+            AuditEventType::ApiKeyRevoked
+            | AuditEventType::ApiKeyRotated
+            | AuditEventType::ApiKeyIssued => "user",
         }
     }
 }
@@ -5900,7 +5918,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 90);
+        assert_eq!(AuditEventType::COUNT, 93);
     }
 
     #[test]

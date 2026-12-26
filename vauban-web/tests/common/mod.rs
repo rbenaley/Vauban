@@ -739,9 +739,10 @@ impl TestApp {
             // No vault, except in the provisioning variant: several
             // tests check what happens without one.
             vault_client: provisioning.then(provisioning_mocks::spawn_vault),
-            audit_client: None, // No audit sink in tests (emissions no-op)
-            access_client,      // Real Casbin-backed IPC client
-            auth_ipc_client,    // Optional in-process Auth IPC (LDAP tests only)
+            // No audit sink either (emissions are no-ops), except there.
+            audit_client: provisioning.then(provisioning_mocks::spawn_audit),
+            access_client,   // Real Casbin-backed IPC client
+            auth_ipc_client, // Optional in-process Auth IPC (LDAP tests only)
             mailer: vauban_web::services::mailer::Mailer::new(
                 std::sync::Arc::new(tokio::sync::Notify::new()),
                 false, // disabled in tests; Mailer::queue is a no-op

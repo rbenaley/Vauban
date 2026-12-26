@@ -71,6 +71,10 @@ pub enum ApiKeyScope {
     Write,
     Admin,
     Secrets,
+    /// Create, configure and test the assets this very key created, and
+    /// nothing else. Exclusive: a key that carries it with another scope
+    /// has no scope at all (see `middleware::api_key`).
+    Provision,
 }
 
 impl ApiKeyScope {
@@ -80,6 +84,7 @@ impl ApiKeyScope {
             Self::Write => "write",
             Self::Admin => "admin",
             Self::Secrets => "secrets",
+            Self::Provision => "provision",
         }
     }
 
@@ -89,6 +94,7 @@ impl ApiKeyScope {
             "write" => Some(Self::Write),
             "admin" => Some(Self::Admin),
             "secrets" => Some(Self::Secrets),
+            "provision" => Some(Self::Provision),
             _ => None,
         }
     }
@@ -250,6 +256,7 @@ mod tests {
             ApiKeyScope::Write,
             ApiKeyScope::Admin,
             ApiKeyScope::Secrets,
+            ApiKeyScope::Provision,
         ] {
             let str_val = scope.as_str();
             let parsed = ApiKeyScope::parse(str_val);

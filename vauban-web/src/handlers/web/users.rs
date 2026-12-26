@@ -2594,10 +2594,26 @@ pub async fn revoke_api_key(
 pub async fn create_api_key_form(
     State(_state): State<AppState>,
     _auth_user: WebAuthUser,
+    perms: crate::auth::PermissionContext,
 ) -> Result<impl IntoResponse, AppError> {
+    api_key_form(&perms, None)
+}
+
+/// The creation form, with the scopes the caller may issue and, after a
+/// refusal, why the last one was not accepted. A refusal the user can
+/// correct comes back as the form itself: HTMX swaps nothing on a 4xx,
+/// and the dialog would seem to do nothing.
+fn api_key_form(
+    perms: &crate::auth::PermissionContext,
+    error: Option<String>,
+) -> Result<Html<String>, AppError> {
     use crate::templates::accounts::ApikeyCreateFormTemplate;
 
-    let template = ApikeyCreateFormTemplate {};
+    let template = ApikeyCreateFormTemplate {
+        can_issue_admin: perms.api_keys_issue_admin,
+        can_issue_provision: perms.api_keys_issue_provision,
+        error,
+    };
     let html = template
         .render()
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Template render error: {}", e)))?;
@@ -2616,6 +2632,7 @@ pub async fn create_api_key_form(
 pub async fn create_api_key(
     State(state): State<AppState>,
     auth_user: WebAuthUser,
+    perms: crate::auth::PermissionContext,
     jar: CookieJar,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, AppError> {
@@ -2632,6 +2649,20 @@ pub async fn create_api_key(
     ) {
         return Err(AppError::Validation("Invalid CSRF token".to_string()));
     }
+
+    // What the key may do is decided before it exists. Scopes go through
+    // `ApiKeyScope::parse`, so no other text lands in the JSONB column,
+    // and `admin` and `provision` need the permission the form is drawn
+    // from.
+    use crate::services::api_key_lifecycle::{IssueRefusal, after_api_key_issued, scopes_to_issue};
+    let scopes = match scopes_to_issue(form.scopes.as_deref(), &perms) {
+        Ok(scopes) => scopes,
+        Err(IssueRefusal::MissingPermission(permission)) => {
+            tracing::warn!(user = %auth_user.uuid, permission, "API key not issued: missing permission");
+            return Err(AppError::forbidden(permission));
+        }
+        Err(refusal) => return api_key_form(&perms, Some(refusal.to_string())),
+    };
 
     let mut conn = state
         .db_pool
@@ -2656,17 +2687,6 @@ pub async fn create_api_key(
     // Generate the API key
     let (_prefix, full_key, hash) = ApiKey::generate_key();
 
-    // Parse scopes. Whitelisted through `ApiKeyScope::parse` so an
-    // arbitrary string posted to the form can never land in the JSONB
-    // column (unknown values would silently be dropped at auth time,
-    // but rejecting them at write time keeps the stored state canonical).
-    let scopes: Vec<String> = form
-        .scopes
-        .clone()
-        .unwrap_or_else(|| vec!["read".to_string()])
-        .into_iter()
-        .filter(|s| crate::models::api_key::ApiKeyScope::parse(s).is_some())
-        .collect();
     let scopes_json = serde_json::to_value(&scopes)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to serialize scopes: {}", e)))?;
 
@@ -2698,6 +2718,7 @@ pub async fn create_api_key(
         .execute(&mut conn)
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to create API key: {}", e)))?;
+    after_api_key_issued(&state, new_key.uuid, &scopes, expires_at, &auth_user.uuid).await;
 
     // Return success message with the key (only shown once)
     let template = ApikeyCreatedTemplate {

@@ -76,9 +76,8 @@ fn session_observation_audit_events_are_appended_after_db_mandate_revoked() {
 }
 
 #[test]
-fn session_observation_audit_events_are_the_tail_of_the_catalogue() {
-    assert_eq!(AuditEventType::COUNT, 90);
-    let tail: Vec<String> = AuditEventType::ALL[86..]
+fn session_observation_audit_events_keep_their_place_in_the_catalogue() {
+    let tail: Vec<String> = AuditEventType::ALL[86..90]
         .iter()
         .map(|event| format!("{event:?}"))
         .collect();
@@ -91,9 +90,25 @@ fn session_observation_audit_events_are_the_tail_of_the_catalogue() {
             "SessionObservationRevoked",
         ]
     );
-    for event in &AuditEventType::ALL[86..] {
+    for event in &AuditEventType::ALL[86..90] {
         assert_eq!(event.category(), "session");
     }
+}
+
+/// The provisioning events follow: a record sealed with one of these
+/// bytes must keep its meaning.
+#[test]
+fn provisioning_audit_events_are_appended_after_the_observation_events() {
+    assert_frozen("ApiKeyIssued", &AuditEventType::ApiKeyIssued, 90);
+    assert_frozen("AssetAnchorPinned", &AuditEventType::AssetAnchorPinned, 91);
+    assert_frozen(
+        "AssetConnectionTested",
+        &AuditEventType::AssetConnectionTested,
+        92,
+    );
+    assert_eq!(AuditEventType::ApiKeyIssued.category(), "user");
+    assert_eq!(AuditEventType::AssetAnchorPinned.category(), "asset");
+    assert_eq!(AuditEventType::AssetConnectionTested.category(), "asset");
 }
 
 /// The two RDP messages follow `DbProbeResult` (145), the last variant

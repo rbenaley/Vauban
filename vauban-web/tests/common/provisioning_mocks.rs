@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use base64::Engine as _;
 use shared::ipc::IpcChannel;
-use shared::messages::{Message, RdpOpenFailure, SensitiveString, SshOpenFailure};
+use shared::messages::{AuditEventType, Message, RdpOpenFailure, SensitiveString, SshOpenFailure};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -122,6 +122,59 @@ fn serve(
             }
         })
         .expect("spawn mock service thread");
+}
+
+/// What the audit service received: the event, its author, its details.
+static AUDIT_LOG: Mutex<Vec<(AuditEventType, Option<String>, serde_json::Value)>> =
+    Mutex::new(Vec::new());
+
+/// The events of `event_type` written by `user`, in order. Ordinary
+/// events are sent without waiting: `count` says how many to wait for.
+pub async fn audit_events(
+    event_type: AuditEventType,
+    user: &str,
+    count: usize,
+) -> Vec<serde_json::Value> {
+    let mut found = Vec::new();
+    for _ in 0..200 {
+        found = lock(&AUDIT_LOG)
+            .iter()
+            .filter(|(t, u, _)| *t == event_type && u.as_deref() == Some(user))
+            .map(|(_, _, details)| details.clone())
+            .collect();
+        if found.len() >= count {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    found
+}
+
+pub fn spawn_audit() -> Arc<vauban_web::ipc::AuditClient> {
+    let (web, audit) = IpcChannel::pair().expect("audit mock ipc pair");
+    let client = client_with_pump(
+        "mock-audit-pump",
+        web,
+        vauban_web::ipc::AuditClient::new,
+        |client| async move {
+            let _ = client.process_incoming().await;
+        },
+    );
+    serve("mock-audit", audit, |message| match message {
+        Message::AuditEvent {
+            timestamp,
+            event_type,
+            user_id,
+            details,
+            ..
+        } => {
+            let details = serde_json::from_str(&details).unwrap_or(serde_json::Value::Null);
+            lock(&AUDIT_LOG).push((event_type, user_id, details));
+            Some(Message::AuditAck { timestamp })
+        }
+        _ => None,
+    });
+    client
 }
 
 pub fn spawn_vault() -> Arc<vauban_web::ipc::VaultCryptoClient> {
