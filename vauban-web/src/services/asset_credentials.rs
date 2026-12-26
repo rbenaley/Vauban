@@ -158,6 +158,18 @@ impl CredentialsRequest {
             };
         }
         refuse_envelopes([&self.password, &self.private_key, &self.passphrase])?;
+        // The width of the column; and a line break would end up in the
+        // comment of a generated key.
+        if self
+            .username
+            .as_deref()
+            .is_some_and(|u| u.chars().count() > 100 || u.chars().any(char::is_control))
+        {
+            return Err(
+                "credentials.username must be at most 100 characters without control characters"
+                    .to_string(),
+            );
+        }
         if asset_type != AssetType::Ssh {
             let next = compute_updated_connection_config(
                 stored,
@@ -288,6 +300,14 @@ impl KeyPair {
         private_key: &str,
         passphrase: Option<&str>,
     ) -> Result<Self, String> {
+        // Stored in clear and shown: it is one line, and no more. What
+        // follows the key is a comment, where the private half would go
+        // unnoticed if both files were pasted here.
+        if public_key.trim().chars().any(char::is_control) || public_key.contains("PRIVATE KEY") {
+            return Err(
+                "The public key must be a single line, and only the public key".to_string(),
+            );
+        }
         match shared::ssh_keygen::verify_public_private_pair(public_key, private_key, passphrase) {
             Ok((public_key, _fingerprint)) => Ok(Self {
                 private_key: private_key.to_string(),
@@ -1355,6 +1375,67 @@ mod tests {
         .expect("imported");
         assert!(next.get("passphrase").is_none());
         assert!(!keeps_a_stored_secret(&stored, &next));
+    }
+
+    /// Both files pasted in the field of the public one: the pair
+    /// matches, and the private half would be stored as a comment.
+    #[test]
+    fn attack_a_private_key_in_the_public_field_is_rejected() {
+        let pair = KeyPair::generate(None, "srv01.contoso.com").expect("pair");
+        for public_key in [
+            format!("{}\n{}", pair.public_key, pair.private_key),
+            format!(
+                "{} {}",
+                pair.public_key,
+                pair.private_key.replace('\n', " ")
+            ),
+            format!("{}\nssh-ed25519 AAAA", pair.public_key),
+        ] {
+            let error = apply(
+                AssetType::Ssh,
+                &json!({}),
+                json!({ "private_key": pair.private_key, "public_key": public_key }),
+            )
+            .expect_err("refused");
+            assert!(
+                !error.contains("AAAA") && !error.contains("BEGIN"),
+                "{error}"
+            );
+        }
+        // The line break that ends a file is not one of them.
+        assert!(
+            KeyPair::import(&format!("{}\n", pair.public_key), &pair.private_key, None).is_ok()
+        );
+    }
+
+    #[test]
+    fn attack_errors_about_a_key_quote_nothing_of_it() {
+        let marker = "S3cr3tMarker";
+        for (private_key, public_key) in [
+            (marker.to_string(), format!("ssh-ed25519 {marker}")),
+            (
+                format!(
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\n{marker}\n-----END OPENSSH PRIVATE KEY-----"
+                ),
+                KeyPair::generate(None, "h").expect("pair").public_key,
+            ),
+        ] {
+            let error = KeyPair::import(&public_key, &private_key, Some(marker))
+                .err()
+                .expect("refused");
+            assert!(!error.contains(marker), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_account_that_does_not_fit_is_rejected() {
+        for username in ["x".repeat(101), "ops\nx".to_string(), "a\0".to_string()] {
+            for asset_type in [AssetType::Ssh, AssetType::Rdp] {
+                let error = apply(asset_type, &json!({}), json!({ "username": username }))
+                    .expect_err("refused");
+                assert!(error.contains("credentials.username"), "{error}");
+            }
+        }
     }
 
     #[test]

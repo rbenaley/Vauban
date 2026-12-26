@@ -32,6 +32,9 @@ static PROXY_LOG: Mutex<Vec<Message>> = Mutex::new(Vec::new());
 /// An SSH user name whose key the mock target refuses.
 pub const REFUSED_SSH_USER: &str = "refused";
 
+/// A host whose name starts like this is slow to present its identity.
+pub const SLOW_HOST_PREFIX: &str = "slow-";
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -110,13 +113,31 @@ fn serve(
     channel: IpcChannel,
     mut answer: impl FnMut(Message) -> Option<Message> + Send + 'static,
 ) {
+    let channel = Arc::new(channel);
+    let sending = Arc::new(Mutex::new(()));
     std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
             while let Ok(message) = channel.recv() {
-                if let Some(reply) = answer(message)
-                    && channel.send(&reply).is_err()
-                {
+                let slow = matches!(&message,
+                    Message::SshFetchHostKey { asset_host, .. }
+                    | Message::RdpFetchServerCert { asset_host, .. }
+                        if asset_host.starts_with(SLOW_HOST_PREFIX));
+                let Some(reply) = answer(message) else {
+                    continue;
+                };
+                if slow {
+                    // The others are answered meanwhile.
+                    let (channel, sending) = (Arc::clone(&channel), Arc::clone(&sending));
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        let _one_at_a_time = lock(&sending);
+                        let _ = channel.send(&reply);
+                    });
+                    continue;
+                }
+                let _one_at_a_time = lock(&sending);
+                if channel.send(&reply).is_err() {
                     break;
                 }
             }

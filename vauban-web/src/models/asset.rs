@@ -895,6 +895,7 @@ pub struct ConfigPatch {
     set: serde_json::Map<String, serde_json::Value>,
     remove: Vec<String>,
     expect: Option<(&'static str, Option<String>)>,
+    address: Option<(String, i32)>,
     stamp: Option<Option<i32>>,
 }
 
@@ -980,6 +981,14 @@ impl ConfigPatch {
         self
     }
 
+    /// Apply only if the asset is still at this address. A pin is what a
+    /// host presented: if the asset was sent to another host during the
+    /// round trip, it is not the identity of that one.
+    pub fn at_address(mut self, hostname: &str, port: i32) -> Self {
+        self.address = Some((hostname.to_string(), port));
+        self
+    }
+
     /// Also stamp `updated_at` and `updated_by_id`, as an edit of the
     /// asset does.
     pub fn stamped_by(mut self, actor_id: Option<i32>) -> Self {
@@ -1062,6 +1071,12 @@ pub async fn patch_connection_config(
                 .nullable()
                 .is_not_distinct_from(value.clone()),
         );
+    }
+
+    if let Some((hostname, port)) = &patch.address {
+        target = target
+            .filter(assets::hostname.eq(hostname.clone()))
+            .filter(assets::port.eq(*port));
     }
 
     match patch.stamp {

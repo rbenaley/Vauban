@@ -329,3 +329,18 @@ async fn an_unknown_group_creates_nothing() {
         .expect("count");
     assert_eq!(left, 0);
 }
+
+/// The provenance comes from the authentication: a request that names a
+/// key changes nothing.
+#[tokio::test]
+#[serial]
+async fn forged_provenance_in_a_request_is_ignored() {
+    let s = scene().await;
+    let mut body = ssh("forged");
+    body["created_by_api_key_uuid"] = json!(s.other.key_uuid);
+    let id = s.key.created(body).await;
+    let claim = json!({ "created_by_api_key_uuid": s.other.key_uuid });
+    assert_eq!(s.key.put(&id, claim).await.0, 200);
+    assert_eq!(s.key.get(&format!("/{id}")).await.0, 200);
+    assert_eq!(s.other.get(&format!("/{id}")).await.0, 404);
+}

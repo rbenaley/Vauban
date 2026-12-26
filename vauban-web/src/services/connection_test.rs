@@ -5,6 +5,10 @@
 //! session is created, no command and no statement is run. The answer is
 //! a code from a closed list, never the text of a target.
 //!
+//! No database connection is held while a target is awaited: a target
+//! that never answers would otherwise keep it, and a few of them would
+//! leave none for the rest of the bastion.
+//!
 //! What is tested depends on the type:
 //!
 //! | Asset | Test |
@@ -14,7 +18,6 @@
 //! | RDP | the certificate presented is the pinned one; **no** sign-in |
 //! | SSH with a password, MCP, IACS | none: `unsupported` |
 
-use diesel_async::AsyncPgConnection;
 use shared::messages::{AuditEventType, RdpOpenFailure};
 use uuid::Uuid;
 
@@ -118,7 +121,6 @@ pub enum SshKeyTestRefusal {
 pub async fn ssh_key(
     state: &AppState,
     proxy: &crate::ipc::ProxySshClient,
-    conn: &mut AsyncPgConnection,
     asset: &Asset,
     user_uuid: &str,
     caller_has_assets_manage: bool,
@@ -157,12 +159,19 @@ pub async fn ssh_key(
         if crate::services::ssh_open_failure::of_error(&e)
             == Some(shared::messages::SshOpenFailure::HostKeyMismatch)
         {
-            crate::handlers::web::flag_ssh_host_key_mismatch(
-                conn,
-                asset.uuid,
-                &asset.connection_config,
-            )
-            .await;
+            match state.db_pool.get().await {
+                Ok(mut conn) => {
+                    crate::handlers::web::flag_ssh_host_key_mismatch(
+                        &mut conn,
+                        asset.uuid,
+                        &asset.connection_config,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    tracing::error!(asset_uuid = %asset.uuid, error = %e, "Mismatch not recorded");
+                }
+            }
         }
         return Err(SshKeyTestRefusal::Failed(e));
     }
@@ -209,7 +218,6 @@ pub async fn sql_route(state: &AppState, user_uuid: &str, asset_uuid: &str) -> R
 async fn rdp_certificate(
     state: &AppState,
     proxy: &crate::ipc::ProxyRdpClient,
-    conn: &mut AsyncPgConnection,
     asset: &Asset,
     user_uuid: &str,
     caller_has_assets_manage: bool,
@@ -238,12 +246,19 @@ async fn rdp_certificate(
     {
         Ok((presented, _)) if presented == pinned => Ok(()),
         Ok(_) => {
-            crate::handlers::web::flag_rdp_cert_mismatch(
-                conn,
-                asset.uuid,
-                &asset.connection_config,
-            )
-            .await;
+            match state.db_pool.get().await {
+                Ok(mut conn) => {
+                    crate::handlers::web::flag_rdp_cert_mismatch(
+                        &mut conn,
+                        asset.uuid,
+                        &asset.connection_config,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    tracing::error!(asset_uuid = %asset.uuid, error = %e, "Mismatch not recorded");
+                }
+            }
             Err(RdpOpenFailure::ServerCertificateMismatch.as_str())
         }
         Err(e) => {
@@ -301,7 +316,6 @@ const NO_PIN_MESSAGE: &str =
 /// nothing was tried.
 pub async fn run(
     state: &AppState,
-    conn: &mut AsyncPgConnection,
     asset: &Asset,
     user_uuid: &str,
     caller_has_assets_manage: bool,
@@ -319,15 +333,7 @@ pub async fn run(
                 return Some(Outcome::unsupported());
             }
             let proxy = state.ssh_proxy.as_ref()?;
-            let tested = ssh_key(
-                state,
-                proxy,
-                conn,
-                asset,
-                user_uuid,
-                caller_has_assets_manage,
-            )
-            .await;
+            let tested = ssh_key(state, proxy, asset, user_uuid, caller_has_assets_manage).await;
             use crate::services::ssh_open_failure::{of_error, operation_message};
             Some(Outcome::new(
                 "ssh_key",
@@ -363,15 +369,8 @@ pub async fn run(
         }
         AssetType::Rdp => {
             let proxy = state.rdp_proxy.as_ref()?;
-            let tested = rdp_certificate(
-                state,
-                proxy,
-                conn,
-                asset,
-                user_uuid,
-                caller_has_assets_manage,
-            )
-            .await;
+            let tested =
+                rdp_certificate(state, proxy, asset, user_uuid, caller_has_assets_manage).await;
             Some(Outcome::new(
                 "rdp_certificate",
                 tested.map_err(|code| {

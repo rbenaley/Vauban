@@ -931,6 +931,7 @@ pub async fn fetch_rdp_server_cert(
         .set("rdp_server_cert_spki", server_spki.clone())
         .remove("rdp_server_cert_mismatch")
         .expecting("rdp_server_cert_spki", stored_spki.as_deref())
+        .at_address(&asset.hostname, asset.port)
         .stamped_by(actor_id);
     match crate::models::asset::patch_connection_config(&mut conn, asset_uuid, &patch).await {
         Ok(1) => {}

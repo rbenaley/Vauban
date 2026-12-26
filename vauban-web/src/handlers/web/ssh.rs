@@ -1102,6 +1102,7 @@ pub async fn fetch_ssh_host_key(
         .set("ssh_host_key_fingerprint", fingerprint.clone())
         .remove("ssh_host_key_mismatch")
         .expecting("ssh_host_key", stored_host_key.as_deref())
+        .at_address(&asset.hostname, asset.port)
         .stamped_by(actor_id);
     // When the key changes, the SQL assets that use this asset as
     // their gateway are re-versioned in the same transaction.
@@ -1435,13 +1436,13 @@ pub async fn test_ssh_key_auth(
         return htmx_error_response("Key-based auth test is only available for SSH assets");
     }
 
+    drop(conn);
     // The same test as the API; only the words are the page's.
     use crate::services::connection_test::{SshKeyTestRefusal, ssh_key};
     let username = resolve_ssh_username(&asset);
     match ssh_key(
         &state,
         &proxy_client,
-        &mut conn,
         &asset,
         &auth_user.uuid,
         perms.assets_manage,

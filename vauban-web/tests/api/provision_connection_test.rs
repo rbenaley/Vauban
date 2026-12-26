@@ -488,10 +488,10 @@ async fn pins_and_tests_are_audited_accepted_or_not() {
         .post(&format!("{path}{}", expecting(&fingerprint)))
         .await;
     s.key.post(&format!("/{id}/test-connection")).await;
-    // An asset out of reach is not named.
-    s.other
-        .post(&format!("{path}{}", expecting(&fingerprint)))
-        .await;
+    // An asset out of reach is not named, whatever is missing.
+    for query in [String::new(), expecting(&fingerprint)] {
+        assert_eq!(s.other.post(&format!("{path}{query}")).await.0, 404);
+    }
 
     let pins = mocks::audit_events(AuditEventType::AssetAnchorPinned, &s.key.owner, 3).await;
     let outcomes: Vec<&str> = pins.iter().filter_map(|e| e["outcome"].as_str()).collect();
@@ -583,4 +583,84 @@ async fn attack_repinning_a_gateway_with_dependents_is_rejected() {
         .await;
     assert_eq!(status, 409, "{answer}");
     assert_eq!(mocks::proxy_contacts(&target), 0);
+}
+
+/// A gateway in use whose pin is already the expected one: the script
+/// that made it can be run again.
+#[tokio::test]
+#[serial]
+async fn pinning_a_gateway_in_use_again_is_done_already() {
+    let mut s = scene().await;
+    let gateway = s.key.created(of_type("ssh", json!({}))).await;
+    pin(&mut s.conn, &gateway).await;
+    s.key
+        .created(of_type(
+            "postgres",
+            json!({
+                "hostname": "127.0.0.1",
+                "db_route_mode": "ssh_loopback",
+                "db_gateway_asset_uuid": gateway,
+                "db_role": "app",
+            }),
+        ))
+        .await;
+    let pinned = mocks::identity(&gateway).1;
+    let (status, answer) = s
+        .key
+        .post(&format!("/{gateway}/ssh-host-key{}", expecting(&pinned)))
+        .await;
+    assert_eq!((status, &answer["already_pinned"]), (200, &json!(true)));
+}
+
+/// The asset is sent to another host while the first one is slow to
+/// answer: what the first one presented is not pinned on the second.
+#[tokio::test]
+#[serial]
+async fn attack_pin_of_a_former_address_is_rejected() {
+    let mut s = scene().await;
+    for (asset_type, route, stored) in ANCHORS {
+        let body = of_type(asset_type, json!({}));
+        let slow = format!("{}{}", mocks::SLOW_HOST_PREFIX, host(&body));
+        let mut body = body;
+        body["hostname"] = json!(slow);
+        let fingerprint = mocks::present(&slow, "slow");
+        let id = s.key.created(body).await;
+        let path = format!("/{id}/{route}{}", expecting(&fingerprint));
+        let ((status, answer), moved) = tokio::join!(s.key.post(&path), async {
+            while mocks::proxy_contacts(&slow) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            s.key
+                .put(&id, json!({ "hostname": "right.contoso.com" }))
+                .await
+                .0
+        });
+        assert_eq!(moved, 200);
+        assert_eq!(status, 409, "{answer}");
+        assert!(config(&mut s.conn, &id).await.get(stored).is_none());
+    }
+}
+
+/// More requests than the pool has connections, to targets that do not
+/// answer: the rest of the bastion still reaches its database.
+#[tokio::test]
+#[serial]
+async fn attack_silent_targets_do_not_hold_the_database() {
+    let s = scene().await;
+    let mut body = of_type("ssh", json!({}));
+    let slow = format!("{}{}", mocks::SLOW_HOST_PREFIX, host(&body));
+    body["hostname"] = json!(slow);
+    mocks::present(&slow, "silent");
+    let id = s.key.created(body).await;
+    let path = format!("/{id}/ssh-host-key{}", expecting("SHA256:other"));
+    let flood = futures_util::future::join_all((0..24).map(|_| s.key.post(&path)));
+    let ordinary = async {
+        while mocks::proxy_contacts(&slow) < 24 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        s.app.db_pool.status()
+    };
+    let (answers, status) = tokio::join!(flood, ordinary);
+    assert!(answers.iter().all(|(s, _)| *s == 409), "{answers:?}");
+    assert!(status.available > 0, "{status:?}");
 }

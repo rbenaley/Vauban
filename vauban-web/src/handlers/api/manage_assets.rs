@@ -1098,8 +1098,9 @@ fn existing_pin(
     }
 }
 
-/// Write what became of a request to pin an identity. An asset that is
-/// unknown, or not within reach, is not named in the log.
+/// Write what became of a request to pin an identity. Called once the
+/// asset was loaded: one that is unknown, or not within reach, is not
+/// named in the log.
 fn audit_pin(
     state: &AppState,
     user: &AuthUser,
@@ -1117,7 +1118,6 @@ fn audit_pin(
             *outcome,
             answer.get("fingerprint").or(answer.get("new_fingerprint")),
         ),
-        Err(AppError::NotFound(_)) => return,
         Err(AppError::Ipc(_)) => ("unreachable", None),
         Err(AppError::Validation(_) | AppError::Conflict(_)) => ("refused", None),
         Err(_) => ("failed", None),
@@ -1178,8 +1178,9 @@ pub async fn test_connection(
         return Ok(connection_test::wait_response(seconds));
     }
 
-    let outcome =
-        connection_test::run(&state, &mut conn, &asset, &user.uuid, perms.assets_manage).await;
+    // Not kept while the target is awaited.
+    drop(conn);
+    let outcome = connection_test::run(&state, &asset, &user.uuid, perms.assets_manage).await;
     connection_test::audit(
         &state,
         shared::messages::AuditEventType::AssetConnectionTested,
@@ -1238,16 +1239,28 @@ pub async fn fetch_ssh_host_key_api(
         return Ok(connection_test::wait_response(seconds));
     }
     let expected = params.get("expected_new_fingerprint").cloned();
-    let pinned = pin_ssh_host_key(&state, &user, &perms, caller, &asset_uuid_str, &params).await;
-    audit_pin(
+    let mut reached = false;
+    let pinned = pin_ssh_host_key(
         &state,
         &user,
+        &perms,
         caller,
         &asset_uuid_str,
-        "ssh_host_key",
-        expected.as_deref(),
-        &pinned,
-    );
+        &params,
+        &mut reached,
+    )
+    .await;
+    if reached {
+        audit_pin(
+            &state,
+            &user,
+            caller,
+            &asset_uuid_str,
+            "ssh_host_key",
+            expected.as_deref(),
+            &pinned,
+        );
+    }
     pinned.map(|(_, answer)| Json(answer).into_response())
 }
 
@@ -1260,6 +1273,7 @@ async fn pin_ssh_host_key(
     caller: ApiCaller,
     asset_uuid_str: &str,
     params: &std::collections::HashMap<String, String>,
+    reached: &mut bool,
 ) -> AppResult<(&'static str, serde_json::Value)> {
     let confirm = params.get("confirm").map(|v| v == "true").unwrap_or(false);
     // A confirmation names the change it accepts: the two fingerprints
@@ -1267,11 +1281,6 @@ async fn pin_ssh_host_key(
     // asked anything.
     let expected_old = params.get("expected_old_fingerprint").map(String::as_str);
     let expected_new = params.get("expected_new_fingerprint").map(String::as_str);
-    if caller.provision_key().is_some() && expected_new.is_none() {
-        return Err(AppError::Validation(
-            EXPECTED_FINGERPRINT_REQUIRED.to_string(),
-        ));
-    }
     if confirm && (expected_old.is_none() || expected_new.is_none()) {
         return Err(AppError::Validation(
             crate::models::asset::PIN_CONFIRM_PARAMS_MESSAGE.to_string(),
@@ -1293,6 +1302,7 @@ async fn pin_ssh_host_key(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
 
     let asset: Asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
+    *reached = true;
 
     if asset.asset_type != AssetType::Ssh {
         return Err(AppError::Validation(
@@ -1300,9 +1310,27 @@ async fn pin_ssh_host_key(
         ));
     }
     // Before the target is asked anything; checked again, under the lock
-    // of the asset, when the pin is stored.
+    // of the asset, when the pin is stored. A pin that is already the
+    // expected one is said to be before the gateway is refused: a script
+    // can be run twice.
     provision_scope::refuse_if_frozen(&mut conn, asset.id, caller).await?;
+    if caller.provision_key().is_some() && expected_new.is_none() {
+        return Err(AppError::Validation(
+            EXPECTED_FINGERPRINT_REQUIRED.to_string(),
+        ));
+    }
+    if let Some(answer) = existing_pin(
+        &asset,
+        crate::models::asset::TrustAnchorFlag::SshHostKeyMismatch,
+        expected_new,
+        caller,
+    )? {
+        return Ok(("already_pinned", answer));
+    }
     provision_scope::refuse_gateway_with_dependents(&mut conn, asset.id, caller).await?;
+    // Not kept while the target is awaited: one that never answers would
+    // hold it.
+    drop(conn);
 
     let stored_host_key = asset
         .connection_config
@@ -1314,15 +1342,6 @@ async fn pin_ssh_host_key(
         .get("ssh_host_key_fingerprint")
         .and_then(|v| v.as_str())
         .map(String::from);
-
-    if let Some(answer) = existing_pin(
-        &asset,
-        crate::models::asset::TrustAnchorFlag::SshHostKeyMismatch,
-        expected_new,
-        caller,
-    )? {
-        return Ok(("already_pinned", answer));
-    }
 
     // In sandboxed mode (Capsicum), the supervisor brokers the TCP
     // connection and passes the FD to the SSH proxy via SCM_RIGHTS.
@@ -1397,6 +1416,11 @@ async fn pin_ssh_host_key(
 
     // Issue #22 — fetching/refreshing the SSH host key mutates
     // `connection_config`, so we re-stamp the audit actor too.
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
     let actor_id = crate::services::audit_authors::resolve_actor_id(&mut conn, &user.uuid).await;
 
     // Three keys, set in place, and only if the pin is still the one
@@ -1407,6 +1431,7 @@ async fn pin_ssh_host_key(
         .set("ssh_host_key_fingerprint", fingerprint.clone())
         .remove("ssh_host_key_mismatch")
         .expecting("ssh_host_key", stored_host_key.as_deref())
+        .at_address(&asset.hostname, asset.port)
         .stamped_by(actor_id);
     // When the key changes, the SQL assets that use this asset as
     // their gateway are re-versioned in the same transaction.
@@ -1534,16 +1559,28 @@ pub async fn fetch_rdp_server_cert_api(
         return Ok(connection_test::wait_response(seconds));
     }
     let expected = params.get("expected_new_fingerprint").cloned();
-    let pinned = pin_rdp_server_cert(&state, &user, &perms, caller, &asset_uuid_str, &params).await;
-    audit_pin(
+    let mut reached = false;
+    let pinned = pin_rdp_server_cert(
         &state,
         &user,
+        &perms,
         caller,
         &asset_uuid_str,
-        "rdp_server_cert",
-        expected.as_deref(),
-        &pinned,
-    );
+        &params,
+        &mut reached,
+    )
+    .await;
+    if reached {
+        audit_pin(
+            &state,
+            &user,
+            caller,
+            &asset_uuid_str,
+            "rdp_server_cert",
+            expected.as_deref(),
+            &pinned,
+        );
+    }
     pinned.map(|(_, answer)| Json(answer).into_response())
 }
 
@@ -1556,6 +1593,7 @@ async fn pin_rdp_server_cert(
     caller: ApiCaller,
     asset_uuid_str: &str,
     params: &std::collections::HashMap<String, String>,
+    reached: &mut bool,
 ) -> AppResult<(&'static str, serde_json::Value)> {
     let confirm = params.get("confirm").map(|v| v == "true").unwrap_or(false);
     // A confirmation names the change it accepts: the two fingerprints
@@ -1563,11 +1601,6 @@ async fn pin_rdp_server_cert(
     // asked anything.
     let expected_old = params.get("expected_old_fingerprint").map(String::as_str);
     let expected_new = params.get("expected_new_fingerprint").map(String::as_str);
-    if caller.provision_key().is_some() && expected_new.is_none() {
-        return Err(AppError::Validation(
-            EXPECTED_FINGERPRINT_REQUIRED.to_string(),
-        ));
-    }
     if confirm && (expected_old.is_none() || expected_new.is_none()) {
         return Err(AppError::Validation(
             crate::models::asset::PIN_CONFIRM_PARAMS_MESSAGE.to_string(),
@@ -1589,6 +1622,7 @@ async fn pin_rdp_server_cert(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
 
     let asset: Asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
+    *reached = true;
 
     if asset.asset_type != AssetType::Rdp {
         return Err(AppError::Validation(
@@ -1596,9 +1630,27 @@ async fn pin_rdp_server_cert(
         ));
     }
     // Before the target is asked anything; checked again, under the lock
-    // of the asset, when the pin is stored.
+    // of the asset, when the pin is stored. A pin that is already the
+    // expected one is said to be before the gateway is refused: a script
+    // can be run twice.
     provision_scope::refuse_if_frozen(&mut conn, asset.id, caller).await?;
+    if caller.provision_key().is_some() && expected_new.is_none() {
+        return Err(AppError::Validation(
+            EXPECTED_FINGERPRINT_REQUIRED.to_string(),
+        ));
+    }
+    if let Some(answer) = existing_pin(
+        &asset,
+        crate::models::asset::TrustAnchorFlag::RdpServerCertMismatch,
+        expected_new,
+        caller,
+    )? {
+        return Ok(("already_pinned", answer));
+    }
     provision_scope::refuse_gateway_with_dependents(&mut conn, asset.id, caller).await?;
+    // Not kept while the target is awaited: one that never answers would
+    // hold it.
+    drop(conn);
 
     let stored_spki = asset
         .connection_config
@@ -1610,15 +1662,6 @@ async fn pin_rdp_server_cert(
         .get("rdp_server_cert_fingerprint")
         .and_then(|v| v.as_str())
         .map(String::from);
-
-    if let Some(answer) = existing_pin(
-        &asset,
-        crate::models::asset::TrustAnchorFlag::RdpServerCertMismatch,
-        expected_new,
-        caller,
-    )? {
-        return Ok(("already_pinned", answer));
-    }
 
     let supervisor_ref = state.supervisor.as_deref();
     let asset_uuid_str_for_token = asset_uuid.to_string();
@@ -1685,6 +1728,11 @@ async fn pin_rdp_server_cert(
         ));
     }
 
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
     let actor_id = crate::services::audit_authors::resolve_actor_id(&mut conn, &user.uuid).await;
 
     // As for the SSH host key: three keys, in place, conditional on the
@@ -1694,6 +1742,7 @@ async fn pin_rdp_server_cert(
         .set("rdp_server_cert_spki", server_spki.clone())
         .remove("rdp_server_cert_mismatch")
         .expecting("rdp_server_cert_spki", stored_spki.as_deref())
+        .at_address(&asset.hostname, asset.port)
         .stamped_by(actor_id);
     if provision_scope::store_pin(&mut conn, &asset, &patch, false, caller).await? != 1 {
         return Err(AppError::Conflict(
