@@ -125,7 +125,8 @@ Detailed technical architecture documents are available in [`docs/technical/`](d
 
 User guides are in [`docs/user/`](docs/user/): [SQL access](docs/user/Vauban_DB_User_Guide_EN.md),
 [SFTP](docs/user/Vauban_SFTP_User_Guide_EN.md), [MCP](docs/user/Vauban_MCP_User_Guide_EN.md),
-[live session monitoring](docs/user/Vauban_Live_Session_Monitoring_User_Guide_EN.md)
+[live session monitoring](docs/user/Vauban_Live_Session_Monitoring_User_Guide_EN.md),
+[provisioning assets with the API](docs/user/Vauban_Provisioning_API_User_Guide_EN.md)
 and [capacity planning](docs/user/Vauban_Capacity_Planning_EN.md). Operator
 procedures are in [`docs/runbooks/`](docs/runbooks/).
 

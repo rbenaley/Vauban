@@ -102,7 +102,7 @@ HAVING count(*) > 1;
 An empty result is the expected state. A row here means `migrate` will
 stop on that unique index.
 
-## Upgrading past 0.9.67
+## Upgrading to 0.9.68
 
 `20261226120000_asset_api_key_provenance` adds a nullable column and an
 index to `assets`. It needs no preparation. Three behaviors change with

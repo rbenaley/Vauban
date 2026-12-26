@@ -8,13 +8,14 @@
 >
 > Audience: release / staging operators, and whoever writes the
 > automation.
-> Severity: **BLOCKING** for the first release after **0.9.67**. Do not
+> Severity: **BLOCKING** for **0.9.68**. Do not
 > hand a `provision` key to an automation without A-E.
 
 Related:
 
 - [IAM Architecture 1.2](../technical/Vauban_IAM_Architecture_EN(1.2).md), §5.7
-- [Upgrade notes](db_migrations.md#upgrading-past-0967)
+- [User guide](../user/Vauban_Provisioning_API_User_Guide_EN.md)
+- [Upgrade notes](db_migrations.md#upgrading-to-0968)
 - [Authorization gaps](authz_gaps_smoke_test.md), section D: issuing
 - [SQL mandate smoke test](db_mandate_smoke_test.md): the SQL lab
 - [Virtual asset group](virtual_asset_group.md)

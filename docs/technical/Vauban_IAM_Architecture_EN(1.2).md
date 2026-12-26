@@ -7,7 +7,7 @@
 > Supersedes
 > [Vauban_IAM_Architecture_EN(1.1).md](Vauban_IAM_Architecture_EN(1.1).md).
 >
-> **Amended 26 December 2026 (after crates 0.9.67):** the `admin` and
+> **Amended 26 December 2026 (crates 0.9.68):** the `admin` and
 > `provision` scopes of an API key are issued behind the permissions
 > `api_keys:issue_admin` and `api_keys:issue_provision`, and a
 > `provision` key is held to the assets it created. See §5.7.
@@ -653,6 +653,9 @@ pinned SSH key or RDP certificate of the former address is forgotten.
 **Identities.** A pin needs `expected_new_fingerprint`, obtained out of
 band. The key never replaces a pin, and never moves or pins a gateway
 that SQL assets go through.
+
+For the people who run it, see the
+[user guide](../user/Vauban_Provisioning_API_User_Guide_EN.md).
 
 ---
 
