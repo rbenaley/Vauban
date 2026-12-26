@@ -451,7 +451,8 @@ exclusively via **API keys** (`vbn_…` prefix, sent as `X-API-Key` or
 Vault Secrets endpoints. The `provision` scope is exclusive: its key creates,
 configures and tests its own assets, and nothing else
 ([IAM Architecture](docs/technical/Vauban_IAM_Architecture_EN(1.2).md), §5.7).
-Issuing `admin` and `provision` keys needs a permission. Keys are managed in the web UI at `/accounts/apikeys`.
+Issuing `admin` and `provision` keys needs a permission. Keys are managed in
+the web UI at `/accounts/apikeys`.
 
 Unauthenticated endpoints (`POST /api/v1/auth/login`) exist for legacy clients
 but return session JWTs usable only on **web** routes, not on subsequent
@@ -460,11 +461,21 @@ but return session JWTs usable only on **web** routes, not on subsequent
 When `[api].enabled` is false, every `/api/v1/*` route returns
 **501 Not Implemented** (JSON body), all methods included.
 
-When the API is enabled, status codes are honest (no anti-enumeration on
-the M2M surface): **401** for a missing or invalid API key, **403** for an
-insufficient scope or a denied authorization (including Vault Secrets
-provenance), **404** for a nonexistent or inactive resource, **400** for a
-malformed identifier (e.g. bad UUID). Every `/api/*` response carries
+When the API is enabled, the status codes are:
+
+| Status | Meaning |
+|---|---|
+| **400** | A malformed identifier (e.g. bad UUID) or a field that is not accepted. The message names the field, never the value sent. A JSON body that cannot be read is a 400, 415 or 422 |
+| **401** | Missing, invalid, expired or revoked API key |
+| **403** | Insufficient scope or denied authorization (including Vault Secrets provenance) |
+| **404** | Nonexistent or inactive resource. For a `provision` key, also any asset that key did not create |
+| **409** | The request conflicts with the current state: name already taken, asset changed meanwhile, another identity than the expected one; for a `provision` key, asset that belongs to a group |
+| **429** | Too many requests. Pins and connection tests say when to retry in `Retry-After` |
+| **502**, **503** | The vault or a proxy does not answer, or the target could not be reached |
+
+These answers are honest: a denied request is a 403 and is not disguised as a
+404. The `provision` scope is the exception, on purpose: it does not reveal
+whether an asset out of its reach exists. Every `/api/*` response carries
 `Cache-Control: no-store`.
 
 ### Authentication
