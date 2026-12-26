@@ -5526,6 +5526,16 @@ pub enum Message {
         asset_id: String,
         ciphertext: String,
     },
+    /// The digests of a recording its proxy just sealed (ProxyMcp -> Web).
+    /// Web keeps them away from the recording's folder and compares the
+    /// files with them whenever they are read. Appended at END.
+    McpRecordingSealed {
+        session_id: String,
+        /// BLAKE3 (hex) of `session.mcp.jsonl`.
+        journal_blake3: String,
+        /// BLAKE3 (hex) of `session.cast`.
+        replay_blake3: String,
+    },
 }
 
 /// Largest PNG payload of one [`Message::RdpSnapshotTile`].

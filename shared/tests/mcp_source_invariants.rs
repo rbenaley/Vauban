@@ -630,8 +630,14 @@ fn mcp_recording_plays_in_the_asciinema_player() {
     let serve = body(sessions, "pub async fn serve_ssh_recording", "\n}\n");
     assert!(serve.contains("session.cast"));
     assert!(
-        !serve.contains("session_type"),
+        !serve.contains("SessionType::Ssh"),
         "the cast route must serve MCP casts too (no SSH-only filter)"
+    );
+    assert_eq!(serve.matches("session_type").count(), 1);
+    let mcp = body(serve, "session_type == SessionType::Mcp", "\n    }\n");
+    assert!(
+        mcp.contains("mcp_evidence::body(") && mcp.contains("Part::Replay"),
+        "an MCP cast leaves only once compared with its seal"
     );
 }
 

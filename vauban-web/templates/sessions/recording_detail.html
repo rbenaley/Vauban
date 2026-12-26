@@ -255,6 +255,12 @@
                 </div>
                 {% endif %}
 
+                {% if let Some(check) = recording.mcp_check %}
+                <div role="status" data-testid="mcp-recording-check" class="mb-4 rounded-md px-3 py-2 text-sm {{ check.class() }}">
+                    {{ check.label() }}
+                </div>
+                {% endif %}
+
                 {% if let Some(intg) = recording.integrity.as_ref() %}
                 <ul class="space-y-3">
                     <li class="flex items-start gap-2">

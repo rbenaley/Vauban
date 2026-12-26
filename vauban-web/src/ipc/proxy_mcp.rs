@@ -703,6 +703,29 @@ impl ProxyMcpClient {
                     );
                 }
             }
+            Message::McpRecordingSealed {
+                session_id,
+                journal_blake3,
+                replay_blake3,
+            } => {
+                let runtime = self.runtime.lock().ok().and_then(|g| g.clone());
+                let Some(state) = runtime else {
+                    warn!(session_id = %session_id, "MCP recording digests dropped: web is starting; meta.json gives them");
+                    return;
+                };
+                tokio::spawn(async move {
+                    if let Err(e) = crate::services::mcp_evidence::keep_from_proxy(
+                        &state,
+                        &session_id,
+                        &journal_blake3,
+                        &replay_blake3,
+                    )
+                    .await
+                    {
+                        error!(session_id = %session_id, error = %e, "MCP recording digests not kept; meta.json gives them");
+                    }
+                });
+            }
             Message::McpToolDefinitionDrift {
                 session_id,
                 asset_id,

@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -169,6 +169,8 @@ struct McpAuditInner {
     clock: Clock,
     /// Recordings being ended and sealed right now.
     sealing: Arc<AtomicU64>,
+    /// Web, told the digests of each recording once sealed.
+    web: Arc<OnceLock<mpsc::UnboundedSender<Message>>>,
 }
 
 /// One recording being sealed: counted until dropped.
@@ -732,6 +734,7 @@ impl McpAudit {
                 jsonl_coalesced: Arc::default(),
                 clock: Clock::default(),
                 sealing: Arc::default(),
+                web: Arc::default(),
             }),
         }
     }
@@ -766,8 +769,14 @@ impl McpAudit {
                 jsonl_coalesced: Arc::clone(&self.inner.jsonl_coalesced),
                 clock: self.inner.clock.clone(),
                 sealing: Arc::clone(&self.inner.sealing),
+                web: Arc::clone(&self.inner.web),
             }),
         }
+    }
+
+    /// Tell web the digests of every recording sealed from now on.
+    pub fn tell_web(&self, tx: mpsc::UnboundedSender<Message>) {
+        let _ = self.inner.web.set(tx);
     }
 
     /// The visit's recording reached its cap.
@@ -1787,6 +1796,14 @@ impl McpAudit {
             debug!(session_id = %sid, "MCP finalize produced no stats (already finalized)");
             return;
         };
+        if let Some(web) = self.inner.web.get() {
+            // A web that is gone reads them in `meta.json` when it is back.
+            let _ = web.send(Message::McpRecordingSealed {
+                session_id: sid.clone(),
+                journal_blake3: blake3_hex.clone(),
+                replay_blake3: cast_blake3_hex.clone(),
+            });
+        }
         let details = json!({
             "session_id": sid,
             "path": relative_jsonl,
@@ -3856,6 +3873,52 @@ mod tests {
             .store(2_000, Ordering::Relaxed);
         intent().await.unwrap();
         assert!(!audit.inner.worm.refusing.load(Ordering::SeqCst));
+    }
+
+    /// Web is told the digests of what the files hold, once.
+    #[tokio::test]
+    async fn e2e_web_is_told_the_digests_of_a_sealed_recording() {
+        let dir = temp_dir("tell-web");
+        let audit = McpAudit::with_recording_dir(dir.clone()).attach_blackhole();
+        let (tx, mut web) = mpsc::unbounded_channel();
+        audit.tell_web(tx);
+        audit
+            .recording()
+            .append_jsonl("s-told", json!({"event": "tools/call"}))
+            .unwrap();
+        audit
+            .seal("s-told".into(), None, "owner_ended", false)
+            .await;
+        let Ok(Message::McpRecordingSealed {
+            session_id,
+            journal_blake3,
+            replay_blake3,
+        }) = web.try_recv()
+        else {
+            panic!("web was not told");
+        };
+        assert_eq!(session_id, "s-told");
+        let journal = walkdir_jsonl(&dir).remove(0);
+        let digest_of = |file: &Path| blake3::hash(&fs::read(file).unwrap()).to_hex().to_string();
+        assert_eq!(journal_blake3, digest_of(&journal));
+        assert_eq!(
+            replay_blake3,
+            digest_of(&journal.with_file_name("session.cast"))
+        );
+        assert!(web.try_recv().is_err(), "told once");
+        let _ = fs::remove_dir_all(&dir);
+
+        // A recording already sealed, leases as in production: no second word.
+        let leased = refusing_lease_audit().await;
+        let (tx, mut web) = mpsc::unbounded_channel();
+        leased.tell_web(tx);
+        leased
+            .seal("s-told".into(), None, "owner_ended", false)
+            .await;
+        assert!(
+            web.try_recv().is_err(),
+            "a sealed recording is not resealed"
+        );
     }
 
     #[tokio::test]

@@ -65,18 +65,18 @@ fn supervisor_over(base: PathBuf) -> Arc<SupervisorClient> {
     Arc::new(client)
 }
 
-struct Rig {
-    state: AppState,
-    audit: AuditLog,
-    dir: tempfile::TempDir,
+pub(super) struct Rig {
+    pub state: AppState,
+    pub audit: AuditLog,
+    pub dir: tempfile::TempDir,
     id: i32,
-    uuid: Uuid,
+    pub uuid: Uuid,
 }
 
 impl Rig {
     /// An MCP visit cut `ended_secs_ago`, its recording under a store of
     /// its own.
-    async fn new(app: &TestApp, accept: bool, ended_secs_ago: i64) -> Self {
+    pub async fn new(app: &TestApp, accept: bool, ended_secs_ago: i64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut state = app.app_state.clone();
         let audit = fake_audit(&mut state, accept);
@@ -112,12 +112,12 @@ impl Rig {
         }
     }
 
-    fn write(&self, name: &str, content: &str) {
+    pub fn write(&self, name: &str, content: &str) {
         let dir: &Path = self.dir.path();
         std::fs::write(dir.join(format!("2026/12/{}/{name}", self.uuid)), content).unwrap();
     }
 
-    async fn hydrate(&self, app: &TestApp) -> ProxySession {
+    pub async fn hydrate(&self, app: &TestApp) -> ProxySession {
         enqueue_hydration(&self.state, self.id, Duration::ZERO)
             .await
             .unwrap();
@@ -133,7 +133,7 @@ impl Rig {
             .unwrap()
     }
 
-    fn seals(&self) -> Vec<serde_json::Value> {
+    pub fn seals(&self) -> Vec<serde_json::Value> {
         let log = self.audit.lock().unwrap();
         log.iter()
             .filter(|(kind, _)| *kind == AuditEventType::McpRecordingFinalized)

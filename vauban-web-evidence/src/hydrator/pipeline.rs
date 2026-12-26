@@ -89,6 +89,9 @@ struct McpJsonlMeta {
     /// The replay was compared with the journal. Absent before it was
     /// recorded: unknown, not false.
     equivalence_verified: Option<bool>,
+    /// Empty when the visit has no replay file.
+    #[serde(default)]
+    cast_blake3_hex: String,
 }
 
 /// `meta.json` of a session journaled as JSON lines with a mandatory
@@ -127,6 +130,8 @@ pub struct IntegrityBundle {
     pub codec: Option<String>,
     /// The seal itself says the recording is not whole (MCP only).
     pub incomplete: bool,
+    /// Digest of the replay file next to the journal (MCP only).
+    pub replay_blake3: Option<String>,
 }
 
 /// Outcome of a single tick (used by tests and metrics).
@@ -511,6 +516,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 segment_count: None,
                 codec: None,
                 incomplete: false,
+                replay_blake3: None,
             })
         }
         SessionKind::Rdp => {
@@ -552,6 +558,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 segment_count: Some(segment_count),
                 codec: Some(first.codec_string.clone()),
                 incomplete: false,
+                replay_blake3: None,
             })
         }
         SessionKind::Iacs => {
@@ -577,6 +584,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 segment_count: Some(meta.channels.len() as i32),
                 codec: None,
                 incomplete: false,
+                replay_blake3: None,
             })
         }
         SessionKind::Mcp => {
@@ -602,6 +610,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 incomplete: meta.partial
                     || meta.refused_events > 0
                     || meta.equivalence_verified == Some(false),
+                replay_blake3: Some(meta.cast_blake3_hex).filter(|h| is_valid_blake3_hex(h)),
             })
         }
         SessionKind::Sftp => {
@@ -626,6 +635,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 segment_count: None,
                 codec: None,
                 incomplete: false,
+                replay_blake3: None,
             })
         }
         SessionKind::Mysql | SessionKind::Postgres => {
@@ -655,6 +665,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 segment_count: None,
                 codec: None,
                 incomplete: false,
+                replay_blake3: None,
             })
         }
     }
@@ -1332,6 +1343,7 @@ mod unsealed_tests {
             segment_count: None,
             codec: None,
             incomplete: true,
+            replay_blake3: None,
         }
     }
 

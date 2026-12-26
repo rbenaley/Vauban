@@ -771,7 +771,7 @@ fn sftp_migration_up_then_down_round_trip() {
     {
         conn.revert_last_migration(source.clone()).expect("revert");
         guard += 1;
-        assert!(guard < 10, "revert loop did not reach the SFTP migration");
+        assert!(guard < 40, "revert loop did not reach the SFTP migration");
     }
 
     let table = text_rows(
@@ -1162,7 +1162,7 @@ fn a_decisions_author_is_not_hard_deleted_from_under_it() {
     {
         conn.revert_last_migration(source.clone()).expect("revert");
         guard += 1;
-        assert!(guard < 10, "revert loop did not reach the migration");
+        assert!(guard < 40, "revert loop did not reach the migration");
     }
     let down = fk(&mut conn);
     assert_eq!(down.len(), 2);
@@ -1183,7 +1183,7 @@ fn revert_down_to(conn: &mut PgConnection, source: &FileBasedMigrations, version
     while tracked_versions(conn).iter().any(|v| v.as_str() > version) {
         conn.revert_last_migration(source.clone()).expect("revert");
         guard += 1;
-        assert!(guard < 20, "revert loop did not reach {version}");
+        assert!(guard < 40, "revert loop did not reach {version}");
     }
 }
 
@@ -1233,6 +1233,42 @@ fn a_rollback_never_drops_a_kept_removal_author() {
          WHERE table_name = 'proxy_sessions' AND column_name = 'decision_removal_by_id'",
     );
     assert!(column.is_empty(), "{column:?}");
+}
+
+// ==================== digests of MCP recordings (20261226150000) ====================
+
+/// The upgrade keeps the journal digest of the MCP recordings already
+/// indexed, says nothing of their replay, and leaves the others alone.
+#[test]
+fn the_recordings_indexed_before_the_upgrade_keep_their_digest() {
+    const SEALS: &str = "20261226150000";
+    let db = ScratchDb::create("mcp_seals");
+    let mut conn = db.connect();
+    let (_older, before) = migrations_before(SEALS);
+    conn.run_pending_migrations(before).expect("older schema");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "seals");
+    let digest = "ab".repeat(32);
+    for (kind, kept) in [
+        ("mcp", Some(digest.as_str())),
+        ("mcp", None),
+        ("ssh", Some(&digest)),
+    ] {
+        let ids = (subject, asset);
+        let id = visit(&mut conn, ids, kind, "terminated", "'D-1', NULL, NULL");
+        conn.batch_execute(&format!(
+            "UPDATE proxy_sessions SET recording_blake3 = {} WHERE id = {id}",
+            sql_literal(kept)
+        ))
+        .unwrap();
+    }
+    run(&mut conn).expect("upgrade");
+    let kept = text_rows(
+        &mut conn,
+        "SELECT concat_ws('/', p.session_type, s.journal_blake3, \
+                coalesce(s.replay_blake3, '-'), s.sealed_by) AS item \
+           FROM mcp_recording_seals s JOIN proxy_sessions p ON p.uuid = s.session_uuid",
+    );
+    assert_eq!(kept, vec![format!("mcp/{digest}/-/file")]);
 }
 
 // ==================== rollback keeps the decision authors (20261216090000) ====================
@@ -1472,7 +1508,7 @@ fn db_migration_up_then_down_round_trip() {
     while tracked_versions(&mut conn).iter().any(|v| v == DB_VERSION) {
         conn.revert_last_migration(source.clone()).expect("revert");
         guard += 1;
-        assert!(guard < 10, "revert loop did not reach the SQL migration");
+        assert!(guard < 40, "revert loop did not reach the SQL migration");
     }
 
     let tables = text_rows(

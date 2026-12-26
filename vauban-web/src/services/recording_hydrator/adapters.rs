@@ -12,14 +12,16 @@ use tokio::io::AsyncReadExt;
 use tracing::debug;
 use uuid::Uuid;
 use vauban_web_evidence::hydrator::{
-    self, FORMAT_FMP4_FLAT, HydratorDb, IntegrityBundle, MetaFd, MetaFdOutcome, MetaOpen, Notify,
-    PendingCandidate, RECORDING_HYDRATED_RETRY_SECS, SessionKind, recording_hydrated_json_payload,
+    self, FORMAT_FMP4_FLAT, FORMAT_MCP_JSONL, HydratorDb, IntegrityBundle, MetaFd, MetaFdOutcome,
+    MetaOpen, Notify, PendingCandidate, RECORDING_HYDRATED_RETRY_SECS, SessionKind,
+    recording_hydrated_json_payload,
 };
 
 use crate::db::DbPool;
 use crate::ipc::{AuditClient, AuditEvent, SupervisorClient};
 use crate::models::session::SessionType;
 use crate::services::broadcast::{BroadcastService, WsChannel, WsMessage};
+use crate::services::mcp_evidence;
 use crate::services::recording_hydrator::mcp_seal;
 
 pub fn session_kind_from_session_type(session_type: SessionType) -> SessionKind {
@@ -36,11 +38,50 @@ pub fn session_kind_from_session_type(session_type: SessionType) -> SessionKind 
 
 pub struct DieselHydratorDb {
     pool: DbPool,
+    audit: Option<Arc<AuditClient>>,
 }
 
 impl DieselHydratorDb {
     pub fn new(pool: DbPool) -> Self {
-        Self { pool }
+        Self { pool, audit: None }
+    }
+
+    /// Where an altered recording is reported.
+    #[must_use]
+    pub fn with_audit(mut self, audit: Option<Arc<AuditClient>>) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    /// Keep the digests of an MCP recording and return the journal's: the
+    /// one the proxy gave, when the folder now says something else.
+    async fn keep_mcp_seal(
+        &self,
+        conn: &mut diesel_async::AsyncPgConnection,
+        session_id: i32,
+        bundle: &IntegrityBundle,
+    ) -> Result<(String, Option<Uuid>), String> {
+        use crate::schema::proxy_sessions::dsl;
+        let session: Uuid = dsl::proxy_sessions
+            .find(session_id)
+            .select(dsl::uuid)
+            .first(conn)
+            .await
+            .map_err(|e| format!("select uuid: {e}"))?;
+        let differs = mcp_evidence::keep(
+            conn,
+            session,
+            &bundle.blake3_hex,
+            bundle.replay_blake3.as_deref(),
+            mcp_evidence::SealedBy::File,
+        )
+        .await
+        .map_err(|e| format!("keep seal: {e}"))?;
+        let kept = mcp_evidence::read(conn, session)
+            .await
+            .map_err(|e| format!("read seal: {e}"))?
+            .map_or_else(|| bundle.blake3_hex.clone(), |s| s.journal_blake3);
+        Ok((kept, differs.then_some(session)))
     }
 }
 
@@ -150,6 +191,11 @@ impl HydratorDb for DieselHydratorDb {
     ) -> Result<(), String> {
         use crate::schema::proxy_sessions::dsl;
         let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
+        let (blake3, altered) = if bundle.format == FORMAT_MCP_JSONL {
+            self.keep_mcp_seal(&mut conn, session_id, bundle).await?
+        } else {
+            (bundle.blake3_hex.clone(), None)
+        };
         let now: DateTime<Utc> = Utc::now();
         let updated = diesel::update(
             dsl::proxy_sessions
@@ -157,7 +203,7 @@ impl HydratorDb for DieselHydratorDb {
                 .filter(dsl::recording_finalized_at.is_null()),
         )
         .set((
-            dsl::recording_blake3.eq(&bundle.blake3_hex),
+            dsl::recording_blake3.eq(blake3),
             dsl::recording_size_bytes.eq(bundle.size_bytes),
             dsl::recording_duration_ms.eq(bundle.duration_ms),
             dsl::recording_event_count.eq(bundle.event_count),
@@ -177,6 +223,17 @@ impl HydratorDb for DieselHydratorDb {
         .map_err(|e| format!("update: {e}"))?;
         if updated == 0 {
             debug!(session_id, "hydrator: row already finalized concurrently");
+        }
+        // Its own connection: this one goes back first.
+        drop(conn);
+        if let Some(session) = altered {
+            mcp_evidence::note_alteration(
+                &self.pool,
+                self.audit.as_deref(),
+                session,
+                mcp_evidence::SEAL,
+            )
+            .await;
         }
         Ok(())
     }
@@ -373,7 +430,7 @@ pub fn build_recording_hydrator(
     audit: Option<Arc<AuditClient>>,
 ) -> WebRecordingHydrator {
     hydrator::RecordingHydrator::new(
-        DieselHydratorDb::new(pool),
+        DieselHydratorDb::new(pool).with_audit(audit.clone()),
         SupervisorMetaFd::new(supervisor, audit),
         batch_size,
         storage_base,

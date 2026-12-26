@@ -1774,6 +1774,35 @@ saying why the visit's JSONL misses it.
   is deleted before web has read it, the WORM log holds two lines for the
   visit, the proxy's and web's: that pair is the trace of it.
 
+**A changed recording is never shown as evidence.** `meta.json` lies next
+to the files it describes: whoever can change one can change the other.
+The digests that decide are kept elsewhere.
+
+- *Kept.* While it writes, the proxy hashes each line; at the end it
+  compares with the files, and seals the digests of what it wrote. A file
+  changed during the visit therefore never matches its seal. The proxy
+  tells web these digests (`McpRecordingSealed`), web keeps them in
+  `mcp_recording_seals` and nothing replaces them. If that word is lost
+  (web was down, the proxy was killed), web keeps the digests it finds in
+  the folder at its first look (`sealed_by` `file`); the proxy's word
+  still replaces them if it comes later.
+- *Compared.* The recording's page, the player and the download read the
+  whole file against its seal each time, then send it while hashing it
+  again: the last part leaves only when the digest is right. The page says
+  *Verified*, *altered*, or *Not verified* and why. An MCP recording is
+  never kept by the browser (`no-store`).
+- *Altered.* Player and download answer 409. One `McpRecordingFinalized`
+  line with `event` `mcp_recording_altered` goes to the WORM log (`part`:
+  the file, or `seal` when two seals disagree), then the recording is marked
+  for good, even if the original file comes back. While the audit service
+  refuses the line, nothing is shown and the next reading says it again.
+- *Limits.* Digests read from the folder prove only that nothing changed
+  since web's first look. Someone who can write the files **and** the
+  database can change both: the WORM line of the seal is then the proof.
+  For recordings indexed before this version the migration keeps the
+  journal digest web already had; no digest exists for their replay, so
+  their journal is served and their replay is not.
+
 **Every recording is shown.** Web learns where a recording is at the end
 of its visit, whoever ends it: the proxy (expiry, refusal flood, recording
 limit), web, or an open given up. It then looks for the seal twice, a
@@ -2658,6 +2687,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Admin MCP actions audited first: Approve, Approve all, Disapprove and Discover refused by the audit write nothing and tell the administrator; confirmed they write and the line names the tool; Approve all lists the names with their count, bounded over 103 tools; creating an asset with forwarding on and turning it off are refused the same way, a save that leaves forwarding off is not held back; (attack) a stale approval and a Disapprove with nothing to take away record nothing (`an_approval_the_audit_refuses_approves_nothing`, `approve_all_is_audited_first_with_the_names_it_approves`, `approve_all_of_many_tools_lists_a_bounded_set_and_the_exact_count`, `attack_a_stale_approval_is_refused_before_the_audit`, `a_disapproval_the_audit_refuses_takes_nothing_away`, `creating_a_forwarding_asset_is_audited_first`, `turning_forwarding_off_is_audited_first`, `discover_is_audited_before_the_catalogue_is_written`, `a_discovery_is_audited_then_written`) | `vauban-web/tests/web/mcp_admin_audit_e2e_test.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | MCP decisions audited first: no contestation step (open, claim, decide, take-over, release) lands without a confirmed line (`attack_no_contestation_step_lands_without_a_confirmed_audit`, `an_expired_claim_is_kept_when_the_audit_refuses_its_release`); a group restore the audit refuses is not given back (`attack_a_group_restore_the_audit_refuses_is_not_given_back`); a drift the audit refuses is neither written nor acknowledged, and a quarantine that does not land is corrected (`attack_a_drift_the_audit_refuses_is_neither_written_nor_acknowledged`); a drift sanction the audit refuses is not applied, one that does not land or that the database refuses is corrected (`every_drift_sanction_is_audited_first_and_refused_ones_are_not_applied`, `a_drift_sanction_that_does_not_land_is_corrected`, `a_drift_sanction_the_database_refuses_is_corrected`); a cut whose decision the audit refuses is cut undecided, then decided by the next pass (`attack_an_mcp_cut_the_audit_refuses_is_cut_undecided_then_decided`, `a_deferred_cut_decision_that_does_not_land_is_corrected`); a key seal the audit refuses is not stored, a failed seal write is corrected (`attack_a_legacy_key_seal_the_audit_refuses_is_not_stored`, `a_legacy_key_seal_whose_write_fails_is_corrected`); an HITL decision the audit refuses is not sent, one not delivered is corrected (`attack_a_hitl_decision_the_audit_refuses_is_not_sent`, `a_hitl_decision_audited_but_not_sent_is_corrected`); (proxy) a resume waits for its record, a decision the audit refuses is not applied, a pending whose line is refused is withdrawn (`a_resume_waits_for_its_record_before_the_visit_runs`, `attack_a_hitl_decision_the_audit_refuses_is_not_applied`, `attack_a_pending_the_audit_refuses_is_withdrawn`) | `vauban-web/tests/web/mcp_contestation_claims_e2e_test.rs`, `mcp_overturn_restore_e2e_test.rs`, `mcp_security_fixes_e2e_test.rs`, `mcp_drift_iam_e2e_test.rs`, `mcp_failure_paths_e2e_test.rs`, `mcp_gaps_e2e_test.rs`, `mcp_hitl_decide_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_visit_tests.rs` |
 | A client without a valid ticket cannot exhaust the tunnel: 401s do not keep a tunnel and the third closes it (`attack_refused_requests_do_not_keep_a_tunnel`, `the_third_refusal_closes_the_tunnel`), three answers given before the ticket close it too (`attack_requests_refused_before_the_ticket_do_not_keep_a_tunnel`), a trickled request and a stalled body do not hold it (`attack_a_trickled_request_does_not_hold_the_tunnel`, `attack_a_stalled_body_does_not_hold_the_tunnel`), an oversized body is 413 (`an_oversized_body_is_refused`), requests keep it and its life is bounded (`completed_requests_keep_a_tunnel_and_its_life_is_bounded`); through the real `/mcp` handler only a verified ticket renews a tunnel (`attack_only_a_verified_ticket_renews_a_tunnel`); on web a browser upgrade (`Origin`) is refused with 403 and reaches no leaf (`attack_mcp_tunnel_upgrade_from_a_browser_is_refused`), leaf bytes reach the client over a real socket (`e2e_mcp_tunnel_bytes_from_the_leaf_reach_the_client`), idle tunnels free their slots once their socket task ends (`attack_idle_tunnels_do_not_exhaust_slots`) | `vauban-proxy-mcp/src/tunnel.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `vauban-web/tests/web/mcp_relay_e2e_test.rs` |
+| A changed recording is not evidence: files and `meta.json` rewritten together before or after web's first look (`attack_a_recording_rewritten_with_its_meta_is_not_evidence`), the replay alone (`attack_a_rewritten_replay_is_seen_from_the_page`), the files rewritten during the visit (`attack_a_recording_rewritten_during_the_visit_is_not_what_is_sealed`); the proxy's word wins over the folder (`attack_the_word_of_the_proxy_wins_over_the_folder`); an audit log that refuses (`attack_an_alteration_the_audit_refuses_is_still_not_shown`); a replay without a digest is not served (`attack_a_replay_without_a_digest_is_not_said_verified`); no seal or no file is never *Verified* (`attack_an_unsealed_or_missing_recording_is_never_said_verified`); the normal reading (`gwt_a_sealed_recording_when_an_admin_reads_it_then_it_is_verified_and_whole`, `e2e_web_is_told_the_digests_of_a_sealed_recording`); sixteen readers at once (`battle_no_reader_of_a_changed_recording_gets_it`) | `vauban-web/tests/web/mcp_recording_evidence_e2e_test.rs`, `vauban-proxy-mcp/src/{mcp_recording,audit}.rs` |
 | Secrets never reach a recording in clear: every added secret form sent by the agent and echoed by the server is `***` in the JSONL, the cast and `meta.json`, while the agent reads its answer as sent (`attack_no_added_secret_form_reaches_the_recording`, `e2e_recording_masks_every_added_secret_shape`); a JSON text giving a key twice records no value of it (`attack_a_json_text_giving_a_key_twice_never_records_its_secret`); a hostile `eyJ-` text does not stall the call (`attack_a_hostile_text_does_not_stall_the_recording`); a refused call keeps only `{bytes, blake3}` of its arguments (`attack_refused_arguments_are_recorded_as_a_digest`); a refusal whose line fills the recording (its tool name is kept) ends the visit with `recording_limit` (`attack_a_refusal_that_fills_the_recording_ends_the_visit`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `mcp_fix_e2e_tests.rs` |
 | A visit's recording is bounded: an agent that floods its recording is ended with `recording_limit` (this request and every later one), the server ran only recorded calls, web is told once, the seal says partial and counts the refused event (`attack_a_visit_that_fills_its_recording_is_terminated`); a large answer past the cap is still recorded, then the visit ends (`attack_a_large_answer_past_the_cap_is_still_recorded`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | A refusal flood ends the visit: a hundred and one policy refusals of every kind (tool not granted, forbidden key, unknown key, refused `id`, tool not approved) end it while a good call in between still passes (`attack_a_hundred_and_one_policy_refusals_end_the_visit`); plan refusals count (`attack_a_flood_of_plan_refusals_ends_the_visit`); access down, a paused visit, a throttle and an unverifiable server, a hundred and fifty each, do not (`attack_retryable_refusals_are_no_flood_but_policy_refusals_are`); refusals more than a minute apart do not add up (`attack_refusals_spread_over_more_than_a_minute_are_no_flood`); a drifted (quarantined) tool's refusals, coalesced in the WORM log, are no flood while policy refusals still are (`attack_a_drifted_tools_refusals_are_no_flood_but_policy_refusals_are`); a perimeter drift right after a hundred policy refusals, found by access, by the proxy or on a spent plan ticket, reaches web as the drift notice alone while the visit is live, never pre-empted by `refusal_flood` (`a_perimeter_drift_after_a_hundred_refusals_is_never_a_refusal_flood`, `vauban-proxy-mcp/src/mcp_main_tests.rs`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
@@ -2712,6 +2742,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | MCP secret migration end to end: `--accept-shared` naming an unknown or non-MCP asset fails the step, a nested secret or an SSH key on an MCP row fails the step (`e2e_accept_shared_naming_an_unknown_or_non_mcp_asset_fails_the_step`, `e2e_a_nested_secret_or_an_ssh_key_on_an_mcp_row_fails_the_step`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
 | Review mails to supervisors: with `sessions:supervise` granted to `role:staff` only, a HITL pending and a contestation mail a staff account, never a superuser, the requester or the opener; with no role holding it nobody is mailed; an access service that does not answer is a `supervisor lookup:` error for both and nothing is queued; a HITL pending reported by the proxy while access does not answer is logged at error level with its cause and pending id (`hitl_review_mail_follows_the_supervise_permission`, `contestation_review_mail_follows_the_supervise_permission`, `an_unanswered_policy_is_an_error_not_an_empty_reviewer_list`, `a_hitl_pending_whose_reviewers_cannot_be_read_is_logged_as_an_error`); with a pool of one connection and an access service slow to answer, the connection stays free while access is asked, for a HITL and a contestation mail, and the mails go out once access answers (`a_slow_access_never_holds_a_database_connection_for_review_mails`) | `vauban-web/tests/web/mcp_supervisor_mail_e2e_test.rs` |
 | Ticket never cached: a granted Connect (full page and HTMX) shows the `vbw_` ticket with `Cache-Control: no-store`, and so does a granted hop 1 (`connect_mcp_ticket_page_is_never_stored`, `hop1_ticket_response_is_never_stored`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
+| The upgrade keeps the journal digest of recordings already indexed (`the_recordings_indexed_before_the_upgrade_keep_their_digest`) | `vauban-db/tests/migrate_runner_test.rs` |
 | The `20261216190000` rollback never drops a kept removal author (`a_rollback_never_drops_a_kept_removal_author`); the `20261216090000` rollback never drops a kept decision author (`a_rollback_never_drops_a_kept_decision_author`) | `vauban-db/tests/migrate_runner_test.rs` |
 | A secret the vault does not open, through the real open and discovery handlers, the upstream connection never claimed: a forged bearer, a forged identity key and a forged discovery bearer are refused and audited as `vault_refused_seal` (`attack_a_forged_bearer_the_vault_refuses_is_audited_before_the_upstream`, `attack_a_forged_identity_key_the_vault_refuses_is_audited_before_the_upstream`, `attack_a_forged_bearer_in_a_discovery_is_audited_before_the_upstream`); a vault error refuses with an `mcp_secret_unopened` line, no forgery, and still refuses when the audit is down (`a_vault_error_refuses_the_open_with_a_line_that_is_no_forgery`, `a_vault_error_the_audit_cannot_record_still_refuses`); a vault that goes away or stays silent fails the open promptly, "try again", `vault_unavailable` (`a_vault_that_goes_away_fails_the_open_promptly_with_a_retryable_reason`, `a_silent_vault_fails_the_open_past_the_deadline`); a key that opens to no seed refuses (`an_identity_key_that_opens_to_no_seed_refuses_the_open`) | `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
 
@@ -2719,6 +2750,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
+| `McpRecordingSealed`, index and golden bytes | `shared/tests/mcp_wire_frozen_test.rs` |
 | The end line and WORM reason of a visit Vauban's stop ended (`wire_the_end_of_a_visit_vauban_stopped_is_frozen`); the whole audit line of a seal web made, `sealed_by` and `proxy_left_no_seal` included (`wire_the_audit_line_of_a_web_seal_is_frozen`) | `vauban-proxy-mcp/src/mcp_stop_tests.rs`, `vauban-web/src/services/recording_hydrator/mcp_seal.rs` |
 | The event `mcp_server_session_renewed`, the refusal of a `_meta` key spelled like Vauban's, the shim's answers to a bad line (`forwarded_meta_and_its_refusal_are_frozen`, `a_bad_line_is_answered`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs`, `vauban-mcp/src/lib.rs` |
 | Step outcome `failed` (`shared/tests/mcp_wire_frozen_test.rs`); call outcome `unknown` with `request_dropped`, `mcp_caller_unverifiable`, "vauban-audit refuses audit events", "upstream answer holds too many JSON values" (`the_audit_fix_literals_are_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
@@ -2895,6 +2927,8 @@ what an auditor looks for afterwards.
      UPDATE EXCLUSIVE`, while visits are still read and written; a
      no-op on a database that already ran the earlier, validated form
      of `20261217090100`)
+   - `20261226150000_mcp_recording_seals` (the digests of MCP recordings,
+     §8)
 2. **Re-seal the MCP secrets** (§8, "Secrets sealed for their asset"):
    `vauban-supervisor migrate-mcp-secrets --dry-run` shows what would
    change; then run it without the flag (`migrate-secrets` runs it too).
@@ -2966,6 +3000,8 @@ what an auditor looks for afterwards.
 
 Every down migration of this release loses something or refuses:
 
+- `20261226150000_mcp_recording_seals` drops the digests kept for the MCP
+  recordings; the WORM log still holds them.
 - `20261217090200_proxy_session_decision_authors_validated` does
   nothing (`20261217090100`'s down puts the keys back).
 - `20261217090100_proxy_session_decision_authors_kept` puts back
@@ -3008,6 +3044,7 @@ Every down migration of this release loses something or refuses:
 | `McpHitlDecided` | `mcp_hitl_decided_not_applied` | The proxy recorded a decision that the end of its visit overtook (§3.4) |
 | `McpSessionResumed` | `mcp_session_resume_not_applied` | A resume was recorded but the visit had ended meanwhile (§3.4) |
 | `AccessDenied` | `mcp_mandate_drift_refused` | A drift notice for an unknown visit or another user was refused (§6.7) |
+| `McpRecordingFinalized` | `mcp_recording_altered` | A recording's file differs from its seal, or two seals disagree (`part`) (§8) |
 | `McpToolDefinitionDrift` | `mcp_tool_drift_refused` | A tool drift report for a visit not on the asset was refused (§5.4) |
 
 ## Appendix A: Code Map

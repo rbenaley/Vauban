@@ -288,6 +288,20 @@ diesel::table! {
 }
 
 diesel::table! {
+    mcp_recording_seals (session_uuid) {
+        session_uuid -> Uuid,
+        #[max_length = 64]
+        journal_blake3 -> Varchar,
+        #[max_length = 64]
+        replay_blake3 -> Nullable<Varchar>,
+        #[max_length = 8]
+        sealed_by -> Varchar,
+        sealed_at -> Timestamptz,
+        altered_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
     sftp_mandates (id) {
         id -> Int4,
         uuid -> Uuid,
@@ -598,6 +612,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     ews_audit_log,
     ews_onboarding_requests,
     mcp_mandates,
+    mcp_recording_seals,
     proxy_sessions,
     secret_access_rules,
     secret_groups,

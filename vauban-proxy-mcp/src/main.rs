@@ -410,6 +410,9 @@ const PARTS_KEEP_SECS: f64 = 120.0;
 
 impl GatewayState {
     fn new(audit: McpAudit, web_notify_tx: Option<mpsc::UnboundedSender<Message>>) -> Self {
+        if let Some(tx) = &web_notify_tx {
+            audit.tell_web(tx.clone());
+        }
         Self {
             inner: Arc::new(Mutex::new(GatewayInner::default())),
             audit,

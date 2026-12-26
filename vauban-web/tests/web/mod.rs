@@ -137,6 +137,7 @@ pub mod mcp_open_gate_e2e_test;
 pub mod mcp_overturn_restore_e2e_test;
 pub mod mcp_pkg_packaging_invariants_test;
 pub mod mcp_recheck_paths_e2e_test;
+pub mod mcp_recording_evidence_e2e_test;
 pub mod mcp_relay_e2e_test;
 pub mod mcp_relay_invariants_test;
 pub mod mcp_route_sweep_invariants_test;

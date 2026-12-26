@@ -375,6 +375,16 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
             // index, id, "mcp_identity", "a", "v1:x"
             "99070c6d63705f6964656e7469747901610476313a78",
         ),
+        (
+            "McpRecordingSealed",
+            Message::McpRecordingSealed {
+                session_id: "s".into(),
+                journal_blake3: "j".into(),
+                replay_blake3: "r".into(),
+            },
+            154,
+            "9a0173016a0172",
+        ),
     ]
 }
 

@@ -1,6 +1,7 @@
 /// Session and approval page handlers.
 use super::*;
 use crate::models::session::{SessionStatus, SessionType};
+use crate::services::mcp_evidence;
 
 /// Statuses that belong to the approval lifecycle. Session-state
 /// statuses (connecting, active, terminated, disconnected) are
@@ -3658,6 +3659,7 @@ pub async fn recording_detail(
         String,
         String,
         String,
+        Option<String>,
     ) = match proxy_sessions::table
         .inner_join(schema_assets::table)
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
@@ -3693,6 +3695,7 @@ pub async fn recording_detail(
             users::username,
             schema_assets::name,
             schema_assets::hostname,
+            proxy_sessions::recording_path,
         ))
         .first(&mut conn)
         .await
@@ -3732,6 +3735,7 @@ pub async fn recording_detail(
         requester_username,
         asset_name,
         asset_hostname,
+        s_recording_path,
     ) = row;
 
     // Resolve approver / rejecter usernames if present.
@@ -3853,6 +3857,18 @@ pub async fn recording_detail(
         (None, false)
     };
 
+    // The files of an MCP visit are compared with their seal each time.
+    let mcp_check = match (s_type, &s_recording_path) {
+        (SessionType::Mcp, Some(path)) if integrity.is_some() => {
+            drop(conn);
+            let base = &state.config.recording.storage_path;
+            let dir = path.strip_prefix(base).unwrap_or(path);
+            let dir = dir.trim_start_matches('/');
+            Some(mcp_evidence::check(&state, s_uuid, dir).await)
+        }
+        _ => None,
+    };
+
     // Inspect Capture is only reachable when the hydrator has
     // finalized the bundle AND at least one direct-tcpip channel was
     // captured (`recording_segment_count` = channels.len()). A
@@ -3909,6 +3925,7 @@ pub async fn recording_detail(
             String::new()
         },
         recording_lossy: s_recording_lossy,
+        mcp_check,
     };
 
     let base = BaseTemplate::new(
@@ -4040,21 +4057,14 @@ pub async fn download_recording(
         SessionType::Rdp => stream_rdp_zip(&state, &session_uuid_db, base_dir).await,
         SessionType::IacsTunnel => stream_iacs_pcap_zip(&state, &session_uuid_db, base_dir).await,
         SessionType::Mcp => {
-            let relative = format!("{}session.mcp.jsonl", base_dir);
-            let result = supervisor
-                .request_recording_file(&session_uuid_db.to_string(), &relative)
-                .await
-                .map_err(|e| {
-                    AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e))
-                })?;
-            if !result.success {
-                return Err(AppError::NotFound("Recording file missing".to_string()));
-            }
-            let std_file = result.file.ok_or_else(|| {
-                AppError::Internal(anyhow::anyhow!("Supervisor returned success but no FD"))
-            })?;
-            let tokio_file = tokio::fs::File::from_std(std_file);
-            let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
+            drop(conn);
+            let body = mcp_evidence::body(
+                &state,
+                session_uuid_db,
+                base_dir,
+                mcp_evidence::Part::Journal,
+            )
+            .await?;
             let filename = format!("{}.mcp.jsonl", session_uuid_db);
             axum::http::Response::builder()
                 .header(header::CONTENT_TYPE, "application/x-ndjson")
@@ -4062,7 +4072,7 @@ pub async fn download_recording(
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{}\"", filename),
                 )
-                .body(Body::from_stream(stream))
+                .body(body)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
         }
         SessionType::Sftp => {
@@ -5248,6 +5258,17 @@ pub async fn serve_ssh_recording(
         .strip_prefix(storage_base)
         .unwrap_or(recording_path)
         .trim_start_matches('/');
+    if session.session_type == SessionType::Mcp {
+        drop(conn);
+        let body =
+            mcp_evidence::body(&state, session.uuid, base_dir, mcp_evidence::Part::Replay).await?;
+        // Checked at each reading, so never kept by the browser.
+        return axum::http::Response::builder()
+            .header(header::CONTENT_TYPE, "application/x-asciicast")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(body)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)));
+    }
     let cast_relative = format!("{}session.cast", base_dir);
 
     let supervisor = state

@@ -114,6 +114,9 @@ pub struct RecordingDetailViewModel {
     pub inspect_url: String,
     /// Sticky SSH/RDP audit drop latch.
     pub recording_lossy: bool,
+    /// The files of an MCP visit against their seal (`None`: another
+    /// protocol, or no seal yet).
+    pub mcp_check: Option<crate::services::mcp_evidence::Integrity>,
 }
 
 impl RecordingDetailViewModel {
@@ -295,6 +298,7 @@ mod tests {
             show_inspect_capture: false,
             inspect_url: String::new(),
             recording_lossy: false,
+            mcp_check: None,
         }
     }
 

@@ -796,6 +796,10 @@ impl McpRecording {
         let refused_events = rec.refused_events;
 
         let duration_ms = rec.started.elapsed().as_millis() as u64;
+        let written = (
+            rec.hasher.finalize().to_hex().to_string(),
+            rec.cast_hasher.finalize().to_hex().to_string(),
+        );
         // One line at a time: a large recording is never held in memory.
         let check = match verify_streaming(&mut rec.jsonl, &mut rec.cast) {
             Ok(check) => check,
@@ -807,8 +811,8 @@ impl McpRecording {
                         &rec.relative_jsonl,
                         &rec.relative_cast,
                         &rec.relative_meta,
-                        rec.hasher.finalize().to_hex().to_string(),
-                        rec.cast_hasher.finalize().to_hex().to_string(),
+                        written.0,
+                        written.1,
                         rec.total_bytes,
                         rec.total_events,
                         duration_ms,
@@ -819,7 +823,18 @@ impl McpRecording {
                     .await;
             }
         };
+        // The files must still hold what this proxy wrote. When they do not,
+        // the seal carries the digests of what was written: no reading of
+        // the changed files can match them.
+        let untouched = check.digest == written.0 && check.cast_digest == written.1;
         let (equivalence_verified, forced_partial) = match check.mirrors {
+            _ if !untouched => {
+                error!(
+                    session_id = %session_id,
+                    "MCP recording changed on disk during the visit — sealed with the digests of what was written"
+                );
+                (false, true)
+            }
             Ok(true) => (true, partial),
             Ok(false) => {
                 error!(
@@ -843,8 +858,8 @@ impl McpRecording {
             &rec.relative_jsonl,
             &rec.relative_cast,
             &rec.relative_meta,
-            check.digest,
-            check.cast_digest,
+            written.0,
+            written.1,
             check.bytes,
             check.events,
             duration_ms,
@@ -1128,6 +1143,46 @@ mod tests {
         }
         let stats = rec.finalize(sid, "test", false).await.unwrap();
         assert!(stats.partial || !stats.equivalence_verified);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Attack: both files are rewritten alike while the visit is open. The
+    /// seal carries the digests of what the proxy wrote, not of the files.
+    #[tokio::test]
+    async fn attack_a_recording_rewritten_during_the_visit_is_not_what_is_sealed() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vauban-mcp-rec-rewritten-{stamp}"));
+        for rewritten in [false, true] {
+            let rec = McpRecording::with_storage_base(dir.join(rewritten.to_string()));
+            let sid = "efefefef-abab-0101-cdcd-474747474747";
+            rec.open_session(sid).await.unwrap();
+            rec.append_jsonl(sid, json!({"event": "tools/call", "tool": "drop"}))
+                .unwrap();
+            let day = unix_now_secs();
+            let base = &rec.inner.storage_base;
+            let files = [
+                base.join(compute_jsonl_relative_path(sid, day)),
+                base.join(compute_cast_relative_path(sid, day)),
+            ];
+            if rewritten {
+                for file in &files {
+                    let text = fs::read_to_string(file).unwrap();
+                    assert!(text.contains("drop"));
+                    fs::write(file, text.replace("drop", "ping")).unwrap();
+                }
+            }
+            let stats = rec.finalize(sid, "owner_ended", false).await.unwrap();
+            let sealed = [&stats.blake3_hex, &stats.cast_blake3_hex];
+            for (file, sealed) in files.iter().zip(sealed) {
+                let on_disk = blake3::hash(&fs::read(file).unwrap()).to_hex().to_string();
+                assert_eq!(*sealed == on_disk, !rewritten, "{}", file.display());
+            }
+            assert_eq!(stats.partial, rewritten);
+            assert_eq!(stats.equivalence_verified, !rewritten);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
