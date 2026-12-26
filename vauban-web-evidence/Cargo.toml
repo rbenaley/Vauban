@@ -18,7 +18,8 @@ thiserror.workspace = true
 tracing.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
 blake3.workspace = true
-etherparse = "0.18"
+# 0.18.4: RUSTSEC-2026-0720 and RUSTSEC-2026-0721.
+etherparse = "0.18.4"
 flate2 = "1"
 tokio = { version = "1", features = ["rt", "time", "macros", "sync", "fs", "io-util"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
