@@ -65,7 +65,7 @@ fn target_refused(
     false
 }
 
-/// `169.254.0.0/16` and `fe80::/10`.
+/// IPv4 link-local (RFC 3927) and `fe80::/10`.
 pub(crate) fn is_link_local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_link_local(),
@@ -228,8 +228,9 @@ mod tests {
 
     #[test]
     fn many_and_none_are_no_server() {
-        for ip in ["0.0.0.0", "::", "224.0.0.1", "ff02::1", "255.255.255.255"] {
-            let ip = ip.parse().unwrap();
+        let all_hosts = IpAddr::from(Ipv4Addr::new(224, 0, 0, 1));
+        let named = ["0.0.0.0", "::", "ff02::1", "255.255.255.255"].map(|ip| ip.parse().unwrap());
+        for ip in named.into_iter().chain([all_hosts]) {
             assert!(refused(ip, &PRODUCTION), "{ip}");
             assert!(refused(ip, &DEVELOPMENT), "{ip} in development");
         }
@@ -239,8 +240,8 @@ mod tests {
     fn a_plant_server_is_reached() {
         for ip in [
             "10.1.2.3",
-            "172.16.0.9",
-            "192.168.1.20",
+            "172.16.0.1",
+            "192.168.1.10",
             "192.0.2.1",
             "2001:db8::20",
             "fd12:3456:789a::20",
