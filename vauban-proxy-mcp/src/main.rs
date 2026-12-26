@@ -2999,15 +2999,20 @@ async fn handle_mcp(
         ))
         .into_response();
     };
-    let mut sess = match state.resolve_session(&headers) {
-        Ok(s) => s,
-        Err(resp) => return resp.into_response(),
-    };
+    if let Err(resp) = state.resolve_session(&headers) {
+        return resp.into_response();
+    }
     // The body is parsed only for a visit: a caller without a live ticket
     // reaches no parser.
     let body = match Json::<Value>::from_request(request, &state).await {
         Ok(Json(body)) => body,
         Err(rejection) => return rejection.into_response(),
+    };
+    // The visit as it is once the whole request is here: a body kept back
+    // is judged by the rules and the mission of now, not of its first byte.
+    let mut sess = match state.resolve_session(&headers) {
+        Ok(s) => s,
+        Err(resp) => return resp.into_response(),
     };
     // The ticket verified: this request may renew its tunnel's activity.
     if let Some(Extension(verified)) = &verified {

@@ -281,6 +281,12 @@ async fn battle_a_visit_ending_while_its_mission_is_installed_leaves_none() {
             if seal || matches!(req, AccessRequest::ClearMcpMandate { .. }) {
                 seen.lock().unwrap().push(seal);
             }
+            if seal {
+                return AccessResponse::McpMandateSealed {
+                    sealed_digest: "d".into(),
+                    expires_at: unix_now() + 900.0,
+                };
+            }
             AccessResponse::McpMandateAck
         },
     ));
@@ -602,9 +608,13 @@ async fn a_finished_mission_is_never_announced_as_expired() {
     let e = visit(Mode::default(), &["a"]).await;
     let (_, out) = e.call("echo", json!({"msg": "a"})).await;
     assert!(out.get("result").is_some(), "{out}");
-    live(&e, |s| s.mandate.as_mut().unwrap().expires_at = 1.0);
+    live(&e, |s| {
+        s.mandate.as_mut().unwrap().expires_at = 1.0;
+        s.tool_constraints
+            .insert("echo".into(), hitl_constraint(false));
+    });
     let (_, out) = e.call("echo", json!({"msg": "other"})).await;
-    assert!(out.get("result").is_some(), "{out}");
+    assert_eq!(out["error"]["code"], -32030, "{out}");
 }
 
 // ---- drifts -----------------------------------------------------------------
@@ -693,6 +703,62 @@ async fn battle_a_call_sent_before_a_mission_is_held_back() {
     assert!(out.get("result").is_some(), "{out}");
     let (_, out) = e.call("echo", json!({"msg": "early"})).await;
     assert!(out.get("result").is_some(), "{out}");
+}
+
+/// A body that comes when the test says so.
+struct SlowBody(Option<tokio::sync::oneshot::Receiver<Value>>);
+
+impl hyper::body::Body for SlowBody {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let Some(rx) = self.0.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        let sent = std::task::ready!(std::pin::Pin::new(rx).poll(cx)).unwrap();
+        self.0 = None;
+        let frame = hyper::body::Frame::data(sent.to_string().into());
+        std::task::Poll::Ready(Some(Ok(frame)))
+    }
+}
+
+/// A request opened before the mission whose body comes during it was not
+/// sent before it: a call outside the mission is a drift.
+#[tokio::test]
+async fn attack_a_request_kept_open_since_before_a_mission_is_judged_by_it() {
+    let mut e = visit(Mode::default(), &[]).await;
+    let (send, body) = tokio::sync::oneshot::channel();
+    let request = axum::http::Request::post("/mcp")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::new(SlowBody(Some(body))))
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", e.token).parse().unwrap(),
+    );
+    let ingress = Some(crate::mcp_fix_e2e_tests::direct_ingress());
+    let mut opened = Box::pin(handle_mcp(
+        State(e.state.clone()),
+        headers,
+        ingress,
+        None,
+        request,
+    ));
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut opened).await;
+    assert!(early.is_err(), "the body is awaited");
+    let sid = e.sid.clone();
+    live(&e, |s| s.mandate = Some(mission("m-1", &sid, &["a"])));
+    send.send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": "echo", "arguments": {"msg": "probe"}}}))
+        .unwrap();
+    opened.await;
+    assert_eq!(drifts(&told(&mut e)), 1);
+    assert_eq!(e.up.tool_calls(), 0);
 }
 
 /// A call asked for before the mission and still waiting for a human is
