@@ -62,7 +62,7 @@ for gate in 'auth_user: WebAuthUser' 'perms.sessions_supervise' 'validate_double
   fi
 done
 # The proxy re-checks SoD and expiry whatever web sent.
-if ! grep -q -F 'hitl_decision_blocked(' vauban-proxy-mcp/src/main.rs; then
+if ! grep -q -F 'hitl_decision_blocked(' vauban-proxy-mcp/src/hitl_requests.rs; then
   echo "[lint] proxy-mcp must re-check HITL decisions (hitl_decision_blocked)" >&2
   fail=1
 fi
