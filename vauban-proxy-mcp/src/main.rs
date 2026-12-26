@@ -2558,28 +2558,7 @@ async fn handle_hitl_tools_call(
                         e,
                     ));
                 }
-                let still_waits = state
-                    .lock_inner()
-                    .sessions
-                    .get(&sess.session_id)
-                    .is_some_and(|s| s.hitl_pendings.contains_key(&p.pending_id));
-                // Its visit ended while it was recorded: web never lists it.
-                if !still_waits {
-                    let refusal = live_relay_refusal(state, &sess.session_id)
-                        .unwrap_or_else(|| terminated_refusal(None));
-                    let reason = refusal.message.clone();
-                    return Err(refuse_relay(
-                        state,
-                        sess,
-                        req_id.clone(),
-                        name,
-                        args,
-                        refusal,
-                        &reason,
-                    )
-                    .await);
-                }
-                state.notify_web(Message::McpHitlPendingNotify {
+                let opened = Message::McpHitlPendingNotify {
                     session_id: sess.session_id.clone(),
                     pending_id: p.pending_id.clone(),
                     tool: p.tool.clone(),
@@ -2596,7 +2575,36 @@ async fn handle_hitl_tools_call(
                     } else {
                         String::new()
                     },
-                });
+                };
+                // Told under the lock that ends a visit: web never hears of a
+                // request after the end that closed it.
+                let still_waits = {
+                    let inner = state.lock_inner();
+                    let waits = inner
+                        .sessions
+                        .get(&sess.session_id)
+                        .is_some_and(|s| s.hitl_pendings.contains_key(&p.pending_id));
+                    if waits {
+                        state.notify_web(opened);
+                    }
+                    waits
+                };
+                // Its visit ended while it was recorded: web never lists it.
+                if !still_waits {
+                    let refusal = live_relay_refusal(state, &sess.session_id)
+                        .unwrap_or_else(|| terminated_refusal(None));
+                    let reason = refusal.message.clone();
+                    return Err(refuse_relay(
+                        state,
+                        sess,
+                        req_id.clone(),
+                        name,
+                        args,
+                        refusal,
+                        &reason,
+                    )
+                    .await);
+                }
             }
             let err = jsonrpc_err(
                 req_id.clone(),

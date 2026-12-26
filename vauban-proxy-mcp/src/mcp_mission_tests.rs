@@ -470,6 +470,105 @@ async fn attack_a_step_granted_to_nobody_is_given_back() {
     }
 }
 
+/// An audit pipe that takes nothing until it is read.
+fn slow_audit(e: &mut E2e) -> mpsc::Receiver<Message> {
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(Message::McpProxyReady).unwrap();
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    rx
+}
+
+fn read_all(mut rx: mpsc::Receiver<Message>) {
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+}
+
+async fn recorded(e: &E2e, event: &str) {
+    wait_until("the line is written", || {
+        e.jsonl().iter().any(|v| v["event"] == event)
+    })
+    .await;
+}
+
+/// The visit ends while its new request is being recorded: web never lists
+/// it, and the agent hears that the visit is over.
+#[tokio::test]
+async fn attack_a_request_of_a_visit_that_ends_meanwhile_is_never_listed() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    let gate = slow_audit(&mut e);
+    let call = spawn_echo(&e, "a");
+    recorded(&e, "mcp_hitl_pending").await;
+    e.state.terminate_session(&e.sid, "user_terminated");
+    read_all(gate);
+    let out = call.await.unwrap();
+    assert!(out["error"]["data"].get("pending_id").is_none(), "{out}");
+    assert!(
+        !told(&mut e)
+            .iter()
+            .any(|m| matches!(m, Message::McpHitlPendingNotify { .. }))
+    );
+}
+
+/// The visit ends at any moment around the opening of its request: web is
+/// told of the end after the opening, or of no opening at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_a_request_never_opens_after_the_end_that_closed_it() {
+    for turn in 0..40u64 {
+        let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+        let call = spawn_echo(&e, "a");
+        // The whole length of the call, from before its record to its answer.
+        tokio::time::sleep(Duration::from_micros(turn * 250)).await;
+        e.state.terminate_session(&e.sid, "user_terminated");
+        call.await.unwrap();
+        let all = told(&mut e);
+        let at = |f: fn(&Message) -> bool| all.iter().position(f);
+        let opened = at(|m| matches!(m, Message::McpHitlPendingNotify { .. }));
+        let closed = at(|m| matches!(m, Message::McpHitlOutcome { .. }));
+        if let Some(opened) = opened {
+            assert!(closed.is_some_and(|c| c > opened), "turn {turn}: {all:?}");
+        }
+    }
+}
+
+/// The request runs out of time while its decision is recorded: it is
+/// told as expired, not as the end of the visit, and nothing is approved.
+#[tokio::test]
+async fn attack_a_request_expiring_during_its_decision_is_not_approved() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    let pid = first_hitl_call(&mut e, json!({"msg": "a"})).await;
+    // As the sweep leaves it: gone, its time over.
+    live(&e, |s| {
+        s.hitl_pendings.get_mut(&pid).unwrap().expires_at = unix_now() + 0.2;
+    });
+    let gate = slow_audit(&mut e);
+    let deciding = decide(&e, &pid, "approve", "admin");
+    let expire = async {
+        recorded(&e, "mcp_hitl_decided").await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        live(&e, |s| s.hitl_pendings.remove(&pid));
+        read_all(gate);
+    };
+    tokio::join!(deciding, expire);
+    let said = outcomes(&mut e);
+    assert_eq!(said, [(pid, "not_applied".into(), "expired".into(), false)]);
+    recorded(&e, "mcp_hitl_decided_not_applied").await;
+}
+
+/// The end of one mission, told late, leaves the next one in place; a visit
+/// that is gone holds no call back.
+#[tokio::test]
+async fn the_end_of_a_mission_never_ends_the_next() {
+    let e = visit(Mode::default(), &["a"]).await;
+    live(&e, |s| {
+        assert_eq!(clear_local_mandate(s, "m-0"), 0);
+        assert_eq!(s.mandate.as_ref().unwrap().mandate_id, "m-1");
+        clear_local_mandate(s, "m-1");
+        assert!(s.mandate.is_none());
+    });
+    let sess = e.state.lock_inner().sessions.remove(&e.sid).unwrap();
+    let key = mission_memory::key("echo", None);
+    assert!(!mission_memory::held_back(&e.state, &sess, &key, "m-1"));
+}
+
 // ---- requests nobody decides ------------------------------------------------
 
 /// The agent says nothing more: its request closes on time all the same,
