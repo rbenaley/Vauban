@@ -29,7 +29,7 @@ use crate::web::mcp_gaps_e2e_test::MockProxy;
 use crate::web::mcp_rule_prune_e2e_test::{catalogue, cookie, fixture, mcp_asset};
 
 /// An audit that confirms its first line after the 5 s web waits for it.
-fn late_audit(state: &mut vauban_web::AppState) -> AuditLog {
+pub(crate) fn late_audit(state: &mut vauban_web::AppState) -> AuditLog {
     let first = std::sync::atomic::AtomicBool::new(true);
     fake_audit_deciding(state, move |_, _| {
         if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -40,7 +40,7 @@ fn late_audit(state: &mut vauban_web::AppState) -> AuditLog {
 }
 
 /// The line, then its correction.
-async fn two_lines(log: &AuditLog) -> Vec<Value> {
+pub(crate) async fn two_lines(log: &AuditLog) -> Vec<Value> {
     for _ in 0..500 {
         let got = log.lock().unwrap().clone();
         if got.len() >= 2 {
@@ -139,6 +139,35 @@ async fn attack_a_late_audit_corrects_a_decision_and_an_identity_change() {
         assert_ne!(lines[0], lines[1]);
         assert_eq!(lines[1]["reason"], "audit_not_confirmed", "{lines:?}");
     }
+}
+
+/// A visit needs the asset's signing key made: the audit confirms it too
+/// late, so no key is kept, and the line is corrected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_signing_key_confirmed_too_late_is_not_kept() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let f = fixture(app, "late_key").await;
+    let mut config = catalogue(&["read"], true);
+    config["forward_identity_headers"] = serde_json::json!(true);
+    let asset = mcp_asset(app, f.ag_id, config.clone()).await;
+    let mut state = app.app_state.clone();
+    state.vault_client = Some(crate::web::mcp_gaps_e2e_test::fake_vault());
+    let log = late_audit(&mut state);
+    let used = vauban_web::services::mcp_identity_key::seal_missing_identity_key(
+        &state,
+        asset.id,
+        &asset.uuid,
+        &config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(used, config, "the visit gets no key either");
+    let lines = two_lines(&log).await;
+    assert_eq!(lines[1]["reason"], "audit_not_confirmed", "{lines:?}");
+    assert_eq!(config_of(app, &asset).await, config);
+    test_db::cleanup(&mut conn).await;
 }
 
 /// The audit refuses a correction: it is sent again by itself, once

@@ -325,47 +325,128 @@ async fn limit_a_duration_shortened_during_an_open_is_respected() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// An administrator gives the asset another server while a visit of the
-/// old one is being written: no visit opens, the proxy is not asked, and
+/// An administrator gives the asset another server, or deletes it, while
+/// a visit of the old one is being written: no visit opens, the proxy is not asked, and
 /// the caller is told to open it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn attack_a_visit_never_opens_on_a_server_the_asset_no_longer_names() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
-    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("ol_moved")).await;
-    let asset = mcp_asset(&mut conn, &["echo"]).await;
-    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
-    let proxy = MockProxy::spawn(None, None);
-    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
-    let mut hold = crate::common::RowHold::lock_table(app, "proxy_sessions").await;
-    let other = async {
-        hold.wait_for_waiter("").await;
-        diesel::sql_query("UPDATE assets SET port = port + 1 WHERE id = $1")
-            .bind::<diesel::sql_types::Integer, _>(asset.id)
-            .execute(hold.conn())
+    for change in [
+        "port = port + 1",
+        "is_deleted = true, connection_config = '{}'",
+    ] {
+        let user = create_test_user(&mut conn, &app.auth_service, &unique_name("ol_moved")).await;
+        let asset = mcp_asset(&mut conn, &["echo"]).await;
+        grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+        let proxy = MockProxy::spawn(None, None);
+        let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+        let mut hold = crate::common::RowHold::lock_table(app, "proxy_sessions").await;
+        let other = async {
+            hold.wait_for_waiter("").await;
+            diesel::sql_query(format!("UPDATE assets SET {change} WHERE id = $1"))
+                .bind::<diesel::sql_types::Integer, _>(asset.id)
+                .execute(hold.conn())
+                .await
+                .unwrap();
+            hold.commit().await;
+        };
+        let open = crate::web::mcp_open_gate_e2e_test::api_open(app, &server, &user, &asset);
+        let (resp, ()) = tokio::join!(open, other);
+        assert_eq!(resp.status_code().as_u16(), 409, "{}", resp.text());
+        assert!(resp.text().contains("settings changed"), "{}", resp.text());
+        let asked = proxy.received().await;
+        assert!(
+            !asked
+                .iter()
+                .any(|m| matches!(m, Message::McpSessionOpen { .. })),
+            "{asked:?}"
+        );
+        let live: i64 = proxy_sessions::table
+            .filter(proxy_sessions::user_id.eq(user.user.id))
+            .filter(proxy_sessions::status.eq_any(["connecting", "active", "pending"]))
+            .count()
+            .get_result(&mut conn)
             .await
             .unwrap();
-        hold.commit().await;
-    };
-    let open = crate::web::mcp_open_gate_e2e_test::api_open(app, &server, &user, &asset);
-    let (resp, ()) = tokio::join!(open, other);
-    assert_eq!(resp.status_code().as_u16(), 409, "{}", resp.text());
-    assert!(resp.text().contains("settings changed"), "{}", resp.text());
-    let asked = proxy.received().await;
-    assert!(
-        !asked
-            .iter()
-            .any(|m| matches!(m, Message::McpSessionOpen { .. })),
-        "{asked:?}"
-    );
-    let live: i64 = proxy_sessions::table
-        .filter(proxy_sessions::user_id.eq(user.user.id))
-        .filter(proxy_sessions::status.eq_any(["connecting", "active", "pending"]))
-        .count()
-        .get_result(&mut conn)
+        assert_eq!(live, 0);
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The rule is changed during the open but still allows more than what the
+/// caller was told: the end does not move.
+#[tokio::test]
+#[serial]
+async fn limit_a_duration_lengthened_during_an_open_gives_no_more_time() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("ol_long")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    let rule = grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let (_, visit) =
+        create_test_session_with_uuid(&mut conn, user.user.id, asset.id, "mcp", "active").await;
+    let opened_at = Utc::now();
+    let read = opened_at + chrono::Duration::hours(1);
+    diesel::update(access_rules::table.filter(access_rules::uuid.eq(rule)))
+        .set(access_rules::max_session_duration.eq(7200))
+        .execute(&mut conn)
         .await
         .unwrap();
-    assert_eq!(live, 0);
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    state.access_client = crate::web::mcp_handler_paths_e2e_test::access_failing(app, |_| false);
+    let opened = vauban_web::services::mcp_session::open_on_proxy(
+        &state,
+        &user.user.uuid.to_string(),
+        None,
+        &asset,
+        visit,
+        read,
+        "lengthened meanwhile",
+        opened_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!((opened.expires_at - opened_at).num_seconds(), 3600);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The rule of an SSH session is shortened: its end follows, as before.
+#[tokio::test]
+#[serial]
+async fn e2e_an_ssh_session_follows_its_shortened_rule_as_before() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("ol_ssh")).await;
+    let asset = crate::fixtures::create_test_ssh_asset(&mut conn, &unique_name("ol-ssh"))
+        .await
+        .asset;
+    let rule = grant(&mut conn, user.user.id, &asset, &[], &[], false).await;
+    diesel::update(access_rules::table.filter(access_rules::uuid.eq(rule)))
+        .set((
+            access_rules::allowed_protocols.eq(vec![Some("ssh".to_string())]),
+            access_rules::max_session_duration.eq(600),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (id, shell) =
+        create_test_session_with_uuid(&mut conn, user.user.id, asset.id, "ssh", "active").await;
+    let opened = Utc::now();
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+        .set((
+            proxy_sessions::connected_at.eq(opened),
+            proxy_sessions::expires_at.eq(opened + chrono::Duration::hours(1)),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    recheck_tick(&app.app_state, &mut FailureTracker::default()).await;
+    let row = load(&mut conn, shell).await;
+    assert_eq!(row.status, "active");
+    let lasts = (row.expires_at.unwrap() - opened).num_seconds();
+    assert!((599..=600).contains(&lasts), "{lasts}");
     test_db::cleanup(&mut conn).await;
 }

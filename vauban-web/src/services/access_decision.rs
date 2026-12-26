@@ -458,6 +458,46 @@ pub fn stamped_group_ids(stamped: Option<&serde_json::Value>, first: Option<i32>
 mod tests {
     use super::*;
 
+    /// Every reason Vauban writes itself reads as a sentence, never as its
+    /// code: the person reads it on the visit and in their contestation.
+    #[test]
+    fn every_reason_reads_as_its_own_sentence() {
+        let unknown = reason_label("never_written");
+        let mut seen = std::collections::HashSet::new();
+        for code in [
+            "user_terminated",
+            REASON_OWNER_ENDED,
+            "account_deactivated",
+            "user_deleted",
+            "user_inactive",
+            "session_expired",
+            "refusal_flood",
+            "recording_limit",
+            "clientinfo_drift",
+            "missing_client_info",
+            "unsupported_protocol_version",
+            "api_key_expired",
+            "api_key_inactive",
+            "asset_gone",
+            "asset_deleted",
+            "asset_reconfigured",
+            "access_revoked",
+            "mandate_drift",
+            "access_check_failed",
+            "access_unreachable",
+            "no_tools_granted",
+            "approval_now_required",
+            "mfa_now_required",
+            "mcp_proxy_restart",
+            "policy_update_failed",
+        ] {
+            let said = reason_label(code);
+            assert_ne!(said, unknown, "{code}");
+            assert!(!said.contains('_'), "{code}: {said}");
+            assert!(seen.insert(said), "{code} reads as another reason: {said}");
+        }
+    }
+
     /// User in G1 (grants asset 10) and G2 (its rule on asset 20 expired,
     /// the visit on 20 not yet cut). Removing G1 takes only the visit on
     /// 10: G1 never granted 20.

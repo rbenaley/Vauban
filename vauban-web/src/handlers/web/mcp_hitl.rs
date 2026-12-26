@@ -356,11 +356,7 @@ async fn decide(
         Err(e) => {
             tracing::warn!(session_id = %session_id, error = %e, "MCP HITL decision not sent");
             let correction = details(Some("proxy_unreachable"));
-            if let Err(e) =
-                crate::services::mcp_control::audit_hitl_decision(state, &correction).await
-            {
-                tracing::error!(session_id = %session_id, error = %e, "MCP HITL decision correction not confirmed by the audit");
-            }
+            crate::services::mcp_control::correct_hitl_decision(state, &correction).await;
             return Err(
                 "The decision could not be sent to vauban-proxy-mcp. It is still pending.".into(),
             );

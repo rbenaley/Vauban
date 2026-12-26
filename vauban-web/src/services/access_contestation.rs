@@ -910,20 +910,6 @@ pub async fn count_reviewable(state: &AppState, exclude_opener_id: Option<i32>) 
         .map_err(AppError::Database)
 }
 
-pub async fn find_open_for_decision(
-    state: &AppState,
-    decision_id: &str,
-) -> AppResult<Option<AccessContestation>> {
-    let mut conn = db(state).await?;
-    access_contestations::table
-        .filter(access_contestations::decision_id.eq(decision_id))
-        .filter(access_contestations::status.eq_any([STATUS_OPEN, STATUS_UNDER_REVIEW]))
-        .first(&mut conn)
-        .await
-        .optional()
-        .map_err(AppError::Database)
-}
-
 /// A group an overturn gives back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreGroup {
