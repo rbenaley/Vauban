@@ -1013,7 +1013,9 @@ async fn battle_suspend_vs_calls_under_contention() {
                 let (_, out) = crate::mcp_fix_e2e_tests::post(st.clone(), tok.clone(), body).await;
                 if out.get("error").is_none() {
                     ok += 1;
-                } else {
+                } else if out["error"]["data"]["reason"] != "relay_busy" {
+                    // More calls than a visit may have in flight: the ones
+                    // past the limit are answered so, and not relayed.
                     assert_eq!(out["error"]["code"], rpc_codes::SESSION_SUSPENDED, "{out}");
                 }
             }
