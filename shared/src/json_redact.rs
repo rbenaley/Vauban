@@ -13,6 +13,7 @@
 //! (`eyJ….….…`) anywhere in a text, PEM and PGP private-key blocks (any
 //! `-----BEGIN …PRIVATE KEY…-----`), PuTTY key files, `Bearer …`,
 //! `Basic …` (padded or not), Vauban tickets and keys (`vbw_…`, `vbn_…`),
+//! every cookie of a `Cookie:` or `Set-Cookie:` header,
 //! `NAME=value`, `NAME = value`, `name: value`, `name:value` and
 //! `--name value` when the name is sensitive (`PGPASSWORD=…`,
 //! `GITHUB_TOKEN=…`, YAML `password: …`, Azure `AccountKey=…;`), the
@@ -437,6 +438,11 @@ const MAX_LOOSE_NESTING: usize = 3;
 /// them stay within [`MAX_DEPTH`] and the next goes past it.
 const LOOSE_STEP: usize = MAX_DEPTH / (MAX_LOOSE_NESTING + 1) + 1;
 
+/// Keys read before one value when comments stand between them; past it the
+/// text is a trap (`"a":/*"a":/*… */1` makes each key read the same comment
+/// and value again) and the value is masked with what precedes it.
+const MAX_KEYS_PER_VALUE: usize = 4;
+
 /// An open `{` or `[` of a loose reading.
 const FRAME_OBJECT: u8 = 1;
 /// The object holds a name field naming a secret (`"name": "X-Api-Key"`).
@@ -493,6 +499,8 @@ fn loose_pass(s: &str, depth: usize, escaped: bool) -> String {
     let mut pending: Vec<PendingValue> = Vec::new();
     // A `'` never closed: no later one opens a key.
     let mut single_open = true;
+    // Keys whose comments ended at one place, by that place.
+    let mut commented: HashMap<usize, usize> = HashMap::new();
     let mut i = 0;
     while i < v.len() {
         match v[i] {
@@ -578,6 +586,16 @@ fn loose_pass(s: &str, depth: usize, escaped: bool) -> String {
                 }
                 break;
             };
+            if at > j {
+                let keys = commented.entry(at).or_default();
+                *keys += 1;
+                if *keys > MAX_KEYS_PER_VALUE {
+                    let next = loose_value_span(v, at, "password").map_or(at, |span| span.2);
+                    edits.push((raw(j), raw(next), EDIT_MASK, REDACTED.to_string()));
+                    i = next;
+                    continue;
+                }
+            }
             if sensitive {
                 if let Some((start, end, next)) = loose_value_span(v, at, &key) {
                     edits.push((raw(start), raw(end), EDIT_MASK, REDACTED.to_string()));
@@ -1421,9 +1439,70 @@ fn value_len(rest: &str) -> usize {
             }
         }
         _ => {
-            let word = run_len(rest.as_bytes(), |c| !ends_value(c));
-            find_str(&rest[..word], "$(").unwrap_or(word)
+            // Up to the first of the two: a whole word read for a `$(` at
+            // its start would be read again from there.
+            let b = rest.as_bytes();
+            let len = (0..b.len())
+                .find(|&k| ends_value(b[k]) || starts_substitution(&b[k..]))
+                .unwrap_or(b.len());
+            charge(len);
+            len
         }
+    }
+}
+
+/// Bytes of a cookie's name (`name`) or value at the start of `b`. Unlike
+/// [`ends_value`], a cookie holds `,`, `&` or `|`; never a blank, a quote or
+/// a command.
+fn cookie_run(b: &[u8], name: bool) -> usize {
+    let len = (0..b.len())
+        .find(|&k| {
+            let t = &b[k..];
+            t[0].is_ascii_whitespace()
+                || b"\"'`;".contains(&t[0])
+                || name && t[0] == b'='
+                || [&b"$("[..], b"&&", b"||", b"\\\""]
+                    .iter()
+                    .any(|s| t.starts_with(s))
+        })
+        .unwrap_or(b.len());
+    charge(len);
+    len
+}
+
+/// Length of the cookies a header lists (`a=1; sid=2`, with the attributes
+/// of a `Set-Cookie`): each is a session. 0 when `rest` starts with none.
+fn cookies_len(rest: &str) -> usize {
+    const FLAGS: [&str; 3] = ["httponly", "secure", "partitioned"];
+    let b = rest.as_bytes();
+    let (mut end, mut at) = (0, 0);
+    loop {
+        let name = cookie_run(&b[at..], true);
+        if name > 0 && b.get(at + name) == Some(&b'=') {
+            let start = at + name + 1;
+            end = start + cookie_run(&b[start..], false);
+            // `sid="…"`: the quotes are the value's, not the header's.
+            if end == start && b.get(start) == Some(&b'"') {
+                let inside = cookie_run(&b[start + 1..], false);
+                if inside > 0 && b.get(start + 1 + inside) == Some(&b'"') {
+                    end = start + inside + 2;
+                }
+            }
+        } else if end > 0
+            && FLAGS
+                .iter()
+                .any(|f| b[at..at + name].eq_ignore_ascii_case(f.as_bytes()))
+        {
+            end = at + name;
+        } else {
+            return end;
+        }
+        let gap = blanks(&b[end..]);
+        if b.get(end + gap) != Some(&b';') {
+            return end;
+        }
+        at = end + gap + 1;
+        at += blanks(&b[at..]);
     }
 }
 
@@ -1533,7 +1612,15 @@ fn assignment_at(t: &str) -> Result<(usize, usize), usize> {
         }
         return Ok((value_at + at + credential, value_at + at));
     }
-    let value = value_len(rest);
+    let cookies = match normalize_key(&t[..name]) {
+        k if k.ends_with("cookie") || k.ends_with("cookies") => cookies_len(rest),
+        _ => 0,
+    };
+    let value = if cookies > 0 {
+        cookies
+    } else {
+        value_len(rest)
+    };
     // A count under a `…tokens` name (`max_tokens=4096`) is no secret.
     let count = value > 0
         && rest.as_bytes()[..value].iter().all(u8::is_ascii_digit)
@@ -3188,6 +3275,93 @@ mod tests {
         }
     }
 
+    /// The same for texts whose comments and quotes do end: every key of a
+    /// long comment reads the same end again.
+    #[test]
+    fn attack_hostile_inputs_that_end_cost_linear_work() {
+        for unit in HOSTILE_UNITS {
+            for (head, tail) in [
+                ("{", "*/1}"),
+                ("{", "\n1}"),
+                ("{", "*/\"x\"}"),
+                ("{", "/*/\n*/12}"),
+                ("", ")"),
+                ("", "\n"),
+            ] {
+                let of = |size: usize| format!("{head}{}{tail}", unit.repeat(size / unit.len()));
+                let (small, big) = (of(16 << 10), of(256 << 10));
+                let (w_small, w_big) = (work_of(&small), work_of(&big));
+                assert!(
+                    w_big <= WORK_PER_BYTE * big.len() as u64 + 4096 && w_big <= 20 * w_small,
+                    "{unit:?} … {tail:?}: {w_small} then {w_big} reads for {} bytes",
+                    big.len()
+                );
+            }
+        }
+        // Many keys in a comment, then one long value.
+        for key in ["value", "name", "max_tokens", "password"] {
+            for value in ["1".repeat(100_000), format!("\"{}\"", "x".repeat(100_000))] {
+                for comments in ["", "/**/", "/**//**/"] {
+                    let keys = format!("\"{key}\":/*").repeat(10_000);
+                    let text = format!("{{{keys}*/{}{value}}}", comments.repeat(5_000));
+                    let work = work_of(&text);
+                    assert!(
+                        work <= WORK_PER_BYTE * text.len() as u64 + 4096,
+                        "{key} {comments}: {work} reads for {} bytes",
+                        text.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every cookie of a header is a session, wherever it stands in it.
+    #[test]
+    fn every_cookie_of_a_header_is_masked() {
+        for (text, out) in [
+            ("Cookie: a=S1; sid=S2; b=S3", "Cookie: ***"),
+            ("cookie:a=S1;sid=S2", "cookie:***"),
+            (
+                "Cookie: a=S1; b=S2\r\nAccept: text/html",
+                "Cookie: ***\r\nAccept: text/html",
+            ),
+            (
+                "Set-Cookie: sid=S1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly",
+                "Set-Cookie: *** 21 Oct 2026 07:28:00 GMT; HttpOnly",
+            ),
+            (
+                "Set-Cookie: sid=S1; Path=/; HttpOnly; Secure",
+                "Set-Cookie: ***",
+            ),
+            // A mask ends with the cookies: a command after them is read.
+            ("Cookie: a=S1; b=S2 rm -rf /", "Cookie: *** rm -rf /"),
+            ("Cookie: a=S1&&rm -rf /", "Cookie: ***&&rm -rf /"),
+            ("Cookie: a=k=1&v=2|3; b=S2", "Cookie: ***"),
+            ("Cookie: a=1,S1; sid=S2", "Cookie: ***"),
+            ("Cookie: a=\"S1\"; sid=S2", "Cookie: ***"),
+            (
+                "curl -H 'Cookie: a=S1; sid=S2' https://h/x",
+                "curl -H 'Cookie: ***' https://h/x",
+            ),
+            (
+                "curl -H \"Cookie: a=S1; sid=S2\" https://h/x",
+                "curl -H \"Cookie: ***\" https://h/x",
+            ),
+            (
+                "say \\\"Cookie: a=S1; sid=S2\\\" end",
+                "say \\\"Cookie: ***\\\" end",
+            ),
+            ("COOKIE=a=S1; ls -l", "COOKIE=***; ls -l"),
+            (
+                "Cookie: session required to sign in",
+                "Cookie: *** required to sign in",
+            ),
+            ("Cookie: $(cat jar); ls", "Cookie: $(cat jar); ls"),
+        ] {
+            assert_eq!(note(text), out);
+        }
+    }
+
     /// Hostile repeat units, one or more per rule.
     const HOSTILE_UNITS: &[&str] = &[
         "eyJ-",
@@ -3275,6 +3449,24 @@ mod tests {
         "hooks.slack.com/services/",
         "PuTTY-User-Key-File-",
         "AccountKey=",
+        "password=$(",
+        "password='$(",
+        "password: $(",
+        "Authorization: Token $(",
+        "cookie:",
+        "cookie::",
+        "cookie: a=",
+        "cookie: a=;",
+        "cookie: a=\"",
+        "Cookie: a=$(",
+        "\"value\":/*",
+        "\"name\":/*",
+        "\"name\"://",
+        "\"max_tokens\":/*",
+        "\"max_tokens\"://",
+        "\"name\":/**//*",
+        "\"name\"://\n/**/",
+        "\"value\":/*\"name\"://",
     ];
 
     /// Byte reads allowed per input byte, all rules together. An escaped
