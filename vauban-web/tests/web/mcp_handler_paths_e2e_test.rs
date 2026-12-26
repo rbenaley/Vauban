@@ -502,6 +502,7 @@ async fn a_hitl_decision_whose_mail_cannot_be_queued_is_still_recorded() {
     state.proxy_mcp = Some(Arc::clone(&client));
     state.mailer =
         vauban_web::services::mailer::Mailer::new(Arc::new(tokio::sync::Notify::new()), true, 5);
+    client.set_runtime(state.clone());
     let session = Uuid::new_v4().to_string();
     let pending = announce(
         &client,
@@ -511,6 +512,7 @@ async fn a_hitl_decision_whose_mail_cannot_be_queued_is_still_recorded() {
         &in_an_hour(1),
     )
     .await;
+    let peer = crate::common::FakeMcpProxy::new(peer);
     let (logs, _guard) = capture();
 
     let server = bare(state, &admin, supervise());
@@ -524,21 +526,24 @@ async fn a_hitl_decision_whose_mail_cannot_be_queued_is_still_recorded() {
     assert_redirect(&r, "/sessions/mcp", "HITL approve recorded");
     logged(&logs, "Failed to queue mcp.hitl_decided email").await;
     let mails: i64 = email_outbox::table
+        .filter(email_outbox::event_kind.eq("mcp.hitl_decided"))
         .count()
         .get_result(&mut conn)
         .await
         .unwrap();
     assert_eq!(mails, 0);
-    let sent = loop {
-        match peer.recv().unwrap() {
+    let sent = peer
+        .take_received()
+        .into_iter()
+        .find_map(|m| match m {
             Message::McpHitlDecision {
                 pending_id,
                 decision,
                 ..
-            } => break (pending_id, decision),
-            _ => continue,
-        }
-    };
+            } => Some((pending_id, decision)),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!(sent, (pending.clone(), "approve".to_string()));
     test_db::cleanup(&mut conn).await;
 }

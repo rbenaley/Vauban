@@ -793,6 +793,22 @@ recording; the rest are counted in one line of each.
    `vauban_outcome_unknown`; once back, `/stats` shows the tool ran at
    most once.
 
+## W1d -- the supervisor reads what the proxy did
+
+1. On a **HITL** tool, have the agent call it, open the supervisors' page,
+   then end the visit from another tab and press Approve on the page still
+   open. Pass: the page does not say the approval was recorded; the
+   request is gone from the list and the requester gets no mail about a
+   decision.
+2. Call the HITL tool again and let the agent stop there. Pass: past the
+   request's time it leaves the list within a minute although the agent
+   never calls again, and the WORM log holds one `mcp_hitl_expired`.
+3. Approve a call with a plan while a mission of the same visit is
+   running. Pass: the page says the call was denied, not approved, because
+   another mission is still running, and the mail says denied.
+4. During a mission, retry a call asked for before it. Pass: `-32010` with
+   `data.reason` `mission_in_progress`; the visit goes on, no IAM action.
+
 ## W2 -- an agent probing refusals is ended
 
 An agent that keeps asking for what its grant refuses (tools, arguments,

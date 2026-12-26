@@ -1162,8 +1162,9 @@ async fn attack_a_rule_out_of_its_dates_sanctions_nobody() {
 }
 
 /// Audit: a user who ended their own visit right after a drift escaped its
-/// sanction. The drift takes the visit over, once; a visit ended long ago,
-/// or by someone else, is left as it is.
+/// sanction, and so did one whose visit the proxy ended while access was
+/// finding the drift. The drift takes the visit over, once; a visit ended
+/// long ago, or by someone else, is left as it is.
 #[tokio::test]
 #[serial]
 async fn attack_leaving_right_after_a_drift_does_not_escape_the_sanction() {
@@ -1174,6 +1175,11 @@ async fn attack_leaving_right_after_a_drift_does_not_escape_the_sanction() {
         ("user_terminated", 1, true, true),
         ("owner_ended", 3600, true, false),
         ("user_terminated", 1, false, false),
+        ("session_expired", 1, false, true),
+        ("refusal_flood", 1, false, true),
+        ("recording_limit", 3600, false, false),
+        ("session_expired", 1, true, false),
+        ("access_revoked", 1, false, false),
     ] {
         test_db::cleanup(&mut conn).await;
         let fx = seed_rule(&mut conn, app, "suspend_group").await;

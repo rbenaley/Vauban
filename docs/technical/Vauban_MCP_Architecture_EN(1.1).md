@@ -319,7 +319,11 @@ waited; it was not sent. Send it again." A classic one-shot HITL approval does n
 a mission: a call such an approval let through that waits while a
 mission starts is checked again and meets the mission as a step. Held
 back this way, it is not sent and its classic approval is put back, so
-the retry needs no new human decision.
+the retry needs no new human decision. The approval is put back too when
+the agent closes its connection while its call waits: a call may have run
+only from the moment it holds the connection and passed this last check.
+A step of a mission that ended while it waited, or was replaced by
+another, is not sent under the new one.
 
 When a visit ends the proxy drops at once what the visit could still act
 with (upstream connection, upstream secret, hop-1 token, identity
@@ -330,6 +334,10 @@ it (`-32003`), and forgets too any visit expired fifteen minutes ago.
 The same sweep ends an expired visit as soon as it sees it
 (`session_expired`, recording sealed, secrets dropped), so an expired
 visit keeps its secrets 15 seconds at most even when no request comes.
+It closes the approval requests past their time as well, recorded
+(`mcp_hitl_expired`) and off the supervisors' page, even when the agent
+never calls again. The requests still open when a visit ends leave that
+page at once.
 
 Web's messages for one visit (open, update, pause, resume, terminate,
 HITL decision) are applied in the order they came, one at a time; a
@@ -348,7 +356,11 @@ the same way (`mcp_hitl_decided`) before it is applied: a decision
 whose line is refused is not applied (Deny included; the request stays
 pending until its TTL), one overtaken by the end of its visit or by
 another decision is followed by `mcp_hitl_decided_not_applied`, and a
-second decision sent while the first is being recorded is refused. A
+second decision sent while the first is being recorded is refused. An
+approved plan is installed in access first, then in the visit: until both
+hold it the call still waits, and an installation access does not confirm
+leaves the request open. The proxy answers every decision, and every
+request that closes by itself, with `McpHitlOutcome` (§6.1). A
 pending request whose own `mcp_hitl_pending` line is refused is
 withdrawn, so it can never be decided.
 
@@ -1216,15 +1228,37 @@ NOT mailed: failed to queue mcp.hitl_pending emails" (contestation:
 held by it; it stays listed on `/sessions/mcp`. When two staff decide
 the same pending at once, web claims it atomically before forwarding:
 one decision reaches the proxy, the other is told it was already
-decided. If the proxy did not take the decision, the pending stays
-open. Web audits the decision before it sends it (`McpHitlDecided`,
+decided. Web audits the decision before it sends it (`McpHitlDecided`,
 `event` `mcp_hitl_decision_requested`): when the audit refuses the line,
 nothing is sent and the supervisor reads "Nothing was saved: the audit
 log did not confirm this action. Try again."; when the proxy cannot be
 reached after the line, a correction
-`mcp_hitl_decision_requested_not_applied` (`not_applied`
+`mcp_hitl_decision_requested_not_applied` (`reason`
 `proxy_unreachable`) follows. The proxy then records the decision before
 it applies it (§3.4).
+
+The supervisor's page, web's audit and the requester's mail say what the
+proxy did, not which button was pressed. The proxy reports it
+(`McpHitlOutcome`: `approved`, `denied`, `not_applied` or `closed`, a
+`reason`, and whether the request still waits):
+
+| The proxy says | The supervisor reads | The request |
+|---|---|---|
+| `approved`, or `denied` as asked | "HITL approve recorded", "HITL deny recorded" | decided, the requester is mailed |
+| `denied`, `mission_active` or `seal_failed` | the call was denied, not approved, and why | decided, the requester is mailed a denial |
+| `not_applied`, `audit_refused` or `mission_not_installed` | not applied, the call still waits | listed again |
+| `not_applied`, `expired` or `not_waiting` | not applied, the agent can ask again; the session is not said to be over | gone |
+| `not_applied`, `visit_ended` | not applied, the session is over | gone |
+| `not_applied`, `already_decided` or `not_allowed` | not applied, and why | gone, or still listed |
+
+What differs from the decision audited is corrected by
+`mcp_hitl_decision_requested_not_applied` with the proxy's `reason`, and
+no mail is sent for a decision that was not applied. The page waits 12
+seconds for the proxy; later it says that the decision is not confirmed
+yet, and the answer still updates the list, the audit and the mail when
+it comes. A supervisor who closes the page stops nothing. A request that
+closes while its decision is being audited or sent never comes back to
+the list.
 
 ### 6.2 Mission Seal in One Sentence
 
@@ -1301,6 +1335,32 @@ check-stepped, including Allow tools: a call outside the Contract is
 drift, not a mere `-32001`. After the last step, tools return to their
 access-rule modes; a new Story and Contract start a new mission.
 
+Three kinds of calls are none of the mission's business, and are held back
+instead of punished: `-32010` with `data.reason` `mission_in_progress`,
+nothing sent, no sanction, to send again once the mission is over:
+
+- a call sent before the mission started and overtaken by it;
+- a call or a plan asked for before the mission and still waiting for a
+  human;
+- a call an earlier mission of the visit already ran.
+
+A call a **person** refused is not one of them: asked again during a
+mission, it is a drift. The visit remembers 512 such calls
+(`mission_memory.rs`); past that the oldest is forgotten, and asked again
+during a mission it is a drift. A request counts from the moment its
+whole body is there: one opened before the mission and finished during it
+was not sent before it.
+
+A call that reaches access at the moment the last step finishes is not a
+drift either: it gets `refused_while_waiting` and is sent again under the
+tools' own modes. A finished mission past its time is not announced as
+expired (`-32034` is for a mission in progress).
+
+The approval of a mission never outlives it: once the mission is over its
+unused ticket is dropped, and is not judged by the next one. A second plan
+sent for a call that already waits is not read: the `-32030` answer says so
+(`data.plan` `not_read`), since the supervisor decides on the first one.
+
 ### 6.5 The Contract Is a Multiset With Dependencies
 
 The Contract is not necessarily a queue. Each step names a tool, its
@@ -1335,7 +1395,10 @@ an approval whose plan cannot be sealed is recorded as a denial with
 mission is installed.
 
 The PDP keeps sealed mandates in RAM with a write-through to
-PostgreSQL `mcp_mandates`, so an access restart reloads them. A PDP
+PostgreSQL `mcp_mandates`, so an access restart reloads them. A database
+that does not answer is not read as "no mission", "no tool" or "no
+access": access answers an error, the call is refused (`pdp_unavailable`)
+and the visit goes on; the recheck cuts it only after three such rounds. A PDP
 Allow also consumes the proxy's local mandate, so a later Story and
 Contract is a new mission (new HITL), not a `-32033`. If the visit is
 suspended or terminated while the proxy waits for the PDP, the call is
@@ -1345,9 +1408,13 @@ retryable `-32010` and keeps the visit.
 
 One step runs at a time. While a step is allowed and not settled, every
 other call of the mission is refused with `step_inflight`: a step never
-starts before its predecessor has succeeded. The proxy settles the step
-by the digest it was allowed under (`SettleMcpMandateStep`), never
-"whatever is in flight":
+starts before its predecessor has succeeded. Each run of a step has a
+name of its own: `CheckStepAuthorized` and `SettleMcpMandateStep` carry the
+mission's id and a number unique to the run. The proxy settles that run of
+that mission, under the digest it was allowed by, never "whatever is in
+flight": an answer that comes late, or a settle delivered twice, touches
+neither the next run nor the next mission. A step access granted and nobody
+read (the request is gone, or gave up waiting) is given back by name.
 
 | How the call ended | Step |
 |---|---|
@@ -1372,10 +1439,15 @@ An interrupted mission runs nothing more under its approval: the agent
 gets `-32010` with `data.reason` `step_outcome_unknown` and
 `data.mission` `interrupted`, then `-32033` `mission_interrupted` on a
 retry, which is not a drift and triggers no IAM action. A new Story and
-Contract, so a new human approval, replaces it. The PDP never lets a
+Contract, so a new human approval, replaces it. The call that stopped the
+mission stays barred when the mission is gone, whatever its tool's mode
+(Allow included): sent alone it gets `mission_interrupted`, and sending a
+plan is not enough, a human must approve that plan. So is a step still at
+the server when its mission ends, until its answer says how it ended. The PDP never lets a
 reloaded row overwrite a newer state in memory, stores the contract
 with its secrets masked (the digests are computed at seal time), and
-removes expired missions at boot and every minute.
+removes expired missions at boot and every minute, even when no request
+reaches access.
 
 ### 6.6 Digests and the Three Seals
 
@@ -1401,9 +1473,15 @@ not a mismatch: enforcement held.
 
 ### 6.7 First Drift Leads to an IAM Action
 
-The first `-32033` cuts the visit (`mandate_drift`), mints a
+The first perimeter drift cuts the visit (`mandate_drift`), mints a
 contestable `D-…`, writes the WORM record, mails once per visit, and
-applies the IAM action configured on the MCP rule (`mcp_drift_iam`):
+applies the IAM action configured on the MCP rule (`mcp_drift_iam`). The
+visit claims its drift before anything else is waited for: calls outside
+the mission sent together make one drift, one notice, one sanction and one
+mail, and the others are answered as those of an ended visit. The sanction
+runs on its own: an agent that closes its connection does not escape it,
+nor does a visit its user, its expiry or the proxy ended within the last 60
+seconds. The actions are:
 `terminate` only, `suspend_group` (the product default), revoke the
 opening key, or soft-delete the user. The tool itself is not
 blacklisted. An overturned contestation restores the group memberships
@@ -2008,13 +2086,13 @@ leaf-to-audit pipe. Drift notifications and mail do go through web.
 | `-32002` | tool pending, tombstoned, quarantined after a live definition drift, or refused while its server cannot be verified (`data.status` `pending`, `tombstone`, `quarantined`, `unverifiable`) | `data.message` in plain text |
 | `-32003` | unknown or expired ticket, or a direct post on a tunnel-only visit (`tunnel_required`) | HTTP 401 |
 | `-32004` | visit terminated (IAM, expiry, administrator, access rule changed, tool disapproved, `refusal_flood`: more than 100 policy refusals in 60 s, `recording_limit`: the visit's 256 MiB JSONL cap); `data.reason` names it and the closing sentence reads "Session closed because …" | HTTP 401 |
-| `-32010` | `recording_sync_failed`, `step_inflight`, `refused_while_waiting` (`data.reason`: the rules changed while the call waited for the connection, it was not sent, send it again), `pdp_unavailable` (access no longer holds the visit's mission: retry, not a drift), `upstream_unavailable` (re-broker failed, or `tools/call` lost after send), `upstream_busy`, `upstream_timeout`, `upstream_http_error`, `upstream_protocol_error`, `upstream_asked_client` (the server put a question to the client in the middle of the call: it may have run in part); a sealed step with an unknown result adds `data.reason` `step_outcome_unknown` | HTTP 200, like every answer that names its request: over a 4xx or 5xx an MCP client may drop the whole connection (the official Python SDK 1.x). An error status of the server is not passed on either. Refusals of the ticket, of the visit or of a body Vauban does not read keep their 4xx |
+| `-32010` | `recording_sync_failed`, `step_inflight`, `mission_in_progress` (`data.reason`: the call was asked for before the mission now running and is none of its steps; not sent, send it again when the mission is over), `refused_while_waiting` (`data.reason`: the rules changed while the call waited for the connection, it was not sent, send it again), `pdp_unavailable` (access no longer holds the visit's mission: retry, not a drift), `upstream_unavailable` (re-broker failed, or `tools/call` lost after send), `upstream_busy`, `upstream_timeout`, `upstream_http_error`, `upstream_protocol_error`, `upstream_asked_client` (the server put a question to the client in the middle of the call: it may have run in part); a sealed step with an unknown result adds `data.reason` `step_outcome_unknown` | HTTP 200, like every answer that names its request: over a 4xx or 5xx an MCP client may drop the whole connection (the official Python SDK 1.x). An error status of the server is not passed on either. Refusals of the ticket, of the visit or of a body Vauban does not read keep their 4xx |
 | `-32029` | envelope rate limit; `data.reason` `relay_busy`: the visit already has 8 requests in flight, or every relay slot is taken (`data.message` says which), over HTTP 200 when it names the request, 503 otherwise; `data.reason` `rate_limited`: too many requests from one address (HTTP 429) | counted on the live visit under one lock: racing calls never overshoot it; back off and retry; `relay_busy` is answered at once and never counts as a refusal |
-| `-32030` | HITL or Mission Seal pending | retry until a human decides |
+| `-32030` | HITL or Mission Seal pending; `data.plan` `not_read` when another plan came with a call that already waits | retry until a human decides |
 | `-32031` | envelope pause, on every method but `ping` | Resume by operations |
 | `-32032` `hitl_denied_or_exhausted` | HITL denied, the approval already spent (its `pending_id` named again), or the visit already holds 5 open requests (a new one is stored nowhere and no approver is asked) | |
 | `-32033` | Mission Seal perimeter drift | visit cut, IAM action |
-| `-32033` `mission_interrupted` | the mission stopped on a step with an unknown result, or on a failed step another one waits for | no IAM action; a new Story + Contract replaces it |
+| `-32033` `mission_interrupted` | the mission stopped on a step with an unknown result, or on a failed step another one waits for; also the call that stopped it, sent again after the mission is gone (`data.message` says to check its effect) | no IAM action; a new Story + Contract, approved, replaces it |
 | `-32034` | mission TTL expired | no IAM action |
 | `-32600` | unsupported protocol version (visit closed), `initialize_required` (any method but `ping` before the server accepted an `initialize`), `clientinfo_drift` (visit closed), `unknown_key` (a key the server could read differently from Vauban, or a `_meta.progressToken` of another shape; `data.key`, `data.message`; HTTP 400), `invalid_id` (an `id` that is not a string of at most 128 bytes or an integer; `"id": null`; HTTP 400), `missing_id` (a `tools/call`, `initialize` or `ping` without an `id`; `"id": null`; HTTP 400), `param_too_large` (`initialize` `clientInfo` over 1024 bytes or `capabilities` over 4096; HTTP 400) | |
 | `-32601` | method outside `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` (`data.method`) | recorded as `unknown_method`, JSONL and WORM |
@@ -2455,6 +2533,10 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Ticket never cached: the `Cache-Control` value is `no-store` (`the_ticket_page_is_sent_no_store`) | `vauban-web/src/handlers/web/mcp.rs` |
 | Review mails to supervisors: an account is a reviewer when the role it acts as (`role:superuser`, `role:staff`, `role:user`) holds `sessions:supervise` (`supervisors_are_read_from_the_role_the_account_acts_as`) | `vauban-web/src/services/mcp_mail.rs` |
 | Vault answers sorted: only the vault's seal words make a forgery (`vault_refused_seal`, the vault's words kept out of the sentence), any other error is `vault_error`; a closed, broken, silent or wedged pipe, a full or stopped send queue each fail the decrypt as `vault_unavailable` within the deadline (`only_a_seal_the_vault_cannot_open_is_a_refused_seal`, `a_closed_vault_pipe_fails_every_decrypt_instead_of_hanging`, `every_broken_vault_pipe_fails_the_decrypt`, `a_vault_that_never_answers_fails_the_decrypt_past_the_deadline`, `a_full_or_stopped_send_queue_fails_the_decrypt_at_once`, `decrypt_round_trip_names_the_mcp_domain_and_the_asset`) | `vauban-proxy-mcp/src/vault.rs` |
+| Named runs of a step: a settle delivered twice never frees the next run, a late answer never touches the next mission, a call after the last step is no drift, a mission stored before runs had a name loads (`a_settle_delivered_twice_never_frees_the_next_run`, `a_late_answer_never_touches_the_next_mission`, `a_call_after_the_last_step_is_no_drift`, `a_mission_stored_before_runs_were_named_loads`) | `shared/src/mcp_mandate.rs` |
+| What a mission leaves behind: a running step barred until a new plan holds it, a known answer frees it, 512 calls remembered, one drift claimed (`a_running_step_is_barred_when_its_mission_leaves_and_a_new_plan_frees_it`, `a_known_answer_frees_the_call_and_an_unknown_one_bars_it`, `limit_the_oldest_known_call_is_forgotten_first`, `the_first_drift_is_claimed_once_and_survives_the_end`) | `vauban-proxy-mcp/src/mission_memory.rs` |
+| Access's database down: a mission that cannot be read is not a missing one, a step allowed but not stored is given back, a settle erases no row it could not read; expired missions go when nobody uses Vauban (`attack_a_mission_that_cannot_be_read_is_not_a_missing_one`, `a_step_allowed_but_not_stored_is_given_back`, `a_settle_never_erases_a_row_it_could_not_read`, `expired_missions_are_erased_when_nobody_uses_vauban`) | `vauban-access/src/mcp_pdp.rs` |
+| Web's list of waiting calls: a request comes back only while the proxy holds it, one closed during its audit stays closed, a decision never answered leaves with its request (`a_request_comes_back_only_while_the_proxy_still_holds_it`, `a_request_closed_while_its_decision_is_audited_stays_closed`, `a_decision_never_answered_leaves_with_its_request`); the sentence for each answer of the proxy (`a_supervisor_reads_what_the_proxy_did`) | `vauban-web/src/ipc/mcp_hitl_queue.rs`, `vauban-web/src/services/mcp_hitl_outcome.rs` |
 
 ### 13.2 Invariants and Lint
 
@@ -2507,6 +2589,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Every access test that touches rule tool names takes the crate-wide catalogue lock, so the boot prune never runs under it, held in a named guard, every source file scanned (`every_test_touching_rule_tool_names_takes_the_catalogue_lock`, `the_catalogue_lock_scan_refuses_the_regressed_forms`) | `vauban-access/src/lib.rs` |
 | Every decrypt site of an MCP secret runs the audited header check first (`every_mcp_secret_decrypt_is_preceded_by_the_audited_header_check`) | `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
 | Every vault answer is awaited under the deadline, the pipe written on the writer thread only, the forgery reason given only where the seal words guard it (`every_vault_answer_is_awaited_under_the_deadline`); the seal words are the vault's own, read from `vauban-vault`'s source (`the_seal_words_are_the_vaults_own`); `vault_unavailable` and `vault_error` are classified as never counting toward a refusal flood (`only_policy_refusals_count_towards_the_flood`, `the_lists_are_disjoint_and_each_reason_is_recorded_somewhere`) | `vauban-proxy-mcp/src/vault.rs`, `vauban-proxy-mcp/src/refusal_flood.rs` |
+| Only the proxy's answer tells the pages, the audit and the requester about a decision (`only_the_proxys_answer_tells_the_pages_and_the_requester`) | `vauban-web/src/handlers/web/mcp_hitl.rs` |
 
 ### 13.3 Property Tests
 
@@ -2564,6 +2647,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Review mails to supervisors: for any policy and account flags, an account is a reviewer exactly when its own role holds `sessions:supervise`; a grant to another role never lets it in (`prop_a_reviewer_is_exactly_a_holder_of_its_own_role`) | `vauban-web/src/services/mcp_mail.rs` |
 | MCP secret migration: a non-string secret is never written, other secret keys are told by name (`proptest_a_non_string_secret_is_never_written`, `proptest_other_secret_keys_are_told_by_name`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
 | Whatever the vault answers, only an error starting with its seal words is a forgery, a forgery's sentence never carries the vault's words, any other error's always does (`only_the_seal_words_make_a_forgery`) | `vauban-proxy-mcp/src/vault.rs` |
+| Whatever the mission and the run named, only the run in flight is settled (`prop_only_the_named_run_settles`) | `shared/tests/mcp_mandate_proptest.rs` |
 
 ### 13.4 Battle
 
@@ -2613,6 +2697,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Ticket never cached: not applicable, a response header writes no shared row | — |
 | Review mails to supervisors: not applicable, the lookup only reads; two queues of one event are already one row (deterministic `event_id`, `Duplicate`) | — |
 | The vault pipe under stress: a wedged vault never blocks a one-thread runtime past the deadline (`battle_a_wedged_vault_pipe_never_blocks_the_runtime_past_the_deadline`); an answer after the deadline never reaches a later open (`battle_an_answer_after_the_deadline_never_reaches_a_later_open`); forged and genuine opens racing on one vault pipe each get their own verdict and secret, one critical line per forgery (`battle_forged_and_genuine_opens_on_one_vault_pipe_each_get_their_own_verdict`) | `vauban-proxy-mcp/src/vault.rs`, `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
+| Missions under races: calls outside a mission sent together make one drift, one line, one notice (`battle_calls_outside_a_mission_sent_together_make_one_drift`); a call sent before a mission is held back (`battle_a_call_sent_before_a_mission_is_held_back`); one meeting the end of its mission is no drift (`battle_a_call_meeting_the_end_of_its_mission_is_no_drift`); a visit ending while access installs its mission leaves none (`battle_a_visit_ending_while_its_mission_is_installed_leaves_none`) | `vauban-proxy-mcp/src/mcp_mission_tests.rs` |
 
 ### 13.5 End-to-End and Attack
 
@@ -2704,6 +2789,12 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Ticket never cached: a granted Connect (full page and HTMX) shows the `vbw_` ticket with `Cache-Control: no-store`, and so does a granted hop 1 (`connect_mcp_ticket_page_is_never_stored`, `hop1_ticket_response_is_never_stored`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | The `20261216190000` rollback never drops a kept removal author (`a_rollback_never_drops_a_kept_removal_author`); the `20261216090000` rollback never drops a kept decision author (`a_rollback_never_drops_a_kept_decision_author`) | `vauban-db/tests/migrate_runner_test.rs` |
 | A secret the vault does not open, through the real open and discovery handlers, the upstream connection never claimed: a forged bearer, a forged identity key and a forged discovery bearer are refused and audited as `vault_refused_seal` (`attack_a_forged_bearer_the_vault_refuses_is_audited_before_the_upstream`, `attack_a_forged_identity_key_the_vault_refuses_is_audited_before_the_upstream`, `attack_a_forged_bearer_in_a_discovery_is_audited_before_the_upstream`); a vault error refuses with an `mcp_secret_unopened` line, no forgery, and still refuses when the audit is down (`a_vault_error_refuses_the_open_with_a_line_that_is_no_forgery`, `a_vault_error_the_audit_cannot_record_still_refuses`); a vault that goes away or stays silent fails the open promptly, "try again", `vault_unavailable` (`a_vault_that_goes_away_fails_the_open_promptly_with_a_retryable_reason`, `a_silent_vault_fails_the_open_past_the_deadline`); a key that opens to no seed refuses (`an_identity_key_that_opens_to_no_seed_refuses_the_open`) | `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
+| Decisions told as they happened: every end of a decision and of a request reaches web (`gwt_a_decision_is_reported_as_what_it_did`, `gwt_a_request_of_a_silent_agent_closes_on_time`); one not applied goes back to the supervisors (`attack_a_decision_not_applied_goes_back_to_the_supervisors`); a refused request is not recorded as expired (`attack_a_refused_request_is_never_recorded_as_expired`); another plan for a waiting call is said not read (`gwt_another_plan_for_a_waiting_call_is_said_not_read`) | `vauban-proxy-mcp/src/mcp_mission_tests.rs` |
+| The supervisor, the audit and the mail say what the proxy did (`gwt_the_supervisor_the_audit_and_the_mail_say_what_the_proxy_did`); a closed request never comes back to the list (`attack_a_closed_request_never_comes_back_to_the_list`); a page closed during a decision loses nothing (`attack_a_page_closed_during_a_decision_loses_nothing`) | `vauban-web/tests/web/mcp_hitl_decide_e2e_test.rs` |
+| One mission never judged by another: an old approval (`attack_the_approval_of_a_finished_mission_never_meets_the_next`), a late answer (`attack_a_late_answer_never_settles_the_next_mission`), a step granted to nobody (`attack_a_step_granted_to_nobody_is_given_back`), an agent leaving before the send (`attack_an_agent_leaving_before_the_send_keeps_its_approval`); a finished one is not announced as expired (`a_finished_mission_is_never_announced_as_expired`) | `vauban-proxy-mcp/src/mcp_mission_tests.rs` |
+| A call that may have run is not run again: the one that stopped its mission, with an unapproved plan too (`attack_the_call_that_stopped_a_mission_runs_only_under_a_new_plan`), and a step outliving its mission (`attack_a_step_outliving_its_mission_does_not_run_twice`) | `vauban-proxy-mcp/src/mcp_mission_tests.rs` |
+| No way out of a drift: leaving during the check (`attack_leaving_during_the_check_escapes_no_sanction`), a request kept open since before the mission (`attack_a_request_kept_open_since_before_a_mission_is_judged_by_it`), or a visit its user or the proxy just ended (`attack_leaving_right_after_a_drift_does_not_escape_the_sanction`, `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs`); only a call nobody refused is held back (`attack_only_a_call_nobody_refused_is_held_back`) | `vauban-proxy-mcp/src/mcp_mission_tests.rs` |
+| A database failure in access is no right withdrawn (`attack_a_database_failure_is_not_a_right_withdrawn`) | `vauban-access/src/handlers.rs` |
 
 ### 13.6 Wire
 
@@ -2749,6 +2840,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | `--accept-shared` takes asset UUIDs (`accept_shared_takes_asset_uuids`); the refusal sentences (a secret left, not a string, not a secret of an MCP asset, not a 32-byte seed, an `--accept-shared` UUID naming no MCP asset) and the closing JSON line (`migration_literals_are_frozen`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
 | What an open, a discovery and an auditor read when the vault refuses, errs or does not answer: `vault_refused_seal`, `vault_error`, `vault_unavailable`, the seal sentence, "the vault is unavailable, try again", every pipe detail, the 10 s deadline, the open and discovery prefixes (`the_vault_refusal_sentences_are_frozen`); the whole `mcp_secret_refused` line of a refused seal (`the_vault_refused_seal_worm_line_is_frozen`) and the whole `mcp_secret_unopened` line, an `AccessDenied` (`the_vault_unopened_worm_lines_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The end of a visit by its own user: reason, label and refusal (`the_end_of_a_visit_by_its_own_user_is_frozen`) | `vauban-web/tests/web/mcp_contestation_wire_test.rs` |
+| `McpHitlOutcome` (154) and the mission and run in `CheckStepAuthorized` and `SettleMcpMandateStep` (golden bytes); the words of an outcome (`the_words_of_an_outcome_are_frozen`); the words of a call held back (`wire_the_words_of_a_call_held_back_are_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `shared/src/mcp_hitl_outcome.rs`, `vauban-proxy-mcp/src/mission_memory.rs` |
 
 ### 13.7 Smoke
 
@@ -2930,10 +3022,11 @@ what an auditor looks for afterwards.
    …").
 3. **Deploy vauban-web, vauban-proxy-mcp, vauban-access, vauban-vault,
    vauban-audit and vauban-supervisor together.** They share new IPC messages
-   (`McpSessionCards` 148 to `VaultDecryptBound` 153, after the SQL
+   (`McpSessionCards` 148 to `McpHitlOutcome` 154, after the SQL
    messages of 0.9.65 and the live monitoring messages of 0.9.67, among them
    `McpSessionSigningKey` and `VaultEncryptBound` / `VaultDecryptBound`)
-   and `McpSessionOpen` now carries the user name. A mixed set refuses
+   and `McpSessionOpen` now carries the user name. `CheckStepAuthorized` and
+   `SettleMcpMandateStep` name the mission and the run. A mixed set refuses
    these messages. The audit event type `McpContestationClaimChanged` is
    new: an older peer cannot decode it.
 
@@ -2994,7 +3087,7 @@ Every down migration of this release loses something or refuses:
 | `AssetUpdated` | `mcp_identity_key_sealed_not_applied` | A seal was audited but not stored (§12.4) |
 | `McpToolDefinitionDrift` | `mcp_tool_quarantined`, `mcp_tool_quarantined_not_applied` | A tool was quarantined, or a quarantine was audited but not written (§5.4) |
 | `McpAccessDecision` | `mcp_access_decision_not_applied` | A cut's decision was audited but not written (§5.3) |
-| `McpHitlDecided` | `mcp_hitl_decision_requested`, `mcp_hitl_decision_requested_not_applied` | A supervisor's HITL decision sent from the page, or one audited but never delivered to the proxy (§6.1) |
+| `McpHitlDecided` | `mcp_hitl_decision_requested`, `mcp_hitl_decision_requested_not_applied` | A supervisor's HITL decision sent from the page, or one audited that did not do what it says: never delivered, or not applied by the proxy (`reason`, §6.1) |
 | `McpHitlDecided` | `mcp_hitl_decided_not_applied` | The proxy recorded a decision that the end of its visit overtook (§3.4) |
 | `McpSessionResumed` | `mcp_session_resume_not_applied` | A resume was recorded but the visit had ended meanwhile (§3.4) |
 | `AccessDenied` | `mcp_mandate_drift_refused` | A drift notice for an unknown visit or another user was refused (§6.7) |
@@ -3036,6 +3129,8 @@ Every down migration of this release loses something or refuses:
 | Visit policy, Mission Seal client | `vauban-proxy-mcp/src/visit_policy.rs`, `mandate.rs` |
 | Recheck before writing upstream | `vauban-proxy-mcp/src/relay_recheck.rs` |
 | Sealed step guard | `vauban-proxy-mcp/src/sealed_step.rs` |
+| What a mission leaves behind (calls held back, barred), one drift per visit | `vauban-proxy-mcp/src/mission_memory.rs`, `mission_drift.rs` |
+| Calls waiting for a human: decisions, expiry, end | `vauban-proxy-mcp/src/hitl_requests.rs`, `vauban-web/src/ipc/mcp_hitl_queue.rs`, `vauban-web/src/services/mcp_hitl_outcome.rs` |
 | Change signals and comparisons | `vauban-proxy-mcp/src/server_watch.rs`, `server_compare.rs` |
 | Drift mails | `vauban-web/src/services/mcp_drift_mail.rs` |
 | Signed identity | `vauban-proxy-mcp/src/identity_jwt.rs`, `vauban-web/src/services/mcp_identity_key.rs` |
