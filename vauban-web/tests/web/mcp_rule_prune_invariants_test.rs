@@ -259,14 +259,17 @@ fn approve_prunes_before_it_writes_and_stops_on_failure() {
 }
 
 /// Deleting a group is one statement in vauban-access, which takes its rules
-/// and memberships with it. Web empties nothing first: a delete that is
-/// refused would leave rules without their tools.
+/// and memberships with it. Web empties no group that holds an MCP server
+/// first: a delete that is refused would leave rules without their tools.
 #[test]
 fn deleting_a_group_touches_no_rule_nor_membership_before_the_group() {
     let src = read("handlers/web/asset_groups.rs");
     let body = fn_body(prod(&src), "delete_asset_group_web").expect("delete handler");
     assert!(body.contains(".delete_asset_group("));
     assert!(!body.contains("mcp_rule_prune::") && !body.contains("diesel::delete("));
+    let first = fn_body(prod(&src), "empty_group_without_mcp").expect("the only emptying");
+    assert!(first.contains("AND NOT EXISTS (") && first.contains("a.asset_type = $2"));
+    assert!(first.contains("AssetType::Mcp"));
 }
 
 /// A server that joins a group brings its approved tools: the rules of the

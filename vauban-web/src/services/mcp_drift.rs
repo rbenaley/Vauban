@@ -125,7 +125,9 @@ pub async fn apply_mandate_drift(
 
     crate::services::mcp_recheck::cut_then_decide(
         state,
-        cut_and_sanction(state, &session, &user_uuid, &group_ids, iam),
+        Box::pin(cut_and_sanction(
+            state, &session, &user_uuid, &group_ids, iam,
+        )),
     )
     .await;
 

@@ -39,23 +39,22 @@ fn is_virtual_asset_group_uuid(uuid_str: &str) -> bool {
 /// group an MCP server was about to join.
 pub const JOIN_PRUNE_FAILED_MESSAGE: &str = "The access rules of this group could not be checked, so the MCP server was not added. Please try again.";
 
-/// Whether an MCP server is in the group. A list that cannot be read is a
-/// yes: the group is then deleted whole or not at all. Without a connection
-/// it is a no, and the caller, which needs one too, stops there.
-async fn holds_mcp_server(state: &AppState, group_id: i32) -> bool {
-    use crate::schema::{asset_asset_groups, assets};
-    let Ok(mut conn) = state.db_pool.get().await else {
-        return false;
-    };
-    let found = asset_asset_groups::table
-        .inner_join(assets::table.on(assets::id.eq(asset_asset_groups::asset_id)))
-        .filter(asset_asset_groups::asset_group_id.eq(group_id))
-        .filter(assets::asset_type.eq(crate::models::asset::AssetType::Mcp))
-        .select(assets::id)
-        .first::<i32>(&mut conn)
-        .await
-        .optional();
-    !matches!(found, Ok(None))
+/// Empty a group that holds no MCP server, before it is deleted. One
+/// statement decides and writes: a group with an MCP server keeps every
+/// member, and is then deleted whole or not at all.
+async fn empty_group_without_mcp(
+    conn: &mut crate::db::DbConnection,
+    group_id: i32,
+) -> diesel::QueryResult<usize> {
+    diesel::sql_query(
+        "DELETE FROM asset_asset_groups WHERE asset_group_id = $1 AND NOT EXISTS ( \
+             SELECT 1 FROM asset_asset_groups m JOIN assets a ON a.id = m.asset_id \
+             WHERE m.asset_group_id = $1 AND a.asset_type = $2)",
+    )
+    .bind::<diesel::sql_types::Integer, _>(group_id)
+    .bind::<diesel::sql_types::Text, _>(crate::models::asset::AssetType::Mcp.as_str())
+    .execute(conn)
+    .await
 }
 
 /// Asset group list page.
@@ -1535,8 +1534,7 @@ pub async fn delete_asset_group_web(
                 );
             }
         };
-        if !holds_mcp_server(&state, group_info.id).await {
-            // Without an MCP server the group is emptied first.
+        {
             let mut conn = match state.db_pool.get().await {
                 Ok(c) => c,
                 Err(e) => {
@@ -1548,12 +1546,7 @@ pub async fn delete_asset_group_web(
                     );
                 }
             };
-            use crate::schema::asset_asset_groups::dsl as aag;
-            let _ = diesel::delete(
-                aag::asset_asset_groups.filter(aag::asset_group_id.eq(group_info.id)),
-            )
-            .execute(&mut conn)
-            .await;
+            let _ = empty_group_without_mcp(&mut conn, group_info.id).await;
         }
         client
             .delete_asset_group(&uuid_str)
