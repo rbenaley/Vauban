@@ -468,14 +468,38 @@ async fn discover_on(
 /// The asset of every test discovery.
 pub(crate) const DISCOVER_ASSET: &str = "3c0d9b1e-52a7-4f6b-9a41-6e8b7d2f1c05";
 
-/// The same, in the name of the administrator `who` when given: web sends
-/// the identity first, then the discovery.
+/// The same, in the name of the administrator `who` when given.
 pub(crate) async fn discover_as(
     state: &GatewayState,
     pending: PendingConnections,
     up: &FakeUpstream,
     pin: Option<String>,
     who: Option<crate::discover_list::DiscoverIdentity>,
+) -> Message {
+    let vault = who.is_some().then(|| vault_answering(TEST_IDENTITY_SEED));
+    discover_sent(state, pending, up, pin, who, vault).await
+}
+
+/// [`discover_as`] with the vault of the test.
+pub(crate) async fn discover_with_vault(
+    state: &GatewayState,
+    up: &FakeUpstream,
+    who: crate::discover_list::DiscoverIdentity,
+    vault: Arc<VaultDecryptClient>,
+) -> Message {
+    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let pin = Some(up.spki_pin.clone());
+    discover_sent(state, pending, up, pin, Some(who), Some(vault)).await
+}
+
+/// Web sends the identity first, then the discovery.
+async fn discover_sent(
+    state: &GatewayState,
+    pending: PendingConnections,
+    up: &FakeUpstream,
+    pin: Option<String>,
+    who: Option<crate::discover_list::DiscoverIdentity>,
+    vault: Option<Arc<VaultDecryptClient>>,
 ) -> Message {
     use shared::session_token::{SessionToken, SessionTokenParams};
     use std::os::fd::OwnedFd;
@@ -503,7 +527,6 @@ pub(crate) async fn discover_as(
     .unwrap();
     let fd = OwnedFd::from(up.tcp().await.into_std().unwrap());
     pending.lock().await.insert(sid.clone(), fd.into());
-    let vault = who.is_some().then(|| vault_answering(TEST_IDENTITY_SEED));
     if let Some(who) = who {
         state.keep_discover_identity(sid.clone(), who, unix_now());
     }

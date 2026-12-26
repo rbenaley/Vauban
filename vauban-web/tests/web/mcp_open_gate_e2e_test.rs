@@ -101,7 +101,12 @@ async fn web_connect(
     connect(server, user, a.uuid, &csrf, &csrf, ASKED).await
 }
 
-async fn api_open(app: &TestApp, server: &TestServer, user: &TestUser, a: &Asset) -> TestResponse {
+pub(crate) async fn api_open(
+    app: &TestApp,
+    server: &TestServer,
+    user: &TestUser,
+    a: &Asset,
+) -> TestResponse {
     hop1(
         server,
         app,

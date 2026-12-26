@@ -135,6 +135,56 @@ async fn attack_a_discovery_never_signs_with_the_key_of_another_asset() {
     assert!(up.received().is_empty());
 }
 
+/// The vault gives back a key that signs nothing: the server is not asked
+/// without the administrator's name.
+#[tokio::test]
+async fn attack_a_discovery_that_cannot_be_signed_is_not_made() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let state = discover_state();
+    let who = DiscoverIdentity {
+        user_name: "alice".into(),
+        key_blob: crate::vault::test_sealed_for(DISCOVER_ASSET),
+    };
+    let vault = crate::mcp_fix_e2e_tests::vault_answering("not a signing key");
+    let refused = crate::mcp_fix_e2e_tests::discover_with_vault(&state, &up, who, vault).await;
+    let Message::McpDiscovered {
+        success: false,
+        error: Some(why),
+        ..
+    } = refused
+    else {
+        panic!("not refused: {refused:?}");
+    };
+    assert!(why.starts_with(DISCOVER_NOT_SIGNED), "{why}");
+    assert!(up.received().is_empty());
+}
+
+/// Identities whose discovery never comes: no more than the bound are
+/// kept, one already waiting is replaced, and old ones leave.
+#[tokio::test]
+async fn limit_identities_waiting_for_a_discovery_are_bounded_and_expire() {
+    let state = discover_state();
+    let who = |name: &str| DiscoverIdentity {
+        user_name: name.into(),
+        key_blob: Vec::new(),
+    };
+    for i in 0..crate::MAX_PENDING_PARTS_VISITS {
+        state.keep_discover_identity(format!("d{i}"), who("first"), 1000.0);
+    }
+    state.keep_discover_identity("over".into(), who("first"), 1000.0);
+    assert!(state.take_discover_identity("over").is_none());
+    state.keep_discover_identity("d0".into(), who("second"), 1000.0);
+    assert_eq!(
+        state.take_discover_identity("d0").unwrap().user_name,
+        "second"
+    );
+    let later = 1000.0 + crate::PARTS_KEEP_SECS + 1.0;
+    state.keep_discover_identity("new".into(), who("first"), later);
+    assert!(state.take_discover_identity("d1").is_none(), "expired");
+    assert!(state.take_discover_identity("new").is_some());
+    assert!(state.take_discover_identity("new").is_none(), "taken once");
+}
+
 /// A server that answers `initialize` and then keeps the list to itself:
 /// the discovery answers at its own limit, before web gives up, and says
 /// why.
