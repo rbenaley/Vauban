@@ -653,10 +653,9 @@ that the opening event does not stay without an end
 with a refusal wrote nothing: nothing is closed. An end can still be
 missing after a crash: see §13.3.
 
-**No journal, no view, in every environment.** `vauban-web` refuses to
-start without its channel to `vauban-audit`
-(`attack_a_web_without_its_audit_channel_is_rejected`). The absence of
-the audit client is a refusal here as well
+**No journal, no view, in every environment.** Elsewhere in Vauban,
+an instance started without `vauban-audit` (a development setup)
+skips audit events. Here the absence of the audit client is a refusal
 (`observation_without_audit_client_is_rejected`): a view that leaves
 no trace must not be possible by misconfiguration.
 
