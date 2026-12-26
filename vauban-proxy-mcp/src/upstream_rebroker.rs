@@ -26,7 +26,9 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::fd_passing::{PendingConnections, claim_pending_wait, owned_fd_to_tcp_stream};
+use crate::fd_passing::{
+    PendingConnections, claim_late, claim_pending_wait, owned_fd_to_tcp_stream,
+};
 
 /// Re-brokers one visit may ask for per minute: a server that closes its
 /// connection after every answer needs one per call. A dead server is
@@ -140,11 +142,10 @@ impl McpUpstreamRebroker {
         port: u16,
         session_token: &[u8],
     ) -> io::Result<TcpStream> {
-        // A connection already waiting for this visit belongs to an
-        // earlier re-broker that was given up: it may be old, and the
-        // server may have closed it since. It is closed, never reused.
-        if self.pending.lock().await.remove(session_id).is_some() {
-            warn!(session_id = %session_id, "mcp rebroker: stale brokered FD closed");
+        // A connection already waiting for this visit came after its
+        // re-broker was given up.
+        if let Some(fd) = claim_late(&self.pending, session_id).await {
+            return owned_fd_to_tcp_stream(fd);
         }
         let request_id = self.next_request_id.fetch_add(1, Ordering::SeqCst);
         let req = Message::TcpConnectRequest {

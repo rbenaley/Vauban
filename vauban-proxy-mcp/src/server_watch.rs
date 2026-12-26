@@ -14,9 +14,8 @@
 //! grouped into one comparison at its end, never dropped. A signal costs a
 //! few field writes under a lock. A server sending more than
 //! [`NOISY_SIGNALS_PER_MINUTE`] signals in a minute is reported once per
-//! [`NOISY_REPORT_INTERVAL`]; only the server's own signals count, not
-//! Vauban's (visit opened, periodic, retry) nor a conforming call the
-//! server refused (an agent can provoke it).
+//! [`NOISY_REPORT_INTERVAL`]; only the notifications the server sends
+//! count, not what Vauban observes itself ([`Signal::is_from_server`]).
 //!
 //! A comparison that finds no visit to read the server through (the last
 //! one ended before it was due), or that failed once and then
@@ -46,6 +45,9 @@ pub enum Signal {
     ListChanged,
     ConformingCallRefused,
     Retry,
+    /// The server forgot a visit's session and Vauban opened another: it
+    /// restarted, and may serve other cards.
+    SessionRenewed,
     /// The first `initialize` of a visit.
     VisitOpened,
     /// Every [`COMPARE_PERIOD`] while a visit is open.
@@ -60,21 +62,21 @@ impl Signal {
             Self::ListChanged => "tools_list_changed",
             Self::ConformingCallRefused => "conforming_call_refused",
             Self::Retry => "retry",
+            Self::SessionRenewed => "server_session_renewed",
             Self::VisitOpened => "visit_opened",
             Self::Periodic => "periodic",
         }
     }
 
-    /// The server showed this change itself (counts toward "noisy"). A
-    /// conforming call the server refuses is not: an agent can provoke
-    /// one (arguments a loose schema accepts and the server rejects), so
-    /// it shares the cap like Vauban's own signals and never makes a
-    /// server noisy.
+    /// The server sent this itself (counts toward "noisy"): only the change
+    /// notifications it sends. The rest is what Vauban observes, however
+    /// often it looks: a card or instructions other than the approved ones
+    /// are read again at the `initialize` of each visit, a renewed session
+    /// is a server that restarted, and an agent can provoke a refused
+    /// conforming call (arguments a loose schema accepts and the server
+    /// rejects). They share the cap on comparisons and accuse nobody.
     pub fn is_from_server(self) -> bool {
-        !matches!(
-            self,
-            Self::Retry | Self::VisitOpened | Self::Periodic | Self::ConformingCallRefused
-        )
+        matches!(self, Self::ListChanged)
     }
 }
 
@@ -425,6 +427,7 @@ mod tests {
             (Signal::ListChanged, "tools_list_changed"),
             (Signal::ConformingCallRefused, "conforming_call_refused"),
             (Signal::Retry, "retry"),
+            (Signal::SessionRenewed, "server_session_renewed"),
             (Signal::VisitOpened, "visit_opened"),
             (Signal::Periodic, "periodic"),
         ];
@@ -438,7 +441,15 @@ mod tests {
         let w = ServerWatch::default();
         let t0 = Instant::now();
         for i in 0..100 {
-            for s in [Signal::VisitOpened, Signal::Periodic, Signal::Retry] {
+            for s in [
+                Signal::VisitOpened,
+                Signal::Periodic,
+                Signal::Retry,
+                Signal::SessionRenewed,
+                Signal::ServerCardChanged,
+                Signal::InstructionsChanged,
+                Signal::ConformingCallRefused,
+            ] {
                 assert!(!s.is_from_server());
                 assert!(!w.signal("a", s, at(t0, i % 50)).noisy);
             }

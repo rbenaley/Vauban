@@ -3305,6 +3305,54 @@ async fn attack_oversized_requests_do_not_stop_the_audit_of_other_visits() {
     assert_eq!(next()["args"]["msg"], "small", "the audit still runs");
 }
 
+/// The visit's journal takes no more lines (sealed, full, disk error; here
+/// a directory stands at its place): the refusals still reach the WORM log and say why the journal
+/// misses them. A call that would have been served is refused, and the WORM
+/// log does not say it was allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_the_jsonl_misses_still_reaches_the_worm() {
+    let mut e = E2e::start(Mode::default()).await;
+    let audited = real_audit_pipe(&mut e);
+    let recording = e.state.audit.recording();
+    recording.finalize(&e.sid, "test", false).await.unwrap();
+    let journal = crate::mcp_recording::compute_jsonl_relative_path(&e.sid, e.open_unix);
+    let journal = e.dir.join(journal);
+    let _ = std::fs::remove_file(&journal);
+    std::fs::create_dir_all(&journal).unwrap();
+    let next = || match audited.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Message::AuditEvent { details, .. }) => serde_json::from_str::<Value>(&details).unwrap(),
+        other => panic!("no audit event: {other:?}"),
+    };
+    e.call("format_disk", json!({"disk": 0})).await;
+    let line = next();
+    assert_eq!(
+        (&line["tool_name"], &line["decision"]),
+        (&json!("format_disk"), &json!("deny"))
+    );
+    assert!(line["jsonl_error"].is_string(), "{line}");
+    e.rpc("resources/list", json!({})).await;
+    let line = next();
+    assert_eq!(line["event"], "unknown_method", "{line}");
+    assert!(line["jsonl_error"].is_string(), "{line}");
+
+    let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+    assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
+    assert_eq!(e.up.tool_calls(), 0);
+    let wait = std::time::Duration::from_millis(300);
+    while let Ok(line) = audited.recv_timeout(wait) {
+        assert!(
+            !matches!(
+                line,
+                Message::AuditEvent {
+                    event_type: shared::messages::AuditEventType::McpToolCallAllowed,
+                    ..
+                }
+            ),
+            "the WORM log says it was allowed: {line:?}"
+        );
+    }
+}
+
 /// A plan too large to be shown is refused at once: no approval is opened
 /// that nobody could read.
 #[tokio::test]
@@ -3364,8 +3412,9 @@ fn no_body_is_parsed_before_its_ticket_and_the_parser_is_a_fixed_one() {
     let src = include_str!("main.rs");
     let body = &src[src.find("async fn handle_mcp(").unwrap()..];
     let ticket = body.find("state.resolve_session(&headers)").unwrap();
-    let parse = body.find("Json::<Value>::from_request(").unwrap();
+    let parse = body.find("request_body::read_json(").unwrap();
     assert!(ticket < parse);
+    assert!(!src.contains("::from_request("), "one reader of bodies");
     let floor = include_str!("../../Cargo.toml")
         .lines()
         .find_map(|l| l.strip_prefix("serde_json = \"1.0."))

@@ -8,6 +8,7 @@
 use crate::tunnel::TunnelTimeouts;
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
+use shared::byte_queue::{self, SendRefused};
 use shared::ipc::{IpcChannel, IpcError};
 use shared::messages::{MCP_PIPE_CHUNK_BYTES, Message};
 use shared::pipe_store::EXIT_CODE_RESPAWN;
@@ -16,7 +17,6 @@ use std::io::ErrorKind;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, mpsc};
 use tower::ServiceExt;
 use tracing::{debug, info, warn};
@@ -312,6 +312,8 @@ pub struct DataLoopConfig {
     pub max_tunnels_per_ip: usize,
     pub relay_timeout: Duration,
     pub tunnel: TunnelTimeouts,
+    /// Bytes one tunnel may hold that its serve task has not read.
+    pub tunnel_inbound_bytes: usize,
 }
 
 impl Default for DataLoopConfig {
@@ -322,6 +324,7 @@ impl Default for DataLoopConfig {
             max_tunnels_per_ip: 16,
             relay_timeout: Duration::from_secs(90),
             tunnel: TunnelTimeouts::default(),
+            tunnel_inbound_bytes: crate::tunnel::TUNNEL_INBOUND_BYTES,
         }
     }
 }
@@ -359,12 +362,13 @@ impl DataLoopConfig {
                 // the supervisor already emits.
                 max_life: secs("SESSION_TTL_SECONDS", base.tunnel.max_life),
             },
+            tunnel_inbound_bytes: base.tunnel_inbound_bytes,
         }
     }
 }
 
 struct LeafSlot {
-    inbound: mpsc::Sender<Vec<u8>>,
+    inbound: byte_queue::Sender,
     client_ip: String,
 }
 
@@ -411,7 +415,7 @@ impl TunnelTable {
         Ok(())
     }
 
-    pub fn insert(&mut self, tunnel_id: u64, inbound: mpsc::Sender<Vec<u8>>, client_ip: String) {
+    pub fn insert(&mut self, tunnel_id: u64, inbound: byte_queue::Sender, client_ip: String) {
         self.remove(tunnel_id);
         let client_ip = shared::ip_bucket::ip_bucket(&client_ip);
         *self.per_ip.entry(client_ip.clone()).or_insert(0) += 1;
@@ -451,8 +455,8 @@ impl TunnelTable {
         let slot = self.slots.get(&tunnel_id)?;
         let reason = match slot.inbound.try_send(data) {
             Ok(()) => return None,
-            Err(TrySendError::Full(_)) => "backpressure",
-            Err(TrySendError::Closed(_)) => "closed",
+            Err(SendRefused::Full) => "backpressure",
+            Err(SendRefused::Closed) => "closed",
         };
         self.remove(tunnel_id);
         Some(reason)
@@ -629,10 +633,10 @@ pub async fn data_ipc_loop(
                     });
                     continue;
                 };
-                let (stream, ends) = crate::tunnel::PipeStream::pair();
+                let (stream, ends) = crate::tunnel::PipeStream::pair(config.tunnel_inbound_bytes);
                 tunnels.insert(tunnel_id, ends.inbound, client_ip.clone());
                 let router = router.clone();
-                tokio::spawn(forward_tunnel_bytes(
+                let sent = tokio::spawn(forward_tunnel_bytes(
                     tunnel_id,
                     ends.outbound,
                     tx.clone(),
@@ -648,6 +652,9 @@ pub async fn data_ipc_loop(
                     let reason =
                         crate::tunnel::serve_tunnel(identity, stream, router, ingress, timeouts)
                             .await;
+                    // Web closes the client on the word below: the last
+                    // bytes of the tunnel go before it.
+                    let _ = sent.await;
                     let _ = closed.send((tunnel_id, reason));
                 });
             }
@@ -716,6 +723,10 @@ pub async fn data_ipc_loop(
     }
 }
 
+/// Longest answer sent to web: the longest a server may give, and what
+/// Vauban adds to it.
+const MAX_ANSWER_BYTES: usize = 2 * crate::upstream_http::MAX_UPSTREAM_BODY_BYTES;
+
 async fn serve_one(
     router: axum::Router,
     relay: AssembledRelay,
@@ -756,12 +767,15 @@ async fn serve_one(
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body = axum::body::to_bytes(
-        response.into_body(),
-        crate::upstream_http::MAX_UPSTREAM_BODY_BYTES,
-    )
-    .await
-    .unwrap_or_default();
+    // An answer too long to pass is said to be: an empty one would read as
+    // an answer.
+    let Ok(body) = axum::body::to_bytes(response.into_body(), MAX_ANSWER_BYTES).await else {
+        let _ = tx.send(Message::McpRelayAbort {
+            relay_id,
+            reason: "oversize".into(),
+        });
+        return;
+    };
     let http_status = if status == StatusCode::OK {
         200
     } else {
@@ -929,15 +943,15 @@ mod tests {
     #[test]
     fn ipv6_addresses_of_one_slash_64_share_the_leaf_cap() {
         let mut table = TunnelTable::new(16, 2);
-        table.insert(1, mpsc::channel(1).0, "2001:db8:1:2::1".into());
-        table.insert(2, mpsc::channel(1).0, "2001:db8:1:2::ffff".into());
+        table.insert(1, byte_queue::channel(1).0, "2001:db8:1:2::1".into());
+        table.insert(2, byte_queue::channel(1).0, "2001:db8:1:2::ffff".into());
         assert_eq!(
             table.admit("2001:db8:1:2:abcd::9"),
             Err("max_tunnels_per_ip")
         );
         assert_eq!(table.admit("2001:db8:1:3::1"), Ok(()));
-        table.insert(3, mpsc::channel(1).0, "203.0.113.4".into());
-        table.insert(4, mpsc::channel(1).0, "::ffff:203.0.113.4".into());
+        table.insert(3, byte_queue::channel(1).0, "203.0.113.4".into());
+        table.insert(4, byte_queue::channel(1).0, "::ffff:203.0.113.4".into());
         assert_eq!(table.admit("203.0.113.4"), Err("max_tunnels_per_ip"));
         assert!(table.remove(1));
         assert_eq!(table.admit("2001:db8:1:2::42"), Ok(()));
@@ -951,6 +965,7 @@ mod tests {
             max_tunnels_per_ip: 4,
             relay_timeout: Duration::from_secs(1),
             tunnel: TunnelTimeouts::default(),
+            tunnel_inbound_bytes: crate::tunnel::TUNNEL_INBOUND_BYTES,
         }
     }
 
@@ -1021,14 +1036,14 @@ mod tests {
     #[test]
     fn full_queue_closes_the_tunnel_with_backpressure() {
         let mut table = TunnelTable::new(4, 4);
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = byte_queue::channel(1);
         table.insert(1, tx, "a".into());
         assert_eq!(table.deliver(1, b"one".to_vec()), None);
         assert_eq!(table.deliver(1, b"two".to_vec()), Some("backpressure"));
         assert!((table.len() == 0));
         assert_eq!(rx.try_recv().expect("first"), b"one");
         assert!(
-            rx.try_recv().is_err(),
+            rx.try_recv().is_none(),
             "the second chunk was not half-delivered"
         );
     }
@@ -1036,7 +1051,7 @@ mod tests {
     #[test]
     fn ended_tunnel_reports_closed_on_delivery() {
         let mut table = TunnelTable::new(4, 4);
-        let (tx, rx) = mpsc::channel(4);
+        let (tx, rx) = byte_queue::channel(1024);
         table.insert(1, tx, "a".into());
         drop(rx);
         assert_eq!(table.deliver(1, b"x".to_vec()), Some("closed"));
@@ -1047,11 +1062,11 @@ mod tests {
     fn admit_enforces_total_and_per_ip_caps() {
         let mut table = TunnelTable::new(3, 2);
         for (id, ip) in [(1, "a"), (2, "a")] {
-            table.insert(id, mpsc::channel(1).0, ip.into());
+            table.insert(id, byte_queue::channel(1).0, ip.into());
         }
         assert_eq!(table.admit("a"), Err("max_tunnels_per_ip"));
         assert_eq!(table.admit("b"), Ok(()));
-        table.insert(3, mpsc::channel(1).0, "b".into());
+        table.insert(3, byte_queue::channel(1).0, "b".into());
         assert_eq!(table.admit("c"), Err("max_tunnels"));
         assert!(table.remove(1));
         assert_eq!(table.admit("a"), Ok(()));
@@ -1060,10 +1075,10 @@ mod tests {
     #[test]
     fn per_ip_counter_follows_insert_remove_and_backpressure() {
         let mut table = TunnelTable::new(8, 8);
-        let (tx, _rx) = mpsc::channel(1);
+        let (tx, _rx) = byte_queue::channel(1);
         table.insert(1, tx, "a".into());
-        table.insert(2, mpsc::channel(1).0, "a".into());
-        table.insert(3, mpsc::channel(1).0, "b".into());
+        table.insert(2, byte_queue::channel(1).0, "a".into());
+        table.insert(3, byte_queue::channel(1).0, "b".into());
         assert_eq!((table.per_ip("a"), table.per_ip("b")), (2, 1));
         assert!(table.remove(2));
         assert!(!table.remove(2), "a second remove must not decrement again");
@@ -1078,8 +1093,8 @@ mod tests {
     #[test]
     fn reinserting_an_id_does_not_leak_the_old_ip() {
         let mut table = TunnelTable::new(8, 8);
-        table.insert(1, mpsc::channel(1).0, "a".into());
-        table.insert(1, mpsc::channel(1).0, "b".into());
+        table.insert(1, byte_queue::channel(1).0, "a".into());
+        table.insert(1, byte_queue::channel(1).0, "b".into());
         assert_eq!((table.per_ip("a"), table.per_ip("b")), (0, 1));
         assert!(table.consistent());
     }
@@ -1134,7 +1149,7 @@ mod tests {
         let prod = src.split("mod tests").next().unwrap_or(src);
         assert!(prod.contains("write_or_drop(&writer, &msg, &writer_closed)"));
         assert!(!prod.contains("is_err() {\n                break;"));
-        assert!(prod.contains("TrySendError::Full"));
+        assert!(prod.contains("SendRefused::Full"));
         assert!(!prod.contains("let _ = inbound.try_send"));
         let web = include_str!("../../vauban-web/src/ipc/proxy_mcp_data.rs");
         assert!(web.contains("write_or_drop(&writer, &msg"));
@@ -1191,104 +1206,106 @@ mod tests {
     }
 
     proptest::proptest! {
-        #[test]
-        fn tunnel_table_size_equals_live_tunnels(ops in proptest::collection::vec(op(), 0..80)) {
-            let mut table = TunnelTable::new(8, 3);
-            let mut live: HashMap<u64, (mpsc::Receiver<Vec<u8>>, u8)> = HashMap::new();
-            // Leaf task ended, web not told yet: the slot is still held.
-            let mut ended: HashMap<u64, u8> = HashMap::new();
-            for op in ops {
-                match op {
-                    Op::Open(id, ip) => {
-                        let id = u64::from(id);
-                        if table.slots.contains_key(&id) {
-                            continue;
-                        }
-                        let ip_s = format!("ip{ip}");
-                        let same = live.values().filter(|(_, i)| *i == ip).count()
-                            + ended.values().filter(|i| **i == ip).count();
-                        let expect_ok = live.len() + ended.len() < 8 && same < 3;
-                        proptest::prop_assert_eq!(table.admit(&ip_s).is_ok(), expect_ok);
-                        if expect_ok {
-                            let (tx, rx) = mpsc::channel(TUNNEL_QUEUE_FOR_TEST);
-                            table.insert(id, tx, ip_s);
-                            live.insert(id, (rx, ip));
-                        }
-                    }
-                    Op::WebClose(id) => {
-                        let id = u64::from(id);
-                        let held = live.remove(&id).is_some() | ended.remove(&id).is_some();
-                        proptest::prop_assert_eq!(table.remove(id), held);
-                    }
-                    Op::LeafEnd(id) => {
-                        let id = u64::from(id);
-                        if let Some((_, ip)) = live.remove(&id) {
-                            ended.insert(id, ip);
-                        }
-                    }
-                    Op::Deliver(id) => {
-                        let id = u64::from(id);
-                        let got = table.deliver(id, vec![1]);
-                        if ended.remove(&id).is_some() {
-                            proptest::prop_assert_eq!(got, Some("closed"));
-                        } else if let Some((rx, _)) = live.get_mut(&id) {
-                            proptest::prop_assert_eq!(got, None);
-                            proptest::prop_assert!(rx.try_recv().is_ok());
-                        } else {
-                            proptest::prop_assert_eq!(got, None);
-                        }
-                    }
-                    Op::Flood(id) => {
-                        let id = u64::from(id);
-                        if live.contains_key(&id) {
-                            let mut reason = None;
-                            for _ in 0..=TUNNEL_QUEUE_FOR_TEST {
-                                reason = table.deliver(id, vec![2]);
-                                if reason.is_some() {
-                                    break;
-                                }
-                            }
-                            proptest::prop_assert_eq!(reason, Some("backpressure"));
-                            live.remove(&id);
-                        }
-                    }
-                }
-                proptest::prop_assert_eq!(table.len(), live.len() + ended.len());
-                proptest::prop_assert!(table.consistent());
-                for ip in 0u8..3 {
-                    let held = live.values().filter(|(_, i)| *i == ip).count()
-                        + ended.values().filter(|i| **i == ip).count();
-                    proptest::prop_assert_eq!(table.per_ip(&format!("ip{ip}")), held);
-                }
-                proptest::prop_assert_eq!(table.per_ip.values().sum::<usize>(), table.len());
-            }
-        }
+           #[test]
+           fn tunnel_table_size_equals_live_tunnels(ops in proptest::collection::vec(op(), 0..80)) {
+               let mut table = TunnelTable::new(8, 3);
+               let mut live: HashMap<u64, (byte_queue::Receiver, u8)> = HashMap::new();
+               // Leaf task ended, web not told yet: the slot is still held.
+               let mut ended: HashMap<u64, u8> = HashMap::new();
+               for op in ops {
+                   match op {
+                       Op::Open(id, ip) => {
+                           let id = u64::from(id);
+                           if table.slots.contains_key(&id) {
+                               continue;
+                           }
+                           let ip_s = format!("ip{ip}");
+                           let same = live.values().filter(|(_, i)| *i == ip).count()
+                               + ended.values().filter(|i| **i == ip).count();
+                           let expect_ok = live.len() + ended.len() < 8 && same < 3;
+                           proptest::prop_assert_eq!(table.admit(&ip_s).is_ok(), expect_ok);
+                           if expect_ok {
+                               let (tx, rx) = byte_queue::channel(
+    TUNNEL_QUEUE_FOR_TEST * (1 + byte_queue::FRAME_COST));
+                               table.insert(id, tx, ip_s);
+                               live.insert(id, (rx, ip));
+                           }
+                       }
+                       Op::WebClose(id) => {
+                           let id = u64::from(id);
+                           let held = live.remove(&id).is_some() | ended.remove(&id).is_some();
+                           proptest::prop_assert_eq!(table.remove(id), held);
+                       }
+                       Op::LeafEnd(id) => {
+                           let id = u64::from(id);
+                           if let Some((_, ip)) = live.remove(&id) {
+                               ended.insert(id, ip);
+                           }
+                       }
+                       Op::Deliver(id) => {
+                           let id = u64::from(id);
+                           let got = table.deliver(id, vec![1]);
+                           if ended.remove(&id).is_some() {
+                               proptest::prop_assert_eq!(got, Some("closed"));
+                           } else if let Some((rx, _)) = live.get_mut(&id) {
+                               proptest::prop_assert_eq!(got, None);
+                               proptest::prop_assert!(rx.try_recv().is_some());
+                           } else {
+                               proptest::prop_assert_eq!(got, None);
+                           }
+                       }
+                       Op::Flood(id) => {
+                           let id = u64::from(id);
+                           if live.contains_key(&id) {
+                               let mut reason = None;
+                               for _ in 0..=TUNNEL_QUEUE_FOR_TEST {
+                                   reason = table.deliver(id, vec![2]);
+                                   if reason.is_some() {
+                                       break;
+                                   }
+                               }
+                               proptest::prop_assert_eq!(reason, Some("backpressure"));
+                               live.remove(&id);
+                           }
+                       }
+                   }
+                   proptest::prop_assert_eq!(table.len(), live.len() + ended.len());
+                   proptest::prop_assert!(table.consistent());
+                   for ip in 0u8..3 {
+                       let held = live.values().filter(|(_, i)| *i == ip).count()
+                           + ended.values().filter(|i| **i == ip).count();
+                       proptest::prop_assert_eq!(table.per_ip(&format!("ip{ip}")), held);
+                   }
+                   proptest::prop_assert_eq!(table.per_ip.values().sum::<usize>(), table.len());
+               }
+           }
 
-        #[test]
-        fn burst_delivers_in_order_or_closes(burst in 0usize..80) {
-            let mut table = TunnelTable::new(1, 1);
-            let (tx, mut rx) = mpsc::channel(crate::tunnel::TUNNEL_INBOUND_QUEUE);
-            table.insert(1, tx, "a".into());
-            let mut closed_at = None;
-            for i in 0..burst {
-                if let Some(reason) = table.deliver(1, (i as u32).to_le_bytes().to_vec()) {
-                    proptest::prop_assert_eq!(reason, "backpressure");
-                    closed_at = Some(i);
-                    break;
-                }
-            }
-            let delivered = closed_at.unwrap_or(burst);
-            for i in 0..delivered {
-                let got = rx.try_recv().expect("queued chunk");
-                proptest::prop_assert_eq!(got, (i as u32).to_le_bytes().to_vec());
-            }
-            proptest::prop_assert_eq!(
-                closed_at.is_some(),
-                burst > crate::tunnel::TUNNEL_INBOUND_QUEUE
-            );
-            proptest::prop_assert_eq!(table.len() == 0, closed_at.is_some());
-        }
-    }
+           #[test]
+           fn burst_delivers_in_order_or_closes(burst in 0usize..80) {
+               let mut table = TunnelTable::new(1, 1);
+               const FITS: usize = 32;
+               let (tx, mut rx) = byte_queue::channel(FITS * (4 + byte_queue::FRAME_COST));
+               table.insert(1, tx, "a".into());
+               let mut closed_at = None;
+               for i in 0..burst {
+                   if let Some(reason) = table.deliver(1, (i as u32).to_le_bytes().to_vec()) {
+                       proptest::prop_assert_eq!(reason, "backpressure");
+                       closed_at = Some(i);
+                       break;
+                   }
+               }
+               let delivered = closed_at.unwrap_or(burst);
+               for i in 0..delivered {
+                   let got = rx.try_recv().expect("queued chunk");
+                   proptest::prop_assert_eq!(got, (i as u32).to_le_bytes().to_vec());
+               }
+               proptest::prop_assert_eq!(
+                   closed_at.is_some(),
+                   burst > FITS
+               );
+               proptest::prop_assert_eq!(table.len() == 0, closed_at.is_some());
+           }
+       }
 
     const TUNNEL_QUEUE_FOR_TEST: usize = 4;
 
@@ -1360,13 +1377,14 @@ mod tests {
 
     /// A reader that never drains: the frames are queued before the loop
     /// starts, so on this single-threaded runtime the serve task cannot
-    /// run until the whole burst is delivered. Frame 33 overflows.
+    /// run until the whole burst is delivered. The last frame overflows.
     #[tokio::test]
     async fn e2e_stalled_reader_closes_with_backpressure_exactly_once() {
         install_test_identity();
         let (leaf, peer) = IpcChannel::pair().expect("pair");
         peer.send(&open(7, "198.51.100.12")).expect("open");
-        for _ in 0..=crate::tunnel::TUNNEL_INBOUND_QUEUE {
+        const FITS: usize = 32;
+        for _ in 0..=FITS {
             peer.send(&Message::McpTunnelData {
                 tunnel_id: 7,
                 data: vec![0x16; 64],
@@ -1376,6 +1394,7 @@ mod tests {
         let (_tx, rx) = tokio::sync::broadcast::channel(1);
         let config = DataLoopConfig {
             max_tunnels_per_ip: 1,
+            tunnel_inbound_bytes: FITS * (64 + byte_queue::FRAME_COST),
             ..small_config()
         };
         tokio::spawn(data_ipc_loop(leaf, axum::Router::new(), config, rx));
@@ -1394,6 +1413,197 @@ mod tests {
             !after.iter().any(|(_, r)| r.starts_with("max_tunnels")),
             "the slot came back: {after:?}"
         );
+    }
+
+    /// The far end of a tunnel as web relays it: its bytes to the client,
+    /// then the reason of its close.
+    async fn relay_as_web(
+        peer: Arc<IpcChannel>,
+        id: u64,
+        io: tokio::io::DuplexStream,
+    ) -> (usize, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut from_client, mut to_client) = tokio::io::split(io);
+        let up = Arc::clone(&peer);
+        let upward = tokio::spawn(async move {
+            let mut buf = vec![0u8; 16 * 1024];
+            while let Ok(n) = from_client.read(&mut buf).await {
+                if n == 0 {
+                    return;
+                }
+                let msg = Message::McpTunnelData {
+                    tunnel_id: id,
+                    data: buf[..n].to_vec(),
+                };
+                let up = Arc::clone(&up);
+                let _ = tokio::task::spawn_blocking(move || up.send(&msg)).await;
+            }
+        });
+        let mut bytes = 0;
+        loop {
+            match peer.try_recv() {
+                Ok(Message::McpTunnelData { data, .. }) => {
+                    bytes += data.len();
+                    let _ = to_client.write_all(&data).await;
+                }
+                Ok(Message::McpTunnelClose { reason, .. }) => {
+                    let _ = to_client.shutdown().await;
+                    upward.abort();
+                    return (bytes, reason);
+                }
+                Ok(_) => {}
+                Err(e) if would_block(&e) => tokio::time::sleep(Duration::from_millis(1)).await,
+                Err(e) => return (bytes, e.to_string()),
+            }
+        }
+    }
+
+    /// Accepts whatever identity the test process installed.
+    #[derive(Debug)]
+    struct AnyIdentity;
+    impl tokio_rustls::rustls::client::danger::ServerCertVerifier for AnyIdentity {
+        fn verify_server_cert(
+            &self,
+            _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _: &[tokio_rustls::rustls::pki_types::CertificateDer<'_>],
+            _: &tokio_rustls::rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: tokio_rustls::rustls::pki_types::UnixTime,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::ServerCertVerified,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    /// The longest request and the longest answer cross the whole tunnel,
+    /// and the tunnel is said closed after its last byte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn e2e_a_request_and_an_answer_of_one_mebibyte_cross_the_tunnel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const MIB: usize = crate::upstream_http::MAX_UPSTREAM_BODY_BYTES;
+        install_test_identity();
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        let router = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|body: axum::body::Bytes| async move {
+                    assert_eq!(body.len(), MIB);
+                    body
+                }),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(MIB));
+        tokio::spawn(data_ipc_loop(leaf, router, small_config(), rx));
+        let peer = Arc::new(peer);
+        peer.send(&open(5, "198.51.100.13")).expect("open");
+        let (client, web) = tokio::io::duplex(1 << 16);
+        let relay = tokio::spawn(relay_as_web(peer, 5, web));
+        let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyIdentity))
+        .with_no_client_auth();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("vauban-proxy-mcp.internal".try_into().unwrap(), client)
+            .await
+            .expect("handshake");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: {MIB}\r\n\r\n"
+        );
+        tls.write_all(head.as_bytes()).await.unwrap();
+        tls.write_all(&vec![b'q'; MIB]).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), tls.read_to_end(&mut got))
+            .await
+            .expect("answered")
+            .expect("not cut");
+        assert!(
+            got.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&got[..got.len().min(200)])
+        );
+        assert!(got.len() > MIB && got.ends_with(b"qqqq"), "{}", got.len());
+        let (sent, reason) = relay.await.unwrap();
+        assert!(sent > MIB);
+        assert_eq!(reason, crate::tunnel::TUNNEL_CLOSED_DONE);
+    }
+
+    /// An answer over what a relay carries is refused as such.
+    #[tokio::test]
+    async fn limit_an_answer_too_long_for_the_relay_is_an_abort() {
+        let (raw, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+        let router = |bytes: usize| {
+            axum::Router::new().route(
+                "/mcp",
+                axum::routing::post(move || async move { vec![b'a'; bytes] }),
+            )
+        };
+        let relay = |relay_id| AssembledRelay {
+            relay_id,
+            client_ip: "203.0.113.4".into(),
+            authorization: "Bearer vbw_x".into(),
+            content_type: "application/json".into(),
+            accept: "application/json".into(),
+            mcp_session_id: None,
+            mcp_protocol_version: None,
+            body: b"{}".to_vec(),
+        };
+        let wait = Duration::from_secs(5);
+        serve_one(
+            router(MAX_ANSWER_BYTES + 1),
+            relay(1),
+            PipeTx(raw.clone()),
+            wait,
+        )
+        .await;
+        let (msg, _) = rx.try_recv().unwrap();
+        assert!(
+            matches!(&msg, Message::McpRelayAbort { relay_id: 1, reason } if reason == "oversize"),
+            "{msg:?}"
+        );
+        serve_one(router(MAX_ANSWER_BYTES), relay(2), PipeTx(raw), wait).await;
+        let mut bytes = 0;
+        while let Ok((msg, _)) = rx.try_recv() {
+            match msg {
+                Message::McpRelayResponse { status, .. } => assert_eq!(status, 200),
+                Message::McpRelayBody { data, .. } => bytes += data.len(),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(bytes, MAX_ANSWER_BYTES);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

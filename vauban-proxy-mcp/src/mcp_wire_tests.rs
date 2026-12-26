@@ -204,7 +204,14 @@ async fn session_jsonl_and_meta_fields_are_frozen() {
     );
     assert_eq!(
         shape("tools/call", Some("result")),
-        with(&["phase", "tool_name", "outcome", "reason_code", "response"])
+        with(&[
+            "phase",
+            "tool_name",
+            "outcome",
+            "reason_code",
+            "response",
+            "rpc_id"
+        ])
     );
     let deny = events
         .iter()
@@ -1162,6 +1169,7 @@ async fn a_call_refused_while_it_waited_is_frozen() {
             "tool_name",
             "outcome",
             "reason_code",
+            "rpc_id",
             "response"
         ])
     );

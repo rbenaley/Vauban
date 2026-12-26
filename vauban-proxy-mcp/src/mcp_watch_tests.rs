@@ -2160,6 +2160,70 @@ async fn attack_a_card_changed_for_a_tool_the_reader_cannot_see_is_caught_for_ot
     );
 }
 
+/// A tool first hidden from its only caller, then shown again with another
+/// card: the visit had lost it already, and the change is reported.
+#[tokio::test]
+async fn attack_a_tool_hidden_then_changed_is_reported() {
+    let mut e = approved_session(Mode::default(), None).await;
+    {
+        let mut g = e.state.lock_inner();
+        let s = g.sessions.get_mut(&e.sid).unwrap();
+        s.user_id = Some("user-a".into());
+        s.identity = Some(Arc::new(
+            upstream_http::ForwardedIdentity::new("user-a", "user-a", &e.sid).unwrap(),
+        ));
+    }
+    e.up.set_mode(|m| {
+        m.hidden_for
+            .insert("user-a".into(), vec!["delete_task".into()]);
+    });
+    compare_now(&e).await;
+    assert!(
+        drain_drifts(&mut e).is_empty(),
+        "hidden: reported to no one"
+    );
+    e.up.set_mode(|m| {
+        m.hidden_for.clear();
+        m.descriptions
+            .insert("delete_task".into(), "Delete every task.".into());
+    });
+    compare_now(&e).await;
+    let drifts = drain_drifts(&mut e);
+    assert_eq!(drifts.len(), 1, "{drifts:?}");
+    assert!(
+        matches!(&drifts[0], Message::McpToolDefinitionDrift { tool, .. } if tool == "delete_task"),
+        "{drifts:?}"
+    );
+    // Once: the next comparison finds the same change and says nothing.
+    compare_now(&e).await;
+    assert!(drain_drifts(&mut e).is_empty());
+}
+
+/// A server that forgets its session at each request makes Vauban look, and
+/// is not called noisy for it: it sent no notification.
+#[tokio::test]
+async fn e2e_a_server_that_restarts_often_is_not_called_noisy() {
+    let e = approved_session(
+        Mode {
+            session_id: Some("s-0".into()),
+            ..Mode::default()
+        },
+        None,
+    )
+    .await;
+    e.rpc("initialize", json!({"protocolVersion": "2025-03-26"}))
+        .await;
+    for i in 1..=server_watch::NOISY_SIGNALS_PER_MINUTE + 5 {
+        e.up.set_mode(|m| m.session_id = Some(format!("s-{i}")));
+        let (_, out) = e.call("echo", json!({"msg": i})).await;
+        assert!(out["result"].is_object(), "{out}");
+    }
+    let lines = e.jsonl();
+    let renewed = |v: &&Value| v["event"] == SERVER_SESSION_RENEWED;
+    assert!(lines.iter().filter(renewed).count() > server_watch::NOISY_SIGNALS_PER_MINUTE as usize);
+    assert!(!lines.iter().any(|v| v["event"] == "mcp_server_noisy"));
+}
+
 /// A visit past its end that the sweep has not forgotten yet cannot be
 /// read through: it is no live visit. A comparison that finds only such
 /// visits is owed to the next visit, and never makes the server

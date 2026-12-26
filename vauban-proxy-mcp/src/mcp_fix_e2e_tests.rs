@@ -1249,7 +1249,7 @@ fn every_visit_request_carries_the_signed_identity() {
     let fd = body(main, "async fn post_json_on_brokered_fd(");
     assert!(fd.contains("let identity = sess.identity.as_deref();"));
     assert_eq!(
-        fd.matches(".post_guarded(bearer, identity, body, turn, timeout, live)")
+        fd.matches(".post_guarded(bearer, identity, body, turn, left(), live)")
             .count(),
         1
     );

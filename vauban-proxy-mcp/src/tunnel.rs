@@ -6,6 +6,7 @@
 
 use crate::data_pipe::McpIngress;
 use base64::Engine;
+use shared::byte_queue;
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,8 +22,10 @@ use tokio_rustls::rustls::server::ServerConfig;
 use tokio_rustls::rustls::version::TLS13;
 use tower::ServiceExt;
 
-/// Queue depth of client bytes per tunnel. A full queue closes the tunnel.
-pub const TUNNEL_INBOUND_QUEUE: usize = 32;
+/// Client bytes one tunnel may hold before the leaf reads them. A tunnel
+/// past it is closed. A request of the largest size, in its TLS records and
+/// whatever frames they come in, always fits.
+pub const TUNNEL_INBOUND_BYTES: usize = 2 * crate::upstream_http::MAX_UPSTREAM_BODY_BYTES;
 
 pub const TUNNEL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -54,8 +57,17 @@ pub const TUNNEL_CLOSED_UNAUTHORIZED: &str = "unauthorized";
 pub const TUNNEL_CLOSED_DONE: &str = "done";
 /// Why a tunnel closed: no request for its idle time.
 pub const TUNNEL_CLOSED_IDLE: &str = "idle";
+/// Why a tunnel closed: the headers of a request it began never came whole.
+pub const TUNNEL_CLOSED_HEADERS: &str = "header_timeout";
 /// Why a tunnel closed: it reached its longest life.
 pub const TUNNEL_CLOSED_MAX_LIFE: &str = "max_life";
+
+/// Longest a tunnel that ends waits for the answer it is writing. A tunnel at
+/// the end of its life also waits for the request in flight, which has its
+/// own time limit.
+pub const TUNNEL_LAST_ANSWER: Duration = Duration::from_secs(10);
+/// The same at the end of its life: a call may last a minute.
+pub const TUNNEL_LAST_CALL: Duration = Duration::from_secs(90);
 
 /// Longest life of one tunnel: the longest a visit may last.
 pub const DEFAULT_TUNNEL_MAX_LIFE: Duration = Duration::from_secs(28_800);
@@ -114,12 +126,16 @@ pub struct Activity(Arc<ActivityInner>);
 struct ActivityInner {
     state: StdMutex<ActivityState>,
     refused: tokio::sync::Notify,
+    /// A request begins.
+    begins: tokio::sync::Notify,
 }
 
 struct ActivityState {
     last: Instant,
     in_flight: usize,
     unauthorized: u32,
+    /// When the first byte of a request whose headers are not whole came.
+    begun: Option<Instant>,
 }
 
 impl Activity {
@@ -129,8 +145,10 @@ impl Activity {
                 last: Instant::now(),
                 in_flight: 0,
                 unauthorized: 0,
+                begun: None,
             }),
             refused: tokio::sync::Notify::new(),
+            begins: tokio::sync::Notify::new(),
         }))
     }
 
@@ -147,8 +165,35 @@ impl Activity {
         self.state().last
     }
 
+    /// Bytes came while no request was in flight: one begins.
+    fn bytes(&self) {
+        let mut state = self.state();
+        if state.in_flight == 0 && state.begun.is_none() {
+            state.begun = Some(Instant::now());
+            drop(state);
+            self.0.begins.notify_one();
+        }
+    }
+
+    /// The headers of a request came whole.
     fn started(&self) {
-        self.state().in_flight += 1;
+        let mut state = self.state();
+        state.in_flight += 1;
+        state.begun = None;
+    }
+
+    /// Resolves once a request began `within` ago and its headers are still
+    /// not whole. A tunnel on which nothing began waits for ever: silence
+    /// is what [`Self::idle_for`] counts.
+    async fn headers_stalled(&self, within: Duration) {
+        loop {
+            let begun = self.state().begun;
+            match begun {
+                None => self.0.begins.notified().await,
+                Some(at) if Instant::now() >= at + within => return,
+                Some(at) => tokio::time::sleep_until(at + within).await,
+            }
+        }
     }
 
     fn finished(&self, status: u16, verified: bool) {
@@ -204,7 +249,7 @@ type PendingSend = Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
 
 /// Bytes the web process forwards for one tunnel, in both directions.
 pub struct PipeStream {
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: byte_queue::Receiver,
     tx: mpsc::Sender<Vec<u8>>,
     /// A chunk accepted while the queue was full, still being queued:
     /// the next write waits for it.
@@ -215,8 +260,8 @@ pub struct PipeStream {
 }
 
 impl PipeStream {
-    pub fn pair() -> (Self, TunnelEnds) {
-        let (in_tx, in_rx) = mpsc::channel(TUNNEL_INBOUND_QUEUE);
+    pub fn pair(inbound_bytes: usize) -> (Self, TunnelEnds) {
+        let (in_tx, in_rx) = byte_queue::channel(inbound_bytes);
         let (out_tx, out_rx) = mpsc::channel(TUNNEL_OUTBOUND_QUEUE);
         (
             Self {
@@ -241,7 +286,7 @@ impl PipeStream {
 
 /// The data-pipe side of a [`PipeStream`].
 pub struct TunnelEnds {
-    pub inbound: mpsc::Sender<Vec<u8>>,
+    pub inbound: byte_queue::Sender,
     pub outbound: mpsc::Receiver<Vec<u8>>,
 }
 
@@ -329,8 +374,59 @@ impl AsyncWrite for PipeStream {
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
+/// A chunk accepted while the queue was full is still delivered when the
+/// tunnel ends before there was room: it holds the end of an answer.
+impl Drop for PipeStream {
+    fn drop(&mut self) {
+        if let Some(sending) = self.sending.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(sending);
+        }
+    }
+}
+
+/// The bytes of a tunnel once decrypted: tells its [`Activity`] when a
+/// request begins.
+struct Watched<S> {
+    inner: S,
+    activity: Activity,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let read = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.activity.bytes();
+        }
+        read
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -391,23 +487,34 @@ pub async fn serve_tunnel(
         Err(_) => return "handshake_timeout",
     };
     activity.touch();
-    let io = hyper_util::rt::TokioIo::new(tls);
+    let io = hyper_util::rt::TokioIo::new(Watched {
+        inner: tls,
+        activity: activity.clone(),
+    });
     let service = TunnelService {
         router,
         ingress,
         activity: activity.clone(),
         body_read: timeouts.body_read,
     };
+    // hyper's own header timer also runs on a connection where no request
+    // began: it would close a silent tunnel long before its idle time.
     let connection = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(timeouts.header_read)
+        .header_read_timeout(None)
         .serve_connection(io, service);
-    tokio::select! {
-        _ = connection => TUNNEL_CLOSED_DONE,
-        () = activity.idle_for(timeouts.idle) => TUNNEL_CLOSED_IDLE,
-        () = activity.refused_too_often() => TUNNEL_CLOSED_UNAUTHORIZED,
-        () = tokio::time::sleep(timeouts.max_life) => TUNNEL_CLOSED_MAX_LIFE,
-    }
+    tokio::pin!(connection);
+    let (why, last) = tokio::select! {
+        _ = &mut connection => return TUNNEL_CLOSED_DONE,
+        () = activity.headers_stalled(timeouts.header_read) => return TUNNEL_CLOSED_HEADERS,
+        () = activity.idle_for(timeouts.idle) => (TUNNEL_CLOSED_IDLE, TUNNEL_LAST_ANSWER),
+        () = activity.refused_too_often() => (TUNNEL_CLOSED_UNAUTHORIZED, TUNNEL_LAST_ANSWER),
+        () = tokio::time::sleep(timeouts.max_life) => (TUNNEL_CLOSED_MAX_LIFE, TUNNEL_LAST_CALL),
+    };
+    // No other request is read, and the answer under way is written whole.
+    connection.as_mut().graceful_shutdown();
+    let _ = tokio::time::timeout(last, connection).await;
+    why
 }
 
 struct TunnelService {
@@ -516,13 +623,13 @@ mod tests {
 
     #[test]
     fn pipe_stream_round_trips_bytes() {
-        let (stream, ends) = PipeStream::pair();
+        let (stream, ends) = PipeStream::pair(TUNNEL_INBOUND_BYTES);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("rt");
         rt.block_on(async move {
-            ends.inbound.send(b"abc".to_vec()).await.expect("send");
+            ends.inbound.try_send(b"abc".to_vec()).expect("send");
             drop(ends.inbound);
             let mut got = Vec::new();
             let mut stream = stream;
@@ -541,14 +648,14 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             joins.push(std::thread::spawn(move || {
                 barrier.wait();
-                let (stream, ends) = PipeStream::pair();
+                let (stream, ends) = PipeStream::pair(TUNNEL_INBOUND_BYTES);
                 let payload = vec![i as u8; 64];
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("rt");
                 rt.block_on(async move {
-                    ends.inbound.send(payload.clone()).await.expect("send");
+                    ends.inbound.try_send(payload.clone()).expect("send");
                     drop(ends.inbound);
                     let mut got = Vec::new();
                     let mut stream = stream;
@@ -608,7 +715,7 @@ mod tests {
     ) {
         let (der, key_pem, pin) = test_identity();
         let server = server_config(der, &key_pem).expect("server");
-        let (stream, mut ends) = PipeStream::pair();
+        let (stream, mut ends) = PipeStream::pair(TUNNEL_INBOUND_BYTES);
         let (client_io, mut relay_io) = duplex(1 << 16);
         // Relay: client bytes into the pipe, pipe bytes back to the client.
         tokio::spawn(async move {
@@ -618,7 +725,7 @@ mod tests {
                 tokio::select! {
                     n = relay_io.read(&mut buf) => match n {
                         Ok(0) | Err(_) => return,
-                        Ok(n) => { if ends.inbound.send(buf[..n].to_vec()).await.is_err() { return; } }
+                        Ok(n) => { if ends.inbound.try_send(buf[..n].to_vec()).is_err() { return; } }
                     },
                     out = ends.outbound.recv() => match out {
                         Some(bytes) => { if relay_io.write_all(&bytes).await.is_err() { return; } }
@@ -673,7 +780,7 @@ mod tests {
             .await
             .expect("the tunnel ends")
             .unwrap();
-        assert!(matches!(reason, "done" | "idle"), "{reason}");
+        assert_eq!(reason, TUNNEL_CLOSED_HEADERS);
     }
 
     /// Requests keep a tunnel alive; silence ends it after the idle time,
@@ -937,7 +1044,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_outbound_queue_makes_the_writer_wait() {
         use tokio::io::AsyncWriteExt;
-        let (mut stream, mut ends) = PipeStream::pair();
+        let (mut stream, mut ends) = PipeStream::pair(TUNNEL_INBOUND_BYTES);
         for _ in 0..TUNNEL_OUTBOUND_QUEUE {
             stream.write_all(b"x").await.unwrap();
         }
@@ -968,7 +1075,7 @@ mod tests {
     async fn a_pipe_closed_with_a_chunk_waiting_fails_cleanly() {
         use std::future::poll_fn;
         use tokio::io::AsyncWriteExt;
-        let (mut stream, ends) = PipeStream::pair();
+        let (mut stream, ends) = PipeStream::pair(TUNNEL_INBOUND_BYTES);
         for _ in 0..TUNNEL_OUTBOUND_QUEUE {
             stream.write_all(b"x").await.unwrap();
         }
@@ -982,12 +1089,88 @@ mod tests {
         drop(ends);
         assert!(stream.write_all(b"z").await.is_err(), "write after close");
 
-        let (mut stream, ends) = PipeStream::pair();
+        let (mut stream, ends) = PipeStream::pair(TUNNEL_INBOUND_BYTES);
         for _ in 0..TUNNEL_OUTBOUND_QUEUE {
             stream.write_all(b"x").await.unwrap();
         }
         stream.write_all(b"y").await.unwrap();
         drop(ends);
         assert!(stream.flush().await.is_err(), "flush after close");
+    }
+
+    /// A tunnel where nothing is asked stays open its idle time, before its
+    /// first request and between two: the header limit counts from the first
+    /// byte of a request.
+    #[tokio::test]
+    async fn e2e_a_silent_tunnel_stays_open_until_its_idle_time() {
+        let (mut tls, task) = tunnel_with(short(1_000, 150, 60_000)).await;
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(ask(&mut tls).await.contains("200"));
+        }
+        let asked = Instant::now();
+        let reason = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the tunnel ends")
+            .unwrap();
+        assert_eq!(reason, TUNNEL_CLOSED_IDLE);
+        assert!(asked.elapsed() >= Duration::from_millis(900));
+    }
+
+    fn slow_router(wait: Duration, bytes: usize) -> axum::Router {
+        axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(
+                move |axum::Extension(verified): axum::Extension<TicketVerified>| async move {
+                    verified.mark();
+                    tokio::time::sleep(wait).await;
+                    vec![b'a'; bytes]
+                },
+            ),
+        )
+    }
+
+    /// The end of a tunnel (here its longest life) does not cut the answer
+    /// under way, however long it is.
+    #[tokio::test]
+    async fn e2e_the_end_of_a_tunnel_does_not_cut_the_last_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let router = slow_router(Duration::from_millis(400), 1 << 20);
+        let (mut tls, task) = tunnel_serving(short(60_000, 1_000, 150), router).await;
+        tls.write_all(REQ).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut got))
+            .await
+            .expect("the tunnel ends after the answer")
+            .expect("ended by TLS, not cut");
+        let at = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(got.len() - at, 1 << 20);
+        assert_eq!(task.await.unwrap(), TUNNEL_CLOSED_MAX_LIFE);
+    }
+
+    /// At its end a tunnel reads no other request: one after another would
+    /// make it live for ever.
+    #[tokio::test]
+    async fn attack_requests_in_a_row_do_not_outlive_the_tunnel() {
+        use tokio::io::AsyncWriteExt;
+        let router = slow_router(Duration::from_millis(100), 1);
+        let (mut tls, task) = tunnel_serving(short(60_000, 1_000, 150), router).await;
+        tls.write_all(&REQ.repeat(50)).await.unwrap();
+        let begun = Instant::now();
+        let reason = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("bounded")
+            .unwrap();
+        assert_eq!(reason, TUNNEL_CLOSED_MAX_LIFE);
+        assert!(begun.elapsed() < Duration::from_secs(1));
+    }
+
+    /// The longest request fits the queue whatever records it comes in.
+    #[test]
+    fn limit_the_inbound_queue_holds_a_whole_request() {
+        let (_stream, ends) = PipeStream::pair(TUNNEL_INBOUND_BYTES);
+        for _ in 0..1024 {
+            ends.inbound.try_send(vec![0; 1024]).expect("1 MiB fits");
+        }
     }
 }

@@ -5,6 +5,7 @@
 //! `MCP_PIPE_CHUNK_BYTES`.
 
 use crate::error::{AppError, AppResult};
+use shared::byte_queue;
 use shared::correlated_ipc::CorrelatedIpcCore;
 use shared::ipc::{IpcChannel, IpcError};
 use shared::messages::{MCP_PIPE_CHUNK_BYTES, Message, SensitiveString};
@@ -68,15 +69,15 @@ struct Inflight {
     waiter: Option<oneshot::Sender<AppResult<RelayedHttp>>>,
 }
 
-/// Chunks of leaf bytes queued for one tunnel's socket (each at most
-/// `MCP_PIPE_CHUNK_BYTES`). A full queue closes the tunnel: a client that
-/// stops reading cannot make web hold more than this per tunnel.
-pub const TUNNEL_WEB_QUEUE: usize = 16;
+/// Leaf bytes queued for one tunnel's socket. A full queue closes the
+/// tunnel: a client that stops reading cannot make web hold more than this
+/// per tunnel. The longest answer fits whatever frames it comes in.
+pub const TUNNEL_WEB_BYTES: usize = 16 * MCP_PIPE_CHUNK_BYTES;
 
 struct TunnelSlot {
     /// `None` once the tunnel was closed by the leaf or by back-pressure;
     /// the slot still counts against the caps until its socket task ends.
-    tx: Option<mpsc::Sender<Vec<u8>>>,
+    tx: Option<byte_queue::Sender>,
     /// The per-address cap bucket (`shared::ip_bucket`).
     client_ip: String,
 }
@@ -307,8 +308,8 @@ impl ProxyMcpDataClient {
         tunnel_id: u64,
         client_ip: String,
         limits: TunnelLimits,
-    ) -> Result<mpsc::Receiver<Vec<u8>>, TunnelRefused> {
-        let (tx, rx) = mpsc::channel(TUNNEL_WEB_QUEUE);
+    ) -> Result<byte_queue::Receiver, TunnelRefused> {
+        let (tx, rx) = byte_queue::channel(TUNNEL_WEB_BYTES);
         {
             let mut map = self.tunnels.lock().unwrap_or_else(|p| p.into_inner());
             if map.len() >= limits.max_total {
@@ -420,7 +421,7 @@ impl ProxyMcpDataClient {
                     let mut map = self.tunnels.lock().unwrap_or_else(|p| p.into_inner());
                     match map.get_mut(tunnel_id) {
                         Some(slot) => match slot.tx.as_ref().map(|tx| tx.try_send(data)) {
-                            Some(Err(mpsc::error::TrySendError::Full(_))) => {
+                            Some(Err(byte_queue::SendRefused::Full)) => {
                                 // The client stopped reading: close, keep the
                                 // slot counted until its socket task ends.
                                 slot.tx = None;
@@ -606,10 +607,12 @@ mod tests {
             .open_tunnel(5, "198.51.100.3".into(), TunnelLimits::default())
             .unwrap();
         while peer.try_recv().is_ok() {}
-        for _ in 0..=TUNNEL_WEB_QUEUE {
+        let frame = 64 * 1024;
+        let fits = TUNNEL_WEB_BYTES / (frame + byte_queue::FRAME_COST);
+        for _ in 0..=fits {
             data.on_message(Message::McpTunnelData {
                 tunnel_id: 5,
-                data: vec![0u8; 8],
+                data: vec![0u8; frame],
             });
         }
         let mut told = false;
@@ -630,7 +633,7 @@ mod tests {
         while rx.recv().await.is_some() {
             queued += 1;
         }
-        assert_eq!(queued, TUNNEL_WEB_QUEUE, "no more than the queue is held");
+        assert_eq!(queued, fits, "no more than the queue is held");
         assert_eq!(data.tunnel_count(), 1);
         data.on_message(Message::McpTunnelData {
             tunnel_id: 5,
@@ -700,10 +703,11 @@ mod tests {
         for id in 0..200u64 {
             let data = Arc::clone(&data);
             joins.push(tokio::spawn(async move {
-                for _ in 0..(TUNNEL_WEB_QUEUE * 4) {
+                // Small frames cost their place too.
+                for _ in 0..(TUNNEL_WEB_BYTES / byte_queue::FRAME_COST / 8) {
                     data.on_message(Message::McpTunnelData {
                         tunnel_id: id,
-                        data: vec![0u8; 64],
+                        data: vec![0u8; 1024],
                     });
                 }
             }));
@@ -713,10 +717,10 @@ mod tests {
         }
         for mut rx in streams {
             let mut held = 0;
-            while rx.recv().await.is_some() {
-                held += 1;
+            while let Some(frame) = rx.recv().await {
+                held += frame.len() + byte_queue::FRAME_COST;
             }
-            assert!(held <= TUNNEL_WEB_QUEUE, "{held}");
+            assert!(held <= TUNNEL_WEB_BYTES, "{held}");
         }
         assert_eq!(data.tunnel_count(), 200, "counted until the tasks end");
         for id in 0..200u64 {
@@ -757,7 +761,7 @@ mod tests {
     fn tunnel_map_reinsert_does_not_leak_the_old_ip() {
         let mut map = TunnelMap::default();
         let slot = |ip: &str| TunnelSlot {
-            tx: Some(mpsc::channel(1).0),
+            tx: Some(byte_queue::channel(1).0),
             client_ip: ip.into(),
         };
         map.insert(1, slot("a"));

@@ -90,7 +90,7 @@ pub struct SealedStep {
     may_have_sent: bool,
     /// The tool of a call whose intent is recorded and whose result is not
     /// yet: a dropped request writes it as `unknown`.
-    owed: Option<(String, Option<String>)>,
+    owed: Option<(String, Option<String>, serde_json::Value)>,
     user_id: Option<String>,
 }
 
@@ -111,8 +111,8 @@ impl SealedStep {
     }
 
     /// The call's intent is on record: its result is owed.
-    pub fn owe_result(&mut self, tool: &str) {
-        self.owed = Some((tool.to_string(), self.user_id.clone()));
+    pub fn owe_result(&mut self, tool: &str, rpc_id: &serde_json::Value) {
+        self.owed = Some((tool.to_string(), self.user_id.clone(), rpc_id.clone()));
     }
 
     /// The caller writes the result now.
@@ -158,7 +158,7 @@ impl Drop for SealedStep {
         let state = self.state.clone();
         let sid = self.session_id.clone();
         rt.spawn(async move {
-            if let Some((tool, user)) = owed
+            if let Some((tool, user, rpc_id)) = owed
                 && let Err(e) = state
                     .audit
                     .record_tool_call_result(
@@ -168,6 +168,7 @@ impl Drop for SealedStep {
                         crate::audit::ToolCallOutcome::Unknown,
                         REQUEST_DROPPED,
                         None,
+                        &rpc_id,
                     )
                     .await
             {

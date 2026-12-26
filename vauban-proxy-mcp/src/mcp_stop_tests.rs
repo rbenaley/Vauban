@@ -395,6 +395,45 @@ async fn attack_early_lines_are_bounded_and_go_with_a_failed_open() {
     std::fs::remove_dir_all(rig.dir).unwrap();
 }
 
+/// The recording that comes after more early lines than are kept says it
+/// misses some.
+#[tokio::test]
+async fn limit_a_recording_that_missed_early_lines_is_incomplete() {
+    let mut rig = Rig::new("missed");
+    rig.know("s-missed");
+    let audit = rig.state.audit.clone();
+    let line = || audit.record_method("s-missed", "mcp_server_signal", json!({}));
+    for _ in 0..mcp_recording::MAX_EARLY_LINES {
+        line().unwrap();
+    }
+    line().unwrap_err();
+    line().unwrap_err();
+    let opener = {
+        let audit = audit.clone();
+        tokio::spawn(async move {
+            audit
+                .record_session_opened("s-missed", None, json!({}), OPENED)
+                .await
+        })
+    };
+    for _ in 0..2 {
+        let req = rig.lease_rx.recv().await.unwrap();
+        let file = lease(&rig.dir, &req.relative_path);
+        req.reply.send(Ok(file)).unwrap();
+    }
+    opener.await.unwrap().unwrap();
+    audit.finalize_recording("s-missed", None, "user_terminated", false);
+    let req = rig.lease_rx.recv().await.unwrap();
+    let file = lease(&rig.dir, &req.relative_path);
+    req.reply.send(Ok(file)).unwrap();
+    audit.sealed().await;
+    let end = lines(&rig.dir, "s-missed").pop().unwrap();
+    assert_eq!(end["event"], "session_end");
+    assert_eq!(end["partial"], true, "{end}");
+    assert_eq!(end["refused_events"], 2, "{end}");
+    std::fs::remove_dir_all(rig.dir).unwrap();
+}
+
 /// An opening racing the comparisons of its neighbours: none of their
 /// lines is lost, none is before `session_open`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
