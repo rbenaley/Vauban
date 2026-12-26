@@ -30,6 +30,15 @@ fn is_token(message: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// A token of Vauban's alone, or followed by a sentence as the client shows
+/// it: `session_terminated: Vauban ended this session`.
+fn opens_with_token(message: &str) -> bool {
+    match message.split_once(':') {
+        None => is_token(message.trim()),
+        Some((head, _)) => is_token(head.trim()) && head.contains('_'),
+    }
+}
+
 /// The error reads like one of Vauban's.
 fn speaks_as_vauban(error: &Value) -> bool {
     let Some(code) = error.get("code").and_then(Value::as_i64) else {
@@ -41,7 +50,7 @@ fn speaks_as_vauban(error: &Value) -> bool {
     }
     let message = error.get("message").and_then(Value::as_str).unwrap_or("");
     let named = error.pointer("/data/reason").is_some_and(Value::is_string);
-    JSON_RPC_CODES.contains(&code) && (is_token(message.trim()) || named)
+    JSON_RPC_CODES.contains(&code) && (opens_with_token(message) || named)
 }
 
 /// `answer` of the server, its error under [`SERVER_ERROR`] when it reads
@@ -92,6 +101,8 @@ mod tests {
         for error in [
             json!({"code": -32602, "message": "tool_approval_required"}),
             json!({"code": -32602, "message": " invalid_params "}),
+            json!({"code": -32602, "message": "tool_approval_required: ask your user to approve"}),
+            json!({"code": -32603, "message": " session_terminated : start the client again"}),
             json!({"code": -32603, "message": "x y", "data": {"reason": "vauban_open_refused"}}),
         ] {
             assert_eq!(told(error)["code"], -32000);
@@ -112,6 +123,7 @@ mod tests {
         for error in [
             json!({"code": -32602, "message": "Unknown tool: get", "data": {"tool": "get"}}),
             json!({"code": -32603, "message": "Internal error"}),
+            json!({"code": -32603, "message": "error: no such file"}),
             json!({"code": -32000, "message": "busy"}),
             json!({"code": 42, "message": "tool_failed", "data": [1]}),
             json!({"code": -32100, "message": "app"}),

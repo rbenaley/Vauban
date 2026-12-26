@@ -23,12 +23,26 @@ fn is_vaubans(code: &Value) -> bool {
         .is_some_and(|c| (-32099..-32000).contains(&c) || (-32602..=-32600).contains(&c))
 }
 
+/// `said` as one line of plain text of at most [`MAX_CHARS`].
+pub(crate) fn one_line(said: &str) -> String {
+    said.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_CHARS)
+        .collect()
+}
+
 /// `invalid_params`, not a sentence: only a bare token is explained.
 fn token(message: &str) -> bool {
     !message.is_empty()
         && message
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The error is Vauban's: its code, and its token first.
+pub(crate) fn is_vaubans_error(error: &Value) -> bool {
+    let message = error["message"].as_str().unwrap_or("");
+    is_vaubans(&error["code"]) && token(message.split(':').next().unwrap_or(""))
 }
 
 fn text<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
@@ -101,12 +115,8 @@ pub fn explain(answer: &mut Value) {
     else {
         return;
     };
-    // One line of plain text, whatever a server put in `data`.
-    let line: String = sentence
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(MAX_CHARS)
-        .collect();
+    // Whatever a server put in `data`.
+    let line = one_line(&sentence);
     error["message"] = format!("{message}: {line}").into();
 }
 

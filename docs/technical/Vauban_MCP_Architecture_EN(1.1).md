@@ -570,7 +570,9 @@ did not run gets `vauban_unreachable`, and a new visit whose
 adds after a token (`rate_limited: …`) goes only with a code under which
 Vauban alone speaks (`-32001` to `-32099`, `-32600` to `-32602`): an error
 of the MCP server that reads like Vauban's passes under `-32000` (§9) and
-stays as the server wrote it. `--asset` takes a UUID and nothing else.
+stays as the server wrote it. When it is the MCP server that refuses the
+`initialize` of a new visit, the shim says so and gives its sentence as the
+server's, on one line of at most 600 characters. `--asset` takes a UUID and nothing else.
 
 Only the asset can require the tunnel (`transport = "tunnel"` in the
 asset's connection settings); access rules carry no transport field.
@@ -2052,7 +2054,7 @@ leaf-to-audit pipe. Drift notifications and mail do go through web.
 
 | Code | Meaning | Note |
 |------|---------|------|
-| `-32000` | an error of the MCP server that could be read as one of Vauban's: a code of -32001..-32099, no integer code, or a standard JSON-RPC code whose message or `data.reason` is a bare word like Vauban's; `data.server_code` and `data.server_data` hold what the server sent | the server's message is kept; any other error of the server passes with its own code. Vauban never answers `-32000` itself |
+| `-32000` | an error of the MCP server that could be read as one of Vauban's: a code of -32001..-32099, no integer code, or a standard JSON-RPC code whose message is a bare word like Vauban's, or opens with one (`session_terminated: …`), or that has a `data.reason`; `data.server_code` and `data.server_data` hold what the server sent | the server's message is kept; any other error of the server passes with its own code. Vauban never answers `-32000` itself |
 | `-32001` | tool not in the frozen allow-list, or granted without an approved card: `data.status` `disapproved` or `not_approved` | upstream not called; the visit lives |
 | `-32002` | tool pending, tombstoned, quarantined after a live definition drift, or refused while its server cannot be verified (`data.status` `pending`, `tombstone`, `quarantined`, `unverifiable`) | `data.message` in plain text |
 | `-32003` | unknown or expired ticket, or a direct post on a tunnel-only visit (`tunnel_required`) | HTTP 401 |
@@ -2693,7 +2695,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 
 | Component | Artifact |
 |---|---|
-| The shim: a visit it refuses is ended (`attack_a_visit_the_client_refuses_is_ended`), a server borrows no sentence of Vauban's (`attack_a_server_borrows_no_sentence_of_vauban`), an asset that is no identifier is refused (`attack_an_asset_that_is_no_identifier_is_refused`) | `vauban-mcp/tests/visit_e2e_test.rs`, `vauban-mcp/src/explain.rs`, `vauban-mcp/src/cli.rs` |
+| The shim: a visit it refuses is ended (`attack_a_visit_the_client_refuses_is_ended`), a server borrows no sentence of Vauban's (`attack_a_server_borrows_no_sentence_of_vauban`, `attack_a_server_that_refuses_the_new_visit_does_not_speak_as_vauban`), an asset that is no identifier is refused (`attack_an_asset_that_is_no_identifier_is_refused`) | `vauban-mcp/tests/visit_e2e_test.rs`, `vauban-mcp/src/explain.rs`, `vauban-mcp/src/visit.rs`, `vauban-mcp/src/cli.rs` |
 | Audit and recording: no call runs while vauban-audit is stopped (`attack_no_call_runs_while_vauban_audit_is_stopped`); a refusal the JSONL misses reaches the WORM log (`a_refusal_the_jsonl_misses_still_reaches_the_worm`); a refused seal is sent again until written (`e2e_a_seal_the_audit_refuses_is_sent_again_until_written`); a line the disk refuses leaves an incomplete recording (`attack_a_line_the_disk_refuses_leaves_an_incomplete_recording`); hostile comments cost linear work (`attack_hostile_inputs_that_end_cost_linear_work`) | `vauban-proxy-mcp/src/audit.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `vauban-proxy-mcp/src/mcp_recording.rs`, `shared/src/json_redact.rs` |
 | Connections to a server: one with a silent address is reached (`e2e_a_server_with_a_silent_address_is_reached`), a silent one does not hold the supervisor (`e2e_a_silent_mcp_server_does_not_hold_the_loop`), a refused address is not tried (`attack_a_refused_address_is_not_tried`), a former proxy's connection reaches no one (`attack_a_connection_of_a_former_proxy_reaches_no_one`), a proxy that never stops writing does not hold the loop (`attack_a_proxy_that_never_stops_writing_does_not_hold_the_loop`); a late connection serves the next call (`e2e_a_connection_that_came_late_serves_the_next_call`), never one closed or already answered (`attack_a_late_connection_closed_or_already_answered_is_not_used`) | `vauban-supervisor/src/mcp_connect_tests.rs`, `vauban-proxy-mcp/src/upstream_rebroker_tests.rs` |
 | A tool hidden from its caller, then shown changed, is reported once (`attack_a_tool_hidden_then_changed_is_reported`); a server that restarts often is not called noisy (`e2e_a_server_that_restarts_often_is_not_called_noisy`) | `vauban-proxy-mcp/src/mcp_watch_tests.rs` |
