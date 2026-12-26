@@ -1110,6 +1110,49 @@ mod tests {
         }
     }
 
+    /// `1e15` is read in four bytes and written in eighteen: an answer
+    /// under the limit when read must not go out several times over it.
+    #[test]
+    fn attack_an_answer_that_grows_when_written_is_refused() {
+        let id = json!(1);
+        let answer = |n: usize| {
+            let rows = "1e15,".repeat(n);
+            format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"rows":[{rows}0]}}}}"#)
+        };
+        let (small, grows) = (answer(1_000), answer(100_000));
+        assert!(grows.len() < MAX_UPSTREAM_BODY_BYTES);
+        for (body, passes) in [(small, true), (grows, false)] {
+            for (is_sse, body) in [(false, body.clone()), (true, format!("data: {body}\n\n"))] {
+                let out = decode(200, is_sse, body.as_bytes(), Some(&id));
+                match out {
+                    Ok(_) => assert!(passes, "{is_sse}"),
+                    Err(e) => assert_eq!(
+                        (e, passes),
+                        (UpstreamError::Protocol(TOO_LONG.into()), false)
+                    ),
+                }
+            }
+        }
+    }
+
+    /// A request whose time is over is not written: it says it did not run,
+    /// and the connection serves the next one.
+    #[tokio::test]
+    async fn limit_a_request_out_of_time_is_never_written() {
+        let body = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+        let up = upstream(&format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let late = up.post(None, &rpc(1), Duration::ZERO).await.unwrap_err();
+        assert_eq!(late, UpstreamError::Busy(Duration::ZERO));
+        assert!(late.never_sent());
+        // The one-shot server answers its first request, with the id 2.
+        let (_, next) = up.post(None, &rpc(2), DEFAULT_TIMEOUT).await.unwrap();
+        assert_eq!(next["id"], 2);
+    }
+
     #[test]
     fn timeouts_and_authority() {
         let t = Timeouts::default();
