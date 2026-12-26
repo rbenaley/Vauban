@@ -20,6 +20,13 @@ pub(crate) fn is_stopped(service_key: &str, state: &ChildState) -> bool {
     service_key == SERVICE && state.pid <= 0
 }
 
+/// The service has the whole heartbeat wait to answer, even when it writes
+/// other messages first: the MCP proxy asks for a connection or a recording
+/// at any time, and a busy one is not a dead one.
+pub(crate) fn may_ask_before_it_answers(service_key: &str) -> bool {
+    service_key == SERVICE
+}
+
 /// `true` when the watchdog leaves this service as it is. An MCP proxy that
 /// answers no more is restarted with its group within the hourly limit;
 /// past it, it is stopped, and the others go on.

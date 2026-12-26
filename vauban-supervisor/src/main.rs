@@ -2624,8 +2624,9 @@ fn send_heartbeats(
 const PONG_WITHIN: Duration = Duration::from_secs(2);
 
 /// Non-Pong messages read while waiting for the Pong are appended to
-/// `deferred` for [`process_service_messages`]. They do not stand for a
-/// missed heartbeat: a service that asks a lot has until [`PONG_WITHIN`].
+/// `deferred` for [`process_service_messages`]. For the MCP proxy they do not
+/// stand for a missed heartbeat: it has until [`PONG_WITHIN`], whatever it
+/// writes first. The other services are read once, at their first message.
 fn send_heartbeat(
     service_key: &str,
     state: &mut ChildState,
@@ -2645,6 +2646,7 @@ fn send_heartbeat(
         return;
     }
 
+    let whole_wait = mcp_watchdog::may_ask_before_it_answers(service_key);
     let deadline = Instant::now() + PONG_WITHIN;
     let fds = [state.channel.read_fd()];
     // The highest sequence read: pongs may have accumulated in the pipe.
@@ -2681,12 +2683,13 @@ fn send_heartbeat(
                     break;
                 }
             }
-            // A service that never stops writing does not hold the loop.
-            if Instant::now() >= deadline {
+            // A proxy that never stops writing does not hold the loop.
+            if whole_wait && Instant::now() >= deadline {
                 open = false;
                 break;
             }
         }
+        open &= whole_wait;
     }
 
     // Evaluate the best pong we found

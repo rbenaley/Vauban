@@ -3913,6 +3913,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// vauban-audit gone for good: a seal is not sent for ever, and the log
+    /// names the recording that has none.
+    #[tokio::test]
+    async fn a_seal_without_an_audit_channel_is_given_up_and_named() {
+        let (_guard, logs) = crate::test_support::capture_logs();
+        let dir = temp_dir("seal-gone");
+        let (tx, mut rx) = mpsc::channel(8);
+        let audit = McpAudit::with_recording_dir(dir.clone()).with_audit_tx(tx);
+        audit.set_worm_send_timeout(Duration::from_millis(50));
+        audit
+            .record_session_opened("s-gone", Some("u1"), json!({}), 1_767_139_200)
+            .await
+            .unwrap();
+        rx.recv().await.expect("the open");
+        drop(rx);
+        audit.finalize_recording("s-gone", Some("u1"), "terminate", false);
+        audit.sealed().await;
+        // The answer is waited for one minute: the clock jumps over it.
+        tokio::time::pause();
+        tokio::time::sleep(SEAL_RETRY_LAST * 2).await;
+        let text = logs.text();
+        let lost = text
+            .lines()
+            .filter(|l| l.contains("seal lost: vauban-audit is gone"));
+        assert_eq!(lost.count(), 1, "{text}");
+        assert!(text.contains("session_id=s-gone"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn audit_channel_from_env() {
         unsafe {
