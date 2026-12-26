@@ -1,10 +1,10 @@
 //! Audit emission helpers.
 //!
 //! Thin wrappers over [`crate::ipc::AuditClient`] that tolerate a missing
-//! client, which only a test router has: fire-and-forget emissions become
-//! no-ops and critical emissions resolve `Ok(())`. The vauban-web binary
-//! refuses to start without its audit client, so the fail-closed semantics
-//! of `emit_critical` always apply there.
+//! client (dev/test runs without the supervisor): fire-and-forget emissions
+//! become no-ops and critical emissions resolve `Ok(())` so they never wedge
+//! the request path when no audit sink exists. In production the client is
+//! always present and the fail-closed semantics of `emit_critical` apply.
 
 use crate::AppState;
 use crate::ipc::AuditEvent;
