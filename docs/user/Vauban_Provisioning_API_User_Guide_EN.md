@@ -82,7 +82,7 @@ flowchart TB
 
   classDef human fill:#fde68a,stroke:#b45309,color:#1f2937
   classDef api fill:#bfdbfe,stroke:#1d4ed8,color:#1f2937
-  classDef phase fill:#f8fafc,stroke:#94a3b8,color:#1f2937
+  classDef phase fill:transparent,stroke:#94a3b8
   class A1,A2,B2,C3,D1,D2,D3 human
   class B1,B3,C1,C2 api
   class P1,P2,P3,P4 phase
@@ -168,10 +168,10 @@ This is the full exchange, people included:
 
 ```mermaid
 sequenceDiagram
-  box rgb(253,230,138) People
+  box rgba(245,158,11,0.25) People
     actor P as Person
   end
-  box rgb(191,219,254) API
+  box rgba(59,130,246,0.25) API
     participant S as Automation
   end
   participant V as Vauban
