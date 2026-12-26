@@ -11,6 +11,7 @@
 //! **Safety net:** a background loop still runs every
 //! [`RECHECK_INTERVAL_SECS`] for external / missed mutations.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +55,11 @@ pub const RECHECK_INTERVAL_SECS: u64 = 30;
 /// can never review a contestation of it. The background tick runs
 /// without an author.
 pub async fn notify_policy_changed(state: &AppState, decided_by: Option<i32>) {
+    // On the heap: actions of every kind end with this pass.
+    Box::pin(policy_changed(state, decided_by)).await;
+}
+
+async fn policy_changed(state: &AppState, decided_by: Option<i32>) {
     let (cut, filled, updated, terminated) = DECIDED_BY
         .scope(decided_by, async {
             let mut failures = crate::services::policy_recheck::FailureTracker::default();
@@ -388,6 +394,9 @@ pub(crate) async fn cut_visit(
 pub(crate) async fn whole_cut<T: Send + 'static>(
     cut: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, String> {
+    // On the heap: a cut runs inside passes inside an action, and one stack
+    // cannot hold all of them.
+    let cut: Pin<Box<dyn Future<Output = T> + Send>> = Box::pin(cut);
     let author = pass_decided_by();
     let batch = DEFERRED.try_with(std::sync::Arc::clone).ok();
     let cut = crate::services::access_decision::within_same_removal(cut);
@@ -526,6 +535,7 @@ pub(crate) async fn cut_then_decide<F: std::future::Future>(
     state: &AppState,
     cuts: F,
 ) -> F::Output {
+    let cuts = Box::pin(cuts);
     if DEFERRED.try_with(|_| ()).is_ok() {
         return cuts.await;
     }
