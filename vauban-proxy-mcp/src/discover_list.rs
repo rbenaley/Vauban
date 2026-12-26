@@ -292,10 +292,10 @@ mod tests {
             (json!({"result": {"protocolVersion": "2099-01-01"}}), true),
             (json!({"result": {"protocolVersion": 7}}), true),
             (
-                json!({"error": {"code": -32602, "data": {"supported": ["2099-01-01"]}}}),
+                json!({"error": {"code": crate::rpc_codes::INVALID_PARAMS, "data": {"supported": ["2099-01-01"]}}}),
                 true,
             ),
-            (json!({"error": {"code": -32000}}), false),
+            (json!({"error": {"message": "no"}}), false),
         ] {
             assert_eq!(unknown_version(&answer), unknown, "{answer}");
         }
