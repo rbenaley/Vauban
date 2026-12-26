@@ -35,6 +35,8 @@ use uuid::Uuid;
 
 const OPEN_REASON_MIN: usize = 10;
 const OPEN_REASON_MAX: usize = 1000;
+/// Longest note of a decision, in characters.
+pub const RESOLUTION_NOTE_MAX: usize = 1000;
 
 /// A decision is contested once: uphold and overturn are final.
 fn already_contested(status: &str) -> AppError {
@@ -454,6 +456,11 @@ async fn resolve(
     restore_group_ids: &[i32],
 ) -> AppResult<AccessContestation> {
     let restore_group_id = restore_group_ids.first().copied();
+    if note.trim().chars().count() > RESOLUTION_NOTE_MAX {
+        return Err(AppError::Validation(format!(
+            "The note of a decision must be at most {RESOLUTION_NOTE_MAX} characters"
+        )));
+    }
     let (row, authors) = row_and_authors(state, contestation_uuid).await?;
     if let Some(refusal) = sod_refusal(&row, actor_user_id, "resolve", &authors) {
         return Err(refusal);

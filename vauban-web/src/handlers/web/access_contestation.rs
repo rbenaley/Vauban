@@ -408,7 +408,7 @@ pub async fn contestation_open_web(
                 &format!("/sessions/contestations/{}", created.uuid),
             )
         }
-        Err(e) => flash_redirect(flash.error(e.to_string()), &back),
+        Err(e) => flash_redirect(flash.error(failed_step_sentence(&e)), &back),
     }
 }
 
@@ -449,7 +449,7 @@ pub async fn contestation_claim_web(
             crate::handlers::web::broadcast_contestation_badge(&state).await;
             flash_redirect(flash.success("Contestation claimed for review"), &detail)
         }
-        Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
+        Err(e) => flash_redirect(flash.error(failed_step_sentence(&e)), &detail),
     }
 }
 
@@ -491,7 +491,7 @@ pub async fn contestation_take_over_web(
             notify_contestation(&state, "mcp_contestation_claimed", &row).await;
             flash_redirect(flash.success("You now review this contestation"), &detail)
         }
-        Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
+        Err(e) => flash_redirect(flash.error(failed_step_sentence(&e)), &detail),
     }
 }
 
@@ -567,7 +567,7 @@ pub async fn contestation_uphold_web(
                 &detail,
             )
         }
-        Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
+        Err(e) => flash_redirect(flash.error(failed_step_sentence(&e)), &detail),
     }
 }
 
@@ -623,7 +623,7 @@ pub async fn contestation_overturn_web(
             }
             flash_redirect(overturn_flash(flash, &outcome), &detail)
         }
-        Err(e) => flash_redirect(flash.error(e.to_string()), &detail),
+        Err(e) => flash_redirect(flash.error(failed_step_sentence(&e)), &detail),
     }
 }
 
@@ -677,6 +677,26 @@ fn overturn_flash(
         flash.success(OVERTURN_NOTHING_TO_RESTORE)
     } else {
         flash.success(OVERTURN_RESTORED)
+    }
+}
+
+/// Shown when a contestation step failed for a reason the person can do
+/// nothing about; the cause is logged.
+pub const STEP_FAILED: &str =
+    "Nothing was changed: the contestation could not be saved. Try again in a moment.";
+
+/// What the person reads of a refused step: Vauban's own sentence, never
+/// the words of the database or of another process.
+fn failed_step_sentence(e: &AppError) -> String {
+    match e {
+        AppError::Validation(_)
+        | AppError::Authorization(_)
+        | AppError::NotFound(_)
+        | AppError::Conflict(_) => e.to_string(),
+        _ => {
+            tracing::error!(error = %e, "contestation step failed");
+            STEP_FAILED.to_string()
+        }
     }
 }
 

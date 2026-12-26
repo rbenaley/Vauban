@@ -438,6 +438,8 @@ pub async fn session_detail(
 
     let user_uuid_str = s_user_uuid.to_string();
     let _ = user_is_admin;
+    // What follows takes connections of its own.
+    drop(conn);
 
     // SECURITY (anti-IDOR + access-rule recheck): delegate the
     // decision to the single session_access seam. The previous
@@ -3767,6 +3769,9 @@ pub async fn recording_detail(
     };
 
     let (status_label, status_pill_class) = status_pill(&s_status);
+
+    // What follows takes connections of its own.
+    drop(conn);
 
     let duration_human = match (s_connected_at, s_disconnected_at) {
         (Some(start), Some(end)) => {

@@ -580,3 +580,48 @@ async fn attack_who_disables_an_account_never_judges_the_cut_the_check_made() {
         .expect("somebody who did not close the account");
     test_db::cleanup(&mut conn).await;
 }
+
+/// The page of a visit and the page of its recording, opened with one
+/// connection left: they answer. Each held one while its menu asked for
+/// another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn battle_the_page_of_a_visit_needs_one_connection() {
+    let app = TestApp::spawn().await;
+    let t = three_visits(app, "ve_page").await;
+    let mut conn = app.get_conn().await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(t.visits[0].0)))
+        .set((
+            proxy_sessions::status.eq("terminated"),
+            proxy_sessions::is_recorded.eq(true),
+            proxy_sessions::recording_path.eq("mcp/none"),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut state = app.app_state.clone();
+    state.config.database.max_connections = 4;
+    state.db_pool = vauban_web::db::create_pool(&state.config).await.unwrap();
+    let pool = state.db_pool.clone();
+    let mut held = Vec::new();
+    while held.len() + 1 < pool.status().max_size {
+        held.push(pool.get().await.unwrap());
+    }
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let visit = t.visits[0].1;
+    for path in [
+        format!("/sessions/{visit}"),
+        format!("/sessions/recordings/{visit}"),
+    ] {
+        let csrf = app.generate_csrf_token();
+        let page = server
+            .get(&path)
+            .add_header(COOKIE, cookie(&t.admin, &csrf));
+        let answer = tokio::time::timeout(Duration::from_secs(10), async { page.await })
+            .await
+            .unwrap_or_else(|_| panic!("{path} waits for a connection only it could give back"));
+        assert_eq!(answer.status_code().as_u16(), 200, "{path}");
+    }
+    drop(held);
+    test_db::cleanup(&mut conn).await;
+}
