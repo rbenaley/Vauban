@@ -20,7 +20,7 @@ struct Harness {
     server: TestServer,
     router: axum::Router,
     client: Arc<ProxyMcpClient>,
-    peer: IpcChannel,
+    peer: crate::common::FakeMcpProxy,
     session_id: String,
     audit: Option<crate::common::AuditLog>,
 }
@@ -55,14 +55,14 @@ impl Harness {
                 true,
                 5,
             );
-            client.set_runtime(state.clone());
         }
+        client.set_runtime(state.clone());
         let router = build_test_router(state);
         Self {
             server: TestServer::new(router.clone()).unwrap(),
             router,
             client,
-            peer,
+            peer: crate::common::FakeMcpProxy::new(peer),
             session_id: Uuid::new_v4().to_string(),
             audit,
         }
@@ -135,7 +135,7 @@ impl Harness {
     async fn forwarded(&self) -> Vec<(String, String, String)> {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut out = Vec::new();
-        while let Ok(m) = self.peer.try_recv() {
+        for m in self.peer.take_received() {
             if let Message::McpHitlDecision {
                 pending_id,
                 decision,
@@ -206,6 +206,189 @@ async fn mcp_hitl_decide_staff_approve_and_deny_reach_the_proxy() {
     let pid = h.pending(&requester).await;
     h.decide(&pid, "deny", &approver.token, &csrf, &csrf).await;
     assert_eq!(h.forwarded().await, vec![(pid, "deny".into(), uuid)]);
+}
+
+/// The page a supervisor lands on after deciding `pid`.
+async fn decided_page(h: &Harness, who: &TestUser, csrf: &str, pid: &str, what: &str) -> String {
+    let resp = h.decide(pid, what, &who.token, csrf, csrf).await;
+    assert_status(&resp, 303);
+    let flash = extract_flash_cookie(&resp).expect("a decision sets a flash");
+    h.server
+        .get("/sessions/mcp")
+        .add_header(COOKIE, format!("access_token={}; {flash}", who.token))
+        .await
+        .text()
+}
+
+/// The supervisor, the audit and the requester's mail say what the proxy
+/// did: an approval it turned into a denial, did not apply, or gave back.
+#[tokio::test]
+#[serial]
+async fn gwt_the_supervisor_the_audit_and_the_mail_say_what_the_proxy_did() {
+    use shared::mcp_hitl_outcome as said;
+    let app = TestApp::spawn().await;
+    let (approver, requester) = users(app).await;
+    let csrf = app.generate_csrf_token();
+    let cases: [(crate::common::HitlAnswer, &str, bool, i64); 6] = [
+        (
+            |_| Some((said::DENIED, said::MISSION_ACTIVE, false)),
+            "The call was denied, not approved",
+            false,
+            1,
+        ),
+        (
+            |_| Some((said::NOT_APPLIED, said::EXPIRED, false)),
+            "this request had expired",
+            false,
+            0,
+        ),
+        (
+            |_| Some((said::NOT_APPLIED, said::NOT_WAITING, false)),
+            "this call no longer waits for one",
+            false,
+            0,
+        ),
+        (
+            |_| Some((said::NOT_APPLIED, said::VISIT_ENDED, false)),
+            "the session is over",
+            false,
+            0,
+        ),
+        (
+            |_| Some((said::NOT_APPLIED, said::AUDIT_REFUSED, true)),
+            "The call still waits.",
+            true,
+            0,
+        ),
+        (
+            |_| Some((said::NOT_APPLIED, said::MISSION_NOT_INSTALLED, true)),
+            "the mission could not be installed",
+            true,
+            0,
+        ),
+    ];
+    for (answer, sentence, listed, mailed) in cases {
+        let h = Harness::build(app, true, Some(|_, _| true)).await;
+        h.peer.answer_with(answer);
+        let before = mails(app, "mcp.hitl_decided", &requester.user.email).await;
+        let pid = h.pending(&requester).await;
+        let page = decided_page(&h, &approver, &csrf, &pid, "approve").await;
+        assert!(page.contains(sentence), "{sentence}");
+        assert!(!page.contains("HITL approve recorded"), "{sentence}");
+        assert_eq!(
+            page.contains("session is over"),
+            sentence.contains("session is over"),
+            "only the end of the visit is told as one"
+        );
+        assert_eq!(h.client.get_hitl_pending(&pid).is_some(), listed);
+        let lines = eventually(|| {
+            let lines = h.decision_lines();
+            (lines.len() == 2).then_some(lines)
+        })
+        .await;
+        assert_eq!(lines[1]["event"], "mcp_hitl_decision_requested_not_applied");
+        let (_, reason, _) = answer("approve").unwrap();
+        assert_eq!(lines[1]["reason"], reason);
+        assert_eq!(lines[1]["decision"], "approve");
+        let until = before + mailed;
+        for _ in 0..50 {
+            if mails(app, "mcp.hitl_decided", &requester.user.email).await == until && mailed > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(if mailed > 0 { 20 } else { 2 })).await;
+        }
+        assert_eq!(
+            mails(app, "mcp.hitl_decided", &requester.user.email).await,
+            until,
+            "{sentence}"
+        );
+    }
+}
+
+async fn eventually<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..250 {
+        if let Some(t) = ready() {
+            return t;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("never happened");
+}
+
+/// A request that closes in the proxy leaves the list, and one closed while
+/// its decision is audited does not come back when that audit refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_closed_request_never_comes_back_to_the_list() {
+    use shared::mcp_hitl_outcome as said;
+    let app = TestApp::spawn().await;
+    let (approver, requester) = users(app).await;
+    let csrf = app.generate_csrf_token();
+    // The audit takes its time, then refuses.
+    let h = Harness::with_audit(app, |_, _| {
+        std::thread::sleep(Duration::from_millis(400));
+        false
+    })
+    .await;
+    let close = |pid: &str, reason: &str| {
+        h.peer
+            .send(&Message::McpHitlOutcome {
+                request_id: 0,
+                session_id: h.session_id.clone(),
+                pending_id: pid.to_string(),
+                outcome: said::CLOSED.into(),
+                reason: reason.into(),
+                still_pending: false,
+            })
+            .unwrap();
+    };
+    let gone = h.pending(&requester).await;
+    close(&gone, said::EXPIRED);
+    eventually(|| h.client.get_hitl_pending(&gone).is_none().then_some(())).await;
+
+    let pid = h.pending(&requester).await;
+    let deciding = tokio::spawn(raw_decide(
+        h.router.clone(),
+        h.url(&pid, "approve"),
+        approver.token.clone(),
+        csrf.clone(),
+    ));
+    eventually(|| h.client.get_hitl_pending(&pid).is_none().then_some(())).await;
+    close(&pid, said::VISIT_ENDED);
+    deciding.await.unwrap();
+    assert!(h.client.get_hitl_pending(&pid).is_none());
+    assert!(h.forwarded().await.is_empty());
+}
+
+/// The supervisor closes the page while the decision is on its way: it is
+/// sent and followed all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_page_closed_during_a_decision_loses_nothing() {
+    let app = TestApp::spawn().await;
+    let (approver, requester) = users(app).await;
+    let csrf = app.generate_csrf_token();
+    let h = Harness::with_audit(app, |_, _| {
+        std::thread::sleep(Duration::from_millis(300));
+        true
+    })
+    .await;
+    let pid = h.pending(&requester).await;
+    let deciding = tokio::spawn(raw_decide(
+        h.router.clone(),
+        h.url(&pid, "deny"),
+        approver.token.clone(),
+        csrf,
+    ));
+    eventually(|| h.client.get_hitl_pending(&pid).is_none().then_some(())).await;
+    deciding.abort();
+    let sent = eventually(|| {
+        let all = h.peer.take_received();
+        all.into_iter()
+            .find(|m| matches!(m, Message::McpHitlDecision { .. }))
+    })
+    .await;
+    assert!(matches!(sent, Message::McpHitlDecision { pending_id, .. } if pending_id == pid));
 }
 
 /// The proxy is gone when staff decide: the decision fails visibly and the

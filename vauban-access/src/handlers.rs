@@ -651,14 +651,25 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             asset_uuid,
         } => match compute_mcp_effective_tools(&mut conn, &user_uuid, &asset_uuid).await {
             Ok(tools) => AccessResponse::McpEffectiveTools { tools },
-            Err(e) => {
+            Err(ToolsError::Gone(e)) => {
                 warn!(
                     user_uuid = %user_uuid,
                     asset_uuid = %asset_uuid,
                     error = %e,
-                    "ComputeMcpEffectiveTools failed — empty (fail-closed)"
+                    "ComputeMcpEffectiveTools: no such user or asset — no tool"
                 );
                 AccessResponse::McpEffectiveTools { tools: Vec::new() }
+            }
+            // The database did not answer: "no tool" would read as a right
+            // withdrawn. The caller hears that access could not tell.
+            Err(ToolsError::Database(e)) => {
+                tracing::error!(
+                    user_uuid = %user_uuid,
+                    asset_uuid = %asset_uuid,
+                    error = %e,
+                    "ComputeMcpEffectiveTools: the database did not answer"
+                );
+                AccessResponse::Error(format!("MCP tools not read: {e}"))
             }
         },
 
@@ -1000,22 +1011,27 @@ async fn decide_observe(conn: &mut DbConnection, session: ObservedSession<'_>) -
     }
 }
 
-/// SECURITY: mint a cryptographic session token after re-running the
-/// instance-level access check. This is the issuer side of the
-/// session-token gate that the supervisor and the protocol proxies
-/// later verify before opening sockets and upstream sessions.
-///
-/// Fail-closed semantics: every error path collapses to
-/// [`AccessResponse::SessionTokenDenied`]. The variant is intentionally
-/// indistinguishable from a policy-denied reply so a probe cannot
-/// fingerprint whether the issue is policy, DB, or minter.
+/// Why the tools of a user on an MCP server were not computed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ToolsError {
+    /// No such live user or asset: no tool.
+    #[error("{0}")]
+    Gone(String),
+    /// The database did not answer: nothing is known.
+    #[error("{0}")]
+    Database(String),
+}
+
+/// The tools a user may call on an MCP server, by its access rules.
 pub(crate) async fn compute_mcp_effective_tools(
     conn: &mut DbConnection,
     user_uuid: &str,
     asset_uuid: &str,
-) -> Result<Vec<String>, String> {
-    let user_uuid = Uuid::parse_str(user_uuid).map_err(|e| format!("bad user uuid: {e}"))?;
-    let asset_uuid = Uuid::parse_str(asset_uuid).map_err(|e| format!("bad asset uuid: {e}"))?;
+) -> Result<Vec<String>, ToolsError> {
+    let user_uuid =
+        Uuid::parse_str(user_uuid).map_err(|e| ToolsError::Gone(format!("bad user uuid: {e}")))?;
+    let asset_uuid = Uuid::parse_str(asset_uuid)
+        .map_err(|e| ToolsError::Gone(format!("bad asset uuid: {e}")))?;
 
     let user_id: i32 = users::table
         .filter(users::uuid.eq(user_uuid))
@@ -1025,8 +1041,8 @@ pub(crate) async fn compute_mcp_effective_tools(
         .first::<i32>(conn)
         .await
         .optional()
-        .map_err(|e| format!("user lookup: {e}"))?
-        .ok_or_else(|| "user not found".to_string())?;
+        .map_err(|e| ToolsError::Database(format!("user lookup: {e}")))?
+        .ok_or_else(|| ToolsError::Gone("user not found".to_string()))?;
 
     let (asset_id, connection_config): (i32, serde_json::Value) = assets::table
         .filter(assets::uuid.eq(asset_uuid))
@@ -1035,8 +1051,8 @@ pub(crate) async fn compute_mcp_effective_tools(
         .first::<(i32, serde_json::Value)>(conn)
         .await
         .optional()
-        .map_err(|e| format!("asset lookup: {e}"))?
-        .ok_or_else(|| "asset not found".to_string())?;
+        .map_err(|e| ToolsError::Database(format!("asset lookup: {e}")))?
+        .ok_or_else(|| ToolsError::Gone("asset not found".to_string()))?;
 
     let catalog: Option<BTreeSet<String>> = connection_config
         .get("allowed_tools")
@@ -1048,7 +1064,7 @@ pub(crate) async fn compute_mcp_effective_tools(
         .select(user_groups::group_id)
         .load::<i32>(conn)
         .await
-        .map_err(|e| format!("user groups: {e}"))?;
+        .map_err(|e| ToolsError::Database(format!("user groups: {e}")))?;
     if group_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1058,7 +1074,7 @@ pub(crate) async fn compute_mcp_effective_tools(
         .select(asset_asset_groups::asset_group_id)
         .load::<i32>(conn)
         .await
-        .map_err(|e| format!("asset groups: {e}"))?;
+        .map_err(|e| ToolsError::Database(format!("asset groups: {e}")))?;
 
     let virtual_id = crate::virtual_group::virtual_asset_group_id();
     if virtual_id != crate::virtual_group::UNINITIALIZED_VIRTUAL_ID
@@ -1093,7 +1109,7 @@ pub(crate) async fn compute_mcp_effective_tools(
         ))
         .load(conn)
         .await
-        .map_err(|e| format!("access rules: {e}"))?;
+        .map_err(|e| ToolsError::Database(format!("access rules: {e}")))?;
 
     Ok(effective_callable_tools(rows, catalog)
         .into_iter()
@@ -1188,6 +1204,15 @@ pub(crate) async fn caller_manages_assets(
         .unwrap_or(false)
 }
 
+/// SECURITY: mint a cryptographic session token after re-running the
+/// instance-level access check. This is the issuer side of the
+/// session-token gate that the supervisor and the protocol proxies
+/// later verify before opening sockets and upstream sessions.
+///
+/// Fail-closed semantics: every error path collapses to
+/// [`AccessResponse::SessionTokenDenied`]. The variant is intentionally
+/// indistinguishable from a policy-denied reply so a probe cannot
+/// fingerprint whether the issue is policy, DB, or minter.
 pub async fn handle_issue_session_token(
     pool: &DbPool,
     key: &TokenIssuerKey,
@@ -1864,6 +1889,9 @@ pub(crate) async fn handle_check_access_by_uuid(
             max_session_duration: None,
         })
     };
+    // The database did not answer: still no access, and said as such, never
+    // as a right withdrawn.
+    let unread = |what: &str| AccessResponse::Error(format!("access not read: {what}"));
 
     let user_uuid_parsed = match Uuid::parse_str(user_uuid) {
         Ok(u) => u,
@@ -1897,7 +1925,7 @@ pub(crate) async fn handle_check_access_by_uuid(
         }
         Err(e) => {
             warn!(user_uuid, error = %e, "CheckAccessByUuid: db error resolving user");
-            return denied();
+            return unread("resolving user");
         }
     };
 
@@ -1918,7 +1946,7 @@ pub(crate) async fn handle_check_access_by_uuid(
         }
         Err(e) => {
             warn!(asset_uuid, error = %e, "CheckAccessByUuid: db error resolving asset");
-            return denied();
+            return unread("resolving asset");
         }
     };
 
@@ -1950,7 +1978,7 @@ pub(crate) async fn handle_check_access_by_uuid(
                 asset_uuid, asset_id, error = %e,
                 "CheckAccessByUuid: db error loading asset groups"
             );
-            return denied();
+            return unread("loading asset groups");
         }
     };
 
@@ -1981,7 +2009,7 @@ pub(crate) async fn handle_check_access_by_uuid(
         AccessResponse::AccessCheckedMulti(entries) => entries,
         AccessResponse::Error(e) => {
             warn!(user_uuid, asset_uuid, protocol, error = %e, "CheckAccessByUuid: multi-check error");
-            return denied();
+            return unread("checking the rules");
         }
         _ => {
             warn!(
@@ -4077,8 +4105,8 @@ mod normalize_ipc_page_proptests {
 #[cfg(test)]
 mod tests {
     use super::{
-        OBSERVABLE_SESSION_TYPES, handle_access_request, handle_issue_diagnostic_token,
-        handle_issue_session_token,
+        OBSERVABLE_SESSION_TYPES, ToolsError, compute_mcp_effective_tools, handle_access_request,
+        handle_check_access_by_uuid, handle_issue_diagnostic_token, handle_issue_session_token,
     };
     use crate::db::DbPool;
     use crate::schema::{access_rules, asset_groups, users};
@@ -4087,9 +4115,9 @@ mod tests {
     use diesel_async::pooled_connection::deadpool::Pool;
     use diesel_async::{AsyncPgConnection, RunQueryDsl};
     use shared::messages::{
-        AccessRequest, AccessResponse, AccessRuleData, AccessRuleInfo, AccessibleGroupEntry,
-        AssetGroupInfo, DEFAULT_IPC_PAGE_LIMIT, IpcPage, IpcPageParams, MAX_IPC_PAGE_LIMIT,
-        VaubanGroupInfo,
+        AccessCheckResult, AccessRequest, AccessResponse, AccessRuleData, AccessRuleInfo,
+        AccessibleGroupEntry, AssetGroupInfo, DEFAULT_IPC_PAGE_LIMIT, IpcPage, IpcPageParams,
+        MAX_IPC_PAGE_LIMIT, VaubanGroupInfo,
     };
     use shared::session_token::{SessionTokenParams, TokenIssuerKey};
     use std::sync::Arc;
@@ -8234,6 +8262,54 @@ mod tests {
         cleanup_rule(&pool, &rule.uuid).await;
         cleanup_asset_group(&pool, &ag.uuid).await;
         cleanup_vauban_group(&pool, &ug.uuid).await;
+    }
+
+    /// A database that does not answer is no withdrawn right: access says
+    /// that it could not tell, and never "no" nor "no tool".
+    #[tokio::test]
+    async fn attack_a_database_failure_is_not_a_right_withdrawn() {
+        let pool = test_pool().await;
+        let user = Uuid::new_v4().to_string();
+        let asset = Uuid::new_v4().to_string();
+        let mut conn = pool.get().await.unwrap();
+        // A user and a server that do not exist have no tool, and no access.
+        assert!(matches!(
+            compute_mcp_effective_tools(&mut conn, &user, &asset).await,
+            Err(ToolsError::Gone(_))
+        ));
+        assert!(matches!(
+            handle_check_access_by_uuid(&mut conn, &user, &asset, "mcp").await,
+            AccessResponse::AccessChecked(AccessCheckResult { allowed: false, .. })
+        ));
+        // Every table out of sight: each read fails.
+        diesel::sql_query("SET search_path TO nowhere")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(matches!(
+            compute_mcp_effective_tools(&mut conn, &user, &asset).await,
+            Err(ToolsError::Database(_))
+        ));
+        assert!(matches!(
+            handle_check_access_by_uuid(&mut conn, &user, &asset, "mcp").await,
+            AccessResponse::Error(_)
+        ));
+        diesel::sql_query("RESET search_path")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        // The same through the request a visit's recheck sends: the server
+        // is unknown to a database that answers, so it has no tool.
+        let out = handle_access_request(
+            &pool,
+            AccessRequest::ComputeMcpEffectiveTools {
+                user_uuid: user,
+                asset_uuid: asset,
+            },
+        )
+        .await;
+        assert!(matches!(out, AccessResponse::McpEffectiveTools { tools } if tools.is_empty()));
     }
 
     /// Battle: readers compute the MCP effective tools while a writer flips

@@ -31,6 +31,8 @@ mod mcp_limits_tests;
 #[cfg(test)]
 mod mcp_main_tests;
 #[cfg(test)]
+mod mcp_mission_tests;
+#[cfg(test)]
 mod mcp_pyramid_tests;
 #[cfg(test)]
 mod mcp_relay_tests;
@@ -56,9 +58,12 @@ mod audit;
 mod data_pipe;
 mod drift_report;
 mod fd_passing;
+mod hitl_requests;
 mod identity_jwt;
 mod mandate;
 mod mcp_recording;
+mod mission_drift;
+mod mission_memory;
 mod protocol_version;
 mod refusal_flood;
 mod relay_busy;
@@ -93,6 +98,7 @@ use fd_passing::{
     FdPassingState, PendingConnections, claim_pending_wait, owned_fd_to_tcp_stream,
     receive_fd_with_retry,
 };
+use hitl_requests::handle_mcp_hitl_decision;
 use mcp_recording::RecordingLeaseReq;
 use serde_json::{Value, json};
 #[cfg(test)]
@@ -254,6 +260,9 @@ struct Session {
     identity: Option<Arc<upstream_http::ForwardedIdentity>>,
     /// When the visit ended (unix seconds); the sweep forgets it later.
     ended_at: Option<f64>,
+    /// What its missions left behind: calls held back, calls barred, the
+    /// drift ([`mission_memory`]).
+    memory: mission_memory::MissionMemory,
     /// Set on a request's copy only: the server cannot be verified, every
     /// tool is refused (`asset_holds`).
     server_unverifiable: bool,
@@ -307,6 +316,7 @@ impl Session {
             identity: self.identity.clone(),
             ended_at: self.ended_at,
             server_unverifiable: self.server_unverifiable,
+            memory: self.memory.clone(),
         }
     }
 
@@ -324,6 +334,7 @@ impl Session {
         zeroize::Zeroize::zeroize(&mut *self.session_token);
         self.hitl_pendings.clear();
         self.mandate = None;
+        self.memory.end();
         self.tool_constraints.clear();
         self.quarantined.clear();
         self.call_times.clear();
@@ -636,7 +647,8 @@ impl GatewayState {
                 StatusCode::UNAUTHORIZED,
             ));
         }
-        if sess.terminated {
+        // A drift ends the visit: its line is being recorded.
+        if sess.terminated || sess.memory.drifted() {
             let close = sess.close_message.clone();
             return Err(terminated_http_error(close.as_deref()));
         }
@@ -699,7 +711,7 @@ impl GatewayState {
         let guard = self.lock_inner();
         match guard.sessions.get(session_id) {
             None => VisitLive::Gone,
-            Some(s) if s.terminated || unix_now() > s.expires_at => {
+            Some(s) if s.terminated || s.memory.drifted() || unix_now() > s.expires_at => {
                 VisitLive::Ended(s.close_message.clone())
             }
             Some(s) if s.suspended => VisitLive::Suspended,
@@ -763,17 +775,19 @@ impl GatewayState {
     }
 
     fn terminate_session(&self, session_id: &str, reason: &str) {
-        let user_id = {
+        let (user_id, waiting) = {
             let mut guard = self.lock_inner();
             match guard.sessions.get_mut(session_id) {
                 Some(sess) if !sess.terminated => {
                     sess.close_message = closing_message(reason).map(str::to_string);
+                    let waiting = hitl_requests::waiting(sess);
                     sess.mark_terminated();
-                    sess.user_id.clone()
+                    (sess.user_id.clone(), waiting)
                 }
                 _ => return,
             }
         };
+        hitl_requests::close_ended(self, session_id, waiting);
         self.spawn_clear_mcp_mandate(session_id);
         self.audit
             .finalize_recording(session_id, user_id.as_deref(), reason, false);
@@ -1152,6 +1166,7 @@ fn spawn_ended_visit_sweep(state: GatewayState, period: Duration) -> tokio::task
         loop {
             tick.tick().await;
             let gone = state.sweep_ended(unix_now());
+            hitl_requests::close_expired(&state, unix_now());
             if gone > 0 {
                 debug!(gone, "MCP ended visits forgotten");
             }
@@ -1198,13 +1213,15 @@ fn patch_jsonrpc_id(mut body: Value, id: &Value) -> Value {
     body
 }
 
-/// Settle the sealed step this call was allowed as (`call_digest`), in
-/// vauban-access and in the local mirror. No effect when the call was not
-/// a sealed step. Returns `true` when the mission is now interrupted.
+/// Settle the sealed step this call was allowed as (`step`), in
+/// vauban-access and in the local mirror: that run of that mission, and no
+/// other. A call that may have run, or that stopped its mission, is barred
+/// until a new plan is approved, even when its mission is already gone.
+/// Returns `true` when the mission is now interrupted.
 async fn finalize_mandate_upstream(
     state: &GatewayState,
     session_id: &str,
-    call_digest: &str,
+    step: &sealed_step::RunningStep,
     outcome: mandate::StepOutcome,
 ) -> bool {
     let outcome = sealed_step::replayable(outcome);
@@ -1215,21 +1232,23 @@ async fn finalize_mandate_upstream(
     let outcome = match state.access_guard.as_ref() {
         Some(guard)
             if !guard
-                .settle_mcp_mandate_step(session_id, call_digest, &outcome)
+                .settle_mcp_mandate_step(session_id, step.run(), &step.digest, &outcome)
                 .await =>
         {
             mandate::StepOutcome::Unknown
         }
         _ => outcome,
     };
+    let unknown = outcome == mandate::StepOutcome::Unknown;
     let mut g = state.lock_inner();
     let Some(live) = g.sessions.get_mut(session_id) else {
         return false;
     };
-    let Some(ref mut m) = live.mandate else {
-        return false;
-    };
-    mandate::settle_step(m, call_digest, outcome)
+    let interrupted = live.mandate.as_mut().is_some_and(|m| {
+        mandate::settle_run(m, &step.mandate_id, &step.run_id, &step.digest, outcome)
+    });
+    live.memory.settled(&step.key, unknown || interrupted);
+    interrupted
 }
 
 /// `data` of an upstream failure; names the interruption of the mission
@@ -1556,42 +1575,92 @@ enum PdpGate {
     /// Deny / replay / expired — do not continue HITL or upstream.
     Stop(Response),
     /// Access CheckStep Allow — skip local CheckStep, go upstream.
-    AllowUpstream,
+    AllowUpstream(sealed_step::RunningStep),
     /// No mandate in access (or no guard work) — keep local / HITL path.
     ContinueLocal,
 }
 
 /// Forget the local mandate and the Approved plan ticket that authorized it.
 /// The next Story + Contract opens a new approval instead of `-32032`.
-fn clear_local_mandate(live: &mut Session) -> usize {
-    live.mandate = None;
+fn clear_local_mandate(live: &mut Session, mandate_id: &str) -> usize {
+    // Another mission may have started while access was asked.
+    if live
+        .mandate
+        .as_ref()
+        .is_some_and(|m| m.mandate_id != mandate_id)
+    {
+        return 0;
+    }
+    if let Some(m) = live.mandate.take() {
+        live.memory.mission_left(&m);
+    }
     retire_spent_plan_tickets(&mut live.hitl_pendings)
 }
 
-/// Ask access to take the next step, in a task of its own: if this
-/// request is dropped while access answers, an Allow nobody will use
-/// gives the step back (`NotSent`) instead of leaving it in flight.
+/// Ask access to take the next step as `step`, in a task of its own: the
+/// request may be dropped while access answers. An Allow nobody will use
+/// gives the step back (`NotSent`) instead of leaving it in flight, and a
+/// drift is sanctioned all the same. An answer that never came is given
+/// back too: access may have allowed the step after the wait was over.
 async fn check_step_owned(
+    state: &GatewayState,
     guard: &Arc<AccessGuard>,
-    session_id: &str,
-    tool: &str,
-    args: Value,
+    sess: &Session,
+    step: &sealed_step::RunningStep,
+    args: Option<&Value>,
+    sealed_digest: &str,
     now: f64,
 ) -> mandate::CheckStepOutcome {
+    use mandate::CheckStepOutcome::{Allow, Deny};
     let (tx, rx) = tokio::sync::oneshot::channel();
     let guard = Arc::clone(guard);
-    let sid = session_id.to_string();
-    let tool = tool.to_string();
+    let state = state.clone();
+    let sess = sess.clone_snapshot();
+    let step = step.clone();
+    let args = args.cloned();
+    let sealed_digest = sealed_digest.to_string();
     tokio::spawn(async move {
-        let outcome = guard.check_step_authorized(&sid, &tool, &args, now).await;
-        if let Err(mandate::CheckStepOutcome::Allow { call_digest, .. }) = tx.send(outcome) {
-            warn!(session_id = %sid, tool = %tool, "step allowed after its request was dropped: given back");
+        let sid = &sess.session_id;
+        let tool = &step.key.0;
+        let sent = args.clone().unwrap_or(Value::Null);
+        let outcome = guard
+            .check_step_authorized(sid, step.run(), tool, &sent, now)
+            .await;
+        let unanswered = outcome
+            == Deny {
+                reason: "pdp_unavailable",
+            };
+        let unread = tx.send(outcome).err();
+        if unanswered || matches!(unread, Some(Allow { .. })) {
+            warn!(session_id = %sid, tool = %tool, unanswered, "step not used by its request: given back");
             guard
-                .settle_mcp_mandate_step(&sid, &call_digest, &mandate::StepOutcome::NotSent)
+                .settle_mcp_mandate_step(
+                    sid,
+                    step.run(),
+                    &step.digest,
+                    &mandate::StepOutcome::NotSent,
+                )
                 .await;
         }
+        if let Some(Deny { reason }) = unread
+            && mandate::is_perimeter_drift(reason)
+            && !mission_memory::held_back(&state, &sess, &step.key, &step.mandate_id)
+        {
+            let drift = mission_drift::Drift {
+                session_id: sid.clone(),
+                user_id: sess.user_id.clone(),
+                tool: tool.clone(),
+                args,
+                reason: reason.to_string(),
+                mandate_id: step.mandate_id.clone(),
+                sealed_digest,
+            };
+            if drift.claim(&state) {
+                drift.sanction(&state);
+            }
+        }
     });
-    rx.await.unwrap_or(mandate::CheckStepOutcome::Deny {
+    rx.await.unwrap_or(Deny {
         reason: "pdp_unavailable",
     })
 }
@@ -1600,7 +1669,7 @@ async fn check_step_owned(
 fn sync_local_mandate_after_pdp_allow(
     state: &GatewayState,
     session_id: &str,
-    name: &str,
+    step: &sealed_step::RunningStep,
     args: Option<&Value>,
 ) {
     let mut g = state.lock_inner();
@@ -1613,22 +1682,24 @@ fn sync_local_mandate_after_pdp_allow(
     // Access decided; the local copy only follows. A disagreement means
     // the mirror drifted from the PDP and must be visible to operators.
     if let shared::mcp_mandate::CheckStepOutcome::Deny { reason } =
-        mandate::check_step(m, name, args)
+        mandate::check_run(m, &step.mandate_id, &step.run_id, &step.key.0, args)
     {
         warn!(
             session_id = %session_id,
-            tool = %name,
+            tool = %step.key.0,
             reason,
             "local mandate mirror disagrees with the access PDP Allow"
         );
     }
 }
 
-/// Record a call the mission refuses, and answer it with `deny`. A call
-/// outside the mission (perimeter drift) ends the visit with its sanction
-/// even when its line could not be recorded: only the answer changes.
-/// `mission` is its id and sealed digest.
-#[allow(clippy::too_many_arguments)]
+/// Refuse a call the mission refuses: the visit's mission is `mission` (its
+/// id and sealed digest).
+///
+/// A call outside the mission (perimeter drift) ends the visit with its
+/// sanction, once ([`mission_drift`]), unless it is only held back: the
+/// visit asked for it before the mission, or an earlier one ran it
+/// ([`mission_memory`]). A call the mission's end overtook is sent again.
 async fn refuse_step(
     state: &GatewayState,
     sess: &Session,
@@ -1637,26 +1708,82 @@ async fn refuse_step(
     args: Option<&Value>,
     reason: &str,
     mission: (&str, &str),
-    deny: Value,
 ) -> Response {
-    let user_id = sess.user_id.as_deref();
-    let recorded = state
-        .record_tool_call(&sess.session_id, user_id, name, "deny", reason, args, None)
-        .await;
+    let sid = &sess.session_id;
     if mandate::is_perimeter_drift(reason) {
-        state.emit_mandate_perimeter_drift(
-            &sess.session_id,
-            name,
-            reason,
-            mission.0,
-            mission.1,
-            user_id.unwrap_or_default(),
-        );
+        let key = mission_memory::key(name, args);
+        if mission_memory::held_back(state, sess, &key, mission.0) {
+            let reason = mission_memory::MISSION_IN_PROGRESS;
+            let refusal = held_refusal(name, reason, mission_memory::MISSION_IN_PROGRESS_MESSAGE);
+            return refuse_relay(state, sess, req_id.clone(), name, args, refusal, reason).await;
+        }
+        let drift = mission_drift::Drift {
+            session_id: sid.clone(),
+            user_id: sess.user_id.clone(),
+            tool: name.to_string(),
+            args: args.cloned(),
+            reason: reason.to_string(),
+            mandate_id: mission.0.to_string(),
+            sealed_digest: mission.1.to_string(),
+        };
+        if !drift.claim(state) {
+            // Sent beside the visit's drift: one drift, one sanction.
+            let refusal = terminated_refusal(None);
+            let reason = refusal.message.clone();
+            return refuse_relay(state, sess, req_id.clone(), name, args, refusal, &reason).await;
+        }
+        let recorded = drift
+            .sanction(state)
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        return match recorded {
+            Err(e) => jsonl_sync_failed(state, sid, req_id.clone(), e),
+            Ok(()) => Json(step_denied(req_id, name, reason, mission)).into_response(),
+        };
     }
-    match recorded {
-        Err(e) => jsonl_sync_failed(state, &sess.session_id, req_id.clone(), e),
-        Ok(()) => Json(deny).into_response(),
+    if reason == mandate::REASON_MISSION_DONE || reason == mandate::REASON_MISSION_CHANGED {
+        let reason = relay_recheck::REFUSED_WHILE_WAITING;
+        let refusal = held_refusal(name, reason, relay_recheck::RETRY_MESSAGE);
+        return refuse_relay(state, sess, req_id.clone(), name, args, refusal, reason).await;
     }
+    let user_id = sess.user_id.as_deref();
+    match state
+        .record_tool_call(sid, user_id, name, "deny", reason, args, None)
+        .await
+    {
+        Err(e) => jsonl_sync_failed(state, sid, req_id.clone(), e),
+        Ok(()) => Json(step_denied(req_id, name, reason, mission)).into_response(),
+    }
+}
+
+/// `-32010` of a call that was not sent and may be sent again.
+fn held_refusal(name: &str, reason: &str, message: &str) -> RelayRefusal {
+    RelayRefusal {
+        code: rpc_codes::UPSTREAM_OR_RECORDING,
+        message: "upstream_or_recording_sync".into(),
+        data: Some(json!({ "tool": name, "reason": reason, "message": message })),
+    }
+}
+
+/// The answer to a call the mission refuses.
+fn step_denied(req_id: &Value, name: &str, reason: &str, mission: (&str, &str)) -> Value {
+    let (code, message) = if reason == "step_inflight" || reason == "pdp_unavailable" {
+        (
+            rpc_codes::UPSTREAM_OR_RECORDING,
+            "upstream_or_recording_sync",
+        )
+    } else {
+        (mandate::ERR_MANDATE_STEP_DENIED, "mandate_step_denied")
+    };
+    let mut data = json!({ "tool": name, "reason": reason });
+    if !mission.0.is_empty() {
+        data["mandate_id"] = json!(mission.0);
+        data["sealed_digest"] = json!(mission.1);
+    }
+    if reason == mandate::REASON_MISSION_INTERRUPTED {
+        data["message"] = json!(mission_memory::INTERRUPTED_MESSAGE);
+    }
+    jsonrpc_err(req_id.clone(), code, message, Some(data))
 }
 
 /// Supervised PDP: CheckStep lives in vauban-access (same class as
@@ -1702,7 +1829,7 @@ async fn pdp_check_via_access(
             let mut g = state.lock_inner();
             g.sessions
                 .get_mut(&sess.session_id)
-                .map_or(0, clear_local_mandate)
+                .map_or(0, |live| clear_local_mandate(live, &mandate_id))
         };
         info!(
             session_id = %sess.session_id,
@@ -1718,8 +1845,8 @@ async fn pdp_check_via_access(
         return PdpGate::ContinueLocal;
     }
 
-    let args_v = args.cloned().unwrap_or(Value::Null);
-    match check_step_owned(guard, &sess.session_id, name, args_v, now).await {
+    let step = sealed_step::RunningStep::new(&mandate_id, name, args);
+    match check_step_owned(state, guard, sess, &step, args, &sealed_digest, now).await {
         mandate::CheckStepOutcome::Allow { step_id, .. } => {
             info!(
                 session_id = %sess.session_id,
@@ -1730,8 +1857,8 @@ async fn pdp_check_via_access(
             // Access consumed the step; keep Session.mandate in lockstep
             // so all_steps_done is true after commit. Otherwise a later
             // Story+Contract is planned as CheckStep and -32033s.
-            sync_local_mandate_after_pdp_allow(state, &sess.session_id, name, args);
-            PdpGate::AllowUpstream
+            sync_local_mandate_after_pdp_allow(state, &sess.session_id, &step, args);
+            PdpGate::AllowUpstream(step)
         }
         mandate::CheckStepOutcome::Replay { step_id, cached } => {
             info!(
@@ -1802,7 +1929,7 @@ async fn pdp_check_via_access(
                 {
                     let mut g = state.lock_inner();
                     if let Some(live) = g.sessions.get_mut(&sess.session_id) {
-                        clear_local_mandate(live);
+                        clear_local_mandate(live, &mandate_id);
                     }
                 }
                 let deny = jsonrpc_err(
@@ -1832,38 +1959,8 @@ async fn pdp_check_via_access(
                 }
                 return PdpGate::Stop(Json(deny).into_response());
             }
-            let (code, message) = if reason == "step_inflight" || reason == "pdp_unavailable" {
-                (
-                    rpc_codes::UPSTREAM_OR_RECORDING,
-                    "upstream_or_recording_sync",
-                )
-            } else {
-                (mandate::ERR_MANDATE_STEP_DENIED, "mandate_step_denied")
-            };
-            let deny = jsonrpc_err(
-                req_id.clone(),
-                code,
-                message,
-                Some(json!({
-                    "tool": name,
-                    "reason": reason,
-                    "mandate_id": mandate_id,
-                    "sealed_digest": sealed_digest,
-                })),
-            );
-            PdpGate::Stop(
-                refuse_step(
-                    state,
-                    sess,
-                    req_id,
-                    name,
-                    args,
-                    reason,
-                    (&mandate_id, &sealed_digest),
-                    deny,
-                )
-                .await,
-            )
+            let mission = (mandate_id.as_str(), sealed_digest.as_str());
+            PdpGate::Stop(refuse_step(state, sess, req_id, name, args, reason, mission).await)
         }
     }
 }
@@ -1874,7 +1971,7 @@ pub(crate) enum HitlAllow {
     /// A step of the active mission (access PDP or local CheckStep, or the
     /// first step of an approved plan): the step is in flight, and the
     /// relay settles it.
-    Step,
+    Step(sealed_step::RunningStep),
     /// A classic approval (one-shot ticket), spent by this call. It names
     /// no step: the relay must never settle one for it, even one with the
     /// same digest. Kept so a call not sent can give it back.
@@ -1913,7 +2010,7 @@ async fn handle_hitl_tools_call(
         match pdp_check_via_access(state, sess, req_id, name, args, params, require_plan, now).await
         {
             PdpGate::Stop(resp) => return Err(resp),
-            PdpGate::AllowUpstream => return Ok(HitlAllow::Step),
+            PdpGate::AllowUpstream(step) => return Ok(HitlAllow::Step(step)),
             PdpGate::ContinueLocal => {}
         }
     }
@@ -1921,17 +2018,14 @@ async fn handle_hitl_tools_call(
     // Active mandate: CheckStep before upstream (PEP).
     // Lock is released before terminate+notify (avoid deadlock).
     let mut mandate_early: Option<Response> = None;
-    let mut mandate_allow = false;
-    let mut mandate_drift: Option<(String, String, String, String, String, String)> = None;
+    let mut mandate_allow = None;
     let mut clear_access_mandate = false;
     enum MandateAudit {
         None,
         Expired,
         Replay(Value),
         Deny {
-            code: i32,
-            message: &'static str,
-            reason: String,
+            reason: &'static str,
             mandate_id: String,
             sealed_digest: String,
         },
@@ -1943,19 +2037,21 @@ async fn handle_hitl_tools_call(
             if live
                 .mandate
                 .as_ref()
-                .is_some_and(|m| mandate::is_expired(m, now))
+                .is_some_and(|m| mandate::pep_mandate_active(m) && mandate::is_expired(m, now))
             {
                 info!(
                     session_id = %sess.session_id,
                     "Mission Seal mandate expired; clearing"
                 );
-                clear_local_mandate(live);
+                let id = live.mandate.as_ref().map(|m| m.mandate_id.clone());
+                clear_local_mandate(live, &id.unwrap_or_default());
                 clear_access_mandate = true;
                 mandate_audit = MandateAudit::Expired;
             } else {
                 match mandate::plan_mandate_pdp(live.mandate.as_ref(), require_plan, params) {
                     mandate::MandatePdpPlan::Replace => {
-                        let retired = clear_local_mandate(live);
+                        let id = live.mandate.as_ref().map(|m| m.mandate_id.clone());
+                        let retired = clear_local_mandate(live, &id.unwrap_or_default());
                         info!(
                             session_id = %sess.session_id,
                             retired,
@@ -1969,7 +2065,8 @@ async fn handle_hitl_tools_call(
                 if let Some(ref mut mandate) = live.mandate
                     && mandate::pep_mandate_active(mandate)
                 {
-                    match mandate::check_step(mandate, name, args) {
+                    let step = sealed_step::RunningStep::new(&mandate.mandate_id, name, args);
+                    match mandate::check_run(mandate, &step.mandate_id, &step.run_id, name, args) {
                         mandate::CheckStepOutcome::Allow { step_id, .. } => {
                             info!(
                                 session_id = %sess.session_id,
@@ -1977,7 +2074,7 @@ async fn handle_hitl_tools_call(
                                 tool = %name,
                                 "Mission Seal CheckStep allow"
                             );
-                            mandate_allow = true;
+                            mandate_allow = Some(step);
                         }
                         mandate::CheckStepOutcome::Replay { step_id, cached } => {
                             info!(
@@ -1989,28 +2086,8 @@ async fn handle_hitl_tools_call(
                             mandate_audit = MandateAudit::Replay(patch_jsonrpc_id(cached, req_id));
                         }
                         mandate::CheckStepOutcome::Deny { reason } => {
-                            let (code, message) = if reason == "step_inflight" {
-                                (
-                                    rpc_codes::UPSTREAM_OR_RECORDING,
-                                    "upstream_or_recording_sync",
-                                )
-                            } else {
-                                (mandate::ERR_MANDATE_STEP_DENIED, "mandate_step_denied")
-                            };
-                            if mandate::is_perimeter_drift(reason) {
-                                mandate_drift = Some((
-                                    sess.session_id.clone(),
-                                    name.to_string(),
-                                    reason.to_string(),
-                                    mandate.mandate_id.clone(),
-                                    mandate.sealed_digest.clone(),
-                                    sess.user_id.clone().unwrap_or_default(),
-                                ));
-                            }
                             mandate_audit = MandateAudit::Deny {
-                                code,
-                                message,
-                                reason: reason.to_string(),
+                                reason,
                                 mandate_id: mandate.mandate_id.clone(),
                                 sealed_digest: mandate.sealed_digest.clone(),
                             };
@@ -2070,58 +2147,28 @@ async fn handle_hitl_tools_call(
             );
         }
         MandateAudit::Deny {
-            code,
-            message,
             reason,
             mandate_id,
             sealed_digest,
         } => {
-            let deny = jsonrpc_err(
-                req_id.clone(),
-                code,
-                message,
-                Some(json!({
-                    "tool": name,
-                    "reason": reason,
-                    "mandate_id": mandate_id,
-                    "sealed_digest": sealed_digest,
-                })),
-            );
-            mandate_early = Some(
-                match state
-                    .record_tool_call(
-                        &sess.session_id,
-                        sess.user_id.as_deref(),
-                        name,
-                        "deny",
-                        &reason,
-                        args,
-                        None,
-                    )
-                    .await
-                {
-                    Err(e) => jsonl_sync_failed(state, &sess.session_id, req_id.clone(), e),
-                    Ok(()) => Json(deny).into_response(),
-                },
-            );
+            let mission = (mandate_id.as_str(), sealed_digest.as_str());
+            mandate_early =
+                Some(refuse_step(state, sess, req_id, name, args, reason, mission).await);
         }
     }
     if clear_access_mandate {
         state.spawn_clear_mcp_mandate(&sess.session_id);
     }
-    if let Some((sid, tool, rsn, mid, digest, uid)) = mandate_drift {
-        state.emit_mandate_perimeter_drift(&sid, &tool, &rsn, &mid, &digest, &uid);
-    }
     if let Some(resp) = mandate_early {
         return Err(resp);
     }
-    if mandate_allow {
-        return Ok(HitlAllow::Step);
+    if let Some(step) = mandate_allow {
+        return Ok(HitlAllow::Step(step));
     }
 
     enum HitlCallOutcome {
         /// A step of the mission (an approved plan's ticket, checked).
-        AllowStep,
+        AllowStep(sealed_step::RunningStep),
         /// A classic approval, spent by this call.
         AllowTicket(HitlPending),
         ReplayCached(Value),
@@ -2133,6 +2180,8 @@ async fn handle_hitl_tools_call(
         BadContract(String),
         MissingContract,
         MissingStory,
+        /// The call stopped a mission, and no new plan came with it.
+        Interrupted,
         BadStory(String),
         MandateDeny(String),
     }
@@ -2140,7 +2189,10 @@ async fn handle_hitl_tools_call(
     // Expired pendings are dropped and recorded first: no `.await` may run
     // between a step put in flight below and the guard the relay arms. So
     // is an approval of this one call, once the tool requires a plan: it
-    // was given under a rule that no longer applies.
+    // was given under a rule that no longer applies. A refused one leaves no
+    // line: it was decided, it did not expire.
+    let key = mission_memory::key(name, args);
+    let barred = mission_memory::is_barred(state, &sess.session_id, &key);
     let expired = {
         let mut guard = state.lock_inner();
         guard
@@ -2149,9 +2201,13 @@ async fn handle_hitl_tools_call(
             .map(|live| {
                 let mut gone = purge_expired_hitl(&mut live.hitl_pendings, now);
                 if require_plan {
-                    let outdated =
-                        |p: &HitlPending| p.tool == name && p.plan_contract_json.is_empty();
-                    gone.extend(live.hitl_pendings.values().filter(|p| outdated(p)).cloned());
+                    let outdated = |p: &HitlPending| {
+                        p.tool == name
+                            && p.plan_contract_json.is_empty()
+                            && (!barred || p.args_blake3 == digest)
+                    };
+                    let dropped = live.hitl_pendings.values().filter(|p| outdated(p));
+                    gone.extend(dropped.filter(|p| p.status != HitlStatus::Denied).cloned());
                     live.hitl_pendings.retain(|_, p| !outdated(p));
                 }
                 gone
@@ -2164,20 +2220,7 @@ async fn handle_hitl_tools_call(
             .iter()
             .any(|p| p.pending_id == *pid && p.expires_at >= now)
     });
-    for p in &expired {
-        if let Err(e) = state
-            .audit
-            .record_hitl_expired(
-                &sess.session_id,
-                sess.user_id.as_deref(),
-                &p.pending_id,
-                &p.tool,
-            )
-            .await
-        {
-            warn!(session_id = %sess.session_id, error = %e, "MCP HITL expiry was not accepted by the audit pipe");
-        }
-    }
+    hitl_requests::record_expired(state, &sess.session_id, sess.user_id.as_deref(), &expired).await;
 
     let (outcome, created) = {
         let mut guard = state.lock_inner();
@@ -2203,13 +2246,17 @@ async fn handle_hitl_tools_call(
                 .map(|p| p.pending_id.clone())
         });
 
-        // Approved plan ticket, mandate already gone: it belongs to the
-        // previous mission. Drop it and seal again in this same call.
+        // Approved plan ticket whose mission is not the visit's any more: it
+        // is never judged by the next one. Drop it and seal again in this
+        // same call.
         let spent_plan = resolved_pid.as_deref().is_some_and(|pid| {
             live.hitl_pendings.get(pid).is_some_and(|p| {
                 p.status == HitlStatus::Approved
                     && !p.plan_contract_json.is_empty()
-                    && live.mandate.is_none()
+                    && live
+                        .mandate
+                        .as_ref()
+                        .is_none_or(|m| m.mandate_id != p.mandate_id)
             })
         });
         if spent_plan && let Some(pid) = resolved_pid.as_deref() {
@@ -2238,9 +2285,11 @@ async fn handle_hitl_tools_call(
                         live.mandate
                             .as_mut()
                             .map_or(HitlCallOutcome::DeniedExhausted, |mandate| {
-                                match mandate::check_step(mandate, name, args) {
+                                let step = sealed_step::RunningStep::new(&p.mandate_id, name, args);
+                                let run = (step.mandate_id.as_str(), step.run_id.as_str());
+                                match mandate::check_run(mandate, run.0, run.1, name, args) {
                                     mandate::CheckStepOutcome::Allow { .. } => {
-                                        HitlCallOutcome::AllowStep
+                                        HitlCallOutcome::AllowStep(step)
                                     }
                                     mandate::CheckStepOutcome::Replay { cached, .. } => {
                                         HitlCallOutcome::ReplayCached(cached)
@@ -2251,6 +2300,7 @@ async fn handle_hitl_tools_call(
                                 }
                             })
                     } else {
+                        live.memory.forget(&key);
                         HitlCallOutcome::AllowTicket(p)
                     }
                 }
@@ -2260,6 +2310,9 @@ async fn handle_hitl_tools_call(
             (outcome, false)
         } else if require_plan {
             let story = match mandate::extract_story(params) {
+                None if barred && mandate::extract_contract(params).is_none() => {
+                    (HitlCallOutcome::Interrupted, false)
+                }
                 None => (HitlCallOutcome::MissingStory, false),
                 Some(raw) => match mandate::parse_story(&raw) {
                     Err(e) => (HitlCallOutcome::BadStory(e), false),
@@ -2318,6 +2371,7 @@ async fn handle_hitl_tools_call(
                                                     mandate_id: sealed.mandate_id.clone(),
                                                     sealed_digest: sealed.sealed_digest.clone(),
                                                 };
+                                                live.memory.remember(key.clone());
                                                 live.hitl_pendings
                                                     .insert(pending_id.clone(), pending.clone());
                                                 (HitlCallOutcome::Created(pending), true)
@@ -2353,6 +2407,7 @@ async fn handle_hitl_tools_call(
                     mandate_id: String::new(),
                     sealed_digest: String::new(),
                 };
+                live.memory.remember(key.clone());
                 live.hitl_pendings
                     .insert(pending_id.clone(), pending.clone());
                 (HitlCallOutcome::Created(pending), true)
@@ -2361,7 +2416,7 @@ async fn handle_hitl_tools_call(
     };
 
     Err(match outcome {
-        HitlCallOutcome::AllowStep => return Ok(HitlAllow::Step),
+        HitlCallOutcome::AllowStep(step) => return Ok(HitlAllow::Step(step)),
         HitlCallOutcome::AllowTicket(p) => return Ok(HitlAllow::Ticket(p)),
         HitlCallOutcome::ReplayCached(cached) => {
             let body = patch_jsonrpc_id(cached, req_id);
@@ -2415,21 +2470,11 @@ async fn handle_hitl_tools_call(
             Json(deny).into_response()
         }
         HitlCallOutcome::MandateDeny(reason) => {
-            let (code, message) = if reason == "step_inflight" {
-                (
-                    rpc_codes::UPSTREAM_OR_RECORDING,
-                    "upstream_or_recording_sync",
-                )
-            } else {
-                (mandate::ERR_MANDATE_STEP_DENIED, "mandate_step_denied")
-            };
-            let deny = jsonrpc_err(
-                req_id.clone(),
-                code,
-                message,
-                Some(json!({ "tool": name, "reason": reason })),
-            );
-            refuse_step(state, sess, req_id, name, args, &reason, ("", ""), deny).await
+            refuse_step(state, sess, req_id, name, args, &reason, ("", "")).await
+        }
+        HitlCallOutcome::Interrupted => {
+            let reason = mandate::REASON_MISSION_INTERRUPTED;
+            refuse_step(state, sess, req_id, name, args, reason, ("", "")).await
         }
         HitlCallOutcome::MissingContract => {
             let reason = "require_plan_missing_contract";
@@ -2488,6 +2533,12 @@ async fn handle_hitl_tools_call(
                 data["mandate_id"] = json!(p.mandate_id);
                 data["sealed_digest"] = json!(p.sealed_digest);
             }
+            if !created
+                && mission_memory::plan_is_unread(params, &p.plan_contract_json, &p.plan_story_json)
+            {
+                data["plan"] = json!(mission_memory::PLAN_NOT_READ);
+                data["message"] = json!(mission_memory::PLAN_NOT_READ_MESSAGE);
+            }
             if created {
                 if let Err(e) = state
                     .audit
@@ -2505,6 +2556,7 @@ async fn handle_hitl_tools_call(
                     // it, and an approver can never approve it.
                     if let Some(live) = state.lock_inner().sessions.get_mut(&sess.session_id) {
                         live.hitl_pendings.remove(&p.pending_id);
+                        live.memory.forget(&key);
                     }
                     return Err(jsonl_sync_failed(
                         state,
@@ -2512,6 +2564,27 @@ async fn handle_hitl_tools_call(
                         req_id.clone(),
                         e,
                     ));
+                }
+                let still_waits = state
+                    .lock_inner()
+                    .sessions
+                    .get(&sess.session_id)
+                    .is_some_and(|s| s.hitl_pendings.contains_key(&p.pending_id));
+                // Its visit ended while it was recorded: web never lists it.
+                if !still_waits {
+                    let refusal = live_relay_refusal(state, &sess.session_id)
+                        .unwrap_or_else(|| terminated_refusal(None));
+                    let reason = refusal.message.clone();
+                    return Err(refuse_relay(
+                        state,
+                        sess,
+                        req_id.clone(),
+                        name,
+                        args,
+                        refusal,
+                        &reason,
+                    )
+                    .await);
                 }
                 state.notify_web(Message::McpHitlPendingNotify {
                     session_id: sess.session_id.clone(),
@@ -2933,13 +3006,18 @@ async fn handle_mcp(
         ))
         .into_response();
     };
+    if let Err(resp) = state.resolve_session(&headers) {
+        return resp.into_response();
+    }
+    // The body is parsed only for a visit: a caller without a live ticket
+    // reaches no parser.
+    let read = request_body::read_json(request).await;
+    // The visit as it is once the whole request is here: a body kept back
+    // is judged by the rules and the mission of now, not of its first byte.
     let mut sess = match state.resolve_session(&headers) {
         Ok(s) => s,
         Err(resp) => return resp.into_response(),
     };
-    // The body is parsed only for a visit: a caller without a live ticket
-    // reaches no parser.
-    let read = request_body::read_json(request).await;
     let body = match read {
         Ok(body) => body,
         Err(request_body::Unread::Rejected(rejection)) => return *rejection,
@@ -3356,6 +3434,11 @@ async fn handle_mcp(
         };
         let (needs_hitl, require_plan) =
             relay_recheck::hitl_gate(&sess, live_mandate.as_ref(), name);
+        // A call that may have run in a mission that stopped needs a new
+        // plan, whatever its tool's mode.
+        let key = mission_memory::key(name, args.as_ref());
+        let barred = mission_memory::is_barred(&state, &sess.session_id, &key);
+        let (needs_hitl, require_plan) = (needs_hitl || barred, require_plan || barred);
         if mandate::pep_enter_hitl(needs_hitl, live_mandate.as_ref()) {
             let pending_id = extract_pending_id(&params);
             let gate = handle_hitl_tools_call(
@@ -3407,20 +3490,17 @@ async fn handle_mcp(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    // The digest a sealed step was allowed under: every way this call ends
-    // settles that step, and only that step. A classic approval names no
-    // step: a call it let through never settles one, even one of a mission
-    // with the same digest.
-    let step_call = matches!(hitl_allow, Some(HitlAllow::Step));
-    let sealed_call = (method == "tools/call" && step_call).then(|| {
-        let args = params
-            .get("arguments")
-            .cloned()
-            .map(|a| mandate::strip_vauban_args(&a));
-        mandate::digest_call_body(&call_tool_name, args.as_ref())
-    });
-    // Settled on every way this call ends, including a dropped request.
-    let mut step = sealed_step::SealedStep::arm(&state, &sess, sealed_call);
+    // Settled on every way this call ends, including a dropped request: the
+    // step it was allowed as, and only that one. A classic approval names no
+    // step (a call it let through never settles one, even one of a mission
+    // with the same digest); unused, it is given back.
+    let (running, ticket) = match &hitl_allow {
+        Some(HitlAllow::Step(step)) => (Some(step.clone()), None),
+        Some(HitlAllow::Ticket(p)) => (None, Some(p.clone())),
+        None => (None, None),
+    };
+    let mission = running.as_ref().map(|r| r.mandate_id.clone());
+    let mut step = sealed_step::SealedStep::arm(&state, &sess, running).holding(ticket.clone());
     let stopped = (method == "tools/call")
         .then(|| {
             live_relay_refusal(&state, &sess.session_id)
@@ -3437,7 +3517,6 @@ async fn handle_mcp(
         .map(|a| mandate::strip_vauban_args(&a));
     if let Some((refusal, reason)) = stopped {
         warn!(session_id = %sess.session_id, tool = %call_tool_name, reason = %reason, "tools/call stopped before relay");
-        relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
         step.settle(mandate::StepOutcome::NotSent).await;
         return refuse_relay(
             &state,
@@ -3479,7 +3558,6 @@ async fn handle_mcp(
                     .end_on_recording_limit(&sess.session_id)
                     .into_response();
             }
-            relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
             // The intent may be on record (only its WORM line failed): the
             // record must say that the call was not sent.
             if let Err(w) = state
@@ -3510,16 +3588,12 @@ async fn handle_mcp(
 
     // A call is checked again once it holds the connection.
     let recheck = (method == "tools/call").then(|| {
-        let ticket = match &hitl_allow {
-            Some(HitlAllow::Ticket(p)) => Some(p.clone()),
-            _ => None,
-        };
         relay_recheck::CallRecheck::new(&call_tool_name, call_args.as_ref(), hitl_allow.is_some())
-            .with_ticket(ticket)
-            .with_step(step_call)
+            .with_ticket(ticket.is_some())
+            .with_step(mission.clone())
+            .marking(step.sent_mark())
     });
     let (status, payload) = if sess.upstream_stream.is_some() {
-        step.sending();
         let rc = recheck.as_ref();
         match post_json_on_brokered_fd(&state, &sess, &method, &upstream_body, rc, None).await {
             Ok(v) => v,
@@ -3558,7 +3632,6 @@ async fn handle_mcp(
                     }
                 }
                 step.settle(mandate::StepOutcome::NotSent).await;
-                relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
                 if let Some(found) = recheck.as_ref().and_then(relay_recheck::CallRecheck::take) {
                     return relay_recheck::answer(
                         &state,
@@ -3630,9 +3703,6 @@ async fn handle_mcp(
                 }
                 // Only a call that never left Vauban gives its step, or its
                 // approval, back.
-                if e.never_sent() {
-                    relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
-                }
                 let interrupted = step
                     .settle(if e.never_sent() {
                         mandate::StepOutcome::NotSent
@@ -3658,7 +3728,6 @@ async fn handle_mcp(
             method = %method,
             "refusing upstream without brokered FD"
         );
-        relay_recheck::not_sent(&state, &sess.session_id, hitl_allow.as_ref());
         step.settle(mandate::StepOutcome::NotSent).await;
         return (
             ANSWERED,
@@ -4812,6 +4881,7 @@ async fn open_with_parts(
         mandate: None,
         quarantined: HashSet::new(),
         server_unverifiable: false,
+        memory: Default::default(),
         approved_instructions_fp: tool_constraints::approved_instructions_fp(
             &tool_constraints_json,
         ),
@@ -4981,18 +5051,20 @@ fn handle_mcp_session_terminate(state: &GatewayState, msg: Message) {
     };
     // Web resends the terminate for visits whose first IPC may have been
     // lost, so a repeat must not finalize the recording a second time.
-    let user_id = {
+    let (user_id, waiting) = {
         let mut guard = state.lock_inner();
         match guard.sessions.get_mut(&session_id) {
             Some(sess) if !sess.terminated => {
                 sess.close_message = closing_message(&reason).map(str::to_string);
+                let waiting = hitl_requests::waiting(sess);
                 sess.mark_terminated();
                 info!(session_id = %session_id, reason = %reason, "MCP session terminated via supervisor IPC");
-                sess.user_id.clone()
+                (sess.user_id.clone(), waiting)
             }
             _ => return,
         }
     };
+    hitl_requests::close_ended(state, &session_id, waiting);
     state.spawn_clear_mcp_mandate(&session_id);
     state
         .audit
@@ -5038,234 +5110,6 @@ async fn handle_mcp_session_resume(state: &GatewayState, msg: Message) {
             "McpSessionResume: no live, suspended visit with this id"
         );
     }
-}
-
-/// `overridden` of a plan approval recorded as a denial because another
-/// mission of the visit is active (JSONL, frozen).
-const MISSION_ACTIVE: &str = "mission_active";
-/// `overridden` of an approval whose plan could not be sealed (JSONL,
-/// frozen).
-const SEAL_FAILED: &str = "seal_failed";
-
-async fn handle_mcp_hitl_decision(state: &GatewayState, msg: Message) {
-    let Message::McpHitlDecision {
-        session_id,
-        pending_id,
-        decision,
-        actor_user_id,
-        ..
-    } = msg
-    else {
-        return;
-    };
-    if decision != "approve" && decision != "deny" {
-        warn!(decision = %decision, "invalid HITL decision");
-        return;
-    }
-    let blocked = |sess: &Session, pending: &HitlPending| {
-        hitl_decision_blocked(
-            unix_now(),
-            pending.expires_at,
-            &pending.status,
-            sess.user_id.as_deref(),
-            sess.api_key_id.as_deref(),
-            &actor_user_id,
-        )
-    };
-    // 1) Check, and work out what the decision installs, changing nothing
-    //    yet (a visit's messages run one after the other: no other
-    //    decision of this visit runs meanwhile).
-    let (user_id, worm_mid, worm_digest, contract, effective, overridden, mandate) = {
-        let mut guard = state.lock_inner();
-        if guard.hitl_deciding.contains(&pending_id) {
-            warn!(session_id = %session_id, pending_id = %pending_id, "HITL decision rejected: another decision is being recorded");
-            return;
-        }
-        let Some(sess) = guard.sessions.get(&session_id) else {
-            return;
-        };
-        let Some(pending) = sess.hitl_pendings.get(&pending_id) else {
-            warn!(session_id = %session_id, pending_id = %pending_id, "HITL decision for unknown pending");
-            return;
-        };
-        if let Some(why) = blocked(sess, pending) {
-            warn!(
-                session_id = %session_id,
-                pending_id = %pending_id,
-                reason = why,
-                "HITL decision rejected"
-            );
-            return;
-        }
-        let seal_asset = GatewayState::mandate_asset_id(sess);
-        // One mission at a time: a plan is not approved over a mission of
-        // the visit still in progress (its mission would be replaced
-        // without a trace, its step in flight settled against the wrong
-        // one).
-        let now = unix_now();
-        let mission_active = sess
-            .mandate
-            .as_ref()
-            .is_some_and(|m| mandate::pep_mandate_active(m) && !mandate::is_expired(m, now));
-        // Mission Seal: an approval installs its mandate or is a denial
-        // (fail closed: never Approved without an active mandate).
-        let sealed = (decision == "approve" && !pending.plan_contract_json.is_empty()).then(|| {
-            serde_json::from_str::<serde_json::Value>(&pending.plan_contract_json)
-                .map_err(|e| e.to_string())
-                .and_then(|v| mandate::parse_contract(&v))
-                .and_then(|c| {
-                    mandate::seal_mandate(&pending.mandate_id, &session_id, &seal_asset, &c, now)
-                })
-        });
-        let (effective, overridden, mandate) = match sealed {
-            Some(Ok(_)) if mission_active => {
-                warn!(session_id = %session_id, pending_id = %pending_id, "plan approval refused: another mission of the visit is active");
-                ("deny", Some(MISSION_ACTIVE), None)
-            }
-            Some(Err(e)) => {
-                warn!(session_id = %session_id, error = %e, "Mission Seal activate failed; denying pending (fail-closed)");
-                ("deny", Some(SEAL_FAILED), None)
-            }
-            Some(Ok(m)) => ("approve", None, Some(m)),
-            None => (decision.as_str(), None, None),
-        };
-        let claim = (
-            sess.user_id.clone(),
-            pending.mandate_id.clone(),
-            pending.sealed_digest.clone(),
-            pending.plan_contract_json.clone(),
-            effective,
-            overridden,
-            mandate,
-        );
-        guard.hitl_deciding.insert(pending_id.clone());
-        claim
-    };
-    // Whatever happens next, the claim on this call is given back.
-    struct Release<'a>(&'a GatewayState, &'a str);
-    impl Drop for Release<'_> {
-        fn drop(&mut self) {
-            self.0.lock_inner().hitl_deciding.remove(self.1);
-        }
-    }
-    let _release = Release(state, &pending_id);
-
-    // 2) The audit first: a decision nobody can trace is not applied, and
-    //    the call keeps waiting (until a decision is recorded, or expiry).
-    if let Err(e) = state
-        .audit
-        .record_hitl_decided(
-            &session_id,
-            user_id.as_deref(),
-            &pending_id,
-            effective,
-            &actor_user_id,
-            &worm_mid,
-            &worm_digest,
-            overridden,
-        )
-        .await
-    {
-        error!(session_id = %session_id, pending_id = %pending_id, error = %e, "MCP HITL decision not applied: its audit was refused");
-        return;
-    }
-
-    // 3) Apply, if the call still waits for it: the end of the visit (the
-    //    kill switch runs at once) or the call's expiry may have come while
-    //    the decision was recorded; then the record is corrected.
-    let applied = {
-        let mut guard = state.lock_inner();
-        match guard.sessions.get_mut(&session_id) {
-            Some(sess)
-                if !sess.terminated
-                    && sess
-                        .hitl_pendings
-                        .get(&pending_id)
-                        .is_some_and(|p| blocked(sess, p).is_none()) =>
-            {
-                let status = if effective == "approve" {
-                    HitlStatus::Approved
-                } else {
-                    HitlStatus::Denied
-                };
-                // The guard above saw the pending: this only sets it.
-                sess.hitl_pendings
-                    .entry(pending_id.clone())
-                    .and_modify(|pending| pending.status = status);
-                if let Some(m) = mandate {
-                    info!(
-                        session_id = %session_id,
-                        mandate_id = %m.mandate_id,
-                        expires_at = m.expires_at,
-                        "Mission Seal mandate activated"
-                    );
-                    sess.mandate = Some(m);
-                }
-                true
-            }
-            _ => false,
-        }
-    };
-    if !applied {
-        warn!(session_id = %session_id, pending_id = %pending_id, "HITL decision not applied: the call stopped waiting while it was recorded");
-        if let Err(e) = state
-            .audit
-            .record_hitl_decided_not_applied(
-                &session_id,
-                user_id.as_deref(),
-                &pending_id,
-                effective,
-                &actor_user_id,
-            )
-            .await
-        {
-            error!(session_id = %session_id, error = %e, "MCP HITL decision correction was refused by the audit pipe");
-        }
-        return;
-    }
-    if effective == "approve" && !contract.is_empty() {
-        let asset = {
-            let g = state.lock_inner();
-            g.sessions
-                .get(&session_id)
-                .map(GatewayState::mandate_asset_id)
-                .unwrap_or_default()
-        };
-        if !pdp_mirror_seal(state, &session_id, &worm_mid, &asset, &contract, unix_now()).await {
-            // The mission never started: the plan waits for a decision
-            // again, and the record of this one is corrected.
-            // Another mission installed meanwhile is left alone.
-            if let Some(sess) = state.lock_inner().sessions.get_mut(&session_id) {
-                sess.mandate.take_if(|m| m.mandate_id == worm_mid);
-                if let Some(p) = sess.hitl_pendings.get_mut(&pending_id) {
-                    p.status = HitlStatus::Pending;
-                }
-            }
-            if let Err(e) = state
-                .audit
-                .record_hitl_decided_not_applied(
-                    &session_id,
-                    user_id.as_deref(),
-                    &pending_id,
-                    effective,
-                    &actor_user_id,
-                )
-                .await
-            {
-                error!(session_id = %session_id, error = %e, "MCP HITL decision correction was refused by the audit pipe");
-            }
-            return;
-        }
-    }
-    // A refusal clears nothing in access: the call it refuses never
-    // installed a mission there, and the visit may have another one in
-    // progress.
-    info!(
-        session_id = %session_id,
-        pending_id = %pending_id,
-        decision = %effective,
-        "MCP HITL decision applied"
-    );
 }
 
 type RecordingLeaseReply = tokio::sync::oneshot::Sender<Result<std::fs::File, String>>;
@@ -6662,6 +6506,7 @@ mod gwt_tests {
             mandate: None,
             quarantined: HashSet::new(),
             server_unverifiable: false,
+            memory: Default::default(),
             approved_instructions_fp: None,
             approved_instructions_text: None,
             server_card: None,
@@ -7112,8 +6957,9 @@ mod gwt_tests {
             .unwrap(),
         );
         insert_session(&state, sess);
-        sync_local_mandate_after_pdp_allow(&state, "s-mirror", "echo", None);
-        sync_local_mandate_after_pdp_allow(&state, "s-gone", "echo", None);
+        let step = sealed_step::RunningStep::new("m-mirror", "echo", None);
+        sync_local_mandate_after_pdp_allow(&state, "s-mirror", &step, None);
+        sync_local_mandate_after_pdp_allow(&state, "s-gone", &step, None);
         let g = state.lock_inner();
         assert!(
             g.sessions["s-mirror"].mandate.is_some(),
@@ -7651,7 +7497,7 @@ mod gwt_tests {
     fn gwt_allow_upstream_short_circuits_hitl() {
         let src = include_str!("main.rs");
         assert!(
-            src.contains("PdpGate::AllowUpstream => return None"),
+            src.contains("PdpGate::AllowUpstream(step) => return Ok(HitlAllow::Step(step))"),
             "access CheckStep Allow must go upstream, not fall into require_plan HITL"
         );
         assert!(
@@ -7793,10 +7639,13 @@ mod gwt_tests {
         insert_session(&state, sess);
         let args = json!({"name": "hello.txt"});
         let take = || {
-            sync_local_mandate_after_pdp_allow(&state, "s-drop", "read_demo_file", Some(&args));
+            let step = sealed_step::RunningStep::new("m-drop", "read_demo_file", Some(&args));
+            sync_local_mandate_after_pdp_allow(&state, "s-drop", &step, Some(&args));
             let g = state.lock_inner();
             let m = g.sessions["s-drop"].mandate.as_ref().unwrap();
-            m.inflight.clone().unwrap().1
+            assert_eq!(m.inflight.clone().unwrap().1, step.digest);
+            assert_eq!(m.inflight_run, step.run_id);
+            step
         };
         let mandate_of = |state: &GatewayState| {
             state.lock_inner().sessions["s-drop"]
@@ -7824,8 +7673,8 @@ mod gwt_tests {
             "the step is given back"
         );
 
-        let mut step = sealed_step::SealedStep::arm(&state, &base_session("s-drop"), Some(take()));
-        step.sending();
+        let step = sealed_step::SealedStep::arm(&state, &base_session("s-drop"), Some(take()));
+        step.sent_mark().store(true, Ordering::SeqCst);
         drop(step);
         for _ in 0..200 {
             if settled(&state) {
@@ -7851,7 +7700,7 @@ mod gwt_tests {
         drop(sealed_step::SealedStep::arm(
             &state,
             &base_session("s-quiet"),
-            Some("d".into()),
+            Some(sealed_step::RunningStep::new("m", "t", None)),
         ));
     }
 
@@ -7871,7 +7720,8 @@ mod gwt_tests {
         sess.mandate = Some(fresh);
         insert_session(&state, sess);
         let args = json!({"name": "hello.txt"});
-        sync_local_mandate_after_pdp_allow(&state, "s-sync-replace", "read_demo_file", Some(&args));
+        let step = sealed_step::RunningStep::new("m-fresh", "read_demo_file", Some(&args));
+        sync_local_mandate_after_pdp_allow(&state, "s-sync-replace", &step, Some(&args));
         {
             let mut g = state.inner.lock().unwrap();
             let m = g
@@ -8529,7 +8379,7 @@ mod gwt_tests {
         .await
         {
             PdpGate::ContinueLocal => {}
-            PdpGate::AllowUpstream | PdpGate::Stop(_) => {
+            PdpGate::AllowUpstream(_) | PdpGate::Stop(_) => {
                 panic!("expected ContinueLocal without AccessGuard")
             }
         }
@@ -8571,6 +8421,9 @@ mod gwt_tests {
     async fn gwt_finalize_mandate_settles_the_named_step_only() {
         let state = test_state();
         let args = json!({"name": "hello.txt"});
+        let running = |mission: &str, args: &Value| {
+            sealed_step::RunningStep::new(mission, "read_demo_file", Some(args))
+        };
         let sealed = |sid: &str| {
             let mut m = mandate::seal_mandate(
                 &format!("m-{sid}"),
@@ -8580,15 +8433,18 @@ mod gwt_tests {
                 unix_now(),
             )
             .unwrap();
+            let step = running(&m.mandate_id, &args);
+            let run = (step.mandate_id.as_str(), step.run_id.as_str());
             let mandate::CheckStepOutcome::Allow { call_digest, .. } =
-                mandate::check_step(&mut m, "read_demo_file", Some(&args))
+                mandate::check_run(&mut m, run.0, run.1, "read_demo_file", Some(&args))
             else {
                 panic!("allow");
             };
+            assert_eq!(call_digest, step.digest);
             let mut sess = base_session(sid);
             sess.mandate = Some(m);
             insert_session(&state, sess);
-            call_digest
+            step
         };
         let live = |sid: &str| {
             state.inner.lock().unwrap().sessions[sid]
@@ -8598,12 +8454,20 @@ mod gwt_tests {
         };
 
         let d = sealed("s-fin");
+        // Another call, the same call of another mission, another run.
+        for other in [
+            sealed_step::RunningStep::new(&d.mandate_id, "other-call", None),
+            sealed_step::RunningStep {
+                mandate_id: "m-other".into(),
+                ..d.clone()
+            },
+            running(&d.mandate_id, &args),
+        ] {
+            let committed = mandate::StepOutcome::Committed(json!({"ok": true}));
+            assert!(!finalize_mandate_upstream(&state, "s-fin", &other, committed).await);
+            assert!(live("s-fin").inflight.is_some(), "{other:?}");
+        }
         let committed = mandate::StepOutcome::Committed(json!({"ok": true}));
-        assert!(!finalize_mandate_upstream(&state, "s-fin", "other-call", committed.clone()).await);
-        assert!(
-            live("s-fin").inflight.is_some(),
-            "another call settles nothing"
-        );
         assert!(!finalize_mandate_upstream(&state, "s-fin", &d, committed).await);
         assert!(mandate::all_steps_done(&live("s-fin")));
         assert_eq!(live("s-fin").results.len(), 1);
@@ -8661,22 +8525,22 @@ mod gwt_tests {
             unix_now(),
         )
         .unwrap();
-        let mandate::CheckStepOutcome::Allow { call_digest, .. } =
-            mandate::check_step(&mut m, "read_demo_file", Some(&args))
-        else {
-            panic!("allow");
-        };
+        let step = sealed_step::RunningStep::new("m-lost", "read_demo_file", Some(&args));
+        assert!(matches!(
+            mandate::check_run(
+                &mut m,
+                "m-lost",
+                &step.run_id,
+                "read_demo_file",
+                Some(&args)
+            ),
+            mandate::CheckStepOutcome::Allow { .. }
+        ));
         let mut sess = base_session("s-lost");
         sess.mandate = Some(m);
         insert_session(&state, sess);
         assert!(
-            finalize_mandate_upstream(
-                &state,
-                "s-lost",
-                &call_digest,
-                mandate::StepOutcome::NotSent
-            )
-            .await,
+            finalize_mandate_upstream(&state, "s-lost", &step, mandate::StepOutcome::NotSent).await,
             "reported as interrupted"
         );
         // Asked three times (`SETTLE_ATTEMPTS`), then given up.
@@ -9855,6 +9719,7 @@ mod gwt_tests {
     ) -> Session {
         let mut sess = base_session(sid);
         let plan = mandate.as_ref().map(|m| m.contract_json.clone());
+        let mandate_id = mandate.as_ref().map(|m| m.mandate_id.clone());
         sess.mandate = mandate;
         sess.hitl_pendings.insert(
             "p-1".into(),
@@ -9866,7 +9731,7 @@ mod gwt_tests {
                 status,
                 plan_contract_json: plan.unwrap_or_default(),
                 plan_story_json: String::new(),
-                mandate_id: String::new(),
+                mandate_id: mandate_id.unwrap_or_default(),
                 sealed_digest: String::new(),
             },
         );
@@ -9905,7 +9770,9 @@ mod gwt_tests {
         let mut sess = session_with_pending(&state, "s-plan", &args, HitlStatus::Pending, None);
         // The call waits for a plan it submitted.
         let of_a_plan = |s: &mut Session| {
-            s.hitl_pendings.get_mut("p-1").unwrap().plan_contract_json = contract_json.clone();
+            let p = s.hitl_pendings.get_mut("p-1").unwrap();
+            p.plan_contract_json = contract_json.clone();
+            p.mandate_id = "m-1".into();
         };
         of_a_plan(&mut sess);
         of_a_plan(state.lock_inner().sessions.get_mut("s-plan").unwrap());
@@ -9955,7 +9822,7 @@ mod gwt_tests {
         rx.recv().await.unwrap();
         rx.recv().await.unwrap();
         let allow = call.await.unwrap().unwrap();
-        assert!(matches!(allow, HitlAllow::Step), "{allow:?}");
+        assert!(matches!(allow, HitlAllow::Step(_)), "{allow:?}");
         {
             let g = state.lock_inner();
             let live = &g.sessions["s-plan"];

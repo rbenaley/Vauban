@@ -7,7 +7,6 @@ use crate::ipc::ProxyMcpClient;
 use crate::models::session::{ProxySession, SessionStatus, SessionType};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
-use std::sync::Arc;
 use tracing::info;
 use uuid::Uuid;
 use vauban_db::schema::proxy_sessions::dsl::{
@@ -80,11 +79,12 @@ pub async fn resume_mcp_session(
 /// `event` of the supervisor's HITL decision, audited by web before it is
 /// sent to the proxy (which applies it and records `mcp_hitl_decided`).
 pub const HITL_DECISION_REQUESTED_EVENT: &str = "mcp_hitl_decision_requested";
-/// `event` of the line correcting a decision audited but never sent.
+/// `event` of the line correcting a decision audited that did not do what
+/// it says: never sent, or not applied by the proxy (its `reason`).
 pub const HITL_DECISION_NOT_APPLIED_EVENT: &str = "mcp_hitl_decision_requested_not_applied";
 
 /// The audited details of a supervisor's HITL decision (`reason` on the
-/// correcting line of one that was not sent).
+/// correcting line of one that was not sent or not applied).
 #[must_use]
 pub fn hitl_decision_audit_details(
     session_id: &str,
@@ -134,15 +134,13 @@ pub async fn audit_hitl_decision(
     crate::services::emit_audit_critical(state, event).await
 }
 
-/// Forward HITL approve|deny to the proxy.
+/// Forward HITL approve|deny to the proxy; its answer comes back on the
+/// receiver.
 pub fn hitl_decide(
-    proxy: &Arc<ProxyMcpClient>,
-    session_id: &str,
-    pending_id: &str,
-    decision: &str,
-    actor_user_id: &str,
-) -> AppResult<()> {
-    proxy.hitl_decision(session_id, pending_id, decision, actor_user_id)
+    proxy: &ProxyMcpClient,
+    sent: crate::ipc::SentDecision,
+) -> AppResult<tokio::sync::oneshot::Receiver<crate::ipc::HitlOutcome>> {
+    proxy.hitl_decision(sent)
 }
 
 fn ensure_mcp(session: &ProxySession) -> AppResult<()> {

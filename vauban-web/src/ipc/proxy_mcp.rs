@@ -18,6 +18,7 @@
 
 use crate::error::AppResult;
 use crate::ipc::correlated::{CorrelatedIpcCore, CorrelatedIpcErrorExt, deliver_or_warn};
+use crate::ipc::mcp_hitl_queue::{HitlOutcome, HitlQueue, SentDecision};
 use shared::messages::Message;
 use std::collections::HashMap;
 use std::io;
@@ -160,19 +161,11 @@ pub struct McpDiscovered {
     pub error: Option<String>,
 }
 
-/// Keep unparseable `expires_at` visible (do not hide a live pending).
-fn hitl_unexpired(expires_at: &str) -> bool {
-    match chrono::DateTime::parse_from_rfc3339(expires_at) {
-        Ok(t) => t > chrono::Utc::now(),
-        Err(_) => true,
-    }
-}
-
 pub struct ProxyMcpClient {
     core: CorrelatedIpcCore,
     pending_open_requests: StdMutex<HashMap<u64, oneshot::Sender<McpSessionOpened>>>,
     pending_discover_requests: StdMutex<HashMap<u64, oneshot::Sender<McpDiscovered>>>,
-    hitl_pendings: StdMutex<HashMap<String, McpHitlPendingEntry>>,
+    hitl: HitlQueue,
     /// Set after AppState is built — applies envelope auto-suspend DB updates.
     runtime: StdMutex<Option<crate::AppState>>,
     /// Hop-2 data pipe. `None` until the supervisor fds are attached.
@@ -187,7 +180,7 @@ impl ProxyMcpClient {
             core: CorrelatedIpcCore::from_fds(read_fd, write_fd)?,
             pending_open_requests: StdMutex::new(HashMap::new()),
             pending_discover_requests: StdMutex::new(HashMap::new()),
-            hitl_pendings: StdMutex::new(HashMap::new()),
+            hitl: HitlQueue::default(),
             runtime: StdMutex::new(None),
             data: StdMutex::new(None),
         }))
@@ -373,8 +366,7 @@ impl ProxyMcpClient {
     pub fn terminate_session(&self, session_id: &str, reason: &str) -> AppResult<()> {
         // A cut visit's HITL calls die with it, even if the IPC below is
         // lost: staff must not be able to approve them afterwards.
-        let _ =
-            (self.hitl_pendings.lock()).map(|mut g| g.retain(|_, e| e.session_id != session_id));
+        self.hitl.forget_visit(session_id);
         let request_id = self.core.alloc_id();
         let msg = Message::McpSessionTerminate {
             request_id,
@@ -418,64 +410,55 @@ impl ProxyMcpClient {
             .map_err(|e| e.into_app_ipc())
     }
 
-    /// Phase C: HITL approve|deny.
-    pub fn hitl_decision(
-        &self,
-        session_id: &str,
-        pending_id: &str,
-        decision: &str,
-        actor_user_id: &str,
-    ) -> AppResult<()> {
+    /// Phase C: HITL approve|deny. What the proxy did comes back on the
+    /// receiver ([`Self::hitl_outcome`]); an `Err` was not sent, and the
+    /// request waits again.
+    pub fn hitl_decision(&self, sent: SentDecision) -> AppResult<oneshot::Receiver<HitlOutcome>> {
         let request_id = self.core.alloc_id();
+        let pending_id = sent.entry.pending_id.clone();
         let msg = Message::McpHitlDecision {
             request_id,
-            session_id: session_id.to_string(),
-            pending_id: pending_id.to_string(),
-            decision: decision.to_string(),
-            actor_user_id: actor_user_id.to_string(),
+            session_id: sent.entry.session_id.clone(),
+            pending_id: pending_id.clone(),
+            decision: sent.decision.clone(),
+            actor_user_id: sent.actor_user_id.clone(),
         };
-        // Drop the local mirror only after the proxy accepted the IPC
-        // write. Removing first hid a still-pending PEP item from the queue.
+        // Noted before the write: the answer may come before it returns.
+        let answer = self.hitl.sending(request_id, sent);
         self.core
             .send_fire_and_forget(&msg)
+            .inspect_err(|_| self.hitl.not_sent(&pending_id))
             .map_err(|e| e.into_app_ipc())?;
-        if let Ok(mut g) = self.hitl_pendings.lock() {
-            g.remove(pending_id);
-        }
-        Ok(())
+        Ok(answer)
     }
 
     pub fn list_hitl_pendings(&self) -> Vec<McpHitlPendingEntry> {
-        match self.hitl_pendings.lock() {
-            Ok(mut g) => {
-                g.retain(|_, e| hitl_unexpired(&e.expires_at));
-                g.values().cloned().collect()
-            }
-            Err(_) => Vec::new(),
-        }
+        self.hitl.list()
     }
 
     pub fn get_hitl_pending(&self, pending_id: &str) -> Option<McpHitlPendingEntry> {
-        self.hitl_pendings.lock().ok().and_then(|g| {
-            g.get(pending_id)
-                .filter(|e| hitl_unexpired(&e.expires_at))
-                .cloned()
-        })
+        self.hitl.get(pending_id)
     }
 
     /// Takes the pending out of the queue so only one decider can act on
     /// it. Callers that do not forward a decision must `restore_hitl_pending`.
     pub fn claim_hitl_pending(&self, pending_id: &str) -> Option<McpHitlPendingEntry> {
-        let mut g = self.hitl_pendings.lock().ok()?;
-        match g.remove(pending_id) {
-            Some(e) if hitl_unexpired(&e.expires_at) => Some(e),
-            _ => None,
-        }
+        self.hitl.claim(pending_id)
     }
 
     pub fn restore_hitl_pending(&self, entry: McpHitlPendingEntry) {
-        if let Ok(mut g) = self.hitl_pendings.lock() {
-            g.entry(entry.pending_id.clone()).or_insert(entry);
+        self.hitl.restore(entry);
+    }
+
+    /// The proxy says what became of a request: the queue follows, then
+    /// the pages, the audit and the mail.
+    fn hitl_outcome(&self, request_id: u64, pending_id: &str, outcome: HitlOutcome) {
+        let sent = self.hitl.outcome(request_id, pending_id, &outcome);
+        let runtime = self.runtime.lock().ok().and_then(|g| g.clone());
+        if let Some(state) = runtime {
+            tokio::spawn(async move {
+                crate::services::mcp_hitl_outcome::follow(&state, sent, &outcome).await;
+            });
         }
     }
 
@@ -567,25 +550,20 @@ impl ProxyMcpClient {
                 let has_mission_seal =
                     !plan_story_json.trim().is_empty() || !plan_contract_json.trim().is_empty();
                 let requester_for_mail = requester_user_id.clone();
-                if let Ok(mut g) = self.hitl_pendings.lock() {
-                    g.insert(
-                        pending_id.clone(),
-                        McpHitlPendingEntry {
-                            session_id: session_id.clone(),
-                            pending_id: pending_id.clone(),
-                            tool: tool.clone(),
-                            args_blake3,
-                            expires_at,
-                            requester_user_id,
-                            requester_api_key_id,
-                            plan_contract_json,
-                            plan_story_json,
-                            mandate_id,
-                            sealed_digest,
-                            arguments_view,
-                        },
-                    );
-                }
+                self.hitl.add(McpHitlPendingEntry {
+                    session_id: session_id.clone(),
+                    pending_id: pending_id.clone(),
+                    tool: tool.clone(),
+                    args_blake3,
+                    expires_at,
+                    requester_user_id,
+                    requester_api_key_id,
+                    plan_contract_json,
+                    plan_story_json,
+                    mandate_id,
+                    sealed_digest,
+                    arguments_view,
+                });
                 let runtime = self.runtime.lock().ok().and_then(|g| g.clone());
                 if let Some(state) = runtime {
                     let sid = session_id;
@@ -624,6 +602,22 @@ impl ProxyMcpClient {
                         }
                     });
                 }
+            }
+            Message::McpHitlOutcome {
+                request_id,
+                session_id,
+                pending_id,
+                outcome,
+                reason,
+                still_pending,
+            } => {
+                debug!(session_id = %session_id, pending_id = %pending_id, outcome = %outcome, reason = %reason, still_pending, "MCP HITL outcome");
+                let outcome = HitlOutcome {
+                    outcome,
+                    reason,
+                    still_pending,
+                };
+                self.hitl_outcome(request_id, &pending_id, outcome);
             }
             Message::McpMandateDriftNotify {
                 session_id,
@@ -825,6 +819,7 @@ impl ProxyMcpClient {
             }
             Message::McpProxyReady => {
                 debug!("MCP proxy ready — reaping leftover live MCP rows");
+                self.hitl.clear();
                 let runtime = self.runtime.lock().ok().and_then(|g| g.clone());
                 if let Some(state) = runtime {
                     tokio::spawn(async move {
@@ -973,13 +968,6 @@ mod tests {
         assert!(src.contains("McpSessionSuspend"));
         assert!(src.contains("McpSessionResume"));
         assert!(src.contains("McpHitlDecision"));
-    }
-
-    #[test]
-    fn hitl_unexpired_keeps_future_and_unparseable() {
-        assert!(hitl_unexpired("2099-01-01T00:00:00Z"));
-        assert!(hitl_unexpired("not-a-timestamp"));
-        assert!(!hitl_unexpired("2020-01-01T00:00:00Z"));
     }
 
     #[test]

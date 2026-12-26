@@ -377,7 +377,7 @@ async fn a_regate_on_an_ended_visit_reads_the_end() {
         json!(1),
         "tools/call",
         &json!({"name": "echo"}),
-        relay_recheck::Recheck::Regate(None),
+        relay_recheck::Recheck::Regate,
         None,
     )
     .await;
@@ -399,31 +399,19 @@ async fn the_recheck_names_what_changed() {
     });
     assert!(matches!(
         relay_recheck::recheck(&e.state, &e.sid, &call),
-        Some(relay_recheck::Recheck::Regate(None))
+        Some(relay_recheck::Recheck::Regate)
     ));
     let gated = relay_recheck::CallRecheck::new("echo", Some(&args), true);
     assert!(relay_recheck::recheck(&e.state, &e.sid, &gated).is_none());
-    // A mission now runs: a call through on a classic approval meets it
-    // (and keeps the approval to give back); a step of it does not.
-    let ticket = HitlPending {
-        pending_id: "p-door".into(),
-        tool: "echo".into(),
-        args_blake3: args_blake3(Some(&args)),
-        expires_at: unix_now() + 600.0,
-        status: HitlStatus::Approved,
-        plan_contract_json: String::new(),
-        plan_story_json: String::new(),
-        mandate_id: String::new(),
-        sealed_digest: String::new(),
-    };
-    let ticketed =
-        relay_recheck::CallRecheck::new("echo", Some(&args), true).with_ticket(Some(ticket));
+    // A mission now runs: a call through on a classic approval meets it;
+    // a step of it does not.
+    let ticketed = relay_recheck::CallRecheck::new("echo", Some(&args), true).with_ticket(true);
     assert!(relay_recheck::recheck(&e.state, &e.sid, &ticketed).is_none());
     let sid = e.sid.clone();
     live(&e, |s| s.mandate = Some(echo_x_mission(&sid)));
     assert!(matches!(
         relay_recheck::recheck(&e.state, &e.sid, &ticketed),
-        Some(relay_recheck::Recheck::Regate(Some(ref t))) if t.pending_id == "p-door"
+        Some(relay_recheck::Recheck::Regate)
     ));
     assert!(relay_recheck::recheck(&e.state, &e.sid, &gated).is_none());
     live(&e, |s| s.mandate = None);

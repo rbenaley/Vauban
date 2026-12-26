@@ -276,91 +276,103 @@ async fn decide_web(
         return flash_redirect(flash.error("vauban-proxy-mcp unavailable"), list_url);
     };
 
-    let Some(pending) = proxy.claim_hitl_pending(&pending_id) else {
-        return flash_redirect(flash.error("HITL pending not found"), list_url);
+    // The decision runs to its end even if the supervisor's page is closed.
+    let proxy = proxy.clone();
+    let decision = decision.to_string();
+    let told = tokio::spawn(async move {
+        decide(
+            &state,
+            &proxy,
+            &auth_user,
+            &session_id,
+            &pending_id,
+            &decision,
+        )
+        .await
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "MCP HITL decision task failed");
+        Err(crate::services::mcp_hitl_outcome::NOT_CONFIRMED_MESSAGE.to_string())
+    });
+    let flash = match told {
+        Ok(done) => flash.success(done),
+        Err(why) => flash.error(why),
+    };
+    flash_redirect(flash, list_url)
+}
+
+/// Take the request, audit the decision, send it, and say what the proxy
+/// did with it. The pages, the audit's correction and the mail follow the
+/// proxy's answer ([`crate::services::mcp_hitl_outcome::follow`]).
+async fn decide(
+    state: &AppState,
+    proxy: &crate::ipc::ProxyMcpClient,
+    auth_user: &WebAuthUser,
+    session_id: &str,
+    pending_id: &str,
+    decision: &str,
+) -> Result<String, String> {
+    use crate::services::mcp_hitl_outcome as outcome;
+    let Some(pending) = proxy.claim_hitl_pending(pending_id) else {
+        return Err("HITL pending not found".into());
     };
     if pending.session_id != session_id {
         proxy.restore_hitl_pending(pending);
-        return flash_redirect(flash.error("HITL pending not found"), list_url);
+        return Err("HITL pending not found".into());
     }
     if pending.requester_user_id == auth_user.uuid {
         proxy.restore_hitl_pending(pending);
-        return flash_redirect(
-            flash.error("Separation of duties: you cannot decide your own pending"),
-            list_url,
-        );
+        return Err("Separation of duties: you cannot decide your own pending".into());
     }
 
     // Audited first: a decision the audit log does not confirm is never
     // sent, and the pending goes back to the queue.
+    let tool = pending.tool.clone();
     let details = |not_applied: Option<&str>| {
         crate::services::mcp_control::hitl_decision_audit_details(
-            &session_id,
-            &pending_id,
-            &pending.tool,
+            session_id,
+            pending_id,
+            &tool,
             decision,
             &auth_user.uuid,
             not_applied,
         )
     };
-    if let Err(e) = crate::services::mcp_control::audit_hitl_decision(&state, &details(None)).await
-    {
+    if let Err(e) = crate::services::mcp_control::audit_hitl_decision(state, &details(None)).await {
         proxy.restore_hitl_pending(pending);
         tracing::error!(session_id = %session_id, error = %e, "MCP HITL decision not sent: the audit did not confirm it");
-        return flash_redirect(flash.error(AUDIT_REFUSED_MESSAGE), list_url);
+        return Err(AUDIT_REFUSED_MESSAGE.into());
     }
 
-    if let Err(e) = crate::services::mcp_control::hitl_decide(
-        proxy,
-        &session_id,
-        &pending_id,
-        decision,
-        &auth_user.uuid,
-    ) {
-        let correction = details(Some("proxy_unreachable"));
-        proxy.restore_hitl_pending(pending);
-        tracing::warn!(session_id = %session_id, error = %e, "MCP HITL decision not sent");
-        if let Err(e) = crate::services::mcp_control::audit_hitl_decision(&state, &correction).await
-        {
-            tracing::error!(session_id = %session_id, error = %e, "MCP HITL decision correction not confirmed by the audit");
+    let sent = crate::ipc::SentDecision {
+        entry: pending,
+        decision: decision.to_string(),
+        actor_user_id: auth_user.uuid.clone(),
+        actor_username: auth_user.username.clone(),
+    };
+    let answer = match crate::services::mcp_control::hitl_decide(proxy, sent) {
+        Ok(answer) => answer,
+        Err(e) => {
+            tracing::warn!(session_id = %session_id, error = %e, "MCP HITL decision not sent");
+            let correction = details(Some("proxy_unreachable"));
+            if let Err(e) =
+                crate::services::mcp_control::audit_hitl_decision(state, &correction).await
+            {
+                tracing::error!(session_id = %session_id, error = %e, "MCP HITL decision correction not confirmed by the audit");
+            }
+            return Err(
+                "The decision could not be sent to vauban-proxy-mcp. It is still pending.".into(),
+            );
         }
-        return flash_redirect(
-            flash.error("The decision could not be sent to vauban-proxy-mcp. It is still pending."),
-            list_url,
-        );
+    };
+    match tokio::time::timeout(outcome::ANSWER_WAIT, answer).await {
+        Ok(Ok(did)) => outcome::sentence(decision, &did),
+        _ => {
+            tracing::warn!(session_id = %session_id, pending_id = %pending_id, "MCP HITL decision not confirmed by the proxy in time");
+            Err(outcome::NOT_CONFIRMED_MESSAGE.into())
+        }
     }
-
-    let _ = state
-        .broadcast
-        .send(
-            &crate::services::broadcast::WsChannel::AdminMcpSupervision,
-            crate::services::broadcast::WsMessage::signal(
-                "jit-notification",
-                &serde_json::json!({"type": "mcp_hitl_decided"}),
-            ),
-        )
-        .await;
-    crate::handlers::web::broadcast_mcp_hitl_badge(&state).await;
-    if let Err(e) = crate::services::mcp_mail::queue_hitl_decided(
-        &state,
-        &session_id,
-        &pending_id,
-        &pending.tool,
-        &pending.requester_user_id,
-        decision,
-        &auth_user.username,
-    )
-    .await
-    {
-        tracing::warn!(
-            session_id = %session_id,
-            pending_id = %pending_id,
-            error = %e,
-            "Failed to queue mcp.hitl_decided email"
-        );
-    }
-
-    flash_redirect(flash.success(format!("HITL {decision} recorded")), list_url)
 }
 
 fn sanitize_story_field(raw: &str) -> String {
@@ -577,20 +589,24 @@ mod tests {
         assert!(!shown.contains('Z'), "operator list must not dump raw …Z");
     }
 
+    /// The page, the audit and the mail follow the proxy's answer: the
+    /// handler itself tells nobody anything.
     #[test]
-    fn decide_web_broadcasts_sidebar_badge() {
-        let src = include_str!("mcp_hitl.rs");
-        let start = src
-            .find("async fn decide_web")
-            .expect("decide_web must exist");
-        let body = &src[start..];
+    fn only_the_proxys_answer_tells_the_pages_and_the_requester() {
+        let prod = include_str!("mcp_hitl.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        for told in ["broadcast_mcp_hitl_badge", "queue_hitl_decided"] {
+            assert!(!prod.contains(told), "{told}");
+            assert!(
+                include_str!("../../services/mcp_hitl_outcome.rs").contains(told),
+                "{told}"
+            );
+        }
         assert!(
-            body.contains("broadcast_mcp_hitl_badge"),
-            "HITL decide must push the sidebar badge"
-        );
-        assert!(
-            body.contains("queue_hitl_decided"),
-            "HITL decide must queue mcp.hitl_decided"
+            include_str!("../../ipc/proxy_mcp.rs").contains("mcp_hitl_outcome::follow("),
+            "the proxy's answer is followed"
         );
     }
 }

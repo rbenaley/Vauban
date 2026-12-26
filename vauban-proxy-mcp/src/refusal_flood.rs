@@ -93,7 +93,8 @@ pub(crate) const POLICY_REASONS: [&str; 16] = [
 /// tier, is no agent's refusal and is in neither list), a request past
 /// its visit's share of the relay (`relay_busy`, to retry once one in
 /// flight is answered).
-pub(crate) const NOT_POLICY_REASONS: [&str; 23] = [
+pub(crate) const NOT_POLICY_REASONS: [&str; 24] = [
+    "mission_in_progress",
     "pdp_unavailable",
     "step_inflight",
     "server_unverifiable",
@@ -262,6 +263,7 @@ mod tests {
         let src = [
             include_str!("main.rs"),
             include_str!("relay_recheck.rs"),
+            include_str!("mission_memory.rs"),
             include_str!("request_body.rs"),
             include_str!("tool_constraints.rs"),
             include_str!("vault.rs"),
@@ -346,6 +348,7 @@ mod tests {
                 "tool_not_allowed",
                 "tool_pending_or_drift",
                 crate::relay_recheck::REFUSED_WHILE_WAITING,
+                crate::mission_memory::MISSION_IN_PROGRESS,
             ]
             .map(String::from),
         );

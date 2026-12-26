@@ -308,6 +308,101 @@ pub fn fake_audit(state: &mut AppState, accept: bool) -> AuditLog {
     fake_audit_with(state, move |_, _| accept)
 }
 
+/// `(outcome, reason, still_pending)` a [`FakeMcpProxy`] answers a decision
+/// (`approve` | `deny`) with; `None` = no answer.
+pub type HitlAnswer = fn(&str) -> Option<(&'static str, &'static str, bool)>;
+
+/// The proxy that applies every decision as asked.
+pub fn as_decided(decision: &str) -> Option<(&'static str, &'static str, bool)> {
+    use shared::mcp_hitl_outcome as said;
+    let done = if decision == "approve" {
+        said::APPROVED
+    } else {
+        said::DENIED
+    };
+    Some((done, "", false))
+}
+
+/// The proxy's end of web's pipe: keeps what web sends and answers the HITL
+/// decisions, as the real one does. Dropped, its pipe is closed.
+pub struct FakeMcpProxy {
+    pipe: std::sync::Arc<shared::ipc::IpcChannel>,
+    received: std::sync::Arc<std::sync::Mutex<Vec<shared::messages::Message>>>,
+    answer: std::sync::Arc<std::sync::Mutex<HitlAnswer>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeMcpProxy {
+    pub fn new(pipe: shared::ipc::IpcChannel) -> Self {
+        use shared::messages::Message;
+        let pipe = std::sync::Arc::new(pipe);
+        let received = std::sync::Arc::<std::sync::Mutex<Vec<Message>>>::default();
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(as_decided as HitlAnswer));
+        let stop = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let (own, kept) = (pipe.clone(), received.clone());
+        let (say, over) = (answer.clone(), stop.clone());
+        let reader = std::thread::spawn(move || {
+            while !std::sync::atomic::AtomicBool::load(&over, std::sync::atomic::Ordering::SeqCst) {
+                let Ok(msg) = own.try_recv() else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                };
+                kept.lock().unwrap().push(msg.clone());
+                if let Message::McpHitlDecision {
+                    request_id,
+                    session_id,
+                    pending_id,
+                    decision,
+                    ..
+                } = msg
+                {
+                    let said = (*say.lock().unwrap())(&decision);
+                    if let Some((outcome, reason, still_pending)) = said {
+                        let _ = own.send(&Message::McpHitlOutcome {
+                            request_id,
+                            session_id,
+                            pending_id,
+                            outcome: outcome.into(),
+                            reason: reason.into(),
+                            still_pending,
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            pipe,
+            received,
+            answer,
+            stop,
+            reader: Some(reader),
+        }
+    }
+
+    pub fn send(&self, msg: &shared::messages::Message) -> shared::ipc::Result<()> {
+        self.pipe.send(msg)
+    }
+
+    pub fn answer_with(&self, answer: HitlAnswer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    /// What web sent since the last call.
+    pub fn take_received(&self) -> Vec<shared::messages::Message> {
+        std::mem::take(&mut *self.received.lock().unwrap())
+    }
+}
+
+impl Drop for FakeMcpProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
 /// [`fake_audit`] whose answer depends on the event: `decide(type,
 /// details)` acknowledges (`true`) or refuses it.
 pub fn fake_audit_deciding(

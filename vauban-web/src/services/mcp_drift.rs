@@ -201,7 +201,20 @@ pub async fn apply_mandate_drift(
 /// The notify crosses one pipe: it is late by milliseconds, not minutes.
 const DRIFT_AFTER_LEAVING: chrono::Duration = chrono::Duration::seconds(60);
 
-/// `true` when the visit's own user ended it within
+/// Why the proxy ends a visit by itself: its drift may be found just after,
+/// by a check of access that was under way.
+const ENDED_BY_THE_PROXY: &[&str] = &[
+    "session_expired",
+    "foreign_mcp_session_id",
+    "refusal_flood",
+    "recording_limit",
+    "clientinfo_drift",
+    "unsupported_protocol_version",
+    "missing_client_info",
+    "upstream_protocol_version",
+];
+
+/// `true` when the visit's own user, or the proxy, ended it within
 /// [`DRIFT_AFTER_LEAVING`]: its end becomes the drift's, once (the update
 /// is the claim), and the sanction applies as to a live visit. Its decision
 /// is written by the next recheck pass, as for any cut left undecided. A
@@ -212,11 +225,18 @@ async fn drift_takes_over(state: &AppState, session: &ProxySession) -> Result<bo
         proxy_sessions::table
             .filter(proxy_sessions::id.eq(session.id))
             .filter(proxy_sessions::status.eq("terminated"))
-            .filter(proxy_sessions::termination_reason.eq_any([
-                crate::services::access_decision::REASON_OWNER_ENDED,
-                "user_terminated",
-            ]))
-            .filter(proxy_sessions::decision_by_id.eq(session.user_id))
+            .filter(
+                proxy_sessions::termination_reason
+                    .eq_any([
+                        crate::services::access_decision::REASON_OWNER_ENDED,
+                        "user_terminated",
+                    ])
+                    .and(proxy_sessions::decision_by_id.eq(session.user_id))
+                    .or(proxy_sessions::termination_reason
+                        .eq_any(ENDED_BY_THE_PROXY)
+                        .and(proxy_sessions::decision_by_id.is_null()))
+                    .assume_not_null(),
+            )
             .filter(proxy_sessions::disconnected_at.gt(chrono::Utc::now() - DRIFT_AFTER_LEAVING)),
     )
     .set((

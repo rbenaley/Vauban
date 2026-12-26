@@ -131,6 +131,11 @@ pub struct MandateState {
     /// twice, and a replay gives the last answer.
     #[serde(default)]
     pub answered: Vec<String>,
+    /// The run of the step in flight: the name the caller gave this one
+    /// permission. A settle names it, so the settle of an earlier run of the
+    /// same call (sent twice, or late) never frees this one.
+    #[serde(default)]
+    pub inflight_run: String,
 }
 
 /// What happened to the call of the step in flight.
@@ -159,6 +164,13 @@ pub const OUTCOME_UNKNOWN: &str = "unknown";
 pub const REASON_STEP_OUTCOME_UNKNOWN: &str = "step_outcome_unknown";
 /// CheckStep refusal once a mission is interrupted.
 pub const REASON_MISSION_INTERRUPTED: &str = "mission_interrupted";
+/// CheckStep refusal of a call that is no step of a mission whose steps are
+/// all done: the last one ended while the call was on its way. Not a drift,
+/// the access rule decides on the call again.
+pub const REASON_MISSION_DONE: &str = "mission_done";
+/// CheckStep refusal of a call sent under another mission than the one the
+/// visit has now. Not a drift: the call never knew this mission.
+pub const REASON_MISSION_CHANGED: &str = "mission_changed";
 
 impl StepOutcome {
     /// Wire form of the outcome (`SettleMcpMandateStep.outcome`).
@@ -556,6 +568,7 @@ pub fn seal_mandate(
         expires_at: now + MISSION_TTL_DEFAULT_SECS,
         interrupted: None,
         answered: Vec::new(),
+        inflight_run: String::new(),
     })
 }
 
@@ -620,6 +633,44 @@ pub fn pep_treat_as_require_plan(require_plan: bool, mandate: Option<&MandateSta
     require_plan || mandate.is_some_and(pep_mandate_active)
 }
 
+/// [`check_step`] for one named run of one mission: the step allowed is in
+/// flight under `run`, and [`settle_run`] settles that run only.
+pub fn check_run(
+    mandate: &mut MandateState,
+    mandate_id: &str,
+    run: &str,
+    tool: &str,
+    args: Option<&Value>,
+) -> CheckStepOutcome {
+    if mandate.mandate_id != mandate_id {
+        return CheckStepOutcome::Deny {
+            reason: REASON_MISSION_CHANGED,
+        };
+    }
+    let outcome = check_step(mandate, tool, args);
+    if matches!(outcome, CheckStepOutcome::Allow { .. }) {
+        mandate.inflight_run = run.to_string();
+    }
+    outcome
+}
+
+/// Settle one run of one mission ([`settle_step`]). No effect when the
+/// mission is another one, or when the step in flight is another run: a
+/// late answer never touches the next mission, and a settle delivered
+/// twice never frees the next run of the same call.
+pub fn settle_run(
+    mandate: &mut MandateState,
+    mandate_id: &str,
+    run: &str,
+    call_digest: &str,
+    outcome: StepOutcome,
+) -> bool {
+    if mandate.mandate_id != mandate_id || mandate.inflight_run != run {
+        return false;
+    }
+    settle_step(mandate, call_digest, outcome)
+}
+
 /// Settle the step in flight. Acts only when `call_digest` names it, so a
 /// late or foreign settle never touches another step. Returns `true` when
 /// the mission is now interrupted.
@@ -631,6 +682,7 @@ pub fn settle_step(mandate: &mut MandateState, call_digest: &str, outcome: StepO
         return false;
     }
     mandate.inflight = None;
+    mandate.inflight_run.clear();
     match outcome {
         StepOutcome::Committed(body) => {
             mandate.answered.push(step_id.clone());
@@ -786,6 +838,11 @@ pub fn check_step(
     if candidates.is_empty() {
         if let Some(replay) = replay {
             return replay;
+        }
+        if all_steps_done(mandate) {
+            return CheckStepOutcome::Deny {
+                reason: REASON_MISSION_DONE,
+            };
         }
         // Wrong args for a declared operation → explicit drift deny.
         let op_declared = mandate
@@ -1778,5 +1835,90 @@ mod tests {
         rollback_inflight(&mut m);
         allow(&mut m, "backup");
         assert!(settle_inflight(&mut m, StepOutcome::Unknown));
+    }
+
+    fn run_of(m: &mut MandateState, run: &str, tool: &str) -> String {
+        let id = m.mandate_id.clone();
+        match check_run(m, &id, run, tool, None) {
+            CheckStepOutcome::Allow { call_digest, .. } => call_digest,
+            other => panic!("{tool}: {other:?}"),
+        }
+    }
+
+    /// A settle delivered twice: the second one lands while the next run of
+    /// the same call is in flight, and frees nothing.
+    #[test]
+    fn a_settle_delivered_twice_never_frees_the_next_run() {
+        let mut m = plan_of(&[("1", "echo")], &[]);
+        let digest = run_of(&mut m, "r1", "echo");
+        let settle = |m: &mut MandateState, run: &str| {
+            settle_run(m, "m1", run, &digest, StepOutcome::NotSent)
+        };
+        settle(&mut m, "r1");
+        assert!(m.inflight.is_none(), "given back");
+        run_of(&mut m, "r2", "echo");
+        settle(&mut m, "r1");
+        assert_eq!(
+            m.inflight,
+            Some(("1".into(), digest.clone())),
+            "still in flight"
+        );
+        assert!(m.steps[0].consumed);
+        settle(&mut m, "r2");
+        assert!(m.inflight.is_none());
+    }
+
+    /// The answer of a mission that ended names it: the next mission, with
+    /// the same call in flight, is left alone.
+    #[test]
+    fn a_late_answer_never_touches_the_next_mission() {
+        let mut next = plan_of(&[("1", "echo")], &[]);
+        next.mandate_id = "m2".into();
+        let digest = run_of(&mut next, "r", "echo");
+        for outcome in [StepOutcome::Unknown, StepOutcome::NotSent] {
+            assert!(!settle_run(&mut next, "m1", "r", &digest, outcome));
+            assert!(next.inflight.is_some() && next.interrupted.is_none());
+        }
+        assert_eq!(
+            check_run(&mut next, "m1", "r2", "echo", None),
+            CheckStepOutcome::Deny {
+                reason: "mission_changed"
+            }
+        );
+    }
+
+    /// A call that arrives as the last step ends is no drift: the mission
+    /// is over, and a step of it is still answered from memory.
+    #[test]
+    fn a_call_after_the_last_step_is_no_drift() {
+        let mut m = plan_of(&[("1", "echo")], &[]);
+        run(&mut m, "echo", "said");
+        let CheckStepOutcome::Deny { reason } = check_step(&mut m, "other", None) else {
+            panic!("never planned");
+        };
+        assert_eq!(reason, "mission_done");
+        assert!(!is_perimeter_drift(reason) && !is_perimeter_drift("mission_changed"));
+        assert!(matches!(
+            check_step(&mut m, "echo", None),
+            CheckStepOutcome::Replay { .. }
+        ));
+    }
+
+    /// A mission stored before runs were named still loads, and settles.
+    #[test]
+    fn a_mission_stored_before_runs_were_named_loads() {
+        let mut m = plan_of(&[("1", "echo")], &[]);
+        let digest = run_of(&mut m, "", "echo");
+        let mut stored = serde_json::to_value(&m).unwrap();
+        stored.as_object_mut().unwrap().remove("inflight_run");
+        let mut m: MandateState = serde_json::from_value(stored).unwrap();
+        settle_run(
+            &mut m,
+            "m1",
+            "",
+            &digest,
+            StepOutcome::Committed(json!("ok")),
+        );
+        assert!(all_steps_done(&m));
     }
 }

@@ -56,6 +56,7 @@ pub(crate) fn e2e_session(sid: &str, token: &str) -> Session {
         clientinfo_pin: false,
         hitl_pendings: HashMap::new(),
         mandate: None,
+        memory: Default::default(),
         quarantined: HashSet::new(),
         server_unverifiable: false,
         approved_instructions_fp: None,

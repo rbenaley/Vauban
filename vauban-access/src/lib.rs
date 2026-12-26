@@ -31,6 +31,19 @@ pub mod virtual_group;
 pub mod virtual_secret_group;
 pub use vauban_db::schema;
 
+/// How long one turn of the background tasks lasts.
+const DRIVE_FOR: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Give the runtime's background tasks (the expired missions' sweep, the
+/// connections of the pool) a turn. The runtime runs on this thread, so a
+/// task spawned on it moves only while something is waited for on it:
+/// without this turn it would run only when a request comes.
+pub fn drive_background(rt: Option<&tokio::runtime::Runtime>) {
+    if let Some(rt) = rt {
+        rt.block_on(async { tokio::time::sleep(DRIVE_FOR).await });
+    }
+}
+
 #[cfg(test)]
 mod approval_audit_tests;
 #[cfg(test)]

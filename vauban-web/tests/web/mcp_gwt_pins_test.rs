@@ -305,15 +305,10 @@ fn gwt_sidebar_mcp_badges_broadcast_oob_on_notifications() {
         pending.contains("broadcast_mcp_hitl_badge"),
         "McpHitlPendingNotify must push the HITL sidebar badge"
     );
-    let decide = include_str!("../../src/handlers/web/mcp_hitl.rs");
+    let outcome = include_str!("../../src/services/mcp_hitl_outcome.rs");
     assert!(
-        decide.contains("broadcast_mcp_hitl_badge"),
-        "HITL decide (web) must push the HITL sidebar badge"
-    );
-    let api = include_str!("../../src/handlers/web/mcp_hitl.rs");
-    assert!(
-        api.contains("broadcast_mcp_hitl_badge"),
-        "HITL decide must push the HITL sidebar badge"
+        outcome.contains("broadcast_mcp_hitl_badge"),
+        "the end of a request must push the HITL sidebar badge"
     );
     let contest = include_str!("../../src/handlers/web/access_contestation.rs");
     assert!(
@@ -552,15 +547,10 @@ fn gwt_mcp_mailer_hooks_outbox_only() {
         pending.contains("queue_hitl_pending"),
         "McpHitlPendingNotify must queue mcp.hitl_pending"
     );
-    let decide = include_str!("../../src/handlers/web/mcp_hitl.rs");
+    let outcome = include_str!("../../src/services/mcp_hitl_outcome.rs");
     assert!(
-        decide.contains("queue_hitl_decided"),
-        "HITL decide (web) must queue mcp.hitl_decided"
-    );
-    let api = include_str!("../../src/handlers/web/mcp_hitl.rs");
-    assert!(
-        api.contains("queue_hitl_decided"),
-        "HITL decide must queue mcp.hitl_decided"
+        outcome.contains("queue_hitl_decided"),
+        "a decision the proxy applied must queue mcp.hitl_decided"
     );
     let contest = include_str!("../../src/handlers/web/access_contestation.rs");
     let open_start = contest
@@ -672,10 +662,10 @@ fn gwt_api_mcp_open_requires_vbn() {
         src.contains("requires a vbn_ API key") && src.contains("AppError::Authorization"),
         "MCP hop 1 API without vbn_ must be Authorization (403), not Internal 500"
     );
-    let hitl = include_str!("../../src/handlers/web/mcp_hitl.rs");
+    let hitl = include_str!("../../src/services/mcp_hitl_outcome.rs");
     assert!(
         hitl.contains("mcp_hitl_decided"),
-        "HITL decide must emit the list-refresh event"
+        "the end of a request must emit the list-refresh event"
     );
 }
 
@@ -721,7 +711,7 @@ fn gwt_mission_ttl_uses_distinct_error() {
 fn gwt_pdp_pep_wiring_pins() {
     let proxy = include_str!("../../../vauban-proxy-mcp/src/main.rs");
     assert!(
-        proxy.contains("PdpGate::AllowUpstream => return None"),
+        proxy.contains("PdpGate::AllowUpstream(step) => return Ok(HitlAllow::Step(step))"),
         "supervised Allow must short-circuit HITL"
     );
     assert!(
@@ -854,8 +844,9 @@ fn gwt_empty_asset_groups_is_not_a_catalogue_grant() {
     );
 }
 
+/// A decision whose IPC write fails gives the request back to the list.
 #[test]
-fn gwt_hitl_mirror_drops_after_ipc_write() {
+fn gwt_hitl_mirror_comes_back_when_the_ipc_write_fails() {
     let src = include_str!("../../src/ipc/proxy_mcp.rs");
     let start = src.find("pub fn hitl_decision").expect("hitl_decision");
     let body = &src[start..];
@@ -864,13 +855,10 @@ fn gwt_hitl_mirror_drops_after_ipc_write() {
     let send_at = fn_src
         .find("send_fire_and_forget")
         .expect("HITL decide must send IPC");
-    let remove_at = fn_src
-        .find("g.remove(pending_id)")
-        .expect("HITL decide must drop the local mirror");
-    assert!(
-        send_at < remove_at,
-        "web HITL mirror must drop only after the proxy IPC write"
-    );
+    let back_at = fn_src
+        .find("self.hitl.not_sent(&pending_id)")
+        .expect("an unsent decision must give the request back");
+    assert!(send_at < back_at);
 }
 
 /// JSON is not HTML: the HITL signals go through `WsMessage::signal`
@@ -879,8 +867,8 @@ fn gwt_hitl_mirror_drops_after_ipc_write() {
 fn gwt_mcp_ws_hitl_signals_are_escaped_and_supervisor_only() {
     for (name, src) in [
         (
-            "mcp_hitl.rs",
-            include_str!("../../src/handlers/web/mcp_hitl.rs"),
+            "mcp_hitl_outcome.rs",
+            include_str!("../../src/services/mcp_hitl_outcome.rs"),
         ),
         ("proxy_mcp.rs", include_str!("../../src/ipc/proxy_mcp.rs")),
     ] {

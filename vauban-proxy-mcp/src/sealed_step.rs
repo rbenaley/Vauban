@@ -7,14 +7,26 @@
 //! [`SealedStep`] settles it either
 //! way: by [`SealedStep::settle`] on every normal path, or on drop, as
 //! `NotSent` before the request could reach the server and `Unknown`
-//! after (the mission is interrupted: a step never runs twice).
+//! after (the mission is interrupted: a step never runs twice). "After"
+//! starts when the call holds the connection and passed its last check, not
+//! while it waits its turn. A classic approval the call spent is given back
+//! on the same terms.
+//!
+//! Every step goes under the name of its mission and of its own run
+//! ([`RunningStep`]): what comes late settles that run, or nothing.
 //!
 //! The same guard writes the result line of a dropped call, sealed step or
 //! not: its intent is on record, and an auditor must read how it ended.
 
 use tracing::{error, warn};
 
+use crate::mission_memory::{self, CallKey};
+use crate::visit_policy::HitlPending;
 use crate::{GatewayState, Session, finalize_mandate_upstream, mandate};
+use serde_json::Value;
+use shared::access_guard::StepRun;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Largest plan (Contract JSON) an agent may submit. A plan travels to web
 /// for the approver and to access for the seal, over pipes that refuse a
@@ -81,13 +93,45 @@ pub fn answered(status: u16, body: &serde_json::Value) -> mandate::StepOutcome {
     }
 }
 
+/// One run of one step of one mission.
+#[derive(Debug, Clone)]
+pub struct RunningStep {
+    pub mandate_id: String,
+    /// Unique for the visit: a settle that comes twice, or late, never
+    /// frees the next run.
+    pub run_id: String,
+    /// The digest access and the local copy keep the step in flight under.
+    pub digest: String,
+    pub key: CallKey,
+}
+
+impl RunningStep {
+    pub fn new(mandate_id: &str, tool: &str, args: Option<&Value>) -> Self {
+        Self {
+            mandate_id: mandate_id.to_string(),
+            run_id: uuid::Uuid::new_v4().to_string(),
+            digest: mandate::digest_call_body(tool, args),
+            key: mission_memory::key(tool, args),
+        }
+    }
+
+    pub fn run(&self) -> StepRun<'_> {
+        StepRun {
+            mandate_id: &self.mandate_id,
+            run_id: &self.run_id,
+        }
+    }
+}
+
 pub struct SealedStep {
     state: GatewayState,
     session_id: String,
-    /// The digest the step was allowed under; `None` once settled, or for
-    /// a call that is no sealed step.
-    digest: Option<String>,
-    may_have_sent: bool,
+    /// The run the call was allowed as; `None` once settled, or for a call
+    /// that is no sealed step.
+    running: Option<RunningStep>,
+    /// The classic approval the call spent, until it is settled.
+    ticket: Option<HitlPending>,
+    may_have_sent: Arc<AtomicBool>,
     /// The tool of a call whose intent is recorded and whose result is not
     /// yet: a dropped request writes it as `unknown`.
     owed: Option<(String, Option<String>, serde_json::Value)>,
@@ -99,12 +143,13 @@ pub struct SealedStep {
 pub const REQUEST_DROPPED: &str = "request_dropped";
 
 impl SealedStep {
-    pub fn arm(state: &GatewayState, sess: &Session, digest: Option<String>) -> Self {
+    pub fn arm(state: &GatewayState, sess: &Session, running: Option<RunningStep>) -> Self {
         Self {
             state: state.clone(),
             session_id: sess.session_id.clone(),
-            digest,
-            may_have_sent: false,
+            running,
+            ticket: None,
+            may_have_sent: Arc::default(),
             owed: None,
             user_id: sess.user_id.clone(),
         }
@@ -120,41 +165,62 @@ impl SealedStep {
         self.owed = None;
     }
 
-    /// From here on the request may reach the server.
-    pub fn sending(&mut self) {
-        self.may_have_sent = true;
+    /// The call spent this classic approval.
+    pub fn holding(mut self, ticket: Option<HitlPending>) -> Self {
+        self.ticket = ticket;
+        self
     }
 
-    /// Settle the step with `outcome`. The settle itself runs to its end
-    /// even if this request is dropped meanwhile. `true` when the mission
-    /// was interrupted.
+    /// To set right before the write: from then on the request may reach
+    /// the server.
+    pub fn sent_mark(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.may_have_sent)
+    }
+
+    fn give_back_ticket(&mut self, not_sent: bool) {
+        if let Some(ticket) = self.ticket.take()
+            && not_sent
+        {
+            put_back_ticket(&self.state, &self.session_id, ticket);
+        }
+    }
+
+    /// Settle the step with `outcome`, and give the approval of a call that
+    /// was not sent back at once. The settle itself runs to its end even if
+    /// this request is dropped meanwhile. `true` when the mission was
+    /// interrupted.
     pub async fn settle(mut self, outcome: mandate::StepOutcome) -> bool {
-        let Some(digest) = self.digest.take() else {
+        self.give_back_ticket(outcome == mandate::StepOutcome::NotSent);
+        let Some(running) = self.running.take() else {
             return false;
         };
         let state = self.state.clone();
         let sid = self.session_id.clone();
-        tokio::spawn(async move { finalize_mandate_upstream(&state, &sid, &digest, outcome).await })
-            .await
-            .unwrap_or(false)
+        tokio::spawn(
+            async move { finalize_mandate_upstream(&state, &sid, &running, outcome).await },
+        )
+        .await
+        .unwrap_or(false)
     }
 }
 
 impl Drop for SealedStep {
     fn drop(&mut self) {
-        let (digest, owed) = (self.digest.take(), self.owed.take());
-        if digest.is_none() && owed.is_none() {
+        let sent = self.may_have_sent.load(Ordering::SeqCst);
+        self.give_back_ticket(!sent);
+        let (running, owed) = (self.running.take(), self.owed.take());
+        if running.is_none() && owed.is_none() {
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let outcome = if self.may_have_sent {
+        let outcome = if sent {
             mandate::StepOutcome::Unknown
         } else {
             mandate::StepOutcome::NotSent
         };
-        warn!(session_id = %self.session_id, may_have_sent = self.may_have_sent, "tools/call dropped before it was settled");
+        warn!(session_id = %self.session_id, may_have_sent = sent, "tools/call dropped before it was settled");
         let state = self.state.clone();
         let sid = self.session_id.clone();
         rt.spawn(async move {
@@ -174,10 +240,28 @@ impl Drop for SealedStep {
             {
                 error!(session_id = %sid, tool, error = %e, "result of a dropped call not recorded");
             }
-            if let Some(digest) = digest {
-                finalize_mandate_upstream(&state, &sid, &digest, outcome).await;
+            if let Some(running) = running {
+                finalize_mandate_upstream(&state, &sid, &running, outcome).await;
             }
         });
+    }
+}
+
+/// Put back a classic approval spent by a call that was not sent: a human
+/// who approved it is not asked again. One that expired meanwhile is purged
+/// by the next call as usual, and an ended visit keeps none.
+fn put_back_ticket(state: &GatewayState, session_id: &str, ticket: HitlPending) {
+    if let Some(live) = state
+        .lock_inner()
+        .sessions
+        .get_mut(session_id)
+        .filter(|s| !s.terminated)
+    {
+        live.memory
+            .remember((ticket.tool.clone(), ticket.args_blake3.clone()));
+        live.hitl_pendings
+            .entry(ticket.pending_id.clone())
+            .or_insert(ticket);
     }
 }
 
@@ -290,9 +374,9 @@ mod invariants {
         let decide = between(
             hitl,
             "let (outcome, created) = {",
-            "HitlCallOutcome::AllowStep => return Ok(HitlAllow::Step),",
+            "HitlCallOutcome::AllowStep(step) => return Ok(HitlAllow::Step(step)),",
         );
-        assert!(decide.contains("mandate::check_step("));
+        assert!(decide.contains("mandate::check_run("));
         let pdp = between(prod, "async fn pdp_check_via_access(", "\n}\n");
         let pdp_allow = between(
             pdp,
@@ -323,6 +407,6 @@ mod invariants {
                 "no await between a step put in flight and its guard: {name}"
             );
         }
-        assert!(hitl.contains("PdpGate::AllowUpstream => return Ok(HitlAllow::Step),"));
+        assert!(hitl.contains("PdpGate::AllowUpstream(step) => return Ok(HitlAllow::Step(step)),"));
     }
 }
