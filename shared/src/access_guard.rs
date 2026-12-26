@@ -909,6 +909,26 @@ mod tests {
     /// Test sink that just counts each metric callback. We use this in
     /// every test that constructs an `AccessGuard` so we can prove the
     /// counters are wired correctly to each decision branch.
+    /// A refusal keeps its reason from access to the agent; one this proxy
+    /// does not know is not passed on as it is.
+    #[test]
+    fn the_reason_of_a_refused_step_reaches_the_proxy() {
+        use crate::mcp_mandate as m;
+        for reason in [
+            m::REASON_MISSION_INTERRUPTED,
+            m::REASON_MISSION_DONE,
+            m::REASON_MISSION_CHANGED,
+            "step_not_in_contract",
+            "no_mandate",
+        ] {
+            assert_eq!(leak_mcp_reason(reason), reason);
+        }
+        assert_ne!(
+            leak_mcp_reason("a word\nof a later access"),
+            "a word\nof a later access"
+        );
+    }
+
     #[derive(Default)]
     struct CountingMetrics {
         granted: AtomicU64,

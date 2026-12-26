@@ -286,6 +286,16 @@ mod tests {
     }
 
     #[test]
+    fn a_request_past_its_time_cannot_be_taken() {
+        let q = HitlQueue::default();
+        let mut old = entry("p");
+        old.expires_at = "2020-01-01T00:00:00Z".into();
+        q.add(old);
+        assert!(q.claim("p").is_none());
+        assert!(q.lock().open.is_empty() && q.lock().claimed.is_empty());
+    }
+
+    #[test]
     fn a_decision_never_answered_leaves_with_its_request() {
         let q = HitlQueue::default();
         let mut old = entry("p");

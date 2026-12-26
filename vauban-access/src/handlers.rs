@@ -1889,9 +1889,13 @@ pub(crate) async fn handle_check_access_by_uuid(
             max_session_duration: None,
         })
     };
-    // The database did not answer: still no access, and said as such, never
-    // as a right withdrawn.
-    let unread = |what: &str| AccessResponse::Error(format!("access not read: {what}"));
+    // The database did not answer: still no access. An MCP visit hears that
+    // access could not tell, never that its right was withdrawn; the other
+    // protocols hear a denial.
+    let unread = |what: &str| match protocol {
+        "mcp" => AccessResponse::Error(format!("access not read: {what}")),
+        _ => denied(),
+    };
 
     let user_uuid_parsed = match Uuid::parse_str(user_uuid) {
         Ok(u) => u,
@@ -8310,6 +8314,87 @@ mod tests {
         )
         .await;
         assert!(matches!(out, AccessResponse::McpEffectiveTools { tools } if tools.is_empty()));
+    }
+
+    /// Whichever read fails on the way to the answer, access says that it
+    /// could not tell, on both questions the proxy and web ask.
+    #[tokio::test]
+    async fn attack_no_failed_read_is_a_right_withdrawn() {
+        use crate::schema::assets;
+        let one_connection = |url: &str| -> DbPool {
+            Pool::builder(AsyncDieselConnectionManager::<AsyncPgConnection>::new(url))
+                .max_size(1)
+                .build()
+                .unwrap()
+        };
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://vauban_test:vauban_test@localhost/vauban_test".to_string()
+        });
+        let pool = test_pool().await;
+        let fx = make_vsa_fixture(&pool, "mcp_unread", vec!["mcp"]).await;
+        let mut conn = pool.get().await.unwrap();
+        let asset: Uuid = diesel::update(assets::table.filter(assets::id.eq(fx.asset_id)))
+            .set(assets::connection_config.eq(serde_json::json!({"allowed_tools": ["echo"]})))
+            .returning(assets::uuid)
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        let (user, asset) = (fx.user_uuid.clone(), asset.to_string());
+        for table in [
+            "users",
+            "assets",
+            "user_groups",
+            "asset_asset_groups",
+            "access_rules",
+        ] {
+            // Hides the real table from this connection only, new each time:
+            // a query it already prepared would still read the real one.
+            let own = one_connection(&url);
+            let mut conn = own.get().await.unwrap();
+            diesel::sql_query(format!("CREATE TEMP TABLE {table} (nothing int)"))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let tools = compute_mcp_effective_tools(&mut conn, &user, &asset).await;
+            let access = handle_check_access_by_uuid(&mut conn, &user, &asset, "mcp").await;
+            // The other protocols are answered a denial, as ever.
+            for protocol in ["ssh", "rdp", "sftp", "postgresql", "iacs_tunnel"] {
+                let other = handle_check_access_by_uuid(&mut conn, &user, &asset, protocol).await;
+                assert!(
+                    matches!(
+                        other,
+                        AccessResponse::AccessChecked(AccessCheckResult { allowed: false, .. })
+                    ),
+                    "{table} {protocol}: {other:?}"
+                );
+            }
+            assert!(
+                matches!(tools, Err(ToolsError::Database(_))),
+                "{table}: {tools:?}"
+            );
+            assert!(
+                matches!(access, AccessResponse::Error(_)),
+                "{table}: {access:?}"
+            );
+        }
+        assert!(matches!(
+            handle_check_access_by_uuid(&mut conn, &user, &asset, "mcp").await,
+            AccessResponse::AccessChecked(AccessCheckResult { allowed: true, .. })
+        ));
+        drop(conn);
+        cleanup_vsa_fixture(&pool, &fx).await;
+
+        // The whole request, over a database whose tables are out of reach.
+        let blind = one_connection(&format!("{url}?options=-csearch_path%3Dnowhere"));
+        let out = handle_access_request(
+            &blind,
+            AccessRequest::ComputeMcpEffectiveTools {
+                user_uuid: user,
+                asset_uuid: asset,
+            },
+        )
+        .await;
+        assert!(matches!(out, AccessResponse::Error(_)), "{out:?}");
     }
 
     /// Battle: readers compute the MCP effective tools while a writer flips
