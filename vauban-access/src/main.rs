@@ -412,9 +412,6 @@ fn load_casbin_enforcer(model_path: Option<&str>, policy_path: Option<&str>) -> 
     Ok(enforcer)
 }
 
-/// How often the background tasks of the runtime get their turn.
-const DRIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
-
 fn main_loop(
     _sealed: capsicum::Entered,
     supervisor: &IpcChannel,
@@ -425,7 +422,7 @@ fn main_loop(
     for (_, ch) in peers {
         poll_fds.push(ch.read_fd());
     }
-    let mut last_drive = std::time::Instant::now();
+    let mut idle_sweep = vauban_access::mcp_pdp::IdleSweep::default();
 
     loop {
         if state.shutdown_requested {
@@ -434,12 +431,9 @@ fn main_loop(
         }
 
         let ready_indices = poll_readable(&poll_fds, 1000)?;
-        if last_drive.elapsed() >= DRIVE_EVERY {
-            vauban_access::drive_background(state.rt.as_ref());
-            last_drive = std::time::Instant::now();
-        }
 
         if ready_indices.is_empty() {
+            idle_sweep.turn(state.rt.as_ref(), state.db_pool.as_ref());
             continue;
         }
 
@@ -1002,12 +996,11 @@ mod tests {
             "main_loop must not bypass the gate"
         );
         assert_eq!(body.matches("dispatch_authorized(").count(), 2);
-        // The background tasks get their turn on every pass, before the
-        // loop goes back to waiting because nothing came.
-        let turn = body
-            .find("vauban_access::drive_background(state.rt")
-            .unwrap();
-        assert!(turn < body.find("ready_indices.is_empty()").unwrap());
+        // The sweep of expired missions has its turn only when no request,
+        // of any protocol, is waiting.
+        let idle = body.split("ready_indices.is_empty()").nth(1).unwrap();
+        assert!(idle.find("idle_sweep.turn(").unwrap() < idle.find("continue;").unwrap());
+        assert_eq!(body.matches("idle_sweep.turn(").count(), 1);
     }
 
     // ==================== No-enforcer deny-by-default test ====================

@@ -349,6 +349,50 @@ fn spawn_expiry_sweep_every(
     })
 }
 
+/// How long an idle sweep may hold the thread that serves every protocol.
+const IDLE_SWEEP_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The sweep while no request comes. The runtime runs on the thread that
+/// waits for requests, so the task of [`spawn_expiry_sweep`] moves only
+/// while one is served: the main loop calls [`IdleSweep::turn`] when it has
+/// none to serve.
+pub struct IdleSweep {
+    last: std::time::Instant,
+    period: std::time::Duration,
+    clock: fn() -> DateTime<Utc>,
+}
+
+impl Default for IdleSweep {
+    fn default() -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            period: std::time::Duration::from_secs(60),
+            clock: Utc::now,
+        }
+    }
+}
+
+impl IdleSweep {
+    /// Sweep if the last one is a period old, within [`IDLE_SWEEP_LIMIT`].
+    pub fn turn(&mut self, rt: Option<&tokio::runtime::Runtime>, pool: Option<&DbPool>) {
+        let (Some(rt), Some(pool)) = (rt, pool) else {
+            return;
+        };
+        if self.last.elapsed() < self.period {
+            return;
+        }
+        self.last = std::time::Instant::now();
+        let swept = rt.block_on(async {
+            tokio::time::timeout(IDLE_SWEEP_LIMIT, sweep_expired(pool, (self.clock)())).await
+        });
+        match swept {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "idle mcp mandate sweep failed"),
+            Err(_) => tracing::warn!("idle mcp mandate sweep gave up: the database is slow"),
+        }
+    }
+}
+
 /// Remove missions expired at `now`. Returns the rows deleted.
 pub async fn sweep_expired(pool: &DbPool, now: DateTime<Utc>) -> Result<usize, String> {
     let unix = now.timestamp() as f64;
@@ -1163,8 +1207,8 @@ mod tests {
         lock_store().remove(&sid);
     }
 
-    /// Nobody uses Vauban: access only waits on its pipes, and gives its
-    /// background tasks a turn between two waits. The expired mission goes.
+    /// Nobody uses Vauban: access only waits on its pipes, and sweeps
+    /// between two waits. The expired mission goes.
     #[test]
     fn expired_missions_are_erased_when_nobody_uses_vauban() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1192,17 +1236,54 @@ mod tests {
                 .unwrap();
         });
         let pool = rt.block_on(test_pool());
-        spawn_expiry_sweep_every(
-            rt.handle(),
-            pool,
-            std::time::Duration::from_millis(30),
-            just_past_the_first_expiry,
-        );
+        let mut idle = IdleSweep {
+            last: std::time::Instant::now(),
+            period: std::time::Duration::from_millis(30),
+            clock: just_past_the_first_expiry,
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while other.block_on(mandate_row_exists(&watch, &sid)) {
             assert!(std::time::Instant::now() < deadline, "never erased");
-            crate::drive_background(Some(&rt));
+            idle.turn(None, Some(&pool));
+            idle.turn(Some(&rt), Some(&pool));
         }
+    }
+
+    /// A database that hangs holds the thread that serves SSH, RDP and the
+    /// others for a quarter of a second at most, once per period.
+    #[test]
+    fn limit_an_idle_sweep_never_holds_the_other_protocols() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Accepts the connection and never answers.
+        let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("postgresql://u:p@{}/d", mute.local_addr().unwrap());
+        let pool: DbPool = diesel_async::pooled_connection::deadpool::Pool::builder(
+            diesel_async::pooled_connection::AsyncDieselConnectionManager::<
+                diesel_async::AsyncPgConnection,
+            >::new(url),
+        )
+        .max_size(1)
+        .build()
+        .unwrap();
+        let mut idle = IdleSweep {
+            last: std::time::Instant::now(),
+            period: std::time::Duration::from_secs(1),
+            clock: just_past_the_first_expiry,
+        };
+        let timed = |idle: &mut IdleSweep| {
+            let start = std::time::Instant::now();
+            idle.turn(Some(&rt), Some(&pool));
+            start.elapsed()
+        };
+        assert!(timed(&mut idle) < IDLE_SWEEP_LIMIT, "not due: no wait");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let held = timed(&mut idle);
+        assert!(held >= IDLE_SWEEP_LIMIT, "it did try: {held:?}");
+        assert!(held < IDLE_SWEEP_LIMIT * 3, "{held:?}");
+        assert!(timed(&mut idle) < IDLE_SWEEP_LIMIT, "not again at once");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
