@@ -1268,40 +1268,60 @@ async fn source_groups(
         .unwrap()
 }
 
-/// A visit an administrator cut while the drift was on its way, not decided
-/// yet: the sanction follows, and the visit keeps the groups of its own cut.
+/// An administrator took two groups away and cut the visit while the drift
+/// was on its way: the visit, not decided yet, keeps both, so an overturn
+/// can give them back, whatever the sanction of the drift.
 #[tokio::test]
 #[serial]
 async fn attack_a_drift_after_another_cut_keeps_the_groups_of_that_cut() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
-    test_db::cleanup(&mut conn).await;
-    let fx = seed_rule(&mut conn, app, "suspend_group").await;
-    let (id, visit) = drift_visit(&mut conn, &fx, "terminated", serde_json::json!({})).await;
-    let of_the_cut = fx.ug_id + 1_000_000;
-    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
-        .set((
-            proxy_sessions::disconnected_at.eq(chrono::Utc::now() + chrono::Duration::seconds(30)),
-            proxy_sessions::termination_reason.eq("access_revoked"),
-            proxy_sessions::decision_actor.eq("system:terminate_live_session"),
-            proxy_sessions::decision_source_group_id.eq(of_the_cut),
-            proxy_sessions::decision_source_group_ids.eq(serde_json::json!([of_the_cut])),
-        ))
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    drift_tool(&app.app_state, &fx, visit, "purge_tasks")
-        .await
-        .unwrap();
-    assert!(!member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
-    assert_eq!(
-        session_reason(&mut conn, visit).await.1.as_deref(),
-        Some("access_revoked")
-    );
-    assert_eq!(
-        source_groups(&mut conn, id).await,
-        (Some(of_the_cut), Some(serde_json::json!([of_the_cut])))
-    );
+    for iam in ["suspend_group", "terminate"] {
+        test_db::cleanup(&mut conn).await;
+        let fx = seed_rule(&mut conn, app, iam).await;
+        let (id, visit) = drift_visit(&mut conn, &fx, "terminated", serde_json::json!({})).await;
+        diesel::delete(user_groups::table.filter(user_groups::user_id.eq(fx.subject.user.id)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let both = [fx.ug_id, fx.ug_id + 1_000_000];
+        // Ended after the notify came: the drift may still sanction it.
+        let ended = chrono::Utc::now() + chrono::Duration::seconds(30);
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+            .set((
+                proxy_sessions::disconnected_at.eq(ended),
+                proxy_sessions::termination_reason.eq("access_revoked"),
+                proxy_sessions::decision_actor.eq("system:terminate_live_session"),
+                proxy_sessions::decision_source_group_id.eq(fx.ug_id),
+                proxy_sessions::decision_source_group_ids.eq(serde_json::json!(both)),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drift_tool(&app.app_state, &fx, visit, "purge_tasks")
+            .await
+            .unwrap();
+        let claimed: serde_json::Value = proxy_sessions::table
+            .filter(proxy_sessions::id.eq(id))
+            .select(proxy_sessions::metadata)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            claimed[vauban_web::services::mcp_drift::META_DRIFT_SANCTIONED],
+            true,
+            "the drift was handled"
+        );
+        assert_eq!(
+            session_reason(&mut conn, visit).await.1.as_deref(),
+            Some("access_revoked")
+        );
+        assert_eq!(
+            source_groups(&mut conn, id).await,
+            (Some(fx.ug_id), Some(serde_json::json!(both))),
+            "{iam}"
+        );
+    }
     test_db::cleanup(&mut conn).await;
 }
 
