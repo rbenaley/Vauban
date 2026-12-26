@@ -26,6 +26,7 @@ mod config;
 mod file_broker;
 mod kdc_broker;
 mod mcp_secret_migration;
+mod mcp_target;
 mod privsep_fs;
 mod recording_delete;
 mod session_owner;
@@ -34,6 +35,7 @@ mod tcp_resolve;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use config::SupervisorConfig;
+use mcp_target::{McpConnectGuards, mcp_target_refused};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, execv, fork};
@@ -733,7 +735,7 @@ fn db_target_refused(guard: Option<&DbBrokerGuard>, ip: std::net::IpAddr, port: 
     if guard.listener.refuses(ip, port) {
         return true;
     }
-    let localish = ip.is_loopback() || ip.is_unspecified() || mcp_ip_is_link_local(ip);
+    let localish = ip.is_loopback() || ip.is_unspecified() || mcp_target::is_link_local(ip);
     localish && !(guard.allow_loopback_targets && ip.is_loopback())
 }
 
@@ -3370,51 +3372,6 @@ impl IacsTunnelGuards {
     }
 }
 
-/// Broker guards for `TcpConnectRequest { target_service: ProxyMcp }`.
-///
-/// The leaf never calls `connect` itself. The supervisor refuses:
-/// loopback, link-local, and unspecified addresses unless
-/// `allow_loopback_targets` is set (production stays false), and any
-/// target that lands on web's HTTPS port on a local address: hop 2 is
-/// served there, so it would be the bastion itself (anti-self-listener).
-#[derive(Debug, Clone)]
-struct McpConnectGuards {
-    web_https_port: u16,
-    allow_loopback_targets: bool,
-}
-
-impl McpConnectGuards {
-    fn from_config(cfg: &crate::config::McpConfig, https_port: u16) -> Self {
-        Self {
-            web_https_port: https_port,
-            allow_loopback_targets: cfg.allow_loopback_targets,
-        }
-    }
-}
-
-fn mcp_ip_is_link_local(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            o[0] == 169 && o[1] == 254
-        }
-        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
-    }
-}
-
-/// `true` when the broker must not open this address for MCP.
-pub(crate) fn mcp_target_refused(
-    ip: std::net::IpAddr,
-    port: u16,
-    guards: &McpConnectGuards,
-) -> bool {
-    let localish = ip.is_loopback() || ip.is_unspecified() || mcp_ip_is_link_local(ip);
-    if localish && !(guards.allow_loopback_targets && ip.is_loopback()) {
-        return true;
-    }
-    port == guards.web_https_port && (ip.is_loopback() || ip.is_unspecified())
-}
-
 /// Handle a TcpConnectRequest from vauban-web.
 ///
 /// This function:
@@ -3859,7 +3816,7 @@ fn handle_tcp_connect_request(
                         requested_host = %host,
                         requested_port = port,
                         target_resolved_ip = %socket_addr.ip(),
-                        "mcp anti-SSRF: refused loopback, link-local, or self-listener"
+                        "mcp anti-SSRF: refused an address of the bastion or of a cloud service"
                     );
                     return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
                 }
@@ -6737,10 +6694,12 @@ mod tests {
             children.insert(proxy.to_string(), child);
             proxies.push(channel);
         }
-        // Only a test on loopback goes as far as a real connect.
+        // Only a test on this machine goes as far as the connect, and only
+        // `127.0.0.1` is allowed as in development.
         let loopback = host == "127.0.0.1";
+        let this_machine = loopback || host.contains("::");
         let passed = std::os::unix::net::UnixStream::pair().unwrap();
-        if loopback {
+        if this_machine {
             children.get_mut("proxy_mcp").unwrap().fd_passing_socket = Some(passed.0.into());
         }
         let mcp = crate::config::McpConfig {
@@ -6922,6 +6881,30 @@ mod tests {
             ),
             "{replies:?}"
         );
+    }
+
+    /// Through the real broker, as a production build runs it: a server
+    /// listens on the loopback, the asset names it as an IPv6 address, and
+    /// nothing reaches it.
+    #[test]
+    fn attack_an_mcp_asset_cannot_reach_the_bastion_by_another_name() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let port = server.local_addr().unwrap().port();
+        for host in ["::ffff:127.0.0.1", "::1"] {
+            let sid = unowned_session();
+            let token = token_for_at(host, port, &sid, Service::ProxyMcp, "mcp");
+            let replies = present_token_at(host, port, &sid, Service::ProxyMcp, token);
+            assert!(
+                matches!(
+                    replies.as_slice(),
+                    [Message::TcpConnectResponse { success: false, error: Some(e), .. }]
+                        if e == "Access denied"
+                ),
+                "{host}: {replies:?}"
+            );
+            assert!(server.accept().is_err(), "{host}: the server was reached");
+        }
     }
 
     /// The budget is checked inside the token branch, before the
