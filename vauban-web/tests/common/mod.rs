@@ -220,6 +220,10 @@ pub fn spawn_mock_proxy_ssh_recording() -> std::sync::Arc<vauban_web::ipc::Proxy
 /// refusal of the engine.
 pub const DB_PROBE_REFUSED_ROLE: &str = "refused_role";
 
+/// The SQL role whose route test the mock SQL proxy answers as the real
+/// one does when it already runs as many tests as it can.
+pub const DB_PROBE_BUSY_ROLE: &str = "busy_role";
+
 /// What vauban-web sent to the mock SQL proxy of the database test app.
 pub static DB_PROXY_LOG: std::sync::Mutex<Vec<shared::messages::Message>> =
     std::sync::Mutex::new(Vec::new());
@@ -282,8 +286,11 @@ pub fn spawn_mock_proxy_db_recording() -> std::sync::Arc<vauban_web::ipc::ProxyD
                     resolution,
                 } = &message
                 {
-                    let code = (resolution.sql_role == DB_PROBE_REFUSED_ROLE)
-                        .then(|| "my_engine_refused".to_string());
+                    let code = match resolution.sql_role.as_str() {
+                        DB_PROBE_REFUSED_ROLE => Some("my_engine_refused".to_string()),
+                        DB_PROBE_BUSY_ROLE => Some("probe_busy".to_string()),
+                        _ => None,
+                    };
                     let _ = proxy_side.send(&shared::messages::Message::DbProbeResult {
                         request_id: *request_id,
                         code,

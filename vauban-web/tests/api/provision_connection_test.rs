@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::provision_scope_test::{Scene, join_group, pin, scene, ssh};
 use crate::common::provisioning_mocks::{self as mocks, AssetApi};
-use crate::common::{DB_PROBE_REFUSED_ROLE, db_proxy_log};
+use crate::common::{DB_PROBE_BUSY_ROLE, DB_PROBE_REFUSED_ROLE, db_proxy_log};
 use crate::fixtures::unique_name;
 use shared::messages::AuditEventType;
 
@@ -430,6 +430,45 @@ async fn raw_test(s: &Scene, api: &AssetApi, id: &str) -> (u16, Option<u64>) {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok());
     (response.status_code().as_u16(), wait)
+}
+
+/// Every test slot of the SQL proxy is taken: nothing was tested, so
+/// the answer is not a result but a 429 that says when to come back. The
+/// same asset is tested once a slot is free.
+#[tokio::test]
+#[serial]
+async fn a_busy_sql_proxy_is_a_429_with_a_short_wait() {
+    use vauban_web::services::connection_test::BUSY_RETRY_SECONDS;
+    let s = scene().await;
+    let id = s
+        .key
+        .created(of_type(
+            "postgres",
+            json!({
+                "db_route_mode": "direct_tls",
+                "db_tls_server_name": "db01.contoso.com",
+                "db_role": DB_PROBE_BUSY_ROLE,
+                "credentials": { "password": "p" },
+            }),
+        ))
+        .await;
+    for api in [&s.key, &s.admin] {
+        assert_eq!(
+            raw_test(&s, api, &id).await,
+            (429, Some(BUSY_RETRY_SECONDS))
+        );
+    }
+    let (status, answer) = s.key.post(&format!("/{id}/test-connection")).await;
+    assert_eq!(status, 429);
+    assert!(answer.get("success").is_none(), "no result: {answer}");
+    let tests = mocks::audit_events(AuditEventType::AssetConnectionTested, &s.key.owner, 3).await;
+    assert_eq!(tests.len(), 3);
+    assert!(tests.iter().all(|e| e["outcome"] == "probe_busy"));
+
+    // The role is not part of the destination: the password stays.
+    assert_eq!(s.key.put(&id, json!({ "db_role": "app" })).await.0, 200);
+    let (status, answer) = s.key.post(&format!("/{id}/test-connection")).await;
+    assert_eq!((status, &answer["success"]), (200, &json!(true)));
 }
 
 #[tokio::test]
