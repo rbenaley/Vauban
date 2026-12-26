@@ -303,7 +303,8 @@ async fn e2e_tools_that_cannot_be_read_are_not_shown_as_none() {
     ] {
         let mut hold = crate::common::RowHold::lock_table(app, "asset_asset_groups").await;
         let refused = async {
-            hold.cancel_waiter("SELECT").await;
+            // The page's own query, not a background pass over the table.
+            hold.cancel_waiter("SELECT \"assets\".").await;
             hold.commit().await;
         };
         let (html, ()) = tokio::join!(page(app, &app.server, &f.admin, &path), refused);

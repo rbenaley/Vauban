@@ -2056,8 +2056,8 @@ async fn ipc_reports_web_cannot_record_are_not_acknowledged() {
 }
 
 /// A visit a tool disapproval fails to end in the database (its row does
-/// not flip) is not reported as ended; the other visit of the same
-/// disapproval is ended as usual.
+/// not flip) is not reported as ended, and is ended by a later try; the
+/// other visit of the same disapproval is ended as usual.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_tool_disapproval_cut_that_fails_in_the_database_ends_only_the_other_visit() {
@@ -2101,8 +2101,21 @@ async fn a_tool_disapproval_cut_that_fails_in_the_database_ends_only_the_other_v
             .filter(proxy_sessions::uuid.eq(uuid))
             .select(proxy_sessions::status)
     };
-    let first: String = status(visits[0].uuid).first(&mut conn).await.unwrap();
-    let second: String = status(visits[1].uuid).first(&mut conn).await.unwrap();
-    assert_eq!((first.as_str(), second.as_str()), ("active", "terminated"));
+    let other: String = status(visits[1].uuid).first(&mut conn).await.unwrap();
+    assert_eq!(other, "terminated");
+    // The refused one is tried again in the background, and ends.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let refused: String = status(visits[0].uuid).first(&mut conn).await.unwrap();
+        if refused == "terminated" {
+            break;
+        }
+        assert_eq!(refused, "active");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refused cut is never tried again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     test_db::cleanup(&mut conn).await;
 }
