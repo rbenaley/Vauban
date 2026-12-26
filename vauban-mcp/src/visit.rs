@@ -112,24 +112,28 @@ impl Shim {
         let hello_now = request["method"] == "initialize";
         let current = match self.visit.take() {
             Some(v) if self.cut || !v.over(door.now()) => v,
-            old => match door.open().await {
-                Ok(hop) => {
-                    if old.is_some() {
-                        tracing::info!("the visit expired, a new one is open");
+            old => {
+                // First: one user may hold only so many visits at once.
+                if let Some(old) = &old {
+                    tracing::info!("the visit is over, another one replaces it");
+                    end(door, old).await;
+                }
+                match door.open().await {
+                    Ok(hop) => {
+                        let ends = hop.lasts.and_then(|d| door.now().checked_add(d));
+                        Visit {
+                            hop,
+                            ends,
+                            ready: false,
+                        }
                     }
-                    let ends = hop.lasts.and_then(|d| door.now().checked_add(d));
-                    Visit {
-                        hop,
-                        ends,
-                        ready: false,
+                    Err(refused) => {
+                        tracing::error!("{refused}");
+                        let text = refused.to_string();
+                        return refuse(request, OPEN_REFUSED, refused.status, &text);
                     }
                 }
-                Err(refused) => {
-                    tracing::error!("{refused}");
-                    let text = refused.to_string();
-                    return refuse(request, OPEN_REFUSED, refused.status, &text);
-                }
-            },
+            }
         };
         let visit = self.visit.insert(current);
         if !visit.ready
@@ -177,14 +181,21 @@ impl Shim {
         let Some(visit) = self.visit.take() else {
             return;
         };
-        if self.cut || visit.ends.is_some_and(|ends| door.now() >= ends) {
-            return;
+        if !self.cut {
+            end(door, &visit).await;
         }
-        match tokio::time::timeout(CLOSE_WITHIN, door.close(&visit.hop)).await {
-            Ok(Ok(())) => tracing::info!("the client stopped, its visit is ended"),
-            Ok(Err(error)) => tracing::warn!(error, "the visit stays open until its time"),
-            Err(_) => tracing::warn!("no answer in time, the visit may stay open until its time"),
-        }
+    }
+}
+
+/// End `visit`, unless its time is past: it ended by itself.
+async fn end<D: Door>(door: &D, visit: &Visit) {
+    if visit.ends.is_some_and(|ends| door.now() >= ends) {
+        return;
+    }
+    match tokio::time::timeout(CLOSE_WITHIN, door.close(&visit.hop)).await {
+        Ok(Ok(())) => tracing::info!("the visit is ended"),
+        Ok(Err(error)) => tracing::warn!(error, "the visit stays open until its time"),
+        Err(_) => tracing::warn!("no answer in time, the visit may stay open until its time"),
     }
 }
 
@@ -220,6 +231,8 @@ mod tests {
         closed: RefCell<Vec<String>>,
         /// `close` never answers.
         hang: Cell<bool>,
+        /// Visits open when another one was asked for.
+        crowded: Cell<usize>,
         /// (visit, method) of each request the server ran.
         ran: RefCell<Vec<(usize, String)>>,
     }
@@ -237,6 +250,7 @@ mod tests {
             refuse_hello: Cell::new(false),
             closed: RefCell::default(),
             hang: Cell::new(false),
+            crowded: Cell::new(0),
             ran: RefCell::default(),
         }
     }
@@ -255,6 +269,14 @@ mod tests {
         async fn open(&self) -> Result<Hop1, OpenRefused> {
             if let Some(r) = self.refuse_open.borrow().clone() {
                 return Err(r);
+            }
+            let closed = self.closed.borrow();
+            let live = |(i, at): (usize, &u64)| {
+                self.ttl.is_none_or(|ttl| self.now.get() < at + ttl)
+                    && !closed.contains(&format!("vbw_{}", i + 1))
+            };
+            if self.opened.borrow().iter().enumerate().any(live) {
+                self.crowded.set(self.crowded.get() + 1);
             }
             self.opened.borrow_mut().push(self.now.get());
             Ok(Hop1 {
@@ -384,6 +406,27 @@ mod tests {
         assert_eq!(door.ran("tools/call"), [1, 2, 3], "each call ran once");
         assert_eq!(door.ran("initialize"), [1, 2, 3]);
         assert_eq!(door.ran("notifications/initialized"), [1, 2, 3]);
+    }
+
+    /// A visit replaced a little before its time is ended first: the user
+    /// never holds two. A bastion that does not answer holds no request back.
+    #[tokio::test(start_paused = true)]
+    async fn the_old_visit_is_ended_before_another_opens() {
+        let door = fake(Some(60));
+        let mut shim = Shim::default();
+        hello(&mut shim, &door).await;
+        door.now.set(1_000 + 56);
+        say(&mut shim, &door, &req(2, "tools/call")).await;
+        assert_eq!(*door.closed.borrow(), ["vbw_1"]);
+        assert_eq!((door.opens(), door.crowded.get()), (2, 0));
+
+        door.now.set(1_056 + 56);
+        door.hang.set(true);
+        let start = tokio::time::Instant::now();
+        let out = say(&mut shim, &door, &req(3, "tools/call")).await;
+        assert!(out.get("result").is_some(), "{out}");
+        assert!(start.elapsed() <= CLOSE_WITHIN);
+        assert_eq!(door.ran("tools/call"), [2, 3]);
     }
 
     #[tokio::test]
@@ -527,7 +570,10 @@ mod tests {
         /// and nothing opens after the cut.
         #[test]
         fn calls_run_once_and_a_cut_is_final(steps in proptest::collection::vec((0u64..200, 0u8..10), 1..40)) {
-            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
             rt.block_on(async {
                 let door = fake(Some(60));
                 let mut shim = Shim::default();
@@ -547,6 +593,7 @@ mod tests {
                     passed += usize::from(out.get("result").is_some());
                 }
                 assert_eq!(door.ran("tools/call").len(), passed);
+                assert_eq!(door.crowded.get(), 0, "never two visits at once");
                 if let Some(n) = opens_at_cut {
                     assert_eq!(door.opens(), n);
                 }
