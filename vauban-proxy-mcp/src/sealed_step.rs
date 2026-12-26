@@ -373,7 +373,7 @@ mod invariants {
         let hitl = between(prod, "async fn handle_hitl_tools_call(", "\n}\n");
         let decide = between(
             hitl,
-            "let (outcome, created) = {",
+            "let (outcome, created) = 'judged: {",
             "HitlCallOutcome::AllowStep(step) => return Ok(HitlAllow::Step(step)),",
         );
         assert!(decide.contains("mandate::check_run("));
