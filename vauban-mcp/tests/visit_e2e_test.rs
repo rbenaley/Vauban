@@ -34,10 +34,14 @@ async fn bastion(ttl: i64) -> (u16, String, Seen) {
         .self_signed(&key)
         .unwrap();
     let key_der = rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.der().clone()], key_der)
-        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.der().clone()], key_der)
+    .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -355,7 +359,7 @@ async fn attack_a_visit_the_client_refuses_is_ended() {
             hosts: hosts.clone(),
             answer_within: std::time::Duration::from_secs(5),
         };
-        let refused = door.open().await.err().expect("refused");
+        let refused = door.open().await.expect_err("refused");
         assert!(refused.reason.contains(why), "{refused}");
         assert_eq!(closes(&seen), ended);
     }
