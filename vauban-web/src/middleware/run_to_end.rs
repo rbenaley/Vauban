@@ -1,22 +1,39 @@
-//! An action that began reaches its end, even when the browser leaves.
+//! An action on MCP that began reaches its end, even when the browser leaves.
 //!
 //! A handler is dropped at its next wait when the client closes the
-//! connection or the page's time limit passes. An administrator's action
-//! that was audited, or that already closed one visit of three, must not
-//! stop there: it runs on a task of its own, and only the answer is lost.
+//! connection or the page's time limit passes. An administrator's action on
+//! an MCP server, visit or rule, that was audited or that already closed one
+//! visit of three, must not stop there: it runs on a task of its own, and
+//! only the answer is lost.
+//!
+//! An action on anything else is not changed: it stops where it stopped
+//! before. When it may take away the right of an MCP visit (a user, a group,
+//! an API key), only the MCP visits are looked at again.
 //!
 //! Opening a visit is the exception: an open nobody waits for any more must
 //! end, not leave a visit behind, so the routes that open one are not here.
 
-use axum::body::Body;
-use axum::extract::Request;
-use axum::http::{Method, StatusCode};
+use crate::AppState;
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
+use diesel_async::RunQueryDsl;
 use tracing::Instrument;
+use uuid::Uuid;
 
-/// Where every state-changing request runs to its end.
-const ACTIONS: [&str; 10] = [
+/// Pages and calls that serve MCP and nothing else.
+const MCP_ONLY: [&str; 3] = [
+    "/sessions/mcp/",
+    "/sessions/mcp-hitl/",
+    "/sessions/contestations/",
+];
+
+/// Actions on users, groups, keys, rules, assets and sessions of any
+/// protocol: they may take away the right of an MCP visit.
+const SHARED: [&str; 9] = [
     "/assets/manage",
     "/assets/access",
     "/accounts/users",
@@ -24,133 +41,245 @@ const ACTIONS: [&str; 10] = [
     "/accounts/apikeys",
     "/sessions/",
     "/api/v1/accounts",
-    "/api/v1/access-rules",
+    "/api/v1/groups",
     "/api/v1/assets",
-    // Not `/api/v1/sessions` itself, which opens one.
-    "/api/v1/sessions/",
 ];
+const API_RULES: &str = "/api/v1/access-rules";
+// Not `/api/v1/sessions` itself, which opens one.
+const API_SESSIONS: &str = "/api/v1/sessions/";
 
 /// Largest body read before the action begins (axum's own default).
 const MAX_BODY: usize = 2 << 20;
 
-fn runs_to_end(method: &Method, path: &str) -> bool {
-    !method.is_safe() && ACTIONS.iter().any(|p| path.starts_with(p))
+/// What an action names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// MCP, by its route alone.
+    Mcp,
+    Asset(Uuid),
+    Session(Uuid),
+    Rule(Uuid),
+    /// An asset or a rule to create: its body says of which kind.
+    New,
+    /// Something of no protocol (a user, a group, an API key).
+    Other,
 }
 
-/// Run the request on its own task when it is an action. The body is read
-/// first, so a client that stops sending never holds a task.
-pub async fn run_to_end(req: Request, next: Next) -> Response {
-    if !runs_to_end(req.method(), req.uri().path()) {
-        return next.run(req).await;
+/// The target of a state-changing request; `None`: not one of these actions.
+fn target(method: &Method, path: &str) -> Option<Target> {
+    if method.is_safe() {
+        return None;
     }
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    if MCP_ONLY.iter().any(|p| path.starts_with(p)) || path.ends_with("/contest") {
+        return Some(Target::Mcp);
+    }
+    let named = |prefix: &str| {
+        let rest = path.strip_prefix(prefix)?.strip_prefix('/')?;
+        Uuid::parse_str(rest.split('/').next()?).ok()
     };
-    let req = Request::from_parts(parts, Body::from(bytes));
-    let action = tokio::spawn(next.run(req).in_current_span());
-    action.await.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "an action stopped before its end");
-        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-    })
+    if ["/assets/manage/new", "/api/v1/assets/manage", API_RULES]
+        .contains(&path.trim_end_matches('/'))
+    {
+        return Some(Target::New);
+    }
+    if let Some(id) = named("/assets/manage").or_else(|| named("/api/v1/assets/manage")) {
+        return Some(Target::Asset(id));
+    }
+    if let Some(id) = named("/assets/access").or_else(|| named(API_RULES)) {
+        return Some(Target::Rule(id));
+    }
+    let session = named("/sessions")
+        .or_else(|| named("/sessions/approvals"))
+        .or_else(|| named("/api/v1/sessions"));
+    if let Some(id) = session {
+        return Some(Target::Session(id));
+    }
+    (SHARED.iter().any(|p| path.starts_with(p))
+        || path.starts_with(API_RULES)
+        || path.starts_with(API_SESSIONS))
+    .then_some(Target::Other)
+}
+
+/// Whether the target is an MCP server, visit or rule. A database that does
+/// not answer says no: the action is then only watched.
+async fn is_mcp(state: &AppState, target: Target) -> bool {
+    use crate::schema::{access_rules, assets, proxy_sessions};
+    let id = match target {
+        Target::Mcp => return true,
+        Target::New | Target::Other => return false,
+        Target::Asset(id) | Target::Session(id) | Target::Rule(id) => id,
+    };
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return false;
+    };
+    let found = match target {
+        Target::Asset(_) => assets::table
+            .filter(assets::uuid.eq(id))
+            .filter(assets::asset_type.eq(crate::models::asset::AssetType::Mcp))
+            .select(assets::id)
+            .first::<i32>(&mut conn)
+            .await
+            .optional(),
+        Target::Rule(_) => access_rules::table
+            .filter(access_rules::uuid.eq(id))
+            .select(access_rules::allowed_protocols)
+            .first::<Vec<Option<String>>>(&mut conn)
+            .await
+            .optional()
+            .map(|p| {
+                p.filter(|p| p.iter().flatten().any(|p| p == "mcp"))
+                    .map(|_| 1)
+            }),
+        _ => proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(id))
+            .filter(proxy_sessions::session_type.eq("mcp"))
+            .select(proxy_sessions::id)
+            .first::<i32>(&mut conn)
+            .await
+            .optional(),
+    };
+    matches!(found, Ok(Some(_)))
+}
+
+/// Whether the body makes an MCP asset or gives a rule MCP.
+fn makes_mcp(body: &[u8]) -> bool {
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
+        return json["asset_type"] == "mcp"
+            || json["allowed_protocols"]
+                .as_array()
+                .is_some_and(|all| all.iter().any(|p| p == "mcp"));
+    }
+    url::form_urlencoded::parse(body).any(|(k, v)| k == "asset_type" && v.trim() == "mcp")
+}
+
+/// Looks at the MCP visits again when an action was left before its end.
+struct Left(Option<AppState>);
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            std::mem::drop(rt.spawn(async move {
+                crate::services::mcp_recheck::recheck_mcp_visits(&state).await;
+            }));
+        }
+    }
+}
+
+/// Run an action on MCP on a task of its own. Its body is read first, so a
+/// client that stops sending never holds a task.
+pub async fn run_to_end(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let Some(target) = target(req.method(), req.uri().path()) else {
+        return next.run(req).await;
+    };
+    let mut mcp = is_mcp(&state, target).await;
+    let mut req = req;
+    // A body that makes something: read it to know what. A rule changed over
+    // the API may be given MCP the same way.
+    let says_what = target == Target::New
+        || matches!(target, Target::Rule(_)) && req.uri().path().starts_with(API_RULES);
+    if mcp || (says_what && !over_the_limit(&req)) {
+        let (parts, body) = req.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        mcp = mcp || makes_mcp(&bytes);
+        req = Request::from_parts(parts, Body::from(Bytes::clone(&bytes)));
+    }
+    if !mcp {
+        let mut left = Left(Some(state));
+        let answer = next.run(req).await;
+        left.0 = None;
+        return answer;
+    }
+    on_its_own_task(next.run(req)).await
+}
+
+/// The client says its body is over the limit: the handler refuses it.
+fn over_the_limit(req: &Request) -> bool {
+    req.headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
+        .is_some_and(|n| n > MAX_BODY)
+}
+
+async fn on_its_own_task(action: impl Future<Output = Response> + Send + 'static) -> Response {
+    tokio::spawn(action.in_current_span())
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "an action stopped before its end");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use axum::{Router, routing::post};
-    use std::sync::Arc;
-    use tokio::sync::Notify;
-    use tower::ServiceExt as _;
+
+    const ID: &str = "7b0c4a52-6a0c-4b63-9d43-0d5b1f1d2a11";
 
     #[test]
-    fn actions_run_to_their_end_and_opens_do_not() {
-        for path in [
-            "/assets/manage/u/approve-mcp-tools",
-            "/assets/access/u/edit",
-            "/accounts/users/u",
-            "/accounts/groups/u/members/v/remove",
-            "/accounts/apikeys/u/revoke",
-            "/sessions/mcp/access/u/edit",
-            "/sessions/mcp/s/p/approve",
-            "/sessions/mcp/contestations/u/overturn",
-            "/sessions/u/terminate",
-            "/api/v1/access-rules/u",
-            "/api/v1/assets/manage/u",
-            "/api/v1/sessions/u/terminate",
+    fn an_action_is_known_by_what_it_names() {
+        let id = Uuid::parse_str(ID).unwrap();
+        for (path, want) in [
+            ("/sessions/mcp/access/U/edit", Some(Target::Mcp)),
+            ("/sessions/mcp/s/p/approve", Some(Target::Mcp)),
+            ("/sessions/mcp/contestations/U/overturn", Some(Target::Mcp)),
+            ("/sessions/U/contest", Some(Target::Mcp)),
+            (
+                "/assets/manage/U/approve-mcp-tools",
+                Some(Target::Asset(id)),
+            ),
+            ("/assets/manage/U/edit", Some(Target::Asset(id))),
+            ("/api/v1/assets/manage/U", Some(Target::Asset(id))),
+            ("/assets/manage/new", Some(Target::New)),
+            ("/api/v1/assets/manage", Some(Target::New)),
+            ("/api/v1/access-rules", Some(Target::New)),
+            ("/api/v1/access-rules/U", Some(Target::Rule(id))),
+            ("/assets/access/U/delete", Some(Target::Rule(id))),
+            ("/sessions/U/terminate", Some(Target::Session(id))),
+            ("/sessions/approvals/U/revoke", Some(Target::Session(id))),
+            ("/api/v1/sessions/U/terminate", Some(Target::Session(id))),
+            ("/assets/manage/groups/U/delete", Some(Target::Other)),
+            ("/accounts/users/U", Some(Target::Other)),
+            ("/accounts/groups/U/members/V/remove", Some(Target::Other)),
+            ("/accounts/apikeys/U/revoke", Some(Target::Other)),
+            ("/api/v1/groups/U/members", Some(Target::Other)),
+            // These open a visit, or have nothing to do with one.
+            ("/assets/U/connect-mcp", None),
+            ("/api/v1/mcp/sessions", None),
+            ("/api/v1/sessions", None),
+            ("/mcp", None),
+            ("/login", None),
         ] {
-            assert!(runs_to_end(&Method::POST, path), "{path}");
-            assert!(!runs_to_end(&Method::GET, path), "{path}");
-        }
-        for open in [
-            "/assets/u/connect-mcp",
-            "/api/v1/mcp/sessions",
-            "/api/v1/sessions",
-            "/mcp",
-            "/login",
-        ] {
-            assert!(!runs_to_end(&Method::POST, open), "{open}");
-        }
-    }
-
-    /// The browser leaves in the middle: the action still ends.
-    #[tokio::test]
-    async fn an_action_left_by_its_browser_reaches_its_end() {
-        for (path, ends) in [("/sessions/a", true), ("/open", false)] {
-            let (started, go, done) = (
-                Arc::new(Notify::new()),
-                Arc::new(Notify::new()),
-                Arc::new(Notify::new()),
-            );
-            let (s, g, d) = (started.clone(), go.clone(), done.clone());
-            let app = Router::new()
-                .route(
-                    path,
-                    post(move || async move {
-                        s.notify_one();
-                        g.notified().await;
-                        d.notify_one();
-                    }),
-                )
-                .layer(axum::middleware::from_fn(run_to_end));
-            let req = Request::post(path).body(Body::empty()).unwrap();
-            let call = tokio::spawn(app.oneshot(req));
-            started.notified().await;
-            call.abort();
-            assert!(call.await.unwrap_err().is_cancelled());
-            go.notify_one();
-            let end = tokio::time::timeout(std::time::Duration::from_millis(300), done.notified());
-            assert_eq!(end.await.is_ok(), ends, "{path}");
+            let path = path.replace('U', ID);
+            assert_eq!(target(&Method::POST, &path), want, "{path}");
+            assert_eq!(target(&Method::GET, &path), None, "{path}");
         }
     }
 
-    #[tokio::test]
-    async fn attack_a_body_over_the_limit_begins_nothing() {
-        let app = Router::new()
-            .route("/sessions/a", post(|| async { "ran" }))
-            .layer(axum::middleware::from_fn(run_to_end));
-        for (size, want) in [
-            (MAX_BODY, StatusCode::OK),
-            (MAX_BODY + 1, StatusCode::PAYLOAD_TOO_LARGE),
+    #[test]
+    fn a_body_says_whether_it_makes_something_of_mcp() {
+        for (body, want) in [
+            (r#"{"allowed_protocols":["ssh","mcp"]}"#, true),
+            (r#"{"asset_type":"mcp"}"#, true),
+            ("name=a&asset_type=mcp", true),
+            (r#"{"allowed_protocols":["ssh"],"name":"mcp"}"#, false),
+            ("name=mcp&asset_type=ssh", false),
+            ("asset_type=mcpx", false),
+            ("", false),
+            ("[1", false),
         ] {
-            let req = Request::post("/sessions/a")
-                .body(Body::from(vec![b'a'; size]))
-                .unwrap();
-            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), want);
+            assert_eq!(makes_mcp(body.as_bytes()), want, "{body}");
         }
     }
 
     #[tokio::test]
     async fn an_action_that_panics_answers_an_error() {
-        async fn broken() -> StatusCode {
-            std::panic::panic_any("broken")
-        }
-        let app = Router::new()
-            .route("/sessions/a", post(broken))
-            .layer(axum::middleware::from_fn(run_to_end));
-        let req = Request::post("/sessions/a").body(Body::empty()).unwrap();
-        let status = app.oneshot(req).await.unwrap().status();
+        let broken = async { std::panic::panic_any("broken") };
+        let status = on_its_own_task(broken).await.status();
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 

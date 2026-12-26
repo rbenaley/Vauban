@@ -1776,7 +1776,7 @@ pub async fn asset_edit(
         mcp_forward_identity: crate::services::mcp_session::mcp_forward_identity(
             &asset_connection_config,
         ),
-        version: edit_page_version(asset_updated_at),
+        version: (asset_type_val == AssetType::Mcp).then(|| edit_page_version(asset_updated_at)),
         mcp_identity_public_key: crate::services::mcp_identity_key::identity_public_key(
             &asset_connection_config,
         ),
@@ -2024,9 +2024,10 @@ pub async fn update_asset_web(
             );
         }
     };
-    // The page shows one version of the asset. Saved over another one, it
-    // would put back what somebody changed since.
-    if let Some(shown) = form.version.as_deref()
+    // The page shows one version of the MCP server. Saved over another one,
+    // it would put back what somebody changed since.
+    if existing.asset_type == AssetType::Mcp
+        && let Some(shown) = form.version.as_deref()
         && shown != edit_page_version(existing.updated_at)
     {
         return htmx_or_flash_redirect(
@@ -2785,7 +2786,9 @@ pub async fn delete_asset_web(
     ))
     .execute(&mut conn)
     .await;
-    drop(conn);
+    // Given back before the visits of an MCP server are ended: each cut
+    // takes its own.
+    let kept = (asset_type_val != AssetType::Mcp).then_some(conn);
 
     match result {
         Ok(_) => {
@@ -2808,7 +2811,11 @@ pub async fn delete_asset_web(
                 );
             }
 
-            match state.db_pool.get().await {
+            let cleaning = match kept {
+                Some(conn) => Ok(conn),
+                None => state.db_pool.get().await,
+            };
+            match cleaning {
                 Ok(mut conn) => {
                     // SFTP mandates that point at the asset: revoked, so the
                     // lists stop offering a secret vauban-access would refuse.

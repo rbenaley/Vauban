@@ -2174,7 +2174,8 @@ pub fn build_test_router(state: AppState) -> Router {
 
     web_routes
         .merge(api_routes)
-        .layer(axum::middleware::from_fn(
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             middleware::run_to_end::run_to_end,
         ))
         // Fallback handler for unmatched routes

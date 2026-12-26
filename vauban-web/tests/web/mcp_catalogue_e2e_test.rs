@@ -23,7 +23,8 @@ use vauban_web::services::mcp_tool_drift::{DriftReport, handle_drift};
 
 use crate::common::{RowHold, TestApp, build_test_router, config_of, flash_of, test_db};
 use crate::fixtures::{
-    TestUser, create_admin_user, create_test_session_with_uuid, create_test_user, unique_name,
+    TestUser, create_admin_user, create_simple_ssh_asset, create_test_session_with_uuid,
+    create_test_user, unique_name,
 };
 use crate::web::mcp_gaps_e2e_test::{
     MockProxy, access_with_diagnostic_token, audited, discover_bench, mcp_asset, stored_catalogue,
@@ -142,6 +143,60 @@ async fn attack_an_old_asset_page_overwrites_nothing() {
         .await
         .unwrap();
     assert_eq!(name, second, "the page read again saves");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The page of another asset carries no version, and saves as it did.
+#[tokio::test]
+#[serial]
+async fn e2e_the_edit_page_of_an_ssh_asset_is_as_before() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("cat_ssh")).await;
+    let id = create_simple_ssh_asset(&mut conn, "cat-ssh-page", admin.user.id).await;
+    diesel::update(assets::table.filter(assets::id.eq(id)))
+        .set(assets::connection_config.eq(serde_json::json!({
+            "username": "ops", "auth_type": "password", "password": "sealed"
+        })))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (uuid, hostname): (uuid::Uuid, String) = assets::table
+        .filter(assets::id.eq(id))
+        .select((assets::uuid, assets::hostname))
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let edit = format!("/assets/manage/{uuid}/edit");
+    let csrf = app.generate_csrf_token();
+    let html = app
+        .server
+        .get(&edit)
+        .add_header(COOKIE, cookie(&admin, &csrf))
+        .await
+        .text();
+    assert!(html.contains("name=\"hostname\"") && !html.contains("name=\"version\""));
+    let renamed = unique_name("cat-ssh-new");
+    let r = app
+        .server
+        .post(&edit)
+        .add_header(COOKIE, cookie(&admin, &csrf))
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("version", "1"),
+            ("name", renamed.as_str()),
+            ("hostname", hostname.as_str()),
+            ("port", "22"),
+            ("status", "online"),
+        ])
+        .await;
+    let name: String = assets::table
+        .filter(assets::id.eq(id))
+        .select(assets::name)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(name, renamed, "{}", flash_of(&r));
     test_db::cleanup(&mut conn).await;
 }
 

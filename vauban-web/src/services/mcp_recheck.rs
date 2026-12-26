@@ -364,9 +364,51 @@ pub(crate) async fn terminate_mcp_with_actor(
     }
 }
 
-/// End the visit's row (undecided) and tell the proxy. `Ok(false)`: it had
-/// ended already. `Err`: the database refused, the visit still runs.
+/// End the visit's row (undecided) and tell the proxy, on a task of its own:
+/// a row that ended without the proxy knowing would leave the visit open.
+/// `Ok(false)`: it had ended already. `Err`: the database refused, the visit
+/// still runs.
 pub(crate) async fn cut_visit(
+    state: &AppState,
+    session_pk: i32,
+    session_id: &str,
+    reason: &str,
+    actor: &str,
+) -> Result<bool, String> {
+    let (state, session_id) = (state.clone(), session_id.to_string());
+    let (reason, actor) = (reason.to_string(), actor.to_string());
+    whole_cut(
+        async move { end_row_and_tell(&state, session_pk, &session_id, &reason, &actor).await },
+    )
+    .await?
+}
+
+/// Run the cut of one MCP visit on a task of its own, for the same batch,
+/// author and group removal: once begun it ends, whoever waited for it.
+pub(crate) async fn whole_cut<T: Send + 'static>(
+    cut: impl Future<Output = T> + Send + 'static,
+) -> Result<T, String> {
+    let author = pass_decided_by();
+    let batch = DEFERRED.try_with(std::sync::Arc::clone).ok();
+    let cut = crate::services::access_decision::within_same_removal(cut);
+    let cut = DECIDED_BY.scope(author, cut);
+    let task = match batch {
+        Some(list) => tokio::spawn(DEFERRED.scope(list, cut)),
+        None => tokio::spawn(cut),
+    };
+    task.await.map_err(|e| format!("cut of an MCP visit: {e}"))
+}
+
+/// Look at every MCP visit again, and at nothing else: an action of any kind
+/// was left before its end and may have taken a right away.
+pub async fn recheck_mcp_visits(state: &AppState) {
+    let (_, cut) = cut_then_decide(state, run_once(state)).await;
+    if cut > 0 {
+        tracing::info!(cut, "mcp: visits ended after an action left before its end");
+    }
+}
+
+async fn end_row_and_tell(
     state: &AppState,
     session_pk: i32,
     session_id: &str,

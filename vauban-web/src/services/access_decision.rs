@@ -383,6 +383,19 @@ pub async fn during_group_removal<F: std::future::Future>(
     REMOVAL.scope(removal, f).await
 }
 
+/// `f` in the group removal under way here, for a task of its own.
+pub(crate) fn within_same_removal<F: std::future::Future>(
+    f: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let removal = REMOVAL.try_with(Clone::clone).ok();
+    async move {
+        match removal {
+            Some(removal) => REMOVAL.scope(removal, f).await,
+            None => f.await,
+        }
+    }
+}
+
 /// The groups a cut keeps on the visit (`decision_source_group_id`,
 /// `decision_source_group_ids`), from those stamped on it: only the
 /// stamped groups of the removal this cut runs for, when the cut is of

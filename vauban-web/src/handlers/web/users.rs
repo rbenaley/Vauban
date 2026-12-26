@@ -2824,6 +2824,9 @@ pub async fn deactivate_user(
     // Again after the account is closed: a visit opened meanwhile, or one
     // the periodic check has just ended.
     crate::services::access_decision::stamp_account_closer(state, user_id, decided_by).await;
+    if state.db_pool.get().await.is_err() {
+        return;
+    }
 
     // No connection is held across a step below: each takes its own, so two
     // accounts closed at once never wait for each other's.

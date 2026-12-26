@@ -215,27 +215,44 @@ impl AuditClient {
     /// semantics). The write still goes through the mpsc writer so it does
     /// not race other emits on the pipe.
     pub async fn emit_critical(&self, event: AuditEvent) -> Result<(), String> {
-        self.emit_confirmed(event).await.map_err(|e| e.to_string())
+        self.send_and_wait(event, None)
+            .await
+            .map_err(|e| e.to_string())
     }
 
-    /// [`Self::emit_critical`], saying whether a line that was not confirmed
-    /// may be written all the same ([`Unconfirmed::may_be_written`]). The
-    /// 5 s cover the wait for a place in the queue too.
+    /// [`Self::emit_critical`] for MCP, saying whether a line that was not
+    /// confirmed may be written all the same
+    /// ([`Unconfirmed::may_be_written`]). The 5 s cover the wait for a place
+    /// in the queue too.
     pub async fn emit_confirmed(&self, event: AuditEvent) -> Result<(), Unconfirmed> {
+        let deadline = tokio::time::Instant::now() + CRITICAL_ACK_TIMEOUT;
+        self.send_and_wait(event, Some(deadline)).await
+    }
+
+    /// `deadline`: of the whole; `None`: the answer has 5 s once the line is
+    /// in the queue.
+    async fn send_and_wait(
+        &self,
+        event: AuditEvent,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), Unconfirmed> {
         let ts = self.next_timestamp();
         let msg = self.build_message(ts, &event);
 
         let (ack_tx, ack_rx) = oneshot::channel();
         let _guard = CorrelatedIpcCore::insert_pending(&self.pending, ts, ack_tx);
 
-        let deadline = tokio::time::Instant::now() + CRITICAL_ACK_TIMEOUT;
-        match tokio::time::timeout_at(deadline, self.tx.send(msg)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(Unconfirmed::Closed(e.to_string())),
-            Err(_) => return Err(Unconfirmed::QueueFull),
-        }
+        let queued = match deadline {
+            Some(at) => tokio::time::timeout_at(at, self.tx.send(msg))
+                .await
+                .map_err(|_| Unconfirmed::QueueFull)?,
+            None => self.tx.send(msg).await,
+        };
+        queued.map_err(|e| Unconfirmed::Closed(e.to_string()))?;
 
-        match tokio::time::timeout_at(deadline, ack_rx).await {
+        let answered_by =
+            deadline.unwrap_or_else(|| tokio::time::Instant::now() + CRITICAL_ACK_TIMEOUT);
+        match tokio::time::timeout_at(answered_by, ack_rx).await {
             Ok(Ok(true)) => Ok(()),
             Ok(Ok(false)) => Err(Unconfirmed::Refused),
             Ok(Err(_)) => Err(Unconfirmed::Dropped),
@@ -368,5 +385,31 @@ mod tests {
             .await;
         mock_task.await.unwrap();
         assert!(res.is_err(), "critical emit must fail on nack");
+    }
+
+    /// A queue with no place left: an MCP line gives up after 5 s in all; any
+    /// other critical line waits for its place, as it always did.
+    #[tokio::test(start_paused = true)]
+    async fn limit_only_an_mcp_line_gives_up_on_a_full_queue() {
+        let (client, _mock) = client_with_mock();
+        let (tx, mut held) = mpsc::channel(1);
+        let line = || AuditEvent::new(AuditEventType::AccessDenied, "{}");
+        let full = AuditClient {
+            tx,
+            core: Arc::try_unwrap(client).ok().unwrap().core,
+            pending: StdMutex::new(HashMap::new()),
+            last_ts: AtomicU64::new(0),
+        };
+        full.emit(line());
+        assert_eq!(
+            full.emit_confirmed(line()).await,
+            Err(Unconfirmed::QueueFull)
+        );
+        let other = full.emit_critical(line());
+        tokio::pin!(other);
+        let waited = tokio::time::timeout(CRITICAL_ACK_TIMEOUT * 10, &mut other).await;
+        assert!(waited.is_err(), "still waiting for its place");
+        held.recv().await.unwrap();
+        assert_eq!(other.await, Err(Unconfirmed::Late.to_string()));
     }
 }

@@ -27,8 +27,8 @@ use crate::common::{
     AuditLog, RowHold, TestApp, build_test_router, fake_audit, fake_audit_deciding, test_db,
 };
 use crate::fixtures::{
-    TestUser, add_user_to_vauban_group, create_admin_user, create_test_api_key,
-    create_test_session_with_uuid, create_test_user, unique_name,
+    TestUser, add_user_to_vauban_group, create_admin_user, create_simple_ssh_asset,
+    create_test_api_key, create_test_session_with_uuid, create_test_user, unique_name,
 };
 use crate::web::mcp_gaps_e2e_test::{MockProxy, cookie, grant, load, mcp_asset, terminates};
 
@@ -155,6 +155,153 @@ async fn e2e_a_rule_deletion_whose_browser_leaves_still_ends_every_visit() {
             "the proxy closes {visit}"
         );
     }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The browser leaves in the middle of an action: one on an MCP server,
+/// visit or rule ends all the same; one on anything else stops there, as it
+/// always did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn e2e_only_an_action_on_mcp_outlives_its_browser() {
+    use axum::{Router, body::Body, extract::Request, routing::any};
+    use tokio::sync::Notify;
+    use tower::ServiceExt as _;
+    let app = TestApp::spawn().await;
+    let t = three_visits(app, "ve_scope").await;
+    let mut conn = app.get_conn().await;
+    let ssh = create_simple_ssh_asset(&mut conn, "ve-scope-ssh", t.admin.user.id).await;
+    let ssh_uuid: Uuid = assets::table
+        .filter(assets::id.eq(ssh))
+        .select(assets::uuid)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let (_, ssh_session) =
+        create_test_session_with_uuid(&mut conn, t.users[0].user.id, ssh, "ssh", "active").await;
+    let form = |kind: &str| format!("name=mcp&asset_type={kind}");
+    let api_rule = |p: &str| json!({"name": "mcp", "allowed_protocols": [p]}).to_string();
+    let none = String::new;
+    let actions = [
+        (
+            format!("/sessions/{}/terminate", t.visits[0].1),
+            none(),
+            true,
+        ),
+        (
+            format!("/assets/manage/{}/edit", t.asset.uuid),
+            none(),
+            true,
+        ),
+        (format!("/assets/access/{}/delete", t.rule), none(), true),
+        ("/assets/manage/new".into(), form("mcp"), true),
+        ("/api/v1/access-rules".into(), api_rule("mcp"), true),
+        (format!("/sessions/{ssh_session}/terminate"), none(), false),
+        (format!("/assets/manage/{ssh_uuid}/edit"), none(), false),
+        ("/assets/manage/new".into(), form("ssh"), false),
+        ("/api/v1/access-rules".into(), api_rule("ssh"), false),
+        (
+            format!("/accounts/users/{}/delete", t.users[0].user.uuid),
+            none(),
+            false,
+        ),
+        (
+            format!("/accounts/groups/{}/delete", t.group),
+            none(),
+            false,
+        ),
+    ];
+    for (path, body, ends) in actions {
+        let (started, go, done) = (
+            std::sync::Arc::new(Notify::new()),
+            std::sync::Arc::new(Notify::new()),
+            std::sync::Arc::new(Notify::new()),
+        );
+        let (s, g, d) = (started.clone(), go.clone(), done.clone());
+        let expected = body.clone();
+        let router = Router::new()
+            .fallback(any(move |got: String| async move {
+                assert_eq!(got, expected, "the body is handed on");
+                s.notify_one();
+                g.notified().await;
+                d.notify_one();
+            }))
+            .layer(axum::middleware::from_fn_with_state(
+                app.app_state.clone(),
+                vauban_web::middleware::run_to_end::run_to_end,
+            ));
+        let req = Request::post(&path).body(Body::from(body)).unwrap();
+        let call = tokio::spawn(router.oneshot(req));
+        started.notified().await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        go.notify_one();
+        let limit = Duration::from_millis(if ends { 10_000 } else { 200 });
+        let end = tokio::time::timeout(limit, done.notified()).await;
+        assert_eq!(end.is_ok(), ends, "{path}");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The administrator disables an account and leaves while its SSH session is
+/// being ended: the MCP visit of the account ends all the same, and the SSH
+/// session is left where it was before, to its own check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn e2e_an_account_disabled_whose_browser_leaves_ends_the_mcp_visit_alone() {
+    let app = TestApp::spawn().await;
+    let t = three_visits(app, "ve_gone").await;
+    let mut conn = app.get_conn().await;
+    let who = &t.users[0].user;
+    let ssh = create_simple_ssh_asset(&mut conn, "ve-gone-ssh", t.admin.user.id).await;
+    let (ssh_id, ssh_session) =
+        create_test_session_with_uuid(&mut conn, who.id, ssh, "ssh", "active").await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let mut hold = RowHold::take(app, "proxy_sessions", ssh_id).await;
+    let path = format!("/accounts/users/{}", who.uuid);
+    let kept = [("username", who.username.as_str()), ("email", &who.email)];
+    tokio::select! {
+        status = post(app, &server, &t.admin, &path, &kept) => panic!("answered {status} too soon"),
+        () = hold.wait_for_waiter("UPDATE \"proxy_sessions\"") => {}
+    }
+    hold.commit().await;
+    all_end(app, &t.visits[..1]).await;
+    assert_ne!(row(app, ssh_session).await.status, "terminated");
+    for (_, other) in &t.visits[1..] {
+        assert_eq!(row(app, *other).await.status, "active");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Nobody waits any more for the cut of a visit while its row is being
+/// ended: the proxy is told all the same, or the visit would stay open there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_cut_left_by_its_caller_still_closes_the_visit_in_the_proxy() {
+    let app = TestApp::spawn().await;
+    let t = three_visits(app, "ve_left").await;
+    let proxy = MockProxy::spawn(None, None);
+    let state = proxy.state(app);
+    let (id, visit) = t.visits[0];
+    let session = row(app, visit).await;
+    let mut hold = RowHold::take(app, "proxy_sessions", id).await;
+    tokio::select! {
+        _ = vauban_web::services::session_termination::terminate_live_session(
+            &state, &session, "user_terminated", Some(t.admin.user.id),
+        ) => panic!("ended too soon"),
+        () = hold.wait_for_waiter("UPDATE \"proxy_sessions\"") => {}
+    }
+    hold.commit().await;
+    all_end(app, &t.visits[..1]).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while row(app, visit).await.decision_id.is_none() {
+        assert!(std::time::Instant::now() < deadline, "never decided");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let told = terminates(&proxy.received().await);
+    assert!(told.iter().any(|(sid, _)| *sid == visit.to_string()));
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }

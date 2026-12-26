@@ -82,7 +82,7 @@ fn check_mcp_duration(protocols: &[String], asked: Option<i32>) -> AppResult<()>
     Ok(())
 }
 
-/// One audit line per rule written through the API.
+/// One audit line per MCP rule created or deleted through the API.
 fn audit_rule(
     state: &AppState,
     user: &AuthUser,
@@ -231,13 +231,13 @@ pub async fn create_access_rule(
             }
             e
         })?;
-    audit_rule(
-        &state,
-        &user,
-        shared::messages::AuditEventType::AccessRuleCreated,
-        crate::services::mcp_attribute_diff::mcp_rule_whole_details(&info.uuid, &data),
-    );
     if mcp {
+        audit_rule(
+            &state,
+            &user,
+            shared::messages::AuditEventType::AccessRuleCreated,
+            crate::services::mcp_attribute_diff::mcp_rule_whole_details(&info.uuid, &data),
+        );
         crate::services::rule_revoke::revoke_sessions_for_rule_change(
             &state,
             &info.name,
@@ -336,20 +336,6 @@ pub async fn update_access_rule(
     let updated = corrected(&state, change.as_ref(), written)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
-    if change.is_none() {
-        let before = crate::services::mcp_attribute_diff::rule_data(&held);
-        let changes = crate::services::mcp_attribute_diff::mcp_rule_changes(&before, &data);
-        audit_rule(
-            &state,
-            &user,
-            shared::messages::AuditEventType::AccessRuleUpdated,
-            crate::services::mcp_attribute_diff::access_rule_updated_details(
-                &rule_uuid_str,
-                &data.name,
-                &changes,
-            ),
-        );
-    }
     if was_mcp || updated.allowed_protocols.iter().any(|p| p == "mcp") {
         crate::services::rule_revoke::revoke_sessions_for_rule_change(
             &state,
@@ -397,16 +383,16 @@ pub async fn delete_access_rule(
         .delete_access_rule(&rule_uuid_str)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
-    audit_rule(
-        &state,
-        &user,
-        shared::messages::AuditEventType::AccessRuleDeleted,
-        crate::services::mcp_attribute_diff::mcp_rule_whole_details(
-            &rule_uuid_str,
-            &crate::services::mcp_attribute_diff::rule_data(&previous),
-        ),
-    );
     if mcp {
+        audit_rule(
+            &state,
+            &user,
+            shared::messages::AuditEventType::AccessRuleDeleted,
+            crate::services::mcp_attribute_diff::mcp_rule_whole_details(
+                &rule_uuid_str,
+                &crate::services::mcp_attribute_diff::rule_data(&previous),
+            ),
+        );
         crate::services::rule_revoke::revoke_sessions_for_rule_change(
             &state,
             &previous.name,

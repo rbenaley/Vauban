@@ -73,6 +73,25 @@ pub async fn terminate_live_session(
     reason: &str,
     decided_by: Option<i32>,
 ) -> AppResult<ProxySession> {
+    if session.session_type != SessionType::Mcp {
+        return terminate_here(state, session, reason, decided_by).await;
+    }
+    // An MCP visit whose row ended must be closed in the proxy too, even
+    // when nobody waits for the answer any more.
+    let (state, session, reason) = (state.clone(), session.clone(), reason.to_string());
+    crate::services::mcp_recheck::whole_cut(async move {
+        terminate_here(&state, &session, &reason, decided_by).await
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?
+}
+
+async fn terminate_here(
+    state: &AppState,
+    session: &ProxySession,
+    reason: &str,
+    decided_by: Option<i32>,
+) -> AppResult<ProxySession> {
     use crate::schema::proxy_sessions;
 
     let mut conn = state

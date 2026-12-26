@@ -2729,9 +2729,10 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
     let http_app = web_routes
         .layer(cors)
         .merge(api_routes)
-        // Innermost: what runs to its end is the action itself, once the
-        // caller is known and allowed in.
-        .layer(axum::middleware::from_fn(
+        // Innermost: what runs to its end is the action on MCP itself, once
+        // the caller is known and allowed in.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             middleware::run_to_end::run_to_end,
         ))
         .layer(common_layers.layer(TimeoutLayer::with_status_code(

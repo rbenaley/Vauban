@@ -20,8 +20,8 @@ use vauban_web::services::access_contestation as svc;
 
 use crate::common::{TestApp, build_test_router, fake_audit, flash_of, test_db};
 use crate::fixtures::{
-    TestUser, add_user_to_vauban_group, create_admin_user, create_test_session_with_uuid,
-    create_test_user, create_test_vauban_group, unique_name,
+    TestUser, add_user_to_vauban_group, create_admin_user, create_simple_ssh_asset,
+    create_test_session_with_uuid, create_test_user, create_test_vauban_group, unique_name,
 };
 use crate::web::mcp_contestation_claims_e2e_test::contested;
 use crate::web::mcp_handler_paths_e2e_test::access_failing;
@@ -232,6 +232,39 @@ async fn attack_a_refused_group_deletion_takes_no_tool_away() {
 
     post(app, &app.server, &f.admin, &path, &[]).await;
     assert_eq!(count(&mut conn).await, (0, 0), "accepted, all of it goes");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A group without an MCP server is not concerned: it is emptied first, as
+/// it always was, whatever becomes of the deletion.
+#[tokio::test]
+#[serial]
+async fn e2e_a_group_without_an_mcp_server_is_deleted_as_before() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "gr_ssh").await;
+    let mut conn = app.get_conn().await;
+    let ssh = create_simple_ssh_asset(&mut conn, "gr-ssh-only", f.admin.user.id).await;
+    diesel::insert_into(asset_asset_groups::table)
+        .values((
+            asset_asset_groups::asset_group_id.eq(f.ag_id),
+            asset_asset_groups::asset_id.eq(ssh),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut state = app.app_state.clone();
+    state.access_client =
+        access_failing(app, |r| matches!(r, AccessRequest::DeleteAssetGroup { .. }));
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let path = format!("/assets/manage/groups/{}/delete", f.ag_uuid);
+    post(app, &server, &f.admin, &path, &[]).await;
+    let members: i64 = asset_asset_groups::table
+        .filter(asset_asset_groups::asset_group_id.eq(f.ag_id))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(members, 0);
     test_db::cleanup(&mut conn).await;
 }
 
@@ -446,6 +479,70 @@ async fn e2e_a_rule_changed_over_the_api_is_audited_whole() {
     let deleted = api.lines(AuditEventType::AccessRuleDeleted, 1).await;
     assert_eq!(deleted[0]["rule"], id);
     assert_eq!(deleted[0]["name"], "api rule 2");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A rule of another protocol changed through the API is answered as it was
+/// and leaves no new line: only the MCP rule made last is in the log.
+#[tokio::test]
+#[serial]
+async fn e2e_a_rule_without_mcp_is_changed_over_the_api_as_before() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "gr_api_ssh").await;
+    let api = Api::new(app, &f);
+    let mut conn = app.get_conn().await;
+    let ug: Uuid = vauban_groups::table
+        .filter(vauban_groups::id.eq(f.ug_id))
+        .select(vauban_groups::uuid)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let make = async |protocol: &str, secs: i32| {
+        let made = api
+            .server
+            .post("/api/v1/access-rules")
+            .add_header(AUTHORIZATION, app.api_key_header(&api.key))
+            .json(
+                &json!({"name": format!("{protocol} rule"), "user_group_uuid": ug,
+                "asset_group_uuid": f.ag_uuid, "allowed_protocols": [protocol],
+                "max_session_duration": secs}),
+            )
+            .await;
+        assert_eq!(made.status_code().as_u16(), 200, "{}", made.text());
+        made.json::<Value>()["uuid"].as_str().unwrap().to_string()
+    };
+    let id = make("ssh", 0).await;
+    let r = api
+        .put(
+            app,
+            &id,
+            json!({"name": "ssh 2", "max_session_duration": 0}),
+        )
+        .await;
+    assert_eq!(r.status_code().as_u16(), 200, "{}", r.text());
+    let r = api
+        .server
+        .delete(&format!("/api/v1/access-rules/{id}"))
+        .add_header(AUTHORIZATION, app.api_key_header(&api.key))
+        .await;
+    assert!(r.status_code().is_success());
+
+    make("mcp", 60).await;
+    let made = api.lines(AuditEventType::AccessRuleCreated, 2).await;
+    assert!(made.iter().all(|l| l["name"] == "mcp rule"), "{made:?}");
+    let of_rules = api
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| {
+            matches!(
+                t,
+                AuditEventType::AccessRuleUpdated | AuditEventType::AccessRuleDeleted
+            )
+        })
+        .count();
+    assert_eq!(of_rules, 0);
     test_db::cleanup(&mut conn).await;
 }
 
