@@ -408,16 +408,8 @@ impl Upstream {
     /// abandoned, so the stream still belongs to the first exchange: a
     /// second request must not be written into it. The next call gets
     /// `NotSent` without touching the wire.
-    pub async fn post(
-        &self,
-        bearer: Option<&str>,
-        body: &Value,
-        timeout: Duration,
-    ) -> Result<(u16, Value), UpstreamError> {
-        self.post_as(bearer, None, body, timeout).await
-    }
-
-    /// [`Self::post`], telling the upstream who is behind the visit.
+    ///
+    /// `identity` tells the upstream who is behind the visit.
     pub async fn post_as(
         &self,
         bearer: Option<&str>,

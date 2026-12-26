@@ -605,6 +605,18 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+impl crate::upstream_http::Upstream {
+    /// [`Self::post_as`] without an identity.
+    pub async fn post(
+        &self,
+        bearer: Option<&str>,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<(u16, Value), crate::upstream_http::UpstreamError> {
+        self.post_as(bearer, None, body, timeout).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -338,11 +338,31 @@ fn statement_head(rest: &str, i: usize) -> &str {
     &rest[start..i]
 }
 
+/// Whether the block opened at `open` is the step of an `until_done` that
+/// is awaited where it stands.
+fn retried_here(rest: &str, open: usize) -> bool {
+    let head = statement_head(rest, open).trim_end();
+    let head = head.strip_suffix("async").unwrap_or(head).trim_end();
+    let Some((before, args)) = head.split_once("until_done(") else {
+        return false;
+    };
+    let awaited = rest[block_end(rest, open)..]
+        .trim_start()
+        .strip_prefix(')')
+        .is_some_and(|after| after.trim_start().starts_with(".await"));
+    !before.contains(['(', '|'])
+        && args.matches('|').count() == 2
+        && args.ends_with("||")
+        && awaited
+}
+
 /// Walk `rest` (the code right after the gate's block) at the depth of the
 /// gate's block: nested blocks, comments and string literals (raw ones
 /// too) are skipped, the walk stops when that block closes. A block that
 /// always runs where it stands (`async { .. }.await`, a bare `{ .. }`
-/// statement or `= { .. }` expression) is part of the path; a branch,
+/// statement or `= { .. }` expression) is part of the path, and so is the
+/// step of an awaited `until_done(what, waits, || { .. }).await`, which
+/// always runs its step at least once; a branch,
 /// loop or closure body, an async block that is not awaited where it
 /// stands (kept for later, spawned) is not. A write in a brace-less
 /// closure (`|| x.apply(..)`) or after `||` is not on the path either, and
@@ -371,7 +391,9 @@ fn first_on_path(rest: &str, apply: &str) -> Path {
                         .trim_start()
                         .starts_with(".await")
                 };
-                frames.push(if is_async {
+                frames.push(if retried_here(rest, i) {
+                    true
+                } else if is_async {
                     awaited_here()
                 } else {
                     before.is_empty() || before.ends_with(['=', ';', '{', '}'])
@@ -429,6 +451,29 @@ fn audited_first_refuses_the_regressed_forms() {
         audited_first(awaited, event, "return false;", apply),
         Ok(())
     );
+    // The step of an awaited retry runs at least once.
+    let gate = "if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {\n        return false;\n    }\n    ";
+    for step in ["|| {", "|| async {"] {
+        let retried = format!(
+            "{gate}match until_done(\"x\", &WAITS, {step} x.remove_group_member(gid, session.user_id) }})\n    .await {{}}"
+        );
+        assert_eq!(
+            audited_first(&retried, event, "return false;", apply),
+            Ok(())
+        );
+    }
+    // Kept for later, spawned, or behind another closure: it may not.
+    for kept in [
+        "let later = until_done(\"x\", &WAITS, || { x.remove_group_member(gid, session.user_id) });",
+        "tokio::spawn(until_done(\"x\", &WAITS, || { x.remove_group_member(gid, session.user_id) })).await;",
+        "let later = || until_done(\"x\", &WAITS, || { x.remove_group_member(gid, session.user_id) }).await;",
+    ] {
+        let kept = format!("{gate}{kept}");
+        assert!(
+            audited_first(&kept, event, "return false;", apply).is_err(),
+            "{kept}"
+        );
+    }
     for bad in [
         // The verdict discarded.
         "announce(state, AuditEventType::GroupMemberRemoved, &details).await;\n    x.remove_group_member(gid, session.user_id)",
@@ -478,8 +523,11 @@ fn audited_first_refuses_the_regressed_forms() {
 #[test]
 fn drift_suspension_removes_group_membership() {
     let src = prod(WEB_DRIFT);
-    let suspend = body(src, "if iam == McpDriftIam::SuspendGroup {", "let mut conn");
-    assert!(suspend.contains("remove_group_audited(state, &session, &user_uuid, *gid)"));
+    let suspend = body(src, "async fn cut_and_sanction(", "    match iam {");
+    assert!(suspend.contains("let suspends = iam == McpDriftIam::SuspendGroup;"));
+    assert!(suspend.contains("= if suspends { group_ids } else { &[] };"));
+    assert!(suspend.contains("for gid in taken {"));
+    assert!(suspend.contains("remove_group_audited(state, session, user_uuid, *gid)"));
     assert!(!suspend.contains("is_active") && !suspend.contains("is_deleted"));
     let removal = body(
         src,
@@ -692,7 +740,7 @@ fn comes_before(name: &str, src: &str, first: &str, then: &str) {
 
 /// An MCP action is audited through the confirmed path before it is
 /// written (MCP Arch §13, "audited first"): the drift quarantine, every
-/// contestation step, a recheck cut's decision, a legacy key's sealing,
+/// contestation step, a cut's decision, a legacy key's sealing,
 /// a supervisor's HITL decision (web, then proxy) and a resume. None of
 /// them uses the fire-and-forget emit, and none discards the verdict.
 #[test]
@@ -702,7 +750,7 @@ fn mcp_actions_are_audited_before_they_are_written() {
         "pub async fn handle_drift(",
         "\npub const UNVERIFIABLE_CHANGE_TOOL",
     );
-    comes_before("drift", drift, "emit_audit_critical(", "diesel::update(");
+    comes_before("drift", drift, "audit::announce(", "replace_config(");
     assert!(!drift.contains("emit_audit("), "drift: fire-and-forget");
 
     let contest = prod(WEB_CONTEST);
@@ -713,7 +761,7 @@ fn mcp_actions_are_audited_before_they_are_written() {
             "open",
             "pub async fn open_contestation(",
             "\npub const CONTESTATION_AUDIT_REFUSED",
-            "emit_audit_critical(state, event(true))",
+            "announce(state, event(true), || event(false))",
             "diesel::insert_into(",
         ),
         (
@@ -727,7 +775,7 @@ fn mcp_actions_are_audited_before_they_are_written() {
             "decide",
             "\nasync fn resolve(",
             "\npub fn resolved_audit_details(",
-            "emit_audit_critical(state, resolved_event(true))",
+            "announce(state, resolved_event(true), || resolved_event(false))",
             "diesel::update(",
         ),
         (
@@ -748,38 +796,40 @@ fn mcp_actions_are_audited_before_they_are_written() {
             "restore",
             "\nasync fn restore_groups(",
             "\npub const RESTORE_ACTION",
-            "emit_audit_critical(state, event(true))",
+            "announce(state, event(true), || event(false))",
             ".add_group_member(",
         ),
     ] {
         comes_before(name, body(contest, start, end), gate, write);
     }
 
+    // A cut ends the visit at once and writes no decision; the decision is
+    // written in one place, after its line.
+    let recheck = prod(WEB_RECHECK);
     let cut = body(
-        prod(WEB_RECHECK),
+        recheck,
         "pub(crate) async fn terminate_mcp_with_actor(",
-        "\npub const UNDECIDED_CUT_ACTORS",
+        "\npub(crate) async fn decide_or_defer(",
     );
-    comes_before("cut", cut, "announce_cut_decision(", "diesel::update(open)");
+    assert!(!cut.contains("proxy_sessions::decision_id.eq("));
     assert!(!cut.contains("emit_mcp_access_decision"));
-    let deferred = body(
-        prod(WEB_RECHECK),
-        "pub async fn decide_undecided_cuts(",
+    assert_eq!(
+        recheck.matches("proxy_sessions::decision_id.eq(").count(),
+        1
+    );
+    let decided = body(
+        recheck,
+        "\nasync fn decide_cuts(",
         "\npub fn spawn_recheck(",
     );
-    comes_before(
-        "deferred",
-        deferred,
-        "announce_cut_decision(",
-        "diesel::update(",
-    );
+    comes_before("decision", decided, "audit::announce(", "diesel::update(");
 
     let seal = body(
         prod(WEB_IDENTITY_KEY),
         "pub async fn seal_missing_identity_key(",
         "\npub const SEAL_ACTION",
     );
-    comes_before("seal", seal, "emit_audit_critical(", "diesel::update(");
+    comes_before("seal", seal, "audit::announce(", "diesel::update(");
     assert!(!seal.contains("services::emit_audit("));
 
     let web_hitl = body(

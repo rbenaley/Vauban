@@ -589,7 +589,7 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
         return;
     }
     let pool_ref = &state.db_pool;
-    let delete_once = || async {
+    let tx_outcome = until_done("account deletion of a drift", &SANCTION_WAITS, || async {
         run_serializable::<bool, _>(pool_ref, move |c| {
             Box::pin(async move {
                 let row: Option<(String, String, bool, bool, bool)> = users::table
@@ -646,8 +646,8 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
         })
         .await
         .map_err(|e| format!("{e:?}"))
-    };
-    let tx_outcome = until_done("account deletion of a drift", &SANCTION_WAITS, delete_once).await;
+    })
+    .await;
 
     match tx_outcome {
         Ok(true) => {

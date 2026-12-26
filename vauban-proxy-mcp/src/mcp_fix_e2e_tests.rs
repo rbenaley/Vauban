@@ -1251,8 +1251,8 @@ async fn e2e_open_freezes_forwarded_identity() {
 /// signed identity when its asset forwards identity. Visit traffic goes
 /// through `post_json_on_brokered_fd` only, which passes the visit's
 /// identity to `post_guarded`; the one request builder adds
-/// `X-Vauban-Identity` whenever the identity has a signer. The bare
-/// `.post(` (no identity) serves the administrator's Discover only.
+/// `X-Vauban-Identity` whenever the identity has a signer. A post
+/// outside a visit serves the administrator's Discover only.
 #[test]
 fn every_visit_request_carries_the_signed_identity() {
     let cut = |src: &'static str, marker: &str| src.split(marker).next().unwrap_or(src);

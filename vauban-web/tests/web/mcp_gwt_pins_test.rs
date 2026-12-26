@@ -234,16 +234,25 @@ fn gwt_r2_access_rule_update_emits_attribute_diff() {
             && diff.contains("\"after\""),
         "R2.1: mcp_attribute_diff must build before→after tool changes"
     );
-    let web = include_str!("../../src/handlers/web/mcp_access.rs");
+    let announced = include_str!("../../src/services/mcp_rule_audit.rs");
     assert!(
-        web.contains("mcp_attribute_diff::mcp_rule_changes") && web.contains("get_access_rule"),
-        "R2.1: MCP access-rule update must load before state and emit diff"
+        announced.contains("mcp_rule_changes(&rule_data(before), data)"),
+        "R2.1: the announced edit must hold the before→after diff"
     );
-    let api = include_str!("../../src/handlers/web/mcp_access.rs");
-    assert!(
-        api.contains("mcp_attribute_diff::mcp_rule_changes"),
-        "R2.1: MCP access-rule update must emit the attribute diff"
-    );
+    for (name, src) in [
+        ("page", include_str!("../../src/handlers/web/mcp_access.rs")),
+        (
+            "API",
+            include_str!("../../src/handlers/api/access_rules.rs"),
+        ),
+    ] {
+        let edit = src.find("RuleChange::edit(");
+        assert!(edit.is_some(), "R2.1: {name} must announce the edit");
+        assert!(
+            src.find(".get_access_rule(") < edit && src.contains(".get_access_rule("),
+            "R2.1: {name} must load the before state"
+        );
+    }
 }
 
 /// TRUSTED R2.2: revoke/rotate API key kills MCP sessions + critical WORM.
