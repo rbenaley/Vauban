@@ -13,6 +13,8 @@ pub mod casbin_handler_eradication_test;
 pub mod cleanup_test;
 pub mod db_assets_test;
 pub mod provision_key_test;
+pub mod provision_scope_battle_test;
+pub mod provision_scope_test;
 pub mod provisioning_prereq_test;
 pub mod sessions_test;
 pub mod vauban_groups_test;

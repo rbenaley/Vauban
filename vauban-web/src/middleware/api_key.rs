@@ -117,6 +117,44 @@ impl ApiKeyAuth {
     }
 }
 
+/// Who is behind an API request, as far as assets are concerned.
+///
+/// Read from the key that authenticated the request, never from what
+/// the request says. Without a key (no such request reaches a handler)
+/// it is the most ordinary caller there is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApiCaller {
+    /// `api_keys.uuid` of the key.
+    pub key_uuid: Option<Uuid>,
+    provision: bool,
+}
+
+impl ApiCaller {
+    /// The UUID of the key when it is a provisioning key: the caller is
+    /// then held to the assets this key created.
+    pub fn provision_key(&self) -> Option<Uuid> {
+        self.key_uuid.filter(|_| self.provision)
+    }
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ApiCaller {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(parts
+            .extensions
+            .get::<ApiKeyAuth>()
+            .map(|auth| Self {
+                key_uuid: Some(auth.key_uuid),
+                provision: auth.is_provision(),
+            })
+            .unwrap_or_default())
+    }
+}
+
 /// Root of the asset administration API.
 const MANAGE_ROOT: &str = "/api/v1/assets/manage";
 

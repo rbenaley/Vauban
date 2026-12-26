@@ -38,6 +38,7 @@ use crate::AppState;
 use crate::auth::PermissionContext;
 use crate::error::{AppError, AppResult};
 use crate::middleware::api_json::ApiJson;
+use crate::middleware::api_key::ApiCaller;
 use crate::middleware::auth::AuthUser;
 use crate::models::asset::{
     Asset, AssetDetail, AssetGroup, AssetType, CreateAssetRequest, NewAsset, NewAssetAssetGroup,
@@ -45,6 +46,7 @@ use crate::models::asset::{
 };
 use crate::schema::asset_asset_groups::dsl as aag;
 use crate::schema::assets::dsl::*;
+use crate::services::provision_scope;
 
 /// Get asset by UUID handler (admin zone).
 ///
@@ -56,6 +58,7 @@ pub async fn get_asset(
     State(state): State<AppState>,
     _user: AuthUser,
     perms: PermissionContext,
+    caller: ApiCaller,
     Path(asset_uuid_str): Path<String>,
 ) -> AppResult<Json<AssetDetail>> {
     if !perms.assets_manage {
@@ -70,15 +73,7 @@ pub async fn get_asset(
         .get()
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
-    let asset = assets
-        .filter(uuid.eq(asset_uuid))
-        .filter(is_deleted.eq(false))
-        .first::<Asset>(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::NotFound => AppError::NotFound("Asset not found".to_string()),
-            _ => AppError::Database(e),
-        })?;
+    let asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
 
     // Industrial kill-switch (layer 4 of 4): anti-enumeration on
     // IACS asset detail. Returns 404 (not 403) so the caller cannot
@@ -96,6 +91,7 @@ pub async fn create_asset(
     State(state): State<AppState>,
     user: AuthUser,
     perms: PermissionContext,
+    caller: ApiCaller,
     ApiJson(request): ApiJson<CreateAssetRequest>,
 ) -> AppResult<Json<AssetDetail>> {
     if !perms.assets_manage {
@@ -104,6 +100,14 @@ pub async fn create_asset(
 
     validator::Validate::validate(&request)
         .map_err(|e| AppError::Validation(crate::error::validation_message(&e)))?;
+
+    if caller.provision_key().is_some()
+        && (request.group_id.is_some() || !request.group_ids.is_empty())
+    {
+        return Err(AppError::Validation(
+            provision_scope::GROUPS_REFUSED_MESSAGE.to_string(),
+        ));
+    }
 
     // Hostname charset gate (DNS / IPv4 / IPv6, no whitespace).
     if !shared::validation::is_valid_hostname(request.hostname.trim()) {
@@ -169,6 +173,12 @@ pub async fn create_asset(
     // the route is validated by the service the web form uses. The
     // hostname is taken exactly as it will be stored.
     let db_route = if request.asset_type.is_sql() {
+        provision_scope::check_gateway(
+            &mut conn,
+            request.db.db_gateway_asset_uuid.as_deref(),
+            caller,
+        )
+        .await?;
         let gateway_id = match request
             .db
             .db_gateway_asset_uuid
@@ -269,43 +279,61 @@ pub async fn create_asset(
             .and_then(|r| r.route.tls_server_name().map(str::to_string))),
         // A new route starts at revision 1.
         assets_table::db_route_revision.eq(db_route.as_ref().map(|_| 1)),
+        // Where the asset comes from, for every key: read from the
+        // authentication, and written here only.
+        assets_table::created_by_api_key_uuid.eq(caller.key_uuid),
     );
 
+    // The asset and its groups are written together: a group that does
+    // not exist leaves no asset behind.
+    //
     // A UniqueViolation here means an active asset with the same `name`
     // already exists (idx_assets_name_active). Tombstones do NOT count
     // (the partial unique index only covers active rows), so a 409 here
     // is always a true active-vs-active name collision.
-    let asset: Asset = diesel::insert_into(assets)
-        .values((&new_asset, route_columns))
-        .get_result(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            ) => AppError::Conflict("An asset with this name already exists".to_string()),
-            other => AppError::Database(other),
-        })?;
-
-    for gid in group_ids {
-        diesel::insert_into(aag::asset_asset_groups)
-            .values(NewAssetAssetGroup {
-                asset_id: asset.id,
-                asset_group_id: gid,
+    use diesel_async::AsyncConnection;
+    let asset: Asset = conn
+        .transaction::<Asset, AppError, _>(|conn| {
+            Box::pin(async move {
+                let asset: Asset = diesel::insert_into(assets)
+                    .values((&new_asset, route_columns))
+                    .returning(Asset::as_returning())
+                    .get_result(conn)
+                    .await
+                    .map_err(|e| match e {
+                        diesel::result::Error::DatabaseError(
+                            diesel::result::DatabaseErrorKind::UniqueViolation,
+                            _,
+                        ) => {
+                            AppError::Conflict("An asset with this name already exists".to_string())
+                        }
+                        other => AppError::Database(other),
+                    })?;
+                for gid in group_ids {
+                    diesel::insert_into(aag::asset_asset_groups)
+                        .values(NewAssetAssetGroup {
+                            asset_id: asset.id,
+                            asset_group_id: gid,
+                        })
+                        .execute(conn)
+                        .await?;
+                }
+                Ok(asset)
             })
-            .execute(&mut conn)
-            .await
-            .map_err(AppError::Database)?;
-    }
+        })
+        .await?;
 
     crate::services::emit_audit(
         &state,
         crate::ipc::AuditEvent::new(
             shared::messages::AuditEventType::AssetCreated,
-            format!(
-                r#"{{"asset":"{}","name":"{}","via":"api"}}"#,
-                asset.uuid, asset.name
-            ),
+            serde_json::json!({
+                "asset": asset.uuid,
+                "name": asset.name,
+                "via": "api",
+                "api_key_id": caller.key_uuid,
+            })
+            .to_string(),
         )
         .user(user.uuid.clone()),
     );
@@ -322,6 +350,7 @@ pub async fn update_asset(
     State(state): State<AppState>,
     user: AuthUser,
     perms: PermissionContext,
+    caller: ApiCaller,
     headers: HeaderMap,
     Path(asset_uuid_str): Path<String>,
     ApiJson(request): ApiJson<UpdateAssetRequest>,
@@ -396,17 +425,32 @@ pub async fn update_asset(
     };
     use chrono::Utc;
 
-    let existing: Asset = match assets
-        .filter(uuid.eq(asset_uuid))
-        .filter(is_deleted.eq(false))
-        .first(&mut conn)
-        .await
-    {
+    let existing: Asset = match provision_scope::load_asset(&mut conn, asset_uuid, caller).await {
         Ok(a) => a,
-        Err(_) => {
+        Err(AppError::NotFound(_)) => {
             handle_error!(StatusCode::NOT_FOUND, "Asset not found");
         }
+        Err(e) => return e.into_response(),
     };
+    if caller.provision_key().is_some() {
+        if request.group_id.is_some() || request.group_ids.is_some() {
+            return AppError::Validation(provision_scope::GROUPS_REFUSED_MESSAGE.to_string())
+                .into_response();
+        }
+        // Checked again under the lock of the asset, when it is written.
+        if let Err(e) = provision_scope::refuse_if_frozen(&mut conn, existing.id, caller).await {
+            return e.into_response();
+        }
+        if let Err(e) = provision_scope::check_gateway(
+            &mut conn,
+            request.db.db_gateway_asset_uuid.as_deref(),
+            caller,
+        )
+        .await
+        {
+            return e.into_response();
+        }
+    }
 
     // Industrial kill-switch (layer 4 of 4): anti-enumeration on
     // IACS asset update. Returns 404 (not 403) so the caller cannot
@@ -592,9 +636,10 @@ pub async fn update_asset(
     // request that gives no hostname, port or status takes them from
     // that row: over a row changed since, it would put the old values
     // back.
-    let asset: Asset = match diesel::update(
+    let update = diesel::update(
         assets
             .filter(uuid.eq(asset_uuid))
+            .filter(is_deleted.eq(false))
             .filter(updated_at.eq(existing.updated_at)),
     )
     .set((
@@ -622,13 +667,25 @@ pub async fn update_asset(
             .eq(new_route_columns.as_ref().and_then(|c| c.2.clone())),
         crate::schema::assets::db_route_revision.eq(new_route_columns.as_ref().map(|c| c.3)),
     ))
-    .get_result(&mut conn)
-    .await
-    {
+    .returning(Asset::as_returning());
+    use diesel_async::AsyncConnection;
+    let asset_id = existing.id;
+    let written = conn
+        .transaction::<Asset, AppError, _>(|conn| {
+            Box::pin(async move {
+                provision_scope::lock_for_write(conn, asset_id, caller).await?;
+                if gateway_moved {
+                    provision_scope::refuse_gateway_with_dependents(conn, asset_id, caller).await?;
+                }
+                Ok(update.get_result(conn).await?)
+            })
+        })
+        .await;
+    let asset: Asset = match written {
         Ok(a) => a,
         // No row: the asset was edited, pinned or deleted since it was
         // read above. Nothing is written and nothing is audited.
-        Err(diesel::result::Error::NotFound) => {
+        Err(AppError::Database(diesel::result::Error::NotFound)) => {
             let message = crate::models::asset::ASSET_CHANGED_MESSAGE;
             if is_htmx {
                 return htmx_error_response(StatusCode::CONFLICT, message).into_response();
@@ -636,10 +693,10 @@ pub async fn update_asset(
                 return AppError::Conflict(message.to_string()).into_response();
             }
         }
-        Err(diesel::result::Error::DatabaseError(
+        Err(AppError::Database(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
             _,
-        )) => {
+        ))) => {
             // Renaming an asset onto an already-used active name
             // (idx_assets_name_active) is a 409, not a 500, so
             // automation can branch on it deterministically.
@@ -654,6 +711,8 @@ pub async fn update_asset(
                     .into_response();
             }
         }
+        // A refusal of the scope of the key: frozen meanwhile, or gone.
+        Err(e @ (AppError::Conflict(_) | AppError::NotFound(_))) => return e.into_response(),
         Err(e) => {
             tracing::error!("Database error updating asset: {}", e);
             handle_error!(
@@ -684,7 +743,12 @@ pub async fn update_asset(
         &state,
         crate::ipc::AuditEvent::new(
             shared::messages::AuditEventType::AssetUpdated,
-            format!(r#"{{"asset":"{}","via":"api"}}"#, asset_uuid),
+            serde_json::json!({
+                "asset": asset_uuid,
+                "via": "api",
+                "api_key_id": caller.key_uuid,
+            })
+            .to_string(),
         )
         .user(user.uuid.clone()),
     );
@@ -890,6 +954,7 @@ pub async fn fetch_ssh_host_key_api(
     State(state): State<AppState>,
     user: AuthUser,
     perms: PermissionContext,
+    caller: ApiCaller,
     Path(asset_uuid_str): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -923,21 +988,17 @@ pub async fn fetch_ssh_host_key_api(
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
 
-    let asset: Asset = assets
-        .filter(uuid.eq(asset_uuid))
-        .filter(is_deleted.eq(false))
-        .first::<Asset>(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::NotFound => AppError::NotFound("Asset not found".to_string()),
-            _ => AppError::Database(e),
-        })?;
+    let asset: Asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
 
     if asset.asset_type != AssetType::Ssh {
         return Err(AppError::Validation(
             "Host key fetch is only available for SSH assets".to_string(),
         ));
     }
+    // Before the target is asked anything; checked again, under the lock
+    // of the asset, when the pin is stored.
+    provision_scope::refuse_if_frozen(&mut conn, asset.id, caller).await?;
+    provision_scope::refuse_gateway_with_dependents(&mut conn, asset.id, caller).await?;
 
     let stored_host_key = asset
         .connection_config
@@ -1022,10 +1083,7 @@ pub async fn fetch_ssh_host_key_api(
     // When the key changes, the SQL assets that use this asset as
     // their gateway are re-versioned in the same transaction.
     let key_changes = stored_host_key.as_deref() != Some(host_key.as_str());
-    if crate::services::db_route::pin_host_key(&mut conn, asset_uuid, asset.id, &patch, key_changes)
-        .await?
-        != 1
-    {
+    if provision_scope::store_pin(&mut conn, &asset, &patch, key_changes, caller).await? != 1 {
         return Err(AppError::Conflict(
             crate::models::asset::PIN_CHANGED_MESSAGE.to_string(),
         ));
@@ -1060,6 +1118,7 @@ pub async fn get_ssh_host_key_status(
     State(state): State<AppState>,
     _user: AuthUser,
     perms: PermissionContext,
+    caller: ApiCaller,
     Path(asset_uuid_str): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     if !perms.assets_manage {
@@ -1075,15 +1134,7 @@ pub async fn get_ssh_host_key_status(
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
 
-    let asset: Asset = assets
-        .filter(uuid.eq(asset_uuid))
-        .filter(is_deleted.eq(false))
-        .first::<Asset>(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::NotFound => AppError::NotFound("Asset not found".to_string()),
-            _ => AppError::Database(e),
-        })?;
+    let asset: Asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
 
     if asset.asset_type != AssetType::Ssh {
         return Err(AppError::Validation(
@@ -1137,6 +1188,7 @@ pub async fn fetch_rdp_server_cert_api(
     State(state): State<AppState>,
     user: AuthUser,
     perms: PermissionContext,
+    caller: ApiCaller,
     Path(asset_uuid_str): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -1170,21 +1222,17 @@ pub async fn fetch_rdp_server_cert_api(
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
 
-    let asset: Asset = assets
-        .filter(uuid.eq(asset_uuid))
-        .filter(is_deleted.eq(false))
-        .first::<Asset>(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::NotFound => AppError::NotFound("Asset not found".to_string()),
-            _ => AppError::Database(e),
-        })?;
+    let asset: Asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
 
     if asset.asset_type != AssetType::Rdp {
         return Err(AppError::Validation(
             "Certificate fetch is only available for RDP assets".to_string(),
         ));
     }
+    // Before the target is asked anything; checked again, under the lock
+    // of the asset, when the pin is stored.
+    provision_scope::refuse_if_frozen(&mut conn, asset.id, caller).await?;
+    provision_scope::refuse_gateway_with_dependents(&mut conn, asset.id, caller).await?;
 
     let stored_spki = asset
         .connection_config
@@ -1257,7 +1305,7 @@ pub async fn fetch_rdp_server_cert_api(
         .remove("rdp_server_cert_mismatch")
         .expecting("rdp_server_cert_spki", stored_spki.as_deref())
         .stamped_by(actor_id);
-    if crate::models::asset::patch_connection_config(&mut conn, asset_uuid, &patch).await? != 1 {
+    if provision_scope::store_pin(&mut conn, &asset, &patch, false, caller).await? != 1 {
         return Err(AppError::Conflict(
             crate::models::asset::PIN_CHANGED_MESSAGE.to_string(),
         ));
@@ -1286,6 +1334,7 @@ pub async fn get_rdp_server_cert_status(
     State(state): State<AppState>,
     _user: AuthUser,
     perms: PermissionContext,
+    caller: ApiCaller,
     Path(asset_uuid_str): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     if !perms.assets_manage {
@@ -1301,15 +1350,7 @@ pub async fn get_rdp_server_cert_status(
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
 
-    let asset: Asset = assets
-        .filter(uuid.eq(asset_uuid))
-        .filter(is_deleted.eq(false))
-        .first::<Asset>(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::NotFound => AppError::NotFound("Asset not found".to_string()),
-            _ => AppError::Database(e),
-        })?;
+    let asset: Asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
 
     if asset.asset_type != AssetType::Rdp {
         return Err(AppError::Validation(

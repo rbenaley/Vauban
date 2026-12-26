@@ -351,3 +351,81 @@ pub fn spawn_proxy_rdp() -> Arc<vauban_web::ipc::ProxyRdpClient> {
     });
     client
 }
+
+/// The asset API, called with one key.
+#[derive(Clone)]
+pub struct AssetApi {
+    app: &'static super::TestApp,
+    pub key: String,
+    pub key_uuid: uuid::Uuid,
+    /// `users.uuid` of the owner, as the audit log names it.
+    pub owner: String,
+}
+
+impl AssetApi {
+    /// A new key of `owner_id` with these scopes.
+    pub async fn with_key(
+        app: &'static super::TestApp,
+        conn: &mut diesel_async::AsyncPgConnection,
+        owner: &crate::fixtures::TestUser,
+        scope: vauban_web::models::api_key::ApiKeyScope,
+    ) -> Self {
+        let (key_uuid, key) =
+            crate::fixtures::create_real_api_key(conn, owner.user.id, &[scope], None).await;
+        Self {
+            app,
+            key,
+            key_uuid,
+            owner: owner.user.uuid.to_string(),
+        }
+    }
+
+    pub async fn call(
+        &self,
+        method: axum::http::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut request = self
+            .app
+            .server
+            .method(method, &format!("/api/v1/assets/manage{path}"))
+            .add_header(
+                axum::http::header::AUTHORIZATION,
+                self.app.api_key_header(&self.key),
+            );
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.await;
+        let text = response.text();
+        (
+            response.status_code().as_u16(),
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+        )
+    }
+
+    pub async fn create(&self, body: serde_json::Value) -> (u16, serde_json::Value) {
+        self.call(axum::http::Method::POST, "", Some(body)).await
+    }
+
+    /// Create an asset that must be accepted: its UUID.
+    pub async fn created(&self, body: serde_json::Value) -> String {
+        let (status, answer) = self.create(body).await;
+        assert_eq!(status, 200, "{answer}");
+        answer["uuid"].as_str().expect("uuid").to_string()
+    }
+
+    pub async fn get(&self, path: &str) -> (u16, serde_json::Value) {
+        self.call(axum::http::Method::GET, path, None).await
+    }
+
+    pub async fn put(&self, id: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        self.call(axum::http::Method::PUT, &format!("/{id}"), Some(body))
+            .await
+    }
+
+    pub async fn post(&self, path: &str) -> (u16, serde_json::Value) {
+        self.call(axum::http::Method::POST, path, None).await
+    }
+}

@@ -750,6 +750,9 @@ pub struct Asset {
     /// SQL assets only: bumped when the destination, the role, the
     /// gateway or a trust anchor changes.
     pub db_route_revision: Option<i32>,
+    /// `api_keys.uuid` of the key the asset was created with; `None` for
+    /// an asset created from the web pages. Not shown by the API.
+    pub created_by_api_key_uuid: Option<Uuid>,
 }
 
 /// `connection_config` as it may be printed: the names of its keys,
@@ -797,6 +800,7 @@ impl std::fmt::Debug for Asset {
             .field("ssh_gateway_asset_id", &self.ssh_gateway_asset_id)
             .field("db_tls_server_name", &self.db_tls_server_name)
             .field("db_route_revision", &self.db_route_revision)
+            .field("created_by_api_key_uuid", &self.created_by_api_key_uuid)
             .finish()
     }
 }
@@ -1472,6 +1476,14 @@ pub struct UpdateAssetRequest {
     /// Refused on an asset that is not a SQL asset.
     #[serde(flatten)]
     pub db: crate::services::db_route::DbRouteFields,
+    /// Not a field of an update: groups are managed from the web pages,
+    /// and other keys have always seen it ignored. It is read so that a
+    /// provisioning key is told, rather than answered 200.
+    #[serde(default)]
+    pub group_id: Option<serde_json::Value>,
+    /// See `group_id`.
+    #[serde(default)]
+    pub group_ids: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -1501,6 +1513,7 @@ mod tests {
             ssh_gateway_asset_id: None,
             db_tls_server_name: None,
             db_route_revision: None,
+            created_by_api_key_uuid: None,
         }
     }
 
@@ -2899,6 +2912,8 @@ mod tests {
     #[test]
     fn test_update_asset_request_debug() {
         let request = UpdateAssetRequest {
+            group_id: None,
+            group_ids: None,
             name: Some("Updated".to_string()),
             hostname: None,
             port: None,
@@ -2916,6 +2931,8 @@ mod tests {
     #[test]
     fn test_update_asset_request_clone() {
         let request = UpdateAssetRequest {
+            group_id: None,
+            group_ids: None,
             name: Some("Clone".to_string()),
             hostname: Some("clone.example.com".to_string()),
             port: Some(2222),

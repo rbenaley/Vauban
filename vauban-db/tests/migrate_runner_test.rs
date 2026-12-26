@@ -955,6 +955,8 @@ fn battle_concurrent_inserts_of_one_secret_hash() {
 // ==================== SQL listener (routes, mandates, transports) ====================
 
 const DB_VERSION: &str = "20261218120000";
+/// `assets.created_by_api_key_uuid`.
+const PROVENANCE_VERSION: &str = "20261226120000";
 const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn scalar_i32(conn: &mut PgConnection, sql: &str) -> i32 {
@@ -1710,4 +1712,54 @@ fn battle_gateway_deletion_against_route_writes() {
         ),
         vec!["0"]
     );
+}
+
+/// The provenance of an asset is a plain, nullable, indexed column with
+/// no reference to `api_keys`: the cleanup of revoked keys must neither
+/// be blocked by it nor erase it. Existing assets stay NULL, and the
+/// migration comes back after a revert.
+#[test]
+fn asset_provenance_migration_round_trip_and_no_foreign_key() {
+    let db = ScratchDb::create("provenance_rt");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let snapshot_up = schema_snapshot(&mut conn);
+    let column = |conn: &mut PgConnection| {
+        text_rows(
+            conn,
+            "SELECT data_type || ' ' || is_nullable AS item FROM information_schema.columns \
+             WHERE table_name = 'assets' AND column_name = 'created_by_api_key_uuid'",
+        )
+    };
+    assert_eq!(column(&mut conn), vec!["uuid YES"]);
+    let references = text_rows(
+        &mut conn,
+        "SELECT conname AS item FROM pg_constraint \
+         WHERE contype = 'f' AND confrelid = 'api_keys'::regclass",
+    );
+    assert!(references.is_empty(), "{references:?}");
+
+    let (_, _, asset) = seed_sql_fixture(&mut conn, "prov");
+    let provenance = text_rows(
+        &mut conn,
+        &format!(
+            "SELECT COALESCE(created_by_api_key_uuid::text, 'null') AS item \
+             FROM assets WHERE id = {asset}"
+        ),
+    );
+    assert_eq!(provenance, vec!["null"]);
+
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    let mut guard = 0;
+    while tracked_versions(&mut conn)
+        .iter()
+        .any(|v| v == PROVENANCE_VERSION)
+    {
+        conn.revert_last_migration(source.clone()).expect("revert");
+        guard += 1;
+        assert!(guard < 10, "revert loop did not reach the migration");
+    }
+    assert!(column(&mut conn).is_empty());
+    run(&mut conn).expect("re-apply");
+    assert_eq!(schema_snapshot(&mut conn), snapshot_up);
 }

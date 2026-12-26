@@ -658,6 +658,7 @@ mod tests {
             ssh_gateway_asset_id: None,
             db_tls_server_name: None,
             db_route_revision: None,
+            created_by_api_key_uuid: None,
         };
         for (cfg, want) in [
             (json!({}), "direct"),
@@ -693,6 +694,7 @@ mod tests {
             ssh_gateway_asset_id: None,
             db_tls_server_name: None,
             db_route_revision: None,
+            created_by_api_key_uuid: None,
         }
     }
 

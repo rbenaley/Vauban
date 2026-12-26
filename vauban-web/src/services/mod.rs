@@ -48,6 +48,7 @@ pub mod mcp_tool_drift;
 pub mod pending_mfa;
 pub mod pin_shape;
 pub mod policy_recheck;
+pub mod provision_scope;
 pub mod rate_limit;
 pub mod rbac;
 pub mod rdp_auth_failure;
