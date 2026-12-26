@@ -28,6 +28,7 @@
 //! `wss://` or `WebSocket`. The admin zone is structurally session-free.
 use super::*;
 use crate::models::asset::{Asset, AssetStatus, AssetType};
+use crate::services::asset_credentials::{KeyPair, apply_mcp_transport, seal, seal_failure};
 
 const ASSETS_PER_PAGE: i64 = 30;
 
@@ -199,28 +200,6 @@ pub struct CreateAssetWebForm {
     pub db_database: Option<String>,
 }
 
-fn apply_mcp_transport(
-    config: &mut serde_json::Value,
-    asset_type: crate::models::asset::AssetType,
-    raw: Option<&str>,
-) {
-    use crate::models::asset::AssetType;
-    if asset_type != AssetType::Mcp {
-        return;
-    }
-    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let Some(obj) = config.as_object_mut() else {
-        return;
-    };
-    let transport = if raw == "tunnel" { "tunnel" } else { "direct" };
-    obj.insert(
-        "transport".to_string(),
-        serde_json::Value::String(transport.to_string()),
-    );
-}
-
 /// Handle asset creation form submission (admin zone).
 pub async fn create_asset_web(
     State(state): State<AppState>,
@@ -357,53 +336,21 @@ pub async fn create_asset_web(
     let mut eff_private_key: Option<String> = form.ssh_private_key.clone();
     let mut eff_public_key: Option<String> = None;
     if parsed_asset_type == AssetType::Ssh && form.ssh_auth_type.as_deref() == Some("ssh_key") {
-        let comment = format!(
-            "{}@{}",
-            form.ssh_username
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("vauban"),
-            form.hostname.trim()
-        );
-        let source = form
-            .ssh_key_source
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("existing");
-        match source {
-            "generated" => match shared::ssh_keygen::generate_ed25519_keypair(&comment) {
-                Ok(kp) => {
-                    eff_private_key = Some(kp.private_openssh.to_string());
-                    eff_public_key = Some(kp.public_openssh.clone());
-                }
-                Err(e) => {
-                    tracing::error!("SSH keygen failed: {}", e);
-                    return flash_redirect(
-                        flash.error("Failed to generate SSH key pair"),
-                        "/assets/manage/new",
-                    );
-                }
-            },
-            _ => {
-                // `existing`: verify the pasted public/private pair.
-                let priv_pem = form.ssh_private_key.as_deref().unwrap_or("");
-                let pub_pasted = form.ssh_public_key.as_deref().unwrap_or("");
-                match shared::ssh_keygen::verify_public_private_pair(
-                    pub_pasted,
-                    priv_pem,
-                    form.ssh_passphrase.as_deref(),
-                ) {
-                    Ok((pub_key, _fp)) => {
-                        eff_public_key = Some(pub_key);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Imported SSH key pair rejected: {}", e);
-                        return flash_redirect(flash.error(e.to_string()), "/assets/manage/new");
-                    }
-                }
+        let pair = match form.ssh_key_source.as_deref().map(str::trim) {
+            Some("generated") => KeyPair::generate(form.ssh_username.as_deref(), &form.hostname),
+            // `existing`: verify the pasted public/private pair.
+            _ => KeyPair::import(
+                form.ssh_public_key.as_deref().unwrap_or(""),
+                form.ssh_private_key.as_deref().unwrap_or(""),
+                form.ssh_passphrase.as_deref(),
+            ),
+        };
+        match pair {
+            Ok(pair) => {
+                eff_private_key = Some(pair.private_key);
+                eff_public_key = Some(pair.public_key);
             }
+            Err(message) => return flash_redirect(flash.error(message), "/assets/manage/new"),
         }
     }
 
@@ -457,14 +404,15 @@ pub async fn create_asset_web(
         form.mcp_transport.as_deref(),
     );
 
-    if let Some(ref vault) = state.vault_client
-        && let Err(e) = encrypt_connection_config(vault, &mut connection_config).await
+    // Without a vault, a new secret stops the creation.
+    if let Err(e) = seal(
+        state.vault_client.as_deref(),
+        &mut connection_config,
+        &serde_json::Value::Null,
+    )
+    .await
     {
-        tracing::error!("Failed to encrypt connection config: {}", e);
-        return flash_redirect(
-            flash.error("Failed to encrypt credentials"),
-            "/assets/manage/new",
-        );
+        return flash_redirect(flash.error(seal_failure(&e)), "/assets/manage/new");
     }
 
     // Route of a SQL asset. Same service as the API: the gateway is
@@ -1965,19 +1913,6 @@ pub async fn update_asset_web(
     let mut eff_update_private_key: Option<String> = form.ssh_private_key.clone();
     let mut eff_update_public_key: Option<String> = None;
     if effective_asset_type == AssetType::Ssh && effective_auth_type == Some("ssh_key") {
-        let comment = format!(
-            "{}@{}",
-            form.ssh_username
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| existing
-                    .connection_config
-                    .get("username")
-                    .and_then(|v| v.as_str()))
-                .unwrap_or("vauban"),
-            form.hostname.trim()
-        );
         let pasted_new_key = !blank(form.ssh_private_key.as_deref());
         let pasted_new_public = !blank(form.ssh_public_key.as_deref());
         let has_existing_private = existing_field("private_key").is_some();
@@ -1988,19 +1923,16 @@ pub async fn update_asset_web(
             // match if the private key was not actually rotated -- a
             // genuine rotation without a matching public key is rejected
             // with a clear fingerprint-mismatch message).
-            let priv_pem = form.ssh_private_key.as_deref().unwrap_or("");
-            let pub_for_verify = effective_public_key.unwrap_or("");
-            match shared::ssh_keygen::verify_public_private_pair(
-                pub_for_verify,
-                priv_pem,
+            match KeyPair::import(
+                effective_public_key.unwrap_or(""),
+                form.ssh_private_key.as_deref().unwrap_or(""),
                 form.ssh_passphrase.as_deref(),
             ) {
-                Ok((pub_key, _fp)) => eff_update_public_key = Some(pub_key),
-                Err(e) => {
-                    tracing::warn!("Imported SSH key pair rejected on update: {}", e);
+                Ok(pair) => eff_update_public_key = Some(pair.public_key),
+                Err(message) => {
                     return htmx_or_flash_redirect(
                         &headers,
-                        flash.error(e.to_string()),
+                        flash.error(message),
                         &format!("/assets/manage/{asset_uuid}/edit"),
                     );
                 }
@@ -2020,16 +1952,21 @@ pub async fn update_asset_web(
             );
         } else if effective_key_source == Some("generated") && !has_existing_private {
             // Switching a credential-less row into the generated source.
-            match shared::ssh_keygen::generate_ed25519_keypair(&comment) {
-                Ok(kp) => {
-                    eff_update_private_key = Some(kp.private_openssh.to_string());
-                    eff_update_public_key = Some(kp.public_openssh.clone());
+            let account = form
+                .ssh_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing_field("username"));
+            match KeyPair::generate(account, &form.hostname) {
+                Ok(pair) => {
+                    eff_update_private_key = Some(pair.private_key);
+                    eff_update_public_key = Some(pair.public_key);
                 }
-                Err(e) => {
-                    tracing::error!("SSH keygen failed on update: {}", e);
+                Err(message) => {
                     return htmx_or_flash_redirect(
                         &headers,
-                        flash.error("Failed to generate SSH key pair"),
+                        flash.error(message),
                         &format!("/assets/manage/{asset_uuid}/edit"),
                     );
                 }
@@ -2089,13 +2026,17 @@ pub async fn update_asset_web(
         form.mcp_transport.as_deref(),
     );
 
-    if let Some(ref vault) = state.vault_client
-        && let Err(e) = encrypt_connection_config(vault, &mut connection_config).await
+    // An edit that brings no new secret needs no vault.
+    if let Err(e) = seal(
+        state.vault_client.as_deref(),
+        &mut connection_config,
+        &existing.connection_config,
+    )
+    .await
     {
-        tracing::error!("Failed to encrypt connection config: {}", e);
         return htmx_or_flash_redirect(
             &headers,
-            flash.error("Failed to encrypt credentials"),
+            flash.error(seal_failure(&e)),
             &format!("/assets/manage/{asset_uuid}/edit"),
         );
     }

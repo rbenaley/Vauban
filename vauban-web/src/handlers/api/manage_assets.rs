@@ -46,7 +46,7 @@ use crate::models::asset::{
 };
 use crate::schema::asset_asset_groups::dsl as aag;
 use crate::schema::assets::dsl::*;
-use crate::services::provision_scope;
+use crate::services::{asset_credentials, provision_scope};
 
 /// Get asset by UUID handler (admin zone).
 ///
@@ -132,7 +132,41 @@ pub async fn create_asset(
     // RDP NLA settings: same service as the web form. An unknown mode is
     // a 400, as is a Kerberos mode without an FQDN target or a DNS-form
     // domain, or either field on an asset that is not RDP.
-    let mut new_connection_config = serde_json::json!({});
+    //
+    // The credentials come first, in clear for now: `seal` encrypts them
+    // once everything else was accepted.
+    let mut new_connection_config = if request.asset_type == AssetType::Mcp {
+        asset_credentials::build_connection_config(
+            AssetType::Mcp,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    } else {
+        serde_json::json!({})
+    };
+    if let Some(credentials) = &request.credentials {
+        new_connection_config = credentials
+            .apply(
+                request.asset_type,
+                &request.hostname,
+                &new_connection_config,
+            )
+            .map_err(AppError::Validation)?;
+    }
+    asset_credentials::apply_mcp_settings(
+        &mut new_connection_config,
+        request.asset_type,
+        request.mcp_transport.as_deref(),
+        request.mcp_tls_spki.as_deref(),
+    )
+    .map_err(AppError::Validation)?;
     if request.asset_type == AssetType::Rdp {
         let settings = crate::services::rdp_auth_mode::resolve(
             request.rdp_auth_mode.as_deref(),
@@ -252,6 +286,19 @@ pub async fn create_asset(
     // render rather than refuse the operation.
     let actor_id = crate::services::audit_authors::resolve_actor_id(&mut conn, &user.uuid).await;
 
+    // Outside any transaction: the vault answers over a pipe.
+    asset_credentials::seal(
+        state.vault_client.as_deref(),
+        &mut new_connection_config,
+        &serde_json::Value::Null,
+    )
+    .await?;
+
+    let account = request
+        .credentials
+        .as_ref()
+        .and_then(|c| c.username.as_deref())
+        .map_or("root", str::trim);
     let new_asset = NewAsset {
         uuid: Uuid::new_v4(),
         name: sanitized_name,
@@ -267,7 +314,7 @@ pub async fn create_asset(
         // historical default until their credentials are set.
         connection_username: db_route
             .as_ref()
-            .map_or_else(|| "root".to_string(), |r| r.sql_role.clone()),
+            .map_or_else(|| account.to_string(), |r| r.sql_role.clone()),
     };
     use crate::schema::assets as assets_table;
     let route_columns = (
@@ -471,6 +518,30 @@ pub async fn update_asset(
     // domain) after this update: the stored mode still binds when the
     // request only changes the hostname. Same service as the web form.
     let mut new_connection_config = existing.connection_config.clone();
+    let mut new_role = existing.connection_username.clone();
+    if let Some(credentials) = &request.credentials {
+        match credentials.apply(
+            existing.asset_type,
+            &new_hostname,
+            &existing.connection_config,
+        ) {
+            Ok(config) => new_connection_config = config,
+            Err(msg) => {
+                handle_error!(StatusCode::BAD_REQUEST, &msg);
+            }
+        }
+        if let Some(account) = &credentials.username {
+            new_role = account.trim().to_string();
+        }
+    }
+    if let Err(msg) = asset_credentials::apply_mcp_settings(
+        &mut new_connection_config,
+        existing.asset_type,
+        request.mcp_transport.as_deref(),
+        request.mcp_tls_spki.as_deref(),
+    ) {
+        handle_error!(StatusCode::BAD_REQUEST, &msg);
+    }
     if existing.asset_type == AssetType::Rdp {
         match crate::services::rdp_auth_mode::resolve(
             request.rdp_auth_mode.as_deref(),
@@ -498,7 +569,6 @@ pub async fn update_asset(
     // what the request does not mention is taken from the stored route.
     // The revision moves when anything a connection is routed by or
     // trusts has changed, the hostname and the port included.
-    let mut new_role = existing.connection_username.clone();
     let mut new_route_columns: Option<(String, Option<i32>, Option<String>, i32)> = None;
     match crate::services::db_route::stored(&existing) {
         None => {
@@ -598,6 +668,49 @@ pub async fn update_asset(
         }
     }
 
+    // A provisioning key cannot send stored credentials elsewhere: they
+    // were given for another destination, perhaps by someone else. It
+    // replaces or clears every one of them in the same request. The
+    // pinned identity of the former address goes with it, so that the
+    // key can pin the new one.
+    if caller.provision_key().is_some() {
+        use asset_credentials::Destination;
+        let route = match &new_route_columns {
+            Some((mode, gateway, tls_name, _)) => (Some(mode.clone()), *gateway, tls_name.clone()),
+            None => (None, None, None),
+        };
+        let before = Destination::of(&existing);
+        let after = Destination::new(
+            existing.asset_type,
+            &new_hostname,
+            new_port,
+            route,
+            &new_connection_config,
+        );
+        if before != after
+            && asset_credentials::keeps_a_stored_secret(
+                &existing.connection_config,
+                &new_connection_config,
+            )
+        {
+            return AppError::Validation(asset_credentials::RESUBMIT_MESSAGE.to_string())
+                .into_response();
+        }
+        if !before.same_address(&after) {
+            asset_credentials::forget_pins(&mut new_connection_config);
+        }
+    }
+    // Outside any transaction: the vault answers over a pipe.
+    if let Err(e) = asset_credentials::seal(
+        state.vault_client.as_deref(),
+        &mut new_connection_config,
+        &existing.connection_config,
+    )
+    .await
+    {
+        return e.into_response();
+    }
+
     // An SSH asset used as a gateway: when its address or its port
     // changes, every SQL asset that goes through it is routed
     // differently, and their revision moves with this update.
@@ -609,7 +722,7 @@ pub async fn update_asset(
         existing.asset_type,
         &new_hostname,
         new_port,
-        &existing.connection_config,
+        &new_connection_config,
     );
 
     let strip = |s: &str| -> String {

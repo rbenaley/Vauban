@@ -208,7 +208,7 @@ async fn test_edit_form_renders_stored_auth_mode() {
 #[tokio::test]
 #[serial]
 async fn test_create_rdp_kerberos_with_fqdn_persists_mode() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("krb_create_ok");
@@ -315,7 +315,7 @@ async fn test_create_rdp_kerberos_with_ip_hostname_is_refused() {
 #[tokio::test]
 #[serial]
 async fn test_create_rdp_without_auth_mode_defaults_to_ntlm() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("krb_create_dflt");
@@ -746,7 +746,7 @@ async fn attack_create_rdp_kerberos_with_non_dns_domain_is_rejected() {
 #[tokio::test]
 #[serial]
 async fn test_create_rdp_ntlm_keeps_accepting_netbios_or_no_domain() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("ntlm_dom")).await;
 
@@ -1018,7 +1018,7 @@ async fn post_standard_kerberos_create(
 #[tokio::test]
 #[serial]
 async fn test_create_rdp_standard_kerberos_persists_mode() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("krb_std_ok")).await;
 
@@ -1308,7 +1308,7 @@ async fn test_create_form_offers_remote_guard_and_shows_the_bastion_policy() {
 #[tokio::test]
 #[serial]
 async fn test_create_rdp_remote_guard_with_fqdn_and_dns_domain_persists_mode() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("rcg_ok")).await;
 

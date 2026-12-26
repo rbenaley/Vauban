@@ -105,7 +105,7 @@ fn direct(name: &str) -> Vec<(&str, &str)> {
 #[tokio::test]
 #[serial]
 async fn sql_assets_are_created_by_the_form_for_each_route() {
-    let app = TestApp::spawn_database().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
     let admin = admin(app, &mut conn).await;
@@ -318,7 +318,7 @@ async fn sql_types_are_offered_only_when_the_listener_is_on() {
 #[tokio::test]
 #[serial]
 async fn edit_form_round_trips_the_route_and_moves_the_revision() {
-    let app = TestApp::spawn_database().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
     let admin = admin(app, &mut conn).await;
@@ -414,7 +414,7 @@ async fn edit_form_round_trips_the_route_and_moves_the_revision() {
 #[tokio::test]
 #[serial]
 async fn attack_gateway_in_use_cannot_be_deleted() {
-    let app = TestApp::spawn_database().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
     let admin = admin(app, &mut conn).await;
@@ -485,7 +485,7 @@ async fn attack_gateway_in_use_cannot_be_deleted() {
 #[tokio::test]
 #[serial]
 async fn detail_page_shows_the_route_and_the_state_of_its_gateway() {
-    let app = TestApp::spawn_database().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
     let admin = admin(app, &mut conn).await;

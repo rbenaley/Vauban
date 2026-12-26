@@ -862,6 +862,14 @@ impl TrustAnchorFlag {
         }
     }
 
+    /// The key of the fingerprint shown next to that pin.
+    pub const fn fingerprint_key(self) -> &'static str {
+        match self {
+            TrustAnchorFlag::SshHostKeyMismatch => "ssh_host_key_fingerprint",
+            TrustAnchorFlag::RdpServerCertMismatch => "rdp_server_cert_fingerprint",
+        }
+    }
+
     /// The pin this flag is about, as a document read earlier holds it.
     pub fn pin_in(self, connection_config: &serde_json::Value) -> Option<&str> {
         connection_config
@@ -1446,6 +1454,16 @@ pub struct CreateAssetRequest {
     /// SQL asset; refused on any other.
     #[serde(flatten)]
     pub db: crate::services::db_route::DbRouteFields,
+    /// Credentials of the asset, sealed by the vault before they are
+    /// stored. Write-only.
+    #[serde(default)]
+    pub credentials: Option<crate::services::asset_credentials::CredentialsRequest>,
+    /// MCP assets only: `direct` or `tunnel`.
+    #[serde(default)]
+    pub mcp_transport: Option<String>,
+    /// MCP assets only: SPKI pin of the upstream, `SHA256:<base64>`.
+    #[serde(default)]
+    pub mcp_tls_spki: Option<String>,
 }
 
 /// Asset update request.
@@ -1476,6 +1494,16 @@ pub struct UpdateAssetRequest {
     /// Refused on an asset that is not a SQL asset.
     #[serde(flatten)]
     pub db: crate::services::db_route::DbRouteFields,
+    /// Credentials of the asset, sealed by the vault before they are
+    /// stored. Write-only.
+    #[serde(default)]
+    pub credentials: Option<crate::services::asset_credentials::CredentialsRequest>,
+    /// MCP assets only: `direct` or `tunnel`.
+    #[serde(default)]
+    pub mcp_transport: Option<String>,
+    /// MCP assets only: SPKI pin of the upstream, `SHA256:<base64>`.
+    #[serde(default)]
+    pub mcp_tls_spki: Option<String>,
     /// Not a field of an update: groups are managed from the web pages,
     /// and other keys have always seen it ignored. It is read so that a
     /// provisioning key is told, rather than answered 200.
@@ -2164,6 +2192,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "My Server".to_string(),
             hostname: "server.example.com".to_string(),
             port: Some(22),
@@ -2184,6 +2215,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "".to_string(), // Empty name (min 1)
             hostname: "server.example.com".to_string(),
             port: None,
@@ -2204,6 +2238,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "My Server".to_string(),
             hostname: "server.example.com".to_string(),
             port: Some(70000), // Invalid port (max 65535)
@@ -2224,6 +2261,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "My Server".to_string(),
             hostname: "server.example.com".to_string(),
             port: Some(0), // Invalid port (min 1)
@@ -2832,6 +2872,9 @@ mod tests {
     #[test]
     fn test_create_asset_request_debug() {
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "Debug Server".to_string(),
             hostname: "debug.example.com".to_string(),
             port: None,
@@ -2851,6 +2894,9 @@ mod tests {
     #[test]
     fn test_create_asset_request_clone() {
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "Clone Server".to_string(),
             hostname: "clone.example.com".to_string(),
             port: Some(22),
@@ -2872,6 +2918,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "A".repeat(101), // Too long
             hostname: "server.example.com".to_string(),
             port: None,
@@ -2892,6 +2941,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "Server".to_string(),
             hostname: "a".repeat(256), // Too long
             port: None,
@@ -2914,6 +2966,9 @@ mod tests {
         let request = UpdateAssetRequest {
             group_id: None,
             group_ids: None,
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: Some("Updated".to_string()),
             hostname: None,
             port: None,
@@ -2933,6 +2988,9 @@ mod tests {
         let request = UpdateAssetRequest {
             group_id: None,
             group_ids: None,
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: Some("Clone".to_string()),
             hostname: Some("clone.example.com".to_string()),
             port: Some(2222),

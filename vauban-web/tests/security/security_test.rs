@@ -2906,7 +2906,7 @@ async fn test_xss_sanitized_in_api_update_user() {
 #[tokio::test]
 #[serial]
 async fn test_xss_sanitized_in_web_asset_create() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("admin_xss_asset");
@@ -5234,8 +5234,11 @@ fn test_asset_creation_encrypts_via_vault() {
     // Issue #27: asset CRUD moved to manage_assets.rs (admin zone).
     let source = include_str!("../../src/handlers/web/manage_assets.rs");
     assert!(
-        source.contains("encrypt_connection_config"),
-        "asset creation/edit must call encrypt_connection_config for credential encryption"
+        source
+            .matches("seal(\n        state.vault_client.as_deref(),")
+            .count()
+            == 2,
+        "asset creation and edit must both seal the credentials"
     );
 }
 

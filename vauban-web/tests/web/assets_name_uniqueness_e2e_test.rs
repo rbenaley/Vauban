@@ -70,7 +70,7 @@ fn uuid_from_create(resp: &axum_test::TestResponse, what: &str) -> Uuid {
 #[tokio::test]
 #[serial]
 async fn test_e2e_multiple_ssh_accounts_same_host_all_created() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin =
@@ -149,7 +149,7 @@ async fn test_e2e_multiple_ssh_accounts_same_host_all_created() {
 #[tokio::test]
 #[serial]
 async fn test_e2e_multiple_rdp_entries_same_host_all_created() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin =
@@ -208,7 +208,7 @@ async fn test_e2e_multiple_rdp_entries_same_host_all_created() {
 #[tokio::test]
 #[serial]
 async fn test_e2e_name_collision_across_protocols_is_rejected() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(
@@ -306,7 +306,7 @@ async fn test_e2e_name_collision_across_protocols_is_rejected() {
 #[tokio::test]
 #[serial]
 async fn test_e2e_edit_into_existing_name_is_rejected_and_preserves_row() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin =
@@ -417,7 +417,7 @@ async fn test_e2e_edit_into_existing_name_is_rejected_and_preserves_row() {
 #[tokio::test]
 #[serial]
 async fn test_e2e_deleted_name_can_be_reused_with_fresh_uuid() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(

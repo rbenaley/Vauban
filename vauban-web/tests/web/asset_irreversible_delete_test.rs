@@ -71,7 +71,7 @@ fn auth_csrf_cookie(token: &str, csrf: &str) -> String {
 #[tokio::test]
 #[serial]
 async fn test_create_after_delete_yields_fresh_uuid() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("irrev_uuid")).await;
@@ -205,7 +205,7 @@ async fn test_create_after_delete_yields_fresh_uuid() {
 #[tokio::test]
 #[serial]
 async fn test_web_create_collision_on_active_name_redirects_with_flash() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin =
@@ -299,7 +299,7 @@ async fn test_web_create_collision_on_active_name_redirects_with_flash() {
 #[tokio::test]
 #[serial]
 async fn test_web_create_multiple_accounts_same_host_distinct_names_succeeds() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin =
@@ -445,7 +445,7 @@ async fn test_api_create_collision_on_active_name_returns_409() {
 #[tokio::test]
 #[serial]
 async fn test_update_on_tombstone_redirects_with_not_found_flash() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin =
@@ -552,7 +552,7 @@ async fn test_update_on_tombstone_redirects_with_not_found_flash() {
 #[tokio::test]
 #[serial]
 async fn test_delete_is_idempotent_second_call_says_already_deleted() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("irrev_idem")).await;
@@ -644,7 +644,7 @@ async fn test_delete_is_idempotent_second_call_says_already_deleted() {
 #[tokio::test]
 #[serial]
 async fn test_create_delete_stress_ten_cycles_keeps_invariants() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("irrev_stress")).await;
@@ -796,7 +796,7 @@ async fn test_create_delete_stress_ten_cycles_keeps_invariants() {
 #[tokio::test]
 #[serial]
 async fn test_proxy_session_fk_survives_asset_soft_delete() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("irrev_fk")).await;
