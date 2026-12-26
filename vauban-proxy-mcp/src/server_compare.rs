@@ -498,10 +498,11 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
     let mut reported = std::collections::HashSet::new();
     for (v, d, per_caller) in changed {
         let hidden_for_caller = per_caller && d.live_fp == tool_drift::ABSENT_LIVE_FP;
-        if !hidden_for_caller {
-            // Visits opened later with the same approval are refused too.
-            state.asset_holds.hold(asset, &d.tool, &d.approved_fp);
-        }
+        // Visits opened later with the same approval are refused too. The
+        // first hold is news even for a visit that had lost the tool for
+        // another reason: hidden from its caller, then shown changed.
+        let newly_held =
+            !hidden_for_caller && state.asset_holds.hold(asset, &d.tool, &d.approved_fp);
         let fresh = state
             .lock_inner()
             .sessions
@@ -518,7 +519,7 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
             }
             continue;
         }
-        if fresh && reported.insert(d.tool.clone()) {
+        if (fresh || newly_held) && reported.insert(d.tool.clone()) {
             warn!(
                 asset_id = %asset,
                 tool = %d.tool,

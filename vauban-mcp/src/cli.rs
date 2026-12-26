@@ -13,7 +13,7 @@ pub struct Cli {
     pub url: String,
     /// Asset UUID.
     #[arg(long)]
-    pub asset: String,
+    pub asset: uuid::Uuid,
     /// Justification sent at hop 1 (10 to 1000 characters).
     #[arg(long)]
     pub justification: String,
@@ -66,6 +66,32 @@ mod tests {
             "vbn_super-secret",
         ]);
         assert!(err.is_err(), "the key must not be an argv flag");
+    }
+
+    /// An identifier that is not one is refused before anything is sent.
+    #[test]
+    fn attack_an_asset_that_is_no_identifier_is_refused() {
+        let with = |asset: &str| {
+            Cli::try_parse_from([
+                "vauban-mcp",
+                "--url",
+                "https://bastion.example",
+                "--justification",
+                "0123456789",
+                "--asset",
+                asset,
+            ])
+        };
+        for bad in [
+            "",
+            "a-1",
+            "../sessions",
+            "00000000-0000-0000-0000-00000000000",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        let good = "00000000-0000-0000-0000-000000000001";
+        assert_eq!(with(good).unwrap().asset.to_string(), good);
     }
 
     #[test]

@@ -25,8 +25,10 @@ mod admin;
 mod config;
 mod file_broker;
 mod kdc_broker;
+mod mcp_connect;
 mod mcp_secret_migration;
 mod mcp_target;
+mod mcp_watchdog;
 mod privsep_fs;
 mod recording_delete;
 mod session_owner;
@@ -184,11 +186,11 @@ fn session_token_replay_cache() -> &'static Mutex<ReplayCache> {
 /// Sixty reach a server that closes its connection after every answer.
 const MCP_CONNECTS_PER_MINUTE: usize = 60;
 
-/// Of these, the ones that did not reach a server: each may hold the
-/// broker for [`MCP_CONNECT_TIMEOUT`].
+/// Of these, the ones that did not reach a server: each may hold one of the
+/// broker's places for [`MCP_CONNECT_TIMEOUT`].
 const MCP_FAILED_CONNECTS_PER_MINUTE: usize = 10;
 
-/// Connect deadline for an MCP upstream (other services keep 10 s).
+/// Connect deadline for an MCP upstream, all its addresses together.
 const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a visit past its budget reads back.
@@ -223,23 +225,20 @@ impl McpConnectBudget {
         true
     }
 
-    /// The last connect counted for `session_id` reached its server.
+    /// A connect counted for `session_id` reached its server.
     fn reached(&mut self, session_id: &str) {
-        if let Some((_, reached)) = self.recent.get_mut(session_id).and_then(|q| q.back_mut()) {
+        let waiting = self
+            .recent
+            .get_mut(session_id)
+            .and_then(|q| q.iter_mut().rev().find(|(_, reached)| !reached));
+        if let Some((_, reached)) = waiting {
             *reached = true;
         }
     }
 }
 
-/// Connect deadline of a brokered target: 5 s for an MCP upstream, so a
-/// dead server holds the broker less; 10 s for the others.
-fn connect_timeout_for(target: Service) -> Duration {
-    if matches!(target, Service::ProxyMcp) {
-        MCP_CONNECT_TIMEOUT
-    } else {
-        Duration::from_secs(10)
-    }
-}
+/// Connect deadline of the other brokered targets, per address.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 static MCP_CONNECT_BUDGET: OnceLock<Mutex<McpConnectBudget>> = OnceLock::new();
 
@@ -1754,6 +1753,15 @@ fn cert_expires_soon(cert_der: &[u8]) -> bool {
     exp <= horizon
 }
 
+/// The certificate carries the public half of `key`.
+fn cert_is_of_key(cert_der: &[u8], key: &rcgen::KeyPair) -> bool {
+    use rcgen::PublicKeyData;
+    use x509_cert::der::{Decode, Encode};
+    x509_cert::Certificate::from_der(cert_der)
+        .and_then(|c| c.tbs_certificate.subject_public_key_info.to_der())
+        .is_ok_and(|spki| spki == key.subject_public_key_info())
+}
+
 fn sign_mcp_cert(key_pair: &rcgen::KeyPair) -> Result<(String, Vec<u8>)> {
     use rcgen::CertificateParams;
     let mut params = CertificateParams::new(vec!["vauban-proxy-mcp.internal".to_string()])
@@ -1775,31 +1783,59 @@ fn sign_mcp_cert(key_pair: &rcgen::KeyPair) -> Result<(String, Vec<u8>)> {
 fn ensure_mcp_tunnel_identity(tls_cert_path: &str) -> Result<McpTunnelIdentity> {
     use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
     let (cert_path, key_path) = mcp_identity_paths(tls_cert_path);
-    let missing =
-        !std::path::Path::new(&cert_path).exists() || !std::path::Path::new(&key_path).exists();
-    let expired = if missing {
-        false
-    } else {
-        let existing = std::fs::read_to_string(&cert_path).unwrap_or_default();
-        pem_to_der(&existing)
+    // Web is told the pin of the key each time: a key that no longer reads
+    // is replaced, or MCP would never start again. One that cannot be read
+    // for another reason (its rights, the disk) stays an error.
+    let kept = match std::fs::read_to_string(&key_path) {
+        Ok(mut pem) => {
+            let key = KeyPair::from_pem(&pem);
+            pem.zeroize();
+            key.map_err(|e| {
+                warn!(
+                    key_path,
+                    "MCP tunnel key damaged, a new one replaces it: {e}"
+                )
+            })
             .ok()
-            .is_some_and(|der| cert_expires_soon(&der))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            warn!(
+                key_path,
+                "MCP tunnel key damaged, a new one replaces it: {e}"
+            );
+            None
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("Failed to read MCP tunnel key: {key_path}"));
+        }
     };
+    let missing = kept.is_none();
+    let expired = kept.as_ref().is_some_and(|key| {
+        let cert = std::fs::read_to_string(&cert_path).unwrap_or_default();
+        !pem_to_der(&cert).is_ok_and(|der| cert_is_of_key(&der, key) && !cert_expires_soon(&der))
+    });
     if missing || expired {
-        let key_pair = if expired {
-            let pem = std::fs::read_to_string(&key_path)
-                .with_context(|| format!("Failed to read MCP tunnel key: {key_path}"))?;
-            KeyPair::from_pem(&pem).map_err(|e| anyhow::anyhow!("MCP tunnel key reload: {e}"))?
-        } else {
-            KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-                .map_err(|e| anyhow::anyhow!("MCP tunnel key: {e}"))?
+        let key_pair = match kept {
+            Some(key) => key,
+            None => KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+                .map_err(|e| anyhow::anyhow!("MCP tunnel key: {e}"))?,
         };
         let (cert_pem, _der) = sign_mcp_cert(&key_pair)?;
-        let mut key_pem = key_pair.serialize_pem();
+        // The key first: cut here, the next start signs a certificate for it.
+        if missing {
+            let mut key_pem = key_pair.serialize_pem();
+            let written = atomic_write_pem(&key_path, &key_pem);
+            key_pem.zeroize();
+            written?;
+        }
         atomic_write_pem(&cert_path, &cert_pem)?;
-        atomic_write_pem(&key_path, &key_pem)?;
-        key_pem.zeroize();
-        info!(cert_path, key_path, "Generated MCP tunnel identity");
+        info!(
+            cert_path,
+            key_path,
+            new_key = missing,
+            "MCP tunnel identity written"
+        );
     }
     let cert_pem = std::fs::read_to_string(&cert_path)
         .with_context(|| format!("Failed to read MCP tunnel cert: {cert_path}"))?;
@@ -2192,6 +2228,7 @@ fn watchdog_loop(
     let mut pending_linked_restarts: Vec<String> = Vec::new();
     let mut service_pipes = pipe_store.derive_service_pipes();
     let mut heartbeat_deferred: Vec<(String, Message)> = Vec::new();
+    let mcp_guards = McpConnectGuards::from_config(&config.mcp, config.server.port);
 
     loop {
         // Check global shutdown flag before processing.
@@ -2245,21 +2282,27 @@ fn watchdog_loop(
             &config.auth.kerberos,
             &config.server.tls,
             &iacs_guards,
-            &McpConnectGuards::from_config(&config.mcp, config.server.port),
+            &mcp_guards,
             std::mem::take(&mut heartbeat_deferred),
         );
 
         // Send heartbeats periodically
         if last_heartbeat.elapsed() >= heartbeat_interval {
-            for (service_key, state) in children.iter_mut() {
-                send_heartbeat(service_key, state, &mut heartbeat_deferred);
-            }
+            send_heartbeats(children, &mut heartbeat_deferred);
             last_heartbeat = Instant::now();
         }
 
         // Check for unresponsive children
         let mut services_to_restart: Vec<String> = Vec::new();
         for (service_key, state) in children.iter_mut() {
+            if mcp_watchdog::left_alone(
+                service_key,
+                state,
+                max_missed_heartbeats,
+                max_respawns_per_hour,
+            ) {
+                continue;
+            }
             match should_force_restart(state, max_missed_heartbeats) {
                 RestartDecision::NotNeeded => {}
                 RestartDecision::DrainFirst { active, pending } => {
@@ -2325,8 +2368,9 @@ fn watchdog_loop(
             }
         }
 
-        // Sleep briefly before next iteration
-        std::thread::sleep(Duration::from_millis(100));
+        // Sleep briefly before next iteration, less when an MCP connection
+        // is ready to be handed over.
+        mcp_guards.connects.wait(Duration::from_millis(100));
     }
 }
 
@@ -2565,8 +2609,23 @@ fn reap_children(
     }
 }
 
+fn send_heartbeats(
+    children: &mut HashMap<String, ChildState>,
+    deferred: &mut Vec<(String, Message)>,
+) {
+    for (service_key, state) in children.iter_mut() {
+        if !mcp_watchdog::is_stopped(service_key, state) {
+            send_heartbeat(service_key, state, deferred);
+        }
+    }
+}
+
+/// How long a service has to answer a Ping.
+const PONG_WITHIN: Duration = Duration::from_secs(2);
+
 /// Non-Pong messages read while waiting for the Pong are appended to
-/// `deferred` for [`process_service_messages`].
+/// `deferred` for [`process_service_messages`]. They do not stand for a
+/// missed heartbeat: a service that asks a lot has until [`PONG_WITHIN`].
 fn send_heartbeat(
     service_key: &str,
     state: &mut ChildState,
@@ -2586,106 +2645,98 @@ fn send_heartbeat(
         return;
     }
 
-    // Wait for Pong response with timeout (2 seconds)
-    let timeout_ms = 2000;
+    let deadline = Instant::now() + PONG_WITHIN;
     let fds = [state.channel.read_fd()];
-    match poll_readable(&fds, timeout_ms) {
-        Ok(ready_indices) if !ready_indices.is_empty() => {
-            // Data available - drain all messages and find the best pong
-            // This handles the case where pongs have accumulated in the buffer
-            let mut best_pong: Option<(u64, ServiceStats)> = None;
-
-            loop {
-                match state.channel.try_recv() {
-                    Ok(Message::Control(ControlMessage::Pong { seq, stats })) => {
-                        // Keep track of the highest sequence pong we've seen
-                        match &best_pong {
-                            Some((best_seq, _)) if seq > *best_seq => {
-                                best_pong = Some((seq, stats));
-                            }
-                            None => {
-                                best_pong = Some((seq, stats));
-                            }
-                            _ => {
-                                // Ignore older pongs
-                            }
-                        }
-                    }
-                    Ok(other) => {
-                        // Broker requests (RecordingFile, TcpConnect, …) share this
-                        // pipe; dropping one leaves the child waiting on a lease
-                        // that is never answered.
-                        deferred.push((service_key.to_string(), other));
-                    }
-                    Err(shared::ipc::IpcError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
-                        // Buffer drained
-                        break;
-                    }
-                    Err(_e) => {
-                        // Error reading - stop draining
-                        break;
-                    }
-                }
-            }
-
-            // Evaluate the best pong we found
-            match best_pong {
-                Some((seq, stats)) if seq >= state.heartbeat_seq => {
-                    // Got a valid or recent pong - service is responsive
-                    state.missed_heartbeats = 0;
-                    state.last_pong = Instant::now();
-                    state.last_stats = Some(stats.clone());
-                    state.ever_ponged = true;
-
-                    debug!(
-                        "{}: pong received (seq={}, expected={}), uptime={}s, active_connections={}, pending={}",
-                        service_key,
-                        seq,
-                        state.heartbeat_seq,
-                        stats.uptime_secs,
-                        stats.active_connections,
-                        stats.pending_requests
-                    );
-                }
-                Some((seq, stats)) => {
-                    // Got an older pong - service is responding but lagging
-                    // This is still better than no response at all
-                    // Only count as missed if we're more than 2 sequences behind
-                    let lag = state.heartbeat_seq - seq;
-                    if lag <= 2 {
-                        // Small lag is acceptable - reset missed count
-                        state.missed_heartbeats = 0;
-                        state.last_pong = Instant::now();
-                        state.last_stats = Some(stats.clone());
-                        state.ever_ponged = true;
-                        debug!(
-                            "{}: pong received (seq={}, expected={}, lag={}), service is slightly behind",
-                            service_key, seq, state.heartbeat_seq, lag
-                        );
-                    } else {
-                        // Significant lag - count as partial miss
-                        debug!(
-                            "{}: pong seq lag too high (seq={}, expected={}, lag={})",
-                            service_key, seq, state.heartbeat_seq, lag
-                        );
-                        state.missed_heartbeats += 1;
-                        // Still update stats since we got some response
-                        state.last_stats = Some(stats);
-                        state.ever_ponged = true;
-                    }
-                }
-                None => {
-                    // No pong found in buffer at all
-                    state.missed_heartbeats += 1;
-                }
+    // The highest sequence read: pongs may have accumulated in the pipe.
+    let mut best_pong: Option<(u64, ServiceStats)> = None;
+    let mut open = true;
+    while open && best_pong.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match poll_readable(&fds, left.as_millis() as i32) {
+            Ok(ready_indices) if !ready_indices.is_empty() => {}
+            Ok(_) => break,
+            Err(e) => {
+                warn!("Poll error for {}: {}", service_key, e);
+                break;
             }
         }
-        Ok(_) => {
-            // Timeout - no response within 2 seconds (empty ready_indices)
-            state.missed_heartbeats += 1;
+        loop {
+            match state.channel.try_recv() {
+                Ok(Message::Control(ControlMessage::Pong { seq, stats })) => {
+                    if best_pong.as_ref().is_none_or(|(best, _)| seq > *best) {
+                        best_pong = Some((seq, stats));
+                    }
+                }
+                Ok(other) => {
+                    // Broker requests (RecordingFile, TcpConnect, …) share this
+                    // pipe; dropping one leaves the child waiting on a lease
+                    // that is never answered.
+                    deferred.push((service_key.to_string(), other));
+                }
+                Err(shared::ipc::IpcError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
+                    break;
+                }
+                Err(_) => {
+                    open = false;
+                    break;
+                }
+            }
+            // A service that never stops writing does not hold the loop.
+            if Instant::now() >= deadline {
+                open = false;
+                break;
+            }
         }
-        Err(e) => {
-            warn!("Poll error for {}: {}", service_key, e);
+    }
+
+    // Evaluate the best pong we found
+    match best_pong {
+        Some((seq, stats)) if seq >= state.heartbeat_seq => {
+            // Got a valid or recent pong - service is responsive
+            state.missed_heartbeats = 0;
+            state.last_pong = Instant::now();
+            state.last_stats = Some(stats.clone());
+            state.ever_ponged = true;
+
+            debug!(
+                "{}: pong received (seq={}, expected={}), uptime={}s, active_connections={}, pending={}",
+                service_key,
+                seq,
+                state.heartbeat_seq,
+                stats.uptime_secs,
+                stats.active_connections,
+                stats.pending_requests
+            );
+        }
+        Some((seq, stats)) => {
+            // Got an older pong - service is responding but lagging
+            // This is still better than no response at all
+            // Only count as missed if we're more than 2 sequences behind
+            let lag = state.heartbeat_seq - seq;
+            if lag <= 2 {
+                // Small lag is acceptable - reset missed count
+                state.missed_heartbeats = 0;
+                state.last_pong = Instant::now();
+                state.last_stats = Some(stats.clone());
+                state.ever_ponged = true;
+                debug!(
+                    "{}: pong received (seq={}, expected={}, lag={}), service is slightly behind",
+                    service_key, seq, state.heartbeat_seq, lag
+                );
+            } else {
+                // Significant lag - count as partial miss
+                debug!(
+                    "{}: pong seq lag too high (seq={}, expected={}, lag={})",
+                    service_key, seq, state.heartbeat_seq, lag
+                );
+                state.missed_heartbeats += 1;
+                // Still update stats since we got some response
+                state.last_stats = Some(stats);
+                state.ever_ponged = true;
+            }
+        }
+        None => {
+            // No answer in time
             state.missed_heartbeats += 1;
         }
     }
@@ -3735,6 +3786,38 @@ fn handle_tcp_connect_request(
         }
     };
 
+    // An MCP server may be slow or silent: its connection is made beside
+    // this loop, which every service waits for, and handed over by
+    // `McpConnects::finish`.
+    if matches!(target_service, Service::ProxyMcp) {
+        let guards = mcp_guards.clone();
+        let asked = mcp_connect::Asked {
+            request_id,
+            session_id: session_id.clone(),
+            host,
+            port,
+            requester: requesting_service_key.to_string(),
+            requester_pid: children.get(requesting_service_key).map_or(0, |c| c.pid),
+            proxy_pid: target_state.pid,
+        };
+        let started = mcp_guards
+            .connects
+            .start(asked, MCP_CONNECT_TIMEOUT, move |addr| {
+                mcp_target_refused(addr.ip(), addr.port(), &guards)
+            });
+        if let Err(why) = started {
+            warn!(session_id = %session_id, "MCP connect not started: {why}");
+            let response = Message::TcpConnectResponse {
+                request_id,
+                session_id,
+                success: false,
+                error: Some(why.to_string()),
+            };
+            let _ = requesting_channel.send(&response);
+        }
+        return;
+    }
+
     // Step 1: DNS resolution -- every getaddrinfo record. Taking only
     // `.next()` fails when `localhost` returns `::1` first and the
     // sink (MailHog, lab SMTP) is bound to `127.0.0.1` only.
@@ -3776,10 +3859,8 @@ fn handle_tcp_connect_request(
         None
     };
 
-    let connected = crate::tcp_resolve::connect_first_reachable(
-        &candidates,
-        connect_timeout_for(target_service),
-        |socket_addr| {
+    let connected =
+        crate::tcp_resolve::connect_first_reachable(&candidates, CONNECT_TIMEOUT, |socket_addr| {
             if matches!(target_service, Service::ProxySsh)
                 && sftp_listener_refused(
                     sftp_listener_guard(),
@@ -3804,19 +3885,6 @@ fn handle_tcp_connect_request(
                         requested_port = port,
                         target_resolved_ip = %socket_addr.ip(),
                         "sql anti-SSRF: refused an address of the bastion or its own listener"
-                    );
-                    return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
-                }
-                return crate::tcp_resolve::AddrDecision::Accept;
-            }
-            if matches!(target_service, Service::ProxyMcp) {
-                if mcp_target_refused(socket_addr.ip(), socket_addr.port(), mcp_guards) {
-                    warn!(
-                        session_id = %session_id,
-                        requested_host = %host,
-                        requested_port = port,
-                        target_resolved_ip = %socket_addr.ip(),
-                        "mcp anti-SSRF: refused an address of the bastion or of a cloud service"
                     );
                     return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
                 }
@@ -3869,8 +3937,7 @@ fn handle_tcp_connect_request(
                 );
             }
             crate::tcp_resolve::AddrDecision::Accept
-        },
-    );
+        });
 
     let (tcp_stream, socket_addr) = match connected {
         Ok(pair) => pair,
@@ -3890,12 +3957,6 @@ fn handle_tcp_connect_request(
             return;
         }
     };
-
-    if matches!(target_service, Service::ProxyMcp)
-        && let Ok(mut budget) = mcp_connect_budget().lock()
-    {
-        budget.reached(&session_id);
-    }
 
     let tcp_fd = tcp_stream.as_raw_fd();
     debug!(
@@ -4771,6 +4832,8 @@ fn process_service_messages(
     mcp_guards: &McpConnectGuards,
     deferred: Vec<(String, Message)>,
 ) {
+    mcp_guards.connects.finish(children, mcp_connect_budget());
+
     // Requests read off a channel by `send_heartbeat` go first, in arrival order.
     for (service_key, msg) in deferred {
         if let Some(state) = children.get(&service_key) {
@@ -5517,6 +5580,9 @@ fn service_key_to_enum(key: &str) -> Option<Service> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod mcp_connect_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6706,6 +6772,8 @@ mod tests {
             allow_loopback_targets: loopback,
             ..Default::default()
         };
+        let mcp_guards = McpConnectGuards::from_config(&mcp, 443);
+        children.insert("web".to_string(), web);
         handle_tcp_connect_request(
             TcpConnectPayload {
                 request_id: 21,
@@ -6715,14 +6783,15 @@ mod tests {
                 target_service: target,
                 session_token: token,
             },
-            &web.channel,
+            &children["web"].channel,
             "web",
             &children,
             &crate::config::MailerConfig::default(),
             &crate::config::LdapConfig::default(),
             &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
-            &McpConnectGuards::from_config(&mcp, 443),
+            &mcp_guards,
         );
+        mcp_guards.connects.settle(&children);
         let mut replies = Vec::new();
         while let Ok(reply) = web_channel.try_recv() {
             replies.push(reply);
@@ -6749,14 +6818,8 @@ mod tests {
         let later = t0 + Duration::from_secs(61);
         assert!(b.admit("visit-a", later), "the window slides");
         assert_eq!(b.recent.len(), 1, "expired visits are forgotten");
-        assert!(MCP_CONNECT_TIMEOUT < Duration::from_secs(10));
-        assert_eq!(
-            connect_timeout_for(Service::ProxyMcp),
-            Duration::from_secs(5)
-        );
-        for other in [Service::ProxySsh, Service::ProxyRdp, Service::ProxyDb] {
-            assert_eq!(connect_timeout_for(other), Duration::from_secs(10));
-        }
+        assert_eq!(MCP_CONNECT_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(10));
     }
 
     proptest::proptest! {
@@ -6928,7 +6991,7 @@ mod tests {
         token_for_at("192.0.2.1", 22, session_id, target, protocol)
     }
 
-    fn token_for_at(
+    pub(super) fn token_for_at(
         host: &str,
         port: u16,
         session_id: &str,
@@ -10426,6 +10489,7 @@ mod tests {
                 &McpConnectGuards {
                     web_https_port: 443,
                     allow_loopback_targets: false,
+                    connects: Default::default(),
                 },
             );
 
@@ -10481,6 +10545,7 @@ mod tests {
                 &McpConnectGuards {
                     web_https_port: 443,
                     allow_loopback_targets: false,
+                    connects: Default::default(),
                 },
             );
 
@@ -10528,6 +10593,7 @@ mod tests {
                 &McpConnectGuards {
                     web_https_port: 443,
                     allow_loopback_targets: false,
+                    connects: Default::default(),
                 },
             );
 
@@ -10610,6 +10676,7 @@ mod tests {
             &McpConnectGuards {
                 web_https_port: 443,
                 allow_loopback_targets: false,
+                connects: Default::default(),
             },
         );
 
@@ -11008,6 +11075,7 @@ mod tests {
             let guards = McpConnectGuards {
                 web_https_port: 443,
                 allow_loopback_targets: false,
+                connects: Default::default(),
             };
             let refused = a == 127 || (a == 169 && b == 254);
             proptest::prop_assert_eq!(mcp_target_refused(ip, 443, &guards), refused);

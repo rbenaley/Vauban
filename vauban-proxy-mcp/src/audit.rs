@@ -97,6 +97,21 @@ pub const AUDIT_REFUSES_EVENTS: &str = "vauban-audit refuses audit events";
 /// Decisions of a refused `tools/call`: its arguments are kept as a digest.
 pub const REFUSED_DECISIONS: [&str; 4] = ["deny", "hitl_deny", "suspended", "throttle"];
 
+/// A decision that stops the call: its WORM line is true even when the
+/// visit's journal misses it. An allowed or replayed call whose line is lost
+/// is refused instead, so the WORM log must not say it was served.
+fn is_refusal(decision: &str) -> bool {
+    REFUSED_DECISIONS.contains(&decision) || decision == "hitl_pending"
+}
+
+/// A refusal the visit's journal could not take (full, sealed, disk error)
+/// still goes to the WORM log, saying why the journal misses it.
+fn note_missed_line(session_id: &str, e: &std::io::Error, event: &mut Value) {
+    JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    error!(session_id, error = %e, "refusal not appended to the visit JSONL");
+    event["jsonl_error"] = json!(e.to_string());
+}
+
 /// Size and BLAKE3 of the arguments a refused call sent.
 pub fn args_digest(args: &Value) -> Value {
     let s = args.to_string();
@@ -472,12 +487,32 @@ struct WormOverflow {
     refusing: AtomicBool,
     /// An event was accepted after a refusal.
     accepting: Notify,
-    /// Events, by timestamp, whose answer from vauban-audit is waited for.
-    awaited: Mutex<HashMap<u64, oneshot::Sender<()>>>,
+    /// Events, by timestamp, whose answer from vauban-audit is waited for:
+    /// `true` once it is written.
+    awaited: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    /// Events written on the pipe and not answered yet, in order.
+    unanswered: Mutex<VecDeque<(u64, std::time::Instant)>>,
 }
+
+/// Longest time vauban-audit may leave an event unanswered. Past it no call
+/// runs: the pipe outlives a stopped vauban-audit (the supervisor keeps both
+/// ends for the next one), so nothing else says that nobody reads it.
+const AUDIT_ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// Longest wait for vauban-audit's answer to a seal.
 const SEAL_ANSWER_WAIT: Duration = Duration::from_secs(2);
+
+/// Wait before a refused seal is sent again: doubled each time, between
+/// these two.
+const SEAL_RETRY_FIRST: Duration = Duration::from_secs(1);
+const SEAL_RETRY_LAST: Duration = Duration::from_secs(60);
+
+/// The WORM line of a sealed recording, kept until vauban-audit wrote it.
+struct SealLine {
+    session_id: String,
+    user_id: Option<String>,
+    details: Value,
+}
 
 struct Queued {
     event_type: AuditEventType,
@@ -505,20 +540,27 @@ impl WormOverflow {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn lock_awaited(&self) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<()>>> {
+    fn lock_awaited(&self) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<bool>>> {
         self.awaited.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Ask to be told when vauban-audit answers the event `timestamp`.
-    fn await_answer(&self, timestamp: u64) -> oneshot::Receiver<()> {
+    fn await_answer(&self, timestamp: u64) -> oneshot::Receiver<bool> {
         let (tx, rx) = oneshot::channel();
         self.lock_awaited().insert(timestamp, tx);
         rx
     }
 
-    /// vauban-audit wrote or refused the event, or never will answer.
-    fn answered(&self, timestamp: u64) {
-        self.lock_awaited().remove(&timestamp);
+    /// vauban-audit wrote the event, or it is lost.
+    fn answered(&self, timestamp: u64, written: bool) {
+        if let Some(waiting) = self.lock_awaited().remove(&timestamp) {
+            let _ = waiting.send(written);
+        }
+    }
+
+    /// No answer comes any more: who waits for one is told so.
+    fn no_more_answers(&self) {
+        self.lock_awaited().clear();
     }
 
     /// A caller was told the event is not recorded. The event itself stays queued.
@@ -540,11 +582,50 @@ impl WormOverflow {
     fn note_ack(&self) {
         if self.refusing.swap(false, Ordering::SeqCst) {
             info!("vauban-audit accepts MCP audit events again");
-            self.accepting.notify_waiters();
+        }
+        self.accepting.notify_waiters();
+    }
+
+    fn lock_unanswered(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, std::time::Instant)>> {
+        self.unanswered.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The event `timestamp` goes on the pipe.
+    fn on_the_pipe(&self, timestamp: u64) {
+        self.lock_unanswered()
+            .push_back((timestamp, std::time::Instant::now()));
+    }
+
+    /// vauban-audit answers in order: the events before `timestamp` still
+    /// without an answer went with a vauban-audit that stopped.
+    fn off_the_pipe(&self, timestamp: u64) {
+        let mut lost = {
+            let mut q = self.lock_unanswered();
+            match q.iter().position(|(t, _)| *t == timestamp) {
+                Some(at) => q.drain(..=at).collect::<Vec<_>>(),
+                None => return,
+            }
+        };
+        lost.pop();
+        for (timestamp, _) in lost {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            let total = WORM_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+            error!(
+                timestamp,
+                total, "vauban-audit stopped without answering an MCP audit event"
+            );
+            self.answered(timestamp, false);
         }
     }
 
-    /// `true` unless vauban-audit is refusing events. Then the event just
+    /// vauban-audit has left an event unanswered for too long.
+    fn is_mute(&self) -> bool {
+        self.lock_unanswered()
+            .front()
+            .is_some_and(|(_, since)| since.elapsed() > AUDIT_ANSWER_WITHIN)
+    }
+
+    /// `true` unless vauban-audit is refusing events, or answers none. Then the event just
     /// sent is its chance to answer: waits for an accepted one, for at
     /// most the time an event may wait for room.
     async fn confirmed(&self) -> bool {
@@ -554,7 +635,7 @@ impl WormOverflow {
                 let accepted = self.accepting.notified();
                 tokio::pin!(accepted);
                 accepted.as_mut().enable();
-                if !self.refusing.load(Ordering::SeqCst) {
+                if !self.refusing.load(Ordering::SeqCst) && !self.is_mute() {
                     return;
                 }
                 accepted.await;
@@ -661,18 +742,19 @@ impl WormOverflow {
     async fn drain(self: &Arc<Self>, tx: mpsc::Sender<Message>) {
         let wait = Duration::from_millis(self.send_timeout_ms.load(Ordering::Relaxed));
         loop {
-            let queued = {
+            {
                 let mut st = self.lock();
-                match st.queue.pop_front() {
-                    Some(item) => item,
-                    None => {
-                        st.running = false;
-                        return;
-                    }
+                if st.queue.is_empty() {
+                    st.running = false;
+                    return;
                 }
-            };
+            }
+            // An event leaves the queue once there is room for it.
             match tokio::time::timeout(wait, tx.reserve()).await {
                 Ok(Ok(permit)) => {
+                    let Some(queued) = self.lock().queue.pop_front() else {
+                        continue;
+                    };
                     permit.send(queued.msg);
                     if let Some(ack) = queued.ack {
                         let _ = ack.send(Ok(()));
@@ -680,17 +762,16 @@ impl WormOverflow {
                 }
                 Ok(Err(_closed)) => {
                     let mut st = self.lock();
-                    st.queue.push_front(queued);
                     self.fail_waiters(&mut st, "audit channel closed");
                     st.running = false;
                     return;
                 }
                 Err(_elapsed) => {
+                    // Their callers are refused; the events still leave, in
+                    // order, once there is room: nothing else may come after
+                    // them to push them out.
                     let mut st = self.lock();
-                    st.queue.push_front(queued);
                     self.fail_waiters(&mut st, "timed out waiting for room");
-                    st.running = false;
-                    return;
                 }
             }
         }
@@ -1045,6 +1126,9 @@ impl McpAudit {
             ev,
         )
         .await?;
+        if !self.inner.worm.confirmed().await {
+            return Err(std::io::Error::other(AUDIT_REFUSES_EVENTS));
+        }
         Ok(())
     }
 
@@ -1093,7 +1177,15 @@ impl McpAudit {
             "args": args_r,
             "response": resp_r,
         });
-        self.append_refusal_jsonl(session_id, decision, reason_code, event.clone())?;
+        let mut event = event;
+        let line = event.clone();
+        let written = self.append_refusal_jsonl(session_id, decision, reason_code, line);
+        if let Err(e) = &written {
+            if !is_refusal(decision) {
+                return written;
+            }
+            note_missed_line(session_id, e, &mut event);
+        }
 
         let event_type = match decision {
             "deny" | "hitl_deny" | "suspended" => AuditEventType::McpToolCallDenied,
@@ -1102,16 +1194,17 @@ impl McpAudit {
             "hitl_allow" => AuditEventType::McpToolCallAllowed,
             _ => AuditEventType::McpToolCallAllowed,
         };
-        self.emit_worm_coalesced(
+        let told = self.emit_worm_coalesced(
             event_type,
             user_id.map(str::to_string),
             session_id,
             decision,
             reason_code,
             event,
-        )
-        .await?;
-        Ok(())
+        );
+        // The journal's own error first: it is why the caller refuses.
+        let told = told.await;
+        written.and(told)
     }
 
     /// Phase 1 of an allowed tools/call: synced before any upstream byte.
@@ -1161,6 +1254,9 @@ impl McpAudit {
     }
 
     /// Phase 2: what the upstream did with the call announced by the intent.
+    /// `rpc_id` is the request's: with it, two identical calls made at once
+    /// each keep their own result.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_tool_call_result(
         &self,
         session_id: &str,
@@ -1169,12 +1265,14 @@ impl McpAudit {
         outcome: ToolCallOutcome,
         reason_code: &str,
         response: Option<&Value>,
+        rpc_id: &Value,
     ) -> std::io::Result<()> {
         let event = json!({
             "ts": Self::rfc3339_now(),
             "session_id": session_id,
             "event": "tools/call",
             "phase": TOOL_CALL_PHASE_RESULT,
+            "rpc_id": crate::request_body::recorded_id(rpc_id),
             "tool_name": tool_name,
             "outcome": outcome.as_str(),
             "reason_code": reason_code,
@@ -1343,21 +1441,26 @@ impl McpAudit {
         }
         let decision = line["decision"].as_str().unwrap_or_default().to_string();
         let reason = line["reason"].as_str().unwrap_or_default().to_string();
-        self.append_refusal_jsonl(session_id, &decision, &reason, line.clone())?;
+        let written = self.append_refusal_jsonl(session_id, &decision, &reason, line.clone());
+        if let Err(e) = &written {
+            note_missed_line(session_id, e, &mut line);
+        }
         let event_type = match decision.as_str() {
             "throttle" => AuditEventType::McpToolCallThrottled,
             "upstream_error" => AuditEventType::McpToolCallUpstreamFailed,
             _ => AuditEventType::McpToolCallDenied,
         };
-        self.emit_worm_coalesced(
+        let told = self.emit_worm_coalesced(
             event_type,
             user_id.map(str::to_string),
             session_id,
             &decision,
             &reason,
             line,
-        )
-        .await
+        );
+        // The journal's own error first: it is why the caller refuses.
+        let told = told.await;
+        written.and(told)
     }
 
     pub async fn record_privilege_escalation(
@@ -1818,26 +1921,82 @@ impl McpAudit {
             "refused_events": refused_events,
             "reason": reason,
         });
+        let line = SealLine {
+            session_id: sid,
+            user_id: uid,
+            details,
+        };
+        let Some(mut answer) = self.send_seal(&line).await else {
+            self.insist(line, None);
+            return;
+        };
+        // Sealed once vauban-audit has it: a proxy that stops now would
+        // leave with the line still in its queue.
+        match tokio::time::timeout(SEAL_ANSWER_WAIT, &mut answer).await {
+            Ok(Ok(true)) => {}
+            Ok(_) => self.insist(line, None),
+            Err(_) => self.insist(line, Some(answer)),
+        }
+    }
+
+    /// Send the line of a seal. Its answer, unless it is lost already.
+    async fn send_seal(&self, line: &SealLine) -> Option<oneshot::Receiver<bool>> {
         let timestamp = self.next_timestamp();
         let answer = self.inner.worm.await_answer(timestamp);
-        if let Err(e) = self
+        let sent = self
             .send_worm_at(
                 timestamp,
                 AuditEventType::McpRecordingFinalized,
-                uid,
-                Some(sid.clone()),
-                details,
+                line.user_id.clone(),
+                Some(line.session_id.clone()),
+                line.details.clone(),
             )
-            .await
-        {
-            error!(session_id = %sid, error = %e.why, "MCP recording WORM finalize refused");
-        } else {
-            info!(session_id = %sid, "MCP recording WORM finalize emitted");
-            // Sealed once vauban-audit has it: a proxy that stops now
-            // would leave with the line still in its queue.
-            let _ = tokio::time::timeout(SEAL_ANSWER_WAIT, answer).await;
+            .await;
+        let sid = line.session_id.as_str();
+        match sent {
+            Ok(()) => info!(session_id = %sid, "MCP recording WORM finalize emitted"),
+            Err(e) => {
+                error!(session_id = %sid, error = %e.why, kept = e.kept, "MCP recording WORM finalize refused");
+                // Kept, it still leaves the queue once: it is not sent twice.
+                if !e.kept {
+                    self.inner.worm.answered(timestamp, false);
+                    return None;
+                }
+            }
         }
-        self.inner.worm.answered(timestamp);
+        Some(answer)
+    }
+
+    /// Send the line of a seal again until vauban-audit wrote it: without
+    /// it nothing says the recording was not changed since. In a task of its
+    /// own, which neither a visit nor the stop of the proxy waits for.
+    fn insist(&self, line: SealLine, mut answer: Option<oneshot::Receiver<bool>>) {
+        let Some(tx) = self.inner.audit_tx.clone() else {
+            return;
+        };
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut wait = SEAL_RETRY_FIRST;
+            loop {
+                // Bounded: a vauban-audit that stopped took the line with it.
+                if let Some(answer) = answer.take()
+                    && matches!(
+                        tokio::time::timeout(SEAL_RETRY_LAST, answer).await,
+                        Ok(Ok(true))
+                    )
+                {
+                    info!(session_id = %line.session_id, "MCP recording seal written by vauban-audit");
+                    return;
+                }
+                if tx.is_closed() {
+                    error!(session_id = %line.session_id, "MCP recording seal lost: vauban-audit is gone");
+                    return;
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(SEAL_RETRY_LAST);
+                answer = this.send_seal(&line).await;
+            }
+        });
     }
 }
 
@@ -1895,6 +2054,7 @@ pub fn spawn_audit_writer(
     audit: &McpAudit,
 ) -> mpsc::Sender<Message> {
     let worm = Arc::clone(&audit.inner.worm);
+    let sent = Arc::clone(&worm);
     let channel = std::sync::Arc::new(channel);
     let reader = std::sync::Arc::clone(&channel);
     let spawned = std::thread::Builder::new()
@@ -1904,8 +2064,18 @@ pub fn spawn_audit_writer(
         warn!(error = %e, "MCP audit ack reader not started");
     }
     let (tx, mut rx) = mpsc::channel::<Message>(512);
-    tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+    // A thread of its own: a write waits as long as nobody reads the pipe.
+    let writing = move || {
+        while let Some(msg) = rx.blocking_recv() {
+            // Before the write: it may wait for a vauban-audit that reads
+            // nothing, and that time counts.
+            let event = match &msg {
+                Message::AuditEvent { timestamp, .. } => Some(*timestamp),
+                _ => None,
+            };
+            if let Some(timestamp) = event {
+                sent.on_the_pipe(timestamp);
+            }
             match channel.send(&msg) {
                 Ok(()) => {}
                 // One event the pipe cannot carry says nothing of the next
@@ -1913,6 +2083,10 @@ pub fn spawn_audit_writer(
                 // before it is accepted, so this is a defect to report.
                 Err(e @ shared::ipc::IpcError::MessageTooLarge { .. }) => {
                     error!(error = %e, "MCP audit event too large for vauban-audit: event lost");
+                    if let Some(timestamp) = event {
+                        sent.lock_unanswered().retain(|(t, _)| *t != timestamp);
+                        sent.answered(timestamp, false);
+                    }
                 }
                 Err(e) => {
                     warn!(error = %e, "Failed to send MCP audit event to vauban-audit");
@@ -1921,7 +2095,14 @@ pub fn spawn_audit_writer(
             }
         }
         debug!("MCP audit IPC writer task exiting");
-    });
+    };
+    let spawned = std::thread::Builder::new()
+        .name("mcp-audit-events".into())
+        .spawn(writing);
+    if let Err(e) = spawned {
+        // Its receiver is dropped: every event is refused, and every call.
+        error!(error = %e, "MCP audit writer not started");
+    }
     tx
 }
 
@@ -1930,16 +2111,19 @@ fn drain_audit_replies(channel: &shared::ipc::IpcChannel, worm: &WormOverflow) {
     loop {
         match channel.recv() {
             Ok(Message::AuditAck { timestamp }) => {
+                worm.off_the_pipe(timestamp);
                 worm.note_ack();
-                worm.answered(timestamp);
+                worm.answered(timestamp, true);
             }
             Ok(Message::AuditNack { timestamp, error }) => {
+                worm.off_the_pipe(timestamp);
                 worm.note_nack(timestamp, &error);
-                worm.answered(timestamp);
+                worm.answered(timestamp, false);
             }
             Ok(other) => debug!(?other, "unexpected message on the MCP audit pipe"),
             Err(e) => {
                 debug!(error = %e, "MCP audit ack reader exiting");
+                worm.no_more_answers();
                 return;
             }
         }
@@ -2834,6 +3018,7 @@ mod tests {
                 ToolCallOutcome::Ok,
                 "ok",
                 Some(&json!({"content": []})),
+                &json!(1),
             )
             .await
             .expect_err("no recording is open");
@@ -2958,6 +3143,7 @@ mod tests {
                 ToolCallOutcome::UpstreamError,
                 "upstream_http_error",
                 Some(&json!({"error": "b".repeat(800)})),
+                &json!(1),
             )
             .await
             .expect("an owed result is written past the cap");
@@ -3056,6 +3242,7 @@ mod tests {
                 ToolCallOutcome::Ok,
                 "ok",
                 Some(&json!({ "result": { "ok": true } })),
+                &json!(1),
             )
             .await
             .unwrap();
@@ -3088,7 +3275,15 @@ mod tests {
         let _ = worm_types(&mut rx);
         for outcome in [ToolCallOutcome::Timeout, ToolCallOutcome::UpstreamError] {
             audit
-                .record_tool_call_result("sess-2p-ko", None, "t", outcome, "upstream_timeout", None)
+                .record_tool_call_result(
+                    "sess-2p-ko",
+                    None,
+                    "t",
+                    outcome,
+                    "upstream_timeout",
+                    None,
+                    &json!(1),
+                )
                 .await
                 .unwrap();
         }
@@ -3579,6 +3774,140 @@ mod tests {
         );
     }
 
+    /// A stand-in for vauban-audit on the real pipe: `answer` says what it
+    /// does with the n-th seal (`None`: nothing). Gives the seals it reads.
+    fn seals_answered(
+        audit: McpAudit,
+        answer: impl Fn(usize, &shared::ipc::IpcChannel, u64) + Send + 'static,
+    ) -> (McpAudit, std::sync::mpsc::Receiver<Value>) {
+        let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+        let writer = spawn_audit_writer(proxy_side, &audit);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut n = 0;
+            while let Ok(Message::AuditEvent {
+                timestamp,
+                event_type,
+                details,
+                ..
+            }) = audit_side.recv()
+            {
+                if event_type != AuditEventType::McpRecordingFinalized {
+                    let _ = audit_side.send(&Message::AuditAck { timestamp });
+                    continue;
+                }
+                n += 1;
+                answer(n, &audit_side, timestamp);
+                if tx.send(serde_json::from_str(&details).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        (audit.with_audit_tx(writer), rx)
+    }
+
+    async fn sealed_visit(audit: &McpAudit, sid: &str) -> Duration {
+        audit
+            .record_session_opened(sid, Some("u1"), json!({}), 1_767_139_200)
+            .await
+            .unwrap();
+        let ended = std::time::Instant::now();
+        audit.finalize_recording(sid, Some("u1"), "terminate", false);
+        audit.sealed().await;
+        ended.elapsed()
+    }
+
+    /// vauban-audit refuses the line of a seal, then accepts it: the line is
+    /// sent again until it is written, once, and the stop of the proxy does
+    /// not wait for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_a_seal_the_audit_refuses_is_sent_again_until_written() {
+        let dir = temp_dir("seal-nack");
+        let (audit, seals) = seals_answered(
+            McpAudit::with_recording_dir(dir.clone()),
+            |n, pipe, timestamp| {
+                let answer = if n < 3 {
+                    Message::AuditNack {
+                        timestamp,
+                        error: "disk full".into(),
+                    }
+                } else {
+                    Message::AuditAck { timestamp }
+                };
+                pipe.send(&answer).unwrap();
+            },
+        );
+        let stop = sealed_visit(&audit, "s-nack").await;
+        assert!(stop < Duration::from_secs(1), "{stop:?}");
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            got.push(seals.recv_timeout(Duration::from_secs(10)).expect("again"));
+        }
+        assert!(got.iter().all(|s| *s == got[0]), "the same line: {got:?}");
+        let more =
+            tokio::task::spawn_blocking(move || seals.recv_timeout(SEAL_RETRY_FIRST * 5).is_ok());
+        assert!(!more.await.unwrap(), "written: not sent again");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// vauban-audit answers late: the line is not sent twice, and the stop
+    /// waits the bounded time for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn limit_a_seal_answered_late_is_written_once() {
+        let dir = temp_dir("seal-late");
+        let late = SEAL_ANSWER_WAIT + Duration::from_millis(500);
+        let (audit, seals) = seals_answered(
+            McpAudit::with_recording_dir(dir.clone()),
+            move |_, pipe, timestamp| {
+                std::thread::sleep(late);
+                pipe.send(&Message::AuditAck { timestamp }).unwrap();
+            },
+        );
+        let stop = sealed_visit(&audit, "s-late").await;
+        assert!(stop >= SEAL_ANSWER_WAIT && stop < late, "{stop:?}");
+        assert_eq!(seals.recv_timeout(late).unwrap()["session_id"], "s-late");
+        let more =
+            tokio::task::spawn_blocking(move || seals.recv_timeout(SEAL_RETRY_FIRST * 3).is_ok());
+        assert!(!more.await.unwrap(), "one line");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A seal kept while the pipe was full leaves once there is room, with
+    /// no other event to push it.
+    #[tokio::test]
+    async fn a_seal_kept_during_an_outage_leaves_alone() {
+        let dir = temp_dir("seal-kept");
+        let (tx, mut rx) = mpsc::channel(1);
+        let audit = McpAudit::with_recording_dir(dir.clone()).with_audit_tx(tx.clone());
+        audit.set_worm_send_timeout(Duration::from_millis(50));
+        audit
+            .record_session_opened("s-kept", Some("u1"), json!({}), 1_767_139_200)
+            .await
+            .unwrap();
+        // The open's own line fills the channel: vauban-audit is stuck.
+        audit.finalize_recording("s-kept", Some("u1"), "terminate", false);
+        audit.sealed().await;
+        assert!(audit.worm_dropped() > 0, "its caller was told");
+        rx.recv().await.expect("the open");
+        let seal = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the seal leaves by itself")
+            .unwrap();
+        assert!(
+            matches!(
+                seal,
+                Message::AuditEvent {
+                    event_type: AuditEventType::McpRecordingFinalized,
+                    ..
+                }
+            ),
+            "{seal:?}"
+        );
+        let again = tokio::time::timeout(SEAL_RETRY_FIRST * 2, rx.recv()).await;
+        assert!(again.is_err(), "once: {again:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn audit_channel_from_env() {
         unsafe {
@@ -3774,6 +4103,79 @@ mod tests {
             .expect("writer exits after the peer is gone");
     }
 
+    /// Attack: vauban-audit is stopped (killed, or it stopped too often to
+    /// be started again). Its pipe stays open, since the supervisor holds
+    /// both ends, and nobody answers: no visit opens and no call runs, until
+    /// one writes again. What the first one took with it is counted lost,
+    /// and a seal among it is told so.
+    #[tokio::test]
+    async fn attack_no_call_runs_while_vauban_audit_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+        let audit = McpAudit::with_recording_dir(dir.path().to_path_buf());
+        let tx = spawn_audit_writer(proxy_side, &audit);
+        let audit = audit.with_audit_tx(tx);
+        let worm = Arc::clone(&audit.inner.worm);
+        audit.set_worm_send_timeout(Duration::from_millis(100));
+        let open = async |sid: &str| {
+            audit
+                .record_session_opened(sid, None, json!({}), 1_700_000_000)
+                .await
+        };
+        let intent = async || {
+            audit
+                .record_tool_call_intent("s-mute", None, "echo", "allow", None, Default::default())
+                .await
+        };
+        open("s-mute").await.unwrap();
+        // Read, and gone before it answered.
+        let Ok(Message::AuditEvent { timestamp, .. }) = audit_side.recv() else {
+            panic!("the open");
+        };
+        let lost = worm.await_answer(timestamp);
+        intent().await.unwrap();
+        // The time it may take, passed.
+        for (_, since) in worm.lock_unanswered().iter_mut() {
+            *since -= AUDIT_ANSWER_WITHIN + Duration::from_secs(1);
+        }
+        for _ in 0..3 {
+            let refused = intent().await.unwrap_err();
+            assert_eq!(refused.to_string(), AUDIT_REFUSES_EVENTS);
+        }
+        assert!(open("s-other").await.is_err(), "nor does a visit open");
+
+        // The next vauban-audit reads what waits in the pipe.
+        std::thread::spawn(move || {
+            while let Ok(Message::AuditEvent { timestamp, .. }) = audit_side.recv() {
+                let _ = audit_side.send(&Message::AuditAck { timestamp });
+            }
+        });
+        audit.set_worm_send_timeout(Duration::from_secs(2));
+        intent().await.unwrap();
+        assert_eq!(lost.await, Ok(false));
+        assert_eq!(audit.worm_dropped(), 1, "the one it took with it");
+        assert!(!worm.is_mute());
+    }
+
+    /// An event is answered in time: calls go on, whatever their number.
+    #[test]
+    fn limit_an_answer_may_take_five_seconds() {
+        assert_eq!(AUDIT_ANSWER_WITHIN, Duration::from_secs(5));
+        let audit = McpAudit::with_recording_dir(std::env::temp_dir());
+        let worm = &audit.inner.worm;
+        worm.on_the_pipe(1);
+        worm.on_the_pipe(2);
+        let age = |by: Duration| worm.lock_unanswered()[0].1 -= by;
+        age(AUDIT_ANSWER_WITHIN - Duration::from_secs(1));
+        assert!(!worm.is_mute());
+        age(Duration::from_secs(2));
+        assert!(worm.is_mute());
+        worm.off_the_pipe(1);
+        assert!(!worm.is_mute(), "the next one has its own time");
+        worm.off_the_pipe(9);
+        assert_eq!(worm.lock_unanswered().len(), 1, "an unknown answer");
+    }
+
     /// vauban-audit answers every event with an `AuditAck` on the same pipe.
     /// Left unread, the acks fill the pipe after a few thousand events and
     /// vauban-audit blocks on its write: the whole bastion's audit stops.
@@ -3930,7 +4332,15 @@ mod tests {
             .expect_err("intent must fail without an open recording");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         let err = audit
-            .record_tool_call_result("sess-none", None, "t", ToolCallOutcome::Ok, "ok", None)
+            .record_tool_call_result(
+                "sess-none",
+                None,
+                "t",
+                ToolCallOutcome::Ok,
+                "ok",
+                None,
+                &json!(1),
+            )
             .await
             .expect_err("result must fail without an open recording");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);

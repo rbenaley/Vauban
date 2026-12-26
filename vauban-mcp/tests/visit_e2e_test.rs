@@ -18,6 +18,11 @@ use tokio_rustls::TlsAcceptor;
 /// (path or method, ticket) of each request, in order.
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
+const ASSET: &str = "00000000-0000-0000-0000-000000000001";
+/// Hop 1 answers a visit on another host for this one, and a visit whose
+/// tunnel pin is not the one known for the next.
+const ELSEWHERE: &str = "00000000-0000-0000-0000-000000000002";
+const OTHER_PIN: &str = "00000000-0000-0000-0000-000000000003";
 const VISIT: &str = "6f1c1f0e-3f0a-4c1e-9a54-0d3f3a1b2c3d";
 
 /// Hop 1 answers 403 once, then opens visits that end in `ttl` seconds.
@@ -88,6 +93,16 @@ async fn answer(
     let (status, out) = if hop1 {
         log.push(("open".into(), ticket));
         match opens {
+            _ if body["asset_id"] == ELSEWHERE => (
+                200,
+                json!({"session_id": VISIT, "url": "https://elsewhere.example/mcp",
+                       "bearer": "vbw_1", "transport": "direct"}),
+            ),
+            _ if body["asset_id"] == OTHER_PIN => (
+                200,
+                json!({"session_id": VISIT, "url": format!("https://localhost:{port}/mcp"),
+                       "bearer": "vbw_1", "transport": "tunnel", "tunnel_spki": "SHA256:other"}),
+            ),
             0 => (
                 403,
                 json!({"error": "This asset requires an approval", "status": 403}),
@@ -128,6 +143,12 @@ async fn answer(
     Ok(response)
 }
 
+fn tempdir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("vauban-mcp-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 struct Client {
     shim: Child,
     stdin: ChildStdin,
@@ -138,7 +159,7 @@ impl Client {
     fn start(port: u16, ca: &std::path::Path) -> Self {
         let mut shim = Command::new(env!("CARGO_BIN_EXE_vauban-mcp"))
             .args(["--url", &format!("https://localhost:{port}")])
-            .args(["--asset", "a-1", "--justification", "visit e2e test"])
+            .args(["--asset", ASSET, "--justification", "visit e2e test"])
             .args(["--transport", "direct", "--ca-file"])
             .arg(ca)
             .env("VAUBAN_API_KEY", "vbn_test")
@@ -291,7 +312,7 @@ async fn attack_an_answer_that_never_comes_is_given_up() {
         url: format!("https://localhost:{port}"),
         origin: format!("localhost:{port}"),
         key: "vbn_test".to_string().into(),
-        asset: "a-1".into(),
+        asset: ASSET.into(),
         justification: "silent bastion".into(),
         direct: true,
         hosts: "/nonexistent".into(),
@@ -308,6 +329,41 @@ async fn attack_an_answer_that_never_comes_is_given_up() {
         "{text}"
     );
     let _ = std::fs::remove_file(ca);
+}
+
+/// Attack: hop 1 opened a visit this client refuses (another host, another
+/// tunnel key than the known one). It is told, and nothing stays open.
+#[tokio::test]
+async fn attack_a_visit_the_client_refuses_is_ended() {
+    use vauban_mcp::{session, trust, visit::Door};
+    let (port, ca_pem, seen) = bastion(600).await;
+    let dir = tempdir("refused");
+    let (ca, hosts) = (dir.join("ca.pem"), dir.join("known_mcp_hosts"));
+    std::fs::write(&ca, ca_pem).unwrap();
+    let origin = format!("localhost:{port}");
+    session::accept_pin(&origin, "SHA256:known", &hosts).unwrap();
+    let tls = trust::client_config(&trust::load_ca_file(&ca).unwrap()).unwrap();
+    for (asset, direct, why, ended) in [
+        (ELSEWHERE, true, "not on --url origin", 1),
+        (OTHER_PIN, false, "changed; refusing", 2),
+    ] {
+        let door = session::Bastion {
+            http: trust::http_client(&tls).unwrap(),
+            tls: Arc::clone(&tls),
+            url: format!("https://localhost:{port}"),
+            origin: origin.clone(),
+            key: "vbn_test".to_string().into(),
+            asset: asset.into(),
+            justification: "refused visit".into(),
+            direct,
+            hosts: hosts.clone(),
+            answer_within: std::time::Duration::from_secs(5),
+        };
+        let refused = door.open().await.expect_err("refused");
+        assert!(refused.reason.contains(why), "{refused}");
+        assert_eq!(closes(&seen), ended);
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A line that is no request, or too long, is answered; the next request
@@ -393,6 +449,7 @@ async fn e2e_the_client_reads_the_refusal_and_never_sees_an_expiry() {
             ("open", "vbn_test"),
             ("initialize", "vbw_1"),
             ("notifications/initialized", "vbw_1"),
+            ("close", "vbn_test"),
             ("open", "vbn_test"),
             ("initialize", "vbw_2"),
             ("notifications/initialized", "vbw_2"),

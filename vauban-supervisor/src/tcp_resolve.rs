@@ -9,7 +9,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Resolve `host:port` to every address `getaddrinfo` returns.
 pub fn resolve_tcp_targets(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -28,6 +28,48 @@ pub fn resolve_tcp_targets(host: &str, port: u16) -> io::Result<Vec<SocketAddr>>
 pub enum AddrDecision {
     Accept,
     Skip(String),
+}
+
+/// Addresses of one name tried at most.
+const MAX_ADDRS: usize = 8;
+
+/// Connect to the first accepted address that answers, all of them within
+/// `whole`: each is given its share of the time left, so a silent address
+/// leaves some to the next ones.
+pub fn connect_within(
+    addrs: &[SocketAddr],
+    whole: Duration,
+    mut decide: impl FnMut(SocketAddr) -> AddrDecision,
+) -> Result<(TcpStream, SocketAddr), ConnectAllError> {
+    let deadline = Instant::now() + whole;
+    let mut last_skip = None;
+    let mut accepted = Vec::new();
+    for &addr in addrs {
+        match decide(addr) {
+            AddrDecision::Skip(reason) => last_skip = Some(reason),
+            AddrDecision::Accept if accepted.len() < MAX_ADDRS => accepted.push(addr),
+            AddrDecision::Accept => {}
+        }
+    }
+    let mut last = None;
+    for (i, &addr) in accepted.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // Never zero: `connect_timeout` refuses it.
+        let share = (left / (accepted.len() - i) as u32).max(Duration::from_millis(1));
+        match TcpStream::connect_timeout(&addr, share) {
+            Ok(stream) => return Ok((stream, addr)),
+            Err(e) => last = Some((addr, e)),
+        }
+    }
+    Err(match last {
+        Some((last_addr, last_error)) => ConnectAllError::AllFailed {
+            last_addr,
+            last_error,
+            attempted: accepted.len(),
+            resolved: addrs.len(),
+        },
+        None => ConnectAllError::AllSkipped(last_skip.unwrap_or_else(|| "Access denied".into())),
+    })
 }
 
 /// Connect to the first accepted address that accepts a TCP handshake.

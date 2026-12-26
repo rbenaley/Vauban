@@ -355,9 +355,15 @@ struct ActiveRecording {
     /// The cap was reached: no new event is written; only the results of
     /// calls already announced and the end line still are.
     full: bool,
-    /// Events refused once the recording was full: the end line says how
+    /// Events this recording misses: refused once it was full or while it
+    /// was being created, or not written (disk error). The end line says how
     /// many, so the cut is never silent.
     refused_events: u64,
+    /// A line was cut and could not be taken back: nothing more is written
+    /// behind it, where it would be read as part of that line.
+    broken: bool,
+    /// Bytes of the cast, for the same purpose as `total_bytes`.
+    cast_len: u64,
     jsonl: File,
     cast: File,
     hasher: blake3::Hasher,
@@ -387,7 +393,15 @@ struct McpRecordingInner {
     sessions: Mutex<HashMap<String, ActiveRecording>>,
     /// Lines of visits whose recording is being created, written after
     /// its `session_open`. Locked before `sessions`.
-    opening: Mutex<HashMap<String, Vec<Value>>>,
+    opening: Mutex<HashMap<String, EarlyLines>>,
+}
+
+/// What was recorded of a visit before its recording was open.
+#[derive(Default)]
+struct EarlyLines {
+    lines: Vec<Value>,
+    /// Lines past [`MAX_EARLY_LINES`]: the recording misses them.
+    refused: u64,
 }
 
 /// Most lines kept for one visit while its recording is being created.
@@ -507,6 +521,8 @@ impl McpRecording {
         let rec = ActiveRecording {
             full: false,
             refused_events: 0,
+            broken: false,
+            cast_len: header_bytes.len() as u64,
             jsonl,
             cast,
             hasher: blake3::Hasher::new(),
@@ -529,7 +545,14 @@ impl McpRecording {
         Ok(())
     }
 
-    fn lock_opening(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Value>>> {
+    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, ActiveRecording>> {
+        self.inner
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_opening(&self) -> std::sync::MutexGuard<'_, HashMap<String, EarlyLines>> {
         self.inner.opening.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -548,8 +571,13 @@ impl McpRecording {
         // Held to the end: a line that comes now is written after these.
         let mut opening = self.lock_opening();
         let early = opening.remove(session_id).unwrap_or_default();
+        if early.refused > 0
+            && let Some(rec) = self.lock_sessions().get_mut(session_id)
+        {
+            rec.refused_events += early.refused;
+        }
         self.append_now(session_id, first, true)?;
-        for line in early {
+        for line in early.lines {
             self.append_now(session_id, line, true)?;
         }
         Ok(())
@@ -625,12 +653,13 @@ impl McpRecording {
 
     fn append(&self, session_id: &str, event: Value, capped: bool) -> io::Result<()> {
         if let Some(early) = self.lock_opening().get_mut(session_id) {
-            if early.len() >= MAX_EARLY_LINES {
+            if early.lines.len() >= MAX_EARLY_LINES {
+                early.refused += 1;
                 return Err(io::Error::other(
                     "too many lines before the recording is open",
                 ));
             }
-            early.push(event);
+            early.lines.push(event);
             return Ok(());
         }
         self.append_now(session_id, event, capped)
@@ -667,7 +696,33 @@ impl McpRecording {
             rec.refused_events += 1;
             return Err(io::Error::other(RECORDING_LIMIT));
         }
-        Self::append_to_active(rec, &payload, &jsonl_bytes)
+        Self::append_or_miss(rec, &payload, &jsonl_bytes)
+    }
+
+    /// [`Self::append_to_active`]; a line that cannot be written is counted
+    /// as missing and what was written of it is taken back, so the next line
+    /// is whole.
+    fn append_or_miss(
+        rec: &mut ActiveRecording,
+        payload: &str,
+        jsonl_bytes: &[u8],
+    ) -> io::Result<()> {
+        if rec.broken {
+            rec.refused_events += 1;
+            return Err(io::Error::other("the recording holds a cut line"));
+        }
+        let written = Self::append_to_active(rec, payload, jsonl_bytes);
+        if written.is_err() {
+            rec.refused_events += 1;
+            let back = |f: &mut File, len: u64| {
+                f.set_len(len)?;
+                f.seek(SeekFrom::Start(len)).map(drop)
+            };
+            let taken_back = back(&mut rec.jsonl, rec.total_bytes)
+                .and_then(|()| back(&mut rec.cast, rec.cast_len));
+            rec.broken = taken_back.is_err();
+        }
+        written
     }
 
     fn append_to_active(
@@ -686,6 +741,7 @@ impl McpRecording {
         rec.hasher.update(jsonl_bytes);
         rec.cast_hasher.update(cast_bytes);
         rec.total_bytes += jsonl_bytes.len() as u64;
+        rec.cast_len += cast_bytes.len() as u64;
         rec.total_events += 1;
         rec.cast_t_rel += CAST_EVENT_SPACING_SECS;
         Ok(())
@@ -762,17 +818,16 @@ impl McpRecording {
                 .unwrap_or_else(|e| e.into_inner());
             guard.remove(session_id).map(|mut rec| {
                 let mut end = end.clone();
-                if rec.full {
-                    // A recording that hit its cap misses the visit's last
-                    // events: the end says so, and how many were refused.
+                if rec.full || rec.refused_events > 0 {
+                    // A recording that hit its cap, or could not write a
+                    // line, misses events: the end says so, and how many.
                     end["partial"] = json!(true);
                     end["refused_events"] = json!(rec.refused_events);
                 }
                 let end_payload = redact_sensitive_json(&end).to_string();
                 let mut end_line = end_payload.clone();
                 end_line.push('\n');
-                if let Err(e) = Self::append_to_active(&mut rec, &end_payload, end_line.as_bytes())
-                {
+                if let Err(e) = Self::append_or_miss(&mut rec, &end_payload, end_line.as_bytes()) {
                     error!(session_id = %session_id, error = %e, "JSONL session_end write failed");
                 }
                 rec
@@ -792,7 +847,7 @@ impl McpRecording {
 
         let _ = rec.jsonl.sync_all();
         let _ = rec.cast.sync_all();
-        let partial = partial || rec.full;
+        let partial = partial || rec.full || rec.refused_events > 0;
         let refused_events = rec.refused_events;
 
         let duration_ms = rec.started.elapsed().as_millis() as u64;
@@ -827,8 +882,15 @@ impl McpRecording {
         // the seal carries the digests of what was written: no reading of
         // the changed files can match them.
         let untouched = check.digest == written.0 && check.cast_digest == written.1;
+        // A line the disk cut and kept is no change by someone else: the
+        // files are sealed as they are, and said incomplete.
+        let written = if rec.broken {
+            (check.digest.clone(), check.cast_digest.clone())
+        } else {
+            written
+        };
         let (equivalence_verified, forced_partial) = match check.mirrors {
-            _ if !untouched => {
+            _ if !untouched && !rec.broken => {
                 error!(
                     session_id = %session_id,
                     "MCP recording changed on disk during the visit — sealed with the digests of what was written"
@@ -1183,6 +1245,83 @@ mod tests {
             assert_eq!(stats.partial, rewritten);
             assert_eq!(stats.equivalence_verified, !rewritten);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn far_end(f: &mut File) {
+        f.seek(SeekFrom::Start(i64::MAX as u64 - 1)).unwrap();
+    }
+
+    /// A line the disk refuses is counted, what was written of it is taken
+    /// back, the lines after it are whole, and the seal says the recording
+    /// is not complete.
+    #[tokio::test]
+    async fn attack_a_line_the_disk_refuses_leaves_an_incomplete_recording() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vauban-mcp-rec-lost-{stamp}"));
+        let rec = McpRecording::with_storage_base(dir.clone());
+        let sid = "efefefef-abab-0101-cdcd-464646464646";
+        rec.open_session(sid).await.unwrap();
+        let line = |n: u32| rec.append_jsonl(sid, json!({"event": "tools/call", "n": n}));
+        line(1).unwrap();
+        // No write passes there: the JSONL takes its line, the cast does not.
+        far_end(&mut rec.lock_sessions().get_mut(sid).unwrap().cast);
+        line(2).unwrap_err();
+        line(3).unwrap();
+        far_end(&mut rec.lock_sessions().get_mut(sid).unwrap().jsonl);
+        line(4).unwrap_err();
+        line(5).unwrap();
+        let stats = rec.finalize(sid, "test", false).await.unwrap();
+        assert!(stats.partial, "two lines are missing");
+        assert_eq!(stats.refused_events, 2);
+        assert!(stats.equivalence_verified, "what is there is whole");
+        let lines: Vec<Value> = fs::read_to_string(dir.join(&stats.relative_jsonl))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ns: Vec<_> = lines.iter().map(|l| l["n"].as_u64()).collect();
+        assert_eq!(ns, [Some(1), Some(3), Some(5), None]);
+        let end = lines.last().unwrap();
+        assert_eq!(
+            (&end["partial"], &end["refused_events"]),
+            (&json!(true), &json!(2))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A cut line that cannot be taken back: nothing is written behind it,
+    /// each line refused is counted.
+    #[tokio::test]
+    async fn a_cut_line_that_stays_takes_no_other_behind_it() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vauban-mcp-rec-cut-{stamp}"));
+        let rec = McpRecording::with_storage_base(dir.clone());
+        let sid = "efefefef-abab-0101-cdcd-474747474747";
+        rec.open_session(sid).await.unwrap();
+        rec.append_jsonl(sid, json!({"event": "a"})).unwrap();
+        let cast = dir.join(&rec.lock_sessions()[sid].relative_cast);
+        rec.lock_sessions().get_mut(sid).unwrap().cast = File::open(&cast).unwrap();
+        rec.append_jsonl(sid, json!({"event": "b"})).unwrap_err();
+        let whole = fs::OpenOptions::new().append(true).read(true).open(&cast);
+        rec.lock_sessions().get_mut(sid).unwrap().cast = whole.unwrap();
+        let cut = rec.append_jsonl(sid, json!({"event": "c"})).unwrap_err();
+        assert!(cut.to_string().contains("cut line"), "{cut}");
+        let stats = rec.finalize(sid, "test", false).await.unwrap();
+        assert!(stats.partial);
+        assert_eq!(stats.refused_events, 3, "b, c and the end line");
+        let on_disk = |path: &str| {
+            let bytes = fs::read(dir.join(path)).unwrap();
+            blake3::hash(&bytes).to_hex().to_string()
+        };
+        assert_eq!(stats.blake3_hex, on_disk(&stats.relative_jsonl));
+        assert_eq!(stats.cast_blake3_hex, on_disk(&stats.relative_cast));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -44,7 +44,7 @@ pub const MAX_PARSED_BYTES: usize = 32 << 20;
 /// An estimate, on the high side, of the memory a JSON text takes once
 /// parsed: its bytes, and each value and object it opens.
 #[derive(Default)]
-struct ParsedSize {
+pub(crate) struct ParsedSize {
     in_string: bool,
     escaped: bool,
     bytes: usize,
@@ -75,7 +75,7 @@ impl ParsedSize {
         self.bytes = self.bytes.saturating_add(n);
     }
 
-    fn of(text: &[u8]) -> usize {
+    pub(crate) fn of(text: &[u8]) -> usize {
         let mut size = Self::default();
         size.add(text);
         size.bytes
@@ -281,6 +281,18 @@ struct Connection {
     sender: http1::SendRequest<Full<Bytes>>,
     driver: JoinHandle<()>,
     poisoned: bool,
+    /// An exchange is being made. Still set when the next request takes
+    /// the connection: the request that made it was dropped midway, and
+    /// its answer may still come.
+    midway: bool,
+}
+
+/// When one request must have its answer, and the whole time it was given
+/// (said to the agent when it runs out).
+#[derive(Debug, Clone, Copy)]
+struct Limit {
+    at: tokio::time::Instant,
+    whole: Duration,
 }
 
 impl Connection {
@@ -357,6 +369,7 @@ impl Upstream {
                 sender,
                 driver,
                 poisoned: false,
+                midway: false,
             }),
             authority,
             session: Mutex::default(),
@@ -449,17 +462,18 @@ impl Upstream {
             .await
             .map_err(|_| UpstreamError::Busy(turn))?;
         still_live()?;
+        if conn.midway {
+            conn.poison();
+        }
         if conn.poisoned {
             return Err(UpstreamError::NotSent(POISONED.into()));
         }
-        let sent = self.in_session(&mut conn, bearer, identity, body, &still_live);
-        match tokio::time::timeout_at(deadline, sent).await {
-            Ok(r) => r,
-            Err(_) => {
-                conn.poison();
-                Err(UpstreamError::Timeout(timeout))
-            }
-        }
+        let limit = Limit {
+            at: deadline,
+            whole: timeout,
+        };
+        self.in_session(&mut conn, bearer, identity, body, limit, &still_live)
+            .await
     }
 
     /// Send `body` in the MCP session, renewed first when the server has
@@ -474,6 +488,7 @@ impl Upstream {
         bearer: Option<&str>,
         identity: Option<&ForwardedIdentity>,
         body: &Value,
+        limit: Limit,
         still_live: &impl Fn() -> Result<(), UpstreamError>,
     ) -> Result<(u16, Value), UpstreamError> {
         let hello = body["method"] == "initialize";
@@ -484,12 +499,13 @@ impl Upstream {
                 (s.lost && !hello).then(|| s.hello.clone()).flatten()
             };
             if let Some((again, version)) = lost {
-                self.renew(conn, bearer, identity, &again, &version).await?;
+                self.renew(conn, bearer, identity, &again, &version, limit)
+                    .await?;
                 renewed = true;
                 still_live()?;
             }
             let carried = !hello && self.session_id().is_some();
-            let out = self.send(conn, bearer, identity, body).await;
+            let out = self.send(conn, bearer, identity, body, limit).await;
             let forgotten = match &out {
                 Ok((404, answer)) => answer.get("result").is_none() || answer["id"] != body["id"],
                 Err(UpstreamError::Http { status: 404 }) => true,
@@ -533,6 +549,7 @@ impl Upstream {
         identity: Option<&ForwardedIdentity>,
         hello: &Value,
         version: &Value,
+        limit: Limit,
     ) -> Result<(), UpstreamError> {
         let failed = |why: String| {
             UpstreamError::Unavailable(format!(
@@ -546,14 +563,14 @@ impl Upstream {
                 failed(e.to_string())
             }
         };
-        match self.send(conn, bearer, identity, hello).await {
+        match self.send(conn, bearer, identity, hello, limit).await {
             Ok((200..300, a))
                 if a["result"].is_object() && a["result"]["protocolVersion"] == *version => {}
             Ok((status, _)) => return Err(failed(format!("HTTP {status}, `initialize` refused"))),
             Err(e) => return Err(broken(e)),
         }
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        self.send(conn, bearer, identity, &note)
+        self.send(conn, bearer, identity, &note, limit)
             .await
             .map_err(broken)?;
         let mut s = self.session();
@@ -568,6 +585,7 @@ impl Upstream {
         bearer: Option<&str>,
         identity: Option<&ForwardedIdentity>,
         body: &Value,
+        limit: Limit,
     ) -> Result<(u16, Value), UpstreamError> {
         let req = self.request(bearer, identity, body)?;
         // A notification is answered by a bare status, whatever `id` the
@@ -578,7 +596,7 @@ impl Upstream {
             .is_some_and(|m| m.starts_with("notifications/"));
         let id = body.get("id").filter(|_| !notification);
         let opens = body["method"] == "initialize";
-        self.exchange(conn, req, id, opens).await
+        self.exchange(conn, req, id, opens, limit).await
     }
 
     fn request(
@@ -623,18 +641,60 @@ impl Upstream {
         Ok(req)
     }
 
+    /// Write `req` and read its answer by `limit`. Past it before a byte was
+    /// written, the request was not sent (`Busy`); after, it may have run
+    /// (`Timeout`) and the connection is closed. An answer read in time is
+    /// given even when the end of its stream comes later.
     async fn exchange(
         &self,
         conn: &mut Connection,
         req: Request<Full<Bytes>>,
         id: Option<&Value>,
         opens: bool,
+        limit: Limit,
     ) -> Result<(u16, Value), UpstreamError> {
-        conn.sender
-            .ready()
-            .await
-            .map_err(|e| UpstreamError::NotSent(e.to_string()))?;
-        let resp = match conn.sender.try_send_request(req).await {
+        match tokio::time::timeout_at(limit.at, conn.sender.ready()).await {
+            Ok(ready) => ready.map_err(|e| UpstreamError::NotSent(e.to_string()))?,
+            Err(_) => return Err(UpstreamError::Busy(limit.whole)),
+        }
+        if tokio::time::Instant::now() >= limit.at {
+            return Err(UpstreamError::Busy(limit.whole));
+        }
+        conn.midway = true;
+        let answered = self.answer_of(&mut conn.sender, req, id, opens);
+        let answer = match tokio::time::timeout_at(limit.at, answered).await {
+            Ok(answer) => answer,
+            Err(_) => Err(UpstreamError::Timeout(limit.whole)),
+        };
+        let mut answer = match answer {
+            Ok(answer) => answer,
+            Err(e) => {
+                conn.poison();
+                return Err(e);
+            }
+        };
+        if let Some(mut rest) = answer.rest.take()
+            && !body_is_over(&mut rest).await
+        {
+            conn.poison();
+        }
+        conn.midway = false;
+        if answer.is_sse && announces_list_changed(&answer.bytes) {
+            self.list_changed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        decode(answer.status, answer.is_sse, &answer.bytes, id)
+    }
+
+    /// Send `req` and read until its answer.
+    async fn answer_of(
+        &self,
+        sender: &mut http1::SendRequest<Full<Bytes>>,
+        req: Request<Full<Bytes>>,
+        id: Option<&Value>,
+        opens: bool,
+    ) -> Result<Answer, UpstreamError> {
+        let resp = match sender.try_send_request(req).await {
             Ok(resp) => resp,
             Err(mut e) => {
                 let kind: fn(String) -> UpstreamError = if e.take_message().is_some() {
@@ -657,50 +717,50 @@ impl Upstream {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
-        let read = read_body(resp.into_body(), is_sse, id).await;
-        if !matches!(read, Ok((_, false))) {
-            conn.poison();
-        }
-        let (bytes, _) = read?;
-        if is_sse && announces_list_changed(&bytes) {
-            self.list_changed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        decode(status, is_sse, &bytes, id)
+        let (bytes, rest) = read_body(resp.into_body(), is_sse, id).await?;
+        Ok(Answer {
+            status,
+            is_sse,
+            bytes,
+            rest,
+        })
     }
 }
 
+/// What one request read back.
+struct Answer {
+    status: u16,
+    is_sse: bool,
+    bytes: Vec<u8>,
+    /// The stream the answer was found in, not over yet.
+    rest: Option<Incoming>,
+}
+
 /// Reads at most [`MAX_UPSTREAM_BODY_BYTES`]; an SSE stream stops at the
-/// JSON-RPC response matching `id` (the server may keep the stream open).
-///
-/// The flag is `true` when reading stopped at the response while the
-/// body was not over: the caller must not reuse the connection. It is
-/// `false` when the body ended, whether by its length, by its final
-/// chunk, or by the peer closing.
+/// JSON-RPC response matching `id` (the server may keep the stream open)
+/// and is given back: the connection serves no other request unless that
+/// stream ends ([`body_is_over`]). `None` when the body ended, whether by
+/// its length, by its final chunk, or by the peer closing.
 async fn read_body(
     mut body: Incoming,
     is_sse: bool,
     id: Option<&Value>,
-) -> Result<(Vec<u8>, bool), UpstreamError> {
+) -> Result<(Vec<u8>, Option<Incoming>), UpstreamError> {
     let mut buf = Vec::new();
     let mut events = SseCursor::default();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| UpstreamError::Lost(e.to_string()))?;
         if let Ok(data) = frame.into_data() {
             if buf.len() + data.len() > MAX_UPSTREAM_BODY_BYTES {
-                return Err(UpstreamError::Protocol(
-                    "the answer is over 1 MiB, the most Vauban reads; the request ran, ask for less"
-                        .into(),
-                ));
+                return Err(UpstreamError::Protocol(TOO_LONG.into()));
             }
             buf.extend_from_slice(&data);
             // Each event is parsed once, when its blank line arrives: a
             // server trickling bytes cannot make Vauban re-read the body.
             if is_sse {
-                for m in events.advance(&buf) {
+                for m in events.advance(&buf)? {
                     if answers(&m, id) {
-                        let left_open = !body_is_over(&mut body).await;
-                        return Ok((buf, left_open));
+                        return Ok((buf, Some(body)));
                     }
                     if let Some(question) = asks_client(&m) {
                         return Err(UpstreamError::AskedClient(question));
@@ -709,7 +769,7 @@ async fn read_body(
             }
         }
     }
-    Ok((buf, false))
+    Ok((buf, None))
 }
 
 /// What a server's request asks of the client, in words; `None` for an
@@ -754,6 +814,18 @@ async fn body_is_over(body: &mut Incoming) -> bool {
 
 /// `data.detail` of an answer over [`MAX_PARSED_BYTES`].
 const TOO_MANY_VALUES: &str = "upstream answer holds too many JSON values";
+/// `data.detail` of an answer over [`MAX_UPSTREAM_BODY_BYTES`] (frozen).
+const TOO_LONG: &str =
+    "the answer is over 1 MiB, the most Vauban reads; the request ran, ask for less";
+
+/// An answer Vauban writes no longer than the server did, or refuses: a
+/// number such as `1e15` takes four bytes to read and eighteen to write.
+fn writable(v: Value) -> Result<Value, UpstreamError> {
+    if crate::server_compare::json_bytes(&v) > MAX_UPSTREAM_BODY_BYTES {
+        return Err(UpstreamError::Protocol(TOO_LONG.into()));
+    }
+    Ok(v)
+}
 
 fn decode(
     status: u16,
@@ -762,11 +834,10 @@ fn decode(
     id: Option<&Value>,
 ) -> Result<(u16, Value), UpstreamError> {
     if is_sse {
-        return pick_response(sse_messages(bytes), id)
-            .map(|v| (status, without_nulls(v)))
-            .ok_or_else(|| {
-                UpstreamError::Protocol("SSE stream ended without a JSON-RPC response".into())
-            });
+        let answer = pick_response(sse_messages(bytes)?, id).ok_or_else(|| {
+            UpstreamError::Protocol("SSE stream ended without a JSON-RPC response".into())
+        })?;
+        return Ok((status, writable(without_nulls(answer))?));
     }
     if ParsedSize::of(bytes) > MAX_PARSED_BYTES {
         return Err(UpstreamError::Protocol(TOO_MANY_VALUES.into()));
@@ -794,7 +865,7 @@ fn decode(
                 "upstream answer is not the JSON-RPC response to this request".into(),
             ))
         }
-        Ok(v) => Ok((status, without_nulls(v))),
+        Ok(v) => Ok((status, writable(without_nulls(v))?)),
         Err(_) if !(200..300).contains(&status) => Err(UpstreamError::Http { status }),
         Err(e) => Err(UpstreamError::Protocol(format!("upstream JSON body: {e}"))),
     }
@@ -841,21 +912,24 @@ struct SseCursor {
     start: usize,
     /// Bytes before this offset hold no event end (resume the search here).
     searched: usize,
+    /// Memory the events read so far took once parsed.
+    memory: usize,
 }
 
 impl SseCursor {
-    /// JSON payloads of the events completed since the last call.
-    fn advance(&mut self, buf: &[u8]) -> Vec<Value> {
+    /// JSON payloads of the events completed since the last call. An error
+    /// once the stream holds more values than Vauban parses.
+    fn advance(&mut self, buf: &[u8]) -> Result<Vec<Value>, UpstreamError> {
         let mut out = Vec::new();
         let mut from = self.searched.max(self.start);
         while let Some((end, sep)) = blank_line(buf, from) {
-            out.extend(sse_messages(&buf[self.start..end]));
+            out.extend(events_of(&buf[self.start..end], &mut self.memory)?);
             self.start = end + sep;
             from = self.start;
         }
         // The blank line may straddle the next frame: back up two bytes.
         self.searched = buf.len().saturating_sub(2).max(self.start);
-        out
+        Ok(out)
     }
 }
 
@@ -879,28 +953,36 @@ fn blank_line(buf: &[u8], from: usize) -> Option<(usize, usize)> {
 
 /// JSON payloads of the SSE events in `buf` (the trailing one may lack its
 /// blank line: the stream ended).
-fn sse_messages(buf: &[u8]) -> Vec<Value> {
+fn sse_messages(buf: &[u8]) -> Result<Vec<Value>, UpstreamError> {
+    events_of(buf, &mut 0)
+}
+
+/// [`sse_messages`], refused once the events of the stream take more than
+/// [`MAX_PARSED_BYTES`] together: a heavy answer says why it is refused,
+/// and is not waited for as if it had not come.
+fn events_of(buf: &[u8], memory: &mut usize) -> Result<Vec<Value>, UpstreamError> {
     let text = String::from_utf8_lossy(buf).replace("\r\n", "\n");
-    text.split("\n\n")
-        .filter_map(|event| {
-            let data: Vec<&str> = event
-                .lines()
-                .filter_map(|l| l.strip_prefix("data:"))
-                .map(|d| d.strip_prefix(' ').unwrap_or(d))
-                .collect();
-            let data = data.join("\n");
-            // An event too heavy to parse is no answer.
-            if ParsedSize::of(data.as_bytes()) > MAX_PARSED_BYTES {
-                return None;
-            }
-            serde_json::from_str(&data).ok()
-        })
-        .collect()
+    let mut out = Vec::new();
+    for event in text.split("\n\n") {
+        let data: Vec<&str> = event
+            .lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .map(|d| d.strip_prefix(' ').unwrap_or(d))
+            .collect();
+        let data = data.join("\n");
+        *memory = memory.saturating_add(ParsedSize::of(data.as_bytes()));
+        if *memory > MAX_PARSED_BYTES {
+            return Err(UpstreamError::Protocol(TOO_MANY_VALUES.into()));
+        }
+        out.extend(serde_json::from_str(&data).ok());
+    }
+    Ok(out)
 }
 
 /// An SSE body carries the server's `notifications/tools/list_changed`.
 fn announces_list_changed(buf: &[u8]) -> bool {
     sse_messages(buf)
+        .unwrap_or_default()
         .iter()
         .any(|m| m.get("method").and_then(Value::as_str) == Some(LIST_CHANGED))
 }
@@ -1175,7 +1257,7 @@ mod tests {
         let stream = b"event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"n\"}\r\n\r\n\
                        data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":3,\"result\":{\"n\":1}}\n\n\
                        data: not-json\n\ndata: {\"id\":4,\"result\":2}";
-        let complete = SseCursor::default().advance(stream);
+        let complete = SseCursor::default().advance(stream).unwrap();
         assert_eq!(
             complete.len(),
             2,
@@ -1183,7 +1265,7 @@ mod tests {
         );
         assert_eq!(complete[1]["result"]["n"], 1);
         assert_eq!(
-            sse_messages(stream).len(),
+            sse_messages(stream).unwrap().len(),
             3,
             "at the end of the stream it counts"
         );
@@ -1207,9 +1289,9 @@ mod tests {
         let mut c = SseCursor::default();
         let mut got = Vec::new();
         for n in 1..=stream.len() {
-            got.extend(c.advance(&stream[..n]));
+            got.extend(c.advance(&stream[..n]).unwrap());
         }
-        assert_eq!(got, SseCursor::default().advance(stream));
+        assert_eq!(got, SseCursor::default().advance(stream).unwrap());
         assert_eq!(got.len(), 2);
         assert!(c.searched <= stream.len() && c.start <= stream.len());
     }

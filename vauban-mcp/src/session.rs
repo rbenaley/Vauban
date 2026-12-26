@@ -221,6 +221,18 @@ pub async fn post_direct(
         .map_err(|e| PostError::maybe_sent(format!("direct body: {e}")))
 }
 
+/// The pin the tunnel of this visit must show, or why it is refused.
+fn tunnel_pin(hop: &Hop1, cli_origin: &str, hosts: &Path) -> Result<String, String> {
+    let pin = hop
+        .tunnel_spki
+        .as_deref()
+        .ok_or("hop 1 did not return tunnel_spki")?;
+    if tofu::origin_key(&hop.url)? != cli_origin {
+        return Err("hop 2 url is not on the --url origin; refusing".into());
+    }
+    accept_pin(cli_origin, pin, hosts)
+}
+
 /// `cli_origin` is [`tofu::origin_key`] of `--url`. The pin is filed
 /// under it, whatever URL hop 1 returned.
 pub async fn post_tunnel(
@@ -230,14 +242,7 @@ pub async fn post_tunnel(
     hosts: &Path,
     tls: &std::sync::Arc<rustls::ClientConfig>,
 ) -> Result<String, PostError> {
-    let pin = hop
-        .tunnel_spki
-        .as_deref()
-        .ok_or("hop 1 did not return tunnel_spki")?;
-    if tofu::origin_key(&hop.url)? != cli_origin {
-        return Err("hop 2 url is not on the --url origin; refusing".into());
-    }
-    let pin = accept_pin(cli_origin, pin, hosts)?;
+    let pin = tunnel_pin(hop, cli_origin, hosts)?;
     let host = tofu::origin_host(cli_origin);
     let ws_url = hop::tunnel_ws_url(&hop.url)?;
     let connect = connect_async_tls_with_config(
@@ -297,14 +302,22 @@ pub struct Bastion {
 
 impl crate::visit::Door for Bastion {
     async fn open(&self) -> Result<Hop1, OpenRefused> {
-        hop::open_session(
+        let hop = hop::open_session(
             &self.http,
             &self.url,
             &self.key,
             &self.asset,
             &self.justification,
         )
-        .await
+        .await?;
+        // A visit no request can use is ended here, and its refusal told.
+        if !self.direct
+            && let Err(why) = tunnel_pin(&hop, &self.origin, &self.hosts)
+        {
+            hop::close_refused(&self.http, &self.url, &self.key, hop.session_id).await;
+            return Err(why.into());
+        }
+        Ok(hop)
     }
 
     async fn post(&self, hop: &Hop1, request: &serde_json::Value) -> Result<String, String> {
@@ -557,9 +570,11 @@ mod tests {
     fn tunnel_key_comes_from_the_cli_origin() {
         let src = include_str!("session.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap();
-        let start = prod.find("pub async fn post_tunnel(").unwrap();
+        let start = prod.find("fn tunnel_pin(").unwrap();
         let body = &prod[start..];
         assert!(body.contains("accept_pin(cli_origin,"));
+        assert!(body.contains("let pin = tunnel_pin(hop, cli_origin, hosts)?;"));
+        assert!(body.contains("tunnel_pin(&hop, &self.origin, &self.hosts)"));
         assert!(!body.contains("host_of("));
         assert!(!prod.contains("\"http://\""));
         assert!(!prod.contains("\"ws://\""));

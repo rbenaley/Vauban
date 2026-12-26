@@ -27,6 +27,8 @@ mod mcp_fix_e2e_tests;
 #[cfg(test)]
 mod mcp_gap_tests;
 #[cfg(test)]
+mod mcp_limits_tests;
+#[cfg(test)]
 mod mcp_main_tests;
 #[cfg(test)]
 mod mcp_pyramid_tests;
@@ -65,10 +67,12 @@ mod request_body;
 mod rpc_codes;
 mod sealed_step;
 mod server_compare;
+mod server_error;
 mod server_watch;
 mod tls_pin;
 mod tool_constraints;
 mod tool_drift;
+mod tool_pages;
 mod tunnel;
 mod upstream_http;
 mod upstream_rebroker;
@@ -79,7 +83,7 @@ use anyhow::Result;
 use audit::{McpAudit, open_audit_channel, spawn_audit_writer};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Extension, FromRequest, Request, State},
+    extract::{DefaultBodyLimit, Extension, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -2935,9 +2939,30 @@ async fn handle_mcp(
     };
     // The body is parsed only for a visit: a caller without a live ticket
     // reaches no parser.
-    let body = match Json::<Value>::from_request(request, &state).await {
-        Ok(Json(body)) => body,
-        Err(rejection) => return rejection.into_response(),
+    let read = request_body::read_json(request).await;
+    let body = match read {
+        Ok(body) => body,
+        Err(request_body::Unread::Rejected(rejection)) => return *rejection,
+        // Refused before it is parsed, so its method is not known.
+        Err(request_body::Unread::TooManyValues(b)) => {
+            warn!(session_id = %sess.session_id, "request refused: too many JSON values");
+            let refusal = RelayRefusal {
+                code: rpc_codes::INVALID_REQUEST,
+                message: b.reason.into(),
+                data: Some(json!({ "reason": b.reason, "key": b.key, "message": b.message })),
+            };
+            let status = StatusCode::BAD_REQUEST;
+            return refuse_request(
+                &state,
+                &sess,
+                "",
+                &Value::Null,
+                Value::Null,
+                status,
+                refusal,
+            )
+            .await;
+        }
     };
     // The ticket verified: this request may renew its tunnel's activity.
     if let Some(Extension(verified)) = &verified {
@@ -3129,6 +3154,19 @@ async fn handle_mcp(
     // reads only what a human approved, and the upstream is never asked
     // . A change on the server is found by a signal (§5.4).
     if method == "tools/list" {
+        let list = match tool_pages::page(served_tools_list(&sess), params.get("cursor")) {
+            Ok(list) => list,
+            Err(why) => {
+                let refusal = RelayRefusal {
+                    code: rpc_codes::INVALID_PARAMS,
+                    message: "invalid_params".into(),
+                    data: Some(json!({ "reason": why })),
+                };
+                let status = StatusCode::OK;
+                return refuse_request(&state, &sess, &method, &params, req_id, status, refusal)
+                    .await;
+            }
+        };
         if let Err(e) = state.audit.record_method(
             &sess.session_id,
             "tools/list",
@@ -3139,7 +3177,7 @@ async fn handle_mcp(
         return Json(json!({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": served_tools_list(&sess),
+            "result": list,
         }))
         .into_response();
     }
@@ -3453,6 +3491,7 @@ async fn handle_mcp(
                     audit::ToolCallOutcome::Refused,
                     "recording_sync_failed",
                     None,
+                    &req_id,
                 )
                 .await
             {
@@ -3466,7 +3505,7 @@ async fn handle_mcp(
             ))
             .into_response();
         }
-        step.owe_result(&call_tool_name);
+        step.owe_result(&call_tool_name, &req_id);
     }
 
     // A call is checked again once it holds the connection.
@@ -3511,6 +3550,7 @@ async fn handle_mcp(
                             outcome,
                             code,
                             None,
+                            &req_id,
                         )
                         .await
                     {
@@ -3567,6 +3607,7 @@ async fn handle_mcp(
                             outcome,
                             e.reason_code(),
                             Some(&json!({ "detail": detail })),
+                            &req_id,
                         )
                         .await
                     {
@@ -3633,7 +3674,11 @@ async fn handle_mcp(
             .into_response();
     };
 
-    let mut out = payload;
+    // The call matched the approved card, yet the server says the tool or its
+    // arguments are unknown: read in the server's own words.
+    let card_may_have_changed = method == "tools/call" && conforming_call_refused(&payload);
+    // From here on an error of the server cannot be taken for one of Vauban's.
+    let mut out = server_error::as_the_servers(payload);
     if method == "initialize"
         && let Some(result) = out.get_mut("result")
     {
@@ -3737,9 +3782,7 @@ async fn handle_mcp(
     }
 
     if method == "tools/call" {
-        // The call matched the approved card, yet the server says the tool
-        // or its arguments are unknown: its card may have changed.
-        if conforming_call_refused(&out) {
+        if card_may_have_changed {
             raise_signal(&state, &sess, server_watch::Signal::ConformingCallRefused);
         }
         let (outcome, reason_code) = if status >= 400 {
@@ -3757,6 +3800,7 @@ async fn handle_mcp(
                 outcome,
                 reason_code,
                 Some(&out),
+                &req_id,
             )
             .await
         {
@@ -4005,7 +4049,8 @@ fn should_rebroker(method: &str, err: &UpstreamError) -> bool {
     err.retry_safe() || (err.is_dead() && method != "tools/call")
 }
 
-/// POST on the hop-1 FD with the per-method deadline.
+/// POST on the hop-1 FD. The method's time covers the whole request: the
+/// wait for its turn, a new connection if it needs one, and the answer.
 async fn post_json_on_brokered_fd(
     state: &GatewayState,
     sess: &Session,
@@ -4021,6 +4066,8 @@ async fn post_json_on_brokered_fd(
     let bearer = sess.upstream_bearer.as_deref().map(|b| b.as_str());
     let identity = sess.identity.as_deref();
     let timeout = state.upstream_timeouts.for_method(method);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     // The comparison waits a short turn behind an agent's call, then reads
     // through another visit or later (`UpstreamError::Busy`); an agent's
     // request waits as long as it may run.
@@ -4036,8 +4083,14 @@ async fn post_json_on_brokered_fd(
     let mut attempt = 0;
     let out = loop {
         let out = stream
-            .post_guarded(bearer, identity, body, turn, timeout, live)
-            .await;
+            .post_guarded(bearer, identity, body, turn, left(), live)
+            .await
+            // What is said is the time the request had, not what was left.
+            .map_err(|e| match e {
+                UpstreamError::Timeout(_) => UpstreamError::Timeout(timeout),
+                UpstreamError::Busy(_) => UpstreamError::Busy(turn.min(timeout)),
+                other => other,
+            });
         // The server announced a tool list change in its answer.
         announced |= stream.take_list_changed();
         renewed |= stream.take_renewed();
@@ -4057,8 +4110,14 @@ async fn post_json_on_brokered_fd(
             error = %e,
             "mcp rebroker: hop-1 FD dead — supervisor TcpConnect retry"
         );
-        stream = next_connection(state, sess, &stream, timeout)
+        stream = tokio::time::timeout_at(deadline, next_connection(state, sess, &stream, left()))
             .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "no new connection within {} s",
+                    timeout.as_secs()
+                ))
+            })
             .map_err(|e| UpstreamError::Unavailable(format!("{e:#}")))?;
     };
     if renewed {
@@ -4072,8 +4131,10 @@ async fn post_json_on_brokered_fd(
     }
     // A server that announced a change, or restarted and may serve other
     // cards: a signal.
-    if announced || renewed {
+    if announced {
         raise_signal(state, sess, server_watch::Signal::ListChanged);
+    } else if renewed {
+        raise_signal(state, sess, server_watch::Signal::SessionRenewed);
     }
     out
 }

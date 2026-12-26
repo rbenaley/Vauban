@@ -54,6 +54,10 @@ pub mod vault_envelope;
 #[cfg(feature = "correlated-ipc")]
 pub mod correlated_ipc;
 
+/// Byte-bounded queue of the two ends of an MCP tunnel.
+#[cfg(feature = "correlated-ipc")]
+pub mod byte_queue;
+
 #[cfg(feature = "access-guard")]
 pub mod access_guard;
 

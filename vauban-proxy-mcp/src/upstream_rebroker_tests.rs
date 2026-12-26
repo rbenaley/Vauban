@@ -359,7 +359,69 @@ fn battle_racing_dropped_rebrokers_never_keep_the_slot() {
     rb.take_budget("sid", later).unwrap();
 }
 
-/// A connection left waiting by a re-broker that was given up is never
+/// The server's name resolved slowly: its connection came after the call gave
+/// up. The next call uses it, and asks the supervisor for no other.
+#[test]
+fn e2e_a_connection_that_came_late_serves_the_next_call() {
+    use std::os::fd::OwnedFd;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let late = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (_server, peer) = listener.accept().unwrap();
+    let (mut rb, mut rx) = rb();
+    rb.fd_wait = Duration::from_millis(50);
+    block_on(async move {
+        let gave_up = rb.open("v", "slow.example", 443, &[1u8; 8]).await;
+        assert_eq!(gave_up.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        rx.recv().await.expect("asked once");
+        let ttl = crate::fd_passing::PENDING_FD_TTL;
+        crate::fd_passing::stash_pending(&rb.pending, "v".into(), OwnedFd::from(late), ttl).await;
+        // Past the wait that follows a failure.
+        rb.budgets
+            .lock()
+            .unwrap()
+            .get_mut("v")
+            .unwrap()
+            .next_allowed = None;
+        let got = rb.open("v", "slow.example", 443, &[1u8; 8]).await.unwrap();
+        assert_eq!(got.local_addr().unwrap(), peer);
+        assert!(rx.try_recv().is_err(), "no other connection asked for");
+        assert!(rb.pending.lock().await.is_empty());
+    });
+}
+
+/// Attack: a late connection the server closed, or on which it already
+/// spoke (an answer to a question nobody asked), serves no call.
+#[test]
+fn attack_a_late_connection_closed_or_already_answered_is_not_used() {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for speaks in [false, true] {
+        let late = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let kept = if speaks {
+            server.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            Some(server)
+        } else {
+            drop(server);
+            None
+        };
+        // The bytes, or the end, have reached the late connection.
+        late.peek(&mut [0u8; 1]).unwrap();
+        let (mut rb, mut rx) = rb();
+        rb.fd_wait = Duration::from_millis(50);
+        block_on(async move {
+            let ttl = crate::fd_passing::PENDING_FD_TTL;
+            crate::fd_passing::stash_pending(&rb.pending, "v".into(), OwnedFd::from(late), ttl)
+                .await;
+            assert!(rb.open("v", "h.example", 443, &[1u8; 8]).await.is_err());
+            assert!(rx.try_recv().is_ok(), "a new connection is asked for");
+        });
+        drop(kept);
+    }
+}
+
+/// An old connection left waiting by a re-broker that was given up is never
 /// handed to the next one: the next re-broker gets the connection it
 /// asked for.
 #[test]
@@ -382,11 +444,11 @@ fn a_stale_brokered_fd_is_never_reused() {
     rb.fd_wait = Duration::from_secs(2);
     let inject = Arc::clone(&pending);
     block_on(async move {
-        // The connection of a re-broker given up earlier, still waiting.
-        pending
-            .lock()
-            .await
-            .insert("v".into(), OwnedFd::from(old).into());
+        // The connection of a re-broker given up earlier, still waiting:
+        // past its time by a second.
+        let ago = crate::fd_passing::LATE_FD_USABLE + Duration::from_secs(1);
+        let old = crate::fd_passing::PendingFd::from(OwnedFd::from(old)).arrived_ago(ago);
+        pending.lock().await.insert("v".into(), old);
         tokio::spawn(async move {
             let _ = rx.recv().await.expect("TcpConnectRequest");
             inject

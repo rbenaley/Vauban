@@ -83,6 +83,10 @@ pub struct Hop1 {
     pub lasts: Option<Duration>,
 }
 
+fn visit_id(answer: &Value) -> Option<uuid::Uuid> {
+    answer.get("session_id")?.as_str()?.parse().ok()
+}
+
 /// `expected_origin` is [`origin_key`] of `--url`. A hop-2 `url` on any
 /// other origin, or not on `https://`, is refused.
 pub fn parse_hop1(body: &str, expected_origin: &str) -> Result<Hop1, String> {
@@ -113,10 +117,7 @@ pub fn parse_hop1(body: &str, expected_origin: &str) -> Result<Hop1, String> {
         .get("tunnel_spki")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let session_id = v
-        .get("session_id")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse().ok());
+    let session_id = visit_id(&v);
     Ok(Hop1 {
         session_id,
         url,
@@ -158,6 +159,24 @@ pub async fn close_session(
     }
 }
 
+/// End a visit Vauban opened and this client does not use: it would hold one
+/// of the user's sessions until its time. Bounded; the refusal is told
+/// either way.
+pub async fn close_refused(
+    client: &reqwest::Client,
+    bastion: &str,
+    api_key: &SecretString,
+    id: Option<uuid::Uuid>,
+) {
+    let Some(id) = id else { return };
+    let close = close_session(client, bastion, api_key, id);
+    match tokio::time::timeout(crate::visit::CLOSE_WITHIN, close).await {
+        Ok(Ok(())) => tracing::info!("the visit refused by this client is ended"),
+        Ok(Err(error)) => tracing::warn!(error, "the refused visit stays open until its time"),
+        Err(_) => tracing::warn!("no answer in time, the refused visit may stay open"),
+    }
+}
+
 pub async fn open_session(
     client: &reqwest::Client,
     bastion: &str,
@@ -194,7 +213,14 @@ pub async fn open_session(
     if !status.is_success() {
         return Err(refusal(status.as_u16(), &text));
     }
-    let mut hop = parse_hop1(&text, &expected_origin)?;
+    let mut hop = match parse_hop1(&text, &expected_origin) {
+        Ok(hop) => hop,
+        Err(why) => {
+            let id = serde_json::from_str(&text).ok().as_ref().and_then(visit_id);
+            close_refused(client, bastion, api_key, id).await;
+            return Err(why.into());
+        }
+    };
     hop.lasts = lasts(&text, date.as_deref());
     Ok(hop)
 }

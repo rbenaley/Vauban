@@ -250,6 +250,43 @@ pub fn check_bounds(method: &str, body: &Value) -> Result<(), BoundRefusal> {
     Ok(())
 }
 
+/// Why the body of a request was not read.
+#[derive(Debug)]
+pub enum Unread {
+    /// Not JSON, not said to be JSON, or too long: the HTTP answer.
+    Rejected(Box<axum::response::Response>),
+    /// It would take more memory than a request may.
+    TooManyValues(BoundRefusal),
+}
+
+/// The JSON body of `request`. A body made of so many values that reading
+/// it would take [`MAX_PARSED_BYTES`](crate::upstream_http::MAX_PARSED_BYTES)
+/// is refused before it is parsed: 1 MiB of `{"":0},` takes about 100 MiB.
+pub async fn read_json(request: axum::extract::Request) -> Result<Value, Unread> {
+    use axum::Json;
+    use axum::extract::FromRequest;
+    use axum::response::IntoResponse;
+    let rejected = |r: axum::response::Response| Unread::Rejected(Box::new(r));
+    let (parts, body) = request.into_parts();
+    let whole = axum::extract::Request::from_parts(parts.clone(), body);
+    let bytes = axum::body::Bytes::from_request(whole, &())
+        .await
+        .map_err(|e| rejected(e.into_response()))?;
+    if crate::upstream_http::ParsedSize::of(&bytes) > crate::upstream_http::MAX_PARSED_BYTES {
+        return Err(Unread::TooManyValues(BoundRefusal {
+            reason: PARAM_TOO_LARGE,
+            key: "request".into(),
+            message: "Vauban refused this request: it is made of too many JSON values. Send less at once."
+                .into(),
+        }));
+    }
+    let read = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    match Json::<Value>::from_request(read, &()).await {
+        Ok(Json(body)) => Ok(body),
+        Err(e) => Err(rejected(e.into_response())),
+    }
+}
+
 /// The tool name a refused call is recorded under: as sent, or its first
 /// bytes when it is over [`MAX_TOOL_NAME_BYTES`].
 pub fn recorded_tool_name(name: &str) -> &str {
@@ -272,7 +309,7 @@ pub fn recorded_tool_name(name: &str) -> &str {
 pub fn recorded_fields(method: &str, upstream: &Value) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(id) = upstream.get("id") {
-        out.insert("rpc_id".into(), redacted_as("id", id));
+        out.insert("rpc_id".into(), recorded_id(id));
     }
     if let Some(t) = upstream.pointer("/params/_meta/progressToken") {
         out.insert("progress".into(), redacted_as("progressToken", t));
@@ -296,6 +333,11 @@ pub fn recorded_fields(method: &str, upstream: &Value) -> Map<String, Value> {
         );
     }
     out
+}
+
+/// The `id` of a request as every line about it records it.
+pub fn recorded_id(id: &Value) -> Value {
+    redacted_as("id", id)
 }
 
 /// `value` as the redaction reads it under its wire name `key`: the

@@ -49,7 +49,7 @@ async fn run() -> Result<(), String> {
         url: cli.url,
         origin: cli_origin,
         key,
-        asset: cli.asset,
+        asset: cli.asset.to_string(),
         justification: cli.justification,
         direct: cli.transport == "direct",
         hosts: known_hosts_path(),

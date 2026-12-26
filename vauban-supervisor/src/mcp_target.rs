@@ -15,6 +15,7 @@
 //! NAT64) is judged as the IPv4 address it reaches. The rule runs on each
 //! resolved address, right before the connect.
 
+use crate::mcp_connect::McpConnects;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 /// Guards of the TCP broker for `Service::ProxyMcp`.
@@ -26,6 +27,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 pub(crate) struct McpConnectGuards {
     pub(crate) web_https_port: u16,
     pub(crate) allow_loopback_targets: bool,
+    /// The connections being opened beside the loop.
+    pub(crate) connects: McpConnects,
 }
 
 impl McpConnectGuards {
@@ -33,6 +36,7 @@ impl McpConnectGuards {
         Self {
             web_https_port: https_port,
             allow_loopback_targets: cfg.allow_loopback_targets,
+            connects: McpConnects::default(),
         }
     }
 }
@@ -140,14 +144,21 @@ fn is_own_address(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
 
-    const PRODUCTION: McpConnectGuards = McpConnectGuards {
-        web_https_port: 443,
-        allow_loopback_targets: false,
-    };
-    const DEVELOPMENT: McpConnectGuards = McpConnectGuards {
-        web_https_port: 8443,
-        allow_loopback_targets: true,
-    };
+    fn production() -> McpConnectGuards {
+        McpConnectGuards {
+            web_https_port: 443,
+            allow_loopback_targets: false,
+            connects: McpConnects::default(),
+        }
+    }
+
+    fn development() -> McpConnectGuards {
+        McpConnectGuards {
+            web_https_port: 8443,
+            allow_loopback_targets: true,
+            connects: McpConnects::default(),
+        }
+    }
 
     fn refused(ip: IpAddr, guards: &McpConnectGuards) -> bool {
         target_refused(ip, 19002, guards, |_| false)
@@ -190,32 +201,32 @@ mod tests {
             .flat_map(|v4| disguises(*v4).into_iter().chain([IpAddr::V4(*v4)]))
             .chain(v6.iter().map(|ip| ip.parse().unwrap()));
         for ip in targets {
-            assert!(refused(ip, &PRODUCTION), "{ip}");
-            assert!(refused(ip, &DEVELOPMENT), "{ip} in development");
+            assert!(refused(ip, &production()), "{ip}");
+            assert!(refused(ip, &development()), "{ip} in development");
         }
     }
 
     #[test]
     fn attack_the_loopback_written_as_ipv6_is_refused() {
         for ip in disguises(Ipv4Addr::LOCALHOST) {
-            assert!(refused(ip, &PRODUCTION), "{ip}");
+            assert!(refused(ip, &production()), "{ip}");
             assert!(
-                target_refused(ip, DEVELOPMENT.web_https_port, &DEVELOPMENT, |_| false),
+                target_refused(ip, development().web_https_port, &development(), |_| false),
                 "{ip}: web's own port, development included"
             );
         }
-        assert!(refused("::1".parse().unwrap(), &PRODUCTION));
+        assert!(refused("::1".parse().unwrap(), &production()));
     }
 
     #[test]
     fn attack_another_address_of_the_bastion_is_refused() {
         let own = IpAddr::from(Ipv4Addr::new(192, 0, 2, 7));
         let held = |ip: IpAddr| ip == own;
-        assert!(target_refused(own, 5432, &PRODUCTION, held));
-        assert!(target_refused(own, 8443, &DEVELOPMENT, held));
-        assert!(!target_refused(own, 19002, &DEVELOPMENT, held));
+        assert!(target_refused(own, 5432, &production(), held));
+        assert!(target_refused(own, 8443, &development(), held));
+        assert!(!target_refused(own, 19002, &development(), held));
         for ip in disguises(Ipv4Addr::new(192, 0, 2, 7)) {
-            assert!(target_refused(ip, 5432, &PRODUCTION, held), "{ip}");
+            assert!(target_refused(ip, 5432, &production(), held), "{ip}");
         }
     }
 
@@ -231,8 +242,8 @@ mod tests {
         let all_hosts = IpAddr::from(Ipv4Addr::new(224, 0, 0, 1));
         let named = ["0.0.0.0", "::", "ff02::1", "255.255.255.255"].map(|ip| ip.parse().unwrap());
         for ip in named.into_iter().chain([all_hosts]) {
-            assert!(refused(ip, &PRODUCTION), "{ip}");
-            assert!(refused(ip, &DEVELOPMENT), "{ip} in development");
+            assert!(refused(ip, &production()), "{ip}");
+            assert!(refused(ip, &development()), "{ip} in development");
         }
     }
 
@@ -247,11 +258,11 @@ mod tests {
             "fd12:3456:789a::20",
             "64:ff9b::a01:203",
         ] {
-            assert!(!refused(ip.parse().unwrap(), &PRODUCTION), "{ip}");
+            assert!(!refused(ip.parse().unwrap(), &production()), "{ip}");
         }
         let lo = Ipv4Addr::LOCALHOST.into();
-        assert!(!refused(lo, &DEVELOPMENT));
-        assert!(refused(lo, &PRODUCTION));
+        assert!(!refused(lo, &development()));
+        assert!(refused(lo, &production()));
     }
 
     proptest::proptest! {
@@ -259,11 +270,11 @@ mod tests {
         #[test]
         fn prop_a_disguise_never_opens_a_refused_address(raw in proptest::prelude::any::<u32>()) {
             let v4 = Ipv4Addr::from(raw);
-            let plain = refused(v4.into(), &PRODUCTION);
+            let plain = refused(v4.into(), &production());
             for ip in disguises(v4) {
                 // `::` and `::1` are addresses of their own.
                 let own = ip.is_loopback() || ip.is_unspecified();
-                proptest::prop_assert!(own || refused(ip, &PRODUCTION) == plain, "{}", ip);
+                proptest::prop_assert!(own || refused(ip, &production()) == plain, "{}", ip);
             }
         }
     }

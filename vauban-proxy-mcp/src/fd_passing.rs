@@ -30,6 +30,7 @@ pub type PendingConnections = Arc<Mutex<HashMap<String, PendingFd>>>;
 pub struct PendingFd {
     fd: OwnedFd,
     generation: u64,
+    arrived: tokio::time::Instant,
 }
 
 impl From<OwnedFd> for PendingFd {
@@ -38,6 +39,7 @@ impl From<OwnedFd> for PendingFd {
         Self {
             fd,
             generation: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            arrived: tokio::time::Instant::now(),
         }
     }
 }
@@ -47,6 +49,11 @@ impl PendingFd {
     pub fn as_raw_fd(&self) -> RawFd {
         use std::os::fd::AsRawFd;
         self.fd.as_raw_fd()
+    }
+
+    pub fn arrived_ago(mut self, ago: Duration) -> Self {
+        self.arrived -= ago;
+        self
     }
 }
 
@@ -115,6 +122,28 @@ pub async fn claim_pending(pending: &PendingConnections, session_id: &str) -> Op
         debug!(session_id = %session_id, "claimed brokered upstream FD");
     }
     fd
+}
+
+/// How long a connection that came after its call gave up may serve the next
+/// one: a server's name that resolves slowly would otherwise never be reached.
+pub const LATE_FD_USABLE: Duration = Duration::from_secs(30);
+
+/// Take the connection a re-broker given up left for this visit, when it can
+/// serve: it came a moment ago, the server has not closed it, and said
+/// nothing on it (an answer nobody asked for would be read as the next
+/// one's). Any other is closed.
+pub async fn claim_late(pending: &PendingConnections, session_id: &str) -> Option<OwnedFd> {
+    let late = pending.lock().await.remove(session_id)?;
+    let recent = late.arrived.elapsed() <= LATE_FD_USABLE;
+    let stream = std::net::TcpStream::from(late.fd);
+    let idle = stream.set_nonblocking(true).is_ok()
+        && matches!(stream.peek(&mut [0u8; 1]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+    if recent && idle {
+        debug!(session_id = %session_id, "a connection that came late serves this call");
+        return Some(stream.into());
+    }
+    warn!(session_id = %session_id, recent, idle, "stale brokered FD closed");
+    None
 }
 
 /// Poll until the supervisor-stashed FD appears (TcpConnectResponse may
