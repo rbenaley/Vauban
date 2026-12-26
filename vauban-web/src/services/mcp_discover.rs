@@ -11,11 +11,11 @@ use crate::models::asset::{Asset, AssetType};
 use crate::services::mcp_session::{credential_ciphertext_from_password, mcp_upstream_tls_pin};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub use shared::mcp_tool_fingerprint::{INSTRUCTIONS_KEY, schema_fingerprint};
 use shared::mcp_tool_fingerprint::{
-    MAX_CARD_BYTES, RESERVED_PREFIX, SERVER_CARD_KEY, ToolDefinition, card_fingerprint,
-    instructions_fingerprint, tool_extras,
+    ABSENT_LIVE_FP, DUPLICATE_LIVE_FP, MAX_CARD_BYTES, RESERVED_PREFIX, SAME_NAME_KEY,
+    SERVER_CARD_KEY, ToolDefinition, card_fingerprint, instructions_fingerprint, tool_extras,
 };
+pub use shared::mcp_tool_fingerprint::{INSTRUCTIONS_KEY, schema_fingerprint};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -410,18 +410,9 @@ pub fn tools_from_list_result(listed: &Value) -> AppResult<Vec<DiscoveredTool>> 
             .to_string();
         let input_schema = t.get("inputSchema").cloned().filter(|v| !v.is_null());
         let extras = tool_extras(t);
-        let card_bytes = serde_json::to_vec(&json!({
-            "name": name, "description": description,
-            "inputSchema": input_schema, "extras": extras,
-        }))
-        .map_or(usize::MAX, |v| v.len());
         let unapprovable = unapprovable.or_else(|| {
-            (card_bytes > MAX_CARD_BYTES).then(|| {
-                format!(
-                    "Its definition is larger than {} KiB.",
-                    MAX_CARD_BYTES / 1024
-                )
-            })
+            card_too_large(name, &description, input_schema.as_ref(), extras.as_ref())
+                .then(too_large_sentence)
         });
         let destructive = suggest_destructive(name);
         out.push(
@@ -448,19 +439,47 @@ pub fn tools_from_list_result(listed: &Value) -> AppResult<Vec<DiscoveredTool>> 
             && same.len() > 1
             && t.unapprovable.is_none()
         {
-            t.unapprovable = Some(format!(
-                "Its name differs only by case from {}.",
-                same.iter()
-                    .filter(|n| **n != t.name)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+            t.unapprovable = Some(same_name_sentence(&t.name, same));
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.dedup_by(|a, b| a.name == b.name);
     Ok(out)
+}
+
+/// Whether a tool's definition is over what an approval covers.
+fn card_too_large(
+    name: &str,
+    description: &str,
+    schema: Option<&Value>,
+    extras: Option<&Value>,
+) -> bool {
+    serde_json::to_vec(&json!({
+        "name": name, "description": description,
+        "inputSchema": schema, "extras": extras,
+    }))
+    .map_or(usize::MAX, |v| v.len())
+        > MAX_CARD_BYTES
+}
+
+fn too_large_sentence() -> String {
+    format!(
+        "Its definition is larger than {} KiB.",
+        MAX_CARD_BYTES / 1024
+    )
+}
+
+/// Why `name` cannot be approved while the server also lists `same`.
+fn same_name_sentence(name: &str, same: &[String]) -> String {
+    let others: Vec<&str> = same
+        .iter()
+        .map(String::as_str)
+        .filter(|n| *n != name)
+        .collect();
+    if others.is_empty() {
+        return "The server lists its name more than once.".to_string();
+    }
+    format!("Its name differs only by case from {}.", others.join(", "))
 }
 
 /// Upstream instructions carried by proxy-mcp under [`INSTRUCTIONS_KEY`].
@@ -472,11 +491,37 @@ pub fn instructions_from_list_result(listed: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Discover tools via proxy-mcp on a brokered FD (Phase 2.1).
+/// A discovery is given up after this, whatever holds it (vauban-access,
+/// the supervisor, the proxy, the server): the administrator reads why
+/// before the page's own limit cuts the request.
+pub const DISCOVER_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(shared::mcp_policy::DISCOVER_LIMIT_SECS);
+
+/// Discover tools via proxy-mcp on a brokered FD (Phase 2.1), in
+/// [`DISCOVER_LIMIT`]. `admin_name` is told to the server, signed, when the
+/// asset forwards identity.
 pub async fn discover_tools_from_upstream(
     state: &AppState,
     asset: &Asset,
     admin_user_uuid: &str,
+    admin_name: &str,
+) -> AppResult<DiscoveredCatalog> {
+    let work = discover_now(state, asset, admin_user_uuid, admin_name);
+    tokio::time::timeout(DISCOVER_LIMIT, work)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::Unavailable {
+                sentence: shared::mcp_policy::DISCOVER_TOO_SLOW,
+                cause: format!("MCP discovery over {} s", DISCOVER_LIMIT.as_secs()),
+            })
+        })
+}
+
+async fn discover_now(
+    state: &AppState,
+    asset: &Asset,
+    admin_user_uuid: &str,
+    admin_name: &str,
 ) -> AppResult<DiscoveredCatalog> {
     if asset.asset_type != AssetType::Mcp {
         return Err(AppError::Validation(
@@ -494,6 +539,11 @@ pub async fn discover_tools_from_upstream(
             "MCP discover requires supervisor TcpConnect (brokered FD)"
         ))
     })?;
+
+    // Read before anything is asked: an asset that forwards identity and
+    // has no usable key is refused, never asked anonymously.
+    let identity_key =
+        crate::services::mcp_identity_key::identity_key_blob(&asset.connection_config)?;
 
     let discover_id = Uuid::new_v4();
     let session_id = format!("mcp-discover-{discover_id}");
@@ -557,6 +607,7 @@ pub async fn discover_tools_from_upstream(
             credential_blob,
             session_token,
             upstream_tls_spki_pin,
+            identity: (!identity_key.is_empty()).then(|| (admin_name.to_string(), identity_key)),
         })
         .await?;
 
@@ -758,7 +809,6 @@ pub fn instructions_from_config(connection_config: &Value) -> Option<UpstreamIns
         .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
-#[cfg(test)]
 pub fn approved_instructions_fingerprint(connection_config: &Value) -> Option<String> {
     instructions_from_config(connection_config)
         .filter(|e| e.status == ToolCatalogStatus::Approved)
@@ -837,14 +887,19 @@ pub fn apply_discovered_instructions_at(
 }
 
 /// Live drift reported by proxy-mcp for the upstream instructions.
-/// `None` when the catalogue already reflects `text` (no new notice).
+/// `None` when the catalogue already reflects `text` (no new notice), or
+/// when `text` differs from another approval than the current one
+/// (`approved_fp`: what the visit held, empty when nothing was approved).
 pub fn apply_live_instructions_drift(
     mut config: Value,
     text: &str,
+    approved_fp: &str,
     live_fp: &str,
     now: &str,
 ) -> Option<Value> {
-    if instructions_fingerprint(text) != live_fp {
+    if instructions_fingerprint(text) != live_fp
+        || approved_instructions_fingerprint(&config).is_some_and(|now| now != approved_fp)
+    {
         return None;
     }
     let next = next_instructions(instructions_from_config(&config), text, now)?;
@@ -852,13 +907,22 @@ pub fn apply_live_instructions_drift(
     Some(config)
 }
 
-/// Live drift reported by proxy-mcp for an approved tool. The live
-/// definition replaces the stored one when it matches `live_fp`, so
-/// Approve pins what the upstream serves now. `None` when the tool is
-/// unknown or no longer approved (already handled).
+/// Live drift reported by proxy-mcp for an approved tool: the rules of a
+/// discovery ([`apply_discovered_catalog_at`]), for one tool. A tool the
+/// server no longer lists becomes a tombstone; one whose definition is over
+/// the limit, or whose name the server gives to several tools, is shown and
+/// can never be approved; any other change waits for an approval of the
+/// live definition, which replaces the stored one when it matches `live_fp`.
+///
+/// `None` when nothing changes: the tool is unknown or no longer approved
+/// (already handled), or the report is about another approval than the
+/// current one (`approved_fp`): a visit opened before a newer approval says
+/// nothing of the card that approval covers, and a visit opened since
+/// compares it again.
 pub fn apply_live_tool_drift(
     config: Value,
     tool_name: &str,
+    approved_fp: &str,
     live_fp: &str,
     live_definition_json: &str,
     now: &str,
@@ -866,27 +930,69 @@ pub fn apply_live_tool_drift(
     let mut catalog = catalog_from_config(&config);
     let idx = catalog.iter().position(|t| t.name == tool_name)?;
     let prev = catalog[idx].clone();
-    if !prev.is_approved() || prev.approved_card_fingerprint() == live_fp {
+    // A discovery may have noted that a tool has no extras since the visit
+    // opened: the approval is the same one.
+    let pins = [prev.approved_card_fingerprint(), prev.fingerprint()];
+    if !prev.is_approved()
+        || !pins.iter().any(|p| p == approved_fp)
+        || pins.iter().any(|p| p == live_fp)
+    {
         return None;
     }
-    // The live card replaces the stored one only when it is the one the
-    // proxy fingerprinted (definition, plus extras when they are pinned).
-    let live = serde_json::from_str::<Value>(live_definition_json)
-        .ok()
-        .and_then(|v| ToolDefinition::from_tool(&v).map(|d| (d, tool_extras(&v))))
-        .filter(|(d, extras)| {
-            let pinned = prev
-                .approved_extras
-                .as_ref()
-                .map(|_| extras.clone().unwrap_or_else(|| json!({})));
-            d.name == tool_name && card_fingerprint(&d.fingerprint(), pinned.as_ref()) == live_fp
-        });
+    if live_fp == ABSENT_LIVE_FP {
+        let gone = &mut catalog[idx];
+        gone.status = Some(ToolCatalogStatus::Tombstone);
+        gone.clear_pending_reason();
+        return Some(store_catalog(config, catalog));
+    }
+    let sent = serde_json::from_str::<Value>(live_definition_json).unwrap_or_default();
+    let live = ToolDefinition::from_tool(&sent)
+        .map(|d| (d, tool_extras(&sent)))
+        .filter(|(d, _)| d.name == tool_name);
     let mut next = prev.clone();
-    if let Some((d, extras)) = live {
-        next.schema_fingerprint = Some(d.fingerprint());
-        next.description = d.description;
-        next.input_schema = d.input_schema;
-        next.extras = extras;
+    if live_fp == DUPLICATE_LIVE_FP {
+        let others: Vec<String> = sent
+            .get(SAME_NAME_KEY)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .take(5)
+                    .map(|n| n.chars().take(MAX_TOOL_NAME_CHARS).collect())
+                    .collect()
+            })
+            .unwrap_or_default();
+        next.unapprovable = Some(same_name_sentence(tool_name, &others));
+    } else {
+        // The live card replaces the stored one only when it is the one the
+        // proxy fingerprinted (definition, plus extras when they are pinned).
+        let live = live.filter(|(d, extras)| {
+            let pinned = extras.clone().unwrap_or_else(|| json!({}));
+            let def = d.fingerprint();
+            [
+                card_fingerprint(&def, None),
+                card_fingerprint(&def, Some(&pinned)),
+            ]
+            .iter()
+            .any(|fp| fp == live_fp)
+        });
+        if let Some((d, extras)) = live {
+            if card_too_large(
+                &d.name,
+                &d.description,
+                d.input_schema.as_ref(),
+                extras.as_ref(),
+            ) {
+                next.unapprovable = Some(too_large_sentence());
+            }
+            next.schema_fingerprint = Some(d.fingerprint());
+            next.description = d.description;
+            next.input_schema = d.input_schema;
+            next.extras = extras;
+        } else if sent.as_object().is_some_and(serde_json::Map::is_empty) {
+            // The proxy sends an empty definition for one over 64 KiB.
+            next.unapprovable = Some(too_large_sentence());
+        }
     }
     next.mark_definition_changed(&prev, now);
     catalog[idx] = next;
@@ -1741,7 +1847,8 @@ mod tests {
             &ToolDefinition::from_tool(&live).unwrap().fingerprint(),
             Some(&json!({"title": "Gone"})),
         );
-        let next = apply_live_tool_drift(cfg, "t", &fp, &live.to_string(), T1).unwrap();
+        let old = catalog_from_config(&cfg)[0].approved_card_fingerprint();
+        let next = apply_live_tool_drift(cfg, "t", &old, &fp, &live.to_string(), T1).unwrap();
         let t = &catalog_from_config(&next)[0];
         assert_eq!(t.extras, Some(json!({"title": "Gone"})));
         assert_eq!(t.changed_fields, vec![CHANGED_EXTRAS]);
@@ -2008,28 +2115,104 @@ mod tests {
             &ToolDefinition::from_tool(&live).unwrap().fingerprint(),
             Some(&json!({})),
         );
-        assert!(apply_live_tool_drift(cfg.clone(), "nope", &fp, &live.to_string(), T1).is_none());
-        let approved_fp = catalog_from_config(&cfg)[0].approved_card_fingerprint();
-        assert!(
-            apply_live_tool_drift(cfg.clone(), "t", &approved_fp, &live.to_string(), T1).is_none()
-        );
+        let old = catalog_from_config(&cfg)[0].approved_card_fingerprint();
+        let on = |cfg: &Value, name: &str, old: &str, live_fp: &str, live: &str| {
+            apply_live_tool_drift(cfg.clone(), name, old, live_fp, live, T1)
+        };
+        assert!(on(&cfg, "nope", &old, &fp, &live.to_string()).is_none());
+        assert!(on(&cfg, "t", &old, &old, &live.to_string()).is_none());
+        // The visit held another approval: its report says nothing of this
+        // one, whether the tool changed, went or was doubled.
+        for stale in ["", "older"] {
+            assert!(on(&cfg, "t", stale, &fp, &live.to_string()).is_none());
+            assert!(on(&cfg, "t", stale, ABSENT_LIVE_FP, "{}").is_none());
+            assert!(on(&cfg, "t", stale, DUPLICATE_LIVE_FP, "{}").is_none());
+        }
 
         // Unverifiable live definition ("{}" from the proxy cap): pending,
         // stored definition kept.
-        let next = apply_live_tool_drift(cfg.clone(), "t", &fp, "{}", T1).unwrap();
+        let next = on(&cfg, "t", &old, &fp, "{}").unwrap();
         let t = &catalog_from_config(&next)[0];
         assert_eq!(t.status, Some(ToolCatalogStatus::Pending));
         assert_eq!(t.description, "v1");
         assert!(t.changed_fields.is_empty());
+        assert!(t.unapprovable.as_deref().unwrap().contains("larger than"));
+        assert!(!approvable(t));
 
-        let next = apply_live_tool_drift(cfg, "t", &fp, &live.to_string(), T1).unwrap();
+        let next = on(&cfg, "t", &old, &fp, &live.to_string()).unwrap();
         let t = &catalog_from_config(&next)[0];
         assert_eq!(t.description, "v2");
         assert_eq!(
             t.schema_fingerprint,
             Some(ToolDefinition::from_tool(&live).unwrap().fingerprint())
         );
-        assert!(apply_live_tool_drift(next, "t", &fp, &live.to_string(), T1).is_none());
+        assert!(on(&next, "t", &old, &fp, &live.to_string()).is_none());
+    }
+
+    /// The live report of a tool and a discovery of the same server leave
+    /// the tool in the same state: gone, over the limit, doubled, changed.
+    #[test]
+    fn a_live_report_follows_the_rules_of_a_discovery() {
+        let cfg = approve_all_catalog(apply_discovered_catalog_at(
+            json!({}),
+            &[tool("t", "v1", json!({}))],
+            T0,
+        ));
+        let old = catalog_from_config(&cfg)[0].approved_card_fingerprint();
+        let card = |d: String| json!({"name": "t", "description": d, "inputSchema": {}});
+        let fp = |v: &Value| {
+            card_fingerprint(
+                &ToolDefinition::from_tool(v).unwrap().fingerprint(),
+                Some(&json!({})),
+            )
+        };
+        let (changed, huge) = (card("v2".into()), card("d".repeat(MAX_CARD_BYTES + 1)));
+        let same = card("v1".into());
+        let twin = json!({"name": "T", "description": "other", "inputSchema": {}});
+        let mut doubled = same.clone();
+        doubled[SAME_NAME_KEY] = json!(["T"]);
+        for (what, served, live_fp, sent) in [
+            ("gone", vec![], ABSENT_LIVE_FP.to_string(), json!({})),
+            ("huge", vec![huge.clone()], fp(&huge), huge.clone()),
+            (
+                "doubled",
+                vec![same, twin],
+                DUPLICATE_LIVE_FP.to_string(),
+                doubled,
+            ),
+            ("changed", vec![changed.clone()], fp(&changed), changed),
+        ] {
+            let listed = json!({"result": {"tools": served}});
+            let found = tools_from_list_result(&listed).unwrap();
+            let of = |cfg: &Value| {
+                catalog_from_config(cfg)
+                    .into_iter()
+                    .find(|t| t.name == "t")
+                    .unwrap()
+            };
+            let seen = of(&apply_discovered_catalog_at(cfg.clone(), &found, T1));
+            let live =
+                apply_live_tool_drift(cfg.clone(), "t", &old, &live_fp, &sent.to_string(), T1)
+                    .unwrap();
+            assert_eq!(live["allowed_tools"], json!([]), "{what}");
+            let live = of(&live);
+            assert_eq!(live.status, seen.status, "{what}");
+            assert_eq!(live.unapprovable, seen.unapprovable, "{what}");
+            assert_eq!(approvable(&live), approvable(&seen), "{what}");
+            assert_eq!(approvable(&live), what == "changed", "{what}");
+        }
+    }
+
+    /// The server lists the very same name twice: said as such.
+    #[test]
+    fn a_name_listed_twice_says_so() {
+        let listed = json!({"result": {"tools": [{"name": "t"}, {"name": "t"}]}});
+        let found = tools_from_list_result(&listed).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].unapprovable.as_deref(),
+            Some("The server lists its name more than once.")
+        );
     }
 
     #[test]
@@ -2099,15 +2282,17 @@ mod tests {
         assert_eq!(e.status, ToolCatalogStatus::Approved);
         assert!(e.approved_text.is_none() && e.pending_reason.is_none());
 
-        // Live drift: wrong fingerprint ignored, same text no-op, change applied.
-        assert!(apply_live_instructions_drift(cfg.clone(), "v3", "bad", T1).is_none());
-        assert!(
-            apply_live_instructions_drift(cfg.clone(), "v2", &instructions_fingerprint("v2"), T1)
-                .is_none()
+        // Live drift: wrong fingerprint ignored, same text no-op, another
+        // approval than the current one ignored, change applied.
+        let (v2, v3) = (
+            instructions_fingerprint("v2"),
+            instructions_fingerprint("v3"),
         );
-        let next =
-            apply_live_instructions_drift(cfg.clone(), "v3", &instructions_fingerprint("v3"), T1)
-                .unwrap();
+        assert!(apply_live_instructions_drift(cfg.clone(), "v3", &fp, &v3, T1).is_none());
+        assert!(apply_live_instructions_drift(cfg.clone(), "v3", "", &v3, T1).is_none());
+        assert!(apply_live_instructions_drift(cfg.clone(), "v3", &v2, "bad", T1).is_none());
+        assert!(apply_live_instructions_drift(cfg.clone(), "v2", &v2, &v2, T1).is_none());
+        let next = apply_live_instructions_drift(cfg.clone(), "v3", &v2, &v3, T1).unwrap();
         assert_eq!(
             instructions_from_config(&next).unwrap().status,
             ToolCatalogStatus::Pending

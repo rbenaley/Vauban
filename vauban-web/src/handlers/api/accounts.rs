@@ -300,6 +300,13 @@ pub async fn update_user(
     // the pool is not pinned with two checkouts at once.
     drop(conn);
 
+    let closer = if old_is_active && new_is_active == Some(false) {
+        crate::services::session_termination::decided_by(&state, &auth_user.uuid).await
+    } else {
+        None
+    };
+    crate::services::access_decision::stamp_account_closer(&state, target_user_id, closer).await;
+
     let pool_ref = &state.db_pool;
     // Locals named to avoid clashing with the `users::dsl::*` glob
     // imported at the top of this file (which brings the column tokens
@@ -406,7 +413,7 @@ pub async fn update_user(
                 target_user_id,
                 &user_uuid_str,
                 "account_deactivated",
-                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+                closer,
             )
             .await;
         } else if !old_is_active && new_active {

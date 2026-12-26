@@ -35,6 +35,10 @@ fn is_virtual_asset_group_uuid(uuid_str: &str) -> bool {
     }
 }
 
+/// Said when a forgotten tool name could not be erased from the rules of the
+/// group an MCP server was about to join.
+pub const JOIN_PRUNE_FAILED_MESSAGE: &str = "The access rules of this group could not be checked, so the MCP server was not added. Please try again.";
+
 /// Asset group list page.
 pub async fn asset_group_list(
     State(state): State<AppState>,
@@ -642,14 +646,14 @@ pub async fn asset_group_add_asset(
 
     let allow_multiple = state.config.assets.allow_multiple_groups_per_asset;
 
-    let asset_ids: Vec<i32> = match a::assets
+    let chosen: Vec<(i32, crate::models::asset::AssetType)> = match a::assets
         .filter(a::uuid.eq_any(&asset_uuids))
         .filter(a::is_deleted.eq(false))
-        .select(a::id)
+        .select((a::id, a::asset_type))
         .load(&mut conn)
         .await
     {
-        Ok(ids) => ids,
+        Ok(rows) => rows,
         Err(_) => {
             return flash_redirect(
                 flash.error("Database error. Please try again."),
@@ -658,10 +662,35 @@ pub async fn asset_group_add_asset(
         }
     };
 
+    // An MCP server brings its approved tools into the group: the rules are
+    // cleaned of forgotten names first, with no connection held meanwhile.
+    if chosen
+        .iter()
+        .any(|(_, kind)| *kind == crate::models::asset::AssetType::Mcp)
+    {
+        drop(conn);
+        if let Err(e) = crate::services::mcp_rule_prune::prune_before_join(&state, group_id).await {
+            tracing::error!(asset_group_id = group_id, error = %e, "MCP server not added: the group's rules could not be cleaned");
+            return flash_redirect(
+                flash.error(JOIN_PRUNE_FAILED_MESSAGE),
+                &format!("/assets/manage/groups/{}/add-asset", uuid_str),
+            );
+        }
+        conn = match state.db_pool.get().await {
+            Ok(conn) => conn,
+            Err(_) => {
+                return flash_redirect(
+                    flash.error("Database connection error. Please try again."),
+                    &format!("/assets/manage/groups/{}/add-asset", uuid_str),
+                );
+            }
+        };
+    }
+
     let now = chrono::Utc::now();
     let mut added: usize = 0;
 
-    for aid in asset_ids {
+    for (aid, _) in chosen {
         if !allow_multiple {
             let has_any = match aag::asset_asset_groups
                 .filter(aag::asset_id.eq(aid))
@@ -727,6 +756,9 @@ pub async fn asset_group_add_asset(
             }
         }
     }
+
+    // Given back before the visits are looked at again.
+    drop(conn);
 
     if added > 0 {
         crate::services::emit_audit(
@@ -929,6 +961,7 @@ pub async fn asset_group_remove_asset(
                 .set(a::updated_at.eq(chrono::Utc::now()))
                 .execute(&mut conn)
                 .await;
+            drop(conn);
             crate::services::emit_audit(
                 &state,
                 crate::ipc::AuditEvent::new(
@@ -1468,7 +1501,10 @@ pub async fn delete_asset_group_web(
 
     let client = &state.access_client;
     let result = {
-        // IPC path: get group to know id, clear local assets, then delete via IPC
+        // One statement in vauban-access: the memberships and the rules of the
+        // group go with it, or everything stays. Emptying the group first
+        // would leave, after a refused delete, a group without its servers
+        // and rules without their tools.
         let group_info = match client.get_asset_group(&uuid_str).await {
             Ok(info) => info,
             Err(_) => {
@@ -1479,36 +1515,14 @@ pub async fn delete_asset_group_web(
                 );
             }
         };
-        let mut conn = match state.db_pool.get().await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("Database connection error: {}", e);
-                return htmx_or_flash_redirect(
-                    &headers,
-                    flash.error("Database connection error"),
-                    &format!("/assets/manage/groups/{}", uuid_str),
-                );
-            }
-        };
-        use crate::schema::asset_asset_groups::dsl as aag;
-        let _ =
-            diesel::delete(aag::asset_asset_groups.filter(aag::asset_group_id.eq(group_info.id)))
-                .execute(&mut conn)
-                .await;
-        crate::services::mcp_rule_prune::prune_after_change(
-            &state,
-            vec![group_info.id],
-            "asset_group_deleted",
-        )
-        .await;
         client
             .delete_asset_group(&uuid_str)
             .await
             .map(|_| group_info.name)
     };
 
-    // The membership rows are gone even if the group delete itself failed:
-    // live visits granted through this group must be re-evaluated now.
+    // Also after an error: an answer that came too late may follow a delete
+    // that was done, and the visits granted through this group end now.
     crate::services::mcp_recheck::notify_policy_changed(
         &state,
         crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,

@@ -2157,6 +2157,9 @@ pub fn build_test_router(state: AppState) -> Router {
 
     web_routes
         .merge(api_routes)
+        .layer(axum::middleware::from_fn(
+            middleware::run_to_end::run_to_end,
+        ))
         // Fallback handler for unmatched routes
         .fallback(handlers::web::fallback_handler)
         // Audit middleware (injects RequestId extension required by

@@ -94,7 +94,11 @@
             Modes are this access rule only. Discover / Approve on an asset does not change them.
             Off = not named here. All Off = this rule grants no tool.
         </p>
-        {% if sections.is_empty() %}
+        {% if tools_unreadable %}
+        <p class="mt-3 text-sm text-red-700 dark:text-red-300" role="alert" data-testid="mcp-tools-unreadable">
+            The tools could not be read. Reload the page.
+        </p>
+        {% else if sections.is_empty() %}
         <p class="mt-3 text-sm text-amber-700 dark:text-amber-300">
             No approved tools in this asset group, and this rule has no saved tool modes.
         </p>

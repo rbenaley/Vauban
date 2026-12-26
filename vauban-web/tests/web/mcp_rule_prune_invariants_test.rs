@@ -4,7 +4,7 @@
 //! asset group, and erases names that leave the approved catalogue when
 //! web asks it to (`AccessRequest::PruneMcpRuleTools`). Web must ask after
 //! every write that can shrink an asset group's approved set: deleting an
-//! asset, editing it, taking it out of a group, deleting a group, Discover,
+//! asset, editing it, taking it out of a group, Discover,
 //! Approve, Disapprove and drift quarantine. A forgotten call once let the modes of a
 //! deleted asset come back on a new asset with the same tool names.
 
@@ -29,11 +29,6 @@ const SHRINKING_WRITES: &[(&str, &str, &str)] = &[
         "handlers/web/asset_groups.rs",
         "asset_group_remove_asset",
         "taking an asset out of a group",
-    ),
-    (
-        "handlers/web/asset_groups.rs",
-        "delete_asset_group_web",
-        "deleting an asset group",
     ),
     (
         "handlers/web/mcp_discover.rs",
@@ -250,7 +245,7 @@ fn approve_prunes_before_it_writes_and_stops_on_failure() {
         .find("mcp_rule_prune::prune_before_asset_change(")
         .expect("Approve prunes first");
     let write = body
-        .find("update_connection_config_with(")
+        .find("store_catalogue(")
         .expect("Approve writes the catalogue");
     assert!(
         before < write,
@@ -261,4 +256,30 @@ fn approve_prunes_before_it_writes_and_stops_on_failure() {
         refusal.contains("return flash_redirect(flash.error(APPROVAL_PRUNE_FAILED_MESSAGE)"),
         "a failed prune saves nothing"
     );
+}
+
+/// Deleting a group is one statement in vauban-access, which takes its rules
+/// and memberships with it. Web empties nothing first: a delete that is
+/// refused would leave rules without their tools.
+#[test]
+fn deleting_a_group_touches_no_rule_nor_membership_before_the_group() {
+    let src = read("handlers/web/asset_groups.rs");
+    let body = fn_body(prod(&src), "delete_asset_group_web").expect("delete handler");
+    assert!(body.contains(".delete_asset_group("));
+    assert!(!body.contains("mcp_rule_prune::") && !body.contains("diesel::delete("));
+}
+
+/// A server that joins a group brings its approved tools: the rules of the
+/// group are cleaned first, and the server stays out when they cannot be.
+#[test]
+fn joining_a_group_prunes_before_it_writes_and_stops_on_failure() {
+    let src = read("handlers/web/asset_groups.rs");
+    let body = fn_body(prod(&src), "asset_group_add_asset").expect("add handler");
+    let before = body
+        .find("mcp_rule_prune::prune_before_join(")
+        .expect("the join prunes first");
+    let write = body.find("diesel::insert_into(").expect("the join writes");
+    assert!(before < write);
+    assert!(body[before..write].contains("return flash_redirect("));
+    assert!(body[before..write].contains("JOIN_PRUNE_FAILED_MESSAGE"));
 }

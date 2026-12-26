@@ -20,6 +20,88 @@ use diesel_async::RunQueryDsl;
 
 const VIRTUAL_ALL_ASSETS_UUID: &str = "00000000-0000-0000-0000-000000000a11";
 
+/// The asset an action names, on a connection given back at once: none of
+/// these actions holds one while it asks the server, the audit,
+/// vauban-access or the proxy.
+/// No connection is kept. `Err` is the sentence for the page; the cause is
+/// logged.
+async fn asset_of_action(
+    state: &AppState,
+    uuid: ::uuid::Uuid,
+) -> Result<Option<Asset>, &'static str> {
+    let mut conn = state.db_pool.get().await.map_err(|e| {
+        tracing::error!(error = %e, "MCP catalogue action: no database connection");
+        "Database connection error"
+    })?;
+    assets::table
+        .filter(assets::uuid.eq(uuid))
+        .filter(assets::is_deleted.eq(false))
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(|e| {
+            tracing::error!(error = %e, "MCP catalogue action: asset unreadable");
+            "Database error"
+        })
+}
+
+/// Waits between two tries of a catalogue write: the action is audited, so
+/// a database away for a moment does not undo it.
+const STORE_WAITS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(200),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(3),
+];
+
+/// Write an audited catalogue change into the document as it is now, and
+/// only while the asset still names the server `asset` had (its host, port
+/// and certificate pin): what an administrator saw of one server is never
+/// stored on another.
+async fn store_catalogue(
+    state: &AppState,
+    asset: &Asset,
+    next: impl Fn(&serde_json::Value) -> Option<serde_json::Value>,
+) -> Result<Stored, String> {
+    use crate::models::asset::{ConfigUpdate, update_connection_config_on};
+    use crate::services::mcp_session::mcp_upstream_tls_pin;
+    let pin = mcp_upstream_tls_pin(&asset.connection_config).ok();
+    let moved = std::sync::atomic::AtomicBool::new(false);
+    let guarded = |current: &serde_json::Value, host: &str, port: i32| {
+        if host != asset.hostname || port != asset.port || mcp_upstream_tls_pin(current).ok() != pin
+        {
+            moved.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        next(current)
+    };
+    let guarded = &guarded;
+    let done =
+        crate::services::mcp_persist::until_done("MCP catalogue", &STORE_WAITS, || async move {
+            let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+            update_connection_config_on(&mut conn, asset.id, guarded)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+    Ok(match done {
+        ConfigUpdate::Unchanged if moved.into_inner() => Stored::ServerChanged,
+        ConfigUpdate::Unchanged => Stored::Unchanged,
+        ConfigUpdate::Conflict => Stored::Conflict,
+        ConfigUpdate::Stored(_) => Stored::Written,
+    })
+}
+
+/// How [`store_catalogue`] ended.
+enum Stored {
+    Written,
+    /// Nothing to write in the catalogue as it is now.
+    Unchanged,
+    /// The document kept changing under the write.
+    Conflict,
+    /// The asset names another server since it was read.
+    ServerChanged,
+}
+
 #[derive(Debug, serde::Deserialize)]
 pub struct DiscoverMcpToolsForm {
     pub csrf_token: String,
@@ -59,27 +141,10 @@ pub async fn discover_mcp_tools_web(
         Err(_) => return flash_redirect(flash.error("Invalid asset identifier"), "/assets/manage"),
     };
 
-    let mut conn = match state.db_pool.get().await {
-        Ok(c) => c,
-        Err(_) => {
-            return flash_redirect(flash.error("Database connection error"), &edit_url);
-        }
-    };
-
-    let asset: Asset = match assets::table
-        .filter(assets::uuid.eq(asset_uuid))
-        .filter(assets::is_deleted.eq(false))
-        .first(&mut conn)
-        .await
-    {
-        Ok(a) => a,
-        Err(diesel::result::Error::NotFound) => {
-            return flash_redirect(flash.error("Asset not found"), "/assets/manage");
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "load asset for MCP discover failed");
-            return flash_redirect(flash.error("Database error"), &edit_url);
-        }
+    let asset = match asset_of_action(&state, asset_uuid).await {
+        Ok(Some(a)) => a,
+        Ok(None) => return flash_redirect(flash.error("Asset not found"), "/assets/manage"),
+        Err(said) => return flash_redirect(flash.error(said), &edit_url),
     };
 
     if asset.asset_type != AssetType::Mcp {
@@ -90,14 +155,16 @@ pub async fn discover_mcp_tools_web(
     }
 
     let discovered =
-        match discover_tools_from_upstream(&state, &asset, &auth_user.uuid.to_string()).await {
+        match discover_tools_from_upstream(&state, &asset, &auth_user.uuid, &auth_user.username)
+            .await
+        {
             Ok(t) => t,
             Err(e) => {
                 // The cause can be text chosen by the upstream server
                 // (a JSON-RPC error message) or by another service: it
                 // goes to the log, the browser gets a constant sentence.
                 tracing::warn!(asset = %uuid_str, error = %e, "MCP tool discovery failed");
-                return flash_redirect(flash.error(DISCOVERY_FAILED_MESSAGE), &edit_url);
+                return flash_redirect(flash.error(discovery_failed_sentence(&e)), &edit_url);
             }
         };
 
@@ -133,8 +200,8 @@ pub async fn discover_mcp_tools_web(
             discovered.server_card.as_ref(),
         ))
     };
-    match crate::models::asset::update_connection_config_with(&mut conn, asset.id, merge).await {
-        Ok(crate::models::asset::ConfigUpdate::Conflict) => {
+    match store_catalogue(&state, &asset, merge).await {
+        Ok(Stored::Conflict) => {
             tracing::warn!(asset = %uuid_str, "MCP catalogue changed concurrently; not saved");
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_CONFLICT).await;
             return flash_redirect(
@@ -142,14 +209,25 @@ pub async fn discover_mcp_tools_web(
                 &edit_url,
             );
         }
-        Ok(_) => {}
+        Ok(Stored::ServerChanged) => {
+            tracing::warn!(asset = %uuid_str, "the asset names another MCP server since; not saved");
+            not_applied(
+                &state,
+                &auth_user.uuid,
+                &details,
+                NOT_APPLIED_SERVER_CHANGED,
+            )
+            .await;
+            return flash_redirect(flash.error(SERVER_CHANGED_MESSAGE), &edit_url);
+        }
+        Ok(Stored::Written | Stored::Unchanged) => {}
         Err(e) => {
             tracing::error!(error = %e, "persist MCP catalogue failed");
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_DATABASE).await;
             return flash_redirect(flash.error("Failed to save discovered tools"), &edit_url);
         }
     }
-    prune_after_asset_change(&state, &mut conn, asset.id, "mcp_discover").await;
+    prune_after_asset_change(&state, asset.id, "mcp_discover").await;
 
     // The names are upstream text and there can be hundreds: the flash
     // is a cookie. The panel below lists them.
@@ -177,6 +255,20 @@ pub struct ApproveMcpToolsForm {
 pub const DISCOVERY_FAILED_MESSAGE: &str =
     "Tool discovery failed. The cause is in the vauban-web log.";
 
+/// What the administrator reads of a failed discovery: a sentence of
+/// Vauban's own when the cause is one they can act on, else the constant.
+fn discovery_failed_sentence(e: &AppError) -> &'static str {
+    match e {
+        AppError::Validation(m) => shared::mcp_policy::discover_sentence(m),
+        AppError::Unavailable { sentence, .. } => Some(*sentence),
+        _ => None,
+    }
+    .unwrap_or(DISCOVERY_FAILED_MESSAGE)
+}
+
+/// Shown when the asset was given another server while the action ran.
+pub const SERVER_CHANGED_MESSAGE: &str = "Nothing was saved: the asset now points to another MCP server than the one this action was about. Open it again and run Discover.";
+
 /// Shown when the audit service did not confirm a catalogue action:
 /// nothing is written until it is audited.
 pub const AUDIT_REFUSED_MESSAGE: &str =
@@ -187,6 +279,9 @@ pub const NOT_APPLIED_CONFLICT: &str = "conflict";
 /// `reason` of a correction: the catalogue no longer matched what was
 /// approved (or held nothing left to disapprove) when the write came.
 pub const NOT_APPLIED_STALE: &str = "stale";
+/// `reason` of a correction: the asset names another server than the one
+/// the action was about.
+pub const NOT_APPLIED_SERVER_CHANGED: &str = "server_changed";
 /// `reason` of a correction: the database failed a read or the write.
 pub const NOT_APPLIED_DATABASE: &str = "database_error";
 /// `reason` of a correction: the access rules could not be pruned first.
@@ -201,7 +296,8 @@ async fn audited_first(state: &AppState, user: &str, details: &serde_json::Value
         details.to_string(),
     )
     .user(user.to_string());
-    match crate::services::emit_audit_critical(state, event).await {
+    let correction = || correction_of(user, details, NOT_APPLIED_AUDIT);
+    match crate::services::audit::announce(state, event, correction).await {
         Ok(()) => true,
         Err(e) => {
             tracing::error!(error = %e, "MCP catalogue action refused: audit not confirmed");
@@ -210,20 +306,24 @@ async fn audited_first(state: &AppState, user: &str, details: &serde_json::Value
     }
 }
 
+/// `reason` of a correction: the audit confirmed the line too late, and
+/// the action was refused.
+pub const NOT_APPLIED_AUDIT: &str = "audit_not_confirmed";
+
 /// Correct an audited catalogue action whose write did not land: the same
 /// details, `action` suffixed `_not_applied` and the `reason`, through the
 /// confirmed path, so the log never keeps an approval, a disapproval or a
-/// discovery that did not happen. A refusal is logged: the catalogue as
-/// it is now stays the truth.
+/// discovery that did not happen.
 async fn not_applied(state: &AppState, user: &str, details: &serde_json::Value, reason: &str) {
-    let event = crate::ipc::AuditEvent::new(
+    crate::services::audit::correct(state, correction_of(user, details, reason)).await;
+}
+
+fn correction_of(user: &str, details: &serde_json::Value, reason: &str) -> crate::ipc::AuditEvent {
+    crate::ipc::AuditEvent::new(
         shared::messages::AuditEventType::AssetUpdated,
         not_applied_details(details, reason).to_string(),
     )
-    .user(user.to_string());
-    if let Err(e) = crate::services::emit_audit_critical(state, event).await {
-        tracing::error!(error = %e, reason, "MCP catalogue correction not confirmed by the audit");
-    }
+    .user(user.to_string())
 }
 
 /// The details of the correcting line for `details`.
@@ -272,27 +372,10 @@ pub async fn approve_mcp_tools_web(
         Err(_) => return flash_redirect(flash.error("Invalid asset identifier"), "/assets/manage"),
     };
 
-    let mut conn = match state.db_pool.get().await {
-        Ok(c) => c,
-        Err(_) => {
-            return flash_redirect(flash.error("Database connection error"), &edit_url);
-        }
-    };
-
-    let asset: Asset = match assets::table
-        .filter(assets::uuid.eq(asset_uuid))
-        .filter(assets::is_deleted.eq(false))
-        .first(&mut conn)
-        .await
-    {
-        Ok(a) => a,
-        Err(diesel::result::Error::NotFound) => {
-            return flash_redirect(flash.error("Asset not found"), "/assets/manage");
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "load asset for MCP approve failed");
-            return flash_redirect(flash.error("Database error"), &edit_url);
-        }
+    let asset = match asset_of_action(&state, asset_uuid).await {
+        Ok(Some(a)) => a,
+        Ok(None) => return flash_redirect(flash.error("Asset not found"), "/assets/manage"),
+        Err(said) => return flash_redirect(flash.error(said), &edit_url),
     };
 
     if asset.asset_type != AssetType::Mcp {
@@ -321,8 +404,7 @@ pub async fn approve_mcp_tools_web(
     // Rules first: names left there for a tool not yet approved must be
     // gone before the approval turns them into grants.
     if let Err(e) =
-        crate::services::mcp_rule_prune::prune_before_asset_change(&state, &mut conn, asset.id)
-            .await
+        crate::services::mcp_rule_prune::prune_before_asset_change(&state, asset.id).await
     {
         tracing::error!(asset = %uuid_str, error = %e, "MCP approve refused: rule prune failed");
         not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_PRUNE_FAILED).await;
@@ -340,8 +422,8 @@ pub async fn approve_mcp_tools_web(
             None => approve_all_catalog(current.clone()),
         })
     };
-    match crate::models::asset::update_connection_config_with(&mut conn, asset.id, approve).await {
-        Ok(crate::models::asset::ConfigUpdate::Conflict) => {
+    match store_catalogue(&state, &asset, approve).await {
+        Ok(Stored::Conflict) => {
             tracing::warn!(asset = %uuid_str, "MCP catalogue changed concurrently; approval not saved");
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_CONFLICT).await;
             return flash_redirect(
@@ -349,19 +431,30 @@ pub async fn approve_mcp_tools_web(
                 &edit_url,
             );
         }
-        Ok(crate::models::asset::ConfigUpdate::Unchanged) => {
+        Ok(Stored::Unchanged) => {
             tracing::warn!(asset = %uuid_str, "MCP approval does not match the catalogue; not saved");
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_STALE).await;
             return flash_redirect(flash.error(APPROVAL_STALE_MESSAGE), &edit_url);
         }
-        Ok(_) => {}
+        Ok(Stored::ServerChanged) => {
+            tracing::warn!(asset = %uuid_str, "the asset names another MCP server since; not saved");
+            not_applied(
+                &state,
+                &auth_user.uuid,
+                &details,
+                NOT_APPLIED_SERVER_CHANGED,
+            )
+            .await;
+            return flash_redirect(flash.error(SERVER_CHANGED_MESSAGE), &edit_url);
+        }
+        Ok(Stored::Written) => {}
         Err(e) => {
             tracing::error!(error = %e, "persist MCP tool approval failed");
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_DATABASE).await;
             return flash_redirect(flash.error("Failed to save approvals"), &edit_url);
         }
     }
-    prune_after_asset_change(&state, &mut conn, asset.id, "mcp_approve").await;
+    prune_after_asset_change(&state, asset.id, "mcp_approve").await;
 
     flash_redirect(
         flash.success("MCP tool catalogue updated (approved tools available for sessions)"),
@@ -421,27 +514,10 @@ pub async fn disapprove_mcp_tool_web(
         Err(_) => return flash_redirect(flash.error("Invalid asset identifier"), "/assets/manage"),
     };
 
-    let mut conn = match state.db_pool.get().await {
-        Ok(c) => c,
-        Err(_) => {
-            return flash_redirect(flash.error("Database connection error"), &edit_url);
-        }
-    };
-
-    let asset: Asset = match assets::table
-        .filter(assets::uuid.eq(asset_uuid))
-        .filter(assets::is_deleted.eq(false))
-        .first(&mut conn)
-        .await
-    {
-        Ok(a) => a,
-        Err(diesel::result::Error::NotFound) => {
-            return flash_redirect(flash.error("Asset not found"), "/assets/manage");
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "load asset for MCP disapprove failed");
-            return flash_redirect(flash.error("Database error"), &edit_url);
-        }
+    let asset = match asset_of_action(&state, asset_uuid).await {
+        Ok(Some(a)) => a,
+        Ok(None) => return flash_redirect(flash.error("Asset not found"), "/assets/manage"),
+        Err(said) => return flash_redirect(flash.error(said), &edit_url),
     };
 
     if asset.asset_type != AssetType::Mcp {
@@ -477,9 +553,8 @@ pub async fn disapprove_mcp_tool_web(
         };
     let disapprove =
         |current: &serde_json::Value| disapprove_tool_in_catalog(current.clone(), tool_name);
-    match crate::models::asset::update_connection_config_with(&mut conn, asset.id, disapprove).await
-    {
-        Ok(crate::models::asset::ConfigUpdate::Conflict) => {
+    match store_catalogue(&state, &asset, disapprove).await {
+        Ok(Stored::Conflict) => {
             tracing::warn!(asset = %uuid_str, "MCP catalogue changed concurrently; disapproval not saved");
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_CONFLICT).await;
             return flash_redirect(
@@ -487,19 +562,29 @@ pub async fn disapprove_mcp_tool_web(
                 &edit_url,
             );
         }
-        Ok(crate::models::asset::ConfigUpdate::Unchanged) => {
+        Ok(Stored::Unchanged) => {
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_STALE).await;
             return flash_redirect(flash.error(DISAPPROVE_NOTHING_MESSAGE), &edit_url);
         }
-        Ok(_) => {}
+        Ok(Stored::ServerChanged) => {
+            tracing::warn!(asset = %uuid_str, "the asset names another MCP server since; not saved");
+            not_applied(
+                &state,
+                &auth_user.uuid,
+                &details,
+                NOT_APPLIED_SERVER_CHANGED,
+            )
+            .await;
+            return flash_redirect(flash.error(SERVER_CHANGED_MESSAGE), &edit_url);
+        }
+        Ok(Stored::Written) => {}
         Err(e) => {
             tracing::error!(error = %e, "persist MCP tool disapproval failed");
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_DATABASE).await;
             return flash_redirect(flash.error("Failed to save the disapproval"), &edit_url);
         }
     }
-    prune_after_asset_change(&state, &mut conn, asset.id, "mcp_disapprove").await;
-    drop(conn);
+    prune_after_asset_change(&state, asset.id, "mcp_disapprove").await;
     // An administrator took a grant away: like an access-rule change, the
     // visits that held it end, with a sentence that names the tool. A new
     // visit gets the narrower grant. Visits that never had the tool go on.
@@ -618,7 +703,7 @@ mod tests {
         let mut writers = 0;
         for body in handlers {
             let name = body.split('(').next().unwrap();
-            let Some(write) = body.find("update_connection_config_with(") else {
+            let Some(write) = body.find("store_catalogue(&state") else {
                 continue;
             };
             writers += 1;
@@ -646,6 +731,40 @@ mod tests {
         assert_eq!(writers, 3, "discover, approve, disapprove");
     }
 
+    /// No action here keeps a database connection while it asks something of
+    /// another process or of the pool again.
+    #[test]
+    fn no_catalogue_action_holds_a_connection() {
+        let src = include_str!("mcp_discover.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(prod.matches("db_pool.get()").count(), 2);
+        assert!(!prod.contains("&mut conn, asset.id, approve"));
+    }
+
+    /// Text chosen by the server never reaches the page; a cause Vauban
+    /// names does.
+    #[test]
+    fn attack_a_failed_discovery_shows_only_vauban_sentences() {
+        use super::{DISCOVERY_FAILED_MESSAGE, discovery_failed_sentence};
+        use crate::error::AppError;
+        use shared::mcp_policy as p;
+        for (cause, want) in [
+            (
+                "MCP upstream error: <b>pay here</b>",
+                DISCOVERY_FAILED_MESSAGE,
+            ),
+            (p::DISCOVER_TOO_SLOW, p::DISCOVER_TOO_SLOW),
+            (p::DISCOVER_UNKNOWN_VERSION, p::DISCOVER_UNKNOWN_VERSION),
+            (p::DISCOVER_LIST_TOO_LARGE, p::DISCOVER_LIST_TOO_LARGE),
+            (p::OPEN_CERTIFICATE_CHANGED, p::SERVER_CERTIFICATE_CHANGED),
+        ] {
+            let got = discovery_failed_sentence(&AppError::Validation(cause.into()));
+            assert_eq!(got, want, "{cause}");
+        }
+        let other = AppError::Ipc("secret detail".into());
+        assert_eq!(discovery_failed_sentence(&other), DISCOVERY_FAILED_MESSAGE);
+    }
+
     /// Wire: an auditor reads these; they are frozen literally.
     #[test]
     fn a_correction_names_the_action_and_the_reason() {
@@ -663,6 +782,8 @@ mod tests {
             ],
             ["conflict", "stale", "database_error", "rule_prune_failed"]
         );
+        assert_eq!(super::NOT_APPLIED_SERVER_CHANGED, "server_changed");
+        assert_eq!(super::NOT_APPLIED_AUDIT, "audit_not_confirmed");
         assert_eq!(
             super::AUDIT_REFUSED_MESSAGE,
             "Nothing was saved: the audit log did not confirm this action. Try again."

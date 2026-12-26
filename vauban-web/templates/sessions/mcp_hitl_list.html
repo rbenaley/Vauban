@@ -25,6 +25,16 @@
          hx-target="#mcp-hitl-list-container"
          hx-swap="outerHTML">
     </div>
+    {# The throttle drops what follows the first event: this one reloads once
+       more after the last. One element cannot carry both (htmx shares the
+       timer between the triggers of an element). #}
+    <div id="mcp-hitl-ws-trigger-last" class="hidden"
+         hx-get="/sessions/mcp"
+         hx-trigger="htmx:wsAfterMessage[detail.message&&(detail.message.indexOf('mcp_hitl_pending')>-1||detail.message.indexOf('mcp_hitl_decided')>-1)] from:body delay:700ms"
+         hx-select="#mcp-hitl-list-container"
+         hx-target="#mcp-hitl-list-container"
+         hx-swap="outerHTML">
+    </div>
 
     <div id="mcp-hitl-list-container" class="space-y-6">
     {% if !own_pendings.is_empty() %}

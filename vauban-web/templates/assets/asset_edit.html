@@ -82,6 +82,8 @@
           class="space-y-6"
           x-data="csrf">
     <input type="hidden" name="csrf_token" x-model="token" />
+    {# The version shown: a page older than the asset is refused. #}
+    <input type="hidden" name="version" value="{{ asset.version }}" />
 
         <!-- Connection Details -->
         <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">

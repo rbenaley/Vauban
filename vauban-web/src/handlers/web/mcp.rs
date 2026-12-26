@@ -13,8 +13,8 @@ use crate::services::access_request::{
     APPROVAL_REQUIRED_MESSAGE, ApprovalGate, request_modal_response,
 };
 use crate::services::mcp_session::{
-    MCP_PROTOCOL_VERSIONS, approval, clamp_ttl_capped, effective_tools_from_access,
-    forget_failed_open, granted_by, insert_opening_visit, open_on_proxy, under_approval,
+    MCP_PROTOCOL_VERSIONS, approval, clamp_ttl_capped, effective_tools_from_access, granted_by,
+    insert_opening_visit, open_on_proxy, rule_cap_beside_grant, under_approval, visit_metadata,
 };
 use askama::Template;
 use axum::http::HeaderMap;
@@ -110,10 +110,16 @@ fn operator_message(err: &AppError) -> String {
         | AppError::NotFound(m)
         | AppError::Auth(m)
         | AppError::Conflict(m)
-        | AppError::Unavailable { cause: m, .. }
         | AppError::NotImplemented(m)
         | AppError::Config(m)
         | AppError::Ipc(m) => m.clone(),
+        // An open given up says so; any other wait names its cause.
+        AppError::Unavailable { sentence, .. }
+            if *sentence == shared::mcp_policy::OPEN_TOO_SLOW =>
+        {
+            (*sentence).to_string()
+        }
+        AppError::Unavailable { cause, .. } => cause.clone(),
         other => other.to_string(),
     }
 }
@@ -252,6 +258,7 @@ pub async fn connect_mcp(
         };
     }
     let granted_by = granted_by(&gate);
+    let rule_cap = rule_cap_beside_grant(&gate, access_result.max_session_duration);
     let (duration_cap, justification) =
         under_approval(gate, access_result.max_session_duration, justification);
 
@@ -322,10 +329,8 @@ pub async fn connect_mcp(
         proxy_instance: Some("proxy_mcp".to_string()),
         justification: Some(justification.clone()),
         is_recorded: true,
-        metadata: serde_json::json!({
-            "mcp_protocol_versions": MCP_PROTOCOL_VERSIONS,
-            // Connect UI: no API token — omit api_key_id (M7).
-        }),
+        // Connect UI: no API token — omit api_key_id (M7).
+        metadata: visit_metadata(&asset, None, rule_cap),
         max_session_duration: Some(ttl as i32),
         expires_at: Some(expires_at),
         industrial_protocol: None,
@@ -343,7 +348,7 @@ pub async fn connect_mcp(
 
     let gateway_url = state.config.public_mcp_url();
 
-    let bearer = match open_on_proxy(
+    let opened = match open_on_proxy(
         &state,
         &auth_user.uuid,
         None, // Connect UI: human JWT, no api_key_id (M7)
@@ -355,10 +360,9 @@ pub async fn connect_mcp(
     )
     .await
     {
-        Ok(b) => b,
+        Ok(opened) => opened,
         Err(e) => {
             tracing::error!(error = %e, "connect_mcp: failed to open session on proxy-mcp");
-            forget_failed_open(&state, session_uuid).await;
             // Surface supervisor TCP detail verbatim (SSH parity), e.g.
             // "Connection to 127.0.0.1:19001 failed: Connection refused …".
             return fail_connect(is_htmx, flash, operator_message(&e));
@@ -386,8 +390,10 @@ pub async fn connect_mcp(
         header_user,
         session_id: session_uuid.to_string(),
         url: gateway_url,
-        bearer,
-        expires_at: expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        bearer: opened.bearer,
+        expires_at: opened
+            .expires_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         asset_name: asset.name,
         mcp_protocol_versions: MCP_PROTOCOL_VERSIONS.to_vec(),
         allowed_tools,

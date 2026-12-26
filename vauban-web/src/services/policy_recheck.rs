@@ -128,7 +128,10 @@ pub async fn recheck_tick(
     failures: &mut FailureTracker,
 ) -> (usize, usize, usize) {
     let mut flags = shared_policy_flags().lock().await;
-    let (cut, filled) = run_once(state, failures, &mut flags).await;
+    // No MCP visit stays open while the audit answers for another.
+    let (cut, filled) =
+        crate::services::mcp_recheck::cut_then_decide(state, run_once(state, failures, &mut flags))
+            .await;
     drop(flags);
     let resent = crate::services::session_termination::resend_lost_terminates(state).await;
     if cut > 0 || filled > 0 || resent > 0 {
@@ -202,6 +205,10 @@ pub(crate) async fn run_once(
         }
     };
 
+    // Given back before the access service is asked and visits are cut: each
+    // write below takes its own.
+    drop(conn);
+
     let now = Utc::now();
     let access = &state.access_client;
     let live_ids: std::collections::HashSet<Uuid> = rows.iter().map(|(s, ..)| s.uuid).collect();
@@ -230,14 +237,7 @@ pub(crate) async fn run_once(
         // Soft-fill legacy IACS NULL expires_at once (L0-4 migration soft).
         if session.session_type == SessionType::IacsTunnel && session.expires_at.is_none() {
             let new_exp = now + ChronoDuration::seconds(i64::from(DEFAULT_IACS_SESSION_SECONDS));
-            match diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(sid)))
-                .set((
-                    proxy_sessions::expires_at.eq(Some(new_exp)),
-                    proxy_sessions::max_session_duration.eq(Some(DEFAULT_IACS_SESSION_SECONDS)),
-                ))
-                .execute(&mut conn)
-                .await
-            {
+            match set_horizon(state, sid, new_exp, DEFAULT_IACS_SESSION_SECONDS).await {
                 Ok(n) if n > 0 => {
                     filled += 1;
                     tracing::info!(
@@ -290,7 +290,17 @@ pub(crate) async fn run_once(
             Ok(result) if result.allowed => {
                 failures.record_ok(sid);
                 // Tighten expires_at if rule duration shrank (L0-8).
-                if let Some(rule_secs) = result.max_session_duration {
+                // An MCP visit keeps the duration its approver granted, and a
+                // zero limit is none.
+                let rule_secs = if session.session_type == SessionType::Mcp {
+                    crate::services::mcp_session::cap_on_visit(
+                        result.max_session_duration,
+                        &session.metadata,
+                    )
+                } else {
+                    result.max_session_duration
+                };
+                if let Some(rule_secs) = rule_secs {
                     let anchor = session.connected_at.unwrap_or(session.created_at);
                     let rule_exp = anchor + ChronoDuration::seconds(i64::from(rule_secs));
                     let should_advance = match session.expires_at {
@@ -298,15 +308,7 @@ pub(crate) async fn run_once(
                         Some(cur) => rule_exp < cur,
                     };
                     if should_advance {
-                        let _ = diesel::update(
-                            proxy_sessions::table.filter(proxy_sessions::uuid.eq(sid)),
-                        )
-                        .set((
-                            proxy_sessions::expires_at.eq(Some(rule_exp)),
-                            proxy_sessions::max_session_duration.eq(Some(rule_secs)),
-                        ))
-                        .execute(&mut conn)
-                        .await;
+                        let _ = set_horizon(state, sid, rule_exp, rule_secs).await;
                         // MCP proxy keeps a local expires_at — push shrink now.
                         if session.session_type == SessionType::Mcp
                             && let Some(ref proxy) = state.proxy_mcp
@@ -379,6 +381,25 @@ pub(crate) async fn run_once(
     policy_flags.retain_live(&live_ids);
 
     (cut, filled)
+}
+
+/// Write when a session ends and the duration that says so.
+async fn set_horizon(
+    state: &AppState,
+    session: Uuid,
+    end: chrono::DateTime<Utc>,
+    duration_secs: i32,
+) -> Result<usize, String> {
+    use crate::schema::proxy_sessions;
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session)))
+        .set((
+            proxy_sessions::expires_at.eq(Some(end)),
+            proxy_sessions::max_session_duration.eq(Some(duration_secs)),
+        ))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn terminate(state: &AppState, session: &ProxySession, reason: &str) -> bool {

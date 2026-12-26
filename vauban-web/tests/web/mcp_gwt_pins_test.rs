@@ -144,8 +144,8 @@ fn gwt_r0_mcp_terminate_records_decision_id_and_worm() {
         mcp.contains("mint_decision_id")
             && mcp.contains("decision_id")
             && mcp.contains("AuditEventType::McpAccessDecision")
-            && mcp.contains("emit_audit_critical")
-            && mcp.contains("announce_cut_decision("),
+            && mcp.contains("crate::services::audit::announce(")
+            && mcp.contains("crate::services::audit::correct("),
         "R0: mcp_recheck terminate_mcp must mint decision_id and announce a critical McpAccessDecision"
     );
     assert!(
@@ -154,15 +154,15 @@ fn gwt_r0_mcp_terminate_records_decision_id_and_worm() {
     );
     let term = include_str!("../../src/services/session_termination.rs");
     assert!(
-        term.contains("mint_decision_id")
+        term.contains("record_mcp_cut")
             && term.contains("SessionType::Mcp")
-            && term.contains("emit_mcp_access_decision"),
+            && term.contains("decide_or_defer"),
         "R0: terminate_live_session must record decisions for MCP"
     );
     let ad = include_str!("../../src/services/access_decision.rs");
     assert!(
-        ad.contains("McpAccessDecision") && ad.contains("emit_audit_critical"),
-        "R0: access_decision must emit critical McpAccessDecision"
+        ad.contains("pub fn mint_decision_id"),
+        "R0: the dossier number has one maker"
     );
     let shared = include_str!("../../../shared/src/messages.rs");
     assert!(
@@ -426,7 +426,7 @@ fn gwt_mcp_zone_nest_and_require_plan_policy() {
     let session = include_str!("../../src/services/mcp_session.rs");
     let policy = include_str!("../../../shared/src/mcp_policy.rs");
     assert!(
-        session.contains("resolve_rule_require_plan_tools")
+        session.contains("resolve_rule_gates")
             && session.contains("mcp_require_plan_tools")
             && session.contains("compute_mcp_effective_tools")
             && !session.contains("effective_callable_tools"),
@@ -630,7 +630,7 @@ fn gwt_mcp_mandate_drift_iam_suspension() {
         drift.contains("mcp_drift_iam")
             && drift.contains("resolve_drift_iam")
             && drift.contains("McpDriftIam")
-            && drift.contains("terminate_mcp_with_actor")
+            && drift.contains("mcp_recheck::cut_visit(")
             && drift.contains("mandate_drift")
             && drift.contains("queue_mandate_drift")
             && !drift.contains("vbw_"),
@@ -898,6 +898,11 @@ fn gwt_hitl_story_fields_are_redacted() {
     );
 }
 
+fn term_uses_connected_at() -> bool {
+    include_str!("../../src/services/session_termination.rs")
+        .contains("connected_at.unwrap_or(now)")
+}
+
 #[test]
 fn gwt_mcp_audit_fixes_connected_at_groups_and_proxy_ready() {
     let api = include_str!("../../src/handlers/api/mcp_sessions.rs");
@@ -912,13 +917,12 @@ fn gwt_mcp_audit_fixes_connected_at_groups_and_proxy_ready() {
     );
     let ipc = include_str!("../../src/ipc/proxy_mcp.rs");
     assert!(
-        ipc.contains("McpProxyReady") && ipc.contains("terminate_live_mcp_on_proxy_restart"),
+        ipc.contains("McpProxyReady") && ipc.contains("reap_left_over_visits"),
         "web must reap live MCP rows on McpProxyReady"
     );
     let rec = include_str!("../../src/services/mcp_recheck.rs");
     assert!(
-        rec.contains("connected_at.unwrap_or(now)")
-            && rec.contains("terminate_live_mcp_on_proxy_restart"),
+        term_uses_connected_at() && rec.contains("terminate_live_mcp_on_proxy_restart"),
         "terminate recording_path must use connected_at; proxy restart reap must exist"
     );
     let ad = include_str!("../../src/services/access_decision.rs");

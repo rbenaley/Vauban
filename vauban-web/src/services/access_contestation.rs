@@ -26,7 +26,7 @@ use crate::models::access_contestation::{
 };
 use crate::models::session::ProxySession;
 use crate::schema::{access_contestations, proxy_sessions, users, vauban_groups};
-use crate::services::audit::emit_audit_critical;
+use crate::services::audit::{announce, correct};
 use chrono::Utc;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -75,6 +75,34 @@ pub fn sod_refusal(
     None
 }
 
+/// A connection for one read or one write: none is held while a step waits
+/// for the audit.
+async fn db(state: &AppState) -> AppResult<crate::db::DbConnection> {
+    state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))
+}
+
+/// The contestation `uuid` and the authors of the decision it contests.
+async fn row_and_authors(
+    state: &AppState,
+    uuid: Uuid,
+) -> AppResult<(AccessContestation, Vec<i32>)> {
+    let mut conn = db(state).await?;
+    let row: AccessContestation = access_contestations::table
+        .filter(access_contestations::uuid.eq(uuid))
+        .first(&mut conn)
+        .await
+        .map_err(|e| match e {
+            diesel::result::Error::NotFound => AppError::NotFound("Contestation not found".into()),
+            other => AppError::Database(other),
+        })?;
+    let authors = decision_authors(&mut conn, row.session_uuid).await?;
+    Ok((row, authors))
+}
+
 /// Refusal to contest a visit its own user ended.
 pub const ENDED_BY_ITS_USER: &str =
     "This visit was ended by its own user: there is no decision to contest";
@@ -102,7 +130,7 @@ pub async fn open_contestation(
         return Err(AppError::Validation(ENDED_BY_ITS_USER.into()));
     }
     let reason = open_reason.trim();
-    let len = reason.len();
+    let len = reason.chars().count();
     if !(OPEN_REASON_MIN..=OPEN_REASON_MAX).contains(&len) {
         return Err(AppError::Validation(format!(
             "Contestation reason must be {OPEN_REASON_MIN}..{OPEN_REASON_MAX} characters"
@@ -115,16 +143,10 @@ pub async fn open_contestation(
         ));
     }
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
-
     let existing: Option<String> = access_contestations::table
         .filter(access_contestations::decision_id.eq(decision_id))
         .select(access_contestations::status)
-        .first(&mut conn)
+        .first(&mut db(state).await?)
         .await
         .optional()
         .map_err(AppError::Database)?;
@@ -150,24 +172,27 @@ pub async fn open_contestation(
         )
         .session(row.session_uuid.to_string())
     };
-    emit_audit_critical(state, event(true))
+    announce(state, event(true), || event(false))
         .await
         .map_err(audit_refused)?;
 
-    let created = diesel::insert_into(access_contestations::table)
-        .values(&row)
-        .get_result::<AccessContestation>(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            ) => already_contested(STATUS_OPEN),
-            e => AppError::Database(e),
-        });
+    let created = async {
+        diesel::insert_into(access_contestations::table)
+            .values(&row)
+            .get_result::<AccessContestation>(&mut db(state).await?)
+            .await
+            .map_err(|e| match e {
+                diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::UniqueViolation,
+                    _,
+                ) => already_contested(STATUS_OPEN),
+                e => AppError::Database(e),
+            })
+    }
+    .await;
     if created.is_err() {
         // Announced but not written: the audit says so.
-        confirm_correction(state, event(false)).await;
+        correct(state, event(false)).await;
     }
     created
 }
@@ -203,22 +228,7 @@ pub async fn claim_contestation(
     contestation_uuid: Uuid,
     actor_user_id: i32,
 ) -> AppResult<AccessContestation> {
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
-
-    let row: AccessContestation = access_contestations::table
-        .filter(access_contestations::uuid.eq(contestation_uuid))
-        .first(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::NotFound => AppError::NotFound("Contestation not found".into()),
-            other => AppError::Database(other),
-        })?;
-
-    let authors = decision_authors(&mut conn, row.session_uuid).await?;
+    let (row, authors) = row_and_authors(state, contestation_uuid).await?;
     if let Some(refusal) = sod_refusal(&row, actor_user_id, "review", &authors) {
         return Err(refusal);
     }
@@ -235,31 +245,28 @@ pub async fn claim_contestation(
     // racing, one gets it and the other is told it is gone (and the
     // announced claim is corrected).
     let now = Utc::now();
-    let updated: Result<Option<AccessContestation>, _> = diesel::update(
-        access_contestations::table
-            .filter(access_contestations::id.eq(row.id))
-            .filter(access_contestations::status.eq(STATUS_OPEN)),
-    )
-    .set((
-        access_contestations::status.eq(STATUS_UNDER_REVIEW),
-        access_contestations::claimed_by_id.eq(actor_user_id),
-        access_contestations::claimed_at.eq(now),
-    ))
-    .get_result(&mut conn)
-    .await
-    .optional();
+    let updated: AppResult<Option<AccessContestation>> = async {
+        diesel::update(
+            access_contestations::table
+                .filter(access_contestations::id.eq(row.id))
+                .filter(access_contestations::status.eq(STATUS_OPEN)),
+        )
+        .set((
+            access_contestations::status.eq(STATUS_UNDER_REVIEW),
+            access_contestations::claimed_by_id.eq(actor_user_id),
+            access_contestations::claimed_at.eq(now),
+        ))
+        .get_result(&mut db(state).await?)
+        .await
+        .optional()
+        .map_err(AppError::Database)
+    }
+    .await;
     match updated {
         Ok(Some(claimed)) => Ok(claimed),
         other => {
-            let _ = audit_claim_change(
-                state,
-                &row,
-                "claimed_not_applied",
-                Some(actor_user_id),
-                None,
-            )
-            .await;
-            other.map_err(AppError::Database)?;
+            undo_claim_change(state, &row, "claimed", None, Some(actor_user_id)).await;
+            other?;
             Err(not_open())
         }
     }
@@ -290,6 +297,9 @@ pub struct OverturnOutcome {
     pub row: AccessContestation,
     pub restored: Vec<String>,
     pub not_restored: Vec<String>,
+    /// Groups the cut took away that were deleted since: nothing can give
+    /// them back.
+    pub gone: usize,
 }
 
 /// Overturn: record that the decision was wrong and, when the contested
@@ -306,7 +316,8 @@ pub async fn overturn_contestation(
 ) -> AppResult<OverturnOutcome> {
     let row = get_by_uuid(state, contestation_uuid).await?;
     let session = load_session_by_uuid(state, row.session_uuid).await?;
-    let groups = resolve_restore_groups_for_session(state, &session).await?;
+    let RestoreGroups { groups, gone } =
+        resolve_restore_groups_for_session(state, &session).await?;
     let ids: Vec<i32> = groups.iter().map(|g| g.id).collect();
     let updated = resolve(
         state,
@@ -322,9 +333,10 @@ pub async fn overturn_contestation(
             row: updated,
             restored: Vec::new(),
             not_restored: Vec::new(),
+            gone,
         });
     }
-    restore_groups(state, updated, &groups, actor_user_id).await
+    restore_groups(state, updated, &groups, gone, actor_user_id).await
 }
 
 /// Give the subject back every group of an overturn, one at a time, each
@@ -337,6 +349,7 @@ async fn restore_groups(
     state: &AppState,
     updated: AccessContestation,
     groups: &[RestoreGroup],
+    gone: usize,
     actor_user_id: i32,
 ) -> AppResult<OverturnOutcome> {
     let subject_uuid = user_uuids_of(state, &[updated.subject_user_id])
@@ -358,7 +371,7 @@ async fn restore_groups(
             .user(actor_uuid.clone())
             .session(updated.session_uuid.to_string())
         };
-        if let Err(e) = emit_audit_critical(state, event(true)).await {
+        if let Err(e) = announce(state, event(true), || event(false)).await {
             tracing::error!(contestation = %updated.uuid, group_id = group.id, error = %e, "overturn: group not restored, the audit refused it");
             not_restored.push(group.name.clone());
             continue;
@@ -371,7 +384,7 @@ async fn restore_groups(
             Ok(_) => restored.push(group.name.clone()),
             Err(e) => {
                 tracing::error!(contestation = %updated.uuid, group_id = group.id, error = %e, "overturn: group restore failed after its audit");
-                confirm_correction(state, event(false)).await;
+                correct(state, event(false)).await;
                 not_restored.push(group.name.clone());
             }
         }
@@ -386,13 +399,10 @@ async fn restore_groups(
             row: updated,
             restored,
             not_restored,
+            gone,
         });
     }
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let mut conn = db(state).await?;
     let final_row: AccessContestation =
         diesel::update(access_contestations::table.filter(access_contestations::id.eq(updated.id)))
             .set(access_contestations::restore_applied_at.eq(Utc::now()))
@@ -403,6 +413,7 @@ async fn restore_groups(
         row: final_row,
         restored,
         not_restored,
+        gone,
     })
 }
 
@@ -443,22 +454,7 @@ async fn resolve(
     restore_group_ids: &[i32],
 ) -> AppResult<AccessContestation> {
     let restore_group_id = restore_group_ids.first().copied();
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
-
-    let row: AccessContestation = access_contestations::table
-        .filter(access_contestations::uuid.eq(contestation_uuid))
-        .first(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::NotFound => AppError::NotFound("Contestation not found".into()),
-            other => AppError::Database(other),
-        })?;
-
-    let authors = decision_authors(&mut conn, row.session_uuid).await?;
+    let (row, authors) = row_and_authors(state, contestation_uuid).await?;
     if let Some(refusal) = sod_refusal(&row, actor_user_id, "resolve", &authors) {
         return Err(refusal);
     }
@@ -475,7 +471,7 @@ async fn resolve(
         let subject_ok: (bool, bool) = users::table
             .filter(users::id.eq(row.subject_user_id))
             .select((users::is_active, users::is_deleted))
-            .first(&mut conn)
+            .first(&mut db(state).await?)
             .await
             .map_err(AppError::Database)?;
         if subject_ok.1 || !subject_ok.0 {
@@ -509,7 +505,7 @@ async fn resolve(
         )
         .session(row.session_uuid.to_string())
     };
-    emit_audit_critical(state, resolved_event(true))
+    announce(state, resolved_event(true), || resolved_event(false))
         .await
         .map_err(audit_refused)?;
 
@@ -517,33 +513,37 @@ async fn resolve(
     // and unclaimed or claimed by this reviewer: a concurrent claim or
     // resolve by someone else wins, and this one changes nothing (its
     // announced decision is corrected).
-    let updated: Result<Option<AccessContestation>, _> = diesel::update(
-        access_contestations::table
-            .filter(access_contestations::id.eq(row.id))
-            .filter(access_contestations::status.eq_any([STATUS_OPEN, STATUS_UNDER_REVIEW]))
-            .filter(
-                access_contestations::claimed_by_id
-                    .is_null()
-                    .or(access_contestations::claimed_by_id.eq(actor_user_id)),
-            ),
-    )
-    .set((
-        access_contestations::status.eq(new_status),
-        access_contestations::claimed_by_id.eq(claimed_by),
-        access_contestations::claimed_at.eq(claimed_at),
-        access_contestations::resolved_by_id.eq(actor_user_id),
-        access_contestations::resolved_at.eq(now),
-        access_contestations::resolution_note.eq(note_trim),
-        access_contestations::restore_group_id.eq(restore_group_id),
-    ))
-    .get_result(&mut conn)
-    .await
-    .optional();
+    let updated: AppResult<Option<AccessContestation>> = async {
+        diesel::update(
+            access_contestations::table
+                .filter(access_contestations::id.eq(row.id))
+                .filter(access_contestations::status.eq_any([STATUS_OPEN, STATUS_UNDER_REVIEW]))
+                .filter(
+                    access_contestations::claimed_by_id
+                        .is_null()
+                        .or(access_contestations::claimed_by_id.eq(actor_user_id)),
+                ),
+        )
+        .set((
+            access_contestations::status.eq(new_status),
+            access_contestations::claimed_by_id.eq(claimed_by),
+            access_contestations::claimed_at.eq(claimed_at),
+            access_contestations::resolved_by_id.eq(actor_user_id),
+            access_contestations::resolved_at.eq(now),
+            access_contestations::resolution_note.eq(note_trim),
+            access_contestations::restore_group_id.eq(restore_group_id),
+        ))
+        .get_result(&mut db(state).await?)
+        .await
+        .optional()
+        .map_err(AppError::Database)
+    }
+    .await;
     match updated {
         Ok(Some(updated)) => Ok(updated),
         other => {
-            confirm_correction(state, resolved_event(false)).await;
-            other.map_err(AppError::Database)?;
+            correct(state, resolved_event(false)).await;
+            other?;
             Err(already())
         }
     }
@@ -666,11 +666,31 @@ pub fn claim_change_details(
     })
 }
 
+fn claim_event(
+    row: &AccessContestation,
+    change: &str,
+    from: Option<i32>,
+    to: Option<i32>,
+) -> AuditEvent {
+    AuditEvent::new(
+        AuditEventType::McpContestationClaimChanged,
+        claim_change_details(row, change, from, to).to_string(),
+    )
+    .session(row.session_uuid.to_string())
+}
+
+/// The `change` of the line correcting `change`.
+fn undone(change: &str) -> &'static str {
+    match change {
+        "claimed" => "claimed_not_applied",
+        "expired" => "expired_not_applied",
+        _ => "take_over_not_applied",
+    }
+}
+
 /// Audit a change of claim through the confirmed path, before it is
-/// written; `Err` (nothing to write) when the audit refuses it. A
-/// correcting line (`*_not_applied`) goes the same way; its refusal is
-/// logged by the caller's choice to ignore it: the row as it is now is
-/// the truth.
+/// written; `Err` (nothing to write) when the audit refuses it or does not
+/// answer in time (then a correcting line follows).
 async fn audit_claim_change(
     state: &AppState,
     row: &AccessContestation,
@@ -678,48 +698,40 @@ async fn audit_claim_change(
     from: Option<i32>,
     to: Option<i32>,
 ) -> AppResult<()> {
-    emit_audit_critical(
-        state,
-        AuditEvent::new(
-            AuditEventType::McpContestationClaimChanged,
-            claim_change_details(row, change, from, to).to_string(),
-        )
-        .session(row.session_uuid.to_string()),
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!(contestation = %row.uuid, change, error = %e, "claim change not confirmed by the audit");
-        AppError::Validation(CONTESTATION_AUDIT_REFUSED.into())
-    })
+    let undo = || claim_event(row, undone(change), to, from);
+    announce(state, claim_event(row, change, from, to), undo)
+        .await
+        .map_err(|e| {
+            tracing::error!(contestation = %row.uuid, change, error = %e, "claim change not confirmed by the audit");
+            AppError::Validation(CONTESTATION_AUDIT_REFUSED.into())
+        })
 }
 
-/// Send a correcting line (an announced step that did not land) through
-/// the confirmed audit path; a refusal is logged, the row as it is now
-/// stays the truth.
-async fn confirm_correction(state: &AppState, event: AuditEvent) {
-    if let Err(e) = emit_audit_critical(state, event).await {
-        tracing::error!(error = %e, "contestation correction not confirmed by the audit");
-    }
+/// Correct an audited change of claim that did not land.
+async fn undo_claim_change(
+    state: &AppState,
+    row: &AccessContestation,
+    change: &str,
+    from: Option<i32>,
+    to: Option<i32>,
+) {
+    correct(state, claim_event(row, undone(change), to, from)).await;
 }
 
 /// Put back in the queue every claim older than [`CLAIM_TIMEOUT_HOURS`]
 /// at `now`, each audited. A claim resolved or taken over meanwhile is
-/// left alone (the write names the claim it releases). Returns the rows
-/// released.
+/// left alone (the write names the claim it releases), and one the audit or
+/// the database refuses waits for the next pass without holding back the
+/// others. Returns the rows released.
 pub async fn release_expired_claims(
     state: &AppState,
     now: chrono::DateTime<Utc>,
 ) -> AppResult<Vec<AccessContestation>> {
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
     let cutoff = now - chrono::Duration::hours(CLAIM_TIMEOUT_HOURS);
     let stale: Vec<AccessContestation> = access_contestations::table
         .filter(access_contestations::status.eq(STATUS_UNDER_REVIEW))
         .filter(access_contestations::claimed_at.lt(cutoff))
-        .load(&mut conn)
+        .load(&mut db(state).await?)
         .await
         .map_err(AppError::Database)?;
     let mut released = Vec::new();
@@ -732,31 +744,37 @@ pub async fn release_expired_claims(
         {
             continue;
         }
-        let back: Result<Option<AccessContestation>, _> = diesel::update(
-            access_contestations::table
-                .filter(access_contestations::id.eq(row.id))
-                .filter(access_contestations::status.eq(STATUS_UNDER_REVIEW))
-                .filter(access_contestations::claimed_by_id.eq(row.claimed_by_id))
-                .filter(access_contestations::claimed_at.eq(row.claimed_at)),
-        )
-        .set((
-            access_contestations::status.eq(STATUS_OPEN),
-            access_contestations::claimed_by_id.eq(None::<i32>),
-            access_contestations::claimed_at.eq(None::<chrono::DateTime<Utc>>),
-        ))
-        .get_result(&mut conn)
-        .await
-        .optional();
+        let back: AppResult<Option<AccessContestation>> = async {
+            diesel::update(
+                access_contestations::table
+                    .filter(access_contestations::id.eq(row.id))
+                    .filter(access_contestations::status.eq(STATUS_UNDER_REVIEW))
+                    .filter(access_contestations::claimed_by_id.eq(row.claimed_by_id))
+                    .filter(access_contestations::claimed_at.eq(row.claimed_at)),
+            )
+            .set((
+                access_contestations::status.eq(STATUS_OPEN),
+                access_contestations::claimed_by_id.eq(None::<i32>),
+                access_contestations::claimed_at.eq(None::<chrono::DateTime<Utc>>),
+            ))
+            .get_result(&mut db(state).await?)
+            .await
+            .optional()
+            .map_err(AppError::Database)
+        }
+        .await;
         match back {
             Ok(Some(back)) => released.push(back),
             other => {
                 // Decided or taken over while the audit answered (or the
                 // write failed): the log must not keep a release that did
                 // not happen.
-                let _ =
-                    audit_claim_change(state, &row, "expired_not_applied", None, row.claimed_by_id)
-                        .await;
-                other.map_err(AppError::Database)?;
+                undo_claim_change(state, &row, "expired", row.claimed_by_id, None).await;
+                // One the database refuses does not hold back the others:
+                // the next pass tries it again.
+                if let Err(e) = other {
+                    tracing::error!(contestation = %row.uuid, error = %e, "expired claim not released");
+                }
             }
         }
     }
@@ -771,20 +789,7 @@ pub async fn take_over_contestation(
     contestation_uuid: Uuid,
     admin_user_id: i32,
 ) -> AppResult<AccessContestation> {
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
-    let row: AccessContestation = access_contestations::table
-        .filter(access_contestations::uuid.eq(contestation_uuid))
-        .first(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::NotFound => AppError::NotFound("Contestation not found".into()),
-            other => AppError::Database(other),
-        })?;
-    let authors = decision_authors(&mut conn, row.session_uuid).await?;
+    let (row, authors) = row_and_authors(state, contestation_uuid).await?;
     if let Some(refusal) = sod_refusal(&row, admin_user_id, "take over", &authors) {
         return Err(refusal);
     }
@@ -807,34 +812,38 @@ pub async fn take_over_contestation(
         Some(admin_user_id),
     )
     .await?;
-    let taken: Result<Option<AccessContestation>, _> = diesel::update(
-        access_contestations::table
-            .filter(access_contestations::id.eq(row.id))
-            .filter(access_contestations::status.eq(STATUS_UNDER_REVIEW))
-            .filter(access_contestations::claimed_by_id.eq(previous)),
-    )
-    .set((
-        access_contestations::claimed_by_id.eq(admin_user_id),
-        access_contestations::claimed_at.eq(Utc::now()),
-    ))
-    .get_result(&mut conn)
-    .await
-    .optional();
+    let taken: AppResult<Option<AccessContestation>> = async {
+        diesel::update(
+            access_contestations::table
+                .filter(access_contestations::id.eq(row.id))
+                .filter(access_contestations::status.eq(STATUS_UNDER_REVIEW))
+                .filter(access_contestations::claimed_by_id.eq(previous)),
+        )
+        .set((
+            access_contestations::claimed_by_id.eq(admin_user_id),
+            access_contestations::claimed_at.eq(Utc::now()),
+        ))
+        .get_result(&mut db(state).await?)
+        .await
+        .optional()
+        .map_err(AppError::Database)
+    }
+    .await;
     match taken {
         Ok(Some(taken)) => Ok(taken),
         other => {
             // The claim changed while the line above waited for the audit
             // (or the write failed): the log must not keep a change of
             // claim that did not happen.
-            let _ = audit_claim_change(
+            undo_claim_change(
                 state,
                 &row,
-                "take_over_not_applied",
-                Some(admin_user_id),
+                "taken_over",
                 Some(previous),
+                Some(admin_user_id),
             )
             .await;
-            other.map_err(AppError::Database)?;
+            other?;
             Err(not_claimed())
         }
     }
@@ -842,11 +851,7 @@ pub async fn take_over_contestation(
 
 /// Load session by uuid for contest open.
 pub async fn load_session_by_uuid(state: &AppState, session_uuid: Uuid) -> AppResult<ProxySession> {
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let mut conn = db(state).await?;
     proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(session_uuid))
         .first(&mut conn)
@@ -861,11 +866,7 @@ pub async fn get_by_uuid(
     state: &AppState,
     contestation_uuid: Uuid,
 ) -> AppResult<AccessContestation> {
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let mut conn = db(state).await?;
     access_contestations::table
         .filter(access_contestations::uuid.eq(contestation_uuid))
         .first(&mut conn)
@@ -878,11 +879,7 @@ pub async fn get_by_uuid(
 
 /// Open + under_review first, then recent resolved (cap 100).
 pub async fn list_recent(state: &AppState) -> AppResult<Vec<AccessContestation>> {
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let mut conn = db(state).await?;
     access_contestations::table
         .order(access_contestations::opened_at.desc())
         .limit(100)
@@ -893,11 +890,7 @@ pub async fn list_recent(state: &AppState) -> AppResult<Vec<AccessContestation>>
 
 /// Count open-queue items not opened by `exclude_opener_id` (SoD-aware badge).
 pub async fn count_reviewable(state: &AppState, exclude_opener_id: Option<i32>) -> AppResult<i64> {
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let mut conn = db(state).await?;
     let mut q = access_contestations::table
         .filter(access_contestations::status.eq_any([STATUS_OPEN, STATUS_UNDER_REVIEW]))
         .into_boxed();
@@ -914,11 +907,7 @@ pub async fn find_open_for_decision(
     state: &AppState,
     decision_id: &str,
 ) -> AppResult<Option<AccessContestation>> {
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let mut conn = db(state).await?;
     access_contestations::table
         .filter(access_contestations::decision_id.eq(decision_id))
         .filter(access_contestations::status.eq_any([STATUS_OPEN, STATUS_UNDER_REVIEW]))
@@ -936,28 +925,57 @@ pub struct RestoreGroup {
     pub name: String,
 }
 
+/// The name of a group an overturn gave back, or that it no longer exists.
+pub async fn group_label(state: &AppState, group_id: i32) -> String {
+    let found = async {
+        vauban_groups::table
+            .filter(vauban_groups::id.eq(group_id))
+            .select(vauban_groups::name)
+            .first::<String>(&mut db(state).await?)
+            .await
+            .optional()
+            .map_err(AppError::Database)
+    }
+    .await;
+    match found {
+        Ok(Some(name)) => name,
+        Ok(None) => GROUP_GONE.to_string(),
+        Err(e) => {
+            tracing::error!(group_id, error = %e, "group of an overturn not read");
+            format!("Group {group_id} (name not available now)")
+        }
+    }
+}
+
+/// Shown for a group an overturn gave back that was deleted since.
+pub const GROUP_GONE: &str = "A group that no longer exists";
+
+/// What an overturn gives back, and how many of the groups the cut took
+/// away no longer exist.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreGroups {
+    pub groups: Vec<RestoreGroup>,
+    pub gone: usize,
+}
+
 /// The groups an overturn of this visit's cut gives back: those the cut
 /// kept on the visit (`decision_source_group_ids`, else the single
 /// `decision_source_group_id`), which only a cut of a group removal does
 /// ([`crate::services::access_decision::source_groups_for_cut`]). Never a
 /// guess: a cut that kept no group (a tool disapproval, a termination, a
-/// rule change...) gives none back, and a group deleted since is skipped.
+/// rule change...) gives none back, and a group deleted since is counted.
 pub async fn resolve_restore_groups_for_session(
     state: &AppState,
     session: &ProxySession,
-) -> AppResult<Vec<RestoreGroup>> {
+) -> AppResult<RestoreGroups> {
     let ids = crate::services::access_decision::stamped_group_ids(
         session.decision_source_group_ids.as_ref(),
         session.decision_source_group_id,
     );
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(RestoreGroups::default());
     }
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let mut conn = db(state).await?;
     let found: Vec<(i32, Uuid, String)> = vauban_groups::table
         .filter(vauban_groups::id.eq_any(&ids))
         .select((vauban_groups::id, vauban_groups::uuid, vauban_groups::name))
@@ -965,7 +983,7 @@ pub async fn resolve_restore_groups_for_session(
         .await
         .map_err(AppError::Database)?;
     // In the stamped order (the first is the UI principal).
-    Ok(ids
+    let groups: Vec<RestoreGroup> = ids
         .iter()
         .filter_map(|id| found.iter().find(|g| g.0 == *id))
         .map(|(id, uuid, name)| RestoreGroup {
@@ -973,17 +991,17 @@ pub async fn resolve_restore_groups_for_session(
             uuid: *uuid,
             name: name.clone(),
         })
-        .collect())
+        .collect();
+    Ok(RestoreGroups {
+        gone: ids.len() - groups.len(),
+        groups,
+    })
 }
 
 pub async fn resolve_user_db_id(state: &AppState, user_uuid: &str) -> AppResult<i32> {
     let uid =
         Uuid::parse_str(user_uuid).map_err(|_| AppError::Validation("Invalid user uuid".into()))?;
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    let mut conn = db(state).await?;
     users::table
         .filter(users::uuid.eq(uid))
         .select(users::id)

@@ -52,6 +52,30 @@ const EMIT_QUEUE_DEPTH: usize = 2048;
 pub const CRITICAL_ACK_TIMEOUT_SECS: u64 = 5;
 const CRITICAL_ACK_TIMEOUT: Duration = Duration::from_secs(CRITICAL_ACK_TIMEOUT_SECS);
 
+/// Why a critical event was not confirmed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Unconfirmed {
+    #[error("audit emit channel closed: {0}")]
+    Closed(String),
+    #[error("audit emit queue full")]
+    QueueFull,
+    #[error("audit service NACKed the event")]
+    Refused,
+    #[error("audit ack channel dropped")]
+    Dropped,
+    #[error("audit ack timed out")]
+    Late,
+}
+
+impl Unconfirmed {
+    /// The line left for the audit service and nobody said it was refused:
+    /// it may be in the log.
+    #[must_use]
+    pub fn may_be_written(&self) -> bool {
+        matches!(self, Self::Dropped | Self::Late)
+    }
+}
+
 /// A fully-formed audit event ready to emit.
 #[derive(Debug, Clone)]
 pub struct AuditEvent {
@@ -191,21 +215,31 @@ impl AuditClient {
     /// semantics). The write still goes through the mpsc writer so it does
     /// not race other emits on the pipe.
     pub async fn emit_critical(&self, event: AuditEvent) -> Result<(), String> {
+        self.emit_confirmed(event).await.map_err(|e| e.to_string())
+    }
+
+    /// [`Self::emit_critical`], saying whether a line that was not confirmed
+    /// may be written all the same ([`Unconfirmed::may_be_written`]). The
+    /// 5 s cover the wait for a place in the queue too.
+    pub async fn emit_confirmed(&self, event: AuditEvent) -> Result<(), Unconfirmed> {
         let ts = self.next_timestamp();
         let msg = self.build_message(ts, &event);
 
         let (ack_tx, ack_rx) = oneshot::channel();
         let _guard = CorrelatedIpcCore::insert_pending(&self.pending, ts, ack_tx);
 
-        if let Err(e) = self.tx.send(msg).await {
-            return Err(format!("audit emit channel closed: {e}"));
+        let deadline = tokio::time::Instant::now() + CRITICAL_ACK_TIMEOUT;
+        match tokio::time::timeout_at(deadline, self.tx.send(msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(Unconfirmed::Closed(e.to_string())),
+            Err(_) => return Err(Unconfirmed::QueueFull),
         }
 
-        match tokio::time::timeout(CRITICAL_ACK_TIMEOUT, ack_rx).await {
+        match tokio::time::timeout_at(deadline, ack_rx).await {
             Ok(Ok(true)) => Ok(()),
-            Ok(Ok(false)) => Err("audit service NACKed the event".to_string()),
-            Ok(Err(_)) => Err("audit ack channel dropped".to_string()),
-            Err(_) => Err("audit ack timed out".to_string()),
+            Ok(Ok(false)) => Err(Unconfirmed::Refused),
+            Ok(Err(_)) => Err(Unconfirmed::Dropped),
+            Err(_) => Err(Unconfirmed::Late),
         }
     }
 

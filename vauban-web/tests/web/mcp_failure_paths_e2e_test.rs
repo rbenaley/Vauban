@@ -372,15 +372,10 @@ async fn mcp_a_reap_cut_the_database_fails_leaves_the_visit_undecided() {
         .filter(|d| d.contains(&stuck.to_string()))
         .map(|d| serde_json::from_str(d).unwrap())
         .collect();
-    assert_eq!(
-        stuck_lines.len(),
-        2,
-        "announced, then corrected: {stuck_lines:?}"
+    assert!(
+        stuck_lines.is_empty(),
+        "a cut that did not happen is not announced: {stuck_lines:?}"
     );
-    assert_eq!(stuck_lines[1]["event"], "mcp_access_decision_not_applied");
-    assert_eq!(stuck_lines[1]["not_applied"], "database_error");
-    assert_eq!(stuck_lines[1]["applied"], false);
-    assert_eq!(stuck_lines[1]["decision_id"], stuck_lines[0]["decision_id"]);
     test_db::cleanup(&mut conn).await;
 }
 
@@ -478,12 +473,12 @@ async fn attack_an_mcp_cut_the_audit_refuses_is_cut_undecided_then_decided() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Battle: a visit decided by another cut while this cut's decision line
-/// waits for its row. The first decision stays; the one announced here is
-/// corrected (`already_decided`).
+/// Battle: a visit ended by another cut while this cut waits for its row.
+/// The first decision stays, and this cut, which did nothing, announces
+/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn battle_an_mcp_cut_overtaken_after_its_line_is_corrected() {
+async fn battle_an_mcp_cut_overtaken_by_another_announces_nothing() {
     use vauban_web::schema::proxy_sessions;
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
@@ -515,10 +510,7 @@ async fn battle_an_mcp_cut_overtaken_after_its_line_is_corrected() {
     tokio::join!(reap, other);
     assert_eq!(cut_of(&mut conn, visit).await.1.as_deref(), Some("D-first"));
     let lines = decision_lines(&log);
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert_eq!(lines[1]["event"], "mcp_access_decision_not_applied");
-    assert_eq!(lines[1]["not_applied"], "already_decided");
-    assert_eq!(lines[1]["decision_id"], lines[0]["decision_id"]);
+    assert!(lines.is_empty(), "{lines:?}");
     test_db::cleanup(&mut conn).await;
 }
 

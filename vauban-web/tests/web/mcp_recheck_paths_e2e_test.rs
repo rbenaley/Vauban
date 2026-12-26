@@ -638,10 +638,15 @@ async fn mcp_recheck_cuts_agent_visits_whose_key_is_dead_and_keeps_a_live_key() 
     let proxy = MockProxy::spawn(None, None);
     let (updated, terminated) = run_once(&proxy.state(app)).await;
     assert_eq!((updated, terminated), (1, 4));
-    for v in [unknown.visit, garbled.visit, revoked.visit, expired.visit] {
+    for (v, reason) in [
+        (unknown.visit, "api_key_inactive"),
+        (garbled.visit, "api_key_inactive"),
+        (revoked.visit, "api_key_inactive"),
+        (expired.visit, "api_key_expired"),
+    ] {
         assert_eq!(
             status_and_reason(app, v).await,
-            ("terminated".into(), Some("api_key_inactive".into()))
+            ("terminated".into(), Some(reason.into()))
         );
     }
     assert_eq!(status_and_reason(app, live.visit).await.0, "active");
@@ -728,7 +733,8 @@ async fn mcp_recheck_cuts_a_visit_whose_approval_rules_cannot_be_read() {
         status_and_reason(app, g.visit).await,
         ("terminated".into(), Some("access_check_failed".into()))
     );
-    assert!(logs.text().contains("approval rules unreadable"));
+    let text = logs.text();
+    assert!(text.contains("approval rules") && text.contains("terminating (fail-closed)"));
     fresh(app).await;
 }
 
@@ -754,10 +760,6 @@ async fn mcp_recheck_cuts_a_visit_the_proxy_cannot_be_told_about() {
     );
     let text = logs.text();
     assert!(text.contains("mcp policy: IPC update failed"), "{text}");
-    assert!(
-        text.contains("whitelist shrink did not reach proxy"),
-        "{text}"
-    );
     assert!(
         text.contains("terminate IPC failed after the DB cut"),
         "{text}"
@@ -800,9 +802,12 @@ async fn mcp_recheck_and_reap_on_a_failing_database_change_nothing() {
     assert_eq!(run_once(&dead_pool(app)).await, (0, 0));
     terminate_live_mcp_on_proxy_restart(&dead_pool(app)).await;
     let text = logs.text();
-    assert!(text.contains("mcp recheck: DB pool unavailable"), "{text}");
     assert!(
-        text.contains("mcp proxy restart reap: DB pool unavailable"),
+        text.contains("mcp recheck: open visits unreadable"),
+        "{text}"
+    );
+    assert!(
+        text.contains("mcp proxy restart reap: list failed"),
         "{text}"
     );
 
@@ -831,9 +836,14 @@ async fn mcp_recheck_and_reap_on_a_failing_database_change_nothing() {
 
     assert_eq!(status_and_reason(app, g.visit).await.0, "active");
     let text = logs.text();
-    assert!(text.contains("mcp recheck: list sessions failed"), "{text}");
-    assert!(
-        text.contains("mcp proxy restart reap: list failed"),
+    assert_eq!(
+        text.matches("mcp recheck: open visits unreadable").count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("mcp proxy restart reap: list failed").count(),
+        2,
         "{text}"
     );
     assert!(terminates(&proxy.received().await).is_empty());
@@ -888,11 +898,12 @@ async fn mcp_recheck_loop_cuts_a_due_visit_on_its_own() {
 // ================================================ the cut and its lines
 
 /// An MCP visit cut by the access recheck while the audit refuses the
-/// decision line and proxy-mcp is gone: the visit is still cut with its
-/// decision on the row, and both failures are logged.
+/// decision line and proxy-mcp is gone: the visit is cut at once, both
+/// failures are logged, and its decision is written once the audit
+/// confirms it, never before.
 #[tokio::test]
 #[serial]
-async fn an_mcp_cut_keeps_its_decision_when_the_audit_and_the_proxy_fail() {
+async fn an_mcp_cut_waits_for_no_one_and_is_decided_once_the_audit_answers() {
     let app = TestApp::spawn().await;
     fresh(app).await;
     let g = granted(app, "pr_lines").await;
@@ -907,14 +918,18 @@ async fn an_mcp_cut_keeps_its_decision_when_the_audit_and_the_proxy_fail() {
     let mut conn = app.get_conn().await;
     let row = load(&mut conn, g.visit).await;
     assert_eq!(row.status, "terminated");
-    assert!(row.decision_id.is_some(), "the decision stays on the visit");
+    assert!(row.decision_id.is_none(), "no decision without its line");
+    let mut answering = app.app_state.clone();
+    let _audit = crate::common::fake_audit(&mut answering, true);
+    vauban_web::services::mcp_recheck::decide_undecided_cuts(&answering).await;
+    assert!(load(&mut conn, g.visit).await.decision_id.is_some());
     let text = logs.text();
     assert!(
         text.contains("mcp: terminate IPC dispatch failed"),
         "{text}"
     );
     assert!(
-        text.contains("R0: McpAccessDecision critical emit failed"),
+        text.contains("the audit did not confirm its decision"),
         "{text}"
     );
     fresh(app).await;

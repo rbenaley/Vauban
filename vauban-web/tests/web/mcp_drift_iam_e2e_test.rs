@@ -690,13 +690,13 @@ async fn a_drift_notify_for_an_ended_or_already_cut_visit_does_nothing_more() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Neither stamp of a suspended group lands (database errors on the
-/// visit row): the group is still removed and the visit cut; no group is
-/// left to give back. A removal vauban-access refuses leaves the member in
+/// The stamps of a suspended group are refused once by the database: the
+/// visit's own is written again with its cut, the group is removed and an
+/// overturn can give it back. A removal vauban-access refuses leaves the member in
 /// the group.
 #[tokio::test]
 #[serial]
-async fn a_drift_whose_stamps_fail_still_removes_and_cuts() {
+async fn a_drift_whose_stamps_fail_once_still_removes_and_cuts() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let fx = seed_rule(&mut conn, app, "suspend_group").await;
@@ -706,6 +706,9 @@ async fn a_drift_whose_stamps_fail_still_removes_and_cuts() {
     let mut hold = crate::common::RowHold::take(app, "proxy_sessions", id).await;
     let drift = apply_on(&state, &fx, visit);
     let other = async {
+        hold.wait_for_waiter("UPDATE proxy_sessions SET metadata")
+            .await;
+        let mut hold = hold.pass_on(app, "proxy_sessions", id).await;
         // The removal stamp (by user), then the drifting visit's own.
         hold.cancel_waiter(
             "UPDATE \"proxy_sessions\" SET \"decision_source_group_id\"%\"user_id\"",
@@ -727,7 +730,7 @@ async fn a_drift_whose_stamps_fail_still_removes_and_cuts() {
         .first(&mut conn)
         .await
         .unwrap();
-    assert_eq!(stamped, None, "no group to give back");
+    assert_eq!(stamped, Some(fx.ug_id), "the group an overturn gives back");
 
     // A removal vauban-access refuses: the member stays.
     let fx2 = seed_rule(&mut conn, app, "suspend_group").await;
@@ -922,8 +925,8 @@ async fn a_drift_sanction_that_does_not_land_is_corrected() {
 }
 
 /// The opener key cannot be deactivated, the account cannot be deleted
-/// (database errors): each announced sanction is corrected with the
-/// reason `database_error`, and the visit is cut.
+/// (database errors, at every try): each announced sanction is corrected with
+/// the reason `database_error`, and the visit is cut.
 #[tokio::test]
 #[serial]
 async fn a_drift_sanction_the_database_refuses_is_corrected() {
@@ -953,7 +956,10 @@ async fn a_drift_sanction_the_database_refuses_is_corrected() {
     let mut hold = crate::common::RowHold::take(app, "api_keys", key_id).await;
     let drift = apply_on(&state, &fx, visit);
     let other = async {
-        hold.cancel_waiter("UPDATE \"api_keys\"").await;
+        // The first try and the three that follow it.
+        for _ in 0..4 {
+            hold.cancel_waiter("UPDATE \"api_keys\"").await;
+        }
         hold.commit().await;
     };
     let (got, ()) = tokio::join!(drift, other);
@@ -976,7 +982,9 @@ async fn a_drift_sanction_the_database_refuses_is_corrected() {
     let mut hold = crate::common::RowHold::take(app, "users", fx.subject.user.id).await;
     let drift = apply_on(&state, &fx, visit);
     let other = async {
-        hold.cancel_waiter("").await;
+        for _ in 0..4 {
+            hold.cancel_waiter("").await;
+        }
         hold.commit().await;
     };
     let (got, ()) = tokio::join!(drift, other);
@@ -1291,12 +1299,12 @@ async fn a_drift_on_a_stamped_visit_suspends_the_group_it_came_from() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// The drift's cut fails in the database (no group to remove: IAM
-/// `terminate`): nothing more runs, no mail is queued, and the announced
-/// decision is corrected (`database_error`).
+/// The database refuses the drift's cut once (no group to remove: IAM
+/// `terminate`): the cut is tried again, the visit ends, its decision is
+/// announced once and the mail follows.
 #[tokio::test]
 #[serial]
-async fn a_drift_whose_cut_the_database_refuses_queues_no_mail() {
+async fn a_drift_whose_cut_the_database_refuses_once_still_ends_the_visit_and_mails() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
@@ -1308,23 +1316,29 @@ async fn a_drift_whose_cut_the_database_refuses_queues_no_mail() {
     let mut hold = crate::common::RowHold::take(app, "proxy_sessions", id).await;
     let drift = drift_tool(&state, &fx, visit, "purge_tasks");
     let other = async {
+        // The claim goes through, the cut is refused.
+        hold.wait_for_waiter("UPDATE proxy_sessions SET metadata")
+            .await;
+        let mut hold = hold.pass_on(app, "proxy_sessions", id).await;
         hold.cancel_waiter("UPDATE \"proxy_sessions\"").await;
         hold.commit().await;
     };
     let (got, ()) = tokio::join!(drift, other);
     got.unwrap();
 
-    assert_eq!(session_reason(&mut conn, visit).await.0, "active");
+    assert_eq!(
+        session_reason(&mut conn, visit).await,
+        ("terminated".into(), Some("mandate_drift".into()))
+    );
     let decisions = lines_of(&log, shared::messages::AuditEventType::McpAccessDecision);
-    let correction = decisions.last().expect("a correcting line");
-    assert_eq!(correction["event"], "mcp_access_decision_not_applied");
-    assert_eq!(correction["not_applied"], "database_error");
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0]["reason"], "mandate_drift");
     let mails: i64 = email_outbox::table
         .count()
         .get_result(&mut conn)
         .await
         .unwrap();
-    assert_eq!(mails, 0, "no mail for a drift that did not cut");
+    assert!(mails > 0, "the mail of the drift follows");
     test_db::cleanup(&mut conn).await;
 }
 

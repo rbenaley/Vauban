@@ -26,8 +26,10 @@ use crate::services::access_decision::{
     stamp_live_mcp_source_groups,
 };
 use crate::services::api_key_lifecycle::{ApiKeyLifecycleAction, after_api_key_invalidated};
-use crate::services::audit::emit_audit_critical;
-use crate::services::mcp_recheck::terminate_mcp_with_actor;
+use crate::services::audit::{
+    announce as announce_line, correct as correct_line, emit_audit_critical,
+};
+use crate::services::mcp_persist::{RETRY_WAITS, until_done};
 use crate::services::role_invariants::{
     ChangeIntent, CheckError, RoleSnapshot, check_last_active_superuser, run_serializable,
 };
@@ -78,15 +80,12 @@ pub async fn apply_mandate_drift(
         return Err(format!("invalid session id: {session_id}"));
     };
 
-    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-    let session: Option<ProxySession> = proxy_sessions::table
-        .filter(proxy_sessions::uuid.eq(session_uuid))
-        .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
-        .first(&mut conn)
-        .await
-        .optional()
-        .map_err(|e| format!("session lookup: {e}"))?;
-    let Some(session) = session else {
+    let received = chrono::Utc::now();
+    let found = until_done("visit of a drift", &RETRY_WAITS, || {
+        visit_and_owner(state, session_uuid)
+    })
+    .await?;
+    let Some((session, user_uuid)) = found else {
         refuse(
             state,
             session_id,
@@ -98,13 +97,6 @@ pub async fn apply_mandate_drift(
             "drift notify for an unknown MCP visit: {session_id}"
         ));
     };
-    let user_uuid: Uuid = users::table
-        .filter(users::id.eq(session.user_id))
-        .select(users::uuid)
-        .first(&mut conn)
-        .await
-        .map_err(|e| format!("user lookup: {e}"))?;
-    drop(conn);
     if user_uuid.to_string() != requester_user_id {
         refuse(state, session_id, requester_user_id, REFUSED_USER_MISMATCH).await;
         return Err(format!(
@@ -112,80 +104,42 @@ pub async fn apply_mandate_drift(
         ));
     }
 
-    // Ending one's own visit right after the drift does not escape it.
-    let left_first = drift_takes_over(state, &session).await?;
-    if !left_first && !LIVE.contains(&session.status.as_str()) {
-        return Ok(());
-    }
-    if session.termination_reason.as_deref() == Some("mandate_drift") {
-        return Ok(());
-    }
+    // The sanction is read before anything changes: the rules may name the
+    // group it removes. Unreadable is not "no rule": it is read again.
+    let (group_ids, iam) = until_done("sanction of a drift", &RETRY_WAITS, || {
+        resolve_drift_iam(state, &session, tool)
+    })
+    .await
+    .unwrap_or((Vec::new(), McpDriftIam::SuspendGroup));
 
-    let (group_ids, iam) = resolve_drift_iam(state, &session, tool).await;
-    let mut removed: Vec<i32> = Vec::new();
-    if iam == McpDriftIam::SuspendGroup {
-        stamp_live_mcp_source_groups(state, session.user_id, &group_ids, None).await;
-        stamp_drift_visit(state, session.id, &group_ids).await;
-        for gid in &group_ids {
-            if remove_group_audited(state, &session, &user_uuid, *gid).await {
-                removed.push(*gid);
-            }
-        }
-    }
-
-    // The cut and the pass after it are the drift's own: the visits they
-    // cut keep the groups the drift removed, for an overturn.
-    let removal = GroupRemoval {
-        user_id: session.user_id,
-        group_ids: removed.clone(),
-        reasons: DRIFT_CUT_REASONS,
-    };
-    let cut = during_group_removal(removal.clone(), async {
-        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-        Ok::<bool, String>(
-            terminate_mcp_with_actor(
-                state,
-                &mut conn,
-                state.proxy_mcp.as_ref(),
-                session.id,
-                session_id,
-                Some(&user_uuid.to_string()),
-                "mandate_drift",
-                ACTOR_MANDATE_DRIFT,
-            )
-            .await,
-        )
+    // One notify sanctions a visit, once, even one that ended meanwhile.
+    let claimed = until_done("claim of a drift", &RETRY_WAITS, || {
+        claim_sanction(state, session.id, received)
     })
     .await?;
-
-    match iam {
-        McpDriftIam::RevokeOpenerKey => {
-            apply_revoke_opener_key(state, &session, &user_uuid).await;
-        }
-        McpDriftIam::SoftDeleteUser => {
-            apply_soft_delete_user(state, &session, &user_uuid).await;
-        }
-        McpDriftIam::Terminate | McpDriftIam::SuspendGroup => {}
+    if !claimed {
+        return Ok(());
     }
+    // Read before the sanction: a deleted account is renamed.
+    let requester = crate::services::mcp_mail::requester_name(state, requester_user_id).await;
 
-    if !removed.is_empty() || cut {
-        during_group_removal(
-            removal,
-            crate::services::mcp_recheck::notify_policy_changed(state, None),
-        )
-        .await;
-    }
-    if (cut || left_first)
-        && let Err(e) = crate::services::mcp_mail::queue_mandate_drift(
-            state,
-            session_id,
-            tool,
-            reason,
-            mandate_id,
-            requester_user_id,
-            iam,
-        )
-        .await
+    crate::services::mcp_recheck::cut_then_decide(
+        state,
+        cut_and_sanction(state, &session, &user_uuid, &group_ids, iam),
+    )
+    .await;
+
+    if let Err(e) = crate::services::mcp_mail::queue_mandate_drift(
+        state,
+        session_id,
+        tool,
+        reason,
+        mandate_id,
+        requester_user_id,
+        requester.as_deref(),
+        iam,
+    )
+    .await
     {
         tracing::warn!(
             session_id,
@@ -197,27 +151,160 @@ pub async fn apply_mandate_drift(
     Ok(())
 }
 
-/// How long after its own user ended it a visit still answers for a drift.
-/// The notify crosses one pipe: it is late by milliseconds, not minutes.
+/// End the visit, then apply the sanction. The visit does not wait for the
+/// audit lines of the sanction, and its own decision, which names the
+/// groups the drift took, is announced once they are known.
+async fn cut_and_sanction(
+    state: &AppState,
+    session: &ProxySession,
+    user_uuid: &Uuid,
+    group_ids: &[i32],
+    iam: McpDriftIam,
+) {
+    let suspends = iam == McpDriftIam::SuspendGroup;
+    let taken: &[i32] = if suspends { group_ids } else { &[] };
+    if suspends {
+        stamp_live_mcp_source_groups(state, session.user_id, taken, None).await;
+    }
+    // The cut and the pass after it are the drift's own: the visits they
+    // cut keep the groups the drift removes, for an overturn.
+    let removal = |groups: &[i32]| GroupRemoval {
+        user_id: session.user_id,
+        group_ids: groups.to_vec(),
+        reasons: DRIFT_CUT_REASONS,
+    };
+    let session_id = session.uuid.to_string();
+    let ended = until_done("cut of a drift", &RETRY_WAITS, || {
+        during_group_removal(removal(taken), async {
+            stamp_drift_visit(state, session.id, taken).await?;
+            end_for_drift(state, session, &session_id).await
+        })
+    })
+    .await;
+    if ended == Ok(true) {
+        crate::services::mcp_recheck::decide_or_defer(state, &session_id).await;
+    }
+
+    let mut removed: Vec<i32> = Vec::new();
+    for gid in taken {
+        if remove_group_audited(state, session, user_uuid, *gid).await {
+            removed.push(*gid);
+        }
+    }
+    if removed.len() != taken.len() {
+        // A group that stayed is not one an overturn gives back.
+        let _ = until_done("groups of a drift", &RETRY_WAITS, || {
+            stamp_drift_visit(state, session.id, &removed)
+        })
+        .await;
+    }
+    match iam {
+        McpDriftIam::RevokeOpenerKey => {
+            apply_revoke_opener_key(state, session, user_uuid).await;
+        }
+        McpDriftIam::SoftDeleteUser => {
+            apply_soft_delete_user(state, session, user_uuid).await;
+        }
+        McpDriftIam::Terminate | McpDriftIam::SuspendGroup => {}
+    }
+    during_group_removal(
+        removal(&removed),
+        crate::services::mcp_recheck::notify_policy_changed(state, None),
+    )
+    .await;
+}
+
+/// The MCP visit `session_uuid` and its owner; `None` when there is none.
+async fn visit_and_owner(
+    state: &AppState,
+    session_uuid: Uuid,
+) -> Result<Option<(ProxySession, Uuid)>, String> {
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    proxy_sessions::table
+        .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
+        .filter(proxy_sessions::uuid.eq(session_uuid))
+        .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
+        .select((proxy_sessions::all_columns, users::uuid))
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(|e| format!("session lookup: {e}"))
+}
+
+/// How long after its end a visit still answers for a drift. The notify
+/// crosses one pipe: it is late by milliseconds, not minutes.
 const DRIFT_AFTER_LEAVING: chrono::Duration = chrono::Duration::seconds(60);
 
-/// `true` when the visit's own user ended it within
-/// [`DRIFT_AFTER_LEAVING`]: its end becomes the drift's, once (the update
-/// is the claim), and the sanction applies as to a live visit. Its decision
-/// is written by the next recheck pass, as for any cut left undecided. A
-/// visit anything else ended was already dealt with.
-async fn drift_takes_over(state: &AppState, session: &ProxySession) -> Result<bool, String> {
+/// Key of `proxy_sessions.metadata` on a visit a drift was sanctioned for.
+pub const META_DRIFT_SANCTIONED: &str = "mandate_drift_sanctioned";
+
+/// Take the right to sanction the drift of a visit, once: the update is the
+/// claim. The visit must be open, or have ended since the notify came
+/// (`received`), whoever ended it: expiring or being cut while the database
+/// was away does not escape the sanction. One its own user left may have
+/// ended up to [`DRIFT_AFTER_LEAVING`] before. A visit anything else ended
+/// earlier was already dealt with, and so was one a drift ended.
+async fn claim_sanction(
+    state: &AppState,
+    session_pk: i32,
+    received: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, String> {
     let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-    let claimed = diesel::update(
+    // The key is a constant of this module, bound like any value.
+    let claimed = diesel::sql_query(
+        "UPDATE proxy_sessions \
+         SET metadata = metadata || jsonb_build_object($1::text, true) \
+         WHERE id = $2 \
+           AND metadata->$1::text IS NULL \
+           AND termination_reason IS DISTINCT FROM 'mandate_drift' \
+           AND (status = ANY($3) \
+                OR (status = 'terminated' AND (disconnected_at >= $4 \
+                    OR (disconnected_at > $5 AND decision_by_id = user_id \
+                        AND termination_reason IN ('owner_ended', 'user_terminated')))))",
+    )
+    .bind::<diesel::sql_types::Text, _>(META_DRIFT_SANCTIONED)
+    .bind::<diesel::sql_types::Integer, _>(session_pk)
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(LIVE)
+    .bind::<diesel::sql_types::Timestamptz, _>(received)
+    .bind::<diesel::sql_types::Timestamptz, _>(received - DRIFT_AFTER_LEAVING)
+    .execute(&mut conn)
+    .await
+    .map_err(|e| format!("drift claim: {e}"))?;
+    Ok(claimed == 1)
+}
+
+/// End a claimed visit for its drift. One nobody decided against (its own
+/// user left, the proxy ended it) becomes the drift's; one an
+/// administrator or a check already cut keeps that decision, and only the
+/// sanction follows. `true` when the drift's decision is to be announced.
+async fn end_for_drift(
+    state: &AppState,
+    session: &ProxySession,
+    session_id: &str,
+) -> Result<bool, String> {
+    if crate::services::mcp_recheck::cut_visit(
+        state,
+        session.id,
+        session_id,
+        "mandate_drift",
+        ACTOR_MANDATE_DRIFT,
+    )
+    .await?
+    {
+        return Ok(true);
+    }
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let own_end = proxy_sessions::decision_by_id.eq(session.user_id).and(
+        proxy_sessions::termination_reason.eq_any([
+            crate::services::access_decision::REASON_OWNER_ENDED,
+            "user_terminated",
+        ]),
+    );
+    diesel::update(
         proxy_sessions::table
             .filter(proxy_sessions::id.eq(session.id))
             .filter(proxy_sessions::status.eq("terminated"))
-            .filter(proxy_sessions::termination_reason.eq_any([
-                crate::services::access_decision::REASON_OWNER_ENDED,
-                "user_terminated",
-            ]))
-            .filter(proxy_sessions::decision_by_id.eq(session.user_id))
-            .filter(proxy_sessions::disconnected_at.gt(chrono::Utc::now() - DRIFT_AFTER_LEAVING)),
+            .filter(proxy_sessions::decision_actor.is_null().or(own_end)),
     )
     .set((
         proxy_sessions::termination_reason.eq("mandate_drift"),
@@ -228,8 +315,8 @@ async fn drift_takes_over(state: &AppState, session: &ProxySession) -> Result<bo
     ))
     .execute(&mut conn)
     .await
-    .map_err(|e| format!("drift on an ended visit: {e}"))?;
-    Ok(claimed == 1)
+    .map(|n| n == 1)
+    .map_err(|e| format!("drift on an ended visit: {e}"))
 }
 
 /// Audit a refused drift notify (best effort: nothing was changed).
@@ -258,27 +345,26 @@ async fn refuse(state: &AppState, session_id: &str, requester_user_id: &str, rea
 
 /// The drifting visit's own cut is the drift's: it keeps every group the
 /// drift removes, whether or not another group still grants its asset.
-async fn stamp_drift_visit(state: &AppState, session_pk: i32, group_ids: &[i32]) {
+async fn stamp_drift_visit(
+    state: &AppState,
+    session_pk: i32,
+    group_ids: &[i32],
+) -> Result<(), String> {
     // No group removed: the visit keeps none (its cut is the drift's).
-    let written = async {
-        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-        diesel::update(
-            proxy_sessions::table
-                .filter(proxy_sessions::id.eq(session_pk))
-                .filter(proxy_sessions::decision_id.is_null()),
-        )
-        .set((
-            proxy_sessions::decision_source_group_id.eq(<[i32]>::first(group_ids).copied()),
-            proxy_sessions::decision_source_group_ids.eq(serde_json::json!(group_ids)),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| e.to_string())
-    }
-    .await;
-    if let Err(e) = written {
-        tracing::warn!(session_pk, error = %e, "drift stamp not written");
-    }
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    diesel::update(
+        proxy_sessions::table
+            .filter(proxy_sessions::id.eq(session_pk))
+            .filter(proxy_sessions::decision_id.is_null()),
+    )
+    .set((
+        proxy_sessions::decision_source_group_id.eq(<[i32]>::first(group_ids).copied()),
+        proxy_sessions::decision_source_group_ids.eq(serde_json::json!(group_ids)),
+    ))
+    .execute(&mut conn)
+    .await
+    .map(|_| ())
+    .map_err(|e| format!("drift stamp: {e}"))
 }
 
 /// The audited details of one sanction (`applied: false`, `action`
@@ -325,31 +411,42 @@ async fn announce(
     event_type: AuditEventType,
     details: &serde_json::Value,
 ) -> bool {
-    match emit_audit_critical(state, AuditEvent::new(event_type, details.to_string())).await {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::error!(error = %e, details = %details, "mandate drift sanction not applied: the audit refused it");
-            false
-        }
+    let sent = announce_line(
+        state,
+        AuditEvent::new(event_type, details.to_string()),
+        || AuditEvent::new(event_type, not_applied(details, AUDIT_LATE).to_string()),
+    )
+    .await;
+    if let Err(e) = &sent {
+        tracing::error!(error = %e, details = %details, "mandate drift sanction not applied: the audit refused it");
     }
+    sent.is_ok()
 }
 
-/// Correct an announced sanction that did not land (a refusal is logged).
+/// `reason` of the correction of a sanction the audit answered too late.
+pub const AUDIT_LATE: &str = "audit_not_confirmed";
+
+/// Correct an announced sanction that did not land.
 async fn correct(
     state: &AppState,
     event_type: AuditEventType,
     details: &serde_json::Value,
     reason: &str,
 ) {
-    if let Err(e) = emit_audit_critical(
+    correct_line(
         state,
         AuditEvent::new(event_type, not_applied(details, reason).to_string()),
     )
-    .await
-    {
-        tracing::error!(error = %e, reason, "mandate drift correction not confirmed by the audit");
-    }
+    .await;
 }
+
+/// Waits between two tries of one sanction: a moment without the database
+/// does not spare anyone, and the visit is already closed.
+const SANCTION_WAITS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(200),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(3),
+];
 
 /// Remove the user from one group, audited first; `true` when removed.
 async fn remove_group_audited(
@@ -367,10 +464,12 @@ async fn remove_group_audited(
     if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {
         return false;
     }
-    match state
-        .access_client
-        .remove_group_member(gid, session.user_id)
-        .await
+    match until_done("group removal of a drift", &SANCTION_WAITS, || {
+        state
+            .access_client
+            .remove_group_member(gid, session.user_id)
+    })
+    .await
     {
         Ok(_) => true,
         Err(e) => {
@@ -419,7 +518,7 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
     if !announce(state, AuditEventType::ApiKeyRevoked, &details).await {
         return;
     }
-    let updated = async {
+    let updated = until_done("key revocation of a drift", &SANCTION_WAITS, || async {
         let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
         diesel::update(
             api_keys::table
@@ -430,7 +529,7 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
         .execute(&mut conn)
         .await
         .map_err(|e| e.to_string())
-    }
+    })
     .await;
     match updated {
         Ok(0) => {
@@ -490,60 +589,65 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
         return;
     }
     let pool_ref = &state.db_pool;
-    let tx_outcome = run_serializable::<bool, _>(pool_ref, move |c| {
-        Box::pin(async move {
-            let row: Option<(String, String, bool, bool, bool)> = users::table
-                .filter(users::id.eq(user_id))
-                .filter(users::is_deleted.eq(false))
-                .select((
-                    users::username,
-                    users::email,
-                    users::is_superuser,
-                    users::is_staff,
-                    users::is_active,
-                ))
-                .first(c)
-                .await
-                .optional()
-                .map_err(CheckError::Db)?;
-            let Some((current_username, current_email, b_super, b_staff, b_active)) = row else {
-                return Ok(false);
-            };
-            let before = RoleSnapshot {
-                is_superuser: b_super,
-                is_staff: b_staff,
-                is_active: b_active,
-                is_deleted: false,
-            };
-            match check_last_active_superuser(c, user_id, &before, ChangeIntent::Delete).await {
-                Ok(()) => {}
-                Err(CheckError::Violation(_)) => return Ok(false),
-                Err(e) => return Err(e),
-            }
+    let delete_once = || async {
+        run_serializable::<bool, _>(pool_ref, move |c| {
+            Box::pin(async move {
+                let row: Option<(String, String, bool, bool, bool)> = users::table
+                    .filter(users::id.eq(user_id))
+                    .filter(users::is_deleted.eq(false))
+                    .select((
+                        users::username,
+                        users::email,
+                        users::is_superuser,
+                        users::is_staff,
+                        users::is_active,
+                    ))
+                    .first(c)
+                    .await
+                    .optional()
+                    .map_err(CheckError::Db)?;
+                let Some((current_username, current_email, b_super, b_staff, b_active)) = row
+                else {
+                    return Ok(false);
+                };
+                let before = RoleSnapshot {
+                    is_superuser: b_super,
+                    is_staff: b_staff,
+                    is_active: b_active,
+                    is_deleted: false,
+                };
+                match check_last_active_superuser(c, user_id, &before, ChangeIntent::Delete).await {
+                    Ok(()) => {}
+                    Err(CheckError::Violation(_)) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
 
-            diesel::delete(user_groups::table.filter(user_groups::user_id.eq(user_id)))
-                .execute(c)
-                .await
-                .map_err(CheckError::Db)?;
+                diesel::delete(user_groups::table.filter(user_groups::user_id.eq(user_id)))
+                    .execute(c)
+                    .await
+                    .map_err(CheckError::Db)?;
 
-            let now = chrono::Utc::now();
-            let suffix = format!("_deleted_{}", now.timestamp_millis());
-            diesel::update(users::table.filter(users::id.eq(user_id)))
-                .set((
-                    users::is_deleted.eq(true),
-                    users::is_active.eq(false),
-                    users::deleted_at.eq(now),
-                    users::updated_at.eq(now),
-                    users::username.eq(format!("{current_username}{suffix}")),
-                    users::email.eq(format!("{current_email}{suffix}")),
-                ))
-                .execute(c)
-                .await
-                .map_err(CheckError::Db)?;
-            Ok(true)
+                let now = chrono::Utc::now();
+                let suffix = format!("_deleted_{}", now.timestamp_millis());
+                diesel::update(users::table.filter(users::id.eq(user_id)))
+                    .set((
+                        users::is_deleted.eq(true),
+                        users::is_active.eq(false),
+                        users::deleted_at.eq(now),
+                        users::updated_at.eq(now),
+                        users::username.eq(format!("{current_username}{suffix}")),
+                        users::email.eq(format!("{current_email}{suffix}")),
+                    ))
+                    .execute(c)
+                    .await
+                    .map_err(CheckError::Db)?;
+                Ok(true)
+            })
         })
-    })
-    .await;
+        .await
+        .map_err(|e| format!("{e:?}"))
+    };
+    let tx_outcome = until_done("account deletion of a drift", &SANCTION_WAITS, delete_once).await;
 
     match tx_outcome {
         Ok(true) => {
@@ -573,7 +677,7 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
         Err(e) => {
             tracing::warn!(
                 user_id,
-                error = ?e,
+                error = %e,
                 "mandate drift: soft_delete_user failed (session still cut)"
             );
             correct(
@@ -587,83 +691,76 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
     }
 }
 
-/// Groups for `suspend_group` plus the max-severity IAM among matching MCP rules.
+/// Groups for `suspend_group` plus the max-severity IAM among matching MCP
+/// rules. `Err`: the rules could not be read.
 async fn resolve_drift_iam(
     state: &AppState,
     session: &ProxySession,
     tool: &str,
-) -> (Vec<i32>, McpDriftIam) {
+) -> Result<(Vec<i32>, McpDriftIam), String> {
+    let rules = load_matching_rules(state, session, tool)
+        .await
+        .map_err(|e| format!("rules of a drift: {e}"))?;
     if let Some(gid) = session.decision_source_group_id {
-        let iams = load_group_iams(state, session, tool, gid)
-            .await
-            .unwrap_or_default();
-        return (vec![gid], max_severity(iams));
+        // Only the rules of the group the visit came from.
+        let iams: Vec<McpDriftIam> = rules
+            .iter()
+            .flat_map(|(groups, iams)| groups.iter().zip(iams))
+            .filter(|(g, _)| **g == gid)
+            .map(|(_, iam)| *iam)
+            .collect();
+        return Ok((vec![gid], max_severity(iams)));
     }
-    match load_matching_rules(state, session, tool).await {
+    Ok(match rules {
         Some((groups, iams)) => (groups, max_severity(iams)),
         None => (Vec::new(), McpDriftIam::SuspendGroup),
-    }
+    })
 }
 
-/// The IAMs of the matching MCP rules of group `gid` only.
-async fn load_group_iams(
-    state: &AppState,
-    session: &ProxySession,
-    tool: &str,
-    gid: i32,
-) -> Option<Vec<McpDriftIam>> {
-    load_matching_rules(state, session, tool)
-        .await
-        .map(|(groups, iams)| {
-            groups
-                .into_iter()
-                .zip(iams)
-                .filter(|(g, _)| *g == gid)
-                .map(|(_, iam)| iam)
-                .collect()
-        })
-}
+type GroupsAndIams = (Vec<i32>, Vec<McpDriftIam>);
 
+/// The groups whose MCP rules in force cover the visit, and what each does
+/// on a drift; those whose rules ask a plan for `tool` when there are any.
+/// `None`: no rule covers it any more.
 async fn load_matching_rules(
     state: &AppState,
     session: &ProxySession,
     tool: &str,
-) -> Option<(Vec<i32>, Vec<McpDriftIam>)> {
-    let mut conn = state.db_pool.get().await.ok()?;
+) -> Result<Option<GroupsAndIams>, String> {
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
 
     let member_of: Vec<i32> = user_groups::table
         .filter(user_groups::user_id.eq(session.user_id))
         .select(user_groups::group_id)
         .load::<i32>(&mut conn)
         .await
-        .ok()?;
+        .map_err(|e| e.to_string())?;
     if member_of.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    let virtual_uuid = Uuid::parse_str(VIRTUAL_ALL_ASSETS_UUID).ok()?;
+    let virtual_uuid = Uuid::parse_str(VIRTUAL_ALL_ASSETS_UUID).map_err(|e| e.to_string())?;
     let virtual_all_id: Option<i32> = asset_groups::table
         .filter(asset_groups::uuid.eq(virtual_uuid))
         .select(asset_groups::id)
         .first::<i32>(&mut conn)
         .await
         .optional()
-        .ok()
-        .flatten();
+        .map_err(|e| e.to_string())?;
 
     let mut asset_group_ids: Vec<i32> = asset_asset_groups::table
         .filter(asset_asset_groups::asset_id.eq(session.asset_id))
         .select(asset_asset_groups::asset_group_id)
         .load::<i32>(&mut conn)
         .await
-        .ok()?;
+        .map_err(|e| e.to_string())?;
     if let Some(vid) = virtual_all_id
         && !asset_group_ids.contains(&vid)
     {
         asset_group_ids.push(vid);
     }
     if asset_group_ids.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     // Only the rules in force: an expired rule, or one not valid yet,
@@ -692,7 +789,7 @@ async fn load_matching_rules(
         ))
         .load(&mut conn)
         .await
-        .ok()?;
+        .map_err(|e| e.to_string())?;
 
     let mut groups: Vec<i32> = Vec::new();
     let mut group_iams: Vec<McpDriftIam> = Vec::new();
@@ -724,12 +821,12 @@ async fn load_matching_rules(
     }
 
     if !plan_groups.is_empty() {
-        return Some((plan_groups, plan_iams));
+        return Ok(Some((plan_groups, plan_iams)));
     }
     if groups.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some((groups, group_iams))
+    Ok(Some((groups, group_iams)))
 }
 
 #[cfg(test)]
@@ -774,7 +871,7 @@ mod tests {
     fn apply_always_cuts_and_iam_matches_enum() {
         let src = include_str!("mcp_drift.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
-        assert!(prod.contains("terminate_mcp_with_actor"));
+        assert!(prod.contains("cut_visit("));
         assert!(prod.contains("mandate_drift"));
         assert!(prod.contains("queue_mandate_drift"));
         assert!(prod.contains("resolve_drift_iam"));

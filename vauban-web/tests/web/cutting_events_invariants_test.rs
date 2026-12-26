@@ -457,7 +457,11 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
 
     let seam = read("services/rule_revoke.rs");
     let body = fn_body(prod(&seam), "revoke_sessions_for_rule_change").expect("seam");
-    assert!(body.contains("terminate_live_session(") && body.contains("wire_reason"));
+    assert!(body.contains("end_visits(") && body.contains("wire_reason"));
+    let all = fn_body(prod(&seam), "end_visits").expect("end_visits");
+    assert!(all.contains("end_each("));
+    let each = fn_body(prod(&seam), "end_each").expect("end_each");
+    assert!(each.contains("terminate_live_session("));
     let select = fn_body(prod(&seam), "covered_ticket_ids").expect("select");
     assert!(
         select.contains("ticket.mcp"),

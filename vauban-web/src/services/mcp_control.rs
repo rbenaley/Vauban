@@ -110,28 +110,33 @@ pub fn hitl_decision_audit_details(
 }
 
 /// Send a supervisor's HITL decision line through the confirmed audit
-/// path; `Err` when the audit did not confirm it.
+/// path; `Err` when the audit did not confirm it. A decision whose answer
+/// did not come in time may be written all the same: its correction follows
+/// (`audit_not_confirmed`), since it is not sent to the proxy.
 pub async fn audit_hitl_decision(
     state: &AppState,
     details: &serde_json::Value,
 ) -> Result<(), String> {
-    let event = crate::ipc::AuditEvent::new(
-        shared::messages::AuditEventType::McpHitlDecided,
-        details.to_string(),
-    )
-    .user(
-        details["actor_user_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-    )
-    .session(
-        details["session_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-    );
-    crate::services::emit_audit_critical(state, event).await
+    let line = |details: &serde_json::Value| {
+        let text = |key: &str| details[key].as_str().unwrap_or_default().to_string();
+        crate::ipc::AuditEvent::new(
+            shared::messages::AuditEventType::McpHitlDecided,
+            details.to_string(),
+        )
+        .user(text("actor_user_id"))
+        .session(text("session_id"))
+    };
+    if details["event"] == HITL_DECISION_NOT_APPLIED_EVENT {
+        crate::services::audit::correct(state, line(details)).await;
+        return Ok(());
+    }
+    crate::services::audit::announce(state, line(details), || {
+        let mut correction = details.clone();
+        correction["event"] = HITL_DECISION_NOT_APPLIED_EVENT.into();
+        correction["reason"] = "audit_not_confirmed".into();
+        line(&correction)
+    })
+    .await
 }
 
 /// Forward HITL approve|deny to the proxy.
@@ -156,29 +161,38 @@ fn ensure_mcp(session: &ProxySession) -> AppResult<()> {
 
 /// Moves a session that is still live or suspended, in one statement, so
 /// a notify or control racing a termination cannot bring an ended session
-/// back. `None` when nothing moved.
+/// back. `None` when nothing moved. The proxy has already done it: a write
+/// the database refuses is tried again, briefly, so that it never lands
+/// after a newer one.
 async fn set_status_if_open(
     state: &AppState,
     session_uuid: Uuid,
     status: SessionStatus,
 ) -> AppResult<Option<ProxySession>> {
-    let mut conn = state
-        .db_pool
-        .get()
+    const WAITS: [std::time::Duration; 2] = [
+        std::time::Duration::from_millis(200),
+        std::time::Duration::from_secs(1),
+    ];
+    crate::services::mcp_persist::until_done("state of an MCP visit", &WAITS, || async {
+        let mut conn = state
+            .db_pool
+            .get()
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+        diesel::update(
+            proxy_sessions
+                .filter(uuid_col.eq(session_uuid))
+                // The MCP proxy speaks for MCP visits only.
+                .filter(crate::schema::proxy_sessions::session_type.eq(SessionType::Mcp))
+                .filter(status_col.eq_any(SessionStatus::OPEN_AS_STR)),
+        )
+        .set(status_col.eq(status.as_str()))
+        .get_result::<ProxySession>(&mut conn)
         .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
-    diesel::update(
-        proxy_sessions
-            .filter(uuid_col.eq(session_uuid))
-            // The MCP proxy speaks for MCP visits only.
-            .filter(crate::schema::proxy_sessions::session_type.eq(SessionType::Mcp))
-            .filter(status_col.eq_any(SessionStatus::OPEN_AS_STR)),
-    )
-    .set(status_col.eq(status.as_str()))
-    .get_result::<ProxySession>(&mut conn)
+        .optional()
+        .map_err(AppError::Database)
+    })
     .await
-    .optional()
-    .map_err(AppError::Database)
 }
 
 /// Apply proxy→web `McpSessionStateNotify` (envelope auto-suspend / resume).
@@ -225,37 +239,46 @@ pub async fn apply_proxy_state_notify(
 
 /// The proxy ended a visit by itself (an expired visit, a client identity
 /// drift, a foreign `Mcp-Session-Id`): record the end and its reason. A
-/// visit web already ended stays as it is.
+/// visit web already ended stays as it is. The visit is over in the proxy
+/// whatever happens here, so the write is tried again while the database is
+/// away.
 async fn apply_proxy_termination(
     state: &AppState,
     session_uuid: Uuid,
     reason: &str,
 ) -> AppResult<()> {
     use crate::schema::proxy_sessions::dsl::{disconnected_at, termination_reason};
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
     let reason: String = reason.chars().take(200).collect();
-    let ended: Option<i32> = diesel::update(
-        proxy_sessions
-            .filter(uuid_col.eq(session_uuid))
-            // The MCP proxy speaks for MCP visits only.
-            .filter(crate::schema::proxy_sessions::session_type.eq(SessionType::Mcp))
-            .filter(status_col.eq_any(SessionStatus::OPEN_AS_STR)),
+    let ended_at = chrono::Utc::now();
+    let ended: Option<i32> = crate::services::mcp_persist::until_done(
+        "end of an MCP visit",
+        &crate::services::mcp_persist::RETRY_WAITS,
+        || async {
+            let mut conn = state
+                .db_pool
+                .get()
+                .await
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+            diesel::update(
+                proxy_sessions
+                    .filter(uuid_col.eq(session_uuid))
+                    // The MCP proxy speaks for MCP visits only.
+                    .filter(crate::schema::proxy_sessions::session_type.eq(SessionType::Mcp))
+                    .filter(status_col.eq_any(SessionStatus::OPEN_AS_STR)),
+            )
+            .set((
+                status_col.eq(SessionStatus::Terminated.as_str()),
+                disconnected_at.eq(Some(ended_at)),
+                termination_reason.eq(Some(reason.as_str())),
+            ))
+            .returning(crate::schema::proxy_sessions::id)
+            .get_result(&mut conn)
+            .await
+            .optional()
+            .map_err(AppError::Database)
+        },
     )
-    .set((
-        status_col.eq(SessionStatus::Terminated.as_str()),
-        disconnected_at.eq(Some(chrono::Utc::now())),
-        termination_reason.eq(Some(reason.clone())),
-    ))
-    .returning(crate::schema::proxy_sessions::id)
-    .get_result(&mut conn)
-    .await
-    .optional()
-    .map_err(AppError::Database)?;
-    drop(conn);
+    .await?;
     if let Some(id) = ended {
         show_recording_of_ended_visit(state, id);
         info!(session_id = %session_uuid, reason = %reason, "MCP visit ended by the proxy");
@@ -270,9 +293,6 @@ async fn apply_proxy_termination(
 /// seals what a dead proxy left. A look at a visit already done is a no-op.
 pub(crate) fn show_recording_of_ended_visit(state: &AppState, session_pk: i32) {
     use crate::services::recording_hydrator::{enqueue_hydration, mcp_place};
-    if !state.config.recording.mcp_recording_enabled() {
-        return;
-    }
     // Its own task and connection: some callers still hold theirs.
     let state = state.clone();
     std::mem::drop(tokio::spawn(async move {

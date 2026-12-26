@@ -70,6 +70,30 @@ fn map_not_found(e: AppError, what: &'static str) -> AppError {
     e
 }
 
+/// Refused on an MCP rule: a visit of zero seconds is no visit, and "no
+/// limit" is said by leaving the setting out.
+const MCP_DURATION_REFUSED: &str = "max_session_duration must be at least 1 second on an MCP access rule; leave it out for no limit";
+
+fn check_mcp_duration(protocols: &[String], asked: Option<i32>) -> AppResult<()> {
+    if protocols.iter().any(|p| p == "mcp") && asked.is_some_and(|secs| secs <= 0) {
+        return Err(AppError::Validation(MCP_DURATION_REFUSED.to_string()));
+    }
+    Ok(())
+}
+
+/// One audit line per rule written through the API.
+fn audit_rule(
+    state: &AppState,
+    user: &AuthUser,
+    event: shared::messages::AuditEventType,
+    details: String,
+) {
+    crate::services::emit_audit(
+        state,
+        crate::ipc::AuditEvent::new(event, details).user(user.uuid.clone()),
+    );
+}
+
 /// List all access rules with enriched group names.
 pub async fn list_access_rules(
     State(state): State<AppState>,
@@ -140,6 +164,7 @@ pub async fn create_access_rule(
         .allowed_protocols
         .unwrap_or_else(|| vec!["ssh".to_string(), "rdp".to_string()]);
     let mcp = protocols.iter().any(|p| p == "mcp");
+    check_mcp_duration(&protocols, request.max_session_duration)?;
 
     let data = AccessRuleData {
         name: sanitize(&request.name),
@@ -162,7 +187,7 @@ pub async fn create_access_rule(
 
     let info = state
         .access_client
-        .create_access_rule(data, Some(user.uuid.clone()))
+        .create_access_rule(data.clone(), Some(user.uuid.clone()))
         .await
         .map_err(|e| {
             if let AppError::Ipc(ref msg) = e
@@ -175,6 +200,12 @@ pub async fn create_access_rule(
             }
             e
         })?;
+    audit_rule(
+        &state,
+        &user,
+        shared::messages::AuditEventType::AccessRuleCreated,
+        crate::services::mcp_attribute_diff::mcp_rule_whole_details(&info.uuid, &data),
+    );
     if mcp {
         crate::services::rule_revoke::revoke_sessions_for_rule_change(
             &state,
@@ -219,9 +250,18 @@ pub async fn update_access_rule(
         .get_access_rule(&rule_uuid_str)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
+    let before = crate::services::mcp_attribute_diff::rule_data(&info);
     let was_mcp = info.allowed_protocols.iter().any(|p| p == "mcp");
     let user_group_id = info.user_group_id;
     let asset_group_id = info.asset_group_id;
+
+    check_mcp_duration(
+        request
+            .allowed_protocols
+            .as_deref()
+            .unwrap_or(&info.allowed_protocols),
+        request.max_session_duration,
+    )?;
 
     let data = AccessRuleData {
         name: request
@@ -257,9 +297,20 @@ pub async fn update_access_rule(
 
     let updated = state
         .access_client
-        .update_access_rule(&rule_uuid_str, data, Some(user.uuid.clone()))
+        .update_access_rule(&rule_uuid_str, data.clone(), Some(user.uuid.clone()))
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
+    let changes = crate::services::mcp_attribute_diff::mcp_rule_changes(&before, &data);
+    audit_rule(
+        &state,
+        &user,
+        shared::messages::AuditEventType::AccessRuleUpdated,
+        crate::services::mcp_attribute_diff::access_rule_updated_details(
+            &rule_uuid_str,
+            &data.name,
+            &changes,
+        ),
+    );
     if was_mcp || updated.allowed_protocols.iter().any(|p| p == "mcp") {
         crate::services::rule_revoke::revoke_sessions_for_rule_change(
             &state,
@@ -307,6 +358,15 @@ pub async fn delete_access_rule(
         .delete_access_rule(&rule_uuid_str)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
+    audit_rule(
+        &state,
+        &user,
+        shared::messages::AuditEventType::AccessRuleDeleted,
+        crate::services::mcp_attribute_diff::mcp_rule_whole_details(
+            &rule_uuid_str,
+            &crate::services::mcp_attribute_diff::rule_data(&previous),
+        ),
+    );
     if mcp {
         crate::services::rule_revoke::revoke_sessions_for_rule_change(
             &state,

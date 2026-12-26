@@ -51,9 +51,11 @@ fn instant(raw: Option<&str>) -> Value {
 }
 
 /// Everything an MCP access rule decides, tools apart.
-fn rule_settings(d: &AccessRuleData) -> [(&'static str, Value); 9] {
+fn rule_settings(d: &AccessRuleData) -> [(&'static str, Value); 13] {
     [
         ("name", json!(d.name)),
+        ("description", json!(d.description)),
+        ("allowed_protocols", json!(d.allowed_protocols)),
         ("user_group_id", json!(d.user_group_id)),
         ("asset_group_id", json!(d.asset_group_id)),
         ("valid_from", instant(d.valid_from.as_deref())),
@@ -61,12 +63,15 @@ fn rule_settings(d: &AccessRuleData) -> [(&'static str, Value); 9] {
         ("is_active", json!(d.is_active)),
         ("priority", json!(d.priority)),
         ("require_approval", json!(d.require_approval)),
+        ("require_mfa", json!(d.require_mfa)),
+        ("max_session_duration", json!(d.max_session_duration)),
         ("mcp_drift_iam", json!(d.mcp_drift_iam)),
     ]
 }
 
-/// Every setting an edit of an MCP rule changed: tools, groups, dates,
-/// activation, priority, approval, drift sanction.
+/// Every setting an edit of an MCP rule changed: tools, name, protocols,
+/// groups, dates, activation, priority, approval, second factor, duration,
+/// drift sanction.
 pub fn mcp_rule_changes(before: &AccessRuleData, after: &AccessRuleData) -> Value {
     let mut changes = mcp_rule_tool_changes(
         before.mcp_allowed_tools.as_deref(),
@@ -187,6 +192,10 @@ mod tests {
         assert_eq!(mcp_rule_changes(&rule(), &same), json!({}));
         let edited = AccessRuleData {
             name: "New".into(),
+            description: Some("why".into()),
+            allowed_protocols: vec!["mcp".into(), "ssh".into()],
+            require_mfa: true,
+            max_session_duration: Some(600),
             user_group_id: 3,
             asset_group_id: 4,
             valid_from: Some("soon".into()),
@@ -200,7 +209,7 @@ mod tests {
         };
         assert_eq!(
             access_rule_updated_details("r1", "New", &mcp_rule_changes(&rule(), &edited)),
-            r#"{"changes":{"asset_group_id":{"after":4,"before":2},"is_active":{"after":false,"before":true},"mcp_allowed_tools":{"after":[],"before":["echo"]},"mcp_drift_iam":{"after":"soft_delete_user","before":"terminate"},"name":{"after":"New","before":"Rule"},"priority":{"after":9,"before":0},"require_approval":{"after":true,"before":false},"user_group_id":{"after":3,"before":1},"valid_from":{"after":"soon","before":null},"valid_until":{"after":null,"before":"2027-01-01T00:00:00+00:00"}},"name":"New","rule":"r1"}"#
+            r#"{"changes":{"allowed_protocols":{"after":["mcp","ssh"],"before":["mcp"]},"asset_group_id":{"after":4,"before":2},"description":{"after":"why","before":null},"is_active":{"after":false,"before":true},"max_session_duration":{"after":600,"before":null},"mcp_allowed_tools":{"after":[],"before":["echo"]},"mcp_drift_iam":{"after":"soft_delete_user","before":"terminate"},"name":{"after":"New","before":"Rule"},"priority":{"after":9,"before":0},"require_approval":{"after":true,"before":false},"require_mfa":{"after":true,"before":false},"user_group_id":{"after":3,"before":1},"valid_from":{"after":"soon","before":null},"valid_until":{"after":null,"before":"2027-01-01T00:00:00+00:00"}},"name":"New","rule":"r1"}"#
         );
     }
 
@@ -209,7 +218,7 @@ mod tests {
     fn a_created_or_deleted_rule_is_written_whole() {
         assert_eq!(
             mcp_rule_whole_details("r1", &rule()),
-            r#"{"asset_group_id":2,"is_active":true,"mcp_allowed_tools":["echo"],"mcp_drift_iam":"terminate","mcp_hitl_tools":null,"mcp_require_plan_tools":null,"name":"Rule","priority":0,"require_approval":false,"rule":"r1","user_group_id":1,"valid_from":null,"valid_until":"2027-01-01T00:00:00+00:00"}"#
+            r#"{"allowed_protocols":["mcp"],"asset_group_id":2,"description":null,"is_active":true,"max_session_duration":null,"mcp_allowed_tools":["echo"],"mcp_drift_iam":"terminate","mcp_hitl_tools":null,"mcp_require_plan_tools":null,"name":"Rule","priority":0,"require_approval":false,"require_mfa":false,"rule":"r1","user_group_id":1,"valid_from":null,"valid_until":"2027-01-01T00:00:00+00:00"}"#
         );
     }
 

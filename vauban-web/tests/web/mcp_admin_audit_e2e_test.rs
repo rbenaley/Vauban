@@ -666,7 +666,10 @@ async fn an_approval_whose_write_fails_after_its_audit_is_corrected() {
     let form = [("tool_name", "read"), ("shown", fp.as_str())];
     let approve = post(&server, app, &f, &path, &form);
     let other = async {
-        hold.cancel_waiter("UPDATE \"assets\"").await;
+        // The first try and the three that follow it.
+        for _ in 0..4 {
+            hold.cancel_waiter("UPDATE \"assets\"").await;
+        }
         hold.commit().await;
     };
     let (flash, ()) = tokio::join!(approve, other);

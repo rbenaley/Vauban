@@ -926,7 +926,7 @@ fn recording_fake_vault() -> (Arc<VaultCryptoClient>, SealRequests) {
 
 /// The audit lines of `action`, once at least `want` arrived, or what
 /// arrived in 5 s.
-async fn audited(
+pub(crate) async fn audited(
     audit: &crate::common::AuditLog,
     action: &str,
     want: usize,
@@ -2285,7 +2285,7 @@ pub(crate) fn access_with_diagnostic_token(database_url: &str) -> Arc<AccessIpcC
 }
 
 /// Fake supervisor that brokers every TCP connect.
-fn supervisor_that_connects() -> Arc<SupervisorClient> {
+pub(crate) fn supervisor_that_connects() -> Arc<SupervisorClient> {
     let (sup, web_side) = IpcChannel::pair().unwrap();
     let (read_fd, write_fd) = (web_side.read_fd(), web_side.write_fd());
     std::mem::forget(web_side);
@@ -2408,7 +2408,10 @@ async fn discover_failure_shows_the_constant_message_not_the_upstream_text() {
 }
 
 /// Bench for a Discover that reaches a proxy answering `tools`.
-fn discover_bench(app: &TestApp, tools: &[&str]) -> (TestServer, crate::common::AuditLog) {
+pub(crate) fn discover_bench(
+    app: &TestApp,
+    tools: &[&str],
+) -> (TestServer, crate::common::AuditLog) {
     discover_bench_audited(app, tools, true)
 }
 
@@ -2432,7 +2435,7 @@ fn discover_bench_audited(
 }
 
 /// The tool names in an asset's stored catalogue.
-async fn stored_catalogue(
+pub(crate) async fn stored_catalogue(
     conn: &mut diesel_async::AsyncPgConnection,
     asset_id: i32,
 ) -> Vec<String> {
@@ -3442,7 +3445,7 @@ async fn discovery_needs_an_mcp_asset_and_a_brokered_upstream() {
     let mut state = proxy.state(app);
     state.access_client = access_with_diagnostic_token(app.config.database.url.expose_secret());
 
-    let err = discover_tools_from_upstream(&state, &ssh, &admin_uuid)
+    let err = discover_tools_from_upstream(&state, &ssh, &admin_uuid, "admin")
         .await
         .unwrap_err();
     assert!(
@@ -3450,7 +3453,7 @@ async fn discovery_needs_an_mcp_asset_and_a_brokered_upstream() {
         "{err}"
     );
     state.supervisor = None;
-    let err = discover_tools_from_upstream(&state, &asset, &admin_uuid)
+    let err = discover_tools_from_upstream(&state, &asset, &admin_uuid, "admin")
         .await
         .unwrap_err();
     assert!(
@@ -3458,7 +3461,7 @@ async fn discovery_needs_an_mcp_asset_and_a_brokered_upstream() {
         "{err}"
     );
     state.supervisor = Some(supervisor(Some(false)));
-    let err = discover_tools_from_upstream(&state, &asset, &admin_uuid)
+    let err = discover_tools_from_upstream(&state, &asset, &admin_uuid, "admin")
         .await
         .unwrap_err();
     assert!(
@@ -3467,7 +3470,7 @@ async fn discovery_needs_an_mcp_asset_and_a_brokered_upstream() {
         "{err}"
     );
     state.supervisor = Some(supervisor(None));
-    let err = discover_tools_from_upstream(&state, &asset, &admin_uuid)
+    let err = discover_tools_from_upstream(&state, &asset, &admin_uuid, "admin")
         .await
         .unwrap_err();
     assert!(err.to_string().contains("MCP discover TcpConnect"), "{err}");

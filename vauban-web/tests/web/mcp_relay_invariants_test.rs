@@ -59,12 +59,15 @@ fn mcp_control_pipe_has_a_single_reader_that_reaps_live_rows() {
         "two pumps on the MCP control pipe split frames (Message too large)"
     );
     let start = src.find("\"mcp_proxy\",").expect("mcp_proxy pump");
-    let pump = &src[start..start + 800];
-    assert_eq!(
-        pump.matches("terminate_live_mcp_on_proxy_restart").count(),
-        2,
-        "reap live MCP rows before and after the control pump"
-    );
+    let pump = &src[start..start + 1100];
+    // Before: only the visits older than this link (B17); after: every one.
+    let before = pump.find("reap_left_over_visits(").expect("boot reap");
+    let pumped = pump.find("process_incoming()").expect("pump");
+    let after = pump
+        .find("terminate_live_mcp_on_proxy_restart(")
+        .expect("reap after the pump");
+    assert!(before < pumped && pumped < after, "a reap on each side");
+    assert!(pump.contains("client_clone.linked_at()"));
 }
 
 #[test]

@@ -1114,6 +1114,13 @@ pub async fn update_user_web(
     // cannot both succeed: SERIALIZABLE detects the rw-dependency cycle
     // and the loser is either retried (and re-checked against the new
     // post-commit state) or returned with `LastActiveSuperuserDemote`.
+    let closer = if old_is_active && !is_active {
+        crate::services::session_termination::decided_by(&state, &auth_user.uuid).await
+    } else {
+        None
+    };
+    crate::services::access_decision::stamp_account_closer(&state, user_id, closer).await;
+
     let pool_ref = &state.db_pool;
     let form_ref = &form;
     let pwd_ref = &password_hash;
@@ -1283,14 +1290,7 @@ pub async fn update_user_web(
             // correctness benefit (the tx already committed when we
             // get here).
             if old_is_active && !is_active {
-                deactivate_user(
-                    &state,
-                    user_id,
-                    &user_uuid,
-                    "account_deactivated",
-                    crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
-                )
-                .await;
+                deactivate_user(&state, user_id, &user_uuid, "account_deactivated", closer).await;
             } else if !old_is_active && is_active {
                 reactivate_user(&state, user_id).await;
             }
@@ -1530,6 +1530,9 @@ pub async fn delete_user_web(
     // counting "2 active superusers" then each soft-deleting one of
     // them ended up with zero superusers. The SERIALIZABLE wrap
     // collapses that race.
+    let closer = crate::services::session_termination::decided_by(&state, &auth_user.uuid).await;
+    crate::services::access_decision::stamp_account_closer(&state, user_id, closer).await;
+
     let pool_ref = &state.db_pool;
     let tx_outcome = run_serializable::<bool, _>(pool_ref, move |c| {
         Box::pin(async move {
@@ -1611,14 +1614,7 @@ pub async fn delete_user_web(
 
     match tx_outcome {
         Ok(true) => {
-            deactivate_user(
-                &state,
-                user_id,
-                &user_uuid,
-                "account_deleted",
-                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
-            )
-            .await;
+            deactivate_user(&state, user_id, &user_uuid, "account_deleted", closer).await;
             // Audit: user deletion is destructive -> critical (durable ack).
             if let Err(e) = crate::services::emit_audit_critical(
                 &state,
@@ -2823,10 +2819,12 @@ pub async fn deactivate_user(
 ) {
     use crate::models::session::{ProxySession, SessionStatus};
 
-    let mut conn = match state.db_pool.get().await {
-        Ok(conn) => conn,
-        Err(_) => return,
-    };
+    // Again after the account is closed: a visit opened meanwhile, or one
+    // the periodic check has just ended.
+    crate::services::access_decision::stamp_account_closer(state, user_id, decided_by).await;
+
+    // No connection is held across a step below: each takes its own, so two
+    // accounts closed at once never wait for each other's.
 
     // 1. Delete all auth sessions + force-logout all browser tabs via
     //    WebSocket (shared revocation seam, also used on role change and
@@ -2842,37 +2840,45 @@ pub async fn deactivate_user(
     //    fields, hydration enqueue and proxy-side force-close --
     //    including the IACS terminate IPC that this sweep previously
     //    lacked.
-    let active_sessions: Vec<ProxySession> = proxy_sessions::table
-        .filter(proxy_sessions::user_id.eq(user_id))
-        .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
-        .load(&mut conn)
-        .await
-        .unwrap_or_default();
+    let active_sessions: Vec<ProxySession> = match state.db_pool.get().await {
+        Ok(mut conn) => proxy_sessions::table
+            .filter(proxy_sessions::user_id.eq(user_id))
+            .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
+            .load(&mut conn)
+            .await
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
 
-    for session in &active_sessions {
-        if let Err(e) = crate::services::session_termination::terminate_live_session(
-            state, session, reason, decided_by,
-        )
-        .await
-        {
-            tracing::warn!(
-                session_uuid = %session.uuid,
-                user_id = user_id,
-                error = %e,
-                "deactivate_user: failed to terminate live proxy session"
-            );
+    crate::services::mcp_recheck::cut_then_decide(state, async {
+        for session in &active_sessions {
+            if let Err(e) = crate::services::session_termination::terminate_live_session(
+                state, session, reason, decided_by,
+            )
+            .await
+            {
+                tracing::warn!(
+                    session_uuid = %session.uuid,
+                    user_id = user_id,
+                    error = %e,
+                    "deactivate_user: failed to terminate live proxy session"
+                );
+            }
         }
-    }
+    })
+    .await;
 
     // 3. Disable all active API keys
-    let _ = diesel::update(
-        api_keys::table
-            .filter(api_keys::user_id.eq(user_id))
-            .filter(api_keys::is_active.eq(true)),
-    )
-    .set(api_keys::is_active.eq(false))
-    .execute(&mut conn)
-    .await;
+    if let Ok(mut conn) = state.db_pool.get().await {
+        let _ = diesel::update(
+            api_keys::table
+                .filter(api_keys::user_id.eq(user_id))
+                .filter(api_keys::is_active.eq(true)),
+        )
+        .set(api_keys::is_active.eq(false))
+        .execute(&mut conn)
+        .await;
+    }
 
     // 4. Broadcast session updates (once for the whole batch)
     if !active_sessions.is_empty() {

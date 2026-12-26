@@ -705,6 +705,9 @@ pub async fn update_asset(
         )
         .user(user.uuid.clone()),
     );
+    let detail = detail_of(&mut conn, asset.clone()).await;
+    // Given back before the visits are cut: each cut takes its own.
+    drop(conn);
     if mcp_upstream_moved {
         crate::services::session_termination::end_visits_on_reconfigured_asset(
             &state, asset.id, actor_id,
@@ -720,9 +723,9 @@ pub async fn update_asset(
             .parse()
             .expect("UUID format produces valid header value");
         response_headers.insert("HX-Redirect", redirect_value);
-        (response_headers, Json(detail_of(&mut conn, asset).await)).into_response()
+        (response_headers, Json(detail)).into_response()
     } else {
-        Json(detail_of(&mut conn, asset).await).into_response()
+        Json(detail).into_response()
     }
 }
 

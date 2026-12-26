@@ -24,10 +24,7 @@ use crate::ipc::{McpSessionUpdateRequest, ProxyMcpClient};
 use crate::models::asset::Asset;
 use crate::models::session::SessionType;
 use crate::services::mcp_discover::{catalog_from_asset, tool_constraints_json_for_session_extra};
-use crate::services::mcp_session::{
-    ENVELOPE_MAX_CALLS, ENVELOPE_WINDOW_SECONDS, resolve_rule_hitl_tools,
-    resolve_rule_require_plan_tools,
-};
+use crate::services::mcp_session::{ENVELOPE_MAX_CALLS, ENVELOPE_WINDOW_SECONDS, rule_gates};
 
 tokio::task_local! {
     /// Author of the change a policy pass is running for (see
@@ -60,10 +57,13 @@ pub async fn notify_policy_changed(state: &AppState, decided_by: Option<i32>) {
     let (cut, filled, updated, terminated) = DECIDED_BY
         .scope(decided_by, async {
             let mut failures = crate::services::policy_recheck::FailureTracker::default();
-            let (cut, filled) =
-                crate::services::policy_recheck::run_once_shared(state, &mut failures).await;
-            let (updated, terminated) = run_once(state).await;
-            (cut, filled, updated, terminated)
+            cut_then_decide(state, async {
+                let (cut, filled) =
+                    crate::services::policy_recheck::run_once_shared(state, &mut failures).await;
+                let (updated, terminated) = run_once(state).await;
+                (cut, filled, updated, terminated)
+            })
+            .await
         })
         .await;
     if cut > 0 || filled > 0 || updated > 0 || terminated > 0 {
@@ -77,38 +77,41 @@ pub async fn notify_policy_changed(state: &AppState, decided_by: Option<i32>) {
     }
 }
 
+/// What the recheck knows of one open MCP visit.
+#[derive(Queryable)]
+struct LiveMcp {
+    id: i32,
+    uuid: Uuid,
+    user_id: i32,
+    user_uuid: Uuid,
+    asset_id: i32,
+    expires_at: Option<chrono::DateTime<Utc>>,
+    user_active: bool,
+    user_deleted: bool,
+    metadata: serde_json::Value,
+}
+
+/// What a pass does with one visit.
+enum Verdict {
+    /// End it, for this reason.
+    Cut(&'static str),
+    /// Send it its tools and their constraints as they are now.
+    Update(Vec<String>, String),
+}
+
 /// One pass over active MCP sessions.
 ///
 /// Returns `(updated, terminated)`.
 pub async fn run_once(state: &AppState) -> (usize, usize) {
-    let pool = &state.db_pool;
-    let proxy_mcp = state.proxy_mcp.as_ref();
-    let mut conn = match pool.get().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "mcp recheck: DB pool unavailable, skipping tick");
-            return (0, 0);
-        }
-    };
+    cut_then_decide(state, recheck_visits(state)).await
+}
 
-    use crate::schema::{assets, proxy_sessions, users};
-
-    #[derive(Queryable)]
-    struct LiveMcp {
-        id: i32,
-        uuid: Uuid,
-        user_id: i32,
-        user_uuid: Uuid,
-        asset_id: i32,
-        expires_at: Option<chrono::DateTime<Utc>>,
-        user_active: bool,
-        user_deleted: bool,
-        metadata: serde_json::Value,
-    }
-
+async fn open_visits(state: &AppState) -> Result<Vec<LiveMcp>, String> {
+    use crate::schema::{proxy_sessions, users};
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
     // P6-2b: include ops-paused `suspended` so IAM suspension/revocation
     // still cuts visits that are not `active`.
-    let rows: Vec<LiveMcp> = match proxy_sessions::table
+    proxy_sessions::table
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
         .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
         .filter(proxy_sessions::status.eq_any(["active", "suspended"]))
@@ -125,223 +128,41 @@ pub async fn run_once(state: &AppState) -> (usize, usize) {
         ))
         .load::<LiveMcp>(&mut conn)
         .await
-    {
-        Ok(r) => r,
+        .map_err(|e| e.to_string())
+}
+
+async fn recheck_visits(state: &AppState) -> (usize, usize) {
+    let rows = match open_visits(state).await {
+        Ok(rows) => rows,
         Err(e) => {
-            tracing::warn!(error = %e, "mcp recheck: list sessions failed");
+            tracing::warn!(error = %e, "mcp recheck: open visits unreadable, skipping tick");
             return (0, 0);
         }
     };
 
-    if rows.is_empty() {
-        return (0, 0);
-    }
-
-    let now = Utc::now();
     let mut updated = 0usize;
     let mut terminated = 0usize;
-
     for row in rows {
         let session_id = row.uuid.to_string();
-        let reason_expire = row.expires_at.is_some_and(|e| e <= now);
-        if row.user_deleted || !row.user_active || reason_expire {
-            let reason = if row.user_deleted {
-                "user_deleted"
-            } else if !row.user_active {
-                "user_inactive"
-            } else {
-                "session_expired"
-            };
-            if terminate_mcp(
-                state,
-                &mut conn,
-                proxy_mcp,
-                row.id,
-                &session_id,
-                Some(&row.user_uuid.to_string()),
-                reason,
-            )
-            .await
-            {
-                terminated += 1;
-            }
-            continue;
-        }
-
-        // Agent sessions: inactive / expired API key → terminate (V-8).
-        if let Some(key_id) = row
-            .metadata
-            .get("api_key_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            use crate::schema::api_keys;
-            let key_status: Option<(bool, Option<chrono::DateTime<Utc>>)> =
-                match Uuid::parse_str(key_id) {
-                    Ok(kuuid) => api_keys::table
-                        .filter(api_keys::uuid.eq(kuuid))
-                        .select((api_keys::is_active, api_keys::expires_at))
-                        .first::<(bool, Option<chrono::DateTime<Utc>>)>(&mut conn)
-                        .await
-                        .optional()
-                        .unwrap_or(None),
-                    Err(_) => None,
-                };
-            let key_dead = match key_status {
-                None => true, // unknown / deleted key
-                Some((false, _)) => true,
-                Some((true, Some(exp))) if exp <= now => true,
-                Some((true, _)) => false,
-            };
-            if key_dead {
-                if terminate_mcp(
-                    state,
-                    &mut conn,
-                    proxy_mcp,
-                    row.id,
-                    &session_id,
-                    Some(&row.user_uuid.to_string()),
-                    "api_key_inactive",
-                )
-                .await
-                {
-                    terminated += 1;
+        let reason = match judge(state, &row).await {
+            Verdict::Cut(reason) => reason,
+            Verdict::Update(tools, constraints) => {
+                if push_update(state.proxy_mcp.as_ref(), &session_id, tools, &constraints) {
+                    updated += 1;
+                    continue;
                 }
-                continue;
-            }
-        }
-
-        let asset: Asset = match assets::table
-            .filter(assets::id.eq(row.asset_id))
-            .filter(assets::is_deleted.eq(false))
-            .first(&mut conn)
-            .await
-        {
-            Ok(a) => a,
-            Err(_) => {
-                if terminate_mcp(
-                    state,
-                    &mut conn,
-                    proxy_mcp,
-                    row.id,
-                    &session_id,
-                    Some(&row.user_uuid.to_string()),
-                    "asset_gone",
-                )
-                .await
-                {
-                    terminated += 1;
-                }
-                continue;
+                "policy_update_failed"
             }
         };
-
-        let tools = match state
-            .access_client
-            .compute_mcp_effective_tools(&row.user_uuid.to_string(), &asset.uuid.to_string())
-            .await
-        {
-            Ok(t) => Some(t),
-            Err(e) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %e,
-                    "mcp recheck: Access ComputeMcpEffectiveTools failed — terminating (fail-closed)"
-                );
-                if terminate_mcp(
-                    state,
-                    &mut conn,
-                    proxy_mcp,
-                    row.id,
-                    &session_id,
-                    Some(&row.user_uuid.to_string()),
-                    "access_check_failed",
-                )
-                .await
-                {
-                    terminated += 1;
-                }
-                continue;
-            }
-        };
-
-        // Empty whitelist (no rules / ∩ empty / tool removed until none left)
-        // → terminate now (V-8 style), do not leave a dead session.
-        let Some(list) = tools.filter(|t| !t.is_empty()) else {
-            if terminate_mcp(
-                state,
-                &mut conn,
-                proxy_mcp,
-                row.id,
-                &session_id,
-                Some(&row.user_uuid.to_string()),
-                "no_tools_granted",
-            )
-            .await
-            {
-                terminated += 1;
-            }
-            continue;
-        };
-
-        // Instant shrink + HITL/constraint tighten: push ∩ + catalogue HITL
-        // to proxy (T1 never-widen). Next tools/call for a removed tool → -32001;
-        // newly HITL-flagged tools gate mid-session. Do NOT send
-        // envelope_on_exceed=throttle (would clobber asset suspend mode).
-        // Rules that cannot be read are not "no approval needed": the visit
-        // ends, as when vauban-access cannot answer.
-        let gates = async {
-            let hitl = resolve_rule_hitl_tools(&mut conn, row.user_id, &asset).await?;
-            let plan = resolve_rule_require_plan_tools(&mut conn, row.user_id, &asset).await?;
-            Ok::<_, crate::error::AppError>((hitl, plan))
-        }
-        .await;
-        let (rule_hitl, rule_plan) = match gates {
-            Ok(gates) => gates,
-            Err(e) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %e,
-                    "mcp recheck: approval rules unreadable — terminating (fail-closed)"
-                );
-                if terminate_mcp(
-                    state,
-                    &mut conn,
-                    proxy_mcp,
-                    row.id,
-                    &session_id,
-                    Some(&row.user_uuid.to_string()),
-                    "access_check_failed",
-                )
-                .await
-                {
-                    terminated += 1;
-                }
-                continue;
-            }
-        };
-        let constraints = tool_constraints_json_for_session_extra(
-            &catalog_from_asset(&asset),
-            &rule_hitl,
-            &rule_plan,
-        );
-        if push_update(state, proxy_mcp, &session_id, Some(list), &constraints).await {
-            updated += 1;
-        } else if terminate_mcp(
+        if terminate_mcp_with_actor(
             state,
-            &mut conn,
-            proxy_mcp,
             row.id,
             &session_id,
-            Some(&row.user_uuid.to_string()),
-            "policy_update_failed",
+            reason,
+            crate::services::access_decision::ACTOR_MCP_RECHECK,
         )
         .await
         {
-            tracing::warn!(
-                session_id = %session_id,
-                "mcp policy: whitelist shrink did not reach proxy — session terminated"
-            );
             terminated += 1;
         }
     }
@@ -352,105 +173,217 @@ pub async fn run_once(state: &AppState) -> (usize, usize) {
     (updated, terminated)
 }
 
-async fn push_update(
-    _state: &AppState,
-    proxy_mcp: Option<&Arc<ProxyMcpClient>>,
-    session_id: &str,
-    allowed_tools: Option<Vec<String>>,
-    tool_constraints_json: &str,
-) -> bool {
-    // Production path: Capsicum IPC first (HTTP /sessions/*/update is lab-only).
-    if let Some(proxy) = proxy_mcp {
-        let req = McpSessionUpdateRequest {
-            session_id: session_id.to_string(),
-            allowed_tools: allowed_tools.clone(),
-            tool_constraints_json: tool_constraints_json.to_string(),
-            envelope_max_calls: ENVELOPE_MAX_CALLS,
-            envelope_window_seconds: ENVELOPE_WINDOW_SECONDS,
-            // Empty = leave live on_exceed unchanged (preserve suspend).
-            envelope_on_exceed: String::new(),
-            expires_at: None,
-        };
-        match proxy.update_session(req) {
-            Ok(()) => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    "mcp policy: whitelist/HITL shrink pushed via IPC (immediate)"
-                );
-                return true;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %e,
-                    "mcp policy: IPC update failed"
-                );
-            }
-        }
+/// Judge one open visit against the state of now. What cannot be read ends
+/// the visit (`access_check_failed`), and is never said to be an absence.
+async fn judge(state: &AppState, row: &LiveMcp) -> Verdict {
+    if row.user_deleted {
+        return Verdict::Cut("user_deleted");
+    }
+    if !row.user_active {
+        return Verdict::Cut("user_inactive");
+    }
+    if row.expires_at.is_some_and(|e| e <= Utc::now()) {
+        return Verdict::Cut("session_expired");
+    }
+    let unreadable = |what: &str, e: String| {
+        tracing::warn!(session_id = %row.uuid, error = %e, what, "mcp recheck: unreadable, terminating (fail-closed)");
+        Verdict::Cut("access_check_failed")
+    };
+    let key = opener_key_state(state, &row.metadata).await;
+    match key {
+        Ok(None) => {}
+        Ok(Some(reason)) => return Verdict::Cut(reason),
+        Err(e) => return unreadable("API key", e),
+    }
+    let asset = match live_asset(state, row.asset_id).await {
+        Ok(Some(asset)) => asset,
+        Ok(None) => return Verdict::Cut("asset_gone"),
+        Err(e) => return unreadable("asset", e),
+    };
+    // Opened for another server than the asset names now: an edit that
+    // landed while the visit was opening, or whose own cut was lost.
+    if !crate::services::mcp_session::opened_for_this_server(&row.metadata, &asset) {
+        return Verdict::Cut(crate::services::session_termination::REASON_ASSET_RECONFIGURED);
     }
 
-    tracing::warn!(
-        session_id = %session_id,
-        "mcp policy: no IPC update — skip"
+    // The approvals are read before the grant and again after it: a rule
+    // that ends in between takes its tools at the next pass, never the
+    // approval of a tool it still grants in this one.
+    let before = match rule_gates(state, row.user_id, &asset).await {
+        Ok(gates) => gates,
+        Err(e) => return unreadable("approval rules", e),
+    };
+    let tools = match state
+        .access_client
+        .compute_mcp_effective_tools(&row.user_uuid.to_string(), &asset.uuid.to_string())
+        .await
+    {
+        Ok(tools) => tools,
+        Err(e) => return unreadable("effective tools", e.to_string()),
+    };
+    // Empty whitelist (no rules / ∩ empty / tool removed until none left)
+    // → terminate now (V-8 style), do not leave a dead session.
+    if tools.is_empty() {
+        return Verdict::Cut("no_tools_granted");
+    }
+    let mut gates = match rule_gates(state, row.user_id, &asset).await {
+        Ok(gates) => gates,
+        Err(e) => return unreadable("approval rules", e),
+    };
+    gates.add(before);
+
+    // Instant shrink + HITL/constraint tighten: push ∩ + catalogue HITL
+    // to proxy (T1 never-widen). Next tools/call for a removed tool → -32001;
+    // newly HITL-flagged tools gate mid-session.
+    let constraints = tool_constraints_json_for_session_extra(
+        &catalog_from_asset(&asset),
+        &gates.hitl,
+        &gates.plan,
     );
-    false
+    Verdict::Update(tools, constraints)
 }
 
-async fn terminate_mcp(
+/// Why the API key that opened a visit no longer carries it; `None` when it
+/// still does, or when no key opened it.
+async fn opener_key_state(
     state: &AppState,
-    conn: &mut crate::db::DbConnection,
-    proxy_mcp: Option<&Arc<ProxyMcpClient>>,
-    session_pk: i32,
-    session_id: &str,
-    user_uuid: Option<&str>,
-    reason: &str,
-) -> bool {
-    terminate_mcp_with_actor(
-        state,
-        conn,
-        proxy_mcp,
-        session_pk,
-        session_id,
-        user_uuid,
-        reason,
-        crate::services::access_decision::ACTOR_MCP_RECHECK,
-    )
-    .await
+    metadata: &serde_json::Value,
+) -> Result<Option<&'static str>, String> {
+    use crate::schema::api_keys;
+    let Some(key_id) = metadata
+        .get("api_key_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Ok(key) = Uuid::parse_str(key_id) else {
+        return Ok(Some(REASON_API_KEY_INACTIVE));
+    };
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let found: Option<(bool, Option<chrono::DateTime<Utc>>)> = api_keys::table
+        .filter(api_keys::uuid.eq(key))
+        .select((api_keys::is_active, api_keys::expires_at))
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(key_verdict(found, Utc::now()))
 }
 
-/// Cut a live MCP row and mint an R0 `decision_id` (contestable).
+/// `termination_reason` of a visit whose API key was revoked or rotated.
+pub const REASON_API_KEY_INACTIVE: &str = "api_key_inactive";
+/// `termination_reason` of a visit whose API key reached its end date.
+pub const REASON_API_KEY_EXPIRED: &str = "api_key_expired";
+
+/// Why a key (`is_active`, `expires_at`; `None`: no such key) no longer
+/// carries a visit at `now`. One that reached its end date is expired even
+/// once the cleanup marked it inactive: nobody revoked it.
+#[must_use]
+pub fn key_verdict(
+    key: Option<(bool, Option<chrono::DateTime<Utc>>)>,
+    now: chrono::DateTime<Utc>,
+) -> Option<&'static str> {
+    match key {
+        None => Some(REASON_API_KEY_INACTIVE),
+        Some((_, Some(end))) if end <= now => Some(REASON_API_KEY_EXPIRED),
+        Some((false, _)) => Some(REASON_API_KEY_INACTIVE),
+        Some((true, _)) => None,
+    }
+}
+
+async fn live_asset(state: &AppState, asset_id: i32) -> Result<Option<Asset>, String> {
+    use crate::schema::assets;
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    assets::table
+        .filter(assets::id.eq(asset_id))
+        .filter(assets::is_deleted.eq(false))
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+/// Send a visit its tools and constraints; `false` when the proxy cannot be
+/// told (the visit is then ended).
+fn push_update(
+    proxy_mcp: Option<&Arc<ProxyMcpClient>>,
+    session_id: &str,
+    allowed_tools: Vec<String>,
+    tool_constraints_json: &str,
+) -> bool {
+    let Some(proxy) = proxy_mcp else {
+        tracing::warn!(session_id = %session_id, "mcp policy: no IPC update — skip");
+        return false;
+    };
+    let sent = proxy.update_session(McpSessionUpdateRequest {
+        session_id: session_id.to_string(),
+        allowed_tools: Some(allowed_tools),
+        tool_constraints_json: tool_constraints_json.to_string(),
+        envelope_max_calls: ENVELOPE_MAX_CALLS,
+        envelope_window_seconds: ENVELOPE_WINDOW_SECONDS,
+        // Empty = leave live on_exceed unchanged (preserve suspend).
+        envelope_on_exceed: String::new(),
+        expires_at: None,
+    });
+    if let Err(e) = &sent {
+        tracing::warn!(session_id = %session_id, error = %e, "mcp policy: IPC update failed");
+    }
+    sent.is_ok()
+}
+
+/// Cut a live MCP visit, then give the cut its R0 `decision_id`
+/// (contestable).
 ///
-/// Audit first: the decision is announced (`McpAccessDecision`, critical)
-/// before it is written. A line the audit does not confirm still cuts the
-/// visit (the access is gone) but leaves it undecided: no `decision_id`,
-/// its actor (one of [`UNDECIDED_CUT_ACTORS`]), author and groups kept, so
-/// [`decide_undecided_cuts`] gives it its decision once the audit
-/// confirms. A confirmed decision whose write does not land (the visit
-/// ended or was decided meanwhile, a database error) is corrected
-/// ([`DECISION_NOT_APPLIED_EVENT`]).
+/// The cut waits for nobody: the row is ended and the proxy told first,
+/// then the decision is announced to the audit and written
+/// ([`decide_cuts`]). A decision the audit does not confirm leaves the
+/// visit undecided (its actor, author and groups kept) until
+/// [`decide_undecided_cuts`] decides it. Returns whether this call ended
+/// the visit; when it did not, nothing is announced.
+///
+/// No database connection is held while the audit or the proxy answers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn terminate_mcp_with_actor(
     state: &AppState,
-    conn: &mut crate::db::DbConnection,
-    proxy_mcp: Option<&Arc<ProxyMcpClient>>,
     session_pk: i32,
     session_id: &str,
-    user_uuid: Option<&str>,
     reason: &str,
     actor: &str,
 ) -> bool {
-    use crate::schema::proxy_sessions;
-    use crate::services::access_decision::mint_decision_id;
+    match cut_visit(state, session_pk, session_id, reason, actor).await {
+        Ok(true) => {
+            decide_or_defer(state, session_id).await;
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            tracing::warn!(session_id = %session_id, error = %e, "mcp: the database refused the cut; it is tried again");
+            false
+        }
+    }
+}
 
+/// End the visit's row (undecided) and tell the proxy. `Ok(false)`: it had
+/// ended already. `Err`: the database refused, the visit still runs.
+pub(crate) async fn cut_visit(
+    state: &AppState,
+    session_pk: i32,
+    session_id: &str,
+    reason: &str,
+    actor: &str,
+) -> Result<bool, String> {
+    use crate::schema::proxy_sessions;
+
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
     let now = Utc::now();
-    let decision_id = mint_decision_id();
     type Stamp = (
         i32,
         Option<i32>,
         Option<serde_json::Value>,
         Option<chrono::DateTime<Utc>>,
     );
-    let (user_id, stamped_first, stamped, connected_at): Stamp = proxy_sessions::table
+    let stamp = proxy_sessions::table
         .filter(proxy_sessions::id.eq(session_pk))
         .select((
             proxy_sessions::user_id,
@@ -458,13 +391,13 @@ pub(crate) async fn terminate_mcp_with_actor(
             proxy_sessions::decision_source_group_ids,
             proxy_sessions::connected_at,
         ))
-        .first::<Stamp>(conn)
+        .first::<Stamp>(&mut conn)
         .await
-        .unwrap_or((0, None, None, None));
-    // The author of the change this pass runs for. The administrator whose
-    // group removal took the visit's source away stays in
-    // `decision_removal_by_id`: both are authors of this decision.
-    let decided_by = pass_decided_by();
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((user_id, stamped_first, stamped, connected_at)) = stamp else {
+        return Ok(false);
+    };
     // The removed groups stay on the visit only when this cut is that
     // removal's own; any other cut gives no group back on an overturn.
     let (source_group_id, source_group_ids) =
@@ -474,96 +407,52 @@ pub(crate) async fn terminate_mcp_with_actor(
             stamped.as_ref(),
             stamped_first,
         );
-    let announced = announce_cut_decision(
-        state,
-        &decision_id,
+    let rec_path = crate::services::recording_hydrator::recording_dir_for_session(
+        &state.config.recording.storage_path,
         session_id,
-        user_uuid,
-        reason,
-        actor,
-        source_group_id,
-    )
-    .await;
-    if let Err(e) = &announced {
-        tracing::error!(
-            session_id = %session_id,
-            error = %e,
-            "mcp recheck: the audit did not confirm the cut's decision; cut undecided"
-        );
-    }
-    let (decision_ref, decision_at) = match announced {
-        Ok(()) => (Some(&decision_id), Some(now)),
-        Err(_) => (None, None),
-    };
+        connected_at.unwrap_or(now),
+    );
     // Only a visit still open and not yet decided is cut here: a stale
     // list never overwrites the decision (and its author) of an earlier cut.
-    let open = proxy_sessions::table
-        .filter(proxy_sessions::id.eq(session_pk))
-        .filter(proxy_sessions::status.eq_any(["connecting", "approved", "active", "suspended"]))
-        .filter(proxy_sessions::decision_id.is_null());
-    let mcp_recording = state.config.recording.mcp_recording_enabled();
-    let update = if mcp_recording {
-        let rec_path = crate::services::recording_hydrator::recording_dir_for_session(
-            &state.config.recording.storage_path,
-            session_id,
-            connected_at.unwrap_or(now),
-        );
-        diesel::update(open)
-            .set((
-                proxy_sessions::status.eq("terminated"),
-                proxy_sessions::disconnected_at.eq(now),
-                proxy_sessions::updated_at.eq(now),
-                proxy_sessions::decision_by_id.eq(decided_by),
-                proxy_sessions::decision_source_group_id.eq(source_group_id),
-                proxy_sessions::decision_source_group_ids.eq(&source_group_ids),
-                proxy_sessions::is_recorded.eq(true),
-                proxy_sessions::recording_path.eq(&rec_path),
-                proxy_sessions::decision_id.eq(decision_ref),
-                proxy_sessions::termination_reason.eq(reason),
-                proxy_sessions::decision_actor.eq(actor),
-                proxy_sessions::decision_at.eq(decision_at),
-            ))
-            .execute(conn)
-            .await
-    } else {
-        diesel::update(open)
-            .set((
-                proxy_sessions::status.eq("terminated"),
-                proxy_sessions::disconnected_at.eq(now),
-                proxy_sessions::updated_at.eq(now),
-                proxy_sessions::decision_by_id.eq(decided_by),
-                proxy_sessions::decision_source_group_id.eq(source_group_id),
-                proxy_sessions::decision_source_group_ids.eq(&source_group_ids),
-                proxy_sessions::decision_id.eq(decision_ref),
-                proxy_sessions::termination_reason.eq(reason),
-                proxy_sessions::decision_actor.eq(actor),
-                proxy_sessions::decision_at.eq(decision_at),
-            ))
-            .execute(conn)
-            .await
-    };
-    let not_applied = match &update {
-        Err(e) => {
-            tracing::warn!(session_id = %session_id, error = %e, "mcp recheck: DB terminate failed");
-            Some(NOT_APPLIED_DATABASE)
-        }
-        // Already ended or decided meanwhile: nothing more to cut.
-        Ok(0) => Some(NOT_APPLIED_ALREADY_DECIDED),
-        Ok(_) => None,
-    };
-    // Only a decision whose line was confirmed has a line to correct.
-    if let Some(why) = not_applied.filter(|_| decision_ref.is_some()) {
-        correct_cut_decision(state, &decision_id, session_id, reason, actor, why).await;
-    }
-    if not_applied.is_some() {
-        return false;
+    let cut = diesel::update(
+        proxy_sessions::table
+            .filter(proxy_sessions::id.eq(session_pk))
+            .filter(proxy_sessions::status.eq_any([
+                "connecting",
+                "approved",
+                "active",
+                "suspended",
+            ]))
+            .filter(proxy_sessions::decision_id.is_null()),
+    )
+    .set((
+        proxy_sessions::status.eq("terminated"),
+        proxy_sessions::disconnected_at.eq(now),
+        proxy_sessions::updated_at.eq(now),
+        // The author of the change this pass runs for. The administrator
+        // whose group removal took the visit's source away stays in
+        // `decision_removal_by_id`: both are authors of this decision.
+        proxy_sessions::decision_by_id.eq(pass_decided_by()),
+        proxy_sessions::decision_source_group_id.eq(source_group_id),
+        proxy_sessions::decision_source_group_ids.eq(&source_group_ids),
+        proxy_sessions::is_recorded.eq(true),
+        proxy_sessions::recording_path.eq(&rec_path),
+        proxy_sessions::termination_reason.eq(reason),
+        proxy_sessions::decision_actor.eq(actor),
+    ))
+    .execute(&mut conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    drop(conn);
+    if cut == 0 {
+        return Ok(false);
     }
 
-    if mcp_recording {
-        crate::services::mcp_control::show_recording_of_ended_visit(state, session_pk);
-    }
-
-    match proxy_mcp.map(|proxy| proxy.terminate_session(session_id, reason)) {
+    match state
+        .proxy_mcp
+        .as_ref()
+        .map(|proxy| proxy.terminate_session(session_id, reason))
+    {
         Some(Ok(())) => {}
         Some(Err(e)) => tracing::warn!(
             session_id = %session_id,
@@ -577,14 +466,47 @@ pub(crate) async fn terminate_mcp_with_actor(
             "mcp: no proxy-mcp link to send the terminate"
         ),
     }
+    crate::services::mcp_control::show_recording_of_ended_visit(state, session_pk);
+    tracing::info!(session_id = %session_id, reason, actor, "mcp: visit cut");
+    Ok(true)
+}
 
-    tracing::info!(
-        session_id = %session_id,
-        reason,
-        decision_id = ?decision_ref,
-        "mcp recheck: session terminated"
-    );
-    true
+tokio::task_local! {
+    /// The visits cut by the batch under way, decided once it is over
+    /// ([`cut_then_decide`]).
+    static DEFERRED: std::sync::Arc<std::sync::Mutex<Vec<Uuid>>>;
+}
+
+/// Run `cuts`, a batch that may cut several MCP visits, and only then
+/// decide them: no visit stays open while the audit answers for another.
+/// Inside another batch, the outer one decides.
+pub(crate) async fn cut_then_decide<F: std::future::Future>(
+    state: &AppState,
+    cuts: F,
+) -> F::Output {
+    if DEFERRED.try_with(|_| ()).is_ok() {
+        return cuts.await;
+    }
+    let list = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let out = DEFERRED.scope(std::sync::Arc::clone(&list), cuts).await;
+    let cut = std::mem::take(&mut *list.lock().unwrap_or_else(|e| e.into_inner()));
+    if !cut.is_empty() {
+        decide_cuts(state, Some(cut)).await;
+    }
+    out
+}
+
+/// Decide the cut of one visit now, or at the end of the batch it is in.
+pub(crate) async fn decide_or_defer(state: &AppState, session_id: &str) {
+    let Ok(uuid) = Uuid::parse_str(session_id) else {
+        return;
+    };
+    let deferred = DEFERRED
+        .try_with(|list| list.lock().unwrap_or_else(|e| e.into_inner()).push(uuid))
+        .is_ok();
+    if !deferred {
+        decide_cuts(state, Some(vec![uuid])).await;
+    }
 }
 
 /// The actors of the cuts [`terminate_mcp_with_actor`] makes: a cut left
@@ -594,6 +516,7 @@ pub const UNDECIDED_CUT_ACTORS: &[&str] = &[
     crate::services::access_decision::ACTOR_MCP_RECHECK,
     crate::services::access_decision::ACTOR_MANDATE_DRIFT,
     crate::services::access_decision::ACTOR_MCP_PROXY_RESTART,
+    crate::services::access_decision::ACTOR_TERMINATE_LIVE,
 ];
 
 /// `event` of the line that corrects an announced cut decision that did
@@ -604,6 +527,9 @@ pub const DECISION_NOT_APPLIED_EVENT: &str = "mcp_access_decision_not_applied";
 pub const NOT_APPLIED_ALREADY_DECIDED: &str = "already_decided";
 /// Why an announced decision did not land: the database refused the write.
 pub const NOT_APPLIED_DATABASE: &str = "database_error";
+/// Why an announced decision did not land: the audit did not confirm its
+/// line in time. The line may be written all the same, so this one follows.
+pub const NOT_APPLIED_AUDIT: &str = "audit_not_confirmed";
 
 /// The details of a cut's `McpAccessDecision` line.
 #[must_use]
@@ -641,56 +567,57 @@ pub fn cut_decision_not_applied_details(
     details
 }
 
-async fn emit_cut_decision_line(
-    state: &AppState,
+/// The `McpAccessDecision` line carrying `details`.
+fn cut_decision_event(
     session_uuid: &str,
     user_uuid: Option<&str>,
     details: &serde_json::Value,
-) -> Result<(), String> {
-    let mut event = crate::ipc::AuditEvent::new(
+) -> crate::ipc::AuditEvent {
+    let event = crate::ipc::AuditEvent::new(
         shared::messages::AuditEventType::McpAccessDecision,
         details.to_string(),
     )
     .session(session_uuid.to_string());
-    if let Some(uid) = user_uuid {
-        event = event.user(uid.to_string());
-    }
-    crate::services::emit_audit_critical(state, event).await
-}
-
-/// Announce a cut's decision through the confirmed audit path, before it
-/// is written; `Err` when the audit did not confirm it.
-async fn announce_cut_decision(
-    state: &AppState,
-    decision_id: &str,
-    session_uuid: &str,
-    user_uuid: Option<&str>,
-    reason: &str,
-    actor: &str,
-    source_group_id: Option<i32>,
-) -> Result<(), String> {
-    let details = cut_decision_details(decision_id, session_uuid, reason, actor, source_group_id);
-    emit_cut_decision_line(state, session_uuid, user_uuid, &details).await
-}
-
-/// Correct an announced cut decision that did not land (`why`); a
-/// correction the audit does not confirm is logged.
-async fn correct_cut_decision(
-    state: &AppState,
-    decision_id: &str,
-    session_uuid: &str,
-    reason: &str,
-    actor: &str,
-    why: &str,
-) {
-    let details = cut_decision_not_applied_details(decision_id, session_uuid, reason, actor, why);
-    if let Err(e) = emit_cut_decision_line(state, session_uuid, None, &details).await {
-        tracing::error!(decision_id, session_id = %session_uuid, why, error = %e, "correction of an MCP cut decision not confirmed by the audit");
+    match user_uuid {
+        Some(uid) => event.user(uid.to_string()),
+        None => event,
     }
 }
 
 /// Most undecided cuts one pass of [`decide_undecided_cuts`] decides.
 pub const UNDECIDED_PASS_MAX_ROWS: i64 = 100;
+
+/// The visits whose decision a task of this process is writing.
+static DECIDING: std::sync::Mutex<std::collections::BTreeSet<Uuid>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The right to decide one visit, held by one task at a time.
+///
+/// The lock is held only to add or remove a name, never while another
+/// guard is dropped nor across a wait: a second task does not wait, it is
+/// told no and leaves the visit to the first.
+pub(crate) struct Deciding(Uuid);
+
+impl Deciding {
+    pub(crate) fn claim(visit: Uuid) -> Option<Self> {
+        let first = DECIDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(visit);
+        // Built only when the name was added: a refused claim owns nothing
+        // to give back.
+        first.then(|| Self(visit))
+    }
+}
+
+impl Drop for Deciding {
+    fn drop(&mut self) {
+        DECIDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
 
 /// Give each MCP visit a cut left undecided (its decision line was not
 /// confirmed) its decision, oldest first: announced through the confirmed
@@ -698,29 +625,31 @@ pub const UNDECIDED_PASS_MAX_ROWS: i64 = 100;
 /// corrected). The first line the audit refuses stops the pass; the rest
 /// waits for the next one. Returns how many were decided.
 pub async fn decide_undecided_cuts(state: &AppState) -> usize {
+    decide_cuts(state, None).await
+}
+
+type Undecided = (
+    Uuid,
+    Uuid,
+    Option<String>,
+    Option<String>,
+    Option<i32>,
+    Option<chrono::DateTime<Utc>>,
+);
+
+/// The undecided cuts among `only` (`None`: any, oldest first). An
+/// unreadable list is empty: read again on the next pass.
+async fn undecided_cuts(state: &AppState, only: Option<&[Uuid]>) -> Vec<Undecided> {
     use crate::schema::{proxy_sessions, users};
-    use crate::services::access_decision::mint_decision_id;
     let Ok(mut conn) = state.db_pool.get().await else {
-        return 0;
+        return Vec::new();
     };
-    let undecided = || {
-        proxy_sessions::table
-            .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
-            .filter(proxy_sessions::status.eq("terminated"))
-            .filter(proxy_sessions::decision_id.is_null())
-            .filter(proxy_sessions::decision_actor.eq_any(UNDECIDED_CUT_ACTORS))
-    };
-    type Undecided = (
-        Uuid,
-        Uuid,
-        Option<String>,
-        Option<String>,
-        Option<i32>,
-        Option<chrono::DateTime<Utc>>,
-    );
-    // An unreadable list is read again on the next pass.
-    let rows: Vec<Undecided> = undecided()
+    let mut query = proxy_sessions::table
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
+        .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
+        .filter(proxy_sessions::status.eq("terminated"))
+        .filter(proxy_sessions::decision_id.is_null())
+        .filter(proxy_sessions::decision_actor.eq_any(UNDECIDED_CUT_ACTORS))
         .select((
             proxy_sessions::uuid,
             users::uuid,
@@ -733,36 +662,70 @@ pub async fn decide_undecided_cuts(state: &AppState) -> usize {
             proxy_sessions::disconnected_at.asc(),
             proxy_sessions::id.asc(),
         ))
-        .limit(UNDECIDED_PASS_MAX_ROWS)
-        .load(&mut conn)
-        .await
-        .unwrap_or_default();
+        .into_boxed();
+    query = match only {
+        Some(visits) => query.filter(proxy_sessions::uuid.eq_any(visits.to_vec())),
+        None => query.limit(UNDECIDED_PASS_MAX_ROWS),
+    };
+    query.load(&mut conn).await.unwrap_or_default()
+}
+
+async fn decide_cuts(state: &AppState, only: Option<Vec<Uuid>>) -> usize {
+    use crate::schema::proxy_sessions;
+    use crate::services::access_decision::mint_decision_id;
+    let listed = undecided_cuts(state, only.as_deref()).await;
     let mut decided = 0usize;
-    for (uuid, user_uuid, reason, actor, group, ended_at) in rows {
+    for (uuid, ..) in listed {
+        let Some(_deciding) = Deciding::claim(uuid) else {
+            continue;
+        };
+        // Read again under the claim: another task may have decided it
+        // since the list was read.
+        let Some((_, user_uuid, reason, actor, group, ended_at)) =
+            undecided_cuts(state, Some(&[uuid])).await.pop()
+        else {
+            continue;
+        };
         let (sid, decision_id) = (uuid.to_string(), mint_decision_id());
         let (reason, actor) = (reason.unwrap_or_default(), actor.unwrap_or_default());
         let user = user_uuid.to_string();
-        if let Err(e) = announce_cut_decision(
+        let details = cut_decision_details(&decision_id, &sid, &reason, &actor, group);
+        let correction = |why| {
+            cut_decision_event(
+                &sid,
+                Some(&user),
+                &cut_decision_not_applied_details(&decision_id, &sid, &reason, &actor, why),
+            )
+        };
+        if let Err(e) = crate::services::audit::announce(
             state,
-            &decision_id,
-            &sid,
-            Some(&user),
-            &reason,
-            &actor,
-            group,
+            cut_decision_event(&sid, Some(&user), &details),
+            || correction(NOT_APPLIED_AUDIT),
         )
         .await
         {
             tracing::error!(session_id = %sid, error = %e, "undecided MCP cut: the audit did not confirm its decision; the rest waits for the next pass");
             break;
         }
-        let written = diesel::update(undecided().filter(proxy_sessions::uuid.eq(uuid)))
+        let written = async {
+            let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+            diesel::update(
+                proxy_sessions::table
+                    .filter(proxy_sessions::uuid.eq(uuid))
+                    .filter(proxy_sessions::decision_id.is_null())
+                    // The cut announced, not one that took its place.
+                    .filter(proxy_sessions::decision_actor.eq(&actor))
+                    .filter(proxy_sessions::termination_reason.eq(&reason)),
+            )
             .set((
                 proxy_sessions::decision_id.eq(&decision_id),
                 proxy_sessions::decision_at.eq(ended_at.unwrap_or_else(Utc::now)),
             ))
             .execute(&mut conn)
-            .await;
+            .await
+            .map_err(|e| e.to_string())
+        }
+        .await;
         let why = match written {
             Ok(1) => {
                 decided += 1;
@@ -771,7 +734,7 @@ pub async fn decide_undecided_cuts(state: &AppState) -> usize {
             Ok(_) => NOT_APPLIED_ALREADY_DECIDED,
             Err(_) => NOT_APPLIED_DATABASE,
         };
-        correct_cut_decision(state, &decision_id, &sid, &reason, &actor, why).await;
+        crate::services::audit::correct(state, correction(why)).await;
     }
     decided
 }
@@ -790,63 +753,62 @@ pub fn spawn_recheck(state: AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Hop-2 RAM is empty (`McpProxyReady` / web boot / IPC death). Terminate
-/// leftover MCP live rows. Do not resurrect `vbw_`.
+/// Hop-2 RAM is empty (the link to the proxy died). Terminate every live
+/// MCP row. Do not resurrect `vbw_`.
 pub async fn terminate_live_mcp_on_proxy_restart(state: &AppState) {
-    use crate::schema::{proxy_sessions, users};
+    reap_left_over_visits(state, Utc::now()).await;
+}
 
-    let mut conn = match state.db_pool.get().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "mcp proxy restart reap: DB pool unavailable");
-            return;
-        }
-    };
-    #[derive(Queryable)]
-    struct Live {
-        id: i32,
-        uuid: Uuid,
-        user_uuid: Uuid,
+/// End the MCP visits opened before `since`: those of an earlier life of
+/// the proxy, whose tickets it no longer knows (web boot, `McpProxyReady`).
+/// A visit opened since goes on: the proxy that just started has it.
+pub async fn reap_left_over_visits(state: &AppState, since: chrono::DateTime<Utc>) {
+    use crate::schema::proxy_sessions;
+
+    let listed = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        proxy_sessions::table
+            .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
+            .filter(proxy_sessions::status.eq_any(["connecting", "active", "suspended"]))
+            .filter(
+                proxy_sessions::connected_at
+                    .le(since)
+                    .or(proxy_sessions::connected_at.is_null()),
+            )
+            .select((proxy_sessions::id, proxy_sessions::uuid))
+            .load::<(i32, Uuid)>(&mut conn)
+            .await
+            .map_err(|e| e.to_string())
     }
-    let rows: Vec<Live> = match proxy_sessions::table
-        .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
-        .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
-        .filter(proxy_sessions::status.eq_any(["connecting", "active", "suspended"]))
-        .select((proxy_sessions::id, proxy_sessions::uuid, users::uuid))
-        .load::<Live>(&mut conn)
-        .await
-    {
-        Ok(r) => r,
+    .await;
+    let rows = match listed {
+        Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(error = %e, "mcp proxy restart reap: list failed");
             return;
         }
     };
-    if rows.is_empty() {
-        return;
-    }
-    let proxy_mcp = state.proxy_mcp.as_ref();
-    let mut n = 0usize;
-    for row in rows {
-        let sid = row.uuid.to_string();
-        if terminate_mcp_with_actor(
-            state,
-            &mut conn,
-            proxy_mcp,
-            row.id,
-            &sid,
-            Some(&row.user_uuid.to_string()),
-            "mcp_proxy_restart",
-            crate::services::access_decision::ACTOR_MCP_PROXY_RESTART,
-        )
-        .await
-        {
-            n += 1;
+    let ended = cut_then_decide(state, async {
+        let mut n = 0usize;
+        for (id, uuid) in rows {
+            if terminate_mcp_with_actor(
+                state,
+                id,
+                &uuid.to_string(),
+                "mcp_proxy_restart",
+                crate::services::access_decision::ACTOR_MCP_PROXY_RESTART,
+            )
+            .await
+            {
+                n += 1;
+            }
         }
-    }
-    if n > 0 {
+        n
+    })
+    .await;
+    if ended > 0 {
         tracing::info!(
-            terminated = n,
+            terminated = ended,
             "mcp proxy restart: leftover live MCP sessions terminated"
         );
         crate::services::session_termination::broadcast_session_list_updates(state).await;
@@ -880,12 +842,14 @@ mod tests {
                 "not_applied": "already_decided"})
         );
         assert_eq!(NOT_APPLIED_DATABASE, "database_error");
+        assert_eq!(NOT_APPLIED_AUDIT, "audit_not_confirmed");
         assert_eq!(
             UNDECIDED_CUT_ACTORS,
             [
                 "system:mcp_recheck",
                 "system:mandate_drift",
-                "system:mcp_proxy_restart"
+                "system:mcp_proxy_restart",
+                "system:terminate_live_session"
             ]
         );
         assert_eq!(UNDECIDED_PASS_MAX_ROWS, 100);

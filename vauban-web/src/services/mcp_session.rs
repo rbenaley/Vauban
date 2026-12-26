@@ -140,96 +140,50 @@ pub async fn effective_tools_from_access(
         .await
 }
 
-/// Union of `mcp_hitl_tools` across applicable MCP access rules (09 §5.1).
-/// NULL rows contribute nothing; results are add-only onto catalogue HITL.
-pub async fn resolve_rule_hitl_tools(
-    conn: &mut crate::db::DbConnection,
-    user_id: i32,
-    asset: &Asset,
-) -> AppResult<BTreeSet<String>> {
-    let group_ids: Vec<i32> = user_groups::table
-        .filter(user_groups::user_id.eq(user_id))
-        .select(user_groups::group_id)
-        .load::<i32>(conn)
-        .await?;
-
-    if group_ids.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-
-    let virtual_uuid = Uuid::parse_str(VIRTUAL_ALL_ASSETS_UUID)
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("virtual all-assets uuid: {e}")))?;
-    let virtual_all_id: Option<i32> = asset_groups::table
-        .filter(asset_groups::uuid.eq(virtual_uuid))
-        .select(asset_groups::id)
-        .first::<i32>(conn)
-        .await
-        .optional()?;
-
-    let direct_group_ids: Vec<i32> = asset_asset_groups::table
-        .filter(asset_asset_groups::asset_id.eq(asset.id))
-        .select(asset_asset_groups::asset_group_id)
-        .load::<i32>(conn)
-        .await?;
-
-    let mut asset_group_ids = direct_group_ids;
-    if let Some(vid) = virtual_all_id
-        && !asset_group_ids.contains(&vid)
-    {
-        asset_group_ids.push(vid);
-    }
-
-    if asset_group_ids.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-
-    let now = Utc::now();
-    let rows: Vec<Option<Vec<Option<String>>>> = access_rules::table
-        .filter(access_rules::user_group_id.eq_any(&group_ids))
-        .filter(access_rules::asset_group_id.eq_any(&asset_group_ids))
-        .filter(access_rules::is_active.eq(true))
-        .filter(
-            access_rules::valid_from
-                .is_null()
-                .or(access_rules::valid_from.le(now)),
-        )
-        .filter(
-            access_rules::valid_until
-                .is_null()
-                .or(access_rules::valid_until.ge(now)),
-        )
-        .filter(access_rules::allowed_protocols.contains(vec![Some("mcp".to_string())]))
-        .select(access_rules::mcp_hitl_tools)
-        .load(conn)
-        .await?;
-
-    let mut out = BTreeSet::new();
-    for tools in rows.into_iter().flatten() {
-        for name in tools.into_iter().flatten() {
-            let t = name.trim();
-            if !t.is_empty() {
-                out.insert(t.to_string());
-            }
-        }
-    }
-    Ok(out)
+/// The approvals the access rules of a user ask for on an asset's tools.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleGates {
+    /// Tools whose calls a person approves (`mcp_hitl_tools`).
+    pub hitl: BTreeSet<String>,
+    /// Tools that need an approved plan (`mcp_require_plan_tools`).
+    pub plan: BTreeSet<String>,
 }
 
-/// Union of `mcp_require_plan_tools` across applicable MCP access rules.
-/// Policy SoT for Mission Seal — not the asset catalogue.
-pub async fn resolve_rule_require_plan_tools(
+impl RuleGates {
+    /// Add the approvals of `other`: a union never drops one.
+    pub fn add(&mut self, other: Self) {
+        self.hitl.extend(other.hitl);
+        self.plan.extend(other.plan);
+    }
+}
+
+/// [`RuleGates`] of the MCP rules in force now, on a connection of its own.
+pub async fn rule_gates(
+    state: &AppState,
+    user_id: i32,
+    asset: &Asset,
+) -> Result<RuleGates, String> {
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    resolve_rule_gates(&mut conn, user_id, asset)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Union of `mcp_hitl_tools` and of `mcp_require_plan_tools` across the
+/// applicable MCP access rules (09 §5.1). The rules are the only source;
+/// NULL rows contribute nothing.
+pub async fn resolve_rule_gates(
     conn: &mut crate::db::DbConnection,
     user_id: i32,
     asset: &Asset,
-) -> AppResult<BTreeSet<String>> {
+) -> AppResult<RuleGates> {
     let group_ids: Vec<i32> = user_groups::table
         .filter(user_groups::user_id.eq(user_id))
         .select(user_groups::group_id)
         .load::<i32>(conn)
         .await?;
-
     if group_ids.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(RuleGates::default());
     }
 
     let virtual_uuid = Uuid::parse_str(VIRTUAL_ALL_ASSETS_UUID)
@@ -240,26 +194,19 @@ pub async fn resolve_rule_require_plan_tools(
         .first::<i32>(conn)
         .await
         .optional()?;
-
-    let direct_group_ids: Vec<i32> = asset_asset_groups::table
+    let mut asset_group_ids: Vec<i32> = asset_asset_groups::table
         .filter(asset_asset_groups::asset_id.eq(asset.id))
         .select(asset_asset_groups::asset_group_id)
         .load::<i32>(conn)
         .await?;
-
-    let mut asset_group_ids = direct_group_ids;
-    if let Some(vid) = virtual_all_id
-        && !asset_group_ids.contains(&vid)
-    {
-        asset_group_ids.push(vid);
-    }
-
+    asset_group_ids.extend(virtual_all_id);
     if asset_group_ids.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(RuleGates::default());
     }
 
     let now = Utc::now();
-    let rows: Vec<Option<Vec<Option<String>>>> = access_rules::table
+    type Tools = Option<Vec<Option<String>>>;
+    let rows: Vec<(Tools, Tools)> = access_rules::table
         .filter(access_rules::user_group_id.eq_any(&group_ids))
         .filter(access_rules::asset_group_id.eq_any(&asset_group_ids))
         .filter(access_rules::is_active.eq(true))
@@ -274,20 +221,27 @@ pub async fn resolve_rule_require_plan_tools(
                 .or(access_rules::valid_until.ge(now)),
         )
         .filter(access_rules::allowed_protocols.contains(vec![Some("mcp".to_string())]))
-        .select(access_rules::mcp_require_plan_tools)
+        .select((
+            access_rules::mcp_hitl_tools,
+            access_rules::mcp_require_plan_tools,
+        ))
         .load(conn)
         .await?;
 
-    let mut out = BTreeSet::new();
-    for tools in rows.into_iter().flatten() {
-        for name in tools.into_iter().flatten() {
-            let t = name.trim();
-            if !t.is_empty() {
-                out.insert(t.to_string());
-            }
-        }
+    let names = |tools: Tools| {
+        tools
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+    };
+    let mut gates = RuleGates::default();
+    for (hitl, plan) in rows {
+        gates.hitl.extend(names(hitl));
+        gates.plan.extend(names(plan));
     }
-    Ok(out)
+    Ok(gates)
 }
 
 /// SPKI pin of the MCP upstream (`connection_config.mcp_upstream_tls_spki`,
@@ -349,6 +303,85 @@ impl McpUpstreamIdentity {
             pin: mcp_upstream_tls_pin(cfg).ok(),
             forward_identity: mcp_forward_identity(cfg),
         }
+    }
+}
+
+/// Key of `proxy_sessions.metadata`: the server a visit was opened for.
+pub const META_UPSTREAM: &str = "mcp_upstream";
+/// Key of `proxy_sessions.metadata`, on a visit whose approver granted a
+/// duration: the longest visit its access rule allowed then, in seconds
+/// (0: no limit).
+pub const META_RULE_CAP: &str = "mcp_rule_cap_secs";
+
+impl McpUpstreamIdentity {
+    pub fn of_asset(asset: &Asset) -> Self {
+        Self::of(&asset.hostname, asset.port, &asset.connection_config)
+    }
+
+    /// Short name of this server, for [`META_UPSTREAM`]. The parts are
+    /// written with their length, so no two servers share one.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        for part in [
+            self.host.as_str(),
+            &self.port.to_string(),
+            &self.transport,
+            self.pin.as_deref().unwrap_or_default(),
+            if self.forward_identity { "1" } else { "0" },
+        ] {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    }
+}
+
+/// Whether the asset still names the server a visit was opened for. A visit
+/// opened before Vauban noted it is taken as such.
+#[must_use]
+pub fn opened_for_this_server(metadata: &serde_json::Value, asset: &Asset) -> bool {
+    metadata
+        .get(META_UPSTREAM)
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|noted| noted == McpUpstreamIdentity::of_asset(asset).digest())
+}
+
+/// `proxy_sessions.metadata` of a visit about to open. `api_key_id` is read
+/// back by `mcp_drift` and the recheck; absent for a Connect (no key).
+/// `rule_cap`: the rule's own limit, when the approver granted another.
+#[must_use]
+pub fn visit_metadata(
+    asset: &Asset,
+    api_key_id: Option<&str>,
+    rule_cap: Option<Option<i32>>,
+) -> serde_json::Value {
+    let mut meta = serde_json::json!({
+        "mcp_protocol_versions": MCP_PROTOCOL_VERSIONS,
+        META_UPSTREAM: McpUpstreamIdentity::of_asset(asset).digest(),
+    });
+    if let Some(key) = api_key_id {
+        meta["api_key_id"] = key.into();
+    }
+    if let Some(cap) = rule_cap {
+        meta[META_RULE_CAP] = cap.filter(|c| *c > 0).unwrap_or(0).into();
+    }
+    meta
+}
+
+/// The rule limit that shortens a visit now. A zero or negative one is no
+/// limit. A visit whose approver granted its duration keeps it as long as
+/// the rule is not stricter than it was at the open.
+#[must_use]
+pub fn cap_on_visit(rule_secs: Option<i32>, metadata: &serde_json::Value) -> Option<i32> {
+    let now = rule_secs.filter(|s| *s > 0)?;
+    match metadata
+        .get(META_RULE_CAP)
+        .and_then(serde_json::Value::as_i64)
+    {
+        Some(0) | None => Some(now),
+        Some(then) if i64::from(now) >= then => None,
+        Some(_) => Some(now),
     }
 }
 
@@ -471,6 +504,18 @@ pub fn under_approval(
     }
 }
 
+/// The rule's own limit, noted on a visit whose approver granted another
+/// one ([`META_RULE_CAP`]).
+pub fn rule_cap_beside_grant(
+    gate: &ApprovalGate,
+    rule_cap_secs: Option<i32>,
+) -> Option<Option<i32>> {
+    match gate {
+        ApprovalGate::Granted(grant) => grant.max_session_duration.map(|_| rule_cap_secs),
+        ApprovalGate::NotRequired | ApprovalGate::RequestNeeded => None,
+    }
+}
+
 /// Who approved the visit opened under `gate`. Kept on the visit, so that
 /// the approver never reviews a contestation of it.
 pub fn granted_by(gate: &ApprovalGate) -> Option<i32> {
@@ -493,7 +538,7 @@ pub async fn insert_opening_visit(
         .await
 }
 
-/// Drop the row of a visit that never opened. A row something ended
+/// Drop the row of a visit that never opened ([`open_on_proxy`] does it). A row something ended
 /// meanwhile stays: it says who cut the visit, and why.
 pub async fn forget_failed_open(state: &AppState, session_uuid: Uuid) {
     use crate::schema::proxy_sessions;
@@ -519,6 +564,14 @@ pub async fn forget_failed_open(state: &AppState, session_uuid: Uuid) {
 /// Answer to a caller whose visit was ended while it was opening.
 pub const ENDED_WHILE_OPENING: &str = "The visit was ended while it was opening";
 
+/// `termination_reason` of a visit Vauban could not read back once the
+/// proxy had opened it.
+pub const REASON_OPEN_NOT_CONFIRMED: &str = "open_not_confirmed";
+/// `termination_reason` of a visit that took too long to open.
+pub const REASON_OPEN_TIMEOUT: &str = "open_timeout";
+/// How long an open lasts at most, all its steps together.
+pub const OPEN_LIMIT: std::time::Duration = std::time::Duration::from_secs(25);
+
 /// Why a visit the proxy just opened must be closed again, or `None` when
 /// its row is still active. A terminate that reaches the proxy before the
 /// open finds no visit there and changes nothing, so the row is read once
@@ -527,7 +580,7 @@ pub const ENDED_WHILE_OPENING: &str = "The visit was ended while it was opening"
 async fn ended_meanwhile(state: &AppState, session_uuid: Uuid) -> Option<String> {
     use crate::schema::proxy_sessions;
     let Ok(mut conn) = state.db_pool.get().await else {
-        return Some("open_not_confirmed".into());
+        return Some(REASON_OPEN_NOT_CONFIRMED.into());
     };
     let row: Result<Option<(String, Option<String>)>, _> = proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(session_uuid))
@@ -538,7 +591,7 @@ async fn ended_meanwhile(state: &AppState, session_uuid: Uuid) -> Option<String>
     match row {
         Ok(Some((status, _))) if status == "active" => None,
         Ok(Some((_, reason))) => Some(reason.unwrap_or_else(|| "user_terminated".into())),
-        Ok(None) | Err(_) => Some("open_not_confirmed".into()),
+        Ok(None) | Err(_) => Some(REASON_OPEN_NOT_CONFIRMED.into()),
     }
 }
 
@@ -568,50 +621,62 @@ impl Drop for OpenInProgress {
         }
         let (state, session_uuid) = (self.state.clone(), self.session_uuid);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { end_abandoned_open(&state, session_uuid).await });
+            runtime.spawn(async move {
+                end_unopened(&state, session_uuid, REASON_OPEN_ABANDONED).await;
+            });
         }
     }
 }
 
-/// End a visit whose open was abandoned: the row first, then the proxy (a
-/// terminate that is lost is sent again by the periodic recheck).
-async fn end_abandoned_open(state: &AppState, session_uuid: Uuid) {
+/// End a visit nobody received the ticket of, for `reason`: the proxy is
+/// told at once (it may open it late, or have opened it), and the row is
+/// ended, tried again while the database is away. A row something else
+/// ended meanwhile keeps its own reason.
+async fn end_unopened(state: &AppState, session_uuid: Uuid, reason: &'static str) {
     use crate::schema::proxy_sessions;
-    let ended = async {
-        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-        diesel::update(
-            proxy_sessions::table
-                .filter(proxy_sessions::uuid.eq(session_uuid))
-                .filter(proxy_sessions::status.eq("active")),
-        )
-        .set((
-            proxy_sessions::status.eq("terminated"),
-            proxy_sessions::disconnected_at.eq(Utc::now()),
-            proxy_sessions::termination_reason.eq(REASON_OPEN_ABANDONED),
-        ))
-        .returning(proxy_sessions::id)
-        .get_results::<i32>(&mut conn)
-        .await
-        .map_err(|e| e.to_string())
-    }
-    .await;
-    match ended {
-        Ok(ids) => {
-            tracing::info!(session_id = %session_uuid, "MCP open abandoned by its caller");
-            for id in ids {
-                super::mcp_control::show_recording_of_ended_visit(state, id);
-            }
-        }
-        Err(e) => {
-            tracing::error!(session_id = %session_uuid, error = %e, "abandoned MCP open not ended");
-        }
-    }
     if let Some(proxy) = state.proxy_mcp.as_ref()
-        && let Err(e) = proxy.terminate_session(&session_uuid.to_string(), REASON_OPEN_ABANDONED)
+        && let Err(e) = proxy.terminate_session(&session_uuid.to_string(), reason)
     {
-        tracing::error!(session_id = %session_uuid, error = %e, "abandoned MCP open: terminate not sent");
+        tracing::error!(session_id = %session_uuid, reason, error = %e, "MCP visit not opened: terminate not sent, the recheck resends it");
+    }
+    let ended = super::mcp_persist::until_done(
+        "end of a visit that did not open",
+        &super::mcp_persist::RETRY_WAITS,
+        || async {
+            let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+            diesel::update(
+                proxy_sessions::table
+                    .filter(proxy_sessions::uuid.eq(session_uuid))
+                    .filter(proxy_sessions::status.eq("active")),
+            )
+            .set((
+                proxy_sessions::status.eq("terminated"),
+                proxy_sessions::disconnected_at.eq(Utc::now()),
+                proxy_sessions::termination_reason.eq(reason),
+            ))
+            .returning(proxy_sessions::id)
+            .get_results::<i32>(&mut conn)
+            .await
+            .map_err(|e| e.to_string())
+        },
+    )
+    .await;
+    for id in ended.unwrap_or_default() {
+        tracing::info!(session_id = %session_uuid, reason, "MCP visit ended before its ticket was given");
+        super::mcp_control::show_recording_of_ended_visit(state, id);
     }
 }
+
+/// A visit the proxy opened: its ticket, and its end as the access rules
+/// set it at the open (never later than the caller asked).
+#[derive(Debug)]
+pub struct OpenedVisit {
+    pub bearer: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// How long the answer of a failed open waits for the end of its row.
+const END_SEEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Push a freshly-minted MCP session to `vauban-proxy-mcp`.
 ///
@@ -619,7 +684,8 @@ async fn end_abandoned_open(state: &AppState, session_uuid: Uuid) {
 /// none meanwhile, or as many opens at once as the pool has connections
 /// would wait for each other and freeze all of vauban-web.
 ///
-/// Returns the normative data-plane bearer (`vbw_` + base64url(token)).
+/// An open lasts [`OPEN_LIMIT`] at most: past it the visit is ended
+/// ([`REASON_OPEN_TIMEOUT`]) and the caller reads a sentence.
 ///
 /// Order (04 §4): IssueSessionToken → supervisor TcpConnect (FD to proxy)
 /// → McpSessionOpen (proxy verifies token + claims FD + AccessGuard).
@@ -633,34 +699,66 @@ pub async fn open_on_proxy(
     expires_at: DateTime<Utc>,
     justification: &str,
     connected_at: DateTime<Utc>,
-) -> AppResult<String> {
+) -> AppResult<OpenedVisit> {
     if let Some(ref proxy) = state.proxy_mcp {
         let opening = OpenInProgress {
             state: state.clone(),
             session_uuid,
             answered: false,
         };
-        let answer = open_via_ipc(
-            state,
-            proxy,
-            user_uuid,
-            api_key_id,
-            asset,
-            session_uuid,
-            expires_at,
-            justification,
-            connected_at,
+        let answer = tokio::time::timeout(
+            OPEN_LIMIT,
+            open_via_ipc(
+                state,
+                proxy,
+                user_uuid,
+                api_key_id,
+                asset,
+                session_uuid,
+                expires_at,
+                justification,
+                connected_at,
+            ),
         )
         .await;
         opening.answered();
-        answer
+        // The proxy holds the visit, or may still open it: the visit is
+        // ended for this reason, its row and its recording stay.
+        let (reason, error) = match answer {
+            Ok(Ok(Some(opened))) => return Ok(opened),
+            // The proxy holds no visit: the row goes, unless something
+            // ended it.
+            Ok(Err(e)) => {
+                forget_failed_open(state, session_uuid).await;
+                return Err(e);
+            }
+            Ok(Ok(None)) => (
+                REASON_OPEN_NOT_CONFIRMED,
+                AppError::Conflict(ENDED_WHILE_OPENING.into()),
+            ),
+            Err(_) => (
+                REASON_OPEN_TIMEOUT,
+                AppError::Unavailable {
+                    sentence: shared::mcp_policy::OPEN_TOO_SLOW,
+                    cause: format!("MCP open {session_uuid} not finished after {OPEN_LIMIT:?}"),
+                },
+            ),
+        };
+        let state = state.clone();
+        let end = tokio::spawn(async move { end_unopened(&state, session_uuid, reason).await });
+        // Seen ended by whoever reads the answer, unless the database is
+        // away: the end then goes on by itself.
+        let _ = tokio::time::timeout(END_SEEN_WITHIN, end).await;
+        Err(error)
     } else {
+        forget_failed_open(state, session_uuid).await;
         Err(AppError::Internal(anyhow::anyhow!(
             "MCP open requires proxy_mcp IPC (session token on a brokered FD)"
         )))
     }
 }
 
+/// `Ok(None)`: the proxy opened the visit but its row could not be read back.
 #[allow(clippy::too_many_arguments)]
 async fn open_via_ipc(
     state: &AppState,
@@ -672,7 +770,45 @@ async fn open_via_ipc(
     expires_at: DateTime<Utc>,
     justification: &str,
     connected_at: DateTime<Utc>,
-) -> AppResult<String> {
+) -> AppResult<Option<OpenedVisit>> {
+    // The visit's row is written: an edit of the asset from now on ends it.
+    // One that landed before is seen here, so no visit opens for a server
+    // the asset no longer names.
+    let (current, user_id, user_name) = {
+        let mut conn = state
+            .db_pool
+            .get()
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
+        let current: Option<Asset> = crate::schema::assets::table
+            .filter(crate::schema::assets::id.eq(asset.id))
+            .filter(crate::schema::assets::is_deleted.eq(false))
+            .first(&mut conn)
+            .await
+            .optional()?;
+        let (user_id, user_name): (i32, String) = crate::schema::users::table
+            .filter(
+                crate::schema::users::uuid.eq(Uuid::parse_str(user_uuid)
+                    .map_err(|e| AppError::Validation(format!("invalid user uuid: {e}")))?),
+            )
+            .select((crate::schema::users::id, crate::schema::users::username))
+            .first(&mut conn)
+            .await?;
+        (current, user_id, user_name)
+    };
+    let Some(current) = current.filter(|a| {
+        a.asset_type == AssetType::Mcp
+            && McpUpstreamIdentity::of_asset(a) == McpUpstreamIdentity::of_asset(asset)
+    }) else {
+        return Err(AppError::Conflict(ASSET_CHANGED_WHILE_OPENING.into()));
+    };
+    let asset = &current;
+    // Read before the grant and again after it: a rule that ends in between
+    // keeps the approvals it asked for on the tools it still grants here.
+    let mut gates = rule_gates(state, user_id, asset)
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("approval rules: {e}")))?;
+
     let token_params = shared::session_token::SessionTokenParams {
         session_id: session_uuid.to_string(),
         user_uuid: user_uuid.to_string(),
@@ -698,14 +834,6 @@ async fn open_via_ipc(
             .get()
             .await
             .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
-        let user_id: i32 = crate::schema::users::table
-            .filter(
-                crate::schema::users::uuid.eq(Uuid::parse_str(user_uuid)
-                    .map_err(|e| AppError::Validation(format!("invalid user uuid: {e}")))?),
-            )
-            .select(crate::schema::users::id)
-            .first(&mut conn)
-            .await?;
         if approval(&mut conn, user_id, asset.id, true).await == ApprovalGate::RequestNeeded {
             return Err(AppError::Authorization(APPROVAL_REQUIRED_MESSAGE.into()));
         }
@@ -725,6 +853,15 @@ async fn open_via_ipc(
             ));
         }
     };
+    // The rule may have been shortened since the caller read it.
+    let expires_at = shorten_to_rule(
+        state,
+        session_uuid,
+        issued.max_session_duration,
+        connected_at,
+        expires_at,
+    )
+    .await?;
     let session_token = issued.token;
     // The ticket is drawn, not derived: nothing of the session token
     // reaches the agent.
@@ -806,41 +943,28 @@ async fn open_via_ipc(
         ));
     }
 
-    let (tool_constraints_json, user_name) = {
-        let mut conn = state
-            .db_pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
-        let (user_id, user_name): (i32, String) = crate::schema::users::table
-            .filter(
-                crate::schema::users::uuid.eq(Uuid::parse_str(user_uuid)
-                    .map_err(|e| AppError::Validation(format!("invalid user uuid: {e}")))?),
-            )
-            .select((crate::schema::users::id, crate::schema::users::username))
-            .first(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("lookup user for HITL union: {e}")))?;
-        let rule_hitl = resolve_rule_hitl_tools(&mut conn, user_id, asset).await?;
-        let mut rule_plan = resolve_rule_require_plan_tools(&mut conn, user_id, asset).await?;
+    let tool_constraints_json = {
+        gates.add(
+            rule_gates(state, user_id, asset)
+                .await
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("approval rules: {e}")))?,
+        );
         if state.config.mcp.require_seal {
             for tool in catalog_from_asset(asset) {
                 if tool.is_approved() {
-                    rule_plan.insert(tool.name);
+                    gates.plan.insert(tool.name);
                 }
             }
         }
         // The granted tools' approved cards travel with the open: the
         // proxy serves them as tools/list.
-        let granted: std::collections::BTreeSet<String> =
-            allowed_tools.iter().flatten().cloned().collect();
-        let constraints = tool_constraints_json_for_asset(
+        let granted: BTreeSet<String> = allowed_tools.iter().flatten().cloned().collect();
+        tool_constraints_json_for_asset(
             &asset.connection_config,
-            &rule_hitl,
-            &rule_plan,
+            &gates.hitl,
+            &gates.plan,
             Some(&granted),
-        );
-        (constraints, user_name)
+        )
     };
 
     let envelope_on_exceed = asset
@@ -881,7 +1005,11 @@ async fn open_via_ipc(
 
     match proxy.open_session(open_req).await {
         Ok(opened) if opened.success => match ended_meanwhile(state, session_uuid).await {
-            None => Ok(bearer),
+            None => Ok(Some(OpenedVisit { bearer, expires_at })),
+            Some(reason) if reason == REASON_OPEN_NOT_CONFIRMED => {
+                tracing::warn!(session_id = %session_uuid, "MCP visit open on the proxy but not confirmed by the database: closed");
+                Ok(None)
+            }
             Some(reason) => {
                 tracing::warn!(session_id = %session_uuid, reason = %reason, "MCP visit ended while it was opening");
                 if let Err(e) = proxy.terminate_session(&session_uuid.to_string(), &reason) {
@@ -904,6 +1032,48 @@ async fn open_via_ipc(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Answer to a caller whose asset was changed or deleted while the visit
+/// was opening.
+pub const ASSET_CHANGED_WHILE_OPENING: &str =
+    "The MCP server's settings changed while the visit was opening. Open it again.";
+
+/// The end of a visit about to open, brought forward when its rule allows
+/// less than the caller read ([`cap_on_visit`]); the row says the same.
+async fn shorten_to_rule(
+    state: &AppState,
+    session_uuid: Uuid,
+    rule_secs: Option<i32>,
+    connected_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+) -> AppResult<DateTime<Utc>> {
+    use crate::schema::proxy_sessions;
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
+    let row = || proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid));
+    let metadata: serde_json::Value = row()
+        .select(proxy_sessions::metadata)
+        .first(&mut conn)
+        .await?;
+    let Some(secs) = cap_on_visit(rule_secs, &metadata) else {
+        return Ok(expires_at);
+    };
+    let end = connected_at + chrono::Duration::seconds(i64::from(secs));
+    if end >= expires_at {
+        return Ok(expires_at);
+    }
+    diesel::update(row())
+        .set((
+            proxy_sessions::expires_at.eq(end),
+            proxy_sessions::max_session_duration.eq(secs),
+        ))
+        .execute(&mut conn)
+        .await?;
+    Ok(end)
 }
 
 /// The connection to the MCP server failed: an agent reads that it may
@@ -988,7 +1158,8 @@ mod tests {
             let insert = src.find("insert_opening_visit(&mut conn, &new_session, granted_by)");
             assert!(gate.is_some() && insert.is_some(), "{name}");
             assert!(gate < insert, "{name}: the approval comes first");
-            assert!(src.contains("forget_failed_open(&state"), "{name}");
+            // `open_on_proxy` ends the row of an open that fails, for both.
+            assert!(!src.contains("forget_failed_open("), "{name}");
             let released = src.find("drop(conn);");
             assert!(
                 insert < released && released < src.find("open_on_proxy(\n"),
@@ -996,6 +1167,15 @@ mod tests {
             );
             assert!(!src.contains("diesel::delete("), "{name}");
         }
+        let shared = include_str!("mcp_session.rs");
+        let shared = shared.split("mod tests {").next().unwrap();
+        // No link to the proxy, and an open the proxy does not hold.
+        assert_eq!(
+            shared
+                .matches("forget_failed_open(state, session_uuid).await;")
+                .count(),
+            2
+        );
     }
 
     proptest::proptest! {

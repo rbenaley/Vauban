@@ -2,19 +2,16 @@
 //!
 //! When a live MCP visit is terminated or restricted, mint a stable
 //! `decision_id` (dossier number), persist it on `proxy_sessions`, and
-//! emit a critical WORM `McpAccessDecision` event. Contestation (R1)
+//! emit a critical WORM `McpAccessDecision` event (`mcp_recheck`). Contestation (R1)
 //! hangs off this id. A group removal stamps `decision_source_group_id(s)`
 //! on the visits it takes the source of; only a cut of that removal keeps it.
 //!
 //! Machine codes stay in DB/WORM; UI uses [`reason_label`] / [`actor_label`].
 
 use crate::AppState;
-use crate::ipc::AuditEvent;
 use crate::schema::proxy_sessions;
-use crate::services::audit::emit_audit_critical;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
-use shared::messages::AuditEventType;
 use uuid::Uuid;
 
 /// Actor string for the MCP safety-net recheck loop.
@@ -61,11 +58,16 @@ pub fn reason_label(reason: &str) -> &'static str {
             "A request named another session (Mcp-Session-Id): ended for safety"
         }
         "open_abandoned" => "Its client left before it received the session",
+        "open_timeout" => "It took too long to open: closed before anyone used it",
+        "open_not_confirmed" => {
+            "Vauban could not confirm its opening: closed before anyone used it"
+        }
         "clientinfo_drift" => "The client named itself differently mid-session: ended for safety",
         "missing_client_info" => "The client did not say who it is (clientInfo)",
         "unsupported_protocol_version" | "upstream_protocol_version" => {
             "The MCP server speaks no protocol version Vauban supports"
         }
+        "api_key_expired" => "The API key that opened it reached its end date",
         "api_key_inactive" => "API key revoked or rotated (compromise response)",
         "asset_gone" => "Target asset is no longer available",
         "asset_deleted" => "Target asset was deleted by an administrator",
@@ -218,6 +220,48 @@ pub fn groups_losing_each_visit(
             (!groups.is_empty()).then_some((visit, groups))
         })
         .collect()
+}
+
+/// How far back [`stamp_account_closer`] looks for a visit the periodic
+/// check ended first: more than one of its passes.
+const CLOSER_LOOKBACK_SECS: i64 = 120;
+
+/// Note `closer`, the administrator who disables or deletes the account, on
+/// its MCP visits, live or just ended: they are an author of whatever cut
+/// follows and never judge its contestation, even when the periodic check
+/// cuts the visit before the action itself does (that cut names nobody).
+///
+/// Called before the account is closed and again after it, for a visit
+/// opened in between. An author another change left on the visit stays.
+pub async fn stamp_account_closer(state: &AppState, user_id: i32, closer: Option<i32>) {
+    let Some(closer) = closer else {
+        return;
+    };
+    let Ok(mut conn) = state.db_pool.get().await else {
+        tracing::warn!(
+            user_id,
+            "account closer not noted on its MCP visits (no DB conn)"
+        );
+        return;
+    };
+    let since = chrono::Utc::now() - chrono::Duration::seconds(CLOSER_LOOKBACK_SECS);
+    let noted = diesel::update(
+        proxy_sessions::table
+            .filter(proxy_sessions::user_id.eq(user_id))
+            .filter(proxy_sessions::session_type.eq("mcp"))
+            .filter(proxy_sessions::decision_removal_by_id.is_null())
+            .filter(
+                proxy_sessions::status
+                    .eq_any(LIVE)
+                    .or(proxy_sessions::disconnected_at.ge(since)),
+            ),
+    )
+    .set(proxy_sessions::decision_removal_by_id.eq(closer))
+    .execute(&mut conn)
+    .await;
+    if let Err(e) = noted {
+        tracing::warn!(user_id, error = %e, "account closer not noted on its MCP visits");
+    }
 }
 
 /// Stamp every group a removal (an administrator's, or the mission drift
@@ -395,47 +439,6 @@ pub fn stamped_group_ids(stamped: Option<&serde_json::Value>, first: Option<i32>
     }
     ids.dedup();
     ids
-}
-
-/// Emit critical WORM `McpAccessDecision` (forced seal when audit is wired).
-pub async fn emit_mcp_access_decision(
-    state: &AppState,
-    decision_id: &str,
-    session_uuid: &str,
-    reason: &str,
-    actor: &str,
-) {
-    emit_mcp_access_decision_with_group(state, decision_id, session_uuid, reason, actor, None)
-        .await;
-}
-
-/// Like [`emit_mcp_access_decision`], optionally recording the source group.
-pub async fn emit_mcp_access_decision_with_group(
-    state: &AppState,
-    decision_id: &str,
-    session_uuid: &str,
-    reason: &str,
-    actor: &str,
-    source_group_id: Option<i32>,
-) {
-    let details = serde_json::json!({
-        "decision_id": decision_id,
-        "session_id": session_uuid,
-        "reason": reason,
-        "actor": actor,
-        "source_group_id": source_group_id,
-    })
-    .to_string();
-    let event = AuditEvent::new(AuditEventType::McpAccessDecision, details)
-        .session(session_uuid.to_string());
-    if let Err(e) = emit_audit_critical(state, event).await {
-        tracing::warn!(
-            decision_id,
-            session_id = %session_uuid,
-            error = %e,
-            "R0: McpAccessDecision critical emit failed (decision still on session row)"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -717,7 +720,20 @@ mod tests {
             ),
             (proxy, "mcp_recording.rs", &["RECORDING_LIMIT"][..]),
             (proxy, "refusal_flood.rs", &["REFUSAL_FLOOD"][..]),
-            (services, "mcp_session.rs", &["REASON_OPEN_ABANDONED"][..]),
+            (
+                services,
+                "mcp_session.rs",
+                &[
+                    "REASON_OPEN_ABANDONED",
+                    "REASON_OPEN_TIMEOUT",
+                    "REASON_OPEN_NOT_CONFIRMED",
+                ][..],
+            ),
+            (
+                services,
+                "mcp_recheck.rs",
+                &["REASON_API_KEY_INACTIVE", "REASON_API_KEY_EXPIRED"][..],
+            ),
             (
                 services,
                 "session_termination.rs",

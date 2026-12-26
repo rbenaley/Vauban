@@ -402,6 +402,15 @@ where
         let Some(meta_relative) = meta_relative_for(&self.storage_base, recording_path) else {
             return Ok(false);
         };
+        // One task seals a visit at a time (the look after its end, the
+        // start-up pass and the daily one may meet), and reads again that it
+        // still has no seal: a recording has one audit line, not two.
+        let Some(_sealing) = Sealing::claim(*uuid) else {
+            return Err("another task is sealing it".to_string());
+        };
+        if self.db.load_pending_by_id(id).await?.is_none() {
+            return Ok(true);
+        }
         let Some(bundle) = self.meta_fd.seal_journal(uuid, &meta_relative).await? else {
             return Ok(false);
         };
@@ -452,6 +461,32 @@ where
         if let Some(n) = &self.notify {
             n.recording_hydrated(session_uuid).await;
         }
+    }
+}
+
+/// The visits a task of this process is sealing.
+static SEALING: std::sync::Mutex<std::collections::BTreeSet<Uuid>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The right to seal one visit, given back when dropped.
+struct Sealing(Uuid);
+
+impl Sealing {
+    fn claim(visit: Uuid) -> Option<Self> {
+        let first = SEALING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(visit);
+        first.then(|| Self(visit))
+    }
+}
+
+impl Drop for Sealing {
+    fn drop(&mut self) {
+        SEALING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
     }
 }
 

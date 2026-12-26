@@ -41,6 +41,18 @@ pub struct DriftChange {
     pub fields: String,
 }
 
+impl DriftChange {
+    /// Whether an administrator can approve this change: a tool that is
+    /// gone, that nobody can approve, or a server that cannot be read is
+    /// not brought back by an approval.
+    pub fn awaits_approval(&self) -> bool {
+        use crate::services::mcp_tool_drift as d;
+        self.fields != d::FIELDS_NOT_OFFERED
+            && !self.fields.starts_with(d::FIELDS_NOT_APPROVABLE)
+            && self.fields != d::UNVERIFIABLE_CHANGE_FIELDS
+    }
+}
+
 /// A mail that is due: its changes, its window (names the mail, so a
 /// repeat is a duplicate), and the one owner to leave out.
 #[derive(Debug, Clone, PartialEq, Eq)]

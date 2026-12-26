@@ -119,28 +119,31 @@ pub async fn seal_missing_identity_key(
         asset_uuid,
     )
     .await?;
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
     let details = seal_audit_details(asset_id, &sealed);
-    if let Err(e) = crate::services::emit_audit_critical(state, seal_event(&details)).await {
+    let announced = crate::services::audit::announce(state, seal_event(&details), || {
+        seal_event(&seal_not_applied_details(&details, NOT_APPLIED_AUDIT))
+    })
+    .await;
+    if let Err(e) = announced {
         tracing::error!(asset_id, error = %e, "MCP identity key not sealed: the audit did not confirm it");
         return Ok(config.clone());
     }
-    let written = match diesel::update(
-        assets::table
-            .filter(assets::id.eq(asset_id))
-            .filter(assets::connection_config.eq(config)),
-    )
-    .set((
-        assets::connection_config.eq(&sealed),
-        assets::updated_at.eq(chrono::Utc::now()),
-    ))
-    .execute(&mut conn)
-    .await
-    {
+    let write = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        diesel::update(
+            assets::table
+                .filter(assets::id.eq(asset_id))
+                .filter(assets::connection_config.eq(config)),
+        )
+        .set((
+            assets::connection_config.eq(&sealed),
+            assets::updated_at.eq(chrono::Utc::now()),
+        ))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())
+    };
+    let written = match write.await {
         Ok(n) => n,
         Err(e) => {
             correct_seal(state, &details, "database_error").await;
@@ -156,6 +159,11 @@ pub async fn seal_missing_identity_key(
     // asset): the row as it is now decides, and the line announcing the
     // pair that was not kept is corrected.
     correct_seal(state, &details, "asset_changed").await;
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
     assets::table
         .filter(assets::id.eq(asset_id))
         .select(assets::connection_config)
@@ -163,6 +171,9 @@ pub async fn seal_missing_identity_key(
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("reload asset config: {e}")))
 }
+
+/// `reason` of the correction of a line the audit did not confirm in time.
+const NOT_APPLIED_AUDIT: &str = "audit_not_confirmed";
 
 /// `action` of the audited sealing of a legacy asset's identity key.
 pub const SEAL_ACTION: &str = "mcp_identity_key_sealed";
@@ -187,6 +198,7 @@ pub fn seal_not_applied_details(details: &serde_json::Value, reason: &str) -> se
     details
 }
 
+/// The `AssetUpdated` line carrying `details`.
 fn seal_event(details: &serde_json::Value) -> crate::ipc::AuditEvent {
     crate::ipc::AuditEvent::new(
         shared::messages::AuditEventType::AssetUpdated,
@@ -195,13 +207,10 @@ fn seal_event(details: &serde_json::Value) -> crate::ipc::AuditEvent {
 }
 
 /// Correct an announced sealing whose write did not land, through the
-/// confirmed path; a refusal is logged (the row as it is now is the
-/// truth).
+/// confirmed path.
 async fn correct_seal(state: &crate::AppState, details: &serde_json::Value, reason: &str) {
-    let event = seal_event(&seal_not_applied_details(details, reason));
-    if let Err(e) = crate::services::emit_audit_critical(state, event).await {
-        tracing::error!(error = %e, reason, "identity key seal correction not confirmed by the audit");
-    }
+    let line = seal_event(&seal_not_applied_details(details, reason));
+    crate::services::audit::correct(state, line).await;
 }
 
 /// `action` of the audited change of an asset's identity forwarding.
@@ -243,14 +252,10 @@ pub async fn audit_forwarding_first(
     user: &str,
     details: &serde_json::Value,
 ) -> Result<(), String> {
-    crate::services::emit_audit_critical(
-        state,
-        crate::ipc::AuditEvent::new(
-            shared::messages::AuditEventType::AssetUpdated,
-            details.to_string(),
-        )
-        .user(user.to_string()),
-    )
+    crate::services::audit::announce(state, seal_event(details).user(user.to_string()), || {
+        seal_event(&forwarding_not_applied_details(details, NOT_APPLIED_AUDIT))
+            .user(user.to_string())
+    })
     .await
 }
 
@@ -268,21 +273,15 @@ pub fn forwarding_not_applied_details(
 /// Correct an audited forwarding change whose write did not land (the row
 /// changed meanwhile, or the write failed): the same details, `action`
 /// `mcp_forward_identity_not_applied` and the `reason`, through the
-/// confirmed path. A refusal is logged: the row as it is now is the truth.
+/// confirmed path.
 pub async fn correct_forwarding(
     state: &crate::AppState,
     user: &str,
     details: &serde_json::Value,
     reason: &str,
 ) {
-    let event = crate::ipc::AuditEvent::new(
-        shared::messages::AuditEventType::AssetUpdated,
-        forwarding_not_applied_details(details, reason).to_string(),
-    )
-    .user(user.to_string());
-    if let Err(e) = crate::services::emit_audit_critical(state, event).await {
-        tracing::error!(error = %e, reason, "identity forwarding correction not confirmed by the audit");
-    }
+    let line = seal_event(&forwarding_not_applied_details(details, reason)).user(user.to_string());
+    crate::services::audit::correct(state, line).await;
 }
 
 #[cfg(test)]

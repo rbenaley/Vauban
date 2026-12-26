@@ -14,8 +14,7 @@ use vauban_web::schema::{
 
 use std::collections::BTreeSet;
 use vauban_web::services::mcp_session::{
-    effective_tools_from_access, resolve_asset_catalog, resolve_rule_hitl_tools,
-    resolve_rule_require_plan_tools,
+    effective_tools_from_access, resolve_asset_catalog, resolve_rule_gates,
 };
 
 use crate::common::{TestApp, assertions::*, test_db};
@@ -1307,13 +1306,15 @@ async fn mcp_effective_tools_need_every_active_rule_and_the_catalogue() {
 
     let names = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
     assert!(
-        resolve_rule_hitl_tools(&mut conn, user_id, &asset)
+        resolve_rule_gates(&mut conn, user_id, &asset)
             .await
             .unwrap()
+            .hitl
             .is_empty()
-            && resolve_rule_require_plan_tools(&mut conn, user_id, &asset)
+            && resolve_rule_gates(&mut conn, user_id, &asset)
                 .await
                 .unwrap()
+                .plan
                 .is_empty(),
         "NULL gate columns add no gate"
     );
@@ -1331,16 +1332,18 @@ async fn mcp_effective_tools_need_every_active_rule_and_the_catalogue() {
         .await
         .unwrap();
     assert_eq!(
-        resolve_rule_hitl_tools(&mut conn, user_id, &asset)
+        resolve_rule_gates(&mut conn, user_id, &asset)
             .await
-            .unwrap(),
+            .unwrap()
+            .hitl,
         names(&["delete_task", "echo"]),
         "HITL is the union of every applicable rule"
     );
     assert_eq!(
-        resolve_rule_require_plan_tools(&mut conn, user_id, &asset)
+        resolve_rule_gates(&mut conn, user_id, &asset)
             .await
-            .unwrap(),
+            .unwrap()
+            .plan,
         names(&["echo"]),
         "Require plan is the union of every applicable rule"
     );

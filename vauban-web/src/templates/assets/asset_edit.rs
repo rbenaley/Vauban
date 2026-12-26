@@ -234,6 +234,8 @@ pub struct AssetEdit {
     pub mcp_transport: String,
     /// Whether the upstream is told who is behind each visit (MCP only).
     pub mcp_forward_identity: bool,
+    /// The version of the asset this page shows, sent back with the form.
+    pub version: String,
     /// The public key the upstream verifies `X-Vauban-Identity` with
     /// (base64url Ed25519), once the asset has its pair (MCP only).
     pub mcp_identity_public_key: Option<String>,
@@ -324,6 +326,7 @@ mod tests {
             mcp_tls_spki: None,
             mcp_transport: "direct".to_string(),
             mcp_forward_identity: false,
+            version: String::new(),
             mcp_identity_public_key: None,
             mcp_tools: Vec::new(),
             mcp_instructions: None,

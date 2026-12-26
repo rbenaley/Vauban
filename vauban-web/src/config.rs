@@ -1189,7 +1189,8 @@ impl LiveObservationConfig {
     }
 }
 
-/// Session recording configuration.
+/// Session recording configuration. MCP visits have no switch: they are
+/// always recorded, whatever these say.
 #[derive(Clone, Deserialize)]
 pub struct RecordingConfig {
     /// Master switch for session recording (all protocols).
@@ -1204,9 +1205,6 @@ pub struct RecordingConfig {
     /// Enable recording of IACS tunnel sessions (PCAP bundle).
     #[serde(default = "default_recording_enabled")]
     pub iacs: bool,
-    /// Enable MCP JSONL recording.
-    #[serde(default = "default_recording_enabled")]
-    pub mcp: bool,
     /// Enable the journal of SQL sessions (`[ssh.database]`).
     #[serde(default = "default_recording_enabled")]
     pub database: bool,
@@ -1336,10 +1334,6 @@ impl RecordingConfig {
         self.enabled && self.iacs
     }
 
-    pub fn mcp_recording_enabled(&self) -> bool {
-        self.enabled && self.mcp
-    }
-
     /// True when the journal of SQL sessions is on. The SQL listener
     /// refuses to start without it.
     pub fn database_recording_enabled(&self) -> bool {
@@ -1411,7 +1405,6 @@ impl Default for RecordingConfig {
             rdp: default_recording_enabled(),
             ssh: default_recording_enabled(),
             iacs: default_recording_enabled(),
-            mcp: default_recording_enabled(),
             database: default_recording_enabled(),
             hydration_enabled: default_recording_enabled(),
             hydration_batch_size: default_hydration_batch_size(),
