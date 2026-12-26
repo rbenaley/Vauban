@@ -266,6 +266,14 @@ fn cast_payload(line: &[u8], idx: usize) -> Result<String, String> {
     }
 }
 
+/// `true`: the first `len` bytes of `file` have the digest `want`.
+fn begins_with(file: &mut File, len: u64, want: &str) -> io::Result<bool> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = blake3::Hasher::new();
+    let read = io::copy(&mut io::Read::take(&*file, len), &mut hasher)?;
+    Ok(read == len && hasher.finalize().to_hex().as_str() == want)
+}
+
 /// Hash both files and check that the cast mirrors the JSONL, reading one
 /// line at a time from the start of each: a large recording is never held
 /// in memory.
@@ -881,16 +889,22 @@ impl McpRecording {
         // The files must still hold what this proxy wrote. When they do not,
         // the seal carries the digests of what was written: no reading of
         // the changed files can match them.
-        let untouched = check.digest == written.0 && check.cast_digest == written.1;
         // A line the disk cut and kept is no change by someone else: the
-        // files are sealed as they are, and said incomplete.
-        let written = if rec.broken {
+        // files are sealed as they are, and said incomplete. What stands
+        // before that line must still be what was written.
+        let untouched = if rec.broken {
+            begins_with(&mut rec.jsonl, rec.total_bytes, &written.0).unwrap_or(false)
+                && begins_with(&mut rec.cast, rec.cast_len, &written.1).unwrap_or(false)
+        } else {
+            check.digest == written.0 && check.cast_digest == written.1
+        };
+        let written = if rec.broken && untouched {
             (check.digest.clone(), check.cast_digest.clone())
         } else {
             written
         };
         let (equivalence_verified, forced_partial) = match check.mirrors {
-            _ if !untouched && !rec.broken => {
+            _ if !untouched => {
                 error!(
                     session_id = %session_id,
                     "MCP recording changed on disk during the visit — sealed with the digests of what was written"
@@ -1323,6 +1337,51 @@ mod tests {
         assert_eq!(stats.blake3_hex, on_disk(&stats.relative_jsonl));
         assert_eq!(stats.cast_blake3_hex, on_disk(&stats.relative_cast));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A recording the disk had already cut, whose earlier lines somebody
+    /// changes: the seal does not take the changed files for what was
+    /// written, in the JSONL nor in the cast.
+    #[tokio::test]
+    async fn attack_a_change_under_a_broken_recording_is_reported() {
+        for (n, changed) in [None, Some("jsonl"), Some("cast")].into_iter().enumerate() {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("vauban-mcp-rec-chg-{n}-{stamp}"));
+            let rec = McpRecording::with_storage_base(dir.clone());
+            let sid = "efefefef-abab-0101-cdcd-484848484848";
+            rec.open_session(sid).await.unwrap();
+            rec.append_jsonl(sid, json!({"event": "drop"})).unwrap();
+            let paths = {
+                let g = rec.lock_sessions();
+                [
+                    dir.join(&g[sid].relative_jsonl),
+                    dir.join(&g[sid].relative_cast),
+                ]
+            };
+            // The next line cannot be written nor taken back.
+            rec.lock_sessions().get_mut(sid).unwrap().cast = File::open(&paths[1]).unwrap();
+            rec.append_jsonl(sid, json!({"event": "b"})).unwrap_err();
+            assert!(rec.lock_sessions()[sid].broken);
+            if let Some(which) = changed {
+                let file = &paths[usize::from(which == "cast")];
+                let text = fs::read_to_string(file).unwrap();
+                assert!(text.contains("drop"));
+                fs::write(file, text.replace("drop", "ping")).unwrap();
+            }
+            let stats = rec.finalize(sid, "test", false).await.unwrap();
+            assert!(stats.partial);
+            let as_found = [&stats.blake3_hex, &stats.cast_blake3_hex]
+                .iter()
+                .zip(&paths)
+                .all(|(sealed, p)| {
+                    **sealed == blake3::hash(&fs::read(p).unwrap()).to_hex().to_string()
+                });
+            assert_eq!(as_found, changed.is_none(), "{changed:?}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// Battle: events appended while the recording is finalized never

@@ -1,6 +1,7 @@
 /// Web CRUD handlers for access rules.
 use super::*;
 
+use crate::services::mcp_rule_audit::RuleChange;
 use crate::templates::assets::access_list::AccessRuleListItem;
 use crate::templates::assets::{
     AccessRuleCreateForm, AccessRuleCreateTemplate, AccessRuleDetailData, AccessRuleDetailTemplate,
@@ -1221,17 +1222,52 @@ pub async fn delete_access_rule_web(
 
     let detail_url = format!("/assets/access/{}", uuid_str);
 
-    let client = &state.access_client;
-    match client.delete_access_rule(&uuid_str).await {
-        Ok(()) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AccessRuleDeleted,
-                    format!(r#"{{"rule":"{}"}}"#, uuid_str),
-                )
-                .user(auth_user.uuid.clone()),
+    // The deletion of a rule that grants MCP is in the audit log before it
+    // is made. A rule that cannot be read may be one: nothing is deleted.
+    let mut announced = None;
+    match state.access_client.get_access_rule(&uuid_str).await {
+        Ok(existing) if protocols_include_mcp(&existing.allowed_protocols) => {
+            let change = RuleChange::deletion(&existing, &auth_user.uuid);
+            if let Err(said) = change.announce(&state).await {
+                return htmx_or_flash_redirect(&headers, flash.error(said), &detail_url);
+            }
+            announced = Some(change);
+        }
+        Ok(_) => {}
+        Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => {
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error("Access rule not found"),
+                "/assets/access",
             );
+        }
+        Err(e) => {
+            tracing::error!("Access rule not deleted, it could not be read: {}", e);
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error("The rule could not be read: nothing was deleted, try again"),
+                &detail_url,
+            );
+        }
+    }
+
+    let client = &state.access_client;
+    let deleted = client.delete_access_rule(&uuid_str).await;
+    if let (Some(change), Err(_)) = (&announced, &deleted) {
+        change.not_written(&state).await;
+    }
+    match deleted {
+        Ok(()) => {
+            if announced.is_none() {
+                crate::services::emit_audit(
+                    &state,
+                    crate::ipc::AuditEvent::new(
+                        shared::messages::AuditEventType::AccessRuleDeleted,
+                        format!(r#"{{"rule":"{}"}}"#, uuid_str),
+                    )
+                    .user(auth_user.uuid.clone()),
+                );
+            }
             crate::services::mcp_recheck::notify_policy_changed(
                 &state,
                 crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,

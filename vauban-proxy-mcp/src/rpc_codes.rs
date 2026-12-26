@@ -26,6 +26,9 @@ pub const SESSION_SUSPENDED: i32 = -32031;
 pub const HITL_DENIED: i32 = -32032;
 /// JSON-RPC invalid request (protocol version, clientInfo).
 pub const INVALID_REQUEST: i32 = -32600;
+/// Read, never answered: what MCP servers put under a 404 to say that they
+/// do not know the session ("session not found", or "invalid request").
+pub const UPSTREAM_SESSION_UNKNOWN: [i64; 2] = [-32001, INVALID_REQUEST as i64];
 /// JSON-RPC method not found (outside the four supported methods).
 pub const METHOD_NOT_FOUND: i32 = -32601;
 /// JSON-RPC invalid params (constraints, Story / Contract shape).

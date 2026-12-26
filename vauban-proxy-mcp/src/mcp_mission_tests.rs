@@ -943,3 +943,52 @@ async fn battle_a_call_meeting_the_end_of_its_mission_is_no_drift() {
     assert!(!live(&e, |s| s.terminated));
     assert_eq!(e.up.tool_calls(), 0);
 }
+
+/// A call through on a classic approval waits for the connection while its
+/// tool starts to ask for a plan: it is asked for one like a new call.
+#[tokio::test]
+async fn attack_an_approved_call_meets_a_plan_asked_since() {
+    let e = approved_classic_call(Mode::default()).await;
+    let out = waiting_call_meets(&e, json!({"msg": "x"}), async |e: &E2e| {
+        live(e, |s| {
+            s.tool_constraints.get_mut("echo").unwrap().require_plan = true
+        });
+    })
+    .await;
+    assert_eq!(reason(&out), "require_plan_story_for_human", "{out}");
+}
+
+/// The answer of access was sent to a request that was dropped before it
+/// read it: the step is given back like one granted to an agent that left.
+#[tokio::test]
+async fn an_answer_nobody_read_is_given_back() {
+    let answer = AccessResponse::McpCheckStepAllowed {
+        step_id: "a".into(),
+        call_digest: "d".into(),
+    };
+    let (e, seen) = supervised(Duration::ZERO, answer).await;
+    let guard = Arc::clone(e.state.access_guard.as_ref().unwrap());
+    let sess = live(&e, |s| s.clone_snapshot());
+    let args = json!({"msg": "a"});
+    let step = sealed_step::RunningStep::new("m-1", "echo", Some(&args));
+    let settled = || {
+        let all = seen.lock().unwrap();
+        all.iter().any(|r| {
+            matches!(r, AccessRequest::SettleMcpMandateStep { run_id, outcome, .. }
+                if *run_id == step.run_id && outcome == "not_sent")
+        })
+    };
+    {
+        let owned = check_step_owned(&e.state, &guard, &sess, &step, Some(&args), "", unix_now());
+        let mut owned = std::pin::pin!(owned);
+        // Asked once and never again: whatever is sent stays unread.
+        let waits =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(owned.as_mut().poll(cx).is_pending()));
+        assert!(waits.await);
+        wait_until("access is asked", || checked(&seen)).await;
+        // The answer crosses its pipe and is sent to this request.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!settled(), "the request may still read it");
+    }
+    wait_until("the step is given back", settled).await;
+}

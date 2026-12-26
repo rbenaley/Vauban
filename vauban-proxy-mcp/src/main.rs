@@ -1638,7 +1638,11 @@ async fn check_step_owned(
             == Deny {
                 reason: "pdp_unavailable",
             };
-        let unread = tx.send(outcome).err();
+        // Sent is not read: the request may be dropped in between. It says
+        // so by keeping `read` until it holds the outcome.
+        let (read, was_read) = tokio::sync::oneshot::channel::<()>();
+        let delivered = tx.send((outcome.clone(), read)).is_ok() && was_read.await.is_ok();
+        let unread = (!delivered).then_some(outcome);
         if unanswered || matches!(unread, Some(Allow { .. })) {
             warn!(session_id = %sid, tool = %tool, unanswered, "step not used by its request: given back");
             guard
@@ -1668,9 +1672,15 @@ async fn check_step_owned(
             }
         }
     });
-    rx.await.unwrap_or(Deny {
-        reason: "pdp_unavailable",
-    })
+    match rx.await {
+        Ok((outcome, read)) => {
+            let _ = read.send(());
+            outcome
+        }
+        Err(_) => Deny {
+            reason: "pdp_unavailable",
+        },
+    }
 }
 
 /// Mirror an access PDP Allow onto `Session.mandate` (consumed + inflight).

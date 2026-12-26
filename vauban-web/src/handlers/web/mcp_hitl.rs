@@ -377,10 +377,9 @@ async fn decide(
 
 fn sanitize_story_field(raw: &str) -> String {
     // A JSON string is redacted to a JSON string.
-    shared::json_redact::redact_sensitive_json(&serde_json::Value::String(raw.to_string()))
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    let shown =
+        shared::json_redact::redact_sensitive_json(&serde_json::Value::String(raw.to_string()));
+    shared::mcp_args_view::visible(shown.as_str().unwrap_or_default())
 }
 
 fn parse_story(plan_story_json: &str) -> Option<McpHitlStory> {
@@ -453,17 +452,15 @@ fn parse_contract_steps(plan_contract_json: &str) -> Vec<McpHitlContractStep> {
                 shared::mcp_args_view::mask_notice(&args).map_or(String::new(), |n| n + " ");
             let arguments_redacted =
                 notice + shared::mcp_args_view::visible(&redacted.to_string()).as_str();
-            let step_id = s.get("step_id")?.as_str()?.to_string();
+            // Written by the agent, read by the approver: nothing hidden.
+            let shown = shared::mcp_args_view::visible;
+            let step_id = s.get("step_id")?.as_str()?;
             Some(McpHitlContractStep {
-                order: step_order(&v, s, &step_id),
-                step_id,
-                operation: s.get("operation")?.as_str()?.to_string(),
-                mode: s
-                    .get("mode")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("literal")
-                    .to_string(),
-                intent: s.get("intent")?.as_str()?.to_string(),
+                order: shown(&step_order(&v, s, step_id)),
+                step_id: shown(step_id),
+                operation: shown(s.get("operation")?.as_str()?),
+                mode: shown(s.get("mode").and_then(|m| m.as_str()).unwrap_or("literal")),
+                intent: shown(s.get("intent")?.as_str()?),
                 arguments_redacted,
             })
         })
@@ -574,6 +571,37 @@ mod tests {
         assert!(!shown.context.contains("abc.def.ghi"), "{}", shown.context);
         assert!(super::parse_contract_steps("{").is_empty());
         assert!(super::parse_contract_steps(r#"{"steps": "none"}"#).is_empty());
+    }
+
+    /// An agent writes every text of its plan: one that turns the reading
+    /// direction or adds an invisible character is shown with its code.
+    #[test]
+    fn attack_no_text_of_a_plan_hides_a_character() {
+        let bad = |word: &str| format!("{word}\u{202e}x\u{200b}");
+        let plan = serde_json::json!({
+            "edges": [[bad("one"), bad("two")]],
+            "steps": [
+                {"step_id": bad("one"), "operation": bad("run"), "intent": bad("why"),
+                 "mode": bad("literal"), "arguments": {"a": bad("arg")}},
+                {"step_id": bad("two"), "operation": "run", "intent": "i", "arguments": {}},
+            ],
+        });
+        let steps = parse_contract_steps(&plan.to_string());
+        assert_eq!(steps.len(), 2);
+        let story = serde_json::json!({
+            "summary": bad("s"), "context": bad("c"), "objective": bad("o"), "risks": bad("r"),
+        });
+        let story = super::parse_story(&story.to_string()).expect("a story");
+        let mut texts = vec![story.summary, story.context, story.objective, story.risks];
+        assert_eq!(steps[1].order, "after one\\u{202e}x\\u{200b}");
+        for s in steps {
+            texts.extend([s.step_id, s.operation, s.intent, s.mode, s.order]);
+            texts.push(s.arguments_redacted);
+        }
+        for text in &texts {
+            assert!(!text.contains(['\u{202e}', '\u{200b}']), "{text:?}");
+        }
+        assert_eq!(texts[0], "s\\u{202e}x\\u{200b}");
     }
 
     #[test]

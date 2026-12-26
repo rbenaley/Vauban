@@ -1,8 +1,9 @@
-//! A change that can widen an MCP access rule is in the audit log before it
-//! is made: a rule gives an agent its tools, like the approval of a tool.
-//! What the audit does not confirm is not written, and a write that then
-//! fails is corrected. Deleting a rule only takes away, so it waits for
-//! nobody and is written down after.
+//! A change of an MCP access rule is in the audit log before it is made: a
+//! rule gives an agent its tools, like the approval of a tool. What the
+//! audit does not confirm is not written, and a write that then fails is
+//! corrected. A deletion is announced too: the rules that cover a server
+//! add up, so without the strictest one an agent may get more tools, or
+//! the same ones without an approval.
 
 use crate::AppState;
 use crate::ipc::AuditEvent;
@@ -59,6 +60,17 @@ impl RuleChange {
         }
     }
 
+    /// The deletion of `rule`, with all it said.
+    #[must_use]
+    pub fn deletion(rule: &AccessRuleInfo, actor: &str) -> Self {
+        use super::mcp_attribute_diff::{mcp_rule_whole_details, rule_data};
+        Self {
+            event_type: AuditEventType::AccessRuleDeleted,
+            details: parsed(&mcp_rule_whole_details(&rule.uuid, &rule_data(rule))),
+            actor: actor.to_string(),
+        }
+    }
+
     fn line(&self) -> AuditEvent {
         AuditEvent::new(self.event_type, self.details.to_string()).user(self.actor.clone())
     }
@@ -75,7 +87,7 @@ impl RuleChange {
         announce(state, self.line(), || self.correction(NOT_APPLIED_AUDIT))
             .await
             .map_err(|e| {
-                tracing::error!(error = %e, details = %self.details, "MCP rule not saved: the audit did not confirm it");
+                tracing::error!(error = %e, details = %self.details, "MCP rule not changed: the audit did not confirm it");
                 RULE_AUDIT_REFUSED
             })
     }

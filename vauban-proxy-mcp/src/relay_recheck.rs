@@ -139,9 +139,10 @@ pub(crate) fn recheck(
     let (constraint, enter_hitl) = {
         let g = state.lock_inner();
         let live = g.sessions.get(session_id)?;
-        let (needs_hitl, _) = hitl_gate(live, live.mandate.as_ref(), call.tool);
-        // A classic approval does not pass a mission: one that started
-        // while the call waited checks it as a step.
+        let (needs_hitl, needs_plan) = hitl_gate(live, live.mandate.as_ref(), call.tool);
+        // A classic approval passes neither a mission nor a tool that asks
+        // for a plan: when one of them came while the call waited, the call
+        // meets it like a new one.
         let mission_now = live
             .mandate
             .as_ref()
@@ -153,7 +154,7 @@ pub(crate) fn recheck(
         (
             live.tool_constraints.get(call.tool).cloned(),
             (!call.gated && mandate::pep_enter_hitl(needs_hitl, live.mandate.as_ref()))
-                || (call.ticket && mission_now)
+                || (call.ticket && (mission_now || needs_plan))
                 || barred
                 || call
                     .step

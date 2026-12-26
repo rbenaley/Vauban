@@ -2180,6 +2180,11 @@ pub enum AccessRequest {
         /// `updated_by_id` on every successful update.
         #[serde(default)]
         actor_uuid: Option<String>,
+        /// The `updated_at` of the version this edit was made from: another
+        /// version is not written over
+        /// (`shared::mcp_policy::RULE_CHANGED_SINCE`). `None`: not checked.
+        #[serde(default)]
+        held: Option<String>,
     },
     DeleteAccessRule {
         uuid: String,
@@ -10507,6 +10512,7 @@ mod tests {
                     mcp_drift_iam: "suspend_group".to_string(),
                 },
                 actor_uuid: None,
+                held: None,
             },
             AccessRequest::DeleteAccessRule {
                 uuid: "u".to_string(),
@@ -10773,6 +10779,7 @@ mod tests {
                     uuid: "u".into(),
                     data: dummy_data,
                     actor_uuid: None,
+                    held: None,
                 },
             ),
             (
