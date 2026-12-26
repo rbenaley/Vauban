@@ -830,11 +830,20 @@ async fn the_web_channel_keeps_constraint_parts() {
         key_blob: b"v1:SIGNKEY".to_vec(),
     })
     .unwrap();
+    // The administrator a coming discovery is signed for.
+    web.send(&Message::McpDiscoverIdentity {
+        session_id: "d-parts".into(),
+        user_name: "alice".into(),
+        key_blob: b"v1:SIGNKEY".to_vec(),
+    })
+    .unwrap();
     let mut kept = false;
     for _ in 0..100 {
         kept = {
             let g = e.state.lock_inner();
-            g.constraint_parts.contains_key("s-parts") && g.signing_keys.contains_key("s-parts")
+            g.constraint_parts.contains_key("s-parts")
+                && g.signing_keys.contains_key("s-parts")
+                && g.discover_identities.contains_key("d-parts")
         };
         if kept {
             break;
@@ -842,6 +851,9 @@ async fn the_web_channel_keeps_constraint_parts() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(kept);
+    let who = e.state.take_discover_identity("d-parts").unwrap();
+    assert_eq!(who.user_name, "alice");
+    assert_eq!(who.key_blob, b"v1:SIGNKEY");
     shutdown_tx.send(()).unwrap();
     task.await.unwrap();
 }

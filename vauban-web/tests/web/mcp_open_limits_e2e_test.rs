@@ -324,3 +324,48 @@ async fn limit_a_duration_shortened_during_an_open_is_respected() {
     );
     test_db::cleanup(&mut conn).await;
 }
+
+/// An administrator gives the asset another server while a visit of the
+/// old one is being written: no visit opens, the proxy is not asked, and
+/// the caller is told to open it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_visit_never_opens_on_a_server_the_asset_no_longer_names() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("ol_moved")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let mut hold = crate::common::RowHold::lock_table(app, "proxy_sessions").await;
+    let other = async {
+        hold.wait_for_waiter("").await;
+        diesel::sql_query("UPDATE assets SET port = port + 1 WHERE id = $1")
+            .bind::<diesel::sql_types::Integer, _>(asset.id)
+            .execute(hold.conn())
+            .await
+            .unwrap();
+        hold.commit().await;
+    };
+    let open = crate::web::mcp_open_gate_e2e_test::api_open(app, &server, &user, &asset);
+    let (resp, ()) = tokio::join!(open, other);
+    assert_eq!(resp.status_code().as_u16(), 409, "{}", resp.text());
+    assert!(resp.text().contains("settings changed"), "{}", resp.text());
+    let asked = proxy.received().await;
+    assert!(
+        !asked
+            .iter()
+            .any(|m| matches!(m, Message::McpSessionOpen { .. })),
+        "{asked:?}"
+    );
+    let live: i64 = proxy_sessions::table
+        .filter(proxy_sessions::user_id.eq(user.user.id))
+        .filter(proxy_sessions::status.eq_any(["connecting", "active", "pending"]))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(live, 0);
+    test_db::cleanup(&mut conn).await;
+}

@@ -863,7 +863,7 @@ async fn hop1_sends_the_sealed_identity_key_first_or_refuses() {
 
 /// A fake vault: every encrypt answers an envelope derived from (never
 /// containing) the plaintext.
-fn fake_vault() -> Arc<VaultCryptoClient> {
+pub(crate) fn fake_vault() -> Arc<VaultCryptoClient> {
     recording_fake_vault().0
 }
 

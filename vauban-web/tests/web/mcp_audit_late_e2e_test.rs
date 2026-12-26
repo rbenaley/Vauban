@@ -109,6 +109,123 @@ async fn attack_an_audit_answering_too_late_does_nothing_and_is_corrected() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// The same for a supervisor's decision on a call and for a change of the
+/// identity setting: not confirmed in time, not done, and corrected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_late_audit_corrects_a_decision_and_an_identity_change() {
+    let app = TestApp::spawn().await;
+    let decision = async {
+        let mut state = app.app_state.clone();
+        let log = late_audit(&mut state);
+        let details = serde_json::json!({
+            "event": "hitl_decided", "session_id": "s", "actor_user_id": "u", "decision": "allow",
+        });
+        vauban_web::services::mcp_control::audit_hitl_decision(&state, &details)
+            .await
+            .expect_err("not confirmed");
+        two_lines(&log).await
+    };
+    let forwarding = async {
+        let mut state = app.app_state.clone();
+        let log = late_audit(&mut state);
+        let details = serde_json::json!({"action": "x", "asset": "a", "forward_identity": true});
+        vauban_web::services::mcp_identity_key::audit_forwarding_first(&state, "u", &details)
+            .await
+            .expect_err("not confirmed");
+        two_lines(&log).await
+    };
+    for lines in <[_; 2]>::from(tokio::join!(decision, forwarding)) {
+        assert_ne!(lines[0], lines[1]);
+        assert_eq!(lines[1]["reason"], "audit_not_confirmed", "{lines:?}");
+    }
+}
+
+/// The audit refuses a correction: it is sent again by itself, once
+/// confirmed no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn battle_a_refused_correction_is_sent_again_until_it_is_confirmed() {
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let log = fake_audit_deciding(&mut state, move |_, _| {
+        !first.swap(false, std::sync::atomic::Ordering::Relaxed)
+    });
+    let line = vauban_web::ipc::AuditEvent::new(AuditEventType::McpHitlDecided, "{}".to_string());
+    vauban_web::services::audit::correct(&state, line).await;
+    assert_eq!(log.lock().unwrap().len(), 1, "refused once");
+    // The next try comes after 5 s, the one after it 30 s later.
+    let lines = two_lines(&log).await;
+    assert_eq!(lines[0], lines[1]);
+}
+
+/// The database is lost right after the audit confirmed that an asset
+/// forwards identity: the asset is neither created nor changed, and the
+/// line is corrected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_an_identity_change_the_database_loses_is_corrected() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let f = fixture(app, "late_db").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+    let before = config_of(app, &asset).await;
+    let fresh = format!("{}.late.test", unique_name("new"));
+    let port = asset.port.to_string();
+    for (path, name, host, reason) in [
+        (
+            "/assets/manage/new".to_string(),
+            unique_name("late-new"),
+            fresh.as_str(),
+            "not_created",
+        ),
+        (
+            format!("/assets/manage/{}/edit", asset.uuid),
+            asset.name.clone(),
+            asset.hostname.as_str(),
+            "database_error",
+        ),
+    ] {
+        let mut state = app.app_state.clone();
+        state.vault_client = Some(crate::web::mcp_gaps_e2e_test::fake_vault());
+        state.db_pool = vauban_web::db::create_pool(&state.config).await.unwrap();
+        let pool = state.db_pool.clone();
+        let log = fake_audit_deciding(&mut state, move |_, _| {
+            pool.close();
+            true
+        });
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let csrf = app.generate_csrf_token();
+        let r = server
+            .post(&path)
+            .add_header(COOKIE, cookie(&f.admin, &csrf))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", name.as_str()),
+                ("hostname", host),
+                ("port", port.as_str()),
+                ("asset_type", "mcp"),
+                ("status", "online"),
+                ("mcp_forward_identity", "on"),
+            ])
+            .await;
+        let said = flash_of(&r);
+        assert!(said.contains("Database connection error"), "{path}: {said}");
+        let lines = two_lines(&log).await;
+        assert_eq!(lines[1]["reason"], reason, "{lines:?}");
+    }
+    assert_eq!(config_of(app, &asset).await, before);
+    let created: i64 = vauban_web::schema::assets::table
+        .filter(vauban_web::schema::assets::hostname.eq(&fresh))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(created, 0);
+    test_db::cleanup(&mut conn).await;
+}
+
 /// Three claims have expired and the database refuses to release the
 /// first: the two others go back to the queue, the refused one is
 /// corrected and released by the next pass.

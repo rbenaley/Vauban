@@ -82,6 +82,68 @@ async fn attack_a_discovery_is_never_saved_onto_another_server() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// The asset is given another server while an approval, or its withdrawal,
+/// is being saved: neither is written, the page says why, the line is
+/// corrected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_an_approval_is_never_saved_onto_another_server() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let f = fixture(app, "cat_appr").await;
+    for approve in [true, false] {
+        let config = catalogue(&["read"], !approve);
+        let asset = crate::web::mcp_rule_prune_e2e_test::mcp_asset(app, f.ag_id, config).await;
+        let mut state = app.app_state.clone();
+        let log = crate::common::fake_audit(&mut state, true);
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let csrf = app.generate_csrf_token();
+        let shown =
+            vauban_web::services::mcp_discover::approve_all_digest(&asset.connection_config);
+        let (route, field, corrected) = if approve {
+            let form = ("shown", shown.as_str());
+            ("approve-mcp-tools", form, "mcp_approve_tools_not_applied")
+        } else {
+            let form = ("tool_name", "read");
+            (
+                "disapprove-mcp-tool",
+                form,
+                "mcp_disapprove_tool_not_applied",
+            )
+        };
+        let mut hold = RowHold::take(app, "assets", asset.id).await;
+        let other = async {
+            hold.wait_for_waiter("UPDATE \"assets\"").await;
+            diesel::sql_query(
+                "UPDATE assets SET port = port + 1, connection_config = connection_config \
+                 || jsonb_build_object('moved', true) WHERE id = $1",
+            )
+            .bind::<diesel::sql_types::Integer, _>(asset.id)
+            .execute(hold.conn())
+            .await
+            .unwrap();
+            hold.commit().await;
+        };
+        let post = async {
+            server
+                .post(&format!("/assets/manage/{}/{route}", asset.uuid))
+                .add_header(COOKIE, cookie(&f.admin, &csrf))
+                .form(&[("csrf_token", csrf.as_str()), field])
+                .await
+        };
+        let (resp, ()) = tokio::join!(post, other);
+        let said = flash_of(&resp);
+        assert!(said.contains(SERVER_CHANGED_MESSAGE), "{route}: {said}");
+        let mut now = config_of(app, &asset).await;
+        now.as_object_mut().unwrap().remove("moved");
+        assert_eq!(now, asset.connection_config, "{route}: nothing written");
+        let fixed = audited(&log, corrected, 1).await;
+        assert_eq!(fixed.len(), 1);
+        assert!(fixed[0].1.contains("server_changed"), "{}", fixed[0].1);
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
 /// Two administrators have the same asset page open. The second to save
 /// overwrites nothing: it is told, and the first one's change stays.
 #[tokio::test]
@@ -337,6 +399,39 @@ fn failing(app: &TestApp, error: &str) -> (MockProxy, TestServer) {
     state.access_client = access_with_diagnostic_token(app.config.database.url.expose_secret());
     let server = TestServer::new(build_test_router(state)).unwrap();
     (proxy, server)
+}
+
+/// The supervisor never answers: the administrator reads that the
+/// discovery took too long, before the page's own limit, and nothing is
+/// saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn limit_a_discovery_nobody_answers_says_so_before_the_page_gives_up() {
+    use shared::ipc::IpcChannel;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("cat_mute")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    let (mute, web_side) = IpcChannel::pair().unwrap();
+    let (read_fd, write_fd) = (web_side.read_fd(), web_side.write_fd());
+    std::mem::forget(web_side);
+    let (client, _boot) = vauban_web::ipc::SupervisorClient::new(read_fd, write_fd, None, None);
+    let mut state = MockProxy::spawn(None, None).state(app);
+    state.supervisor = Some(std::sync::Arc::new(client));
+    state.access_client = access_with_diagnostic_token(app.config.database.url.expose_secret());
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let started = std::time::Instant::now();
+    let said = flash_of(&discover(app, &server, &admin, &asset).await);
+    let took = started.elapsed().as_secs();
+    let limit = shared::mcp_policy::DISCOVER_LIMIT_SECS;
+    assert!(
+        said.contains(shared::mcp_policy::DISCOVER_TOO_SLOW),
+        "{said}"
+    );
+    assert!((limit..limit + 5).contains(&took), "{took} s");
+    assert_eq!(stored_catalogue(&mut conn, asset.id).await, ["echo"]);
+    drop(mute);
+    test_db::cleanup(&mut conn).await;
 }
 
 /// The administrator reads the causes they can act on, word for word; any
