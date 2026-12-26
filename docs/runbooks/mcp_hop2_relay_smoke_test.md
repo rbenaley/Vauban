@@ -69,6 +69,11 @@ Pass: the matching pin works, the mismatched pin is refused, a denied address ne
 
 Pass: the new visit relays, the identity is installed before the gateway is ready, and the seal policy is on. A leaf that exits "data pipe required" after the restart, logs `MCP tunnel identity required before the sandbox`, or logs `require_seal=false` in production, is a fail.
 
+5. **An MCP proxy that cannot run stops alone.** On a throw-away install, make `vauban-proxy-mcp` leave at its start (for example an unreadable configuration file), then restart Vauban. The supervisor logs `not respawning (boot fail-closed, no linked restart)` once. Wait two minutes: SSH, RDP, SQL and web keep their process ids, and an open SSH session goes on.
+6. **The tunnel key.** Stop Vauban, note the pin of the asset page, delete `mcp-tunnel.crt` (beside the TLS certificate) and start: the pin is the same. Stop, write one line of text over `mcp-tunnel.key` and start: the log says `MCP tunnel key damaged, a new one replaces it`, the asset page shows a new pin, and a shim that knew the old one refuses it. Compare the new pin with the asset page, then delete the old line of `known_mcp_hosts`. Keep a copy of the two files with the backup of the bastion, mode 0600, so that a restored bastion keeps its pin.
+
+Pass: the others are never restarted because of a stopped MCP proxy, and the pin changes only with the key.
+
 ## D -- Graceful shutdown of the leaf
 
 1. With the supervisor running and `proxy_mcp` up, send SIGINT (Ctrl+C) to the supervisor.
@@ -80,6 +85,7 @@ Pass: the leaf exits 0 on the IPC shutdown, in the same breath as the other chil
 ## E -- Pin and audit pipe (0.9.47)
 
 1. Open a visit whose asset has no SPKI pin (or clear the pin on a throw-away asset). Hop 1 must refuse. A pin of the wrong key must refuse before any MCP byte reaches that upstream.
-2. Stop `vauban-audit` so the leaf's audit pipe closes, then `tools/call` on a visit that was already open. The call must fail (`recording_sync_failed`). The upstream must show no new request for that call.
+2. Freeze `vauban-audit` (`kill -STOP <pid>`). Killed, it would be back within a second: the supervisor starts it again alone, and keeps its pipes open meanwhile, so nothing closes on the leaf's side. Send a `tools/call` on a visit that was already open, wait 6 s, then send another one. That second call must fail (`recording_sync_failed`), a new visit must not open, and the upstream must show no request for them. Do it within 15 s: the supervisor replaces a service that misses three heartbeats.
+3. `kill -CONT <pid>`: the next call passes, with nothing to restart, and the audit log holds the line of the call sent just after the freeze.
 
-Pass: an upstream without a pin is refused, and a closed audit pipe does not let the visit succeed. A successful `tools/call` while the audit pipe is down is a fail. This check is manual on staging. It is not a substitute for `just test`.
+Pass: an upstream without a pin is refused, and no call runs once vauban-audit has answered nothing for 5 s. A successful `tools/call` past that time is a fail. This check is manual on staging. It is not a substitute for `just test`.

@@ -1427,6 +1427,16 @@ sequenceDiagram
     S->>S: Respawn child
 ```
 
+The Pong is waited for 2 s, whatever else the service writes first: its
+requests are kept and served, and do not count as a missed heartbeat.
+
+An MCP proxy that is not running (it left before its first heartbeat, or
+too many times in the hour) is neither pinged nor restarted. One that runs
+and answers no more is restarted with its group within the hourly limit of
+§7.4; past it, it is stopped alone. MCP is then off, and web, SSH, RDP and
+SQL go on (`vauban-supervisor/src/mcp_watchdog.rs`). The other services keep the
+rule above.
+
 ### 7.3 Service Statistics
 
 Each Pong message includes service health metrics:
