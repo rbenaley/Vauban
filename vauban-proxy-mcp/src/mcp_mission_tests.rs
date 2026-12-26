@@ -1,0 +1,729 @@
+//! Missions and waiting requests from one end to the other: what a decision
+//! really did, what comes late, what was asked before a mission, and what a
+//! drift does when nobody waits for its answer (MCP Arch §6.4, §6.5, §13).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::mcp_fix_e2e_tests::{E2e, decide, first_hitl_call, hitl_constraint, post};
+use crate::mcp_relay_tests::{approved_classic_call, waiting_call_meets};
+use crate::test_support::{wait_for, wait_until};
+use crate::test_upstream::Mode;
+use shared::messages::{AccessRequest, AccessResponse};
+
+/// Mission `id`: one echo per message, in any order.
+fn mission(id: &str, sid: &str, messages: &[&str]) -> mandate::MandateState {
+    let contract = mandate::parse_contract(&contract(messages)).unwrap();
+    mandate::seal_mandate(id, sid, "asset-e2e", &contract, unix_now()).unwrap()
+}
+
+fn contract(messages: &[&str]) -> Value {
+    let steps: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            json!({"step_id": m, "operation": "echo", "intent": "Echo one sealed message",
+                   "mode": "literal", "arguments": {"msg": m}})
+        })
+        .collect();
+    json!({"approval": "mission", "edges": [], "steps": steps})
+}
+
+/// `echo` arguments with the plan a supervisor reads.
+fn planned(msg: &str, messages: &[&str]) -> Value {
+    let mut args = json!({"msg": msg,
+        "vauban": crate::mcp_fix_e2e_tests::echo_mission("Echo the messages of the plan.")});
+    args["vauban"]["contract"] = contract(messages);
+    args
+}
+
+/// A visit whose `echo` is allowed, in mission `m-1` when `messages` is not
+/// empty.
+async fn visit(mode: Mode, messages: &[&str]) -> E2e {
+    E2e::start_with(mode, |s| {
+        s.api_key_id = Some("key-e2e".into());
+        s.session_token = b"token".to_vec().into();
+        if !messages.is_empty() {
+            s.mandate = Some(mission("m-1", &s.session_id, messages));
+        }
+    })
+    .await
+}
+
+fn live<R>(e: &E2e, f: impl FnOnce(&mut Session) -> R) -> R {
+    f(e.state.lock_inner().sessions.get_mut(&e.sid).unwrap())
+}
+
+fn spawn_echo(e: &E2e, msg: &str) -> tokio::task::JoinHandle<Value> {
+    let (state, token) = (e.state.clone(), e.token.clone());
+    let body = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                      "params": {"name": "echo", "arguments": {"msg": msg}}});
+    tokio::spawn(async move { post(state, token, body).await.1 })
+}
+
+fn told(e: &mut E2e) -> Vec<Message> {
+    std::iter::from_fn(|| e.web_rx.try_recv().ok()).collect()
+}
+
+/// `(pending, outcome, reason, still_pending)` of what web was told.
+fn outcomes(e: &mut E2e) -> Vec<(String, String, String, bool)> {
+    told(e)
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::McpHitlOutcome {
+                pending_id,
+                outcome,
+                reason,
+                still_pending,
+                ..
+            } => Some((pending_id, outcome, reason, still_pending)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn drifts(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter(|m| matches!(m, Message::McpMandateDriftNotify { .. }))
+        .count()
+}
+
+fn reason(out: &Value) -> &str {
+    out["error"]["data"]["reason"].as_str().unwrap_or_default()
+}
+
+fn status_of(e: &E2e, pid: &str) -> Option<HitlStatus> {
+    live(e, |s| s.hitl_pendings.get(pid).map(|p| p.status.clone()))
+}
+
+// ---- an approval, and what became of it -------------------------------------
+
+/// The agent closes its connection while its approved call waits its turn:
+/// nothing was sent, the approval still stands. Once the call holds the
+/// connection it may have run, and the approval is spent.
+#[tokio::test]
+async fn attack_an_agent_leaving_before_the_send_keeps_its_approval() {
+    let e = approved_classic_call(Mode::default()).await;
+    let approved = |e: &E2e| {
+        live(e, |s| {
+            let of = |p: &&HitlPending| p.status == HitlStatus::Approved;
+            s.hitl_pendings.values().filter(of).count()
+        })
+    };
+    let up = live(&e, |s| s.upstream_stream.clone().unwrap());
+    let turn = up.hold_turn().await;
+    let call = spawn_echo(&e, "x");
+    wait_until("the call waits for the connection", || {
+        e.tool_events().iter().any(|v| v["phase"] == "intent")
+    })
+    .await;
+    assert_eq!(approved(&e), 0, "spent at the door");
+    call.abort();
+    wait_until("the approval is given back", || approved(&e) == 1).await;
+    drop(turn);
+    e.up.set_mode(|m| m.call_delay = Some(Duration::from_secs(5)));
+    let call = spawn_echo(&e, "x");
+    wait_until("the call is at the server", || e.up.tool_calls() == 1).await;
+    call.abort();
+    wait_until("the call's end is recorded", || {
+        e.tool_events()
+            .iter()
+            .filter(|v| v["reason_code"] == "request_dropped")
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(approved(&e), 0, "it may have run: spent");
+}
+
+/// Every end of a decision is told to web as it is.
+#[tokio::test]
+async fn gwt_a_decision_is_reported_as_what_it_did() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    let pid = first_hitl_call(&mut e, json!({"msg": "a"})).await;
+    let say = async |e: &mut E2e, pid: &str, what: &str, who: &str| {
+        decide(e, pid, what, who).await;
+        let mut all = outcomes(e);
+        assert_eq!(all.len(), 1, "one report per decision: {all:?}");
+        let (p, outcome, reason, still) = all.remove(0);
+        assert_eq!(p, pid);
+        format!("{outcome}/{reason}/{still}")
+    };
+    // The agent's own person, and no one, decide nothing.
+    for who in ["user-e2e", "key-e2e", ""] {
+        assert_eq!(
+            say(&mut e, &pid, "approve", who).await,
+            "not_applied/not_allowed/true"
+        );
+    }
+    assert_eq!(
+        say(&mut e, &pid, "maybe", "admin").await,
+        "not_applied/not_allowed/true"
+    );
+    assert_eq!(status_of(&e, &pid), Some(HitlStatus::Pending));
+    assert_eq!(
+        say(&mut e, &pid, "approve", "admin").await,
+        "approved//false"
+    );
+    assert_eq!(
+        say(&mut e, &pid, "deny", "admin").await,
+        "not_applied/already_decided/false"
+    );
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert!(out.get("result").is_some(), "{out}");
+    assert_eq!(
+        say(&mut e, &pid, "approve", "admin").await,
+        "not_applied/not_waiting/false"
+    );
+    let ask = async |e: &E2e, msg: &str| {
+        let (_, out) = e.call("echo", json!({"msg": msg})).await;
+        out["error"]["data"]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let pid = ask(&e, "b").await;
+    assert_eq!(say(&mut e, &pid, "deny", "admin").await, "denied//false");
+    let pid = ask(&e, "c").await;
+    live(&e, |s| {
+        s.hitl_pendings.get_mut(&pid).unwrap().expires_at = 1.0
+    });
+    assert_eq!(
+        say(&mut e, &pid, "approve", "admin").await,
+        "not_applied/expired/false"
+    );
+    let pid = ask(&e, "d").await;
+    assert_eq!(
+        outcomes(&mut e).len(),
+        1,
+        "the expired one closed as the next call came"
+    );
+    e.state.terminate_session(&e.sid, "user_terminated");
+    assert_eq!(
+        outcomes(&mut e),
+        [(
+            pid.clone(),
+            "closed".to_string(),
+            "visit_ended".to_string(),
+            false
+        )],
+        "only the request nobody decided, and once"
+    );
+    assert_eq!(
+        say(&mut e, &pid, "approve", "admin").await,
+        "not_applied/visit_ended/false"
+    );
+}
+
+/// A decision its audit refuses, or whose mission access does not install,
+/// changes nothing: the request is open again, and web knows. An approval
+/// refused for another mission is a denial.
+#[tokio::test]
+async fn attack_a_decision_not_applied_goes_back_to_the_supervisors() {
+    // The audit is gone.
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    let pid = first_hitl_call(&mut e, json!({"msg": "a"})).await;
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let good = e.state.audit.clone();
+    e.state.audit = good.clone().with_audit_tx(tx);
+    decide(&e, &pid, "approve", "admin").await;
+    let said = outcomes(&mut e);
+    assert_eq!(
+        (said[0].1.as_str(), said[0].2.as_str(), said[0].3),
+        ("not_applied", "audit_refused", true)
+    );
+    assert_eq!(status_of(&e, &pid), Some(HitlStatus::Pending));
+
+    // Access does not take the mission: no call runs under half of one.
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(true).await;
+    let pid = first_hitl_call(&mut e, planned("a", &["a"])).await;
+    e.state.access_guard = Some(crate::mcp_fix_e2e_tests::scripted_access_guard(|_| {
+        AccessResponse::Error("store down".into())
+    }));
+    decide(&e, &pid, "approve", "admin").await;
+    let said = outcomes(&mut e);
+    assert_eq!(
+        (said[0].1.as_str(), said[0].2.as_str(), said[0].3),
+        ("not_applied", "mission_not_installed", true)
+    );
+    assert_eq!(status_of(&e, &pid), Some(HitlStatus::Pending));
+    assert!(live(&e, |s| s.mandate.is_none()));
+
+    // Decided again, over a mission that runs: a denial, and web knows.
+    e.state.access_guard = None;
+    let sid = e.sid.clone();
+    live(&e, |s| s.mandate = Some(mission("m-run", &sid, &["z"])));
+    decide(&e, &pid, "approve", "admin").await;
+    let said = outcomes(&mut e);
+    assert_eq!(
+        (said[0].1.as_str(), said[0].2.as_str(), said[0].3),
+        ("denied", "mission_active", false)
+    );
+}
+
+/// The visit ends while access installs the mission: the decision is not
+/// applied, and access is asked to forget the mission.
+#[tokio::test]
+async fn battle_a_visit_ending_while_its_mission_is_installed_leaves_none() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(true).await;
+    let pid = first_hitl_call(&mut e, planned("a", &["a"])).await;
+    let verbs = Arc::new(Mutex::new(Vec::new()));
+    let (seen, state, sid) = (Arc::clone(&verbs), e.state.clone(), e.sid.clone());
+    let rt = tokio::runtime::Handle::current();
+    e.state.access_guard = Some(crate::mcp_fix_e2e_tests::scripted_access_guard(
+        move |req| {
+            let seal = matches!(req, AccessRequest::SealMcpMandate { .. });
+            if seal {
+                let _rt = rt.enter();
+                state.terminate_session(&sid, "user_terminated");
+            }
+            if seal || matches!(req, AccessRequest::ClearMcpMandate { .. }) {
+                seen.lock().unwrap().push(seal);
+            }
+            AccessResponse::McpMandateAck
+        },
+    ));
+    decide(&e, &pid, "approve", "admin").await;
+    let said = outcomes(&mut e);
+    let last = said.last().unwrap();
+    assert_eq!(
+        (last.1.as_str(), last.2.as_str()),
+        ("not_applied", "visit_ended")
+    );
+    assert_eq!(
+        verbs.lock().unwrap().as_slice(),
+        [true, false],
+        "installed, then taken back"
+    );
+}
+
+// ---- one mission is never judged by another ---------------------------------
+
+/// The plan of a mission that is over left its approval unused: the next
+/// mission's calls are not judged by it, nor it by the next mission.
+#[tokio::test]
+async fn attack_the_approval_of_a_finished_mission_never_meets_the_next() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(true).await;
+    let old = first_hitl_call(&mut e, planned("a", &["a"])).await;
+    decide(&e, &old, "approve", "admin").await;
+    // Its mission is over, the ticket was not used.
+    live(&e, |s| s.mandate = None);
+    let (_, out) = e.call("echo", planned("b", &["b"])).await;
+    let next = out["error"]["data"]["pending_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    decide(&e, &next, "approve", "admin").await;
+    assert_eq!(status_of(&e, &old), None, "gone with its mission");
+    // Even held back by a race, the old ticket opens nothing.
+    let sid = e.sid.clone();
+    live(&e, |s| {
+        let mut t = s.hitl_pendings[&next].clone();
+        t.pending_id = "p-old".into();
+        t.args_blake3 = args_blake3(Some(&json!({"msg": "a"})));
+        t.mandate_id = "m-old".into();
+        s.hitl_pendings.insert("p-old".into(), t);
+        let mut done = mission("m-done", &sid, &["b"]);
+        done.steps[0].consumed = true;
+        s.mandate = Some(done);
+    });
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert_eq!(reason(&out), "require_plan_story_for_human", "{out}");
+    assert_eq!(e.up.tool_calls(), 0);
+    assert_eq!(drifts(&told(&mut e)), 0);
+}
+
+/// A second plan for a call that already waits: the agent is told that
+/// nobody reads it. The same plan again is no news.
+#[tokio::test]
+async fn gwt_another_plan_for_a_waiting_call_is_said_not_read() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(true).await;
+    first_hitl_call(&mut e, planned("a", &["a"])).await;
+    let (_, same) = e.call("echo", planned("a", &["a"])).await;
+    assert_eq!(same["error"]["code"], -32030, "{same}");
+    assert!(same["error"]["data"].get("plan").is_none(), "{same}");
+    let (_, other) = e.call("echo", planned("a", &["a", "b"])).await;
+    assert_eq!(other["error"]["data"]["plan"], "not_read", "{other}");
+    assert_eq!(
+        other["error"]["data"]["pending_id"],
+        same["error"]["data"]["pending_id"]
+    );
+}
+
+/// The answer of a step comes after its mission was replaced by one that
+/// holds the same call, in flight too: the next mission is untouched.
+#[tokio::test]
+async fn attack_a_late_answer_never_settles_the_next_mission() {
+    let e = visit(
+        Mode {
+            call_delay: Some(Duration::from_millis(400)),
+            ..Mode::default()
+        },
+        &["a"],
+    )
+    .await;
+    let call = spawn_echo(&e, "a");
+    wait_until("the step is at the server", || e.up.tool_calls() == 1).await;
+    let sid = e.sid.clone();
+    live(&e, |s| {
+        let mut next = mission("m-2", &sid, &["a"]);
+        let args = json!({"msg": "a"});
+        assert!(matches!(
+            mandate::check_run(&mut next, "m-2", "run-2", "echo", Some(&args)),
+            mandate::CheckStepOutcome::Allow { .. }
+        ));
+        s.mandate = Some(next);
+    });
+    let out = call.await.unwrap();
+    assert!(out.get("result").is_some(), "{out}");
+    live(&e, |s| {
+        let m = s.mandate.as_ref().unwrap();
+        assert_eq!(m.inflight_run, "run-2", "still its own to settle");
+        assert!(m.results.is_empty() && m.interrupted.is_none());
+    });
+}
+
+/// A visit in mission `m-1` whose access answers a step check with
+/// `answer` after `wait`; the verbs it receives are kept.
+async fn supervised(
+    wait: Duration,
+    answer: AccessResponse,
+) -> (E2e, Arc<Mutex<Vec<AccessRequest>>>) {
+    let mut e = visit(Mode::default(), &["a"]).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
+    e.state.access_guard = Some(crate::mcp_fix_e2e_tests::scripted_access_guard(
+        move |req| {
+            kept.lock().unwrap().push(req.clone());
+            if matches!(req, AccessRequest::CheckStepAuthorized { .. }) {
+                std::thread::sleep(wait);
+                answer.clone()
+            } else {
+                AccessResponse::McpMandateAck
+            }
+        },
+    ));
+    (e, seen)
+}
+
+fn checked(seen: &Mutex<Vec<AccessRequest>>) -> bool {
+    let all = seen.lock().unwrap();
+    all.iter()
+        .any(|r| matches!(r, AccessRequest::CheckStepAuthorized { .. }))
+}
+
+/// Access allows a step to an agent that left, or never says whether it
+/// did: that run, and no other, is given back.
+#[tokio::test]
+async fn attack_a_step_granted_to_nobody_is_given_back() {
+    for (left, answer) in [
+        (
+            true,
+            AccessResponse::McpCheckStepAllowed {
+                step_id: "a".into(),
+                call_digest: "d".into(),
+            },
+        ),
+        (false, AccessResponse::Error("no answer in time".into())),
+    ] {
+        let (e, seen) = supervised(Duration::from_millis(200), answer).await;
+        let call = spawn_echo(&e, "a");
+        wait_until("access is asked", || checked(&seen)).await;
+        if left {
+            call.abort();
+        } else {
+            let out = call.await.unwrap();
+            assert_eq!(reason(&out), "pdp_unavailable", "{out}");
+        }
+        let (asked, settled) = wait_for("the step is given back", || {
+            let all = seen.lock().unwrap();
+            let run = |r: &AccessRequest| match r {
+                AccessRequest::CheckStepAuthorized {
+                    mandate_id, run_id, ..
+                } => Some((mandate_id.clone(), run_id.clone(), String::new())),
+                AccessRequest::SettleMcpMandateStep {
+                    mandate_id,
+                    run_id,
+                    outcome,
+                    ..
+                } => Some((mandate_id.clone(), run_id.clone(), outcome.clone())),
+                _ => None,
+            };
+            let runs: Vec<_> = all.iter().filter_map(run).collect();
+            (runs.len() == 2).then(|| (runs[0].clone(), runs[1].clone()))
+        })
+        .await;
+        assert_eq!((&asked.0, &asked.1), (&settled.0, &settled.1));
+        assert_eq!(
+            (settled.0.as_str(), settled.2.as_str()),
+            ("m-1", "not_sent")
+        );
+        assert!(!settled.1.is_empty());
+        assert_eq!(e.up.tool_calls(), 0);
+    }
+}
+
+// ---- requests nobody decides ------------------------------------------------
+
+/// The agent says nothing more: its request closes on time all the same,
+/// web is told and the audit has its line. A decided one is not expired.
+#[tokio::test]
+async fn gwt_a_request_of_a_silent_agent_closes_on_time() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    let pid = first_hitl_call(&mut e, json!({"msg": "a"})).await;
+    live(&e, |s| {
+        let mut refused = s.hitl_pendings[&pid].clone();
+        refused.pending_id = "p-refused".into();
+        refused.status = HitlStatus::Denied;
+        s.hitl_pendings.insert("p-refused".into(), refused);
+        for p in s.hitl_pendings.values_mut() {
+            p.expires_at = unix_now() - 1.0;
+        }
+    });
+    let sweep = spawn_ended_visit_sweep(e.state.clone(), Duration::from_millis(20));
+    let line = wait_for("the expiry line", || {
+        e.jsonl()
+            .into_iter()
+            .find(|v| v["event"] == "mcp_hitl_expired")
+    })
+    .await;
+    sweep.abort();
+    assert_eq!(line["pending_id"], pid.as_str());
+    assert_eq!(
+        outcomes(&mut e),
+        [(pid, "closed".into(), "expired".into(), false)]
+    );
+    assert!(!live(&e, |s| s.terminated), "the visit goes on");
+}
+
+/// A tool that now requires a plan drops the requests made before. A
+/// refused one was decided: no line says it expired.
+#[tokio::test]
+async fn attack_a_refused_request_is_never_recorded_as_expired() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    let refused = first_hitl_call(&mut e, json!({"msg": "a"})).await;
+    decide(&e, &refused, "deny", "admin").await;
+    let waiting = first_hitl_call(&mut e, json!({"msg": "b"})).await;
+    live(&e, |s| {
+        s.tool_constraints
+            .insert("echo".into(), hitl_constraint(true));
+    });
+    let (_, out) = e.call("echo", json!({"msg": "c"})).await;
+    assert_eq!(reason(&out), "require_plan_story_for_human", "{out}");
+    let expired: Vec<Value> = e
+        .jsonl()
+        .into_iter()
+        .filter(|v| v["event"] == "mcp_hitl_expired")
+        .collect();
+    assert_eq!(expired.len(), 1, "{expired:?}");
+    assert_eq!(expired[0]["pending_id"], waiting.as_str());
+    assert_eq!(status_of(&e, &refused), None);
+}
+
+// ---- a call that may have run -----------------------------------------------
+
+/// The call that stopped its mission does not run again, though its tool
+/// needs no approval: not alone, not because a plan came with it, only once
+/// a human approved that plan.
+#[tokio::test]
+async fn attack_the_call_that_stopped_a_mission_runs_only_under_a_new_plan() {
+    let e = visit(
+        Mode {
+            drop_after_call: true,
+            ..Mode::default()
+        },
+        &["a", "b"],
+    )
+    .await;
+    crate::mcp_fix_e2e_tests::wire_reconnecting_rebroker(&e.state, Default::default(), &e.up);
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert_eq!(out["error"]["data"]["mission"], "interrupted", "{out}");
+    assert_eq!(e.up.tool_calls(), 1);
+    e.up.set_mode(|m| m.drop_after_call = false);
+    // The stopped mission still answers; then it is gone.
+    for gone in [false, true] {
+        if gone {
+            live(&e, |s| clear_local_mandate(s, "m-1"));
+        }
+        let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+        assert_eq!(reason(&out), "mission_interrupted", "{gone}: {out}");
+        assert_eq!(e.up.tool_calls(), 1);
+    }
+    // The tool's other calls are free again.
+    let (_, out) = e.call("echo", json!({"msg": "free"})).await;
+    assert!(out.get("result").is_some(), "{out}");
+    let (_, out) = e.call("echo", planned("a", &["a"])).await;
+    let pid = out["error"]["data"]["pending_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert_eq!(
+        out["error"]["code"], -32030,
+        "a plan sent is no plan approved"
+    );
+    assert_eq!(e.up.tool_calls(), 2);
+    decide(&e, &pid, "approve", "admin").await;
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert!(out.get("result").is_some(), "{out}");
+    assert_eq!(e.up.tool_calls(), 3);
+}
+
+/// The mission expires while its step is at the server: the same call is
+/// held back until its answer says that it ended.
+#[tokio::test]
+async fn attack_a_step_outliving_its_mission_does_not_run_twice() {
+    let e = visit(
+        Mode {
+            call_delay: Some(Duration::from_millis(500)),
+            ..Mode::default()
+        },
+        &["a"],
+    )
+    .await;
+    let call = spawn_echo(&e, "a");
+    wait_until("the step is at the server", || e.up.tool_calls() == 1).await;
+    live(&e, |s| s.mandate.as_mut().unwrap().expires_at = 1.0);
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert_eq!(out["error"]["message"], "mission_expired", "{out}");
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert_eq!(reason(&out), "mission_interrupted", "{out}");
+    assert!(call.await.unwrap().get("result").is_some());
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert!(out.get("result").is_some(), "its end is known: {out}");
+    assert_eq!(e.up.tool_calls(), 2);
+}
+
+/// A finished mission past its time says nothing: the next call follows
+/// the tool's own rule.
+#[tokio::test]
+async fn a_finished_mission_is_never_announced_as_expired() {
+    let e = visit(Mode::default(), &["a"]).await;
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert!(out.get("result").is_some(), "{out}");
+    live(&e, |s| s.mandate.as_mut().unwrap().expires_at = 1.0);
+    let (_, out) = e.call("echo", json!({"msg": "other"})).await;
+    assert!(out.get("result").is_some(), "{out}");
+}
+
+// ---- drifts -----------------------------------------------------------------
+
+fn outside() -> AccessResponse {
+    AccessResponse::McpCheckStepDenied {
+        reason: "step_not_in_contract".into(),
+    }
+}
+
+/// The agent closes its connection, or the visit ends, while access finds
+/// the drift: the sanction runs all the same.
+#[tokio::test]
+async fn attack_leaving_during_the_check_escapes_no_sanction() {
+    for ended in [false, true] {
+        let (mut e, seen) = supervised(Duration::from_millis(200), outside()).await;
+        let call = spawn_echo(&e, "outside");
+        wait_until("access is asked", || checked(&seen)).await;
+        if ended {
+            e.state.terminate_session(&e.sid, "session_expired");
+        }
+        call.abort();
+        let mut all = Vec::new();
+        wait_until("web gets the drift", || {
+            all.extend(told(&mut e));
+            drifts(&all) == 1
+        })
+        .await;
+        assert!(live(&e, |s| s.terminated));
+        assert_eq!(e.up.tool_calls(), 0);
+    }
+}
+
+/// Several calls outside the mission, sent together: one drift, one notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_calls_outside_a_mission_sent_together_make_one_drift() {
+    for guarded in [false, true] {
+        let mut e = if guarded {
+            supervised(Duration::from_millis(5), outside()).await.0
+        } else {
+            visit(Mode::default(), &["a"]).await
+        };
+        let calls: Vec<_> = (0..12)
+            .map(|i| spawn_echo(&e, &format!("out-{i}")))
+            .collect();
+        for call in calls {
+            let out = call.await.unwrap();
+            assert!(out.get("error").is_some(), "{out}");
+        }
+        let mut all = Vec::new();
+        wait_until("web gets the drift", || {
+            all.extend(told(&mut e));
+            drifts(&all) >= 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        all.extend(told(&mut e));
+        assert_eq!(drifts(&all), 1, "guarded: {guarded}");
+        let lines = e
+            .tool_events()
+            .iter()
+            .filter(|v| mandate::is_perimeter_drift(v["reason_code"].as_str().unwrap_or("")))
+            .count();
+        assert_eq!(lines, 1, "guarded: {guarded}");
+        assert_eq!(e.up.tool_calls(), 0);
+    }
+}
+
+/// A call sent before the mission started, still waiting its turn: held
+/// back, not punished. Sent again during the mission, still so.
+#[tokio::test]
+async fn battle_a_call_sent_before_a_mission_is_held_back() {
+    let mut e = visit(Mode::default(), &[]).await;
+    let out = waiting_call_meets(&e, json!({"msg": "early"}), async |e: &E2e| {
+        let sid = e.sid.clone();
+        live(e, |s| s.mandate = Some(mission("m-1", &sid, &["a"])));
+    })
+    .await;
+    assert_eq!(reason(&out), "mission_in_progress", "{out}");
+    let (_, out) = e.call("echo", json!({"msg": "early"})).await;
+    assert_eq!(reason(&out), "mission_in_progress", "{out}");
+    assert!(!live(&e, |s| s.terminated));
+    assert_eq!(drifts(&told(&mut e)), 0);
+    // The mission ends: the call runs.
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert!(out.get("result").is_some(), "{out}");
+    let (_, out) = e.call("echo", json!({"msg": "early"})).await;
+    assert!(out.get("result").is_some(), "{out}");
+}
+
+/// A call asked for before the mission and still waiting for a human is
+/// held back during it. Refused by that human, it is a drift.
+#[tokio::test]
+async fn attack_only_a_call_nobody_refused_is_held_back() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    let pid = first_hitl_call(&mut e, json!({"msg": "early"})).await;
+    let sid = e.sid.clone();
+    live(&e, |s| s.mandate = Some(mission("m-1", &sid, &["a"])));
+    let (_, out) = e.call("echo", json!({"msg": "early"})).await;
+    assert_eq!(reason(&out), "mission_in_progress", "{out}");
+    decide(&e, &pid, "deny", "admin").await;
+    assert_eq!(drifts(&told(&mut e)), 0);
+    let (_, out) = e.call("echo", json!({"msg": "early"})).await;
+    assert!(mandate::is_perimeter_drift(reason(&out)), "{out}");
+    assert_eq!(drifts(&told(&mut e)), 1);
+    assert!(live(&e, |s| s.terminated));
+}
+
+/// Access finishes the mission while a call is on its way: the call is
+/// sent again, it is no drift.
+#[tokio::test]
+async fn battle_a_call_meeting_the_end_of_its_mission_is_no_drift() {
+    let done = AccessResponse::McpCheckStepDenied {
+        reason: mandate::REASON_MISSION_DONE.into(),
+    };
+    let (mut e, _) = supervised(Duration::ZERO, done).await;
+    let (_, out) = e.call("echo", json!({"msg": "next"})).await;
+    assert_eq!(reason(&out), "refused_while_waiting", "{out}");
+    assert_eq!(drifts(&told(&mut e)), 0);
+    assert!(!live(&e, |s| s.terminated));
+    assert_eq!(e.up.tool_calls(), 0);
+}

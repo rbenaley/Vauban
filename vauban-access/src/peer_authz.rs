@@ -298,6 +298,8 @@ mod tests {
                 tool: "t".into(),
                 arguments_json: "{}".into(),
                 now_unix: 1.0,
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             }),
             req(AccessRequest::CommitMcpMandateStep {
                 session_id: "s".into(),
@@ -314,6 +316,8 @@ mod tests {
                 call_digest: "d".into(),
                 outcome: "committed".into(),
                 result_json: "{}".into(),
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             }),
         ]
     }

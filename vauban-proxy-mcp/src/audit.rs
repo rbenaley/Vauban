@@ -221,7 +221,7 @@ const FINISHED_VISIT_KEEP_SECS: f64 = 600.0;
 /// the relay. Also what a client that does not speak like Vauban sends
 /// again and again: a method Vauban does not relay, a request before
 /// `initialize`.
-pub(crate) const RETRYABLE_DENY_REASONS: [&str; 10] = [
+pub(crate) const RETRYABLE_DENY_REASONS: [&str; 11] = [
     "pdp_unavailable",
     "step_inflight",
     "server_unverifiable",
@@ -232,6 +232,7 @@ pub(crate) const RETRYABLE_DENY_REASONS: [&str; 10] = [
     crate::relay_busy::RELAY_BUSY,
     "method_not_found",
     "initialize_required",
+    crate::mission_memory::MISSION_IN_PROGRESS,
 ];
 
 /// A line an agent retrying in a loop repeats: a throttle, a paused
@@ -2638,15 +2639,19 @@ mod tests {
                 "relay_busy",
                 "method_not_found",
                 "initialize_required",
+                "mission_in_progress",
             ]
         );
         let main = include_str!("main.rs");
+        let memory = include_str!("mission_memory.rs");
         let relay = include_str!("relay_recheck.rs");
         let busy = include_str!("relay_busy.rs");
         for r in RETRYABLE_DENY_REASONS {
             let lit = format!("\"{r}\"");
             assert!(
-                main.contains(&lit) || relay.contains(&lit) || busy.contains(&lit),
+                [main, relay, busy, memory]
+                    .iter()
+                    .any(|src| src.contains(&lit)),
                 "{r}"
             );
         }

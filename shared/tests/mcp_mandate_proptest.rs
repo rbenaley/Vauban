@@ -364,3 +364,33 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    /// Whatever settles arrive, of whatever mission and run, only the one
+    /// that names the step in flight moves the mission.
+    #[test]
+    fn prop_only_the_named_run_settles(
+        c in contract(),
+        settles in proptest::collection::vec((any::<bool>(), 0u8..4, 0usize..3), 1..12),
+    ) {
+        let mut m = seal(&c);
+        let id = m.mandate_id.clone();
+        let mut call = None;
+        for s in &c.steps {
+            let out = shared::mcp_mandate::check_run(&mut m, &id, "2", &s.operation, Some(&s.arguments));
+            if let CheckStepOutcome::Allow { call_digest, .. } = out {
+                call = Some(call_digest);
+                break;
+            }
+        }
+        let Some(digest) = call else { return Ok(()) };
+        for (same, run, kind) in settles {
+            let before = snapshot(&m);
+            let live = m.inflight.is_some() && same && run == 2;
+            let outcome = [StepOutcome::NotSent, StepOutcome::Unknown, StepOutcome::Committed(json!(1))][kind].clone();
+            let mission = if same { id.as_str() } else { "another" };
+            shared::mcp_mandate::settle_run(&mut m, mission, &run.to_string(), &digest, outcome);
+            prop_assert_eq!(snapshot(&m) != before, live);
+        }
+    }
+}

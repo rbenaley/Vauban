@@ -84,12 +84,12 @@ fn mission_seal_pdp_lives_in_access() {
         "\n/// HITL / Mission Seal for `tools/call`.",
     );
     assert!(
-        pep.contains("check_step_owned(guard, &sess.session_id, name, args_v, now)"),
+        pep.contains("check_step_owned(state, guard, sess, &step, args, &sealed_digest, now)"),
         "the proxy PEP must ask access per tools/call"
     );
     let owned = body(PROXY_MAIN, "async fn check_step_owned(", "\n}\n");
     assert!(
-        owned.contains(".check_step_authorized(&sid, &tool, &args, now)")
+        owned.contains(".check_step_authorized(sid, step.run(), tool, &sent, now)")
             && owned.contains("StepOutcome::NotSent"),
         "an Allow whose request is gone is given back"
     );
@@ -667,7 +667,7 @@ fn sealed_steps_are_settled_by_the_digest_they_were_allowed_under() {
     for verb in ["fn commit(", "fn rollback(", "fn settle("] {
         let b = body(access, verb, "\n}\n");
         assert!(
-            b.contains("settle_inflight(") || b.contains("settle_step("),
+            b.contains("settle_inflight(") || b.contains("settle_run("),
             "access {verb} must go through the settle engine"
         );
     }
@@ -789,23 +789,18 @@ fn mcp_actions_are_audited_before_they_are_written() {
     );
     comes_before("hitl web", web_hitl, "audit_hitl_decision(", "hitl_decide(");
 
-    let proxy_hitl = body(
-        prod(PROXY_MAIN),
-        "async fn handle_mcp_hitl_decision(",
-        "\ntype RecordingLeaseReply",
-    );
-    comes_before(
-        "hitl proxy",
-        proxy_hitl,
-        ".record_hitl_decided(",
-        "pending.status =",
-    );
-    comes_before(
-        "hitl proxy",
-        proxy_hitl,
-        ".record_hitl_decided(",
-        "sess.mandate = Some(",
-    );
+    let requests = prod(include_str!("../../vauban-proxy-mcp/src/hitl_requests.rs"));
+    let decide = body(requests, "async fn decide(", "\n}\n");
+    for applied in ["pdp_mirror_seal(", "= apply("] {
+        comes_before("hitl proxy", decide, ".record_hitl_decided(", applied);
+    }
+    // Nothing but `apply` changes the visit.
+    let apply = body(requests, "\nfn apply(", "\n}\n");
+    for write in ["p.status = status", "sess.mandate = Some("] {
+        assert_eq!(requests.matches(write).count(), 1, "{write}");
+        assert!(apply.contains(write), "{write}");
+    }
+    assert_eq!(requests.matches("= apply(").count(), 1);
     let resume = body(
         prod(PROXY_MAIN),
         "async fn resume_session(",

@@ -596,10 +596,10 @@ async fn an_interrupted_missions_ticket_runs_nothing() {
 }
 
 /// The approved plan's steps are all spent without an answer to replay
-/// (access ran them): its ticket used again leaves the perimeter, the
-/// visit is cut and web gets the drift notice.
+/// (access ran them): its ticket used again runs nothing and is no drift,
+/// the agent is told to send the call again, and then asked for a plan.
 #[tokio::test]
-async fn a_spent_missions_ticket_used_again_is_a_drift() {
+async fn attack_a_spent_missions_ticket_runs_nothing_and_is_no_drift() {
     let mut m = seal_ok_mission("s-spent");
     for s in &mut m.steps {
         s.consumed = true;
@@ -607,21 +607,19 @@ async fn a_spent_missions_ticket_used_again_is_a_drift() {
     let mut e = approved_ticket(m).await;
     let out = call_with_ticket(&e).await;
     assert_eq!(
-        out["error"]["code"],
-        mandate::ERR_MANDATE_STEP_DENIED,
+        out["error"]["data"]["reason"], "refused_while_waiting",
         "{out}"
     );
-    assert!(
-        mandate::is_perimeter_drift(out["error"]["data"]["reason"].as_str().unwrap()),
+    let (_, out) = e.call("echo", json!({"msg": "seal-ok"})).await;
+    assert_eq!(
+        out["error"]["data"]["reason"], "require_plan_story_for_human",
         "{out}"
     );
     assert_eq!(e.up.tool_calls(), 0);
-    assert!(e.state.lock_inner().sessions[&e.sid].terminated);
-    let mut drift = false;
+    assert!(!e.state.lock_inner().sessions[&e.sid].terminated);
     while let Ok(m) = e.web_rx.try_recv() {
-        drift |= matches!(m, Message::McpMandateDriftNotify { .. });
+        assert!(!matches!(m, Message::McpMandateDriftNotify { .. }), "{m:?}");
     }
-    assert!(drift);
 }
 
 /// A hundred policy refusals: the visit is one refusal short of the flood.
@@ -646,16 +644,16 @@ async fn hundred_policy_refusals(e: &E2e) {
 }
 
 /// A perimeter drift right after a hundred policy refusals, through each
-/// way a drift is found (access's check, the proxy's own check, a spent
-/// plan ticket): web gets the drift notice alone, while the visit is
+/// way a drift is found (access's check, the proxy's own check, the ticket
+/// of a plan that does not hold the call): web gets the drift notice alone, while the visit is
 /// still live for it, so web applies the drift sanction (group, key,
 /// decision). The flood never ends the visit first: a drift has its own,
 /// stronger sanction and never counts towards the flood.
 #[tokio::test]
 async fn a_perimeter_drift_after_a_hundred_refusals_is_never_a_refusal_flood() {
-    let mut spent = seal_ok_mission("s-spent-flood");
-    for s in &mut spent.steps {
-        s.consumed = true;
+    let mut other = seal_ok_mission("s-other-flood");
+    for s in &mut other.steps {
+        s.args_digest = args_blake3(Some(&json!({"msg": "another call"})));
     }
     let cases = [
         (
@@ -666,7 +664,7 @@ async fn a_perimeter_drift_after_a_hundred_refusals_is_never_a_refusal_flood() {
             .await,
         ),
         ("proxy", local_mission().await),
-        ("ticket", approved_ticket(spent).await),
+        ("ticket", approved_ticket(other).await),
     ];
     for (case, mut e) in cases {
         hundred_policy_refusals(&e).await;
@@ -736,7 +734,7 @@ async fn battle_a_ticket_racing_a_step_in_flight_waits_its_turn() {
         status: HitlStatus::Pending,
         plan_contract_json: seal_ok_mission("s-race").contract_json,
         plan_story_json: String::new(),
-        mandate_id: String::new(),
+        mandate_id: "m-ticket".into(),
         sealed_digest: String::new(),
     };
     let expired = HitlPending {

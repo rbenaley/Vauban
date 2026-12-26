@@ -1174,6 +1174,7 @@ async fn a_call_refused_while_it_waited_is_frozen() {
 /// or an unsealable one, and the sweep period.
 #[tokio::test]
 async fn visit_life_records_are_frozen() {
+    use hitl_requests::{MISSION_ACTIVE, SEAL_FAILED};
     assert_eq!(MISSION_ACTIVE, "mission_active");
     assert_eq!(SEAL_FAILED, "seal_failed");
     assert_eq!(SWEEP_PERIOD, Duration::from_secs(15));

@@ -61,7 +61,15 @@ fn ram_handle(request: AccessRequest) -> AccessResponse {
             tool,
             arguments_json,
             now_unix,
-        } => check_step(&session_id, &tool, &arguments_json, now_unix),
+            mandate_id,
+            run_id,
+        } => check_step(
+            &session_id,
+            (&mandate_id, &run_id),
+            &tool,
+            &arguments_json,
+            now_unix,
+        ),
         AccessRequest::CommitMcpMandateStep {
             session_id,
             result_json,
@@ -76,7 +84,15 @@ fn ram_handle(request: AccessRequest) -> AccessResponse {
             call_digest,
             outcome,
             result_json,
-        } => settle(&session_id, &call_digest, &outcome, &result_json),
+            mandate_id,
+            run_id,
+        } => settle(
+            &session_id,
+            (&mandate_id, &run_id),
+            &call_digest,
+            &outcome,
+            &result_json,
+        ),
         _ => AccessResponse::Error("not a mandate request".into()),
     }
 }
@@ -105,19 +121,37 @@ pub async fn handle(pool: Option<&DbPool>, request: AccessRequest) -> AccessResp
     );
     if let (Some(pool), Some(session_id), true) = (pool, &sid, needs_state)
         && !lock_store().contains_key(session_id.as_str())
-        && let Err(e) = load_into_ram(pool, session_id).await
     {
-        tracing::warn!(session_id = %session_id, error = %e, "mcp mandate load failed");
+        match load_into_ram(pool, session_id).await {
+            Ok(()) => {}
+            // The database did not answer: that says nothing of the mission.
+            Err(LoadError::Database(e)) => {
+                tracing::error!(session_id = %session_id, error = %e, "mcp mandate not read");
+                return AccessResponse::Error(format!("mandate not read: {e}"));
+            }
+            Err(LoadError::Unreadable(e)) => {
+                tracing::warn!(session_id = %session_id, error = %e, "mcp mandate load failed");
+            }
+        }
     }
 
     let is_seal = matches!(request, AccessRequest::SealMcpMandate { .. });
+    let is_clear = matches!(request, AccessRequest::ClearMcpMandate { .. });
+    // What an Allow that cannot be stored gives back.
+    let allowed_run = match &request {
+        AccessRequest::CheckStepAuthorized {
+            mandate_id, run_id, ..
+        } => Some((mandate_id.clone(), run_id.clone())),
+        _ => None,
+    };
     let resp = ram_handle(request);
 
     if let (Some(pool), Some(session_id)) = (pool, sid) {
-        let skip_persist = matches!(
-            &resp,
-            AccessResponse::McpCheckStepDenied { reason } if reason == "no_mandate"
-        ) && !lock_store().contains_key(&session_id);
+        // Nothing held in memory: only an end (a clear, an expiry) erases the
+        // row, never a request that found no mission it could read.
+        let ends = is_clear
+            || matches!(&resp, AccessResponse::McpCheckStepDenied { reason } if reason == "mission_expired");
+        let skip_persist = !ends && !lock_store().contains_key(&session_id);
         if skip_persist {
             return resp;
         }
@@ -128,6 +162,16 @@ pub async fn handle(pool: Option<&DbPool>, request: AccessRequest) -> AccessResp
                 return AccessResponse::McpMandateSealDenied {
                     reason: format!("persist_failed: {e}"),
                 };
+            }
+            // The proxy hears an error and sends nothing: the step does not
+            // stay in flight for a call that never leaves.
+            if let (
+                Some((mandate_id, run_id)),
+                AccessResponse::McpCheckStepAllowed { call_digest, .. },
+            ) = (&allowed_run, &resp)
+                && let Some(m) = lock_store().get_mut(&session_id)
+            {
+                mcp_mandate::settle_run(m, mandate_id, run_id, call_digest, StepOutcome::NotSent);
             }
             return AccessResponse::Error(format!("mandate persist failed: {e}"));
         }
@@ -235,21 +279,33 @@ async fn persist(
     Ok(())
 }
 
-async fn load_into_ram(pool: &DbPool, session_id: &str) -> Result<(), String> {
-    let mut conn = pool.get().await.map_err(|e| format!("db pool: {e}"))?;
+/// Why a mission was not read back.
+#[derive(Debug)]
+enum LoadError {
+    /// The database did not answer.
+    Database(String),
+    /// Its row is not a mission.
+    Unreadable(String),
+}
+
+async fn load_into_ram(pool: &DbPool, session_id: &str) -> Result<(), LoadError> {
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| LoadError::Database(format!("db pool: {e}")))?;
     let row: Option<(serde_json::Value, i64)> = mcp_mandates::table
         .filter(mcp_mandates::session_id.eq(session_id))
         .select((mcp_mandates::state, mcp_mandates::version))
         .first::<(serde_json::Value, i64)>(&mut conn)
         .await
         .optional()
-        .map_err(|e| format!("select mcp_mandates: {e}"))?;
+        .map_err(|e| LoadError::Database(format!("select mcp_mandates: {e}")))?;
     let Some((state, version)) = row else {
         return Ok(());
     };
     note_version(version);
-    let m: MandateState =
-        serde_json::from_value(state).map_err(|e| format!("mandate decode: {e}"))?;
+    let m: MandateState = serde_json::from_value(state)
+        .map_err(|e| LoadError::Unreadable(format!("mandate decode: {e}")))?;
     // An expired row is refused (and deleted) by CheckStep, with the
     // caller's clock. A concurrent CheckStep may have loaded and advanced it meanwhile: the
     // state in memory is newer than this row and is never overwritten.
@@ -337,7 +393,13 @@ fn seal(
     }
 }
 
-fn check_step(session_id: &str, tool: &str, arguments_json: &str, now: f64) -> AccessResponse {
+fn check_step(
+    session_id: &str,
+    (mandate_id, run_id): (&str, &str),
+    tool: &str,
+    arguments_json: &str,
+    now: f64,
+) -> AccessResponse {
     let args: serde_json::Value = match serde_json::from_str(arguments_json) {
         Ok(v) => v,
         Err(_) => serde_json::Value::Null,
@@ -348,13 +410,13 @@ fn check_step(session_id: &str, tool: &str, arguments_json: &str, now: f64) -> A
             reason: "no_mandate".into(),
         };
     };
-    if is_expired(m, now) {
+    if m.mandate_id == mandate_id && is_expired(m, now) {
         g.remove(session_id);
         return AccessResponse::McpCheckStepDenied {
             reason: "mission_expired".into(),
         };
     }
-    match mcp_mandate::check_step(m, tool, Some(&args)) {
+    match mcp_mandate::check_run(m, mandate_id, run_id, tool, Some(&args)) {
         CheckStepOutcome::Allow {
             step_id,
             call_digest,
@@ -390,14 +452,20 @@ fn rollback(session_id: &str) -> AccessResponse {
     AccessResponse::McpMandateAck
 }
 
-/// Settle the step named by `call_digest`; an unknown outcome string is
+/// Settle the run named by its mission and id; an unknown outcome string is
 /// refused and changes nothing.
-fn settle(session_id: &str, call_digest: &str, outcome: &str, result_json: &str) -> AccessResponse {
+fn settle(
+    session_id: &str,
+    (mandate_id, run_id): (&str, &str),
+    call_digest: &str,
+    outcome: &str,
+    result_json: &str,
+) -> AccessResponse {
     let Some(outcome) = StepOutcome::from_wire(outcome, result_json) else {
         return AccessResponse::Error(format!("unknown mandate step outcome: {outcome}"));
     };
     if let Some(m) = lock_store().get_mut(session_id) {
-        mcp_mandate::settle_step(m, call_digest, outcome);
+        mcp_mandate::settle_run(m, mandate_id, run_id, call_digest, outcome);
     }
     AccessResponse::McpMandateAck
 }
@@ -420,6 +488,14 @@ mod tests {
             }]
         })
         .to_string()
+    }
+
+    /// The mission a visit has in memory.
+    pub(super) fn mission_of(session_id: &str) -> String {
+        lock_store()
+            .get(session_id)
+            .map(|m| m.mandate_id.clone())
+            .unwrap_or_default()
     }
 
     pub(super) fn sid() -> String {
@@ -458,6 +534,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: json!({"message": "wrong"}).to_string(),
             now_unix: 1_001.0,
+            mandate_id: "m1".into(),
+            run_id: "r".into(),
         });
         match drift {
             AccessResponse::McpCheckStepDenied { reason } => {
@@ -472,6 +550,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: json!({"message": "access-pdp"}).to_string(),
             now_unix: 1_002.0,
+            mandate_id: "m1".into(),
+            run_id: "r".into(),
         });
         let AccessResponse::McpCheckStepAllowed { step_id, .. } = allow else {
             panic!("expected allow, got {allow:?}");
@@ -483,6 +563,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: json!({"message": "access-pdp"}).to_string(),
             now_unix: 1_003.0,
+            mandate_id: "m1".into(),
+            run_id: "r".into(),
         });
         match inflight {
             AccessResponse::McpCheckStepDenied { reason } => {
@@ -501,6 +583,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: json!({"message": "access-pdp"}).to_string(),
             now_unix: 1_004.0,
+            mandate_id: "m1".into(),
+            run_id: "r".into(),
         });
         assert!(matches!(replay, AccessResponse::McpCheckStepReplay { .. }));
 
@@ -509,6 +593,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: json!({"message": "access-pdp"}).to_string(),
             now_unix: 1_000.0 + mcp_mandate::MISSION_TTL_DEFAULT_SECS + 1.0,
+            mandate_id: "m1".into(),
+            run_id: "r".into(),
         });
         match expired {
             AccessResponse::McpCheckStepDenied { reason } => {
@@ -572,6 +658,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: json!({"message": "access-pdp"}).to_string(),
             now_unix: 1_001.0,
+            mandate_id: "m1".into(),
+            run_id: "r".into(),
         }) {
             AccessResponse::McpCheckStepDenied { reason } => {
                 assert_eq!(reason, "no_mandate");
@@ -594,6 +682,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: "{}".into(),
             now_unix: 1.0,
+            mandate_id: "m".into(),
+            run_id: "r".into(),
         }));
         assert!(is_mandate_request(&AccessRequest::CommitMcpMandateStep {
             session_id: "s".into(),
@@ -658,6 +748,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: "not-json".into(),
             now_unix: 1.1,
+            mandate_id: "m".into(),
+            run_id: "r".into(),
         });
         let _ = ram_handle(AccessRequest::RollbackMcpMandateStep {
             session_id: session_id.clone(),
@@ -674,6 +766,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: json!({"message": "access-pdp"}).to_string(),
             now_unix: 1.2,
+            mandate_id: "m".into(),
+            run_id: "r".into(),
         });
         assert!(matches!(
             ram_handle(AccessRequest::RollbackMcpMandateStep {
@@ -705,8 +799,9 @@ mod tests {
         .to_string()
     }
 
-    /// After the last step is committed, leftover CheckStep on other
-    /// args is `step_not_in_contract`. Clear + a new Seal is how the
+    /// After the last step is committed, a CheckStep on other args is
+    /// refused (`mission_done`), and is no drift: the call left while the
+    /// mission was ending, and the access rule decides on it again. Clear + a new Seal is how the
     /// PEP Replace path starts a second mission (hello then secret).
     #[test]
     fn access_pdp_done_then_clear_and_reseal() {
@@ -737,6 +832,8 @@ mod tests {
             tool: "read_demo_file".into(),
             arguments_json: json!({"name": "hello.txt"}).to_string(),
             now_unix: 1_001.0,
+            mandate_id: "m-hello".into(),
+            run_id: "r".into(),
         });
         assert!(
             matches!(allow, AccessResponse::McpCheckStepAllowed { .. }),
@@ -752,12 +849,14 @@ mod tests {
             tool: "read_demo_file".into(),
             arguments_json: json!({"name": "secret.txt"}).to_string(),
             now_unix: 1_002.0,
+            mandate_id: "m-hello".into(),
+            run_id: "r".into(),
         }) {
             AccessResponse::McpCheckStepDenied { reason } => {
-                assert_eq!(reason, "step_not_in_contract");
-                assert!(mcp_mandate::is_perimeter_drift(&reason));
+                assert_eq!(reason, "mission_done");
+                assert!(!mcp_mandate::is_perimeter_drift(&reason));
             }
-            other => panic!("expected step_not_in_contract after done, got {other:?}"),
+            other => panic!("expected mission_done after done, got {other:?}"),
         }
 
         assert!(matches!(
@@ -781,6 +880,8 @@ mod tests {
             tool: "read_demo_file".into(),
             arguments_json: json!({"name": "secret.txt"}).to_string(),
             now_unix: 1_004.0,
+            mandate_id: "m-secret".into(),
+            run_id: "r".into(),
         }) {
             AccessResponse::McpCheckStepAllowed { step_id, .. } => {
                 assert_eq!(step_id, "1");
@@ -865,6 +966,8 @@ mod tests {
                 tool: "echo".into(),
                 arguments_json: json!({"message": "access-pdp"}).to_string(),
                 now_unix: 1_001.0,
+                mandate_id: "m-persist".into(),
+                run_id: "r".into(),
             },
         )
         .await;
@@ -931,6 +1034,177 @@ mod tests {
         lock_store().remove(&sid);
     }
 
+    fn dead_pool() -> DbPool {
+        crate::db::create_pool_sandboxed("postgresql://nobody:none@127.0.0.1:1/none", 1).unwrap()
+    }
+
+    fn echo_check(session_id: &str, mandate_id: &str, run_id: &str) -> AccessRequest {
+        AccessRequest::CheckStepAuthorized {
+            session_id: session_id.into(),
+            tool: "echo".into(),
+            arguments_json: json!({"message": "access-pdp"}).to_string(),
+            now_unix: 1_001.0,
+            mandate_id: mandate_id.into(),
+            run_id: run_id.into(),
+        }
+    }
+
+    /// A database that does not answer says nothing of a mission: "no
+    /// mission" and "settled" are never answered for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attack_a_mission_that_cannot_be_read_is_not_a_missing_one() {
+        let dead = dead_pool();
+        let sid = sid();
+        let settle = AccessRequest::SettleMcpMandateStep {
+            session_id: sid.clone(),
+            call_digest: "d".into(),
+            outcome: "not_sent".into(),
+            result_json: String::new(),
+            mandate_id: "m".into(),
+            run_id: "r".into(),
+        };
+        for request in [echo_check(&sid, "m", "r"), settle] {
+            match handle(Some(&dead), request).await {
+                AccessResponse::Error(e) => assert!(e.starts_with("mandate not read: "), "{e}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// A step access allowed but could not store is answered as an error:
+    /// the proxy sends nothing, so the step is free for the next try.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_allowed_but_not_stored_is_given_back() {
+        let sid = sid();
+        ram_handle(AccessRequest::SealMcpMandate {
+            session_id: sid.clone(),
+            mandate_id: "m-stored".into(),
+            asset_id: "asset-1".into(),
+            contract_json: contract_json(),
+            now_unix: 1_000.0,
+        });
+        let out = handle(Some(&dead_pool()), echo_check(&sid, "m-stored", "r1")).await;
+        assert!(matches!(out, AccessResponse::Error(_)), "{out:?}");
+        assert!(lock_store()[&sid].inflight.is_none());
+        let again = ram_handle(echo_check(&sid, "m-stored", "r2"));
+        assert!(matches!(again, AccessResponse::McpCheckStepAllowed { .. }));
+        lock_store().remove(&sid);
+    }
+
+    /// A row access cannot read as a mission stays for an operator to look
+    /// at: a settle that finds nothing in memory erases nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_never_erases_a_row_it_could_not_read() {
+        let pool = test_pool().await;
+        let sid = sid();
+        {
+            let mut conn = pool.get().await.unwrap();
+            diesel::insert_into(mcp_mandates::table)
+                .values((
+                    mcp_mandates::session_id.eq(&sid),
+                    mcp_mandates::mandate_id.eq("m-bad"),
+                    mcp_mandates::state.eq(json!("not-an-object")),
+                    mcp_mandates::expires_at.eq(Utc::now() + chrono::Duration::hours(1)),
+                    mcp_mandates::updated_at.eq(Utc::now()),
+                ))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        handle(
+            Some(&pool),
+            AccessRequest::RollbackMcpMandateStep {
+                session_id: sid.clone(),
+            },
+        )
+        .await;
+        assert!(mandate_row_exists(&pool, &sid).await);
+        delete_mandate_row(&pool, &sid).await;
+    }
+
+    /// The table of a visit that has a new mission: the answers and the
+    /// calls of the one before change nothing in it.
+    #[test]
+    fn attack_the_requests_of_the_mission_before_leave_the_next_alone() {
+        let sid = sid();
+        for mission in ["m-before", "m-next"] {
+            ram_handle(AccessRequest::SealMcpMandate {
+                session_id: sid.clone(),
+                mandate_id: mission.into(),
+                asset_id: "asset-1".into(),
+                contract_json: contract_json(),
+                now_unix: 1_000.0,
+            });
+        }
+        assert!(matches!(
+            ram_handle(echo_check(&sid, "m-before", "old")),
+            AccessResponse::McpCheckStepDenied { reason } if reason == "mission_changed"
+        ));
+        let AccessResponse::McpCheckStepAllowed { call_digest, .. } =
+            ram_handle(echo_check(&sid, "m-next", "new"))
+        else {
+            panic!("the next mission runs");
+        };
+        for (mission, run) in [("m-before", "old"), ("m-next", "old"), ("m-before", "new")] {
+            for outcome in ["not_sent", "unknown", "committed"] {
+                ram_handle(AccessRequest::SettleMcpMandateStep {
+                    session_id: sid.clone(),
+                    call_digest: call_digest.clone(),
+                    outcome: outcome.into(),
+                    result_json: "{}".into(),
+                    mandate_id: mission.into(),
+                    run_id: run.into(),
+                });
+                let g = lock_store();
+                assert!(g[&sid].inflight.is_some(), "{mission} {run} {outcome}");
+                assert!(g[&sid].interrupted.is_none());
+            }
+        }
+        lock_store().remove(&sid);
+    }
+
+    /// Nobody uses Vauban: access only waits on its pipes, and gives its
+    /// background tasks a turn between two waits. The expired mission goes.
+    #[test]
+    fn expired_missions_are_erased_when_nobody_uses_vauban() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let other = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sid = sid();
+        let watch = other.block_on(test_pool());
+        other.block_on(async {
+            let mut conn = watch.get().await.unwrap();
+            diesel::insert_into(mcp_mandates::table)
+                .values((
+                    mcp_mandates::session_id.eq(&sid),
+                    mcp_mandates::mandate_id.eq("m-old"),
+                    mcp_mandates::state.eq(json!({})),
+                    mcp_mandates::expires_at.eq(DateTime::from_timestamp(10, 0).unwrap()),
+                    mcp_mandates::updated_at.eq(Utc::now()),
+                ))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        });
+        let pool = rt.block_on(test_pool());
+        spawn_expiry_sweep_every(
+            rt.handle(),
+            pool,
+            std::time::Duration::from_millis(30),
+            just_past_the_first_expiry,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while other.block_on(mandate_row_exists(&watch, &sid)) {
+            assert!(std::time::Instant::now() < deadline, "never erased");
+            crate::drive_background(Some(&rt));
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn checkstep_no_mandate_does_not_delete_undecodable_row() {
         let pool = test_pool().await;
@@ -958,6 +1232,8 @@ mod tests {
                 tool: "echo".into(),
                 arguments_json: json!({"message": "access-pdp"}).to_string(),
                 now_unix: 1_001.0,
+                mandate_id: mission_of(&sid),
+                run_id: "r".into(),
             },
         )
         .await;
@@ -1025,6 +1301,8 @@ mod tests {
                 tool: "echo".into(),
                 arguments_json: json!({"message": "access-pdp"}).to_string(),
                 now_unix: 1_000.0 + 10_000.0,
+                mandate_id: "m-exp".into(),
+                run_id: "r".into(),
             },
         )
         .await;
@@ -1056,6 +1334,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: json!({"message": "forged"}).to_string(),
             now_unix: 2_001.0,
+            mandate_id: "m-attack".into(),
+            run_id: "r".into(),
         }) {
             AccessResponse::McpCheckStepDenied { reason } => {
                 assert_eq!(reason, "args_mismatch_or_precedence");
@@ -1089,6 +1369,8 @@ mod tests {
                     tool: "echo".into(),
                     arguments_json: json!({"message": "access-pdp"}).to_string(),
                     now_unix: 3_001.0,
+                    mandate_id: "m-battle".into(),
+                    run_id: "r".into(),
                 })
             }));
         }
@@ -1140,6 +1422,8 @@ mod tests {
             tool: tool.into(),
             arguments_json: args.to_string(),
             now_unix: now,
+            mandate_id: mission_of(session_id),
+            run_id: "r".into(),
         })
     }
 
@@ -1149,6 +1433,8 @@ mod tests {
             call_digest: digest.into(),
             outcome: outcome.into(),
             result_json: json!({"ok": true}).to_string(),
+            mandate_id: mission_of(session_id),
+            run_id: "r".into(),
         })
     }
 
@@ -1281,6 +1567,8 @@ mod tests {
                 tool: "backup".into(),
                 arguments_json: backup_args().to_string(),
                 now_unix: 7_001.0,
+                mandate_id: "m-restart".into(),
+                run_id: "r".into(),
             },
         )
         .await;
@@ -1298,6 +1586,8 @@ mod tests {
                 call_digest: digest,
                 outcome: "committed".into(),
                 result_json: json!({"ok": true}).to_string(),
+                mandate_id: "m-restart".into(),
+                run_id: "r".into(),
             },
         )
         .await;
@@ -1413,6 +1703,8 @@ mod tests {
                 call_digest: "d".into(),
                 outcome: "unknown".into(),
                 result_json: String::new(),
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             },
         ] {
             assert!(is_mandate_request(&req));
@@ -1598,6 +1890,8 @@ proptest::proptest! {
             tool,
             arguments_json: serde_json::json!({"message": "access-pdp"}).to_string(),
             now_unix: 4_001.0,
+            mandate_id: "m-prop".into(),
+            run_id: "r".into(),
         });
         let denied_ok = matches!(denied, AccessResponse::McpCheckStepDenied { .. });
         proptest::prop_assert!(denied_ok);

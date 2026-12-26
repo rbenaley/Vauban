@@ -59,6 +59,7 @@ pub mod access_guard;
 
 #[cfg(feature = "mcp-mandate")]
 pub mod mcp_constraint_parts;
+pub mod mcp_hitl_outcome;
 #[cfg(feature = "mcp-mandate")]
 pub mod mcp_mandate;
 #[cfg(feature = "mcp-mandate")]

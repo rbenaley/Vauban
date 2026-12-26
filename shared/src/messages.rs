@@ -2675,6 +2675,12 @@ pub enum AccessRequest {
         tool: String,
         arguments_json: String,
         now_unix: f64,
+        /// The mission the call was checked against in the proxy: any other
+        /// one answers `mission_changed`.
+        mandate_id: String,
+        /// Unique name of this run, chosen by the proxy: what an Allow puts
+        /// in flight, and what a settle names.
+        run_id: String,
     },
     /// Memorize JSON-RPC body after successful upstream (idempotent replay).
     CommitMcpMandateStep {
@@ -2843,6 +2849,10 @@ pub enum AccessRequest {
         call_digest: String,
         outcome: String,
         result_json: String,
+        /// The mission the step belongs to: a settle never touches another.
+        mandate_id: String,
+        /// The run `CheckStepAuthorized` was allowed under.
+        run_id: String,
     },
 }
 
@@ -5526,6 +5536,23 @@ pub enum Message {
         asset_id: String,
         ciphertext: String,
     },
+    /// What became of a tool call waiting for a human (Proxy-MCP -> Web):
+    /// the answer to an `McpHitlDecision` (its `request_id`), or a request
+    /// closed without one (`request_id` 0: it expired, its visit ended).
+    /// Web tells the supervisor, the requester and the audit what is said
+    /// here, never the button pressed. Appended at END.
+    McpHitlOutcome {
+        request_id: u64,
+        session_id: String,
+        pending_id: String,
+        /// `approved` | `denied` | `not_applied` | `closed`
+        /// (`shared::mcp_hitl_outcome`).
+        outcome: String,
+        /// Why, when it is not what was asked; empty otherwise.
+        reason: String,
+        /// The call still waits for a decision.
+        still_pending: bool,
+    },
 }
 
 /// Largest PNG payload of one [`Message::RdpSnapshotTile`].
@@ -5587,6 +5614,7 @@ impl Message {
             | Message::McpSessionSuspend { request_id, .. }
             | Message::McpSessionResume { request_id, .. }
             | Message::McpHitlDecision { request_id, .. }
+            | Message::McpHitlOutcome { request_id, .. }
             | Message::IacsTunnelSnapshotRequest { request_id, .. }
             | Message::IacsTunnelSnapshotResponse { request_id, .. }
             | Message::RecordingFileUnlinkRequest { request_id, .. }
@@ -6798,6 +6826,8 @@ mod tests {
                 tool: "echo".into(),
                 arguments_json: "{}".into(),
                 now_unix: 2.0,
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             },
             AccessRequest::CommitMcpMandateStep {
                 session_id: "s".into(),
@@ -6885,6 +6915,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: "{}".into(),
             now_unix: 1.0,
+            mandate_id: "m".into(),
+            run_id: "r".into(),
         };
         let commit = AccessRequest::CommitMcpMandateStep {
             session_id: "s".into(),
@@ -7919,6 +7951,8 @@ mod tests {
             call_digest: "d".into(),
             outcome: "not_sent".into(),
             result_json: String::new(),
+            mandate_id: "m".into(),
+            run_id: "r".into(),
         };
         assert_eq!(
             bincode_variant_index(&serialize(&settle)),

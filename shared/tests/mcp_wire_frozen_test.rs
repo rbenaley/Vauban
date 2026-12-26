@@ -375,6 +375,20 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
             // index, id, "mcp_identity", "a", "v1:x"
             "99070c6d63705f6964656e7469747901610476313a78",
         ),
+        (
+            "McpHitlOutcome",
+            Message::McpHitlOutcome {
+                request_id: 7,
+                session_id: "s".into(),
+                pending_id: "p".into(),
+                outcome: "denied".into(),
+                reason: "expired".into(),
+                still_pending: true,
+            },
+            154,
+            // index, id, "s", "p", "denied", "expired", true
+            "9a07017301700664656e696564076578706972656401",
+        ),
     ]
 }
 
@@ -423,6 +437,8 @@ fn mcp_access_request_indices_are_frozen() {
                 tool: "t".into(),
                 arguments_json: "{}".into(),
                 now_unix: 1.5,
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             },
             53,
         ),
@@ -455,6 +471,8 @@ fn mcp_access_request_indices_are_frozen() {
                 call_digest: "d".into(),
                 outcome: "unknown".into(),
                 result_json: String::new(),
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             },
             71,
         ),
@@ -580,10 +598,10 @@ fn mcp_mandate_settle_outcomes_are_frozen() {
         (
             "committed",
             r#"{"ok":1}"#,
-            "470173016409636f6d6d6974746564087b226f6b223a317d",
+            "470173016409636f6d6d6974746564087b226f6b223a317d016d0172",
         ),
-        ("not_sent", "", "4701730164086e6f745f73656e7400"),
-        ("unknown", "", "470173016407756e6b6e6f776e00"),
+        ("not_sent", "", "4701730164086e6f745f73656e7400016d0172"),
+        ("unknown", "", "470173016407756e6b6e6f776e00016d0172"),
     ];
     for (outcome, result_json, golden) in cases {
         let bytes = assert_frozen(
@@ -593,6 +611,8 @@ fn mcp_mandate_settle_outcomes_are_frozen() {
                 call_digest: "d".into(),
                 outcome: outcome.into(),
                 result_json: result_json.into(),
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             },
             71,
         );

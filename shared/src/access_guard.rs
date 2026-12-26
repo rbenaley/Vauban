@@ -546,6 +546,7 @@ impl AccessGuard {
     pub async fn check_step_authorized(
         &self,
         session_id: &str,
+        run: StepRun<'_>,
         tool: &str,
         arguments: &serde_json::Value,
         now_unix: f64,
@@ -556,6 +557,8 @@ impl AccessGuard {
             tool: tool.to_string(),
             arguments_json: arguments.to_string(),
             now_unix,
+            mandate_id: run.mandate_id.to_string(),
+            run_id: run.run_id.to_string(),
         };
         match self.access_rpc(request).await {
             Ok(AccessResponse::McpCheckStepAllowed {
@@ -586,6 +589,7 @@ impl AccessGuard {
     pub async fn settle_mcp_mandate_step(
         &self,
         session_id: &str,
+        run: StepRun<'_>,
         call_digest: &str,
         outcome: &crate::mcp_mandate::StepOutcome,
     ) -> bool {
@@ -605,6 +609,8 @@ impl AccessGuard {
                     call_digest: call_digest.to_string(),
                     outcome: outcome.wire().to_string(),
                     result_json: result_json.clone(),
+                    mandate_id: run.mandate_id.to_string(),
+                    run_id: run.run_id.to_string(),
                 })
                 .await;
             match sent {
@@ -682,6 +688,14 @@ impl AccessGuard {
     }
 }
 
+/// One permission to run one step: the mission, and the name the proxy gave
+/// this run (unique, never reused).
+#[derive(Debug, Clone, Copy)]
+pub struct StepRun<'a> {
+    pub mandate_id: &'a str,
+    pub run_id: &'a str,
+}
+
 /// Tries of a mission step settle, and the first pause between them.
 const SETTLE_ATTEMPTS: u32 = 3;
 const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
@@ -693,6 +707,9 @@ fn leak_mcp_reason(reason: &str) -> &'static str {
         "mode_not_supported" => "mode_not_supported",
         "step_inflight" => "step_inflight",
         "mission_expired" => "mission_expired",
+        "mission_interrupted" => "mission_interrupted",
+        "mission_done" => "mission_done",
+        "mission_changed" => "mission_changed",
         "no_mandate" => "no_mandate",
         "pdp_unavailable" => "pdp_unavailable",
         _ => "pdp_unavailable",
@@ -1475,6 +1492,10 @@ mod tests {
             })
         };
         let outcome = crate::mcp_mandate::StepOutcome::NotSent;
+        let run = StepRun {
+            mandate_id: "m",
+            run_id: "r",
+        };
         let replies = answer(
             stub.clone(),
             vec![
@@ -1482,11 +1503,11 @@ mod tests {
                 AccessResponse::McpMandateAck,
             ],
         );
-        assert!(guard.settle_mcp_mandate_step("s", "d", &outcome).await);
+        assert!(guard.settle_mcp_mandate_step("s", run, "d", &outcome).await);
         replies.await.unwrap();
 
         let replies = answer(stub, vec![AccessResponse::Error("down".into()); 3]);
-        assert!(!guard.settle_mcp_mandate_step("s", "d", &outcome).await);
+        assert!(!guard.settle_mcp_mandate_step("s", run, "d", &outcome).await);
         replies.await.unwrap();
     }
 
