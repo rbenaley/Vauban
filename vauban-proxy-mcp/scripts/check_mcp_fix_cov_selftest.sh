@@ -12,7 +12,9 @@
 #   - a numbered exception on a line with no counter fails as
 #     "(not instrumented)", and so does one inside the test module;
 #   - a substring exception matching no uncovered line fails;
-#   - an uncovered changed line without exception fails.
+#   - an uncovered changed line without exception fails;
+#   - a line the compiler counts apart (mcp_cov_counting.py) is left out only
+#     when the code it hangs on ran.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 gate="$here/mcp_fix_cov.sh"
@@ -26,6 +28,7 @@ git config user.email selftest@example.invalid
 git config user.name selftest
 mkdir -p shared/src vauban-proxy-mcp/scripts target/llvm-cov
 cp "$gate" vauban-proxy-mcp/scripts/mcp_fix_cov.sh
+cp "$here/mcp_cov_counting.py" vauban-proxy-mcp/scripts/
 
 cat > shared/src/demo.rs <<'RS'
 pub fn a() -> u8 {
@@ -115,6 +118,42 @@ expect fail "STALE exception shared/src/demo.rs:14 (not instrumented)" \
   "shared/src/demo.rs:7  # ok" "shared/src/demo.rs:14  # in the test module"
 expect fail "STALE exception shared/src/demo.rs:~covered_marker (matches no uncovered line)" \
   "shared/src/demo.rs:7  # ok" "shared/src/demo.rs:~covered_marker  # stale"
+
+# Lines counted apart: left out beside code that ran, asked for elsewhere.
+PYTHONPATH="$here" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY' || failures=$((failures + 1))
+from mcp_cov_counting import counted_apart
+
+SRC = """if ok {
+    ran();
+}
+let a = call()
+    .map_err(|e| format!("a: {e}"))?;
+let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    .unwrap_or_else(|e| e.into_inner());
+warn!(
+    session_id = %id,
+    "said"
+);
+.ok_or_else(|| "none")?;
+.unwrap_or_else(|| fallback());
+return refused();
+.map_err(|e| {
+Err(e) => return stop(e),
+""".splitlines()
+
+
+def apart(n, above):
+    return counted_apart(SRC, n, {8: above, n - 1: above, n: 0})
+
+
+left_out = [3, 5, 7, 9, 10]
+asked = [2, 6, 12, 13, 14, 15, 16]
+bad = [n for n in left_out if not apart(n, 1)]
+bad += [n for n in left_out if apart(n, 0)]  # a block that never ran
+bad += [n for n in asked if apart(n, 1)]
+if bad:
+    raise SystemExit(f"SELFTEST FAIL: counted_apart is wrong on lines {bad}")
+PY
 
 if [[ $failures -ne 0 ]]; then
   echo "[check] mcp_fix_cov self-test: $failures failure(s)"

@@ -9,7 +9,8 @@
 # A file may miss its floor by one line: the mail outbox worker and the IPC
 # pumps make a line or two run or not depending on timing.
 #
-# Exceptions and the test-module cutoff are shared with mcp_fix_cov.sh.
+# Exceptions, the test-module cutoff and the lines the compiler counts apart
+# (mcp_cov_counting.py) are shared with mcp_fix_cov.sh.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
@@ -90,8 +91,10 @@ if [[ "${MCP_COV_SKIP_RUN:-0}" != "1" ]]; then
   cargo llvm-cov report --lcov --output-path "$lcov"
 fi
 
+export PYTHONPATH="$root/vauban-proxy-mcp/scripts" PYTHONDONTWRITEBYTECODE=1
 python3 - "$lcov" "$baseline" "$exceptions" "${MCP_COV_WRITE_BASELINE:-0}" "${MCP_FILES[@]}" <<'PY'
 import os, re, sys
+from mcp_cov_counting import counted_apart
 
 lcov_path, baseline_path, exc_path, write = sys.argv[1:5]
 files = sys.argv[5:]
@@ -129,12 +132,18 @@ def test_cutoff(lines):
                 return i + 1
     return len(lines) + 1
 
+apart = 0
+
 def pct(path):
+    global apart
     src = open(path, encoding="utf-8").read().splitlines()
     cutoff = test_cutoff(src)
     da = hits.get(path, {})
     lines = [n for n in da if n < cutoff and (path, n) not in exc
              and not any(p == path and needle in src[n - 1] for p, needle in exc_text)]
+    hang = {n for n in lines if counted_apart(src, n, da)}
+    apart += len(hang)
+    lines = [n for n in lines if n not in hang]
     if not lines:
         return 100.0, 0
     return 100.0 * sum(1 for n in lines if da[n] > 0) / len(lines), len(lines)
@@ -169,6 +178,7 @@ for f in files:
     ok = got + 0.005 + 100.0 / max(n, 1) >= want
     fail |= not ok
     print(f"{'ok  ' if ok else 'FAIL'} {got:6.2f}% (floor {want:6.2f}%) {f} ({n} lines)")
+print(f"{apart} lines counted apart by the compiler, not asked for")
 print(f"MCP total {100.0 * total_hit / max(total, 1):.2f}% over {total} lines")
 sys.exit(1 if fail else 0)
 PY

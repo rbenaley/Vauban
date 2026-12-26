@@ -18,11 +18,14 @@
 # line: it is not stale when a run happens to cover it, but it is stale as
 # soon as the line no longer holds <text> (the code moved under the number).
 # A `[race]` marker without its text is refused.
+# Lines the compiler counts apart from the code they hang on are left out and
+# their number is printed (mcp_cov_counting.py says which and why).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
-base="${MCP_FIX_BASE:-$(git merge-base HEAD mcp-patch-01 2>/dev/null || git rev-parse HEAD~1)}"
+# The trunk by default: a base that is too recent would check almost nothing.
+base="${MCP_FIX_BASE:-$(git merge-base HEAD main 2>/dev/null || git merge-base HEAD origin/main)}"
 # Lines identical to the trunk came from merging it, not from this branch:
 # a changed line counts only if it also differs from $MCP_FIX_UPSTREAM.
 # Set MCP_FIX_UPSTREAM= (empty) to measure against $base alone.
@@ -74,8 +77,10 @@ fi
 
 changed="$(git diff --name-only "$base" -- shared/src vauban-vault/src vauban-access/src vauban-proxy-mcp/src vauban-web/src vauban-supervisor/src | grep '\.rs$' || true)"
 
+export PYTHONPATH="$root/vauban-proxy-mcp/scripts" PYTHONDONTWRITEBYTECODE=1
 python3 - "$lcov" "$base" "$exceptions" "${FULL_FILES[*]}" "$changed" "$upstream" <<'PY'
 import os, re, subprocess, sys
+from mcp_cov_counting import counted_apart
 
 lcov_path, base, exc_path, full_raw, changed_raw, upstream = sys.argv[1:7]
 root = os.getcwd()
@@ -155,8 +160,9 @@ def changed_lines(path):
     return nums
 
 fail = False
+apart = 0
 def check(path, wanted):
-    global fail
+    global fail, apart
     if not os.path.exists(path):
         print(f"skip   {path} (not present yet)")
         return
@@ -165,6 +171,9 @@ def check(path, wanted):
     da = hits.get(path, {})
     lines = [n for n in sorted(da) if n < cutoff and (wanted is None or n in wanted)
              and not excluded(path, n, src_lines)]
+    hang = {n for n in lines if counted_apart(src_lines, n, da)}
+    apart += len(hang)
+    lines = [n for n in lines if n not in hang]
     missed = [n for n in lines if da[n] == 0]
     total = len(lines)
     pct = 100.0 if total == 0 else 100.0 * (total - len(missed)) / total
@@ -215,6 +224,7 @@ def stale_exceptions():
             out.append(f"{p}:{n} (no longer holds: {needle})")
     return out + malformed
 
+print(f"{apart} lines counted apart by the compiler, not asked for")
 stale = stale_exceptions()
 for s in stale:
     print(f"STALE exception {s}")
