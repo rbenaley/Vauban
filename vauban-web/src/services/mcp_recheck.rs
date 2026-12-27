@@ -163,7 +163,7 @@ async fn recheck_visits(state: &AppState) -> (usize, usize) {
         if terminate_mcp_with_actor(
             state,
             row.id,
-            &session_id,
+            row.uuid,
             reason,
             crate::services::access_decision::ACTOR_MCP_RECHECK,
         )
@@ -353,13 +353,14 @@ fn push_update(
 pub(crate) async fn terminate_mcp_with_actor(
     state: &AppState,
     session_pk: i32,
-    session_id: &str,
+    visit: Uuid,
     reason: &str,
     actor: &str,
 ) -> bool {
+    let session_id = &visit.to_string();
     match cut_visit(state, session_pk, session_id, reason, actor).await {
         Ok(true) => {
-            decide_or_defer(state, session_id).await;
+            decide_or_defer(state, visit).await;
             true
         }
         Ok(false) => false,
@@ -549,10 +550,7 @@ pub(crate) async fn cut_then_decide<F: std::future::Future>(
 }
 
 /// Decide the cut of one visit now, or at the end of the batch it is in.
-pub(crate) async fn decide_or_defer(state: &AppState, session_id: &str) {
-    let Ok(uuid) = Uuid::parse_str(session_id) else {
-        return;
-    };
+pub(crate) async fn decide_or_defer(state: &AppState, uuid: Uuid) {
     let deferred = DEFERRED
         .try_with(|list| list.lock().unwrap_or_else(|e| e.into_inner()).push(uuid))
         .is_ok();
@@ -622,18 +620,15 @@ pub fn cut_decision_not_applied_details(
 /// The `McpAccessDecision` line carrying `details`.
 fn cut_decision_event(
     session_uuid: &str,
-    user_uuid: Option<&str>,
+    user_uuid: &str,
     details: &serde_json::Value,
 ) -> crate::ipc::AuditEvent {
-    let event = crate::ipc::AuditEvent::new(
+    crate::ipc::AuditEvent::new(
         shared::messages::AuditEventType::McpAccessDecision,
         details.to_string(),
     )
-    .session(session_uuid.to_string());
-    match user_uuid {
-        Some(uid) => event.user(uid.to_string()),
-        None => event,
-    }
+    .session(session_uuid.to_string())
+    .user(user_uuid.to_string())
 }
 
 /// Most undecided cuts one pass of [`decide_undecided_cuts`] decides.
@@ -745,13 +740,13 @@ async fn decide_cuts(state: &AppState, only: Option<Vec<Uuid>>) -> usize {
         let correction = |why| {
             cut_decision_event(
                 &sid,
-                Some(&user),
+                &user,
                 &cut_decision_not_applied_details(&decision_id, &sid, &reason, &actor, why),
             )
         };
         if let Err(e) = crate::services::audit::announce(
             state,
-            cut_decision_event(&sid, Some(&user), &details),
+            cut_decision_event(&sid, &user, &details),
             || correction(NOT_APPLIED_AUDIT),
         )
         .await
@@ -846,7 +841,7 @@ pub async fn reap_left_over_visits(state: &AppState, since: chrono::DateTime<Utc
             if terminate_mcp_with_actor(
                 state,
                 id,
-                &uuid.to_string(),
+                uuid,
                 "mcp_proxy_restart",
                 crate::services::access_decision::ACTOR_MCP_PROXY_RESTART,
             )

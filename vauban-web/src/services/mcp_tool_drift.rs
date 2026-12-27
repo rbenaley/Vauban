@@ -613,10 +613,10 @@ mod tests {
         assert_eq!(changed_fields_label(&json!({}), "missing"), "");
         let mut cfg = approved_config();
         cfg["mcp_tool_catalog"][0]["changed_fields"] =
-            json!(["description", "input_schema", "odd"]);
+            json!(["description", "input_schema", "extras", "odd"]);
         assert_eq!(
             changed_fields_label(&cfg, "update_task"),
-            "description, input schema, odd"
+            "description, input schema, title, annotations or output schema, odd"
         );
         let html = sidebar_notice_html("<asset>", "a&b");
         assert!(html.contains("&lt;asset&gt;"));

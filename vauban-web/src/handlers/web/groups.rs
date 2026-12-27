@@ -1,5 +1,6 @@
 /// Vauban group management page handlers.
 use super::*;
+use crate::services::mcp_rule_audit::announce_group_deletion;
 use shared::messages::VaubanGroupInfo as IpcVaubanGroupInfo;
 
 /// Format RFC3339 date string to display format in the caller's timezone.
@@ -1053,8 +1054,26 @@ pub async fn delete_vauban_group_web(
         );
     }
 
+    // The MCP rules of the group go with it: in the audit log first.
+    let rules = match announce_group_deletion(&state, &uuid_str, &auth_user.uuid).await {
+        Ok(rules) => rules,
+        Err(said) => {
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error(said),
+                &format!("/accounts/groups/{}", uuid_str),
+            );
+        }
+    };
     let client = &state.access_client;
-    match client.delete_vauban_group(&uuid_str).await {
+    let deleted = client.delete_vauban_group(&uuid_str).await;
+    if let Err(e) = &deleted {
+        // Deleted only once empty: these rules cover no visit.
+        for rule in &rules {
+            rule.failed(&state, e).await;
+        }
+    }
+    match deleted {
         Ok(_) => {
             crate::services::emit_audit(
                 &state,

@@ -3,9 +3,12 @@
 //! audit does not confirm is not written, and a write that then fails is
 //! corrected. A deletion is announced too: the rules that cover a server
 //! add up, so without the strictest one an agent may get more tools, or
-//! the same ones without an approval.
+//! the same ones without an approval. A group deleted takes its rules with
+//! it, and an MCP server that joins or leaves a group changes the rules
+//! that cover it: both are announced the same way.
 
 use crate::AppState;
+use crate::error::AppError;
 use crate::ipc::AuditEvent;
 use crate::services::audit::{announce, correct};
 use serde_json::Value;
@@ -19,12 +22,36 @@ pub const RULE_AUDIT_REFUSED: &str =
 pub const NOT_APPLIED_AUDIT: &str = "audit_not_confirmed";
 /// `reason` of the correction of a change vauban-access did not make.
 pub const NOT_APPLIED_REFUSED: &str = "not_written";
+/// `reason`, with `applied` null, of a change nobody can tell was made.
+pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
-/// A change of a rule, announced; [`Self::not_written`] when it fails.
+/// What the administrator reads when the rules of a group cannot be read.
+pub const RULES_UNREADABLE: &str =
+    "The access rules of this group could not be read: nothing was changed. Try again.";
+
+/// A change of a rule, announced; [`Self::failed`] when it fails.
 pub struct RuleChange {
     event_type: AuditEventType,
     details: Value,
     actor: String,
+    made: Made,
+}
+
+/// What tells, once a change failed, whether it was made all the same: the
+/// answer of vauban-access may be lost after its write.
+enum Made {
+    /// A rule with these settings exists.
+    Created(Box<AccessRuleData>),
+    /// The rule has these settings, or is still the version `held`.
+    Edited {
+        uuid: String,
+        held: String,
+        data: Box<AccessRuleData>,
+    },
+    /// The rule is gone.
+    Deleted(String),
+    /// Nothing to read: the failure is certain.
+    Certain,
 }
 
 fn parsed(details: &str) -> Value {
@@ -44,6 +71,7 @@ impl RuleChange {
             event_type: AuditEventType::AccessRuleCreated,
             details,
             actor: actor.to_string(),
+            made: Made::Created(Box::new(data.clone())),
         }
     }
 
@@ -57,6 +85,11 @@ impl RuleChange {
             event_type: AuditEventType::AccessRuleUpdated,
             details: parsed(&details),
             actor: actor.to_string(),
+            made: Made::Edited {
+                uuid: before.uuid.clone(),
+                held: before.updated_at.clone(),
+                data: Box::new(data.clone()),
+            },
         }
     }
 
@@ -68,6 +101,22 @@ impl RuleChange {
             event_type: AuditEventType::AccessRuleDeleted,
             details: parsed(&mcp_rule_whole_details(&rule.uuid, &rule_data(rule))),
             actor: actor.to_string(),
+            made: Made::Deleted(rule.uuid.clone()),
+        }
+    }
+
+    /// The MCP server `asset` joins (`true`) or leaves the asset group.
+    #[must_use]
+    pub fn server_group(joins: bool, asset_group: &str, asset: &str, actor: &str) -> Self {
+        Self {
+            event_type: if joins {
+                AuditEventType::AssetGroupMemberAdded
+            } else {
+                AuditEventType::AssetGroupMemberRemoved
+            },
+            details: serde_json::json!({"asset_group": asset_group, "asset": asset}),
+            actor: actor.to_string(),
+            made: Made::Certain,
         }
     }
 
@@ -92,10 +141,117 @@ impl RuleChange {
             })
     }
 
-    /// vauban-access did not make the announced change.
+    /// The announced change was refused: it was not made.
     pub async fn not_written(&self, state: &AppState) {
         correct(state, self.correction(NOT_APPLIED_REFUSED)).await;
     }
+
+    /// The announced change ended with `error`. A refusal is corrected. Any
+    /// other error may be a lost answer: the rule is read again, and the log
+    /// says "not applied" only of a change that was not made. `true`: the
+    /// change was made, or may have been, and the visits must be looked at.
+    pub async fn failed(&self, state: &AppState, error: &AppError) -> bool {
+        let refused = match error {
+            AppError::Conflict(_) => true,
+            AppError::Ipc(said) => {
+                said.contains(shared::mcp_policy::RULE_TOOLS_NOT_APPROVED)
+                    || is_pair_taken(said)
+                    || is_not_found(error)
+            }
+            _ => false,
+        };
+        let made = if refused {
+            Some(false)
+        } else {
+            self.was_made(state).await
+        };
+        match made {
+            Some(false) => self.not_written(state).await,
+            Some(true) => {
+                tracing::warn!(details = %self.details, "MCP rule changed although its answer was lost");
+            }
+            None => {
+                let mut line = self.correction(OUTCOME_UNKNOWN);
+                let mut details = parsed(&line.details);
+                details["applied"] = Value::Null;
+                line.details = details.to_string();
+                correct(state, line).await;
+            }
+        }
+        made != Some(false)
+    }
+
+    /// `None`: it cannot be told.
+    async fn was_made(&self, state: &AppState) -> Option<bool> {
+        use super::mcp_attribute_diff::rule_data;
+        let access = &state.access_client;
+        match &self.made {
+            Made::Certain => Some(false),
+            Made::Deleted(uuid) => match access.get_access_rule(uuid).await {
+                Ok(_) => Some(false),
+                Err(e) if is_not_found(&e) => Some(true),
+                Err(_) => None,
+            },
+            Made::Edited { uuid, held, data } => {
+                let now = access.get_access_rule(uuid).await.ok()?;
+                if now.updated_at == *held {
+                    Some(false)
+                } else {
+                    (rule_data(&now) == **data).then_some(true)
+                }
+            }
+            Made::Created(data) => {
+                let rules = access.list_access_rules().await.ok()?;
+                Some(rules.iter().any(|r| rule_data(r) == **data))
+            }
+        }
+    }
+}
+
+/// The refusal says a rule is already on these two groups.
+#[must_use]
+pub fn is_pair_taken(said: &str) -> bool {
+    let said = said.to_lowercase();
+    ["unique", "duplicate", "already exists"]
+        .iter()
+        .any(|word| said.contains(word))
+}
+
+fn is_not_found(e: &AppError) -> bool {
+    matches!(e, AppError::Ipc(said) if said.to_lowercase().contains("not found"))
+}
+
+/// Announce the deletion of every MCP rule of the user group or asset group
+/// `group` (its uuid), which goes with it. `Err`: nothing may be deleted.
+pub async fn announce_group_deletion(
+    state: &AppState,
+    group: &str,
+    actor: &str,
+) -> Result<Vec<RuleChange>, &'static str> {
+    // Every spelling of the uuid names the same group; one that is no uuid
+    // names none, and vauban-access refuses it.
+    let Ok(group) = uuid::Uuid::parse_str(group).map(|g| g.to_string()) else {
+        return Ok(Vec::new());
+    };
+    let rules = state.access_client.list_access_rules().await.map_err(|e| {
+        tracing::error!(error = %e, group, "group not deleted: its rules could not be read");
+        RULES_UNREADABLE
+    })?;
+    let mut announced: Vec<RuleChange> = Vec::new();
+    for rule in rules.iter().filter(|r| {
+        (r.asset_group_uuid == group || r.user_group_uuid == group)
+            && r.allowed_protocols.iter().any(|p| p == "mcp")
+    }) {
+        let change = RuleChange::deletion(rule, actor);
+        if let Err(said) = change.announce(state).await {
+            for earlier in &announced {
+                earlier.not_written(state).await;
+            }
+            return Err(said);
+        }
+        announced.push(change);
+    }
+    Ok(announced)
 }
 
 #[cfg(test)]
@@ -137,5 +293,6 @@ mod tests {
         assert_eq!(back["reason"], "not_written");
         assert_eq!(back["name"], "ops");
         assert_eq!(NOT_APPLIED_AUDIT, "audit_not_confirmed");
+        assert_eq!(OUTCOME_UNKNOWN, "outcome_unknown");
     }
 }

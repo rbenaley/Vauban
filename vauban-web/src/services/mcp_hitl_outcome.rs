@@ -72,10 +72,7 @@ pub async fn follow(state: &AppState, sent: Option<SentDecision>, outcome: &Hitl
             &sent.actor_user_id,
             Some(&outcome.reason),
         );
-        if let Err(e) = crate::services::mcp_control::audit_hitl_decision(state, &correction).await
-        {
-            tracing::error!(session_id = %entry.session_id, error = %e, "MCP HITL decision correction not confirmed by the audit");
-        }
+        crate::services::mcp_control::correct_hitl_decision(state, &correction).await;
     }
     let done = match outcome.outcome.as_str() {
         said::APPROVED => "approve",

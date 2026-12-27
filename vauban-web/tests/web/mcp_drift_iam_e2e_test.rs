@@ -924,6 +924,52 @@ async fn a_drift_sanction_that_does_not_land_is_corrected() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// The audit confirms the sanction of a key too late: the key is kept, the
+/// line is corrected, and the visit is cut all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_drift_sanction_confirmed_too_late_is_corrected() {
+    use shared::messages::AuditEventType;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "revoke_opener_key").await;
+    let (key, _) =
+        create_real_api_key(&mut conn, fx.subject.user.id, &[ApiKeyScope::Write], None).await;
+    let mut state = app.app_state.clone();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let log = crate::common::fake_audit_deciding(&mut state, move |t, _| {
+        if *t == AuditEventType::ApiKeyRevoked
+            && first.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5500));
+        }
+        true
+    });
+    let meta = serde_json::json!({ "api_key_id": key.to_string() });
+    let (_, visit) = drift_visit(&mut conn, &fx, "active", meta).await;
+    apply_on(&state, &fx, visit).await.unwrap();
+    let mut lines = Vec::new();
+    for _ in 0..500 {
+        lines = lines_of(&log, AuditEventType::ApiKeyRevoked);
+        if lines.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let correction = lines.get(1).expect("a correcting line");
+    assert_eq!(correction["action"], "mandate_drift_key_revoke_not_applied");
+    assert_eq!(correction["reason"], "audit_not_confirmed");
+    let active: bool = api_keys::table
+        .filter(api_keys::uuid.eq(key))
+        .select(api_keys::is_active)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(active);
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The opener key cannot be deactivated, the account cannot be deleted
 /// (database errors, at every try): each announced sanction is corrected with
 /// the reason `database_error`, and the visit is cut.

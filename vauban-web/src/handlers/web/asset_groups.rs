@@ -3,6 +3,7 @@
 /// Asset group table operations delegate to AccessIpcClient when available,
 /// with fallback to direct SQL when IPC is not configured.
 use super::*;
+use crate::services::mcp_rule_audit::{RuleChange, announce_group_deletion};
 
 /// Parse an RFC3339 timestamp and render it in the browser timezone
 /// using the canonical minute-precision format (`"2026-05-08 22:14 CEST"`,
@@ -559,6 +560,13 @@ impl AddAssetToGroupForm {
     }
 }
 
+/// Correct the lines of the MCP servers announced and not added.
+async fn not_joined(state: &AppState, joining: &[(i32, RuleChange)]) {
+    for (_, change) in joining {
+        change.not_written(state).await;
+    }
+}
+
 /// Handle adding assets to a group (supports multiple selection).
 pub async fn asset_group_add_asset(
     State(state): State<AppState>,
@@ -664,10 +672,10 @@ pub async fn asset_group_add_asset(
 
     let allow_multiple = state.config.assets.allow_multiple_groups_per_asset;
 
-    let chosen: Vec<(i32, crate::models::asset::AssetType)> = match a::assets
+    let chosen: Vec<(i32, ::uuid::Uuid, crate::models::asset::AssetType)> = match a::assets
         .filter(a::uuid.eq_any(&asset_uuids))
         .filter(a::is_deleted.eq(false))
-        .select((a::id, a::asset_type))
+        .select((a::id, a::uuid, a::asset_type))
         .load(&mut conn)
         .await
     {
@@ -680,12 +688,29 @@ pub async fn asset_group_add_asset(
         }
     };
 
+    let mut joining: Vec<(i32, RuleChange)> = Vec::new();
     // An MCP server brings its approved tools into the group: the rules are
     // cleaned of forgotten names first, with no connection held meanwhile.
     if chosen
         .iter()
-        .any(|(_, kind)| *kind == crate::models::asset::AssetType::Mcp)
+        .any(|(_, _, kind)| *kind == crate::models::asset::AssetType::Mcp)
     {
+        let mut held = aag::asset_asset_groups
+            .filter(aag::asset_id.eq_any(chosen.iter().map(|(id, _, _)| *id)))
+            .select(aag::asset_id)
+            .into_boxed();
+        if allow_multiple {
+            held = held.filter(aag::asset_group_id.eq(group_id));
+        }
+        let held: Vec<i32> = match held.load(&mut conn).await {
+            Ok(held) => held,
+            Err(_) => {
+                return flash_redirect(
+                    flash.error("Database error. Please try again."),
+                    &format!("/assets/manage/groups/{}/add-asset", uuid_str),
+                );
+            }
+        };
         drop(conn);
         if let Err(e) = crate::services::mcp_rule_prune::prune_before_join(&state, group_id).await {
             tracing::error!(asset_group_id = group_id, error = %e, "MCP server not added: the group's rules could not be cleaned");
@@ -694,9 +719,26 @@ pub async fn asset_group_add_asset(
                 &format!("/assets/manage/groups/{}/add-asset", uuid_str),
             );
         }
+        // The rules of the group give its tools: in the audit log first.
+        for (aid, asset, kind) in &chosen {
+            if *kind != crate::models::asset::AssetType::Mcp || held.contains(aid) {
+                continue;
+            }
+            let asset = asset.to_string();
+            let change = RuleChange::server_group(true, &uuid_str, &asset, &auth_user.uuid);
+            if let Err(said) = change.announce(&state).await {
+                not_joined(&state, &joining).await;
+                return flash_redirect(
+                    flash.error(said),
+                    &format!("/assets/manage/groups/{}/add-asset", uuid_str),
+                );
+            }
+            joining.push((*aid, change));
+        }
         conn = match state.db_pool.get().await {
             Ok(conn) => conn,
             Err(_) => {
+                not_joined(&state, &joining).await;
                 return flash_redirect(
                     flash.error("Database connection error. Please try again."),
                     &format!("/assets/manage/groups/{}/add-asset", uuid_str),
@@ -708,7 +750,7 @@ pub async fn asset_group_add_asset(
     let now = chrono::Utc::now();
     let mut added: usize = 0;
 
-    for (aid, _) in chosen {
+    for (aid, _, _) in chosen {
         if !allow_multiple {
             let has_any = match aag::asset_asset_groups
                 .filter(aag::asset_id.eq(aid))
@@ -719,6 +761,8 @@ pub async fn asset_group_add_asset(
             {
                 Ok(o) => o.is_some(),
                 Err(_) => {
+                    drop(conn);
+                    not_joined(&state, &joining).await;
                     return flash_redirect(
                         flash.error("Database error. Please try again."),
                         &format!("/assets/manage/groups/{}/add-asset", uuid_str),
@@ -739,6 +783,8 @@ pub async fn asset_group_add_asset(
             {
                 Ok(o) => o.is_some(),
                 Err(_) => {
+                    drop(conn);
+                    not_joined(&state, &joining).await;
                     return flash_redirect(
                         flash.error("Database error. Please try again."),
                         &format!("/assets/manage/groups/{}/add-asset", uuid_str),
@@ -764,9 +810,12 @@ pub async fn asset_group_add_asset(
                     .execute(&mut conn)
                     .await;
                 added += 1;
+                joining.retain(|(id, _)| *id != aid);
             }
             Ok(_) => {}
             Err(_) => {
+                drop(conn);
+                not_joined(&state, &joining).await;
                 return flash_redirect(
                     flash.error("Failed to add assets to group. Please try again."),
                     &format!("/assets/manage/groups/{}/add-asset", uuid_str),
@@ -777,6 +826,7 @@ pub async fn asset_group_add_asset(
 
     // Given back before the visits are looked at again.
     drop(conn);
+    not_joined(&state, &joining).await;
 
     if added > 0 {
         crate::services::emit_audit(
@@ -936,14 +986,14 @@ pub async fn asset_group_remove_asset(
         }
     };
 
-    let asset_pk: i32 = match a::assets
+    let (asset_pk, kind): (i32, crate::models::asset::AssetType) = match a::assets
         .filter(a::uuid.eq(asset_uuid))
         .filter(a::is_deleted.eq(false))
-        .select(a::id)
+        .select((a::id, a::asset_type))
         .first(&mut conn)
         .await
     {
-        Ok(id) => id,
+        Ok(found) => found,
         Err(diesel::result::Error::NotFound) => {
             return htmx_or_flash_redirect(
                 &headers,
@@ -960,6 +1010,35 @@ pub async fn asset_group_remove_asset(
         }
     };
 
+    // An MCP server that leaves a group may lose its strictest rule: in the
+    // audit log first, with no connection held meanwhile.
+    let mut announced = None;
+    if kind == crate::models::asset::AssetType::Mcp {
+        drop(conn);
+        let asset = asset_uuid.to_string();
+        let change =
+            RuleChange::server_group(false, &group_uuid.to_string(), &asset, &auth_user.uuid);
+        if let Err(said) = change.announce(&state).await {
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error(said),
+                &format!("/assets/manage/groups/{}", group_uuid),
+            );
+        }
+        conn = match state.db_pool.get().await {
+            Ok(conn) => conn,
+            Err(_) => {
+                change.not_written(&state).await;
+                return htmx_or_flash_redirect(
+                    &headers,
+                    flash.error("Database connection error. Please try again."),
+                    &format!("/assets/manage/groups/{}", group_uuid),
+                );
+            }
+        };
+        announced = Some(change);
+    }
+
     let deleted = diesel::delete(
         aag::asset_asset_groups
             .filter(aag::asset_id.eq(asset_pk))
@@ -968,6 +1047,9 @@ pub async fn asset_group_remove_asset(
     .execute(&mut conn)
     .await;
 
+    if let (Some(change), Ok(0) | Err(_)) = (&announced, &deleted) {
+        change.not_written(&state).await;
+    }
     match deleted {
         Ok(0) => htmx_or_flash_redirect(
             &headers,
@@ -980,17 +1062,19 @@ pub async fn asset_group_remove_asset(
                 .execute(&mut conn)
                 .await;
             drop(conn);
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AssetGroupMemberRemoved,
-                    format!(
-                        r#"{{"asset_group":"{}","asset":"{}"}}"#,
-                        group_uuid, form.asset_uuid
-                    ),
-                )
-                .user(auth_user.uuid.clone()),
-            );
+            if announced.is_none() {
+                crate::services::emit_audit(
+                    &state,
+                    crate::ipc::AuditEvent::new(
+                        shared::messages::AuditEventType::AssetGroupMemberRemoved,
+                        format!(
+                            r#"{{"asset_group":"{}","asset":"{}"}}"#,
+                            group_uuid, form.asset_uuid
+                        ),
+                    )
+                    .user(auth_user.uuid.clone()),
+                );
+            }
             crate::services::mcp_recheck::notify_policy_changed(
                 &state,
                 crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
@@ -1534,11 +1618,25 @@ pub async fn delete_asset_group_web(
                 );
             }
         };
+        // Its MCP rules go with it: in the audit log first.
+        let rules = match announce_group_deletion(&state, &uuid_str, &auth_user.uuid).await {
+            Ok(rules) => rules,
+            Err(said) => {
+                return htmx_or_flash_redirect(
+                    &headers,
+                    flash.error(said),
+                    &format!("/assets/manage/groups/{}", uuid_str),
+                );
+            }
+        };
         {
             let mut conn = match state.db_pool.get().await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!("Database connection error: {}", e);
+                    for rule in &rules {
+                        rule.not_written(&state).await;
+                    }
                     return htmx_or_flash_redirect(
                         &headers,
                         flash.error("Database connection error"),
@@ -1548,10 +1646,13 @@ pub async fn delete_asset_group_web(
             };
             let _ = empty_group_without_mcp(&mut conn, group_info.id).await;
         }
-        client
-            .delete_asset_group(&uuid_str)
-            .await
-            .map(|_| group_info.name)
+        let deleted = client.delete_asset_group(&uuid_str).await;
+        if let Err(e) = &deleted {
+            for rule in &rules {
+                rule.failed(&state, e).await;
+            }
+        }
+        deleted.map(|_| group_info.name)
     };
 
     // Also after an error: an answer that came too late may follow a delete
