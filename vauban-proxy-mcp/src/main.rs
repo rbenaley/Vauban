@@ -6773,6 +6773,7 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "delete_vm".into(),
             ToolConstraint {
+                card_fingerprint: None,
                 compiled: Default::default(),
                 description: None,
                 extras: None,
@@ -7108,6 +7109,7 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "danger".into(),
             ToolConstraint {
+                card_fingerprint: None,
                 compiled: Default::default(),
                 description: None,
                 extras: None,
@@ -7674,6 +7676,7 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "read_demo_file".into(),
             ToolConstraint {
+                card_fingerprint: None,
                 compiled: Default::default(),
                 description: None,
                 extras: None,
@@ -7951,6 +7954,7 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "read_demo_file".into(),
             ToolConstraint {
+                card_fingerprint: None,
                 compiled: Default::default(),
                 description: None,
                 extras: None,
@@ -7994,6 +7998,7 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "echo".into(),
             ToolConstraint {
+                card_fingerprint: None,
                 compiled: Default::default(),
                 description: None,
                 extras: None,
@@ -8106,6 +8111,7 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "read_demo_file".into(),
             ToolConstraint {
+                card_fingerprint: None,
                 compiled: Default::default(),
                 description: None,
                 extras: None,
@@ -8161,6 +8167,7 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "read_demo_file".into(),
             ToolConstraint {
+                card_fingerprint: None,
                 compiled: Default::default(),
                 description: None,
                 extras: None,
@@ -8234,6 +8241,7 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "read_demo_file".into(),
             ToolConstraint {
+                card_fingerprint: None,
                 compiled: Default::default(),
                 description: None,
                 extras: None,
@@ -8472,6 +8480,7 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "hitl_demo".into(),
             ToolConstraint {
+                card_fingerprint: None,
                 compiled: Default::default(),
                 description: None,
                 extras: None,
@@ -9805,6 +9814,7 @@ mod gwt_tests {
         sess.tool_constraints.insert(
             "delete_vm".into(),
             ToolConstraint {
+                card_fingerprint: None,
                 compiled: Default::default(),
                 description: None,
                 extras: None,

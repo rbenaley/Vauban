@@ -420,6 +420,7 @@ mod tests {
 
     fn plan_constraint() -> ToolConstraint {
         ToolConstraint {
+            card_fingerprint: None,
             compiled: Default::default(),
             description: None,
             extras: None,
@@ -434,6 +435,7 @@ mod tests {
 
     fn hitl_constraint() -> ToolConstraint {
         ToolConstraint {
+            card_fingerprint: None,
             compiled: Default::default(),
             description: None,
             extras: None,

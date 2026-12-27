@@ -114,32 +114,141 @@ pub async fn apply_mandate_drift(
     .await
     .unwrap_or((Vec::new(), McpDriftIam::SuspendGroup));
 
+    let claim = SanctionClaim {
+        run: *THIS_RUN,
+        tool: tool.to_string(),
+        reason: reason.to_string(),
+        mandate_id: mandate_id.to_string(),
+        groups: group_ids,
+        iam: iam.as_str().to_string(),
+    };
     // One notify sanctions a visit, once, even one that ended meanwhile.
     let claimed = until_done("claim of a drift", &RETRY_WAITS, || {
-        claim_sanction(state, session.id, received)
+        claim_sanction(state, session.id, received, &claim)
     })
     .await?;
     if !claimed {
         return Ok(());
     }
+    sanction_claimed(state, &session, &user_uuid, &claim).await;
+    Ok(())
+}
+
+/// A drift claimed and not yet dealt with, kept on its visit: when vauban-web
+/// stops in the middle, its next start goes on with the same sanction.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SanctionClaim {
+    /// The run of vauban-web that took it.
+    run: Uuid,
+    tool: String,
+    reason: String,
+    mandate_id: String,
+    groups: Vec<i32>,
+    iam: String,
+}
+
+/// Names this run of vauban-web in its claims.
+static THIS_RUN: std::sync::LazyLock<Uuid> = std::sync::LazyLock::new(Uuid::new_v4);
+
+/// Go on with the sanctions an earlier run of vauban-web claimed and did not
+/// finish. Each step says what it finds: a group already removed stays so.
+/// Returns how many were taken up.
+pub async fn finish_left_over_sanctions(state: &AppState) -> usize {
+    let left = until_done("drifts left over", &RETRY_WAITS, || left_over(state)).await;
+    let mut taken = 0;
+    for (session_uuid, claim) in left.unwrap_or_default() {
+        let visit = until_done("visit of a drift left over", &RETRY_WAITS, || {
+            visit_and_owner(state, session_uuid)
+        })
+        .await;
+        if let Ok(Some((session, user_uuid))) = visit {
+            tracing::warn!(session_id = %session_uuid, "mandate drift: a sanction left unfinished is taken up");
+            sanction_claimed(state, &session, &user_uuid, &claim).await;
+            taken += 1;
+        }
+    }
+    taken
+}
+
+/// The visits whose sanction another run claimed and did not finish. One
+/// whose drift was overturned since is left alone.
+async fn left_over(state: &AppState) -> Result<Vec<(Uuid, SanctionClaim)>, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        uuid: Uuid,
+        #[diesel(sql_type = diesel::sql_types::Jsonb)]
+        claim: serde_json::Value,
+    }
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let rows = diesel::sql_query(
+        "SELECT uuid, metadata->$1::text AS claim FROM proxy_sessions \
+         WHERE session_type = 'mcp' AND jsonb_typeof(metadata->$1::text) = 'object' \
+           AND NOT EXISTS (SELECT 1 FROM access_contestations c \
+                           WHERE c.decision_id = proxy_sessions.decision_id AND c.status = $2) \
+         ORDER BY id",
+    )
+    .bind::<diesel::sql_types::Text, _>(META_DRIFT_SANCTIONED)
+    .bind::<diesel::sql_types::Text, _>(crate::models::access_contestation::STATUS_OVERTURNED)
+    .load::<Row>(&mut conn)
+    .await
+    .map_err(|e| format!("drifts left over: {e}"))?;
+    let read = |row: Row| match serde_json::from_value::<SanctionClaim>(row.claim) {
+        Ok(claim) => (claim.run != *THIS_RUN).then_some((row.uuid, claim)),
+        Err(e) => {
+            tracing::error!(session_id = %row.uuid, error = %e, "mandate drift: a claim cannot be read");
+            None
+        }
+    };
+    Ok(rows.into_iter().filter_map(read).collect())
+}
+
+/// The sanction of a claimed drift is done.
+async fn close_claim(state: &AppState, session_pk: i32) -> Result<(), String> {
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    diesel::sql_query(
+        "UPDATE proxy_sessions SET metadata = metadata || jsonb_build_object($1::text, true) \
+         WHERE id = $2",
+    )
+    .bind::<diesel::sql_types::Text, _>(META_DRIFT_SANCTIONED)
+    .bind::<diesel::sql_types::Integer, _>(session_pk)
+    .execute(&mut conn)
+    .await
+    .map(|_| ())
+    .map_err(|e| format!("drift claim: {e}"))
+}
+
+/// Cut the visit, sanction its user and tell the supervisors.
+async fn sanction_claimed(
+    state: &AppState,
+    session: &ProxySession,
+    user_uuid: &Uuid,
+    claim: &SanctionClaim,
+) {
+    let iam = McpDriftIam::parse_or_default(&claim.iam);
+    let (session_id, requester_user_id) = (session.uuid.to_string(), user_uuid.to_string());
     // Read before the sanction: a deleted account is renamed.
-    let requester = crate::services::mcp_mail::requester_name(state, requester_user_id).await;
+    let requester = crate::services::mcp_mail::requester_name(state, &requester_user_id).await;
 
     crate::services::mcp_recheck::cut_then_decide(
         state,
         Box::pin(cut_and_sanction(
-            state, &session, &user_uuid, &group_ids, iam,
+            state,
+            session,
+            user_uuid,
+            &claim.groups,
+            iam,
         )),
     )
     .await;
 
     if let Err(e) = crate::services::mcp_mail::queue_mandate_drift(
         state,
-        session_id,
-        tool,
-        reason,
-        mandate_id,
-        requester_user_id,
+        &session_id,
+        &claim.tool,
+        &claim.reason,
+        &claim.mandate_id,
+        &requester_user_id,
         requester.as_deref(),
         iam,
     )
@@ -151,8 +260,13 @@ pub async fn apply_mandate_drift(
             "Failed to queue mcp.mandate_drift emails"
         );
     }
-
-    Ok(())
+    let closed = until_done("end of a drift", &RETRY_WAITS, || {
+        close_claim(state, session.id)
+    })
+    .await;
+    if let Err(e) = closed {
+        tracing::error!(session_id, error = %e, "mandate drift: said again at the next start");
+    }
 }
 
 /// End the visit, then apply the sanction. The visit does not wait for the
@@ -263,7 +377,8 @@ const ENDED_BY_THE_PROXY: &[&str] = &[
     "upstream_protocol_version",
 ];
 
-/// Key of `proxy_sessions.metadata` on a visit a drift was sanctioned for.
+/// Key of `proxy_sessions.metadata` on a visit a drift was sanctioned for:
+/// a [`SanctionClaim`] while the sanction runs, then `true`.
 pub const META_DRIFT_SANCTIONED: &str = "mandate_drift_sanctioned";
 
 /// Take the right to sanction the drift of a visit, once: the update is the
@@ -276,12 +391,14 @@ async fn claim_sanction(
     state: &AppState,
     session_pk: i32,
     received: chrono::DateTime<chrono::Utc>,
+    claim: &SanctionClaim,
 ) -> Result<bool, String> {
+    let claim = serde_json::to_value(claim).map_err(|e| e.to_string())?;
     let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
     // The key is a constant of this module, bound like any value.
     let claimed = diesel::sql_query(
         "UPDATE proxy_sessions \
-         SET metadata = metadata || jsonb_build_object($1::text, true) \
+         SET metadata = metadata || jsonb_build_object($1::text, $7::jsonb) \
          WHERE id = $2 \
            AND metadata->$1::text IS NULL \
            AND termination_reason IS DISTINCT FROM 'mandate_drift' \
@@ -298,6 +415,7 @@ async fn claim_sanction(
     .bind::<diesel::sql_types::Timestamptz, _>(received)
     .bind::<diesel::sql_types::Timestamptz, _>(received - DRIFT_AFTER_LEAVING)
     .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(ENDED_BY_THE_PROXY)
+    .bind::<diesel::sql_types::Jsonb, _>(claim)
     .execute(&mut conn)
     .await
     .map_err(|e| format!("drift claim: {e}"))?;

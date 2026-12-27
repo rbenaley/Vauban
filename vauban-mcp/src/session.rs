@@ -31,6 +31,11 @@ pub fn accept_pin(origin: &str, advertised: &str, path: &Path) -> Result<String,
     if tofu::origin_key(&format!("https://{origin}")).as_deref() != Ok(origin) {
         return Err(format!("{origin} is not a host:port origin; refusing"));
     }
+    if !crate::pin::is_one_pin(advertised) {
+        return Err(format!(
+            "the MCP tunnel pin of {origin} is malformed; refusing"
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -486,6 +491,30 @@ mod tests {
         assert_eq!(mode, 0o600);
         assert!(accept_pin("b.example:8443", "SHA256:aaaa", &path).is_ok());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// Attack: a hostile bastion advertises a pin with a second line, which
+    /// would write the pin of another bastion in the file.
+    #[test]
+    fn attack_a_pin_with_a_second_line_is_refused_and_the_store_is_unchanged() {
+        let path = scratch("two-lines");
+        accept_pin("b.example:443", "SHA256:aaaa", &path).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let long = format!("SHA256:{}", "a".repeat(65));
+        for pin in [
+            "SHA256:cccc\nb.example:443 SHA256:evil",
+            "SHA256:cccc\rb.example:443 SHA256:evil",
+            "SHA256:cc cc",
+            "SHA256:",
+            "cccc",
+            "",
+            long.as_str(),
+        ] {
+            let refused = accept_pin("z.example:443", pin, &path).unwrap_err();
+            assert!(refused.contains("malformed"), "{refused}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{pin:?}");
+        }
+        assert!(accept_pin("z.example:443", "SHA256:cccc", &path).is_ok());
     }
 
     #[test]

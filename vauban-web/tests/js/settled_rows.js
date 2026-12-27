@@ -9,7 +9,7 @@ const assert = require('assert');
 const source = fs.readFileSync(
     path.join(__dirname, '..', '..', 'static', 'js', 'settled-rows.js'), 'utf8');
 
-function world() {
+function world(...loaded) {
     const on = {};
     const w = { now: 5000, rows: [], toasts: [] };
     const list = { matches: (s) => s === '[data-settles]' };
@@ -26,8 +26,9 @@ function world() {
             body: { dispatchEvent: (e) => w.toasts.push(e.type) }
         }
     };
-    vm.runInNewContext(source, box);
     w.draw = (...actions) => { w.rows = actions.map((a, i) => form(a, i * 100)); };
+    w.draw(...loaded);
+    vm.runInNewContext(source, box);
     w.begin = (target) => on['htmx:beforeSwap']({ detail: { target: target || list } });
     w.settle = () => on['htmx:afterSettle']({});
     w.redraw = (...actions) => { w.begin(); w.draw(...actions); w.settle(); };
@@ -83,6 +84,12 @@ const scenarios = {
         // A redraw given up does not lock the page.
         w.now += 1000;
         assert.strictEqual(w.click(0), '/b');
+    },
+    attack_a_click_on_a_page_that_just_opened_approves_nothing() {
+        const w = world('/a', '/b');
+        assert.strictEqual(w.click(0), null);
+        w.now += 1000;
+        assert.strictEqual(w.click(0), '/a');
     },
     other_forms_and_redraws_are_left_alone() {
         const w = world();

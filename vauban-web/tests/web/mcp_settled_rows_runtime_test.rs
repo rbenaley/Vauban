@@ -9,11 +9,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// Every scenario the script must have run.
-const SCENARIOS: [&str; 5] = [
+const SCENARIOS: [&str; 6] = [
     "attack_a_click_on_a_row_that_just_moved_approves_nothing",
     "attack_a_later_redraw_does_not_shorten_the_wait",
     "attack_a_flood_of_new_rows_stops_no_decision",
     "attack_a_click_during_the_redraw_approves_nothing",
+    "attack_a_click_on_a_page_that_just_opened_approves_nothing",
     "other_forms_and_redraws_are_left_alone",
 ];
 

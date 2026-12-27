@@ -320,6 +320,67 @@ async fn apply_terminate_keeps_group_cuts_session_and_mails() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: vauban-web stops between the claim of a drift and its sanction.
+/// The notice does not come again: the next start goes on, once, and not
+/// with a drift that is done, that this run is dealing with, or that was
+/// overturned since.
+#[tokio::test]
+#[serial]
+async fn attack_a_sanction_vauban_web_left_halfway_is_finished_at_its_next_start() {
+    use vauban_web::services::mcp_drift::{META_DRIFT_SANCTIONED, finish_left_over_sanctions};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let state = enabled_mailer_state(app);
+    let claim = |fx: &DriftFixture, run: Uuid| {
+        serde_json::json!({ META_DRIFT_SANCTIONED: {
+            "run": run, "tool": "purge_tasks", "reason": "binding",
+            "mandate_id": "M-left", "groups": [fx.ug_id], "iam": "suspend_group",
+        }})
+    };
+    // Done: the claim is closed.
+    let done = seed_rule(&mut conn, app, "suspend_group").await;
+    let sid = apply_on_active(app, &mut conn, &done, serde_json::json!({})).await;
+    let kept = |sid: Uuid| {
+        proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(sid))
+            .select(proxy_sessions::metadata)
+    };
+    let metadata: serde_json::Value = kept(sid).first(&mut conn).await.unwrap();
+    assert_eq!(metadata[META_DRIFT_SANCTIONED], true);
+    assert_eq!(finish_left_over_sanctions(&state).await, 0);
+
+    // Left halfway: the visit is still open, or was just cut.
+    for status in ["active", "terminated"] {
+        let fx = seed_rule(&mut conn, app, "suspend_group").await;
+        let (id, sid) = create_test_session_with_uuid(
+            &mut conn,
+            fx.subject.user.id,
+            fx.asset_id,
+            "mcp",
+            status,
+        )
+        .await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+            .set(proxy_sessions::metadata.eq(claim(&fx, Uuid::new_v4())))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(finish_left_over_sanctions(&state).await, 1, "{status}");
+        assert!(!member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+        if status == "active" {
+            let (now, reason) = session_reason(&mut conn, sid).await;
+            assert_eq!(
+                (now.as_str(), reason.as_deref()),
+                ("terminated", Some("mandate_drift"))
+            );
+        }
+        let metadata: serde_json::Value = kept(sid).first(&mut conn).await.unwrap();
+        assert_eq!(metadata[META_DRIFT_SANCTIONED], true);
+        assert_eq!(finish_left_over_sanctions(&state).await, 0, "once");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
 #[tokio::test]
 #[serial]
 async fn apply_suspend_group_removes_membership() {

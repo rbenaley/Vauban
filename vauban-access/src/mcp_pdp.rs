@@ -215,6 +215,63 @@ fn write_turn(session_id: &str) -> &'static tokio::sync::Mutex<()> {
     &locks[(h % TURNS as u64) as usize]
 }
 
+/// What the table keeps of a mission: neither the secrets of its contract
+/// nor the answers of its steps. The server wrote the answers: they may hold
+/// a secret, or a character PostgreSQL refuses, and a step that ran would
+/// then be said interrupted. That a step answered is kept: read back, it is
+/// not run again, and its repeat is told so.
+fn stored_copy(m: &MandateState) -> MandateState {
+    // Every field is named: a new one is a decision taken here.
+    let MandateState {
+        mandate_id,
+        sealed_digest,
+        approval,
+        contract_json,
+        steps,
+        results,
+        inflight,
+        expires_at,
+        interrupted,
+        answered,
+        inflight_run,
+    } = m;
+    MandateState {
+        mandate_id: mandate_id.clone(),
+        sealed_digest: sealed_digest.clone(),
+        approval: *approval,
+        // The step digests are computed at seal time; the stored contract is
+        // for display only.
+        contract_json: redacted_contract(contract_json),
+        steps: steps.clone(),
+        results: results
+            .iter()
+            .map(|(step, body)| (step.clone(), answer_not_kept(body)))
+            .collect(),
+        inflight: inflight.clone(),
+        expires_at: *expires_at,
+        interrupted: interrupted.clone(),
+        answered: answered.clone(),
+        inflight_run: inflight_run.clone(),
+    }
+}
+
+/// What the repeat of a step gets once access restarted.
+fn answer_not_kept(body: &serde_json::Value) -> serde_json::Value {
+    let failed = body.get("error").is_some_and(|e| !e.is_null())
+        || body.pointer("/result/isError") == Some(&serde_json::Value::Bool(true));
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "result": {
+            "content": [{ "type": "text", "text": ANSWER_NOT_KEPT }],
+            "isError": failed,
+        },
+    })
+}
+
+const ANSWER_NOT_KEPT: &str =
+    "Vauban: this step already ran. Its answer is no longer available, so it is not repeated.";
+
 /// Persist the mission as it is in memory now. Two requests of one visit
 /// persist at once: each write carries a version taken with its snapshot,
 /// in turn, and the table keeps only a higher version, so an older state
@@ -224,7 +281,7 @@ async fn sync_db(pool: &DbPool, session_id: &str) -> Result<(), String> {
     let _turn = write_turn(session_id).lock().await;
     let (snapshot, version) = {
         let store = lock_store();
-        (store.get(session_id).cloned(), next_version())
+        (store.get(session_id).map(stored_copy), next_version())
     };
     let mut conn = pool.get().await.map_err(|e| format!("db pool: {e}"))?;
     persist(&mut conn, session_id, snapshot, version).await
@@ -240,10 +297,7 @@ async fn persist(
 ) -> Result<(), String> {
     use diesel::sql_types::{BigInt, Jsonb, Text, Timestamptz};
     match snapshot {
-        Some(mut m) => {
-            // The step digests are computed at seal time; the stored contract
-            // is for display only, so secrets in its arguments are masked.
-            m.contract_json = redacted_contract(&m.contract_json);
+        Some(m) => {
             let state = serde_json::to_value(&m).map_err(|e| format!("mandate serde: {e}"))?;
             diesel::sql_query(
                 "INSERT INTO mcp_mandates \
@@ -1703,6 +1757,88 @@ mod tests {
         assert!(state.steps.iter().any(|s| s.consumed));
         lock_store().remove(&session_id);
         delete_mandate_row(&pool, &session_id).await;
+    }
+
+    /// Attack: a server answers a sealed step with a secret and a character
+    /// PostgreSQL refuses. The step is done, nothing of the answer is in the
+    /// table, and after a restart the step is not run again: its repeat is
+    /// told that it ran.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attack_no_answer_of_a_step_rests_in_the_database_or_interrupts_it() {
+        let pool = test_pool().await;
+        for (outcome, body, failed) in [
+            ("committed", json!({"result": {"token": "s3cret\0"}}), false),
+            (
+                "failed",
+                json!({"result": {"isError": true, "x": "s3cret\0"}}),
+                true,
+            ),
+            ("failed", json!({"error": {"message": "s3cret\0"}}), true),
+        ] {
+            let session_id = sid();
+            let step = |tool: &str, run: &str| AccessRequest::CheckStepAuthorized {
+                session_id: session_id.clone(),
+                tool: tool.into(),
+                arguments_json: json!({"message": "access-pdp"}).to_string(),
+                now_unix: 7_001.0,
+                mandate_id: "m-body".into(),
+                run_id: run.into(),
+            };
+            handle(
+                Some(&pool),
+                AccessRequest::SealMcpMandate {
+                    session_id: session_id.clone(),
+                    mandate_id: "m-body".into(),
+                    asset_id: "asset-1".into(),
+                    contract_json: contract_json(),
+                    now_unix: 7_000.0,
+                },
+            )
+            .await;
+            let allowed = handle(Some(&pool), step("echo", "r")).await;
+            let AccessResponse::McpCheckStepAllowed { call_digest, .. } = allowed else {
+                panic!("{allowed:?}");
+            };
+            let settled = handle(
+                Some(&pool),
+                AccessRequest::SettleMcpMandateStep {
+                    session_id: session_id.clone(),
+                    call_digest,
+                    outcome: outcome.into(),
+                    result_json: body.to_string(),
+                    mandate_id: "m-body".into(),
+                    run_id: "r".into(),
+                },
+            )
+            .await;
+            assert!(!matches!(settled, AccessResponse::Error(_)), "{settled:?}");
+            assert!(lock_store()[&session_id].interrupted.is_none());
+
+            let mut conn = pool.get().await.unwrap();
+            let stored: serde_json::Value = mcp_mandates::table
+                .filter(mcp_mandates::session_id.eq(&session_id))
+                .select(mcp_mandates::state)
+                .first(&mut conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert!(!stored.to_string().contains("s3cret"), "{stored}");
+
+            // In memory, the repeat gets the answer; after a restart, a word.
+            let cached = |response| match response {
+                AccessResponse::McpCheckStepReplay { cached_json, .. } => {
+                    serde_json::from_str::<serde_json::Value>(&cached_json).unwrap()
+                }
+                other => panic!("not a replay: {other:?}"),
+            };
+            assert_eq!(cached(handle(Some(&pool), step("echo", "r2")).await), body);
+            lock_store().remove(&session_id);
+            let told = cached(handle(Some(&pool), step("echo", "r3")).await);
+            assert_eq!(told["result"]["content"][0]["text"], ANSWER_NOT_KEPT);
+            assert_eq!(told["result"]["isError"], failed);
+            lock_store().remove(&session_id);
+            delete_mandate_row(&pool, &session_id).await;
+        }
     }
 
     /// The stored contract is for display: its secrets are masked, while

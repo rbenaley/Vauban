@@ -1351,7 +1351,10 @@ async fn an_mcp_assets_secrets_are_sealed_for_the_asset() {
 }
 
 /// An asset's `connection_config` as stored now.
-async fn stored_config(conn: &mut diesel_async::AsyncPgConnection, asset_id: i32) -> Value {
+pub(crate) async fn stored_config(
+    conn: &mut diesel_async::AsyncPgConnection,
+    asset_id: i32,
+) -> Value {
     assets::table
         .filter(assets::id.eq(asset_id))
         .select(assets::connection_config)
@@ -2425,8 +2428,16 @@ fn discover_bench_audited(
         .iter()
         .map(|t| json!({"name": t, "description": "a tool", "inputSchema": {"type": "object"}}))
         .collect();
-    let listing = json!({"result": {"tools": listed}}).to_string();
-    let proxy = MockProxy::spawn_listing(&listing);
+    discover_bench_listing(app, &json!({"result": {"tools": listed}}), accept)
+}
+
+/// The same, on the whole answer of the proxy.
+pub(crate) fn discover_bench_listing(
+    app: &TestApp,
+    listing: &Value,
+    accept: bool,
+) -> (TestServer, crate::common::AuditLog) {
+    let proxy = MockProxy::spawn_listing(&listing.to_string());
     let mut state = proxy.state(app);
     state.supervisor = Some(supervisor_that_connects());
     state.access_client = access_with_diagnostic_token(app.config.database.url.expose_secret());

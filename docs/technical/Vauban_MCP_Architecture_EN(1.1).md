@@ -1285,7 +1285,9 @@ followed by `mcp_tool_quarantined_not_applied` with its
 `audit_not_confirmed`): the entry
 follows the rules of a discovery: a tool the server no longer lists
 (`live_fp` `absent`) becomes a tombstone; one over the size limits, or
-whose name the server gives to several tools (`duplicate`), is marked not
+whose name the server gives to several tools (`duplicate`), or whose
+definition holds a NUL character (PostgreSQL holds none: it is kept as
+U+FFFD, in the instructions too), is marked not
 approvable; any other
 goes back to `pending` with the reason and the previous version (extras
 included), its modes are cleared from the access rules, the owner's
@@ -1379,7 +1381,8 @@ The list redraws itself as requests come and go. An Approve or a Deny
 clicked less than one second after its own row appeared or moved is not
 sent, and the page says to check the request and click again
 (`settled-rows.js`): a request that closes never puts another one under the
-pointer. A row that did not move is not held back.
+pointer. A row that did not move is not held back. A page that just opened
+holds all its rows for the same second.
 
 ### 6.2 Mission Seal in One Sentence
 
@@ -1516,10 +1519,14 @@ an approval whose plan cannot be sealed is recorded as a denial with
 mission is installed.
 
 The PDP keeps sealed mandates in RAM with a write-through to
-PostgreSQL `mcp_mandates`, so an access restart reloads them. A database
+PostgreSQL `mcp_mandates`, so an access restart reloads them. The table
+holds neither the secrets of a contract nor the answer of any step, only that
+the step ran: after an access restart the repeat of a finished step is told
+so, without its answer. A database
 that does not answer is not read as "no mission", "no tool" or, for the
 MCP protocol, "no access": access answers an error, the call is refused (`pdp_unavailable`)
-and the visit goes on; the recheck cuts it only after three such rounds. A PDP
+and the visit goes on until the next recheck: one that cannot read what the
+visit is granted ends it (`access_check_failed`). A PDP
 Allow also consumes the proxy's local mandate, so a later Story and
 Contract is a new mission (new HITL), not a `-32033`. If the visit is
 suspended or terminated while the proxy waits for the PDP, the call is
@@ -1539,7 +1546,7 @@ read (the request is gone, or gave up waiting) is given back by name.
 
 | How the call ended | Step |
 |---|---|
-| The upstream answered | done; its body is kept for an idempotent replay |
+| The upstream answered | done; its body is kept in memory for an idempotent replay |
 | The upstream answered with a failure: `result.isError`, a JSON-RPC `error`, or HTTP 400 and above | not run again, its body is kept for the replay; it unlocks nothing: when another step waits for it, the mission is **interrupted** |
 | The call never left Vauban: refused before the relay, intent not recorded, no connection, connection held by another call (`upstream_busy`) | given back: the step may run again |
 | The request was dropped (agent gone, tunnel relay timeout) before it could reach the upstream, including while access was still answering CheckStep | given back |
@@ -1641,7 +1648,15 @@ it, while the database was away for example), and to one its own user left
 in the minute before. It is claimed once, so a repeated notice sanctions
 nobody twice. A cut the database refuses is tried again, and the sanction
 and the mail follow. The mail names the person by the name the account had
-before a sanction deleted it.
+before a sanction deleted it. The claim keeps the sanction it started: when
+`vauban-web` stops in the middle, its next start finishes it
+(`finish_left_over_sanctions`), except for a drift overturned since. Limit: a
+notice that finds `vauban-web` stopped is not sent again. The visit is cut and
+its drift is in the WORM log; the sanction is then an administrator's.
+
+The rules that decide the sanction are those that ask a plan for the tool of
+the drifting call; when none does, every rule in force that grants the asset.
+The harshest of them applies.
 
 Web checks the drift notice against the visit before it sanctions
 anyone (`services/mcp_drift.rs`): the session must be an MCP visit of
@@ -2790,6 +2805,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Secrets written the way SQL, YAML and scripts write them, and short or numbered names (`attack_secret_forms_of_sql_yaml_and_scripts_are_masked`) | `shared/src/json_redact.rs` |
 | An approved tool the server lists twice keeps what was approved for its next review (`an_approved_tool_listed_twice_keeps_what_was_approved`) | `vauban-web/src/services/mcp_discover.rs` |
 | Redaction of everything a recording writes: key spellings (`api-key`, `X-Api-Key`, `passwd`, `credentials`, `privateKey`, `SecretAccessKey`, plurals, camelCase), named pairs, prefixed tokens (`sk_live_`, `sk_test_`, `github_pat_`, `ghp_`, `xoxb-`, `AKIA`/`ASIA`…), a JWT anywhere in a text, `NAME=value`, URL passwords and parameters, PEM and PGP blocks, a JSON text giving a key twice, broken JSON texts, depth limits, lookalikes kept, linear work on hostile inputs (`redacts_the_added_forms`, `the_new_sensitive_keys_are_masked`, `a_key_given_twice_in_a_json_text_hides_every_value`, `an_unparsable_json_text_hides_any_quoted_sensitive_key`, `leaves_the_added_lookalikes_in_clear`, `hostile_inputs_cost_linear_work`, and the 41 other tests of the module) | `shared/src/json_redact.rs` |
+| What a server writes is kept without the NUL character PostgreSQL refuses (`a_nul_is_replaced_wherever_it_stands`); the pin of a card is the one frozen at approval (`the_frozen_pin_of_a_card_is_the_one_compared`) | `vauban-web/src/services/mcp_storable.rs`, `vauban-proxy-mcp/src/tool_constraints.rs` |
 | A cookie name that never ends is not read again from each of its starts, and is hidden all the same (`attack_a_cookie_name_that_never_ends_is_not_read_again`) | `shared/src/json_redact.rs` |
 | A changed recording is marked by one reader at a time, and a refused reader waits for nothing (`a_recording_is_marked_by_one_reader_at_a_time`) | `vauban-web/src/services/mcp_evidence.rs` |
 | Recording cap: 256 MiB per visit (`the_cap_is_256_mib`); past the cap nothing new is written, the end line and the seal say partial and count the refused events, the seal hashes what is on disk (`the_cap_stops_writing_and_the_seal_says_partial`); the result of an announced call is written past the cap (`an_owed_result_is_written_past_the_cap`); a visit under its cap is sealed whole (`a_recording_under_its_cap_is_whole`); the line-by-line check reports every bad cast (`streaming_check_reports_a_bad_cast`) and a file that cannot be read back seals partial (`finalize_seals_partial_when_the_files_cannot_be_read_back`); a capped recording is sealed partial in the WORM (`a_capped_recording_is_sealed_partial_in_the_worm`) and a result after the seal reaches the WORM (`a_result_after_the_seal_still_reaches_the_worm`) | `vauban-proxy-mcp/src/mcp_recording.rs`, `audit.rs` |
@@ -2921,6 +2937,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Mission Seal: order, off-contract, wrong arguments, precedence, replay, reload, rollback, digest, bounds in characters; fingerprint key order and `vauban` strip; calls in any order ending in any way: a step reaches the upstream once at most, never before every predecessor succeeded, nothing after an unknown result | `shared/tests/mcp_mandate_proptest.rs` |
 | Redaction never leaks: values under sensitive keys (every spelling) and the listed credential shapes never survive, in free text, assignments, URLs, named pairs, JSON texts (a key given twice, broken, escaped, nested) and any form; a clean text keeps every byte; redaction is idempotent; a hostile mebibyte per rule is masked fast (`credential_keys_never_survive`, `sensitive_assignments_never_survive`, `secrets_in_the_audited_forms_never_survive`, `a_key_given_twice_never_leaks_its_first_value`, `a_broken_text_in_any_form_never_keeps_a_secret`, `a_hostile_mebibyte_per_rule_redacts_fast`); no mask hides a command: what follows a masked word is always shown (`attack_a_command_never_hides_behind_a_mask`, `what_follows_a_masked_shell_word_is_always_shown`), the whole secret still goes (`a_mask_still_covers_the_whole_secret`), a written escape hides no secret from the rules (`attack_a_secret_after_a_written_escape_is_masked`), a mask over command characters is always announced (`a_mask_never_hides_a_command_unannounced`) | `shared/tests/json_redact_proptest.rs`, `shared/src/mcp_args_view.rs` |
 | Any unit made of a few pieces of text the rules look for, repeated, costs linear work (`prop_any_repeated_unit_costs_linear_work`) | `shared/src/json_redact.rs` |
+| No text or key kept from a server holds a NUL (`prop_nothing_kept_holds_a_nul`) | `vauban-web/src/services/mcp_storable.rs` |
 | The visit end parser: every RFC 3339 time chrono writes reads back to the same instant, and whatever it accepts chrono accepts as the same instant | `vauban-proxy-mcp/src/main.rs` (`strict_rfc3339_agrees_with_chrono`) |
 | Dispatcher (unknown methods never reach upstream), constraints fail closed, merge only tightens, JSON-RPC frames, JSONL lines | `vauban-proxy-mcp/src/mcp_pyramid_tests.rs` |
 | Attribute diff (NULL ≠ `[]`) | `vauban-web/src/services/mcp_attribute_diff.rs` |
@@ -3054,6 +3071,10 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | A visit that keeps its disk busy blocks neither another visit's requests nor its own termination (`attack_a_visit_waiting_on_its_disk_blocks_neither_another_nor_the_kill_switch`); a large recording is sealed away from the workers (`sealing_a_large_recording_leaves_the_worker_to_the_others`, `a_recording_is_read_again_off_the_workers_only`); lines kept for a visit that ends before its first one are counted as missing (`lines_kept_for_a_visit_that_ends_first_are_counted`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `vauban-proxy-mcp/src/mcp_recording.rs` |
 | The audit line of a changed recording waits neither for a silent database nor for the reader (`attack_a_silent_database_or_a_closed_page_does_not_hold_the_audit_line`) | `vauban-web/tests/web/mcp_recording_evidence_e2e_test.rs` |
 | In the approval queue, a click on a row that moved less than a second ago decides nothing, and new rows stop no decision (`attack_a_click_on_a_row_that_just_moved_approves_nothing`, run with Node.js; `the_approval_queue_is_watched_by_the_script`) | `vauban-web/tests/web/mcp_settled_rows_runtime_test.rs` |
+| A NUL in a changed card, or in the instructions, does not stop the quarantine (`attack_a_nul_in_a_changed_card_still_quarantines_it`), nor the review of the other tools (`attack_a_nul_in_one_card_does_not_stop_the_review_of_the_others`); a number the database spells otherwise is no drift (`a_number_the_database_rewrites_is_no_change_of_the_card`) | `vauban-web/tests/web/mcp_storable_e2e_test.rs` |
+| No answer of a sealed step rests in the database, and none interrupts the mission (`attack_no_answer_of_a_step_rests_in_the_database_or_interrupts_it`) | `vauban-access/src/mcp_pdp.rs` |
+| A sanction `vauban-web` left halfway is finished at its next start (`attack_a_sanction_vauban_web_left_halfway_is_finished_at_its_next_start`) | `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
+| A bastion cannot write the pin of another one in the shim's file (`attack_a_pin_with_a_second_line_is_refused_and_the_store_is_unchanged`) | `vauban-mcp/src/session.rs` |
 | However many contestations are opened, the one that waits longest stays first in the queue (`attack_no_flood_of_contestations_hides_one_that_waits`) | `vauban-web/tests/web/mcp_contestation_claims_e2e_test.rs` |
 | A refusal flood ends the visit: a hundred and one policy refusals of every kind (tool not granted, forbidden key, unknown key, refused `id`, tool not approved) end it while a good call in between still passes (`attack_a_hundred_and_one_policy_refusals_end_the_visit`); plan refusals count (`attack_a_flood_of_plan_refusals_ends_the_visit`); access down, a paused visit, a throttle and an unverifiable server, a hundred and fifty each, do not (`attack_retryable_refusals_are_no_flood_but_policy_refusals_are`); refusals more than a minute apart do not add up (`attack_refusals_spread_over_more_than_a_minute_are_no_flood`); a drifted (quarantined) tool's refusals, coalesced in the WORM log, are no flood while policy refusals still are (`attack_a_drifted_tools_refusals_are_no_flood_but_policy_refusals_are`); a perimeter drift right after a hundred policy refusals, found by access, by the proxy or on a spent plan ticket, reaches web as the drift notice alone while the visit is live, never pre-empted by `refusal_flood` (`a_perimeter_drift_after_a_hundred_refusals_is_never_a_refusal_flood`, `vauban-proxy-mcp/src/mcp_main_tests.rs`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | A retry loop cannot fill the shared WORM queue nor the visit's recording: a throttle loop, a quarantined tool and a paused visit retried keep ten JSONL lines a minute and the count in the JSONL at the end, a poll of a pending call and a replay of a done step keep every JSONL line, each sends ten WORM lines a minute and one coalesced line at the end; another visit's line still reaches the queue; a policy refusal is never coalesced (`attack_a_throttle_loop_reaches_the_worm_coalesced`, `attack_a_refusal_loop_keeps_a_bystanders_worm_share`, `attack_polling_a_pending_call_reaches_the_worm_coalesced`, `attack_a_replay_loop_reaches_the_worm_coalesced`, `attack_policy_refusals_all_reach_the_worm`); three thousand `relay_busy` answers on a 64 KiB recording never end the visit on `recording_limit`, ten are written and the rest counted before `session_end` (`attack_thousands_of_busy_refusals_never_fill_the_recording`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs` |

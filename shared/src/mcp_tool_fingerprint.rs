@@ -134,6 +134,14 @@ pub fn tool_extras(tool: &Value) -> Option<Value> {
 /// saw no extras, or a legacy one), otherwise bound to the extras too.
 /// `Some({})` (approved with none) differs from `None`.
 pub fn card_fingerprint(schema_fp: &str, extras: Option<&Value>) -> String {
+    let text = extras.map(|e| serde_json::to_string(e).unwrap_or_default());
+    card_fingerprint_of_text(schema_fp, text.as_deref())
+}
+
+/// [`card_fingerprint`] of extras already written as text. A JSONB column
+/// rewrites some numbers (`1e18` comes back as an integer): the text of what
+/// the server sent keeps the fingerprint it had.
+pub fn card_fingerprint_of_text(schema_fp: &str, extras: Option<&str>) -> String {
     let Some(extras) = extras else {
         return schema_fp.to_string();
     };
@@ -143,7 +151,7 @@ pub fn card_fingerprint(schema_fp: &str, extras: Option<&Value>) -> String {
     hasher.update(b"vauban-mcp-fiche\0");
     hasher.update(schema_fp.as_bytes());
     hasher.update(&[0]);
-    hasher.update(&serde_json::to_vec(extras).unwrap_or_default());
+    hasher.update(extras.as_bytes());
     hasher.finalize().to_hex().to_string()
 }
 

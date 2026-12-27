@@ -1101,6 +1101,8 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
                 let boot_state = reap_state.clone();
                 let since = client_clone.linked_at();
                 tokio::spawn(async move {
+                    // First: such a visit ends for its drift, not for the restart.
+                    vauban_web::services::mcp_drift::finish_left_over_sanctions(&boot_state).await;
                     vauban_web::services::mcp_recheck::reap_left_over_visits(&boot_state, since)
                         .await;
                 });

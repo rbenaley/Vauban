@@ -303,6 +303,8 @@ async fn e2e_a_change_seen_in_a_visit_follows_the_rules_of_a_discovery() {
         true,
         5,
     );
+    // The three changes share one mail, however slow the run is.
+    state.config.mcp.drift_mail_grouping_seconds = 3600;
     for (tool, fp, live) in [
         ("gone", ABSENT_LIVE_FP, json!({})),
         ("large", "0".repeat(64).as_str(), json!({})),
@@ -326,27 +328,26 @@ async fn e2e_a_change_seen_in_a_visit_follows_the_rules_of_a_discovery() {
     }
     assert_eq!(cfg["allowed_tools"], json!(["kept"]));
 
-    let due = cfg["mcp_drift_mail"].clone();
-    assert!(due.is_object(), "{due}");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let body: String = loop {
-        let _ = vauban_web::services::mcp_drift_mail::send_due(&state, asset.uuid).await;
-        let found: Vec<String> = email_outbox::table
-            .filter(email_outbox::event_kind.eq("mcp.tool_definition_drift"))
-            .filter(email_outbox::body_text.ilike(format!("%{}%", asset.name)))
-            .select(email_outbox::body_text)
-            .load(&mut conn)
-            .await
-            .unwrap();
-        // A slow run can send the first change before the last is seen: the
-        // later ones then come in a second mail.
-        let all = found.join("\n");
-        if all.contains("twice (") {
-            break all;
-        }
-        assert!(std::time::Instant::now() < deadline, "no mail: {all}");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    };
+    let mut due = cfg.clone();
+    assert_eq!(
+        due["mcp_drift_mail"]["pending"].as_array().map(Vec::len),
+        Some(3)
+    );
+    due["mcp_drift_mail"]["due"] = json!(chrono::Utc::now().timestamp() - 1);
+    diesel::update(assets::table.filter(assets::id.eq(asset.id)))
+        .set(assets::connection_config.eq(due))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let sent = vauban_web::services::mcp_drift_mail::send_due(&state, asset.uuid).await;
+    assert_eq!(sent, Ok(true));
+    let body: String = email_outbox::table
+        .filter(email_outbox::event_kind.eq("mcp.tool_definition_drift"))
+        .filter(email_outbox::body_text.ilike(format!("%{}%", asset.name)))
+        .select(email_outbox::body_text)
+        .first(&mut conn)
+        .await
+        .unwrap();
     assert!(body.contains("gone (no longer offered by the server)"));
     assert!(body.contains("large (cannot be approved: "));
     assert!(body.contains("twice (cannot be approved: "));

@@ -51,6 +51,7 @@ pub mod mcp_recheck;
 pub mod mcp_rule_audit;
 pub mod mcp_rule_prune;
 pub mod mcp_session;
+pub mod mcp_storable;
 pub mod mcp_tool_drift;
 pub mod pending_mfa;
 pub mod pin_shape;

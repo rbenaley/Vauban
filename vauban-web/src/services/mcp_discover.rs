@@ -9,11 +9,13 @@ use crate::error::{AppError, AppResult};
 use crate::ipc::McpDiscoverRequest;
 use crate::models::asset::{Asset, AssetType};
 use crate::services::mcp_session::{credential_ciphertext_from_password, mcp_upstream_tls_pin};
+use crate::services::mcp_storable;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shared::mcp_tool_fingerprint::{
     ABSENT_LIVE_FP, DUPLICATE_LIVE_FP, MAX_CARD_BYTES, RESERVED_PREFIX, SAME_NAME_KEY,
-    SERVER_CARD_KEY, ToolDefinition, card_fingerprint, instructions_fingerprint, tool_extras,
+    SERVER_CARD_KEY, ToolDefinition, card_fingerprint, card_fingerprint_of_text,
+    instructions_fingerprint, tool_extras,
 };
 pub use shared::mcp_tool_fingerprint::{INSTRUCTIONS_KEY, schema_fingerprint};
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,6 +123,14 @@ pub struct DiscoveredTool {
     /// reach the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_extras: Option<Value>,
+    /// `extras` (`{}` for none) as the server wrote them, for fingerprints:
+    /// the database rewrites some numbers of a JSONB. `None` in a catalogue
+    /// written before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras_text: Option<String>,
+    /// `extras_text` of the extras an approval covered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_extras_text: Option<String>,
     /// Vauban's verdict on `input_schema`, computed when the catalogue is
     /// written: the asset page reads it instead of compiling the schema
     /// on every load.
@@ -236,7 +246,32 @@ impl DiscoveredTool {
     /// The card the agent may read, fingerprinted as the proxy checks it:
     /// definition plus the approved extras.
     pub fn approved_card_fingerprint(&self) -> String {
-        card_fingerprint(&self.fingerprint(), self.approved_extras.as_ref())
+        card_fingerprint_of_text(
+            &self.fingerprint(),
+            self.approved_extras_as_text().as_deref(),
+        )
+    }
+
+    /// What the approval covered, as fingerprinted; `None` when it predates
+    /// extras.
+    fn approved_extras_as_text(&self) -> Option<String> {
+        let approved = self.approved_extras.as_ref()?;
+        let kept = self.approved_extras_text.clone();
+        Some(kept.unwrap_or_else(|| approved.to_string()))
+    }
+
+    /// The server serves other extras than those `approved` covers. `self`
+    /// is what the server just sent, never read back from the database.
+    fn extras_moved_from(&self, approved: &DiscoveredTool) -> bool {
+        approved
+            .approved_extras_as_text()
+            .is_some_and(|a| a != extras_text(self.extras.as_ref()))
+    }
+
+    /// Keep what an approval of `prev` covered.
+    fn keep_approved_extras(&mut self, prev: &DiscoveredTool) {
+        self.approved_extras = prev.approved_extras.clone();
+        self.approved_extras_text = prev.approved_extras_text.clone();
     }
 
     /// The extras served now, `{}` for none.
@@ -274,14 +309,10 @@ impl DiscoveredTool {
             &self.description,
             self.input_schema.as_ref(),
         );
-        if prev
-            .approved_extras
-            .as_ref()
-            .is_some_and(|a| *a != self.extras_or_empty())
-        {
+        if self.extras_moved_from(prev) {
             self.changed_fields.push(CHANGED_EXTRAS.to_string());
         }
-        self.approved_extras = prev.approved_extras.clone();
+        self.keep_approved_extras(prev);
         self.status = Some(ToolCatalogStatus::Pending);
         self.pending_reason = Some(PendingReason::DefinitionChanged);
         self.drift_detected_at = Some(
@@ -357,7 +388,8 @@ pub fn apply_discovered_server_card(mut config: Value, card: Option<&Value>) -> 
     if let Some(obj) = config.as_object_mut() {
         match card {
             Some(c) => {
-                obj.insert(SERVER_CARD_CONFIG_KEY.into(), c.clone());
+                let c = mcp_storable::value(c).into_owned();
+                obj.insert(SERVER_CARD_CONFIG_KEY.into(), c);
             }
             None => {
                 obj.remove(SERVER_CARD_CONFIG_KEY);
@@ -384,6 +416,8 @@ pub fn tools_from_list_result(listed: &Value) -> AppResult<Vec<DiscoveredTool>> 
     let mut out = Vec::with_capacity(tools.len());
     let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for t in tools {
+        let nul = mcp_storable::has_nul(t);
+        let t = &*mcp_storable::value(t);
         // A tool with no name cannot be shown or granted: it is left out.
         let Some(raw) = t
             .get("name")
@@ -414,6 +448,9 @@ pub fn tools_from_list_result(listed: &Value) -> AppResult<Vec<DiscoveredTool>> 
             card_too_large(name, &description, input_schema.as_ref(), extras.as_ref())
                 .then(too_large_sentence)
         });
+        let unapprovable =
+            unapprovable.or_else(|| nul.then(|| mcp_storable::NUL_SENTENCE.to_string()));
+        let extras_text = Some(extras_text(extras.as_ref()));
         let destructive = suggest_destructive(name);
         out.push(
             DiscoveredTool {
@@ -427,6 +464,7 @@ pub fn tools_from_list_result(listed: &Value) -> AppResult<Vec<DiscoveredTool>> 
                 pending_reason: Some(PendingReason::NewTool),
                 unapprovable,
                 extras,
+                extras_text,
                 ..Default::default()
             }
             .with_computed_fingerprint(),
@@ -445,6 +483,11 @@ pub fn tools_from_list_result(listed: &Value) -> AppResult<Vec<DiscoveredTool>> 
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.dedup_by(|a, b| a.name == b.name);
     Ok(out)
+}
+
+/// Extras as a card fingerprint reads them: `{}` for none.
+fn extras_text(extras: Option<&Value>) -> String {
+    extras.map_or_else(|| "{}".to_string(), Value::to_string)
 }
 
 /// Whether a tool's definition is over what an approval covers.
@@ -727,6 +770,10 @@ pub fn tool_constraints_json_with_cards(
                 entry.insert("description".into(), json!(t.description));
                 if let Some(extras) = &t.approved_extras {
                     entry.insert("extras".into(), extras.clone());
+                    if t.approved_extras_text.is_some() {
+                        let fp = t.approved_card_fingerprint();
+                        entry.insert("card_fingerprint".into(), json!(fp));
+                    }
                 }
             }
             if t.destructive || !t.forbidden_keys.is_empty() {
@@ -837,7 +884,10 @@ fn next_instructions(
     text: &str,
     now: &str,
 ) -> Option<UpstreamInstructionsEntry> {
+    // Of what the server sent, so that the same text is not a change; the
+    // text is kept as the database can hold it.
     let fingerprint = instructions_fingerprint(text);
+    let text = &*mcp_storable::text(text);
     match prev {
         Some(p) if p.fingerprint == fingerprint => None,
         Some(p) if p.status == ToolCatalogStatus::Approved => Some(UpstreamInstructionsEntry {
@@ -958,7 +1008,10 @@ pub fn apply_live_tool_drift(
                 a.iter()
                     .filter_map(Value::as_str)
                     .take(5)
-                    .map(|n| n.chars().take(MAX_TOOL_NAME_CHARS).collect())
+                    .map(|n| {
+                        let n = mcp_storable::text(n);
+                        n.chars().take(MAX_TOOL_NAME_CHARS).collect()
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -985,10 +1038,15 @@ pub fn apply_live_tool_drift(
             ) {
                 next.unapprovable = Some(too_large_sentence());
             }
+            if mcp_storable::has_nul(&sent) {
+                next.unapprovable = Some(mcp_storable::NUL_SENTENCE.to_string());
+            }
+            let kept = |v: Value| mcp_storable::value(&v).into_owned();
             next.schema_fingerprint = Some(d.fingerprint());
-            next.description = d.description;
-            next.input_schema = d.input_schema;
-            next.extras = extras;
+            next.description = mcp_storable::text(&d.description).into_owned();
+            next.input_schema = d.input_schema.map(kept);
+            next.extras = extras.map(kept);
+            next.extras_text = Some(extras_text(next.extras.as_ref()));
         } else if sent.as_object().is_some_and(serde_json::Map::is_empty) {
             // The proxy sends an empty definition for one over 64 KiB.
             next.unapprovable = Some(too_large_sentence());
@@ -1079,7 +1137,7 @@ pub fn apply_discovered_catalog_at(
             if let Some(prev) = by_name.get(&d.name) {
                 next.hitl = prev.hitl;
                 next.forbidden_keys = prev.forbidden_keys.clone();
-                next.approved_extras = prev.approved_extras.clone();
+                next.keep_approved_extras(prev);
                 if prev.status_or_legacy_approved() == ToolCatalogStatus::Approved
                     || prev.pending_reason == Some(PendingReason::DefinitionChanged)
                 {
@@ -1094,11 +1152,8 @@ pub fn apply_discovered_catalog_at(
                 next.hitl = prev.hitl;
                 next.forbidden_keys = prev.forbidden_keys.clone();
                 next.require_plan = false;
-                next.approved_extras = prev.approved_extras.clone();
-                let extras_moved = prev
-                    .approved_extras
-                    .as_ref()
-                    .is_some_and(|a| *a != next.extras_or_empty());
+                next.keep_approved_extras(prev);
+                let extras_moved = next.extras_moved_from(prev);
                 match prev.status_or_legacy_approved() {
                     ToolCatalogStatus::Approved
                         if prev.fingerprint() == new_fp && !extras_moved =>
@@ -1108,6 +1163,7 @@ pub fn apply_discovered_catalog_at(
                         // now covers its (absent) extras.
                         if next.approved_extras.is_none() && next.extras.is_none() {
                             next.approved_extras = Some(json!({}));
+                            next.approved_extras_text = None;
                         }
                     }
                     ToolCatalogStatus::Approved => next.mark_definition_changed(prev, now),
@@ -1175,6 +1231,7 @@ fn approve_tool(t: &mut DiscoveredTool) {
         t.schema_fingerprint = Some(t.fingerprint());
     }
     t.approved_extras = Some(t.extras_or_empty());
+    t.approved_extras_text = t.extras_text.clone();
     t.clear_pending_reason();
 }
 

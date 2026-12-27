@@ -11,6 +11,16 @@ pub fn spki_matches(expected: &str, presented_sha256_b64: &str) -> bool {
     shared::tls_pin::pins_match(expected, presented_sha256_b64)
 }
 
+/// `SHA256:` and base64, nothing else: the bastion's text goes into the file
+/// of known pins, where a line break would write the pin of another bastion.
+pub fn is_one_pin(pin: &str) -> bool {
+    pin.strip_prefix("SHA256:").is_some_and(|b| {
+        (1..=64).contains(&b.len())
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c))
+    })
+}
+
 pub fn format_pin(sha256_b64: &str) -> String {
     format!("SHA256:{sha256_b64}")
 }

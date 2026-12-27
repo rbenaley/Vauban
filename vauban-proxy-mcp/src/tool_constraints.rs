@@ -100,6 +100,10 @@ pub struct ToolConstraint {
     /// Approved `title` / `annotations` / `outputSchema`; `Some({})` when
     /// the approval saw none, `None` when it predates extras.
     pub extras: Option<Value>,
+    /// The approved card's fingerprint as web froze it: `extras` went
+    /// through the database, which rewrites some numbers. `None` from a
+    /// catalogue that froze none.
+    pub card_fingerprint: Option<String>,
 }
 
 /// The card of an approved tool as the agent reads it: name, approved
@@ -129,6 +133,9 @@ pub fn served_card(name: &str, c: &ToolConstraint) -> Option<Value> {
 /// pinned): what a live comparison must find again.
 pub fn approved_card_fp(c: &ToolConstraint) -> Option<String> {
     let fp = c.schema_fingerprint.as_ref()?;
+    if c.card_fingerprint.is_some() {
+        return c.card_fingerprint.clone();
+    }
     Some(shared::mcp_tool_fingerprint::card_fingerprint(
         fp,
         c.extras.as_ref(),
@@ -216,6 +223,10 @@ pub fn parse_constraints_json(raw: &str) -> Result<HashMap<String, ToolConstrain
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 let extras = o.get("extras").filter(|v| v.is_object()).cloned();
+                let card_fingerprint = o
+                    .get("card_fingerprint")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 ToolConstraint {
                     compiled: SchemaCache::default(),
                     input_schema: schema,
@@ -227,6 +238,7 @@ pub fn parse_constraints_json(raw: &str) -> Result<HashMap<String, ToolConstrain
                     schema_fingerprint,
                     description,
                     extras,
+                    card_fingerprint,
                 }
             }
             other => ToolConstraint {
@@ -239,6 +251,7 @@ pub fn parse_constraints_json(raw: &str) -> Result<HashMap<String, ToolConstrain
                 schema_fingerprint: None,
                 description: None,
                 extras: None,
+                card_fingerprint: None,
             },
         };
         out.insert(name, constraint);
@@ -305,12 +318,14 @@ pub fn merge_constraints_tighten(
                     // A full card: it replaces the served one as a whole.
                     cur.description = new_c.description;
                     cur.extras = new_c.extras;
+                    cur.card_fingerprint = new_c.card_fingerprint;
                 } else if new_fp {
                     // A new approval without its card: never serve the old
                     // card under the new fingerprint; the tool leaves the
                     // agent's list until a visit carries the new card.
                     cur.description = None;
                     cur.extras = None;
+                    cur.card_fingerprint = None;
                 }
                 if new_c.schema_fingerprint.is_some() {
                     cur.schema_fingerprint = new_c.schema_fingerprint;
@@ -382,6 +397,32 @@ fn check_forbidden(value: &Value, forbidden: &[String], depth: usize) -> Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The pin web froze is the one compared: the extras next to it went
+    /// through the database. A new card brings its own, and a card that is
+    /// gone takes its pin with it.
+    #[test]
+    fn the_frozen_pin_of_a_card_is_the_one_compared() {
+        let of = |raw: &str| parse_constraints_json(raw).unwrap();
+        let pin = |m: &HashMap<String, ToolConstraint>| approved_card_fp(&m["echo"]);
+        let mut cur = of(r#"{"echo":{"schema_fingerprint":"a","description":"d",
+            "extras":{"title":"T"},"card_fingerprint":"frozen","input_schema":{}}}"#);
+        assert_eq!(pin(&cur).as_deref(), Some("frozen"));
+        merge_constraints_tighten(
+            &mut cur,
+            of(
+                r#"{"echo":{"schema_fingerprint":"a","description":"d","extras":{"title":"U"},
+                "card_fingerprint":"next"}}"#,
+            ),
+        );
+        assert_eq!(pin(&cur).as_deref(), Some("next"));
+        merge_constraints_tighten(&mut cur, of(r#"{"echo":{"schema_fingerprint":"b"}}"#));
+        assert_eq!(pin(&cur).as_deref(), Some("b"));
+        let old = of(r#"{"echo":{"schema_fingerprint":"a","extras":{"title":"T"}}}"#);
+        let computed =
+            shared::mcp_tool_fingerprint::card_fingerprint("a", Some(&json!({"title": "T"})));
+        assert_eq!(pin(&old), Some(computed));
+    }
 
     #[test]
     fn rejects_missing_required() {
