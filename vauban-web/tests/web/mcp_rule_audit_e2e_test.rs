@@ -537,14 +537,14 @@ async fn attack_no_mcp_server_is_made_in_a_group_without_an_audit_line() {
     use vauban_web::schema::assets;
     let app = TestApp::spawn().await;
     let f = fixture(app, "ra_made").await;
-    let make = async |state, name: &str, groups: &[i32]| {
+    let make = async |state, kind: &str, name: &str, groups: &[i32]| {
         TestServer::new(build_test_router(state))
             .unwrap()
             .post("/api/v1/assets/manage")
             .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
             .json(
                 &json!({"name": name, "hostname": format!("{name}.example.test"),
-                "port": 19003, "asset_type": "mcp", "group_ids": groups}),
+                "port": 19003, "asset_type": kind, "group_ids": groups}),
             )
             .await
             .status_code()
@@ -562,23 +562,62 @@ async fn attack_no_mcp_server_is_made_in_a_group_without_an_audit_line() {
     let name = unique_name("ra-made");
     let mut state = app.app_state.clone();
     fake_audit(&mut state, false);
-    assert_eq!(make(state, &name, &[f.ag_id]).await, 503);
+    assert_eq!(make(state, "mcp", &name, &[f.ag_id]).await, 503);
     assert_eq!(made(&name).await, 0);
 
     // A name already taken: the join is corrected, and nothing is left.
     let mut state = app.app_state.clone();
     let log = fake_audit(&mut state, true);
     let taken = mcp_asset(app, f.ag_id, catalogue(&[], true)).await.name;
-    assert_eq!(make(state.clone(), &taken, &[f.ag_id]).await, 409);
+    assert_eq!(make(state.clone(), "mcp", &taken, &[f.ag_id]).await, 409);
     let said = lines(&log, AuditEventType::AssetGroupMemberAdded);
     assert_eq!(said.len(), 2, "{said:?}");
     assert_eq!(said[1]["applied"], false);
 
-    assert_eq!(make(state, &name, &[f.ag_id]).await, 200);
+    assert_eq!(make(state.clone(), "mcp", &name, &[f.ag_id]).await, 200);
     assert_eq!(made(&name).await, 1);
     let said = lines(&log, AuditEventType::AssetGroupMemberAdded);
     assert_eq!(said.len(), 3, "{said:?}");
     assert_eq!(said[2]["asset_group"], f.ag_uuid.to_string());
+
+    // Neither a server in no group nor an asset of another kind has a rule
+    // of MCP to announce.
+    for (kind, groups) in [("mcp", &[][..]), ("ssh", &[f.ag_id][..])] {
+        let name = unique_name("ra-made-quiet");
+        assert_eq!(
+            make(state.clone(), kind, &name, groups).await,
+            200,
+            "{kind}"
+        );
+        assert_eq!(made(&name).await, 1, "{kind}");
+        assert_eq!(lines(&log, AuditEventType::AssetGroupMemberAdded).len(), 3);
+    }
+
+    // The rules of the group cannot be cleaned: nothing is announced.
+    let name = unique_name("ra-made-unclean");
+    state.access_client = access_failing(app, |r| {
+        matches!(r, AccessRequest::PruneMcpRuleTools { .. })
+    });
+    assert_eq!(make(state, "mcp", &name, &[f.ag_id]).await, 503);
+    assert_eq!(made(&name).await, 0);
+    assert_eq!(lines(&log, AuditEventType::AssetGroupMemberAdded).len(), 3);
+
+    // The database is lost once the join is announced: it is corrected.
+    let mut state = own_pool(app.app_state.clone()).await;
+    let pool = state.db_pool.clone();
+    let log = fake_audit_deciding(&mut state, move |_, _| {
+        pool.close();
+        true
+    });
+    assert_eq!(make(state, "mcp", &name, &[f.ag_id]).await, 500);
+    assert_eq!(made(&name).await, 0);
+    let group = f.ag_uuid.to_string();
+    announced_then_corrected(
+        &log,
+        AuditEventType::AssetGroupMemberAdded,
+        "asset_group",
+        &group,
+    );
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }

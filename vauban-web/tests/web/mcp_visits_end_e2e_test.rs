@@ -31,6 +31,7 @@ use crate::fixtures::{
     create_test_api_key, create_test_asset_group, create_test_session_with_uuid, create_test_user,
     create_test_vauban_group, unique_name,
 };
+use crate::web::mcp_failure_paths_e2e_test::dead_pool;
 use crate::web::mcp_gaps_e2e_test::{MockProxy, cookie, grant, load, mcp_asset, terminates};
 
 /// Three members of one group, each with a live visit under one rule.
@@ -234,7 +235,14 @@ async fn e2e_only_an_action_on_mcp_outlives_its_browser() {
             false,
         ),
     ];
-    for (path, body, ends) in actions {
+    // Whether the group has MCP cannot be told: it is taken for one that has.
+    let untold = (
+        format!("/assets/manage/groups/{}/delete", other.1),
+        none(),
+        true,
+    );
+    let actions = actions.map(|action| (app.app_state.clone(), action));
+    for (state, (path, body, ends)) in actions.into_iter().chain([(dead_pool(app), untold)]) {
         let (started, go, done) = (
             std::sync::Arc::new(Notify::new()),
             std::sync::Arc::new(Notify::new()),
@@ -250,7 +258,7 @@ async fn e2e_only_an_action_on_mcp_outlives_its_browser() {
                 d.notify_one();
             }))
             .layer(axum::middleware::from_fn_with_state(
-                app.app_state.clone(),
+                state,
                 vauban_web::middleware::run_to_end::run_to_end,
             ));
         let req = Request::post(&path).body(Body::from(body)).unwrap();
