@@ -28,7 +28,8 @@ use crate::common::{
 };
 use crate::fixtures::{
     TestUser, add_user_to_vauban_group, create_admin_user, create_simple_ssh_asset,
-    create_test_api_key, create_test_session_with_uuid, create_test_user, unique_name,
+    create_test_api_key, create_test_asset_group, create_test_session_with_uuid, create_test_user,
+    create_test_vauban_group, unique_name,
 };
 use crate::web::mcp_gaps_e2e_test::{MockProxy, cookie, grant, load, mcp_asset, terminates};
 
@@ -180,6 +181,10 @@ async fn e2e_only_an_action_on_mcp_outlives_its_browser() {
         .unwrap();
     let (_, ssh_session) =
         create_test_session_with_uuid(&mut conn, t.users[0].user.id, ssh, "ssh", "active").await;
+    let other = (
+        create_test_vauban_group(&mut conn, "ve_scope_users").await,
+        create_test_asset_group(&mut conn, "ve_scope_assets").await,
+    );
     let form = |kind: &str| format!("name=mcp&asset_type={kind}");
     let api_rule = |p: &str| json!({"name": "mcp", "allowed_protocols": [p]}).to_string();
     let none = String::new;
@@ -206,9 +211,26 @@ async fn e2e_only_an_action_on_mcp_outlives_its_browser() {
             none(),
             false,
         ),
+        // A group with an MCP rule or an MCP server, or that is given one.
+        (format!("/accounts/groups/{}/delete", t.group), none(), true),
         (
-            format!("/accounts/groups/{}/delete", t.group),
+            format!("/accounts/groups/{}/delete", other.0),
             none(),
+            false,
+        ),
+        (
+            format!("/assets/manage/groups/{}/delete", other.1),
+            none(),
+            false,
+        ),
+        (
+            format!("/assets/manage/groups/{}/add-asset", other.1),
+            format!("asset_uuids={}", t.asset.uuid),
+            true,
+        ),
+        (
+            format!("/assets/manage/groups/{}/add-asset", other.1),
+            format!("asset_uuids={ssh_uuid}"),
             false,
         ),
     ];

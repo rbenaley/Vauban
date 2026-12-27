@@ -1366,6 +1366,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The disk kept the last line in the JSONL and not in the cast: both
+    /// files are well formed, they do not say the same thing, and the seal
+    /// says so instead of vouching for the cast.
+    #[tokio::test]
+    async fn attack_a_line_only_one_file_kept_is_sealed_as_incomplete() {
+        let (_guard, logs) = crate::test_support::capture_logs();
+        let dir = cap_dir("one-file-line");
+        let rec = McpRecording::with_storage_base(dir.clone());
+        let sid = "efefefef-abab-0101-cdcd-585858585858";
+        rec.open_session(sid).await.unwrap();
+        rec.append_jsonl(sid, json!({"event": "a"})).unwrap();
+        let paths = {
+            let g = rec.lock_sessions();
+            [
+                dir.join(&g[sid].relative_jsonl),
+                dir.join(&g[sid].relative_cast),
+            ]
+        };
+        // The next line cannot be written to the cast nor taken back.
+        rec.lock_sessions().get_mut(sid).unwrap().cast = File::open(&paths[1]).unwrap();
+        rec.append_jsonl(sid, json!({"event": "b"})).unwrap_err();
+        let mut kept = fs::OpenOptions::new().append(true).open(&paths[0]).unwrap();
+        kept.write_all(b"{\"event\":\"b\"}\n").unwrap();
+        let stats = rec.finalize(sid, "test", false).await.unwrap();
+        assert!(stats.partial && !stats.equivalence_verified);
+        for (sealed, path) in [&stats.blake3_hex, &stats.cast_blake3_hex]
+            .iter()
+            .zip(&paths)
+        {
+            let on_disk = blake3::hash(&fs::read(path).unwrap());
+            assert_eq!(**sealed, on_disk.to_hex().to_string());
+        }
+        let text = logs.text();
+        assert!(text.contains("MCP cast≢jsonl at finalize"), "{text}");
+        assert!(!text.contains("changed on disk"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A recording the disk had already cut, whose earlier lines somebody
     /// changes: the seal does not take the changed files for what was
     /// written, in the JSONL nor in the cast.

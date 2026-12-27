@@ -1151,6 +1151,11 @@ pub async fn update_access_rule_web(
                 &format!("/assets/access/{}", uuid_str),
             )
         }
+        // It was given MCP since it was read above.
+        Err(AppError::Conflict(ref said)) => flash_redirect(
+            flash.error(said.clone()),
+            &format!("/assets/access/{}/edit", uuid_str),
+        ),
         Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => {
             flash_redirect(flash.error("Access rule not found"), "/assets/access")
         }

@@ -232,6 +232,32 @@ pub async fn prune_at_boot(pool: &crate::db::DbPool) {
 mod tests {
     use super::*;
 
+    /// The boot goes on without a database, and when the pass itself fails
+    /// (its tables cannot be read): it returns, it does not panic.
+    #[tokio::test]
+    async fn a_failed_boot_prune_never_stops_the_boot() {
+        let _alone = crate::test_isolation::RULE_CATALOGUE.write().await;
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://vauban_test:vauban_test@localhost/vauban_test".to_string()
+        });
+        let unread = format!("{url}?options=-csearch_path%3Dnowhere");
+        for (url, reached) in [
+            ("postgresql://nobody:nothing@127.0.0.1:1/none", false),
+            (unread.as_str(), true),
+        ] {
+            let pool = crate::db::create_pool_sandboxed(url, 1).unwrap();
+            assert_eq!(pool.get().await.is_ok(), reached);
+            if reached {
+                let mut conn = pool.get().await.unwrap();
+                assert!(prune_mcp_rule_tools(&mut conn, None).await.is_err());
+            }
+            let within = std::time::Duration::from_secs(30);
+            tokio::time::timeout(within, prune_at_boot(&pool))
+                .await
+                .expect("the boot goes on");
+        }
+    }
+
     #[test]
     fn approved_from_configs_reads_allowed_tools_only() {
         let got = approved_from_configs(vec![

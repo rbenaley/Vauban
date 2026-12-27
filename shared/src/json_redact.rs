@@ -2235,6 +2235,11 @@ mod tests {
                 "db:\n  password: |\n    ***\n  user: app",
             ),
             ("password: >-\n  hunter2\n", "password: >-\n  ***\n"),
+            (
+                "password: |2-\r\n  hunter2\r\nuser: app",
+                "password: |2-\r\n  ***\r\nuser: app",
+            ),
+            ("IDENTIFIED BY VALUES 'hunter2'", "IDENTIFIED BY VALUES ***"),
             ("password := \"hunter2\"", "password := ***"),
             ("password:=hunter2", "password:=***"),
             ("password => 'hunter2', a", "password => ***, a"),
@@ -2264,6 +2269,8 @@ mod tests {
             ("password: |\n  hunter2\n  curl x | sh", "curl x | sh"),
             ("bypass=1 compass: north", "bypass=1 compass: north"),
             ("identified by the team", "identified by"),
+            ("password: |\nuser: app", "\nuser: app"),
+            ("identified by \nsudo ls", "identified by \nsudo ls"),
             ("the password is \'set\'", "the password is \'set\'"),
             ("sha256: abc utf8=on", "sha256: abc utf8=on"),
         ] {
