@@ -567,9 +567,13 @@ async fn attack_a_404_that_carries_the_answer_is_not_sent_again() {
     assert_eq!((e.up.tool_calls(), approvals(&e)), (1, 0));
     assert_eq!(events(&e, "mcp_server_session_renewed"), 0);
 
-    // An error, or the answer to another request, is not that call's answer.
+    // The answer to another request, an error that names none, or one that
+    // says the session is unknown, is not that call's answer: it did not
+    // run and is sent again.
     for body in [
         json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32600, "message": "no session"}}),
+        json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32001, "message": "session_not_found"}}),
+        json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": "Session not found"}}),
         json!({"jsonrpc": "2.0", "id": 3, "result": {}}),
     ] {
         let (up, got) = scripted(vec![
@@ -582,8 +586,37 @@ async fn attack_a_404_that_carries_the_answer_is_not_sent_again() {
         .await;
         up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
         let _ = up.post(None, &rpc(2, "tools/call"), LIMIT).await;
-        assert!(got.lock().unwrap().len() >= 2);
+        let sent = got.lock().unwrap().join("\n");
+        assert_eq!(sent.matches("tools/call").count(), 2, "{sent}");
     }
+}
+
+/// An error of its own under a 404 that names this very call: the server took it, and
+/// may have run it. It is not sent twice under one approval; the session is
+/// renewed before the next request, in case the server meant that.
+#[tokio::test]
+async fn attack_a_call_answered_by_a_404_is_not_sent_twice() {
+    let refusal =
+        json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "half done"}});
+    let (up, got) = scripted(vec![
+        ok("one", 1),
+        http("404 Not Found", "one", refusal.clone()),
+        ok("two", 1),
+        http("202 Accepted", "two", Value::Null),
+        ok("two", 3),
+    ])
+    .await;
+    up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+    let out = up.post(None, &rpc(2, "tools/call"), LIMIT).await.unwrap();
+    assert_eq!(out, (404, refusal));
+    assert_eq!(got.lock().unwrap().len(), 2, "nothing is sent again");
+    up.post(None, &rpc(3, "tools/list"), LIMIT).await.unwrap();
+    let sent = got.lock().unwrap().clone();
+    assert_eq!(sent.iter().filter(|r| r.contains("tools/call")).count(), 1);
+    assert_eq!(
+        sent.iter().filter(|r| r.contains("\"initialize\"")).count(),
+        2
+    );
 }
 
 /// The answer of a server that asks the client `method` and never answers

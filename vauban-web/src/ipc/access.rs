@@ -916,15 +916,42 @@ impl AccessIpcClient {
         data: AccessRuleData,
         actor_uuid: Option<String>,
     ) -> AppResult<AccessRuleInfo> {
+        self.write_access_rule(uuid, data, actor_uuid, None).await
+    }
+
+    /// [`Self::update_access_rule`] of the version `held` (its `updated_at`)
+    /// and no other: `Conflict` when somebody changed the rule since.
+    pub async fn update_mcp_access_rule(
+        &self,
+        uuid: &str,
+        data: AccessRuleData,
+        actor_uuid: Option<String>,
+        held: String,
+    ) -> AppResult<AccessRuleInfo> {
+        self.write_access_rule(uuid, data, actor_uuid, Some(held))
+            .await
+    }
+
+    async fn write_access_rule(
+        &self,
+        uuid: &str,
+        data: AccessRuleData,
+        actor_uuid: Option<String>,
+        held: Option<String>,
+    ) -> AppResult<AccessRuleInfo> {
         let resp = self
             .send_access_request(AccessReq::UpdateAccessRule {
                 uuid: uuid.to_string(),
                 data,
                 actor_uuid,
+                held,
             })
             .await?;
         match resp {
             AccessResp::AccessRule(Ok(info)) => Ok(info),
+            AccessResp::AccessRule(Err(e)) if e == shared::mcp_policy::RULE_CHANGED_SINCE => {
+                Err(AppError::Conflict(e))
+            }
             AccessResp::AccessRule(Err(e)) => Err(AppError::Ipc(e)),
             AccessResp::Error(e) => Err(AppError::Ipc(e)),
             _ => Err(AppError::Ipc("unexpected response".to_string())),

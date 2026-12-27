@@ -127,7 +127,8 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             uuid,
             data,
             actor_uuid,
-        } => handle_update_access_rule(&mut conn, &uuid, data, actor_uuid.as_deref()).await,
+            held,
+        } => handle_update_access_rule(&mut conn, &uuid, data, actor_uuid.as_deref(), held).await,
         AccessRequest::DeleteAccessRule { uuid } => {
             handle_delete_access_rule(&mut conn, &uuid).await
         }
@@ -2326,6 +2327,7 @@ async fn handle_update_access_rule(
     uuid_str: &str,
     data: AccessRuleData,
     actor_uuid: Option<&str>,
+    held: Option<String>,
 ) -> AccessResponse {
     let rule_uuid = match parse_uuid(uuid_str) {
         Ok(u) => u,
@@ -2353,6 +2355,19 @@ async fn handle_update_access_rule(
         .transaction::<usize, RuleToolsError, _>(|conn| {
             async move {
                 lock_rule_tools(conn).await?;
+                if let Some(held) = held {
+                    // Locked: the version read is the one written over.
+                    let now_is: Option<chrono::DateTime<Utc>> = access_rules::table
+                        .filter(access_rules::uuid.eq(rule_uuid))
+                        .select(access_rules::updated_at)
+                        .for_update()
+                        .first(conn)
+                        .await
+                        .optional()?;
+                    if now_is.is_some_and(|at| at.to_rfc3339() != held) {
+                        return Err(RuleToolsError::Changed);
+                    }
+                }
                 validate_rule_tools(conn, data.asset_group_id, &tool_cols).await?;
                 let (allow, hitl, plan) = tool_cols.clone();
                 Ok(
@@ -2386,7 +2401,7 @@ async fn handle_update_access_rule(
         .await;
 
     match affected {
-        Err(e @ RuleToolsError::NotApproved(_)) => {
+        Err(e @ (RuleToolsError::NotApproved(_) | RuleToolsError::Changed)) => {
             warn!(uuid = %uuid_str, refusal = %e, "Access rule update refused");
             AccessResponse::AccessRule(Err(e.to_string()))
         }
@@ -5301,6 +5316,7 @@ mod tests {
                 uuid: info.uuid.clone(),
                 data: updated,
                 actor_uuid: Some(editor_uuid.to_string()),
+                held: None,
             },
         )
         .await;
@@ -5326,6 +5342,92 @@ mod tests {
         );
 
         cleanup_rule(&pool, &info.uuid).await;
+        cleanup_asset_group(&pool, &ag.uuid).await;
+        cleanup_vauban_group(&pool, &ug.uuid).await;
+    }
+
+    /// Battle: edits made from one version at the same time: one is
+    /// written, the others change nothing and say why. Without a version,
+    /// as for the rules of the other protocols, each is written.
+    #[tokio::test]
+    async fn battle_two_edits_of_one_version_keep_one() {
+        let pool = test_pool().await;
+        let ug = create_test_vauban_group(&pool, &unique_name("ar_cas_ug")).await;
+        let ag = create_test_asset_group(&pool, &unique_name("ar_cas_ag")).await;
+        let data = AccessRuleData {
+            name: unique_name("ar_cas"),
+            description: None,
+            user_group_id: ug.id,
+            asset_group_id: ag.id,
+            allowed_protocols: vec!["mcp".to_string()],
+            valid_from: None,
+            valid_until: None,
+            require_mfa: false,
+            require_approval: false,
+            max_session_duration: None,
+            is_active: true,
+            priority: 0,
+            mcp_allowed_tools: None,
+            mcp_hitl_tools: None,
+            mcp_require_plan_tools: None,
+            mcp_drift_iam: "suspend_group".into(),
+        };
+        let create = AccessRequest::CreateAccessRule {
+            data: data.clone(),
+            actor_uuid: None,
+        };
+        let AccessResponse::AccessRule(Ok(rule)) = handle_access_request(&pool, create).await
+        else {
+            panic!("not created");
+        };
+        let edit = |priority: i32, held: Option<String>| {
+            handle_access_request(
+                &pool,
+                AccessRequest::UpdateAccessRule {
+                    uuid: rule.uuid.clone(),
+                    data: AccessRuleData {
+                        priority,
+                        ..data.clone()
+                    },
+                    actor_uuid: None,
+                    held,
+                },
+            )
+        };
+        let held = || Some(rule.updated_at.clone());
+        let answers: [AccessResponse; 4] = tokio::join!(
+            edit(1, held()),
+            edit(2, held()),
+            edit(3, held()),
+            edit(4, held())
+        )
+        .into();
+        let written: Vec<i32> = answers
+            .iter()
+            .filter_map(|a| match a {
+                AccessResponse::AccessRule(Ok(info)) => Some(info.priority),
+                AccessResponse::AccessRule(Err(e)) => {
+                    assert_eq!(e, shared::mcp_policy::RULE_CHANGED_SINCE);
+                    None
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(written.len(), 1, "{answers:?}");
+        let get = AccessRequest::GetAccessRule {
+            uuid: rule.uuid.clone(),
+        };
+        let AccessResponse::AccessRule(Ok(kept)) = handle_access_request(&pool, get).await else {
+            panic!("not read");
+        };
+        assert_eq!(kept.priority, written[0]);
+        for priority in [5, 6] {
+            assert!(matches!(
+                edit(priority, None).await,
+                AccessResponse::AccessRule(Ok(info)) if info.priority == priority
+            ));
+        }
+        cleanup_rule(&pool, &rule.uuid).await;
         cleanup_asset_group(&pool, &ag.uuid).await;
         cleanup_vauban_group(&pool, &ug.uuid).await;
     }
@@ -8763,6 +8865,7 @@ mod tests {
                         uuid: rule.uuid.clone(),
                         data: mcp_rule_data(&name, ug.id, ag.id, tools),
                         actor_uuid: None,
+                        held: None,
                     },
                 )
                 .await
@@ -8791,6 +8894,7 @@ mod tests {
                     uuid: rule.uuid.clone(),
                     data: mcp_rule_data(&name, ug.id, other_ag.id, (names(&["echo"]), None, None)),
                     actor_uuid: None,
+                    held: None,
                 },
             )
             .await
@@ -8969,6 +9073,7 @@ mod tests {
                         (names(&["echo"]), names(&["echo"]), None),
                     ),
                     actor_uuid: None,
+                    held: None,
                 },
             )
             .await
@@ -9097,6 +9202,7 @@ mod tests {
                                         (names(&["echo", "purge"]), names(&["purge"]), None),
                                     ),
                                     actor_uuid: None,
+                                    held: None,
                                 },
                             )
                             .await;

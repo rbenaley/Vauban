@@ -82,7 +82,7 @@ fn check_mcp_duration(protocols: &[String], asked: Option<i32>) -> AppResult<()>
     Ok(())
 }
 
-/// One audit line per MCP rule created or deleted through the API.
+/// The audit line that names an MCP rule created through the API.
 fn audit_rule(
     state: &AppState,
     user: &AuthUser,
@@ -329,10 +329,17 @@ pub async fn update_access_rule(
     let is_mcp = was_mcp || data.allowed_protocols.iter().any(|p| p == "mcp");
     let change = is_mcp.then(|| RuleChange::edit(&held, &data, &user.uuid));
     announce(&state, change.as_ref()).await?;
-    let written = state
-        .access_client
-        .update_access_rule(&rule_uuid_str, data.clone(), Some(user.uuid.clone()))
-        .await;
+    let actor = Some(user.uuid.clone());
+    let access = &state.access_client;
+    let written = if is_mcp {
+        access
+            .update_mcp_access_rule(&rule_uuid_str, data.clone(), actor, held.updated_at.clone())
+            .await
+    } else {
+        access
+            .update_access_rule(&rule_uuid_str, data.clone(), actor)
+            .await
+    };
     let updated = corrected(&state, change.as_ref(), written)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
@@ -378,21 +385,13 @@ pub async fn delete_access_rule(
         .map_err(|e| map_not_found(e, "Access rule"))?;
     let mcp = previous.allowed_protocols.iter().any(|p| p == "mcp");
 
-    state
-        .access_client
-        .delete_access_rule(&rule_uuid_str)
+    let change = mcp.then(|| RuleChange::deletion(&previous, &user.uuid));
+    announce(&state, change.as_ref()).await?;
+    let deleted = state.access_client.delete_access_rule(&rule_uuid_str).await;
+    corrected(&state, change.as_ref(), deleted)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
     if mcp {
-        audit_rule(
-            &state,
-            &user,
-            shared::messages::AuditEventType::AccessRuleDeleted,
-            crate::services::mcp_attribute_diff::mcp_rule_whole_details(
-                &rule_uuid_str,
-                &crate::services::mcp_attribute_diff::rule_data(&previous),
-            ),
-        );
         crate::services::rule_revoke::revoke_sessions_for_rule_change(
             &state,
             &previous.name,

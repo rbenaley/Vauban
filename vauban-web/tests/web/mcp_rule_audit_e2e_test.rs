@@ -88,8 +88,7 @@ fn lines(log: &AuditLog, of: AuditEventType) -> Vec<Value> {
 }
 
 /// The audit refuses: no MCP rule is created nor changed, on the pages and
-/// over the API, so no tool is given that the log does not know. A rule can
-/// still be deleted: that only takes away.
+/// over the API, so no tool is given that the log does not know.
 #[tokio::test]
 #[serial]
 async fn attack_no_mcp_rule_is_saved_without_its_audit_line() {
@@ -117,10 +116,156 @@ async fn attack_no_mcp_rule_is_saved_without_its_audit_line() {
         .await;
     assert_eq!(edited.status_code().as_u16(), 503, "{}", edited.text());
 
-    post(app, &server, &f.admin, &format!("{page}/delete"), &[]).await;
-    assert_eq!(rules_of(app, &f).await, 0, "a deletion waits for nobody");
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
+}
+
+async fn api_delete(app: &TestApp, server: &TestServer, f: &Fixture, rule: Uuid) -> u16 {
+    server
+        .delete(&format!("/api/v1/access-rules/{rule}"))
+        .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+        .await
+        .status_code()
+        .as_u16()
+}
+
+/// Rules add up: without the strictest one an agent may get more tools, or
+/// need no approval. The audit refuses: no MCP rule is deleted, from its
+/// page, from the page of all the rules nor over the API. Confirmed, the
+/// deletion is announced once, with all the rule said.
+#[tokio::test]
+#[serial]
+async fn attack_no_mcp_rule_is_deleted_without_its_audit_line() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_del").await;
+    mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+    let r = rule(app, &f, (pg(&["echo"]), pg(&["echo"]), None)).await;
+    let mut state = app.app_state.clone();
+    fake_audit(&mut state, false);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    for page in ["/sessions/mcp/access", "/assets/access"] {
+        let path = format!("{page}/{r}/delete");
+        let said = flash_of(&post(app, &server, &f.admin, &path, &[]).await);
+        assert!(said.contains("Nothing was saved: the audit log"), "{said}");
+        assert_eq!(rules_of(app, &f).await, 1, "{page}");
+    }
+    assert_eq!(api_delete(app, &server, &f, r).await, 503);
+    assert_eq!(rules_of(app, &f).await, 1);
+
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let mut done = Vec::new();
+    for page in ["/sessions/mcp/access", "/assets/access", "/api"] {
+        let r = if done.is_empty() {
+            r
+        } else {
+            rule(app, &f, (pg(&["echo"]), pg(&["echo"]), None)).await
+        };
+        done.push(r.to_string());
+        if page == "/api" {
+            api_delete(app, &server, &f, r).await;
+        } else {
+            post(app, &server, &f.admin, &format!("{page}/{r}/delete"), &[]).await;
+        }
+        assert_eq!(rules_of(app, &f).await, 0, "{page}");
+    }
+    let said = lines(&log, AuditEventType::AccessRuleDeleted);
+    assert_eq!(said.len(), 3, "{said:?}");
+    for (line, r) in said.iter().zip(&done) {
+        assert_eq!(line["rule"], *r);
+        assert_eq!(line["mcp_hitl_tools"], json!(["echo"]));
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A rule that cannot be read may grant MCP: the page of the other rules
+/// deletes nothing.
+#[tokio::test]
+#[serial]
+async fn attack_a_rule_that_cannot_be_read_is_not_deleted() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_blind").await;
+    let r = rule(app, &f, (pg(&[]), None, None)).await;
+    let mut state = app.app_state.clone();
+    state.access_client = access_failing(app, |r| matches!(r, AccessRequest::GetAccessRule { .. }));
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let path = format!("/assets/access/{r}/delete");
+    let said = flash_of(&post(app, &server, &f.admin, &path, &[]).await);
+    assert!(said.contains("nothing was deleted"), "{said}");
+    assert_eq!(rules_of(app, &f).await, 1);
+    // One that does not exist is said so.
+    let path = format!("/assets/access/{}/delete", Uuid::new_v4());
+    let said = flash_of(&post(app, &app.server, &f.admin, &path, &[]).await);
+    assert!(said.contains("not found"), "{said}");
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Two administrators save the same version: the one whose write comes
+/// second, both checks passed, changes nothing and is told so; the log says
+/// its change was not made. On the page and over the API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn battle_an_edit_overtaken_by_another_writes_nothing() {
+    let app = TestApp::spawn().await;
+    for over_api in [false, true] {
+        let f = fixture(app, "ra_race").await;
+        mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+        let r = rule(app, &f, (pg(&[]), None, None)).await;
+        let mut state = app.app_state.clone();
+        let log = fake_audit(&mut state, true);
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let mut conn = app.get_conn().await;
+        let id: i32 = access_rules::table
+            .filter(access_rules::uuid.eq(r))
+            .select(access_rules::id)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        let mut hold = RowHold::take(app, "access_rules", id).await;
+        let late = async {
+            if over_api {
+                let answer = server
+                    .put(&format!("/api/v1/access-rules/{r}"))
+                    .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+                    .json(&json!({"name": "late"}))
+                    .await;
+                assert_eq!(answer.status_code().as_u16(), 409, "{}", answer.text());
+            } else {
+                let path = format!("/sessions/mcp/access/{r}/edit");
+                let said = save(app, &server, &f, &path).await;
+                assert!(said.contains("changed since"), "{said}");
+            }
+        };
+        let first = async {
+            hold.wait_for_waiter("SELECT \"access_rules\".\"updated_at\"")
+                .await;
+            diesel::update(access_rules::table.filter(access_rules::id.eq(id)))
+                .set((
+                    access_rules::name.eq("first"),
+                    access_rules::updated_at.eq(chrono::Utc::now()),
+                ))
+                .execute(hold.conn())
+                .await
+                .unwrap();
+            hold.commit().await;
+        };
+        tokio::join!(late, first);
+        let name: String = access_rules::table
+            .filter(access_rules::id.eq(id))
+            .select(access_rules::name)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(name, "first");
+        assert_eq!(cols_of(app, r).await.0, pg(&[]), "no tool given");
+        let said = lines(&log, AuditEventType::AccessRuleUpdated);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(said[1]["applied"], false);
+        test_db::cleanup(&mut conn).await;
+    }
 }
 
 /// vauban-access refuses a change the audit confirmed: the log says it was
@@ -136,7 +281,9 @@ async fn e2e_an_mcp_rule_change_that_fails_is_corrected_in_the_audit() {
     state.access_client = access_failing(app, |r| {
         matches!(
             r,
-            AccessRequest::CreateAccessRule { .. } | AccessRequest::UpdateAccessRule { .. }
+            AccessRequest::CreateAccessRule { .. }
+                | AccessRequest::UpdateAccessRule { .. }
+                | AccessRequest::DeleteAccessRule { .. }
         )
     });
     let server = TestServer::new(build_test_router(state)).unwrap();
@@ -144,13 +291,21 @@ async fn e2e_an_mcp_rule_change_that_fails_is_corrected_in_the_audit() {
     assert_ne!(api_create(app, &server, &f, "mcp").await, 200);
     let r = rule(app, &f, (pg(&[]), None, None)).await;
     save(app, &server, &f, &format!("/sessions/mcp/access/{r}/edit")).await;
+    for page in ["/sessions/mcp/access", "/assets/access"] {
+        post(app, &server, &f.admin, &format!("{page}/{r}/delete"), &[]).await;
+    }
+    assert_ne!(api_delete(app, &server, &f, r).await, 200);
+    assert_eq!(rules_of(app, &f).await, 1);
 
     let created = lines(&log, AuditEventType::AccessRuleCreated);
     assert_eq!(created.len(), 4, "{created:?}");
     let updated = lines(&log, AuditEventType::AccessRuleUpdated);
     assert_eq!(updated.len(), 2, "{updated:?}");
     assert_eq!(updated[0]["rule"], r.to_string());
-    for pair in created.chunks(2).chain(updated.chunks(2)) {
+    let deleted = lines(&log, AuditEventType::AccessRuleDeleted);
+    assert_eq!(deleted.len(), 6, "{deleted:?}");
+    let all = created.chunks(2).chain(updated.chunks(2));
+    for pair in all.chain(deleted.chunks(2)) {
         assert_eq!(pair[0].get("applied"), None, "{pair:?}");
         assert_eq!(pair[1]["applied"], false, "{pair:?}");
         assert_eq!(pair[1]["reason"], "not_written");

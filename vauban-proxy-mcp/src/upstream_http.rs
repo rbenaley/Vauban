@@ -350,6 +350,14 @@ impl std::fmt::Debug for Upstream {
     }
 }
 
+/// The error of a 404 that says only that the session is unknown: "session
+/// not found" (`-32001`), "invalid request" (`-32600`), or no code at all.
+fn names_no_session(error: &Value) -> bool {
+    error["code"]
+        .as_i64()
+        .is_none_or(|code| crate::rpc_codes::UPSTREAM_SESSION_UNKNOWN.contains(&code))
+}
+
 impl Upstream {
     /// HTTP/1.1 handshake on an already-connected stream (no `connect`).
     pub async fn handshake<IO>(io: IO, authority: &str) -> Result<Self, UpstreamError>
@@ -472,8 +480,12 @@ impl Upstream {
     /// forgotten it. A 404 to a request that carried a session id says that
     /// the server knows no such session: it ran nothing (MCP, "Session
     /// Management"), so the request is sent once more, after `still_live`.
-    /// A 404 that carries the result of this very request did run it: it is
-    /// the answer, and nothing is sent again.
+    /// A 404 that answers this very request (its id, with a result or an
+    /// error of its own) may have run it: it is the answer, and nothing is
+    /// sent again. The errors servers give an unknown session
+    /// ([`names_no_session`]) are not such an answer. After any other error
+    /// the session is renewed before the next request, in case the server
+    /// meant that.
     async fn in_session(
         &self,
         conn: &mut Connection,
@@ -498,10 +510,17 @@ impl Upstream {
             }
             let carried = !hello && self.session_id().is_some();
             let out = self.send(conn, bearer, identity, body, limit).await;
-            let forgotten = match &out {
-                Ok((404, answer)) => answer.get("result").is_none() || answer["id"] != body["id"],
-                Err(UpstreamError::Http { status: 404 }) => true,
-                _ => false,
+            let (forgotten, answered) = match &out {
+                Ok((404, answer)) => {
+                    let own = !body["id"].is_null() && answer["id"] == body["id"];
+                    let ran = own && answer.get("result").is_some();
+                    (
+                        !ran,
+                        own && answer.get("error").is_some_and(|e| !names_no_session(e)),
+                    )
+                }
+                Err(UpstreamError::Http { status: 404 }) => (true, false),
+                _ => (false, false),
             };
             if hello
                 && let Ok((200..300, answer)) = &out
@@ -517,7 +536,7 @@ impl Upstream {
             {
                 let mut s = self.session();
                 s.lost = true;
-                if renewed || s.hello.is_none() {
+                if answered || renewed || s.hello.is_none() {
                     return out;
                 }
             }

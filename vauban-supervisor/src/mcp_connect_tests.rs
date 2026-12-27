@@ -846,8 +846,9 @@ fn e2e_a_stopped_mcp_proxy_leaves_the_loop_to_the_others() {
     let running = service("proxy_ssh", side, process, said);
     let (held, all) = run_the_loop(&mut children, read, |read| pings(read, "proxy_ssh") >= 5);
     assert!(held, "SSH is served: {all:?}");
-    let ssh = running.join().unwrap();
+    let mut ssh = running.join().unwrap();
     assert_eq!(ssh.id(), pid);
+    assert!(ssh.wait().is_err(), "reaped when the loop stopped");
     let restarts: Vec<_> = children.values().map(|c| c.respawn_count).collect();
     assert_eq!(restarts, [0, 0]);
     assert!(
