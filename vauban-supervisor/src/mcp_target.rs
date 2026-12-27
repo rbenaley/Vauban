@@ -235,6 +235,9 @@ mod tests {
         assert!(is_own_address(Ipv4Addr::LOCALHOST.into()));
         // TEST-NET-1 is held by no machine.
         assert!(!is_own_address(Ipv4Addr::new(192, 0, 2, 1).into()));
+        // The same in IPv6; the documentation prefix is held by no machine.
+        assert!(is_own_address(Ipv6Addr::LOCALHOST.into()));
+        assert!(!is_own_address("2001:db8::1".parse().unwrap()));
     }
 
     #[test]

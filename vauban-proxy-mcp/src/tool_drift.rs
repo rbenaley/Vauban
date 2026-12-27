@@ -277,6 +277,15 @@ mod tests {
             );
         }
         assert_ne!(live.cards[0].fp(&plain), live.cards[0].fp(&covered));
+        // A card with no extras, approved as such: its own pin, not the one
+        // of an approval that saw no extras.
+        let bare = json!({"name": "echo", "description": "Echo",
+                          "inputSchema": {"type": "object"}});
+        let tools = [bare.clone()];
+        let live = LiveTools::new(&tools);
+        let pinned = live_card_fp(&bare, &def, &covered);
+        assert_eq!(live.cards[0].fp(&covered), pinned);
+        assert_ne!(pinned, live_card_fp(&bare, &def, &plain));
     }
     use serde_json::json;
     use shared::mcp_tool_fingerprint::schema_fingerprint;

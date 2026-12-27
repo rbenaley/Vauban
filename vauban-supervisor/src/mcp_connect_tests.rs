@@ -488,3 +488,371 @@ fn a_tunnel_key_that_cannot_be_read_stays_an_error() {
     assert!(ensure_mcp_tunnel_identity(&tls).is_err());
     assert!(std::path::Path::new(&key).is_dir());
 }
+
+// ---- answers that cannot be given -----------------------------------------
+
+/// Open one connection to a live server and hand it over.
+fn connect_once(b: &Bastion, server: &TcpListener, request_id: u64) {
+    let port = server.local_addr().unwrap().port();
+    b.guards
+        .connects
+        .start(asked(request_id, port), Duration::from_secs(5), |_| false)
+        .unwrap();
+    b.guards.connects.settle(&b.children);
+    assert_eq!(b.guards.connects.under_way(), 0, "its place is given back");
+}
+
+fn refusal(channel: &IpcChannel) -> String {
+    match channel.try_recv().unwrap() {
+        Message::TcpConnectResponse {
+            success: false,
+            error: Some(why),
+            ..
+        } => why,
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
+/// A proxy that cannot be given the socket: web is told the connection
+/// failed, and the proxy is never told of a socket it does not have.
+#[test]
+fn a_proxy_that_cannot_take_the_socket_is_a_failure_web_reads() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut b = bastion();
+    b.children.get_mut("proxy_mcp").unwrap().fd_passing_socket = None;
+    connect_once(&b, &server, 1);
+    assert_eq!(
+        refusal(&b.web),
+        "FD passing not available for target service"
+    );
+    assert!(answers(&b.proxy).is_empty());
+
+    let Bastion {
+        children,
+        web,
+        proxy,
+        fds,
+        guards,
+    } = bastion();
+    drop(fds);
+    let port = server.local_addr().unwrap().port();
+    let connects = &guards.connects;
+    let start = |id| connects.start(asked(id, port), Duration::from_secs(5), |_| false);
+    start(2).unwrap();
+    connects.settle(&children);
+    let why = refusal(&web);
+    assert!(
+        why.starts_with("Failed to pass connection to proxy"),
+        "{why}"
+    );
+    assert!(answers(&proxy).is_empty());
+}
+
+/// The proxy took the socket and its pipe is gone: web reads a failure, not
+/// a visit nobody serves.
+#[test]
+fn a_proxy_whose_pipe_is_gone_is_a_failure_web_reads() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let Bastion {
+        children,
+        web,
+        proxy,
+        fds: _fds,
+        guards,
+    } = bastion();
+    drop(proxy);
+    let port = server.local_addr().unwrap().port();
+    let connects = &guards.connects;
+    connects
+        .start(asked(1, port), Duration::from_secs(5), |_| false)
+        .unwrap();
+    connects.settle(&children);
+    let why = refusal(&web);
+    assert!(why.starts_with("Failed to notify proxy"), "{why}");
+}
+
+/// web left while its connection was opened, whether it succeeds or fails:
+/// the loop goes on, the proxy hears only of the one that succeeded, and the
+/// next connection is served.
+#[test]
+fn a_web_that_left_stops_no_connection() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let Bastion {
+        mut children,
+        web,
+        proxy,
+        fds: _fds,
+        guards,
+    } = bastion();
+    drop(web);
+    let connects = &guards.connects;
+    let start = |id, refused| {
+        connects
+            .start(asked(id, port), Duration::from_secs(5), move |_| refused)
+            .unwrap();
+    };
+    start(1, true);
+    connects.settle(&children);
+    start(2, false);
+    connects.settle(&children);
+    assert_eq!(answers(&proxy), [(2, true)]);
+    let (state, web) = child("web", 11);
+    children.insert("web".into(), state);
+    start(3, false);
+    connects.settle(&children);
+    assert_eq!(answers(&web), [(3, true)]);
+}
+
+/// Through the real broker handler: past the limit web is told at once that
+/// too many connections are being opened, and nothing is started.
+#[test]
+fn limit_a_connection_past_the_limit_is_told_at_once() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let b = bastion();
+    let connects = &b.guards.connects;
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    for id in 0..MAX_CONNECTS_PER_SERVER as u64 {
+        let gate = Arc::clone(&gate);
+        connects
+            .start(asked(id, port), Duration::from_secs(1), move |_| {
+                let (open, turn) = &*gate;
+                drop(
+                    turn.wait_while(open.lock().unwrap(), |open| !*open)
+                        .unwrap(),
+                );
+                true
+            })
+            .unwrap();
+    }
+    let sid = format!("past-the-limit-{port}");
+    handle_tcp_connect_request(
+        TcpConnectPayload {
+            request_id: 77,
+            session_id: sid.clone(),
+            host: "127.0.0.1".into(),
+            port,
+            target_service: Service::ProxyMcp,
+            session_token: tests::token_for_at("127.0.0.1", port, &sid, Service::ProxyMcp, "mcp"),
+        },
+        &b.children["web"].channel,
+        "web",
+        &b.children,
+        &crate::config::MailerConfig::default(),
+        &crate::config::LdapConfig::default(),
+        &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
+        &b.guards,
+    );
+    assert_eq!(refusal(&b.web), CONNECTS_BUSY);
+    assert_eq!(connects.under_way(), MAX_CONNECTS_PER_SERVER);
+    // What a log of the guards shows: how many, nothing of the visits.
+    let shown = format!("{connects:?}");
+    assert_eq!(shown, format!("McpConnects({MAX_CONNECTS_PER_SERVER})"));
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    connects.settle(&b.children);
+}
+
+/// A name with countless addresses: eight are tried, however many it has.
+#[test]
+fn limit_a_name_with_many_addresses_is_tried_eight_times() {
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let refused = connect_within(&[closed; 20], Duration::from_secs(2), |_| {
+        AddrDecision::Accept
+    })
+    .unwrap_err();
+    let said = refused.broker_message();
+    assert!(said.contains("tried 8/20"), "{said}");
+}
+
+// ---- the heartbeat ---------------------------------------------------------
+
+/// Bytes that are no message are one missed heartbeat, read once: the loop
+/// does not wait for more.
+#[test]
+fn attack_bytes_that_are_no_message_are_a_missed_heartbeat() {
+    let (mut state, proxy) = child("proxy_mcp", 12);
+    // A length header of zero.
+    let sent = unsafe { libc::write(proxy.write_fd(), [0u8; 4].as_ptr().cast(), 4) };
+    assert_eq!(sent, 4);
+    let began = Instant::now();
+    send_heartbeat("proxy_mcp", &mut state, &mut Vec::new());
+    assert!(began.elapsed() < PONG_WITHIN / 2);
+    assert_eq!(state.missed_heartbeats, 1);
+}
+
+/// A Pong one or two Pings late is an answer; three late is a miss.
+#[test]
+fn limit_a_pong_two_pings_late_is_an_answer() {
+    for (seq, missed) in [(8, 0), (7, 3)] {
+        let (mut state, proxy) = child("proxy_mcp", 12);
+        (state.heartbeat_seq, state.missed_heartbeats) = (9, 2);
+        let stats = ServiceStats::default();
+        proxy
+            .send(&Message::Control(ControlMessage::Pong { seq, stats }))
+            .unwrap();
+        send_heartbeat("proxy_mcp", &mut state, &mut Vec::new());
+        assert_eq!(state.missed_heartbeats, missed, "answered {seq} to 10");
+    }
+}
+
+// ---- the whole loop ---------------------------------------------------------
+
+/// A service that runs: it answers each Ping, says what it reads, and leaves
+/// when it is told to stop.
+fn service(
+    key: &'static str,
+    side: IpcChannel,
+    mut process: std::process::Child,
+    said: std::sync::mpsc::Sender<(&'static str, Message)>,
+) -> std::thread::JoinHandle<std::process::Child> {
+    std::thread::spawn(move || {
+        while let Ok(msg) = side.recv() {
+            match &msg {
+                Message::Control(ControlMessage::Ping { seq }) => {
+                    let (seq, stats) = (*seq, ServiceStats::default());
+                    let pong = Message::Control(ControlMessage::Pong { seq, stats });
+                    side.send(&pong).unwrap();
+                }
+                Message::Control(ControlMessage::Shutdown) => {
+                    drop(process.stdin.take());
+                    let _ = said.send((key, msg));
+                    break;
+                }
+                _ => {}
+            }
+            let _ = said.send((key, msg));
+        }
+        process
+    })
+}
+
+/// Run the supervisor's own loop on `children` until `done` holds for what
+/// the services read, then stop it as a signal does. `false`: `done` never
+/// held.
+fn run_the_loop(
+    children: &mut HashMap<String, ChildState>,
+    read: std::sync::mpsc::Receiver<(&'static str, Message)>,
+    done: impl Fn(&[(&'static str, Message)]) -> bool + Send + 'static,
+) -> (bool, Vec<(&'static str, Message)>) {
+    let mut config = SupervisorConfig::load_from_dir_with_env(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../config"),
+        crate::config::Environment::Development,
+    )
+    .unwrap();
+    config.mcp.allow_loopback_targets = true;
+    let watch = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut all = Vec::new();
+        while !done(&all) && Instant::now() < until {
+            all.extend(read.recv_timeout(Duration::from_millis(50)));
+        }
+        let held = done(&all);
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+        (held, all)
+    });
+    let every = Duration::from_millis(20);
+    let mut pipes = PipeStore::new(&topology_pairs()).unwrap();
+    let end = watchdog_loop(children, &config, &mut pipes, every, 3, 3, -1, None, None);
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    end.unwrap();
+    watch.join().unwrap()
+}
+
+fn pings(read: &[(&str, Message)], key: &str) -> usize {
+    read.iter()
+        .filter(|(k, m)| *k == key && matches!(m, Message::Control(ControlMessage::Ping { .. })))
+        .count()
+}
+
+/// The supervisor's loop itself: web asks for a connection to an MCP server
+/// and both sides are told, while every service is pinged; a stop then ends
+/// them all.
+#[test]
+fn e2e_the_loop_hands_over_an_mcp_connection_and_pings_everyone() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let Bastion {
+        mut children,
+        web,
+        proxy,
+        fds,
+        ..
+    } = bastion();
+    let sid = format!("whole-loop-{port}");
+    web.send(&Message::TcpConnectRequest {
+        request_id: 31,
+        session_id: sid.clone(),
+        host: "127.0.0.1".into(),
+        port,
+        target_service: Service::ProxyMcp,
+        session_token: tests::token_for_at("127.0.0.1", port, &sid, Service::ProxyMcp, "mcp"),
+    })
+    .unwrap();
+    let (said, read) = std::sync::mpsc::channel();
+    let mut services = Vec::new();
+    for (key, side) in [("web", web), ("proxy_mcp", proxy)] {
+        let process = tests::standing_process();
+        children.get_mut(key).unwrap().pid = process.id() as i32;
+        services.push(service(key, side, process, said.clone()));
+    }
+    let told = |read: &[(&str, Message)], key: &str| {
+        read.iter()
+            .filter(|(k, m)| {
+                let opened = matches!(
+                    m,
+                    Message::TcpConnectResponse {
+                        request_id: 31,
+                        success: true,
+                        ..
+                    }
+                );
+                *k == key && opened
+            })
+            .count()
+    };
+    let (held, all) = run_the_loop(&mut children, read, move |read| {
+        ["web", "proxy_mcp"]
+            .iter()
+            .all(|key| told(read, key) == 1 && pings(read, key) >= 3)
+    });
+    assert!(held, "{all:?}");
+    shared::ipc::recv_fd(fds.as_raw_fd()).expect("the socket itself");
+    assert!(children.values().all(|c| c.pid == -1), "all stopped");
+    for service in services {
+        assert!(service.join().unwrap().wait().is_err(), "and reaped");
+    }
+}
+
+/// The supervisor's loop with an MCP proxy that is stopped for good: SSH is
+/// pinged and keeps its process, nobody is restarted for it.
+#[test]
+fn e2e_a_stopped_mcp_proxy_leaves_the_loop_to_the_others() {
+    let (mut stopped, proxy) = child("proxy_mcp", 0);
+    stopped.missed_heartbeats = 9;
+    let (mut ssh, side) = child("proxy_ssh", 0);
+    let process = tests::standing_process();
+    let pid = process.id();
+    ssh.pid = pid as i32;
+    let mut children = HashMap::from([
+        ("proxy_mcp".to_string(), stopped),
+        ("proxy_ssh".to_string(), ssh),
+    ]);
+    let (said, read) = std::sync::mpsc::channel();
+    let running = service("proxy_ssh", side, process, said);
+    let (held, all) = run_the_loop(&mut children, read, |read| pings(read, "proxy_ssh") >= 5);
+    assert!(held, "SSH is served: {all:?}");
+    let mut ssh = running.join().unwrap();
+    assert_eq!(ssh.id(), pid);
+    assert!(ssh.wait().is_err(), "reaped when the loop stopped");
+    let restarts: Vec<_> = children.values().map(|c| c.respawn_count).collect();
+    assert_eq!(restarts, [0, 0]);
+    assert!(
+        proxy.try_recv().is_err(),
+        "the stopped proxy is told nothing"
+    );
+}

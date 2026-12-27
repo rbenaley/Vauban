@@ -9422,7 +9422,7 @@ mod tests {
     }
 
     /// A process standing for the MCP proxy, alive until its input closes.
-    fn standing_process() -> std::process::Child {
+    pub(super) fn standing_process() -> std::process::Child {
         std::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())

@@ -74,6 +74,14 @@ mod tests {
         json!({ "tools": tools })
     }
 
+    /// A list with no `tools` is an empty one, never an error of its own.
+    #[test]
+    fn a_list_without_tools_is_an_empty_page() {
+        for list in [json!({}), json!({"tools": null}), json!({"tools": "x"})] {
+            assert_eq!(page(list, None), Ok(json!({"tools": []})));
+        }
+    }
+
     #[test]
     fn a_short_list_is_one_page_without_a_cursor() {
         let all = list(&[3, 4]);

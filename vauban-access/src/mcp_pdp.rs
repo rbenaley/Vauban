@@ -1115,6 +1115,27 @@ mod tests {
         }
     }
 
+    /// The database is reached and the read of the mission fails (a table
+    /// taken away, a right removed): that is no "no mission" either, and
+    /// nothing is kept in memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attack_a_failed_read_on_a_good_connection_is_not_a_missing_mission() {
+        let url = format!("{}?options=-csearch_path%3Dnowhere", test_db_url());
+        let pool = crate::db::create_pool_sandboxed(&url, 1).unwrap();
+        drop(pool.get().await.expect("the connection itself is good"));
+        let sid = sid();
+        match handle(Some(&pool), echo_check(&sid, "m", "r")).await {
+            AccessResponse::Error(e) => {
+                assert!(
+                    e.starts_with("mandate not read: select mcp_mandates"),
+                    "{e}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!lock_store().contains_key(&sid));
+    }
+
     /// A step access allowed but could not store is answered as an error:
     /// the proxy sends nothing, so the step is free for the next try.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
