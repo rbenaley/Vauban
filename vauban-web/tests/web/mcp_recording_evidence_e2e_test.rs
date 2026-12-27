@@ -107,6 +107,15 @@ async fn proxy_seals(rig: &Rig) {
     .unwrap();
 }
 
+/// A pool of one connection to the test database.
+fn one_connection(app: &TestApp) -> vauban_web::db::DbPool {
+    use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+    use diesel_async::pooled_connection::deadpool::Pool;
+    let url = secrecy::ExposeSecret::expose_secret(&app.app_state.config.database.url);
+    let manager = AsyncDieselConnectionManager::<diesel_async::AsyncPgConnection>::new(url);
+    Pool::builder(manager).max_size(1).build().unwrap()
+}
+
 /// A visit ended an hour ago, its files as the proxy left them.
 async fn sealed(app: &TestApp) -> Rig {
     let rig = Rig::new(app, true, 3_600).await;
@@ -415,7 +424,7 @@ async fn attack_a_recording_that_cannot_be_checked_is_not_shown() {
     // Its alteration is said in the audit log, and not marked.
     note_alteration(
         &down.db_pool,
-        down.audit_client.as_deref(),
+        down.audit_client.clone(),
         rig.uuid,
         "session.cast",
     )
@@ -444,6 +453,41 @@ async fn attack_a_recording_that_cannot_be_checked_is_not_shown() {
 /// Sixteen readers of a changed recording at once: none gets it.
 #[tokio::test]
 #[serial]
+async fn attack_a_silent_database_or_a_closed_page_does_not_hold_the_audit_line() {
+    let app = TestApp::spawn().await;
+    let rig = sealed(app).await;
+    proxy_seals(&rig).await;
+    // One connection, taken: the database neither answers nor refuses.
+    let mut state = rig.state.clone();
+    state.db_pool = one_connection(app);
+    let held = state.db_pool.get().await.unwrap();
+    let audit = state.audit_client.clone();
+    let noting = note_alteration(&state.db_pool, audit, rig.uuid, "session.cast");
+    // The reader closes the page at once.
+    let left = tokio::time::timeout(std::time::Duration::from_millis(50), noting).await;
+    assert!(left.is_err());
+    for _ in 0..1_000 {
+        if alterations(&rig) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(alterations(&rig), 1);
+    // Marked as soon as the database answers again.
+    drop(held);
+    for _ in 0..500 {
+        if marked(app, &rig).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(marked(app, &rig).await);
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+#[tokio::test]
+#[serial]
 async fn battle_no_reader_of_a_changed_recording_gets_it() {
     let app = TestApp::spawn().await;
     let rig = sealed(app).await;
@@ -456,7 +500,7 @@ async fn battle_no_reader_of_a_changed_recording_gets_it() {
     assert!(marked(app, &rig).await);
     assert_eq!(alterations(&rig), 1, "one line, however many read it");
     // A reader that looked before the mark comes last.
-    let audit = rig.state.audit_client.as_deref();
+    let audit = rig.state.audit_client.clone();
     note_alteration(&rig.state.db_pool, audit, rig.uuid, "seal").await;
     assert_eq!(alterations(&rig), 1);
     let mut conn = app.get_conn().await;

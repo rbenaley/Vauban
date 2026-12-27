@@ -9,6 +9,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek};
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
@@ -197,7 +198,7 @@ pub async fn keep_from_proxy(
             .map_err(|e| e.to_string())?
     };
     if differs {
-        note_alteration(&state.db_pool, state.audit_client.as_deref(), session, SEAL).await;
+        note_alteration(&state.db_pool, state.audit_client.clone(), session, SEAL).await;
     }
     Ok(())
 }
@@ -234,15 +235,29 @@ impl Drop for Marking {
     }
 }
 
+/// Longest wait to learn that another reader already marked a recording.
+const ALTERED_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`mark_altered`], to its end even when the reader has gone.
+pub async fn note_alteration(
+    pool: &DbPool,
+    audit: Option<Arc<AuditClient>>,
+    session: Uuid,
+    part: &'static str,
+) {
+    let pool = pool.clone();
+    let marks = tokio::spawn(async move {
+        mark_altered(&pool, audit.as_deref(), session, part).await;
+    });
+    if let Err(e) = marks.await {
+        tracing::error!(session_id = %session, error = %e, "altered MCP recording: marking stopped");
+    }
+}
+
 /// Mark a recording as changed. The audit line comes first; when the audit
 /// log refuses it, nothing is marked and the next reading says it again.
 /// `audit` is absent in a test router only.
-pub async fn note_alteration(
-    pool: &DbPool,
-    audit: Option<&AuditClient>,
-    session: Uuid,
-    part: &str,
-) {
+async fn mark_altered(pool: &DbPool, audit: Option<&AuditClient>, session: Uuid, part: &str) {
     tracing::error!(session_id = %session, part, "MCP recording differs from its seal");
     let Some(_marking) = Marking::claim(session) else {
         return;
@@ -250,10 +265,12 @@ pub async fn note_alteration(
     let noted = async {
         // Another reader may have marked it since this one looked. A database
         // that does not answer never silences the audit line.
-        let seal = match pool.get().await {
-            Ok(mut conn) => read(&mut conn, session).await.ok().flatten(),
-            Err(_) => None,
+        let look = async {
+            let mut conn = pool.get().await.ok()?;
+            read(&mut conn, session).await.ok()?
         };
+        let look = tokio::time::timeout(ALTERED_LOOK, look).await;
+        let seal = look.ok().flatten();
         if seal.is_some_and(|seal| seal.altered_at.is_some()) {
             return Ok(0);
         }
@@ -339,7 +356,7 @@ pub async fn open(state: &AppState, session: Uuid, dir: &str, part: Part) -> App
     }
     note_alteration(
         &state.db_pool,
-        state.audit_client.as_deref(),
+        state.audit_client.clone(),
         session,
         part.file_name(),
     )
@@ -359,7 +376,7 @@ pub async fn body(
             let state = state.clone();
             let changed = move || {
                 std::mem::drop(tokio::spawn(async move {
-                    let audit = state.audit_client.as_deref();
+                    let audit = state.audit_client.clone();
                     note_alteration(&state.db_pool, audit, session, part.file_name()).await;
                 }));
             };
@@ -462,7 +479,6 @@ mod tests {
     use futures_util::StreamExt as _;
     use proptest::prelude::*;
     use std::io::Write as _;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn file(content: &[u8]) -> File {

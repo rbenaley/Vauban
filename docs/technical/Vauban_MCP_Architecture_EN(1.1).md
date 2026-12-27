@@ -1375,6 +1375,12 @@ it comes. A supervisor who closes the page stops nothing. A request that
 closes while its decision is being audited or sent never comes back to
 the list.
 
+The list redraws itself as requests come and go. An Approve or a Deny
+clicked less than one second after its own row appeared or moved is not
+sent, and the page says to check the request and click again
+(`settled-rows.js`): a request that closes never puts another one under the
+pointer. A row that did not move is not held back.
+
 ### 6.2 Mission Seal in One Sentence
 
 The agent **announces** a plan. A human **approves the Contract**.
@@ -2041,7 +2047,8 @@ The digests that decide are kept elsewhere.
 - *Altered.* Player and download answer 409. One `McpRecordingFinalized`
   line with `event` `mcp_recording_altered` goes to the WORM log (`part`:
   the file, or `seal` when two seals disagree), one however many read it at
-  once, then the recording is marked for good, even if the original file comes back. While the audit service
+  once, written even if the reader leaves or the database does not answer, then
+  the recording is marked for good, even if the original file comes back. While the audit service
   refuses the line, nothing is shown and the next reading says it again.
 - *Limits.* Digests read from the folder prove only that nothing changed
   since web's first look. Someone who can write the files **and** the
@@ -2153,9 +2160,10 @@ host within 512 bytes; a password ending in `host:` and 1 to 5 digits
 then `/` reads as a port and is the one shape kept). A value nested
 deeper than 128 levels is masked whole. The scan is linear in the text
 (at most 32 reads per byte; an escaped text inside a broken one is read again at each of its levels): a hostile mebibyte is masked in
-milliseconds. A cookie name is read at most 64 bytes past a character that
-no name holds (`MAX_ODD_NAME`), so a text of names that never end is not read
-again from each of them.
+milliseconds. A cookie name with no value ends its mask at the first
+character no name holds; one that goes on for more than 64 bytes past it
+(`MAX_ODD_NAME`) is masked whole, so a text of names that never end is not
+read again from each of them.
 
 The agent writes the text the masks are found in, so a mask in free text
 ends where the secret ends: at a separator (`;`, `|`, `&`), a line break,
@@ -3043,6 +3051,9 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Secrets never reach a recording in clear: every added secret form sent by the agent and echoed by the server is `***` in the JSONL, the cast and `meta.json`, while the agent reads its answer as sent (`attack_no_added_secret_form_reaches_the_recording`, `e2e_recording_masks_every_added_secret_shape`); a JSON text giving a key twice records no value of it (`attack_a_json_text_giving_a_key_twice_never_records_its_secret`); a hostile `eyJ-` text does not stall the call (`attack_a_hostile_text_does_not_stall_the_recording`); a refused call keeps only `{bytes, blake3}` of its arguments (`attack_refused_arguments_are_recorded_as_a_digest`); a refusal whose line fills the recording (its tool name is kept) ends the visit with `recording_limit` (`attack_a_refusal_that_fills_the_recording_ends_the_visit`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `mcp_fix_e2e_tests.rs` |
 | A visit's recording is bounded: an agent that floods its recording is ended with `recording_limit` (this request and every later one), the server ran only recorded calls, web is told once, the seal says partial and counts the refused event (`attack_a_visit_that_fills_its_recording_is_terminated`); a large answer past the cap is still recorded, then the visit ends (`attack_a_large_answer_past_the_cap_is_still_recorded`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | A visit whose disk is slow holds no other visit, once open or while its recording opens (`a_visit_held_by_its_disk_holds_no_other`, `attack_a_recording_being_opened_holds_no_other`) | `vauban-proxy-mcp/src/mcp_recording.rs` |
+| A visit that keeps its disk busy blocks neither another visit's requests nor its own termination (`attack_a_visit_waiting_on_its_disk_blocks_neither_another_nor_the_kill_switch`); a large recording is sealed away from the workers (`sealing_a_large_recording_leaves_the_worker_to_the_others`, `a_recording_is_read_again_off_the_workers_only`); lines kept for a visit that ends before its first one are counted as missing (`lines_kept_for_a_visit_that_ends_first_are_counted`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `vauban-proxy-mcp/src/mcp_recording.rs` |
+| The audit line of a changed recording waits neither for a silent database nor for the reader (`attack_a_silent_database_or_a_closed_page_does_not_hold_the_audit_line`) | `vauban-web/tests/web/mcp_recording_evidence_e2e_test.rs` |
+| In the approval queue, a click on a row that moved less than a second ago decides nothing, and new rows stop no decision (`attack_a_click_on_a_row_that_just_moved_approves_nothing`, run with Node.js; `the_approval_queue_is_watched_by_the_script`) | `vauban-web/tests/web/mcp_settled_rows_runtime_test.rs` |
 | However many contestations are opened, the one that waits longest stays first in the queue (`attack_no_flood_of_contestations_hides_one_that_waits`) | `vauban-web/tests/web/mcp_contestation_claims_e2e_test.rs` |
 | A refusal flood ends the visit: a hundred and one policy refusals of every kind (tool not granted, forbidden key, unknown key, refused `id`, tool not approved) end it while a good call in between still passes (`attack_a_hundred_and_one_policy_refusals_end_the_visit`); plan refusals count (`attack_a_flood_of_plan_refusals_ends_the_visit`); access down, a paused visit, a throttle and an unverifiable server, a hundred and fifty each, do not (`attack_retryable_refusals_are_no_flood_but_policy_refusals_are`); refusals more than a minute apart do not add up (`attack_refusals_spread_over_more_than_a_minute_are_no_flood`); a drifted (quarantined) tool's refusals, coalesced in the WORM log, are no flood while policy refusals still are (`attack_a_drifted_tools_refusals_are_no_flood_but_policy_refusals_are`); a perimeter drift right after a hundred policy refusals, found by access, by the proxy or on a spent plan ticket, reaches web as the drift notice alone while the visit is live, never pre-empted by `refusal_flood` (`a_perimeter_drift_after_a_hundred_refusals_is_never_a_refusal_flood`, `vauban-proxy-mcp/src/mcp_main_tests.rs`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | A retry loop cannot fill the shared WORM queue nor the visit's recording: a throttle loop, a quarantined tool and a paused visit retried keep ten JSONL lines a minute and the count in the JSONL at the end, a poll of a pending call and a replay of a done step keep every JSONL line, each sends ten WORM lines a minute and one coalesced line at the end; another visit's line still reaches the queue; a policy refusal is never coalesced (`attack_a_throttle_loop_reaches_the_worm_coalesced`, `attack_a_refusal_loop_keeps_a_bystanders_worm_share`, `attack_polling_a_pending_call_reaches_the_worm_coalesced`, `attack_a_replay_loop_reaches_the_worm_coalesced`, `attack_policy_refusals_all_reach_the_worm`); three thousand `relay_busy` answers on a 64 KiB recording never end the visit on `recording_limit`, ten are written and the rest counted before `session_end` (`attack_thousands_of_busy_refusals_never_fill_the_recording`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs` |
@@ -3262,7 +3273,9 @@ Three behaviours look like shortcuts and are kept on purpose:
   lock of its recording inside the request handler. That is what guarantees
   the intent line is on disk before the upstream call; a slow disk slows the
   visit down instead of reordering or losing evidence. Each recording has its
-  own lock, so a write that waits holds no other visit.
+  own lock, and nothing that the visits share is held while one waits, so a
+  slow disk holds no other visit and no termination. The files are read again
+  for the seal away from the async workers.
 - **A result line can fail after the upstream ran.** If the `phase:"result"`
   line cannot be written, the agent gets `-32010 recording_sync_failed`
   even though the tool ran. The intent line already proves the call was

@@ -229,7 +229,7 @@ impl HydratorDb for DieselHydratorDb {
         if let Some(session) = altered {
             mcp_evidence::note_alteration(
                 &self.pool,
-                self.audit.as_deref(),
+                self.audit.clone(),
                 session,
                 mcp_evidence::SEAL,
             )

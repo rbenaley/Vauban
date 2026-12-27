@@ -39,6 +39,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
@@ -360,9 +361,6 @@ pub const RECORDING_LIMIT_SENTENCE: &str =
     "Session closed because its recording reached the size limit. Open a new session to continue.";
 
 struct ActiveRecording {
-    /// The cap was reached: no new event is written; only the results of
-    /// calls already announced and the end line still are.
-    full: bool,
     /// Events this recording misses: refused once it was full or while it
     /// was being created, or not written (disk error). The end line says how
     /// many, so the cut is never silent.
@@ -389,7 +387,14 @@ struct ActiveRecording {
 /// One visit's recording under a lock of its own: a disk that is slow for
 /// one visit holds no other. `None` once the end line is written, so an
 /// append that comes late finds no recording.
-type Recording = Arc<Mutex<Option<ActiveRecording>>>;
+type Recording = Arc<VisitRecording>;
+struct VisitRecording {
+    /// The cap was reached: no new event is written; only the results of
+    /// calls already announced and the end line still are. Read without the lock below: every request asks,
+    /// under the lock of all visits, and must not wait for this one's disk.
+    full: AtomicBool,
+    active: Mutex<Option<ActiveRecording>>,
+}
 /// `None` once the recording is open, or will not be.
 type Early = Arc<Mutex<Option<EarlyLines>>>;
 
@@ -437,6 +442,20 @@ struct EarlyLines {
 /// Most lines kept for one visit while its recording is being created.
 pub(crate) const MAX_EARLY_LINES: usize = 64;
 
+/// See [`McpRecording::busy_disk`]: free again once dropped.
+#[cfg(test)]
+pub(crate) struct BusyDisk(Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>);
+
+#[cfg(test)]
+impl Drop for BusyDisk {
+    fn drop(&mut self) {
+        if let Some((go, thread)) = self.0.take() {
+            drop(go);
+            let _ = thread.join();
+        }
+    }
+}
+
 impl McpRecording {
     pub fn from_env(lease_tx: Option<RecordingLeaseTx>) -> Self {
         let storage_base = std::env::var("VAUBAN_RECORDING_STORAGE_PATH")
@@ -458,7 +477,7 @@ impl McpRecording {
     /// The visit's recording reached its cap: the visit must end.
     pub fn is_full(&self, session_id: &str) -> bool {
         self.recording(session_id)
-            .is_some_and(|rec| hold(&rec).as_ref().is_some_and(|r| r.full))
+            .is_some_and(|rec| rec.full.load(Ordering::Acquire))
     }
 
     pub(crate) fn with_storage(storage_base: PathBuf, lease_tx: Option<RecordingLeaseTx>) -> Self {
@@ -533,14 +552,15 @@ impl McpRecording {
 
         let header = cast_header_line(session_id);
         let header_bytes = header.as_bytes();
-        cast.write_all(header_bytes)?;
-        cast.sync_all()?;
+        off_the_workers(|| {
+            cast.write_all(header_bytes)?;
+            cast.sync_all()
+        })?;
 
         let mut cast_hasher = blake3::Hasher::new();
         cast_hasher.update(header_bytes);
 
         let rec = ActiveRecording {
-            full: false,
             refused_events: 0,
             broken: false,
             cast_len: header_bytes.len() as u64,
@@ -556,7 +576,10 @@ impl McpRecording {
             relative_cast,
             relative_meta,
         };
-        let rec = Arc::new(Mutex::new(Some(rec)));
+        let rec = Arc::new(VisitRecording {
+            full: AtomicBool::new(false),
+            active: Mutex::new(Some(rec)),
+        });
         hold(&self.inner.sessions).insert(session_id.to_string(), rec);
         info!(session_id = %session_id, "MCP JSONL+cast recording opened");
         Ok(())
@@ -571,18 +594,34 @@ impl McpRecording {
     }
 
     /// No line is kept for later any more; waits for [`Self::opened`] when it
-    /// runs.
-    fn forget_early(&self, session_id: &str) {
+    /// runs. Says how many lines are lost with it.
+    fn forget_early(&self, session_id: &str) -> u64 {
         let early = hold(&self.inner.opening).remove(session_id);
-        if let Some(early) = early {
-            off_the_workers(|| *hold(&early) = None);
-        }
+        early
+            .and_then(|early| off_the_workers(|| hold(&early).take()))
+            .map_or(0, |early| early.lines.len() as u64 + early.refused)
+    }
+
+    /// Test helper: the disk of this visit does not answer until the end of
+    /// what is returned.
+    #[cfg(test)]
+    pub(crate) fn busy_disk(&self, session_id: &str) -> BusyDisk {
+        let disk = self.recording(session_id).expect("a recording");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (held, is_held) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _disk = hold(&disk.active);
+            held.send(()).expect("the test waits");
+            wait.recv_timeout(Duration::from_secs(20)).ok();
+        });
+        is_held.recv().expect("the disk is held");
+        BusyDisk(Some((go, thread)))
     }
 
     #[cfg(test)]
     fn with_active<T>(&self, session_id: &str, f: impl FnOnce(&mut ActiveRecording) -> T) -> T {
         let rec = self.recording(session_id).expect("a recording");
-        f(hold(&rec).as_mut().expect("an open recording"))
+        f(hold(&rec.active).as_mut().expect("an open recording"))
     }
 
     /// The visit is known and its recording comes next: until
@@ -604,7 +643,7 @@ impl McpRecording {
             let early = held.as_mut().and_then(|e| e.take()).unwrap_or_default();
             if early.refused > 0
                 && let Some(rec) = self.recording(session_id)
-                && let Some(rec) = hold(&rec).as_mut()
+                && let Some(rec) = hold(&rec.active).as_mut()
             {
                 rec.refused_events += early.refused;
             }
@@ -623,7 +662,7 @@ impl McpRecording {
         self.forget_early(session_id);
         let rec = hold(&self.inner.sessions).remove(session_id);
         if let Some(rec) = rec {
-            off_the_workers(|| hold(&rec).take());
+            off_the_workers(|| hold(&rec.active).take());
         }
     }
 
@@ -717,9 +756,12 @@ impl McpRecording {
         jsonl_bytes: &[u8],
         capped: bool,
     ) -> io::Result<()> {
-        let rec = self.recording(session_id);
-        let mut held = rec.as_ref().map(|rec| hold(rec));
-        let Some(rec) = held.as_mut().and_then(|rec| rec.as_mut()) else {
+        let visit = self.recording(session_id);
+        let mut held = visit.as_ref().map(|visit| (visit, hold(&visit.active)));
+        let Some((visit, rec)) = held
+            .as_mut()
+            .and_then(|(visit, rec)| rec.as_mut().map(|rec| (visit, rec)))
+        else {
             if self.fd_lease_required() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -728,12 +770,12 @@ impl McpRecording {
             }
             return self.append_fallback(session_id, payload, jsonl_bytes);
         };
-        if capped && (rec.full || rec.total_bytes + jsonl_bytes.len() as u64 > self.inner.max_bytes)
-        {
-            if !rec.full {
+        let full = visit.full.load(Ordering::Acquire);
+        if capped && (full || rec.total_bytes + jsonl_bytes.len() as u64 > self.inner.max_bytes) {
+            if !full {
                 warn!(session_id, "MCP recording reached its cap; the visit ends");
             }
-            rec.full = true;
+            visit.full.store(true, Ordering::Release);
             rec.refused_events += 1;
             return Err(io::Error::other(RECORDING_LIMIT));
         }
@@ -845,7 +887,7 @@ impl McpRecording {
             "partial": partial,
         });
 
-        self.forget_early(session_id);
+        let missed = self.forget_early(session_id);
 
         // The end line is written before the recording is let go, and it stays
         // in the map until then: a late append finds it closed and never writes between the last event
@@ -854,10 +896,12 @@ impl McpRecording {
         let claimed = self.recording(session_id);
         let extracted = off_the_workers(|| {
             let claimed = claimed?;
-            let mut held = hold(&claimed);
+            let mut held = hold(&claimed.active);
             held.take().map(|mut rec| {
+                rec.refused_events += missed;
+                let full = claimed.full.load(Ordering::Acquire);
                 let mut end = end.clone();
-                if rec.full || rec.refused_events > 0 {
+                if full || rec.refused_events > 0 {
                     // A recording that hit its cap, or could not write a
                     // line, misses events: the end says so, and how many.
                     end["partial"] = json!(true);
@@ -869,14 +913,15 @@ impl McpRecording {
                 if let Err(e) = Self::append_or_miss(&mut rec, &end_payload, end_line.as_bytes()) {
                     error!(session_id = %session_id, error = %e, "JSONL session_end write failed");
                 }
-                rec
+                let partial = partial || full || rec.refused_events > 0;
+                (rec, partial)
             })
         });
         if extracted.is_some() {
             hold(&self.inner.sessions).remove(session_id);
         }
 
-        let Some(mut rec) = extracted else {
+        let Some((mut rec, partial)) = extracted else {
             if self.fd_lease_required() {
                 debug!(session_id = %session_id, "MCP recording already finalized (or never opened)");
                 return None;
@@ -887,94 +932,22 @@ impl McpRecording {
             return self.finalize_from_disk(session_id, partial).await;
         };
 
-        let _ = rec.jsonl.sync_all();
-        let _ = rec.cast.sync_all();
-        let partial = partial || rec.full || rec.refused_events > 0;
         let refused_events = rec.refused_events;
-
         let duration_ms = rec.started.elapsed().as_millis() as u64;
-        let written = (
-            rec.hasher.finalize().to_hex().to_string(),
-            rec.cast_hasher.finalize().to_hex().to_string(),
-        );
-        // One line at a time: a large recording is never held in memory.
-        let check = match verify_streaming(&mut rec.jsonl, &mut rec.cast) {
-            Ok(check) => check,
-            Err(e) => {
-                error!(session_id = %session_id, error = %e, "recording re-read failed at finalize");
-                return self
-                    .seal_after_read(
-                        session_id,
-                        &rec.relative_jsonl,
-                        &rec.relative_cast,
-                        &rec.relative_meta,
-                        written.0,
-                        written.1,
-                        rec.total_bytes,
-                        rec.total_events,
-                        duration_ms,
-                        true,
-                        false,
-                        refused_events,
-                    )
-                    .await;
-            }
-        };
-        // The files must still hold what this proxy wrote. When they do not,
-        // the seal carries the digests of what was written: no reading of
-        // the changed files can match them.
-        // A line the disk cut and kept is no change by someone else: the
-        // files are sealed as they are, and said incomplete. What stands
-        // before that line must still be what was written.
-        let untouched = if rec.broken {
-            begins_with(&mut rec.jsonl, rec.total_bytes, &written.0).unwrap_or(false)
-                && begins_with(&mut rec.cast, rec.cast_len, &written.1).unwrap_or(false)
-        } else {
-            check.digest == written.0 && check.cast_digest == written.1
-        };
-        let written = if rec.broken && untouched {
-            (check.digest.clone(), check.cast_digest.clone())
-        } else {
-            written
-        };
-        let (equivalence_verified, forced_partial) = match check.mirrors {
-            _ if !untouched => {
-                error!(
-                    session_id = %session_id,
-                    "MCP recording changed on disk during the visit — sealed with the digests of what was written"
-                );
-                (false, true)
-            }
-            Ok(true) => (true, partial),
-            Ok(false) => {
-                error!(
-                    session_id = %session_id,
-                    "MCP cast≢jsonl at finalize — sealing as partial"
-                );
-                (false, true)
-            }
-            Err(e) => {
-                error!(
-                    session_id = %session_id,
-                    error = %e,
-                    "MCP cast parse failed at finalize — sealing as partial"
-                );
-                (false, true)
-            }
-        };
-
+        // Up to the cap is read again: never on a worker the others need.
+        let read = off_the_workers(|| reread(session_id, &mut rec, partial));
         self.seal_after_read(
             session_id,
             &rec.relative_jsonl,
             &rec.relative_cast,
             &rec.relative_meta,
-            written.0,
-            written.1,
-            check.bytes,
-            check.events,
+            read.digest,
+            read.cast_digest,
+            read.bytes,
+            read.events,
             duration_ms,
-            forced_partial,
-            equivalence_verified,
+            read.partial,
+            read.equivalence_verified,
             refused_events,
         )
         .await
@@ -1115,9 +1088,10 @@ impl McpRecording {
             }
             match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
                 Ok(Ok(Ok(mut file))) => {
-                    file.write_all(&payload)?;
-                    file.sync_all()?;
-                    return Ok(());
+                    return off_the_workers(|| {
+                        file.write_all(&payload)?;
+                        file.sync_all()
+                    });
                 }
                 Ok(Ok(Err(e))) => {
                     return Err(io::Error::other(format!(
@@ -1136,7 +1110,95 @@ impl McpRecording {
                 }
             }
         }
-        write_bytes_synced(&self.inner.storage_base.join(relative_meta), &payload)
+        let path = self.inner.storage_base.join(relative_meta);
+        off_the_workers(|| write_bytes_synced(&path, &payload))
+    }
+}
+
+/// What the files of an ended recording hold, for its seal.
+struct Reread {
+    digest: String,
+    cast_digest: String,
+    bytes: u64,
+    events: u64,
+    partial: bool,
+    equivalence_verified: bool,
+}
+
+/// Read both files again, whole, against what this proxy wrote.
+fn reread(session_id: &str, rec: &mut ActiveRecording, partial: bool) -> Reread {
+    let _ = rec.jsonl.sync_all();
+    let _ = rec.cast.sync_all();
+
+    let written = (
+        rec.hasher.finalize().to_hex().to_string(),
+        rec.cast_hasher.finalize().to_hex().to_string(),
+    );
+    // One line at a time: a large recording is never held in memory.
+    let check = match verify_streaming(&mut rec.jsonl, &mut rec.cast) {
+        Ok(check) => check,
+        Err(e) => {
+            error!(session_id = %session_id, error = %e, "recording re-read failed at finalize");
+            return Reread {
+                digest: written.0,
+                cast_digest: written.1,
+                bytes: rec.total_bytes,
+                events: rec.total_events,
+                partial: true,
+                equivalence_verified: false,
+            };
+        }
+    };
+    // The files must still hold what this proxy wrote. When they do not,
+    // the seal carries the digests of what was written: no reading of
+    // the changed files can match them.
+    // A line the disk cut and kept is no change by someone else: the
+    // files are sealed as they are, and said incomplete. What stands
+    // before that line must still be what was written.
+    let untouched = if rec.broken {
+        begins_with(&mut rec.jsonl, rec.total_bytes, &written.0).unwrap_or(false)
+            && begins_with(&mut rec.cast, rec.cast_len, &written.1).unwrap_or(false)
+    } else {
+        check.digest == written.0 && check.cast_digest == written.1
+    };
+    let written = if rec.broken && untouched {
+        (check.digest.clone(), check.cast_digest.clone())
+    } else {
+        written
+    };
+    let (equivalence_verified, forced_partial) = match check.mirrors {
+        _ if !untouched => {
+            error!(
+                session_id = %session_id,
+                "MCP recording changed on disk during the visit — sealed with the digests of what was written"
+            );
+            (false, true)
+        }
+        Ok(true) => (true, partial),
+        Ok(false) => {
+            error!(
+                session_id = %session_id,
+                "MCP cast≢jsonl at finalize — sealing as partial"
+            );
+            (false, true)
+        }
+        Err(e) => {
+            error!(
+                session_id = %session_id,
+                error = %e,
+                "MCP cast parse failed at finalize — sealing as partial"
+            );
+            (false, true)
+        }
+    };
+
+    Reread {
+        digest: written.0,
+        cast_digest: written.1,
+        bytes: check.bytes,
+        events: check.events,
+        partial: forced_partial,
+        equivalence_verified,
     }
 }
 
@@ -1246,7 +1308,7 @@ mod tests {
             .unwrap();
         {
             let held = rec.recording(sid).unwrap();
-            let mut guard = held.lock().unwrap();
+            let mut guard = held.active.lock().unwrap();
             let active = guard.as_mut().unwrap();
             let ro = dir.join("read-only");
             fs::write(&ro, b"").unwrap();
@@ -1306,18 +1368,9 @@ mod tests {
         let (slow, other) = ("slow-visit", "other-visit");
         rec.open_session(slow).await.unwrap();
         rec.open_session(other).await.unwrap();
-        let disk = rec.recording(slow).unwrap();
         let line = json!({"event": "tools/call"});
         for ends in [false, true] {
-            let (go, wait) = std::sync::mpsc::channel::<()>();
-            let (held, is_held) = std::sync::mpsc::channel();
-            let disk = Arc::clone(&disk);
-            let busy = std::thread::spawn(move || {
-                let _disk = disk.lock().unwrap();
-                held.send(()).unwrap();
-                wait.recv_timeout(Duration::from_secs(20)).ok();
-            });
-            is_held.recv().unwrap();
+            let disk = rec.busy_disk(slow);
             let (r, l) = (rec.clone(), line.clone());
             let waits = tokio::spawn(async move {
                 if ends {
@@ -1331,10 +1384,9 @@ mod tests {
             let passes = tokio::spawn(async move { r.append_jsonl(other, l) });
             let passed = tokio::time::timeout(Duration::from_secs(5), passes).await;
             assert!(!waits.is_finished());
-            go.send(()).unwrap();
+            drop(disk);
             passed.expect("held by the other visit").unwrap().unwrap();
             assert!(waits.await.unwrap());
-            busy.join().unwrap();
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1349,15 +1401,7 @@ mod tests {
         rec.expect_session(slow);
         rec.open_session(slow).await.unwrap();
         rec.expect_session(other);
-        let disk = rec.recording(slow).unwrap();
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        let (held, is_held) = std::sync::mpsc::channel();
-        let busy = std::thread::spawn(move || {
-            let _disk = disk.lock().unwrap();
-            held.send(()).unwrap();
-            wait.recv_timeout(Duration::from_secs(20)).ok();
-        });
-        is_held.recv().unwrap();
+        let disk = rec.busy_disk(slow);
         let r = rec.clone();
         let opens = tokio::spawn(async move { r.opened(slow, json!({"event": "session_open"})) });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1368,14 +1412,73 @@ mod tests {
         let r = rec.clone();
         let late = tokio::spawn(async move { r.append_jsonl(slow, json!({"event": "late"})) });
         assert!(!opens.is_finished());
-        go.send(()).unwrap();
+        drop(disk);
         passed.expect("held by the other visit").unwrap().unwrap();
         opens.await.unwrap().unwrap();
         late.await.unwrap().unwrap();
-        busy.join().unwrap();
         let path = dir.join(rec.with_active(slow, |r| r.relative_jsonl.clone()));
         let text = fs::read_to_string(path).unwrap();
         assert!(text.find("session_open").unwrap() < text.find("late").unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Up to the cap is read again when a visit ends: the only worker of the
+    /// runtime still serves the others meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn sealing_a_large_recording_leaves_the_worker_to_the_others() {
+        let dir = cap_dir("large-seal");
+        let rec = McpRecording::with_storage_base(dir.clone());
+        rec.open_session("large").await.unwrap();
+        // Many short lines: slow to compare, whatever the disk.
+        let lines = json!({"event": "x", "text": "a".repeat(200)}).to_string() + "\n";
+        rec.with_active("large", |r| {
+            for f in [&mut r.jsonl, &mut r.cast] {
+                f.write_all(lines.repeat(60_000).as_bytes()).unwrap();
+            }
+        });
+        let seals = {
+            let rec = rec.clone();
+            tokio::spawn(async move { rec.finalize("large", "test", false).await })
+        };
+        let ticks = tokio::spawn(async move {
+            let mut ticks = 0;
+            while !seals.is_finished() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                ticks += 1;
+            }
+            assert!(seals.await.unwrap().is_some());
+            ticks
+        });
+        let ticks = ticks.await.unwrap();
+        assert!(ticks > 3, "the worker was taken: {ticks}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The test above passes most of the time without it: the end line, just
+    /// before, often leaves the worker already. The source says it always.
+    #[test]
+    fn a_recording_is_read_again_off_the_workers_only() {
+        let src = include_str!("mcp_recording.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(prod.matches("reread(").count(), 2, "its body and one call");
+        assert_eq!(prod.matches("off_the_workers(|| reread(").count(), 1);
+    }
+
+    /// A visit that ends before its first line: what was kept for it is not
+    /// in its recording, and the seal says so.
+    #[tokio::test]
+    async fn lines_kept_for_a_visit_that_ends_first_are_counted() {
+        let dir = cap_dir("early-lost");
+        let rec = McpRecording::with_storage_base(dir.clone());
+        rec.expect_session("early");
+        rec.open_session("early").await.unwrap();
+        for n in 0..MAX_EARLY_LINES + 1 {
+            let kept = rec.append_jsonl("early", json!({"event": "x", "n": n}));
+            assert_eq!(kept.is_ok(), n < MAX_EARLY_LINES);
+        }
+        let stats = rec.finalize("early", "test", false).await.unwrap();
+        assert!(stats.partial);
+        assert_eq!(stats.refused_events, MAX_EARLY_LINES as u64 + 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1800,7 +1903,7 @@ mod tests {
         // Tamper cast while session still open.
         {
             let held = rec.recording(sid).unwrap();
-            let mut guard = held.lock().unwrap();
+            let mut guard = held.active.lock().unwrap();
             let active = guard.as_mut().unwrap();
             active.cast.write_all(b"TAMPER\n").unwrap();
             active.cast.sync_all().unwrap();
@@ -2110,7 +2213,7 @@ mod tests {
             .unwrap();
         {
             let held = rec.recording(sid).unwrap();
-            let mut guard = held.lock().unwrap();
+            let mut guard = held.active.lock().unwrap();
             let active = guard.as_mut().unwrap();
             let wo = dir.join("write-only");
             active.jsonl = fs::OpenOptions::new()

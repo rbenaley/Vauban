@@ -59,6 +59,11 @@ pub static STATIC_FILES: &[StaticAsset] = &[
         content: include_bytes!("../static/js/vauban-components.js"),
         content_type: "application/javascript; charset=utf-8",
     },
+    StaticAsset {
+        path: "js/settled-rows.js",
+        content: include_bytes!("../static/js/settled-rows.js"),
+        content_type: "application/javascript; charset=utf-8",
+    },
     // Browser timezone bootstrap - sets the `vbn_tz` cookie before
     // first paint so the server can render every DateTime<Utc> in the
     // operator's local zone. MUST be loaded synchronously from

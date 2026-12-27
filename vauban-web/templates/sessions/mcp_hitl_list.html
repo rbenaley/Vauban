@@ -36,7 +36,7 @@
          hx-swap="outerHTML">
     </div>
 
-    <div id="mcp-hitl-list-container" class="space-y-6">
+    <div id="mcp-hitl-list-container" data-settles class="space-y-6">
     {% if !own_pendings.is_empty() %}
     <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
         <div class="px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-gray-700 bg-yellow-50 dark:bg-yellow-900/20">
@@ -235,4 +235,9 @@
     </div>
     </div>
 </div>
+{% endblock %}
+
+{% block extra_js %}
+{# A click on a row that just moved decides nothing. #}
+<script src="/static/js/settled-rows.js"></script>
 {% endblock %}

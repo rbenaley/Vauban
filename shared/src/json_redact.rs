@@ -1474,28 +1474,17 @@ fn value_len(rest: &str) -> usize {
     }
 }
 
-/// Bytes read of a cookie's name after one that no unquoted value holds.
+/// Longest part of a name with no value that is read again, counted from its
+/// first byte that no unquoted value holds.
 const MAX_ODD_NAME: usize = 64;
 
 /// Bytes of a cookie's name (`name`) or value at the start of `b`. Unlike
 /// [`ends_value`], a cookie holds `,`, `&` or `|`; never a blank, a quote or
 /// a command.
-///
-/// A name with no `=` after it is no cookie: the mask then ends at the first
-/// byte of [`ends_value`], and what follows is read again. So a name goes at
-/// most [`MAX_ODD_NAME`] past such a byte: without it, `cookie:<` repeated
-/// was read to its end from each of its repeats.
 fn cookie_run(b: &[u8], name: bool) -> usize {
-    let mut most = b.len();
     let len = (0..b.len())
         .find(|&k| {
             let t = &b[k..];
-            if name && most == b.len() && ends_value(t[0]) {
-                most = most.min(k + MAX_ODD_NAME);
-            }
-            if k >= most {
-                return true;
-            }
             t[0].is_ascii_whitespace()
                 || b"\"'`;".contains(&t[0])
                 || name && t[0] == b'='
@@ -1533,6 +1522,14 @@ fn cookies_len(rest: &str) -> usize {
         {
             end = at + name;
         } else {
+            // No cookie: the mask ends at the first byte of `ends_value` and
+            // what follows is read again. A long name is hidden whole
+            // instead: `cookie:<` repeated was read to its end from each of
+            // its repeats.
+            let odd = b[at..at + name].iter().position(|&c| ends_value(c));
+            if odd.is_some_and(|k| name - k > MAX_ODD_NAME) {
+                return at + name;
+            }
             return end;
         }
         let gap = blanks(&b[end..]);
@@ -3716,6 +3713,12 @@ mod tests {
                 format!("Cookie: {long}=S1; {long}=S2"),
                 "Cookie: ***".into(),
             ),
+            (format!("Cookie: a|{long}=S1; b=S2"), "Cookie: ***".into()),
+            (format!("Cookie: a=1; x|{long}=S2"), "Cookie: ***".into()),
+            (
+                format!("Cookie: a=1; x<{long} seen"),
+                "Cookie: *** seen".into(),
+            ),
         ] {
             let out = redact_sensitive_json(&json!({ "note": text }));
             assert_eq!(out["note"], want);
@@ -3782,7 +3785,7 @@ mod tests {
         fn prop_any_repeated_unit_costs_linear_work(
             units in proptest::collection::vec(
                 proptest::collection::vec(
-                    proptest::sample::select([&PIECES[..], &HOSTILE_UNITS[..]].concat()), 1..5),
+                    proptest::sample::select([&PIECES[..], HOSTILE_UNITS].concat()), 1..5),
                 32),
         ) {
             for unit in units {

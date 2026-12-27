@@ -1504,3 +1504,34 @@ async fn an_opening_visit_ends_with_the_reason_of_its_terminate() {
         Some("user_terminated")
     );
 }
+
+/// Attack: a visit keeps its own disk busy. Its next request is read without
+/// waiting for that disk under the lock of all visits, so another visit goes
+/// on and the visit itself can still be cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_a_visit_waiting_on_its_disk_blocks_neither_another_nor_the_kill_switch() {
+    let e = E2e::start(Mode::default()).await;
+    let disk = e.state.audit.recording().busy_disk(&e.sid);
+    let (done, answer) = std::sync::mpsc::channel();
+    let (state, token, sid) = (e.state.clone(), e.token.clone(), e.sid.clone());
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let _in_runtime = runtime.enter();
+        let bearer = |token: &str| {
+            let mut headers = HeaderMap::new();
+            let value = format!("Bearer {token}").parse().unwrap();
+            headers.insert(header::AUTHORIZATION, value);
+            headers
+        };
+        let read = state.resolve_session(&bearer(&token)).is_ok();
+        let other = state.resolve_session(&bearer("vbw_other")).is_err();
+        handle_mcp_session_terminate(&state, terminate(&sid));
+        let cut = state.resolve_session(&bearer(&token)).is_err();
+        let _ = done.send((read, other, cut));
+    });
+    let got = tokio::task::spawn_blocking(move || answer.recv_timeout(Duration::from_secs(5)));
+    let got = got.await.unwrap();
+    drop(disk);
+    assert_eq!(got, Ok((true, true, true)));
+    assert!(is_terminated(&e));
+}
