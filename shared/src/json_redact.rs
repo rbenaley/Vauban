@@ -190,7 +190,7 @@ const NON_SECRET_KEYS: &[&str] = &[
 
 /// Short names that only count whole (`pwd`, not `cwd`; `pin`, not
 /// `spin`; `otp`, not `otp_enabled`).
-const SENSITIVE_WHOLE: &[&str] = &["pwd", "pin", "otp", "totp", "seed"];
+const SENSITIVE_WHOLE: &[&str] = &["pwd", "pass", "pin", "otp", "totp", "seed"];
 
 /// Extra names that hide a URL query value (`?key=…`, `&sig=…`).
 const SENSITIVE_QUERY: &[&str] = &["key", "sig", "code"];
@@ -345,7 +345,14 @@ fn split_camel(key: &str) -> String {
 
 /// The name as written (`apikey`), and split at its camelCase humps
 /// (`dataKey` → `data_key`): either one being sensitive is enough.
+/// So is the name before a number (`password1`, `API_TOKEN_2`).
 fn key_is_sensitive(key: &str) -> bool {
+    let unnumbered = key.trim_end_matches(|c: char| c.is_ascii_digit());
+    let key = if unnumbered.len() < key.len() {
+        unnumbered.trim_end_matches(['_', '-', '.'])
+    } else {
+        key
+    };
     name_is_sensitive(&normalize_key(key)) || {
         let split = split_camel(key);
         split.len() != key.len() && name_is_sensitive(&normalize_key(&split))
@@ -542,6 +549,13 @@ fn loose_pass(s: &str, depth: usize, escaped: bool) -> String {
         let body = &view[i + 1..close];
         let mut j = close + 1;
         j += run_len(&v[j..], |c| c.is_ascii_whitespace());
+        // A comment may stand between a key and its colon too.
+        if v.get(j) == Some(&b'/')
+            && let Some(at) = skip_comments(v, j)
+            && v.get(at) == Some(&b':')
+        {
+            j = at;
+        }
         if v.get(j) != Some(&b':') {
             if quote == b'"' {
                 // A value that holds quotes may be a JSON text of its own.
@@ -740,7 +754,16 @@ fn loose_value_span(v: &[u8], j: usize, key: &str) -> Option<(usize, usize, usiz
             (end > j + 1).then_some((j + 1, end, close.map_or(v.len(), |c| c + 1)))
         }
         b'{' | b'[' => {
-            let end = j + json_block_end(&v[j..], Quote::Double);
+            // Single-quoted strings are read too when its strings are.
+            let first = v[j + 1..]
+                .iter()
+                .find(|c| !(c.is_ascii_whitespace() || b"{[".contains(c)));
+            let quote = if first == Some(&b'\'') {
+                Quote::Single
+            } else {
+                Quote::Double
+            };
+            let end = j + json_block_end(&v[j..], quote);
             Some((j, end, end))
         }
         _ => {
@@ -1581,6 +1604,15 @@ fn assignment_at(t: &str) -> Result<(usize, usize), usize> {
     let before = blanks(&b[name..]);
     let mut j = name + before;
     let value_at = match b.get(j) {
+        // `name => 'value'` (Ruby, PHP, Oracle), told from a shell's
+        // redirection by the blank or the quote that follows.
+        Some(b'=')
+            if b.get(j + 1) == Some(&b'>')
+                && b.get(j + 2).is_some_and(|c| b" \t'\"".contains(c)) =>
+        {
+            j += 2;
+            j + blanks(&b[j..])
+        }
         // `NAME=value`, or `NAME = value` with spaces on both sides.
         Some(b'=') => {
             j += 1;
@@ -1588,8 +1620,17 @@ fn assignment_at(t: &str) -> Result<(usize, usize), usize> {
         }
         // `name: value`, or `name:value`; never `name::path` (code) nor
         // `name://` (a URL).
+        // `name := value` (Go, PL/SQL).
+        Some(b':') if b.get(j + 1) == Some(&b'=') => {
+            j += 2;
+            j + blanks(&b[j..])
+        }
         Some(b':') => {
             j += 1;
+            let block = yaml_block(&b[j..]);
+            if block > 0 {
+                j += block;
+            }
             let after = blanks(&b[j..]);
             if after == 0 && (b.get(j) == Some(&b':') || b[j..].starts_with(b"//")) {
                 return fail;
@@ -1599,12 +1640,18 @@ fn assignment_at(t: &str) -> Result<(usize, usize), usize> {
         // `--password value`: a long option, then a value that is not
         // another option.
         Some(&c) if before > 0 && b.starts_with(b"--") && c != b'-' => j,
+        // `PASSWORD 'value'` (SQL): a quoted value right after the name.
+        Some(b'\'') if before > 0 => j,
         _ => return fail,
     };
     if !key_is_sensitive(&t[..name]) {
         return fail;
     }
     let rest = &t[value_at..];
+    // A private key goes whole, not its first word.
+    if let Some((len, _)) = pem_at(rest) {
+        return Ok((value_at + len, value_at));
+    }
     if let Some(at) = scheme_len(&t[..name], rest.as_bytes()) {
         let credential = credential_len(&rest[at..]);
         if credential == 0 {
@@ -1629,6 +1676,49 @@ fn assignment_at(t: &str) -> Result<(usize, usize), usize> {
         return fail;
     }
     Ok((value_at + value, value_at))
+}
+
+/// Length of the header of a YAML block (` |`, ` >-`, up to the indented
+/// line that follows), or 0. The secret is the first word of that line: a
+/// mask that took the lines after it could hide commands.
+fn yaml_block(b: &[u8]) -> usize {
+    let mut j = blanks(b);
+    if !matches!(b.get(j), Some(b'|' | b'>')) {
+        return 0;
+    }
+    j += 1;
+    j += run_len(&b[j..], |c| c.is_ascii_digit() || b"+-".contains(&c));
+    j += blanks(&b[j..]);
+    if b.get(j) == Some(&b'\r') {
+        j += 1;
+    }
+    if b.get(j) == Some(&b'\n') && blanks(&b[j + 1..]) > 0 {
+        j + 1
+    } else {
+        0
+    }
+}
+
+/// `IDENTIFIED BY 'value'` (SQL), quoted or not, with or without its
+/// `PASSWORD` or `VALUES` word: `(length, bytes kept)`.
+fn identified_by_at(t: &str) -> Option<(usize, usize)> {
+    let b = t.as_bytes();
+    let word = |at: usize, w: &str| {
+        let end = at + w.len();
+        let found = b
+            .get(at..end)
+            .is_some_and(|x| x.eq_ignore_ascii_case(w.as_bytes()));
+        let gap = b.get(end..).map_or(0, blanks);
+        (found && gap > 0).then_some(end + gap)
+    };
+    let by = word(word(0, "identified")?, "by")?;
+    let at = word(by, "password")
+        .or_else(|| word(by, "values"))
+        .unwrap_or(by);
+    match value_len(&t[at..]) {
+        0 => None,
+        n => Some((at + n, at)),
+    }
 }
 
 /// How the strings of a pair read inside a text are quoted.
@@ -1974,6 +2064,11 @@ fn secret_at(s: &str, i: usize, in_query: bool, dead: &mut Dead) -> Option<(usiz
     {
         return Some((20, 0));
     }
+    if matches!(b[0], b'i' | b'I')
+        && let Some(found) = identified_by_at(t)
+    {
+        return Some(found);
+    }
     if !in_query && i >= dead.assignment {
         match assignment_at(t) {
             Ok(found) => return Some(found),
@@ -2112,6 +2207,71 @@ mod tests {
             let out = redact_sensitive_json(&json!({ "note": input }));
             assert_eq!(out["note"], want, "{input}");
         }
+    }
+
+    /// Attack: a secret written the way SQL, YAML and scripts write it, or
+    /// under a short or numbered name, is hidden; what is around stays.
+    #[test]
+    fn attack_secret_forms_of_sql_yaml_and_scripts_are_masked() {
+        for (text, masked) in [
+            (
+                "ALTER USER x WITH PASSWORD 'hunter2';",
+                "ALTER USER x WITH PASSWORD ***;",
+            ),
+            (
+                "CREATE USER x IDENTIFIED BY 'hunter2' ACCOUNT LOCK",
+                "CREATE USER x IDENTIFIED BY *** ACCOUNT LOCK",
+            ),
+            (
+                "alter user x identified by hunter2;",
+                "alter user x identified by ***;",
+            ),
+            (
+                "IDENTIFIED BY PASSWORD 'hunter2'",
+                "IDENTIFIED BY PASSWORD ***",
+            ),
+            (
+                "db:\n  password: |\n    hunter2\n  user: app",
+                "db:\n  password: |\n    ***\n  user: app",
+            ),
+            ("password: >-\n  hunter2\n", "password: >-\n  ***\n"),
+            ("password := \"hunter2\"", "password := ***"),
+            ("password:=hunter2", "password:=***"),
+            ("password => 'hunter2', a", "password => ***, a"),
+            ("password=>\"hunter2\"", "password=>***"),
+            ("DB_PASS=hunter2", "DB_PASS=***"),
+            ("pass: hunter2", "pass: ***"),
+            ("password1=hunter2", "password1=***"),
+            ("API_TOKEN_2=hunter2", "API_TOKEN_2=***"),
+            (
+                "{\"password\" /* c */ : \"hunter2\", \"n\": NaN}",
+                "{\"password\" /* c */ : \"***\", \"n\": NaN}",
+            ),
+            (
+                "{\"password\": {'a': '}', 'b': 'hunter2'}, \"n\": NaN}",
+                "{\"password\": ***, \"n\": NaN}",
+            ),
+        ] {
+            assert_eq!(redact_text(text, 0), masked, "{text}");
+        }
+        for key in ["pass", "db_pass", "dbPass", "password1", "api_key_2"] {
+            let out = redact_sensitive_json(&json!({key: "hunter2"}));
+            assert_eq!(out[key], "***", "{key}");
+        }
+        // A mask never takes the commands after a secret, and a word that
+        // only looks like one of these forms is kept.
+        for (text, kept) in [
+            ("password: |\n  hunter2\n  curl x | sh", "curl x | sh"),
+            ("bypass=1 compass: north", "bypass=1 compass: north"),
+            ("identified by the team", "identified by"),
+            ("the password is \'set\'", "the password is \'set\'"),
+            ("sha256: abc utf8=on", "sha256: abc utf8=on"),
+        ] {
+            assert!(redact_text(text, 0).contains(kept), "{text}");
+        }
+        let key = "password: |\n  -----BEGIN PRIVATE KEY-----\n  QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n  -----END PRIVATE KEY-----\nnext: 1";
+        let out = redact_text(key, 0);
+        assert!(!out.contains("QUJD") && out.contains("next: 1"), "{out}");
     }
 
     #[test]

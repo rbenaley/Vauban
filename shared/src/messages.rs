@@ -1652,7 +1652,7 @@ pub struct AccessibleGroupEntry {
 }
 
 /// Data for creating or updating an access rule.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccessRuleData {
     pub name: String,
     pub description: Option<String>,

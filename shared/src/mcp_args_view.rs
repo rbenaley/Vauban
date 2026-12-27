@@ -7,13 +7,17 @@ use serde_json::Value;
 pub const MAX_ARGS_VIEW_BYTES: usize = 64 * 1024;
 
 /// A character that would not show, or would change how its neighbours
-/// show: controls, zero-width and bidirectional marks, tags.
+/// show: controls, zero-width and bidirectional marks, tags, variation
+/// selectors, blank letters (Unicode `Default_Ignorable_Code_Point`, the
+/// blank braille cell and the interlinear marks).
 fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{2800}'
             | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-            | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e0fff}')
 }
 
@@ -123,6 +127,37 @@ mod tests {
         assert!(view.contains(r"a\nb\u{9b}2J\u{200b}"), "{view}");
         assert!(!view.contains("Pw-1"), "{view}");
         assert!(view.contains("\n  \"user\""), "one argument a line: {view}");
+    }
+
+    /// Every kind of character a page draws nothing for, or a blank for.
+    #[test]
+    fn every_character_that_draws_nothing_is_written_out() {
+        for c in [
+            '\u{ad}',
+            '\u{34f}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{200b}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            let shown = visible(&format!("rm{c}"));
+            assert_eq!(shown, format!("rm\\u{{{:x}}}", c as u32));
+        }
+        assert_eq!(visible("é 漢 ✓ ក"), "é 漢 ✓ ក");
     }
 
     #[test]

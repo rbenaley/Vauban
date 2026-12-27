@@ -224,10 +224,7 @@ async fn approved_names_for_group(
 
 /// `Some` when the refusal is a rule already on these two groups.
 fn pair_taken(msg: &str) -> Option<&'static str> {
-    let msg = msg.to_lowercase();
-    ["unique", "duplicate", "already exists"]
-        .iter()
-        .any(|word| msg.contains(word))
+    crate::services::mcp_rule_audit::is_pair_taken(msg)
         .then_some("A rule for this user group / asset group combination already exists")
 }
 
@@ -831,14 +828,26 @@ pub async fn create_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access create failed");
-            change.not_written(&state).await;
+            recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
             let said = pair_taken(&e.to_string()).unwrap_or("Failed to create MCP access rule");
             flash_redirect(flash.error(said), "/sessions/mcp/access/new")
         }
     }
 }
 
-/// The audit line of an MCP rule created or deleted: what it grants.
+/// A change of a rule failed with `error`: the audit is told what became of
+/// it, and the visits are looked at again when it may have been made.
+async fn recheck_if_made(state: &AppState, change: &RuleChange, error: &AppError, actor: &str) {
+    if change.failed(state, error).await {
+        crate::services::mcp_recheck::notify_policy_changed(
+            state,
+            crate::services::session_termination::decided_by(state, actor).await,
+        )
+        .await;
+    }
+}
+
+/// The audit line of an MCP rule just created: what it grants.
 fn audit_whole_rule(
     state: &AppState,
     event_type: shared::messages::AuditEventType,
@@ -1164,7 +1173,7 @@ pub async fn update_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access update failed");
-            change.not_written(&state).await;
+            recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
             let said = pair_taken(&e.to_string()).unwrap_or("Failed to update MCP access rule");
             flash_redirect(flash.error(said), &edit_url)
         }
@@ -1231,7 +1240,7 @@ pub async fn delete_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access delete failed");
-            change.not_written(&state).await;
+            recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
             htmx_or_flash_redirect(
                 &headers,
                 flash.error("Failed to delete MCP access rule"),

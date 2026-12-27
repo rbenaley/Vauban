@@ -109,14 +109,17 @@ async fn announce(state: &AppState, change: Option<&RuleChange>) -> AppResult<()
         })
 }
 
-/// `written`, its announced change corrected when it failed.
+/// `written`; when it failed, the audit is told what became of its
+/// announced change, and the visits are looked at if it may have been made.
 async fn corrected<T>(
     state: &AppState,
     change: Option<&RuleChange>,
     written: AppResult<T>,
 ) -> AppResult<T> {
-    if let (Err(_), Some(change)) = (&written, change) {
-        change.not_written(state).await;
+    if let (Err(e), Some(change)) = (&written, change)
+        && change.failed(state, e).await
+    {
+        crate::services::mcp_recheck::notify_policy_changed(state, None).await;
     }
     written
 }

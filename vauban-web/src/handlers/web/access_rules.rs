@@ -1253,8 +1253,14 @@ pub async fn delete_access_rule_web(
 
     let client = &state.access_client;
     let deleted = client.delete_access_rule(&uuid_str).await;
-    if let (Some(change), Err(_)) = (&announced, &deleted) {
-        change.not_written(&state).await;
+    if let (Some(change), Err(e)) = (&announced, &deleted)
+        && change.failed(&state, e).await
+    {
+        crate::services::mcp_recheck::notify_policy_changed(
+            &state,
+            crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+        )
+        .await;
     }
     match deleted {
         Ok(()) => {

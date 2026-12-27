@@ -93,7 +93,25 @@ fn bare_as(state: AppState, who: AuthUser, perms: PermissionContext) -> TestServ
 /// other request from the real access handlers, on its own pool.
 pub(crate) fn access_failing(
     app: &TestApp,
-    fails: fn(&AccessRequest) -> bool,
+    fails: impl Fn(&AccessRequest) -> bool + Send + 'static,
+) -> Arc<AccessIpcClient> {
+    access_with(app, fails, |_| false)
+}
+
+/// A vauban-access that does what the `loses` requests ask, and whose
+/// answer to them never comes back whole.
+pub(crate) fn access_losing(
+    app: &TestApp,
+    loses: impl Fn(&AccessRequest) -> bool + Send + 'static,
+    fails: impl Fn(&AccessRequest) -> bool + Send + 'static,
+) -> Arc<AccessIpcClient> {
+    access_with(app, fails, loses)
+}
+
+fn access_with(
+    app: &TestApp,
+    fails: impl Fn(&AccessRequest) -> bool + Send + 'static,
+    loses: impl Fn(&AccessRequest) -> bool + Send + 'static,
 ) -> Arc<AccessIpcClient> {
     use diesel_async::AsyncPgConnection;
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
@@ -139,6 +157,7 @@ pub(crate) fn access_failing(
             else {
                 continue;
             };
+            let lost = loses(&request);
             let response = if fails(&request) {
                 AccessResponse::Error("refused by the test".into())
             } else if let AccessRequest::IssueSessionToken {
@@ -167,6 +186,11 @@ pub(crate) fn access_failing(
                 rt.block_on(vauban_access::handlers::handle_access_request(
                     &pool, request,
                 ))
+            };
+            let response = if lost {
+                AccessResponse::Error("the answer was lost".into())
+            } else {
+                response
             };
             let reply = Message::AccessResponse {
                 request_id,

@@ -1074,6 +1074,18 @@ pub fn apply_discovered_catalog_at(
                 next.pending_reason = Some(PendingReason::NewTool);
                 next.drift_detected_at = Some(now.to_string());
             }
+            // What was decided on it before is kept: once the server lists
+            // it well again, its reviewer sees what changed.
+            if let Some(prev) = by_name.get(&d.name) {
+                next.hitl = prev.hitl;
+                next.forbidden_keys = prev.forbidden_keys.clone();
+                next.approved_extras = prev.approved_extras.clone();
+                if prev.status_or_legacy_approved() == ToolCatalogStatus::Approved
+                    || prev.pending_reason == Some(PendingReason::DefinitionChanged)
+                {
+                    next.mark_definition_changed(prev, now);
+                }
+            }
             by_name.insert(d.name.clone(), next);
             continue;
         }
@@ -2213,6 +2225,38 @@ mod tests {
             found[0].unapprovable.as_deref(),
             Some("The server lists its name more than once.")
         );
+    }
+
+    /// A tool approved, then listed twice, then listed well with another
+    /// definition: its reviewer still reads what was approved, and what was
+    /// set on it stays.
+    #[test]
+    fn an_approved_tool_listed_twice_keeps_what_was_approved() {
+        let find = |cfg: &Value| {
+            catalog_from_config(cfg)
+                .into_iter()
+                .find(|t| t.name == "a")
+                .unwrap()
+        };
+        let mut cfg = two_approved();
+        for t in cfg["mcp_tool_catalog"].as_array_mut().unwrap() {
+            t["forbidden_keys"] = json!(["force"]);
+        }
+        let mut twice = tool("a", "A", json!({}));
+        twice.unapprovable = Some("The server lists its name more than once.".into());
+        let b = tool("b", "B", json!({}));
+        let bad = apply_discovered_catalog_at(cfg, &[twice.clone(), b.clone()], T1);
+        assert!(!approvable(&find(&bad)));
+        assert_eq!(bad["allowed_tools"], json!(["b"]));
+        let bad = apply_discovered_catalog_at(bad, &[twice, b.clone()], T1);
+
+        let v2 = tool("a", "A v2", json!({"type": "object"}));
+        let good = find(&apply_discovered_catalog_at(bad, &[v2, b], T1));
+        assert_eq!(good.status, Some(ToolCatalogStatus::Pending));
+        assert_eq!(good.pending_reason, Some(PendingReason::DefinitionChanged));
+        assert_eq!(good.approved_description.as_deref(), Some("A"));
+        assert_eq!(good.changed_fields, ["description", "input_schema"]);
+        assert_eq!(json!(good.forbidden_keys), json!(["force"]));
     }
 
     #[test]
