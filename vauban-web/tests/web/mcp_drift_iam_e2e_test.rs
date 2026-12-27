@@ -381,6 +381,73 @@ async fn attack_a_sanction_vauban_web_left_halfway_is_finished_at_its_next_start
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: the proxy restarts before a sanction left halfway is taken up,
+/// and its restart ends the visit first. The visit still ends for its drift:
+/// the user can contest what took their group, and a directory login does
+/// not give it back meanwhile.
+#[tokio::test]
+#[serial]
+async fn attack_a_restart_of_the_proxy_does_not_hide_a_drift() {
+    use vauban_web::services::mcp_drift::{META_DRIFT_SANCTIONED, finish_left_over_sanctions};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let state = enabled_mailer_state(app);
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let user_id = fx.subject.user.id;
+    let (id, sid) =
+        create_test_session_with_uuid(&mut conn, user_id, fx.asset_id, "mcp", "active").await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+        .set(
+            proxy_sessions::metadata.eq(serde_json::json!({ META_DRIFT_SANCTIONED: {
+                "run": Uuid::new_v4(), "tool": "purge_tasks", "reason": "binding",
+                "mandate_id": "M-left", "groups": [fx.ug_id], "iam": "suspend_group",
+            }})),
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    vauban_web::services::mcp_recheck::terminate_live_mcp_on_proxy_restart(&state).await;
+    let decided = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(sid))
+        .select((
+            proxy_sessions::termination_reason,
+            proxy_sessions::decision_actor,
+            proxy_sessions::decision_id,
+            proxy_sessions::decision_source_group_ids,
+        ));
+    type Decided = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<serde_json::Value>,
+    );
+    let before: Decided = decided.first(&mut conn).await.unwrap();
+    assert_eq!(before.0.as_deref(), Some("mcp_proxy_restart"));
+
+    assert_eq!(finish_left_over_sanctions(&state).await, 1);
+    let after: Decided = decided.first(&mut conn).await.unwrap();
+    assert_eq!(after.0.as_deref(), Some("mandate_drift"));
+    assert_eq!(after.1.as_deref(), Some("system:mandate_drift"));
+    assert!(after.2.is_some() && after.2 != before.2, "its own decision");
+    assert_eq!(after.3, Some(serde_json::json!([fx.ug_id])));
+    assert!(!member_of(&mut conn, user_id, fx.ug_id).await);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A sanction that is done is never applied again: vauban-web says so for as
+/// long as it takes, not for the few minutes of the other retries.
+#[test]
+fn attack_the_end_of_a_sanction_is_never_given_up() {
+    let src = include_str!("../../src/services/mcp_drift.rs");
+    let body = src.split("async fn sanction_claimed(").nth(1).unwrap();
+    let body = body.split("\n}\n").next().unwrap();
+    assert!(body.contains("until_it_is(\"end of a drift\""));
+    let left = src.split("fn finish_left_over_sanctions(").nth(1).unwrap();
+    let left = left.split("\n}\n").next().unwrap();
+    assert!(left.contains("until_it_is(\"drifts left over\""));
+    assert!(!left.contains("until_done("));
+}
+
 #[tokio::test]
 #[serial]
 async fn apply_suspend_group_removes_membership() {

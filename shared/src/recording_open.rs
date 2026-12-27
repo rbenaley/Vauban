@@ -31,6 +31,10 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path};
 
+/// `error` of a `RecordingFileResponse` to a read: there is no such file.
+/// Any other refusal says nothing of the file, which may well be there.
+pub const FILE_NOT_FOUND: &str = "recording_file_not_found";
+
 /// How a recording file is opened for writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOpen {

@@ -55,7 +55,12 @@ fn supervisor_over(base: PathBuf) -> Arc<SupervisorClient> {
                 request_id,
                 session_id,
                 success: file.is_ok(),
-                error: file.err().map(|e| e.to_string()),
+                error: file.err().map(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        shared::recording_open::FILE_NOT_FOUND.to_string()
+                    }
+                    _ => format!("open: {e}"),
+                }),
             };
             if sup.send(&reply).is_err() {
                 return;
@@ -341,6 +346,42 @@ async fn attack_an_unreadable_journal_is_not_a_lost_recording() {
     std::fs::create_dir(rig.dir.path().join(journal)).unwrap();
     assert!(rig.hydrate(app).await.recording_finalized_at.is_none());
     assert!(rig.seals().is_empty());
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: a file of the recording that is there but cannot be opened (no
+/// descriptor left, a disk error) is not a missing one: nothing is sealed,
+/// audited, given up nor said altered, and the next look finds it.
+#[tokio::test]
+#[serial]
+async fn attack_a_recording_file_refused_for_a_while_changes_nothing() {
+    let app = TestApp::spawn().await;
+    for refused in ["meta.json", "session.mcp.jsonl", "session.cast"] {
+        let rig = Rig::new(app, true, 1_000).await;
+        let dir = rig.dir.path().join(format!("2026/12/{}", rig.uuid));
+        rig.write("session.mcp.jsonl", JOURNAL);
+        rig.write("session.cast", "replay");
+        if refused == "meta.json" {
+            rig.write("meta.json", SEALED);
+        }
+        // A link to itself: it is there, and opens for nobody.
+        let (file, aside) = (dir.join(refused), dir.join("aside"));
+        std::fs::rename(&file, &aside).unwrap();
+        std::os::unix::fs::symlink(&file, &file).unwrap();
+        let row = rig.hydrate(app).await;
+        assert!(row.recording_finalized_at.is_none(), "{refused}");
+        assert!(row.recording_blake3.is_none(), "{refused}");
+        assert!(rig.audit.lock().unwrap().is_empty(), "{refused}");
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        let row = rig.hydrate(app).await;
+        assert!(row.recording_finalized_at.is_some(), "{refused}");
+        let whole = refused == "meta.json";
+        assert_eq!(row.recording_lossy, !whole, "{refused}");
+        assert_eq!(rig.seals().len(), usize::from(!whole), "{refused}");
+    }
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }

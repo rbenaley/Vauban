@@ -298,13 +298,10 @@ impl MetaFd for SupervisorMetaFd {
             .await
             .map_err(|e| format!("supervisor: {e}"))?;
 
-        if !result.success {
-            return Ok(MetaFdOutcome::Missing);
-        }
-
-        let std_file = match result.file {
-            Some(f) => f,
-            None => return Ok(MetaFdOutcome::Missing),
+        let std_file = match result.file_if_any() {
+            Ok(Some(f)) => f,
+            Ok(None) => return Ok(MetaFdOutcome::Missing),
+            Err(e) => return Ok(MetaFdOutcome::Refused(e)),
         };
 
         let mut tokio_file = tokio::fs::File::from_std(std_file);
@@ -328,7 +325,9 @@ impl MetaFd for SupervisorMetaFd {
                 .request_recording_file(&sid, &relative)
                 .await
                 .map_err(|e| format!("supervisor: {e}"))?;
-            Ok::<_, String>(result.file.filter(|_| result.success))
+            result
+                .file_if_any()
+                .map_err(|e| format!("open {relative}: {e}"))
         };
         let dir = meta_relative.strip_suffix("meta.json").unwrap_or_default();
         let path = format!("{dir}{}", mcp_seal::JOURNAL);

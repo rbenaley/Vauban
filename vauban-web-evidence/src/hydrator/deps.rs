@@ -43,7 +43,10 @@ pub struct MetaOpen {
 #[derive(Debug, Clone)]
 pub enum MetaFdOutcome {
     Found(MetaOpen),
+    /// There is no such file.
     Missing,
+    /// It could not be opened, and may well be there.
+    Refused(String),
 }
 
 #[async_trait]

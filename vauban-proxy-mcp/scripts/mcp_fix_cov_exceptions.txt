@@ -9,8 +9,6 @@ vauban-access/src/main.rs:~let peer = AccessPeer::from_channel_label(name);
 vauban-access/src/main.rs:~if let Err(e) = dispatch_authorized(channel, state, msg, peer, name) {
 
 
-# Web side of a failed prune: only its log line (the prune entries below).
-vauban-web/src/services/mcp_rule_prune.rs:78
 
 # web `fn main` starts the 30 s recheck loop; the pin
 # lost_terminates_are_resent_by_the_safety_net checks main.rs spawns it
@@ -33,10 +31,9 @@ vauban-web/src/ipc/access.rs:~AccessResp::Error(e) => Err(AppError::Ipc(e)),
 vauban-web/src/ipc/access.rs:~_ => Err(AppError::Ipc("unexpected response".to_string())),
 
 # MCP rule tools prune: the scope is empty only before boot sets the virtual
-# « All assets » id, and access answers with an Error only when PostgreSQL
-# fails mid-request (same as the prune entries above).
+# « All assets » id. A prune that fails is tested
+# (a_prune_that_fails_says_so_in_the_log).
 vauban-web/src/services/mcp_rule_prune.rs:53
-vauban-web/src/services/mcp_rule_prune.rs:65
 vauban-web/src/services/mcp_rule_prune.rs:~return Ok(0);
 
 # Binary-only wiring: web `fn main` (proxy-mcp pump reap and the production
@@ -58,7 +55,13 @@ vauban-supervisor/src/main.rs:~handle_audit_log_file_request(request_id, &segmen
 # the NotSent from `ready()` are tested. A run may hit it by chance.
 vauban-proxy-mcp/src/upstream_http.rs:712  # [race:UpstreamError::NotSent] connection closed between ready() and try_send_request
 
-# MCP access matrix: Askama render of a fixed template cannot fail at run time.
+# MCP access list and matrix: Askama render of a fixed template cannot fail
+# at run time.
+vauban-web/src/handlers/web/mcp_access.rs:556
+vauban-web/src/handlers/web/mcp_access.rs:558
+vauban-web/src/handlers/web/mcp_access.rs:680
+vauban-web/src/handlers/web/mcp_access.rs:681
+vauban-web/src/handlers/web/mcp_access.rs:682
 vauban-web/src/handlers/web/mcp_access.rs:683
 vauban-web/src/handlers/web/mcp_access.rs:684
 vauban-web/src/handlers/web/mcp_access.rs:685
@@ -67,8 +70,8 @@ vauban-web/src/handlers/web/mcp_access.rs:685
 # The production router in main.rs is not built by `cargo test`; tests use
 # the mirror in tests/common/mod.rs, and mcp_route_sweep_invariants_test
 # fails until every MCP POST route of main.rs is listed with its gates.
-vauban-web/src/main.rs:2247  # `.route(` of the disapprove route (same reason)
-vauban-web/src/main.rs:2250  # `)` of the disapprove route (same reason)
+vauban-web/src/main.rs:2249  # `.route(` of the disapprove route (same reason)
+vauban-web/src/main.rs:2252  # `)` of the disapprove route (same reason)
 vauban-web/src/main.rs:~"/{uuid}/disapprove-mcp-tool",
 vauban-web/src/main.rs:~post(handlers::web::disapprove_mcp_tool_web),
 
@@ -130,8 +133,8 @@ vauban-web/src/ipc/proxy_mcp.rs:~"MCP unverifiable dropped: runtime AppState not
 # The take-over route of the production router (same reason as the
 # disapprove route above: tests use the mirror in tests/common/mod.rs, and
 # mcp_route_sweep_invariants_test lists the route with its gates).
-vauban-web/src/main.rs:1977  # `.route(` of the take-over route
-vauban-web/src/main.rs:1980  # `)` of the take-over route
+vauban-web/src/main.rs:1979  # `.route(` of the take-over route
+vauban-web/src/main.rs:1982  # `)` of the take-over route
 vauban-web/src/main.rs:~"/contestations/{uuid}/take-over",
 vauban-web/src/main.rs:~post(handlers::web::contestation_take_over_web),
 # run_cleanup_pass runs only in the background loop main starts; the
@@ -226,20 +229,20 @@ vauban-proxy-mcp/src/fd_passing.rs:~Err(e) => warn!(attempt, error = %e, "mcp_pr
 # (the binary, profiled). Its dev HTTP-only mode (no supervisor, web or data
 # pipe) has no listener and never exits by itself; a killed process writes
 # no coverage profile, so the lines only that mode reaches stay unmeasured.
-vauban-proxy-mcp/src/main.rs:6097  # `}`: vault IPC absent and not supervised
-vauban-proxy-mcp/src/main.rs:6121  # `warn!(`: token key missing, not supervised
-vauban-proxy-mcp/src/main.rs:6122  # its field and its sentence
-vauban-proxy-mcp/src/main.rs:6123
-vauban-proxy-mcp/src/main.rs:6147  # `warn!(`: AccessGuard not wired, not supervised
-vauban-proxy-mcp/src/main.rs:6148  # its field and its sentence
-vauban-proxy-mcp/src/main.rs:6149
-vauban-proxy-mcp/src/main.rs:6150
-vauban-proxy-mcp/src/main.rs:6152  # its `None`
+vauban-proxy-mcp/src/main.rs:6105  # `}`: vault IPC absent and not supervised
+vauban-proxy-mcp/src/main.rs:6129  # `warn!(`: token key missing, not supervised
+vauban-proxy-mcp/src/main.rs:6130  # its field and its sentence
+vauban-proxy-mcp/src/main.rs:6131
+vauban-proxy-mcp/src/main.rs:6155  # `warn!(`: AccessGuard not wired, not supervised
+vauban-proxy-mcp/src/main.rs:6156  # its field and its sentence
+vauban-proxy-mcp/src/main.rs:6157
+vauban-proxy-mcp/src/main.rs:6158
+vauban-proxy-mcp/src/main.rs:6160  # its `None`
 vauban-proxy-mcp/src/main.rs:~drop(tcp_tx);  # no FD passing socket: dev mode only
 vauban-proxy-mcp/src/main.rs:~drop(lease_rx);  # same branch
 vauban-proxy-mcp/src/main.rs:~drop(tcp_rx);  # same branch
 vauban-proxy-mcp/src/main.rs:~let _ = shutdown_rx.recv().await;  # dev mode waits forever
-vauban-proxy-mcp/src/main.rs:6378  # `let _ = shutdown_tx.send(());` after it
+vauban-proxy-mcp/src/main.rs:6386  # `let _ = shutdown_tx.send(());` after it
 # The supervisor's identity never arriving takes the 30 s wall-clock
 # deadline; the wait loop, its Pong, its install and its broken-pipe exit
 # are tested (early_ping_gets_a_zero_stats_pong_then_identity_installs,
@@ -248,14 +251,14 @@ vauban-proxy-mcp/src/main.rs:~timed out waiting for McpTunnelIdentityProvision
 # The sandbox is a no-op on macOS and cannot be made to fail on FreeBSD
 # from a test; its refusal path is the generic one of every leaf.
 vauban-proxy-mcp/src/main.rs:~failed to setup service sandbox
-vauban-proxy-mcp/src/main.rs:6287  # `return ExitCode::FAILURE;`
+vauban-proxy-mcp/src/main.rs:6295  # `return ExitCode::FAILURE;`
 # llvm-cov never counts a tracing field written on a line of its own,
 # though the binary logs it at INFO (the boot tests read that log).
 vauban-proxy-mcp/src/main.rs:~recording_dir = %audit.recording_dir().display(),
 # The web IPC task ends on the shutdown broadcast, which it polls every
 # 50 ms; the process exits as soon as main() returns, often first. The
 # task's run is measured (e2e_full_topology_boots_announces_itself_to_web_and_serves).
-vauban-proxy-mcp/src/main.rs:6358  # [race:});] end of the spawned web_ipc_loop task
+vauban-proxy-mcp/src/main.rs:6366  # [race:});] end of the spawned web_ipc_loop task
 
 # web and access coverage
 # llvm-cov counts the closing brace of the write-through `if let (Some(pool),
@@ -280,16 +283,16 @@ vauban-web/src/handlers/web/mcp_access.rs:559  # same
 # Defence in depth: WebAuthUser (Connect) and AuthUser (API hop 1) only
 # extract an MFA-verified principal, so neither handler sees one without MFA.
 vauban-web/src/handlers/web/mcp.rs:~return fail_connect(is_htmx, flash, "MFA verification required for this asset");  # unreachable behind WebAuthUser
-vauban-web/src/handlers/api/mcp_sessions.rs:130  # unreachable behind the AuthUser extractor
-vauban-web/src/handlers/api/mcp_sessions.rs:131  # same
-vauban-web/src/handlers/api/mcp_sessions.rs:132  # same
+vauban-web/src/handlers/api/mcp_sessions.rs:137  # unreachable behind the AuthUser extractor
+vauban-web/src/handlers/api/mcp_sessions.rs:138  # same
+vauban-web/src/handlers/api/mcp_sessions.rs:139  # same
 # The proxy-mcp pending list mutex is poisoned only by a panic under the
 # lock, and nothing under it can panic.
 # RateLimiter has only in-memory and disabled backends: check() never errs.
 vauban-web/src/handlers/mcp_relay.rs:~Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),  # RateLimiter::check never returns Err
 # The virtual "All assets" group is seeded by migration and holds every
 # asset, so an asset is never in no group at all.
-vauban-web/src/services/mcp_drift.rs:800  # return None when the asset is in no group (virtual group always present)
+vauban-web/src/services/mcp_drift.rs:968  # return None when the asset is in no group (virtual group always present)
 vauban-web/src/services/mcp_session.rs:204  # same: return when the asset is in no group
 # A database error (not a refusal) from the last-superuser check, between
 # two statements of the serializable account-delete transaction: not
@@ -297,18 +300,18 @@ vauban-web/src/services/mcp_session.rs:204  # same: return when the asset is in 
 vauban-web/src/services/mcp_drift.rs:~Err(e) => return Err(e),  # DB error mid-transaction in the drift account delete
 # llvm-cov gap region: the closing brace of `if let Some(obj)` on a value
 # that is always a JSON object.
-vauban-web/src/services/mcp_discover.rs:779  # closing brace (llvm-cov gap region)
+vauban-web/src/services/mcp_discover.rs:826  # closing brace (llvm-cov gap region)
 
 # policy_recheck.rs: IACS legacy soft-fill, outside MCP scope (not modified).
 # The file is listed among MCP files for its MCP recheck; this IACS block is not.
 vauban-web/src/services/policy_recheck.rs:~Ok(_) => {}  # IACS soft-fill matched no row: needs a race with a concurrent delete
 vauban-web/src/services/policy_recheck.rs:~policy_recheck: soft-fill failed  # its log line
-vauban-web/src/services/policy_recheck.rs:256  # unreachable: new_exp = now + DEFAULT_IACS_SESSION_SECONDS, so `now >= new_exp` never holds (IACS code, left unchanged)
-vauban-web/src/services/policy_recheck.rs:257  # same unreachable IACS branch
-vauban-web/src/services/policy_recheck.rs:258  # same unreachable IACS branch
-vauban-web/src/services/policy_recheck.rs:259  # same unreachable IACS branch
-vauban-web/src/services/policy_recheck.rs:260  # same unreachable IACS branch
-vauban-web/src/services/policy_recheck.rs:261  # same unreachable IACS branch
+vauban-web/src/services/policy_recheck.rs:266  # unreachable: new_exp = now + DEFAULT_IACS_SESSION_SECONDS, so `now >= new_exp` never holds (IACS code, left unchanged)
+vauban-web/src/services/policy_recheck.rs:267  # same unreachable IACS branch
+vauban-web/src/services/policy_recheck.rs:268  # same unreachable IACS branch
+vauban-web/src/services/policy_recheck.rs:269  # same unreachable IACS branch
+vauban-web/src/services/policy_recheck.rs:270  # same unreachable IACS branch
+vauban-web/src/services/policy_recheck.rs:271  # same unreachable IACS branch
 
 # An MCP open that failed or was ended meanwhile: the database fails between
 # two queries of one request, or the proxy's pipe breaks between its answer
@@ -333,8 +336,8 @@ vauban-proxy-mcp/src/data_pipe.rs:511
 # The boot of web hands its audit client to the hydrator; the daily pass
 # first sleeps until a clock hour. What both run, run_bootstrap_hydration with
 # an audit client, is driven by e2e_a_start_of_web_and_a_late_cut_seal_too.
-vauban-web/src/main.rs:1284
-vauban-web/src/main.rs:1297
+vauban-web/src/main.rs:1286
+vauban-web/src/main.rs:1299
 vauban-web/src/tasks/recording_hydrator.rs:187
 vauban-web/src/tasks/recording_hydrator.rs:214
 vauban-web/src/tasks/recording_hydrator.rs:231
@@ -367,9 +370,9 @@ vauban-proxy-mcp/src/hitl_requests.rs:~return Err(Ended::not_applied(said::NOT_W
 # Only a panic of the spawned task gets there.
 vauban-proxy-mcp/src/main.rs:~.unwrap_or_else(|e| Err(std::io::Error::other(e)));
 # The same in check_step_owned: its task always sends an outcome.
-vauban-proxy-mcp/src/main.rs:1680
-vauban-proxy-mcp/src/main.rs:1681
 vauban-proxy-mcp/src/main.rs:1682
+vauban-proxy-mcp/src/main.rs:1683
+vauban-proxy-mcp/src/main.rs:1684
 vauban-web/src/handlers/web/mcp_hitl.rs:~.unwrap_or_else(|e| {
 vauban-web/src/handlers/web/mcp_hitl.rs:~"MCP HITL decision task failed"
 vauban-web/src/handlers/web/mcp_hitl.rs:~NOT_CONFIRMED_MESSAGE.to_string())
@@ -385,19 +388,25 @@ vauban-web/src/main.rs:1040
 vauban-web/src/main.rs:1101
 vauban-web/src/main.rs:1102
 vauban-web/src/main.rs:1103
-vauban-web/src/main.rs:1104
-vauban-web/src/main.rs:1105
 vauban-web/src/main.rs:1106
-vauban-web/src/main.rs:2743
-vauban-web/src/main.rs:2744
+vauban-web/src/main.rs:1107
+vauban-web/src/main.rs:1108
 vauban-web/src/main.rs:2745
 vauban-web/src/main.rs:2746
 vauban-web/src/main.rs:2747
 vauban-web/src/main.rs:2748
+vauban-web/src/main.rs:2749
+vauban-web/src/main.rs:2750
 # Closing brace after a `return` (llvm-cov gap region): the MCP replay
 # itself is driven by mcp_recording_evidence_e2e_test.
 vauban-web/src/handlers/web/sessions.rs:5275
 # The asset read again while a visit opens: the database fails between two
 # queries of one open, after the visit's row is written. A lock on the table
 # stops the row first (its foreign key), so no test can place it.
-vauban-web/src/services/mcp_session.rs:788
+vauban-web/src/services/mcp_session.rs:829
+
+# connect_mcp has read the asset and its rules from the same pool a moment
+# before: only a database lost between the two reads gets here, a race no test
+# can time. It refuses (the same answer as the reads above it).
+vauban-web/src/handlers/web/mcp.rs:~"DB pool for connect_mcp"
+vauban-web/src/handlers/web/mcp.rs:297

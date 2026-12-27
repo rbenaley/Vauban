@@ -1508,6 +1508,21 @@ mod tests {
         assert!(sections[0].badge_label.is_empty());
     }
 
+    /// A tool whose asset has no name is still shown.
+    #[test]
+    fn a_tool_of_an_unnamed_asset_is_not_hidden() {
+        let catalog = vec![GroupCatalogTool {
+            name: "echo".into(),
+            description: String::new(),
+            descriptions_diverge: false,
+            asset_names: vec![],
+        }];
+        let sections = sections_from_group_catalog(catalog, None, None, None);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].heading, "Unnamed asset");
+        assert_eq!(sections[0].tools[0].name, "echo");
+    }
+
     #[test]
     fn matrix_never_invents_require_plan_from_catalogue_only_tools() {
         let catalog = vec![GroupCatalogTool {

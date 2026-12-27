@@ -4402,6 +4402,14 @@ fn handle_recording_file_request(
         match std::fs::File::open(&full_path) {
             Ok(f) => f,
             Err(e) => {
+                // Said only of a file that is not there, in a store that is.
+                let absent = e.kind() == std::io::ErrorKind::NotFound
+                    && std::path::Path::new(storage_base).is_dir();
+                let refusal = if absent {
+                    shared::recording_open::FILE_NOT_FOUND.to_string()
+                } else {
+                    format!("open: {e}")
+                };
                 error!(session_id, path = %full_path.display(), error = %e, "Failed to open recording file");
                 let _ = requester_state
                     .channel
@@ -4409,7 +4417,7 @@ fn handle_recording_file_request(
                         request_id,
                         session_id: session_id.to_string(),
                         success: false,
-                        error: Some(format!("open: {e}")),
+                        error: Some(refusal),
                     });
                 return;
             }
@@ -7952,6 +7960,32 @@ mod tests {
             std::fs::read_dir(dir.path()).unwrap().next().is_none(),
             "a refused request must not touch the storage directory"
         );
+    }
+
+    /// Attack: a recording that is there and cannot be opened, or whose
+    /// store is away, is never said to be missing: web would give it up.
+    #[test]
+    fn attack_a_recording_that_cannot_be_opened_is_not_said_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |storage: &std::path::Path| {
+            let (replies, fd) = dispatch_with_fd_socket("web", recording_request(true), storage);
+            assert!(fd.is_none());
+            recording_refusal(&replies).expect("a reason")
+        };
+        // Wire: read by vauban-web.
+        assert_eq!(read(dir.path()), "recording_file_not_found");
+        assert_eq!(
+            shared::recording_open::FILE_NOT_FOUND,
+            "recording_file_not_found"
+        );
+        let away = read(&dir.path().join("not-mounted"));
+        assert!(away.starts_with("open: "), "{away}");
+        // A link to itself opens for nobody, root included.
+        let file = dir.path().join("2026/11/sess-brk/session.cast");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&file, &file).unwrap();
+        let refused = read(dir.path());
+        assert!(refused.starts_with("open: "), "{refused}");
     }
 
     #[test]

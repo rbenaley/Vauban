@@ -30,7 +30,7 @@ use crate::services::audit::{
     announce as announce_line, correct as correct_line, emit_audit_critical,
 };
 use crate::services::mcp_drift_hold;
-use crate::services::mcp_persist::{RETRY_WAITS, until_done};
+use crate::services::mcp_persist::{RETRY_WAITS, until_done, until_it_is};
 use crate::services::mcp_rule_audit::{OUTCOME_UNKNOWN, is_member};
 use crate::services::role_invariants::{
     ChangeIntent, CheckError, RoleSnapshot, check_last_active_superuser, run_serializable,
@@ -154,14 +154,16 @@ static THIS_RUN: std::sync::LazyLock<Uuid> = std::sync::LazyLock::new(Uuid::new_
 /// finish. Each step says what it finds: a group already removed stays so.
 /// Returns how many were taken up.
 pub async fn finish_left_over_sanctions(state: &AppState) -> usize {
-    let left = until_done("drifts left over", &RETRY_WAITS, || left_over(state)).await;
+    // Read however long the database is away: a sanction is not left for a
+    // start that may come days later.
+    let left = until_it_is("drifts left over", &RETRY_WAITS, || left_over(state)).await;
     let mut taken = 0;
-    for (session_uuid, claim) in left.unwrap_or_default() {
-        let visit = until_done("visit of a drift left over", &RETRY_WAITS, || {
+    for (session_uuid, claim) in left {
+        let visit = until_it_is("visit of a drift left over", &RETRY_WAITS, || {
             visit_and_owner(state, session_uuid)
         })
         .await;
-        if let Ok(Some((session, user_uuid))) = visit {
+        if let Some((session, user_uuid)) = visit {
             tracing::warn!(session_id = %session_uuid, "mandate drift: a sanction left unfinished is taken up");
             sanction_claimed(state, &session, &user_uuid, &claim).await;
             taken += 1;
@@ -260,13 +262,12 @@ async fn sanction_claimed(
             "Failed to queue mcp.mandate_drift emails"
         );
     }
-    let closed = until_done("end of a drift", &RETRY_WAITS, || {
+    // Never given up: a claim left open would be applied again at a later
+    // start, to a user an administrator gave the group back to since.
+    until_it_is("end of a drift", &RETRY_WAITS, || {
         close_claim(state, session.id)
     })
     .await;
-    if let Err(e) = closed {
-        tracing::error!(session_id, error = %e, "mandate drift: said again at the next start");
-    }
 }
 
 /// End the visit, then apply the sanction. The visit does not wait for the
@@ -364,8 +365,9 @@ async fn visit_and_owner(
 /// crosses one pipe: it is late by milliseconds, not minutes.
 const DRIFT_AFTER_LEAVING: chrono::Duration = chrono::Duration::seconds(60);
 
-/// Why the proxy ends a visit by itself: its drift may be found just after,
-/// by a check of access that was under way.
+/// Why the proxy ends a visit by itself, or takes it along when it restarts:
+/// its drift may be found just after, by a check of access that was under way
+/// or by a sanction an earlier run of vauban-web left halfway.
 const ENDED_BY_THE_PROXY: &[&str] = &[
     "session_expired",
     "foreign_mcp_session_id",
@@ -375,6 +377,7 @@ const ENDED_BY_THE_PROXY: &[&str] = &[
     "unsupported_protocol_version",
     "missing_client_info",
     "upstream_protocol_version",
+    "mcp_proxy_restart",
 ];
 
 /// Key of `proxy_sessions.metadata` on a visit a drift was sanctioned for:

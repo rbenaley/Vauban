@@ -234,6 +234,9 @@ fn assert_connect_refused(resp: &TestResponse, message: &str) {
 
 // ------------------------------------------------------------ fake proxy
 
+/// The listing of a proxy that says it worked and lists nothing.
+const NO_LIST: &str = "no list";
+
 /// Fake vauban-proxy-mcp. `open_error: None` accepts every open;
 /// `Some(e)` refuses it with `e`. Every discover fails with
 /// `discover_error`, unless built by [`MockProxy::spawn_listing`].
@@ -250,6 +253,11 @@ impl MockProxy {
     /// A proxy whose discover succeeds with this `tools/list` result.
     pub(crate) fn spawn_listing(tools_json: &str) -> Self {
         Self::spawn_with(None, None, Some(tools_json.to_string()), None)
+    }
+
+    /// A proxy whose discover succeeds and gives no list.
+    pub(crate) fn spawn_without_list() -> Self {
+        Self::spawn_listing(NO_LIST)
     }
 
     /// A proxy that accepts every open, but only once the test lets it:
@@ -322,7 +330,7 @@ impl MockProxy {
                         request_id: *request_id,
                         session_id: session_id.clone(),
                         success: listing.is_some(),
-                        tools_json: listing.clone(),
+                        tools_json: listing.clone().filter(|l| l != NO_LIST),
                         error: discover_error.clone(),
                     }),
                     _ => None,

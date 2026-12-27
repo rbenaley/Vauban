@@ -1644,13 +1644,16 @@ reason (`access_error`, `already_inactive`, `database_error`,
 
 A visit does not escape its drift by ending: the sanction applies to a
 visit still open, to one that ended after the notice came (whoever ended
-it, while the database was away for example), and to one its own user left
-in the minute before. It is claimed once, so a repeated notice sanctions
+it, while the database was away for example), and to one that its own user
+left, or that the proxy ended by itself or by restarting, in the minute
+before. Such an end then becomes the drift's, which the user can contest. It is claimed once, so a repeated notice sanctions
 nobody twice. A cut the database refuses is tried again, and the sanction
 and the mail follow. The mail names the person by the name the account had
 before a sanction deleted it. The claim keeps the sanction it started: when
 `vauban-web` stops in the middle, its next start finishes it
-(`finish_left_over_sanctions`), except for a drift overturned since. Limit: a
+(`finish_left_over_sanctions`), except for a drift overturned since. A
+sanction that is done is marked so, for as long as the database takes to
+accept it, and is not applied again. Limit: a
 notice that finds `vauban-web` stopped is not sent again. The visit is cut and
 its drift is in the WORM log; the sanction is then an administrator's.
 
@@ -2032,6 +2035,10 @@ themselves at the first event written again.
   One task seals a visit at a time, so a recording has one such line.
   There is no `session_end` line and no `meta.json` in that case. An empty
   `meta.json` counts as missing: the proxy was killed before it wrote it.
+  A file that is there but cannot be opened (no descriptor left, a disk
+  error) is not missing: the supervisor says `recording_file_not_found`
+  only of a file that does not exist, and after any other refusal nothing
+  is sealed nor given up, the next pass looks again.
 - *Limits.* This seal proves the files did not change since web read them,
   not since the proxy died. A visit already marked "integrity unavailable"
   before this version stays so. If a `meta.json` could not be written, or
@@ -3073,7 +3080,9 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | In the approval queue, a click on a row that moved less than a second ago decides nothing, and new rows stop no decision (`attack_a_click_on_a_row_that_just_moved_approves_nothing`, run with Node.js; `the_approval_queue_is_watched_by_the_script`) | `vauban-web/tests/web/mcp_settled_rows_runtime_test.rs` |
 | A NUL in a changed card, or in the instructions, does not stop the quarantine (`attack_a_nul_in_a_changed_card_still_quarantines_it`), nor the review of the other tools (`attack_a_nul_in_one_card_does_not_stop_the_review_of_the_others`); a number the database spells otherwise is no drift (`a_number_the_database_rewrites_is_no_change_of_the_card`) | `vauban-web/tests/web/mcp_storable_e2e_test.rs` |
 | No answer of a sealed step rests in the database, and none interrupts the mission (`attack_no_answer_of_a_step_rests_in_the_database_or_interrupts_it`) | `vauban-access/src/mcp_pdp.rs` |
-| A sanction `vauban-web` left halfway is finished at its next start (`attack_a_sanction_vauban_web_left_halfway_is_finished_at_its_next_start`) | `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
+| A sanction `vauban-web` left halfway is finished at its next start (`attack_a_sanction_vauban_web_left_halfway_is_finished_at_its_next_start`), even when a restart of the proxy ended the visit first (`attack_a_restart_of_the_proxy_does_not_hide_a_drift`), and one that is done is never applied again (`attack_the_end_of_a_sanction_is_never_given_up`) | `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
+| A recording file that cannot be opened is not a missing one, from the supervisor (`attack_a_recording_that_cannot_be_opened_is_not_said_missing`) to the row of the visit (`attack_a_recording_file_refused_for_a_while_changes_nothing`, `attack_a_refused_open_is_never_taken_for_a_missing_seal`) | `vauban-supervisor/src/main.rs`, `vauban-web/tests/web/mcp_unsealed_recording_e2e_test.rs`, `vauban-web-evidence/src/hydrator/pipeline.rs` |
+| A database, an access service or a proxy that fails halfway: a visit that ends meanwhile is neither suspended nor resumed, a discovery without a list changes nothing, an end that cannot be read is an error, the approval queue hides nothing (`attack_a_visit_that_ends_meanwhile_is_neither_suspended_nor_resumed`, `attack_a_discovery_without_a_list_changes_no_catalogue`, `attack_an_unreadable_end_is_not_a_visit_left_uncut`, `the_queue_never_hides_what_it_could_not_read`) | `vauban-web/tests/web/mcp_answers_lost_e2e_test.rs` |
 | A bastion cannot write the pin of another one in the shim's file (`attack_a_pin_with_a_second_line_is_refused_and_the_store_is_unchanged`) | `vauban-mcp/src/session.rs` |
 | However many contestations are opened, the one that waits longest stays first in the queue (`attack_no_flood_of_contestations_hides_one_that_waits`) | `vauban-web/tests/web/mcp_contestation_claims_e2e_test.rs` |
 | A refusal flood ends the visit: a hundred and one policy refusals of every kind (tool not granted, forbidden key, unknown key, refused `id`, tool not approved) end it while a good call in between still passes (`attack_a_hundred_and_one_policy_refusals_end_the_visit`); plan refusals count (`attack_a_flood_of_plan_refusals_ends_the_visit`); access down, a paused visit, a throttle and an unverifiable server, a hundred and fifty each, do not (`attack_retryable_refusals_are_no_flood_but_policy_refusals_are`); refusals more than a minute apart do not add up (`attack_refusals_spread_over_more_than_a_minute_are_no_flood`); a drifted (quarantined) tool's refusals, coalesced in the WORM log, are no flood while policy refusals still are (`attack_a_drifted_tools_refusals_are_no_flood_but_policy_refusals_are`); a perimeter drift right after a hundred policy refusals, found by access, by the proxy or on a spent plan ticket, reaches web as the drift notice alone while the visit is live, never pre-empted by `refusal_flood` (`a_perimeter_drift_after_a_hundred_refusals_is_never_a_refusal_flood`, `vauban-proxy-mcp/src/mcp_main_tests.rs`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |

@@ -18,7 +18,7 @@ use crate::common::TestApp;
 use crate::fixtures::{create_admin_user, create_test_session_with_access, unique_name};
 
 pub(crate) struct Proxy {
-    state: vauban_web::AppState,
+    pub(crate) state: vauban_web::AppState,
     pub(crate) peer: IpcChannel,
 }
 

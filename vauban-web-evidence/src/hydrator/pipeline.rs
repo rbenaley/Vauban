@@ -447,7 +447,14 @@ where
 
         let json = match outcome {
             MetaFdOutcome::Found(open) => open.json,
-            MetaFdOutcome::Missing => return HydrationOutcome::MissingMeta,
+            // An MCP recording is never given up, nor sealed a second time, on
+            // a refusal: it is looked at again.
+            MetaFdOutcome::Refused(e) if session_kind == SessionKind::Mcp => {
+                return HydrationOutcome::Error(format!("meta fd: {e}"));
+            }
+            MetaFdOutcome::Missing | MetaFdOutcome::Refused(_) => {
+                return HydrationOutcome::MissingMeta;
+            }
         };
 
         // The proxy leases the file, then writes it: caught in between, or
@@ -1299,6 +1306,9 @@ mod unsealed_tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// `meta` of a `meta.json` that cannot be opened.
+    const REFUSED: &str = "too many open files";
+
     /// What `meta.json` holds and what sealing the journal gives.
     struct Files {
         meta: Option<&'static str>,
@@ -1310,6 +1320,7 @@ mod unsealed_tests {
     impl MetaFd for Files {
         async fn read_meta(&self, _: &Uuid, _: &str) -> Result<MetaFdOutcome, String> {
             Ok(match self.meta {
+                Some(REFUSED) => MetaFdOutcome::Refused(REFUSED.into()),
                 Some(json) => MetaFdOutcome::Found(MetaOpen { json: json.into() }),
                 None => MetaFdOutcome::Missing,
             })
@@ -1465,6 +1476,21 @@ mod unsealed_tests {
             assert!(seen.persisted.is_empty());
         }
         let seen = hydrate(SessionKind::Mcp, 301, None, Ok(None), false).await;
+        assert_eq!((seen.report.marked_finalized_lost, seen.lost), (1, 1));
+    }
+
+    /// Attack: a `meta.json` that could not be opened is not a missing one:
+    /// the MCP recording is neither sealed again nor given up, however old.
+    /// The other kinds are dealt with as before.
+    #[tokio::test]
+    async fn attack_a_refused_open_is_never_taken_for_a_missing_seal() {
+        for ago in [60, 301, 1_000_000] {
+            let seal = Ok(Some(sealed()));
+            let seen = hydrate(SessionKind::Mcp, ago, Some(REFUSED), seal, false).await;
+            assert_eq!((seen.report.errored, seen.lost, seen.told), (1, 0, 0));
+            assert!(seen.asked.is_empty() && seen.persisted.is_empty());
+        }
+        let seen = hydrate(SessionKind::Ssh, 301, Some(REFUSED), Ok(None), false).await;
         assert_eq!((seen.report.marked_finalized_lost, seen.lost), (1, 1));
     }
 

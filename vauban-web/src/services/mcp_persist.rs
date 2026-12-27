@@ -44,6 +44,23 @@ where
     last
 }
 
+/// Run `step` until it succeeds, however long that takes: for what must not
+/// be left undone while vauban-web runs. It ends with the process.
+pub async fn until_it_is<T, E, F, Fut>(what: &str, waits: &[Duration], mut step: F) -> T
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    loop {
+        if let Ok(done) = until_done(what, waits, &mut step).await {
+            return done;
+        }
+        // Never at once again, whatever `waits` holds.
+        tokio::time::sleep(waits.last().copied().unwrap_or(Duration::from_secs(1))).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +97,20 @@ mod tests {
             )
         );
         assert_eq!(tries(1, &[]).await, (Err("failure 0".into()), 1));
+    }
+
+    /// However long the database is away, and without spinning.
+    #[tokio::test(start_paused = true)]
+    async fn what_must_not_be_left_undone_is_never_given_up() {
+        for (waits, failures) in [(&RETRY_WAITS[..], 40), (&[], 5)] {
+            let (n, start) = (AtomicUsize::new(0), tokio::time::Instant::now());
+            let done = until_it_is("test", waits, || async {
+                let i = n.fetch_add(1, Ordering::SeqCst);
+                if i < failures { Err("away") } else { Ok(i) }
+            })
+            .await;
+            assert_eq!((done, n.load(Ordering::SeqCst)), (failures, failures + 1));
+            assert!(start.elapsed() >= Duration::from_secs(5));
+        }
     }
 }
