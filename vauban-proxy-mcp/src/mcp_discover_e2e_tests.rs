@@ -255,3 +255,17 @@ async fn e2e_a_discovery_of_an_unknown_version_says_so() {
         assert_eq!(up.received().len(), 1, "the list is not asked for");
     }
 }
+
+/// A message that asks for no discovery is no discovery: nothing is opened
+/// and nothing is answered to web.
+#[tokio::test]
+async fn attack_a_message_that_is_no_discovery_opens_nothing() {
+    let state = discover_state();
+    let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let ping = || Message::Control(shared::messages::ControlMessage::Ping { seq: 1 });
+    let asked = handle_mcp_discover(&state, Some(Arc::clone(&pending)), None, ping()).await;
+    assert!(asked.is_none(), "{asked:?}");
+    let read = discover_catalogue(&state, Some(Arc::clone(&pending)), None, ping()).await;
+    assert!(read.is_none(), "{read:?}");
+    assert!(pending.lock().await.is_empty());
+}

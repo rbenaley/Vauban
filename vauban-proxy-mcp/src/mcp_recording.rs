@@ -2037,6 +2037,7 @@ mod tests {
         let input = format!("{}[0.0,\"i\",\"{{\\\"e\\\":1}}\"]\n", cast_header_line("s"));
         for (cast, want) in [
             (v3.to_string(), "cast unsupported version 3"),
+            ("{}\n".to_string(), "cast header missing version"),
             (short, "cast event 0: short array"),
             (input, "cast event 0: expected o, got i"),
             (String::new(), "cast missing header"),
