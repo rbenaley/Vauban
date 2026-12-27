@@ -338,10 +338,13 @@ async fn e2e_a_change_seen_in_a_visit_follows_the_rules_of_a_discovery() {
             .load(&mut conn)
             .await
             .unwrap();
-        if let Some(body) = found.into_iter().next() {
-            break body;
+        // A slow run can send the first change before the last is seen: the
+        // later ones then come in a second mail.
+        let all = found.join("\n");
+        if all.contains("twice (") {
+            break all;
         }
-        assert!(std::time::Instant::now() < deadline, "no mail");
+        assert!(std::time::Instant::now() < deadline, "no mail: {all}");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
     assert!(body.contains("gone (no longer offered by the server)"));
@@ -349,6 +352,32 @@ async fn e2e_a_change_seen_in_a_visit_follows_the_rules_of_a_discovery() {
     assert!(body.contains("twice (cannot be approved: "));
     assert!(body.contains("no approval can bring it back"), "{body}");
     assert!(!body.contains("approve it again"), "{body}");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The audit confirms a quarantine too late: it is not written, the proxy
+/// is not told it was, and the line is corrected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_quarantine_confirmed_too_late_is_corrected() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let f = fixture(app, "cat_slow").await;
+    let asset =
+        crate::web::mcp_rule_prune_e2e_test::mcp_asset(app, f.ag_id, catalogue(&["echo"], true))
+            .await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("cat_slowu")).await;
+    let (_, visit) =
+        create_test_session_with_uuid(&mut conn, user.user.id, asset.id, "mcp", "active").await;
+    let before = config_of(app, &asset).await;
+    let mut state = app.app_state.clone();
+    let log = crate::web::mcp_audit_late_e2e_test::late_audit(&mut state);
+    let seen = report(&asset, visit, "echo", ABSENT_LIVE_FP, json!({}));
+    handle_drift(&state, seen).await.expect_err("sent again");
+    let lines = crate::web::mcp_audit_late_e2e_test::two_lines(&log).await;
+    assert_eq!(lines[1]["event"], "mcp_tool_quarantined_not_applied");
+    assert_eq!(lines[1]["reason"], "audit_not_confirmed");
+    assert_eq!(config_of(app, &asset).await, before);
     test_db::cleanup(&mut conn).await;
 }
 

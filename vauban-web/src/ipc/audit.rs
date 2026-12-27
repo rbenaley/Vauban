@@ -387,6 +387,26 @@ mod tests {
         assert!(res.is_err(), "critical emit must fail on nack");
     }
 
+    /// The answer of a line sent can no longer come (its wait was dropped):
+    /// the line may be in the log, so its correction follows.
+    #[tokio::test]
+    async fn a_line_whose_wait_is_dropped_may_be_written() {
+        let (client, mock) = client_with_mock();
+        let waiting = Arc::clone(&client);
+        let sent = tokio::spawn(async move {
+            waiting
+                .emit_confirmed(AuditEvent::new(AuditEventType::AccessDenied, "{}"))
+                .await
+        });
+        tokio::task::spawn_blocking(move || mock.recv().unwrap())
+            .await
+            .unwrap();
+        client.pending.lock().unwrap().clear();
+        let got = sent.await.unwrap();
+        assert_eq!(got, Err(Unconfirmed::Dropped));
+        assert!(got.unwrap_err().may_be_written());
+    }
+
     /// A queue with no place left: an MCP line gives up after 5 s in all; any
     /// other critical line waits for its place, as it always did.
     #[tokio::test(start_paused = true)]

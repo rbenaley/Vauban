@@ -33,16 +33,16 @@ use crate::fixtures::{
 use crate::web::mcp_gaps_e2e_test::{MockProxy, cookie, grant, load, mcp_asset, terminates};
 
 /// Three members of one group, each with a live visit under one rule.
-struct Three {
-    admin: TestUser,
-    users: Vec<TestUser>,
-    asset: Asset,
-    rule: Uuid,
-    group: Uuid,
-    visits: Vec<(i32, Uuid)>,
+pub(crate) struct Three {
+    pub(crate) admin: TestUser,
+    pub(crate) users: Vec<TestUser>,
+    pub(crate) asset: Asset,
+    pub(crate) rule: Uuid,
+    pub(crate) group: Uuid,
+    pub(crate) visits: Vec<(i32, Uuid)>,
 }
 
-async fn three_visits(app: &TestApp, tag: &str) -> Three {
+pub(crate) async fn three_visits(app: &TestApp, tag: &str) -> Three {
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name(tag)).await;
@@ -78,13 +78,13 @@ async fn three_visits(app: &TestApp, tag: &str) -> Three {
     }
 }
 
-async fn row(app: &TestApp, visit: Uuid) -> ProxySession {
+pub(crate) async fn row(app: &TestApp, visit: Uuid) -> ProxySession {
     let mut conn = app.get_conn().await;
     load(&mut conn, visit).await
 }
 
 /// Wait until every visit has ended (10 s).
-async fn all_end(app: &TestApp, visits: &[(i32, Uuid)]) {
+pub(crate) async fn all_end(app: &TestApp, visits: &[(i32, Uuid)]) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     for (_, visit) in visits {
         while row(app, *visit).await.status != "terminated" {
@@ -107,7 +107,7 @@ fn decisions(log: &AuditLog) -> Vec<serde_json::Value> {
 }
 
 /// POST `path` as `who`, with `extra` form fields. The status.
-async fn post(
+pub(crate) async fn post(
     app: &TestApp,
     server: &TestServer,
     who: &TestUser,

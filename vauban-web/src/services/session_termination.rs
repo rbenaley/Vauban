@@ -313,7 +313,7 @@ async fn terminate_here(
             // The visit is closed: its decision comes now, or once the batch
             // it is in has closed the others.
             if mcp_cut {
-                crate::services::mcp_recheck::decide_or_defer(state, &session_uuid_str).await;
+                crate::services::mcp_recheck::decide_or_defer(state, updated_session.uuid).await;
             }
         }
     }

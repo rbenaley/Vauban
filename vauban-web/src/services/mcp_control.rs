@@ -117,26 +117,29 @@ pub async fn audit_hitl_decision(
     state: &AppState,
     details: &serde_json::Value,
 ) -> Result<(), String> {
-    let line = |details: &serde_json::Value| {
-        let text = |key: &str| details[key].as_str().unwrap_or_default().to_string();
-        crate::ipc::AuditEvent::new(
-            shared::messages::AuditEventType::McpHitlDecided,
-            details.to_string(),
-        )
-        .user(text("actor_user_id"))
-        .session(text("session_id"))
-    };
-    if details["event"] == HITL_DECISION_NOT_APPLIED_EVENT {
-        crate::services::audit::correct(state, line(details)).await;
-        return Ok(());
-    }
-    crate::services::audit::announce(state, line(details), || {
+    crate::services::audit::announce(state, hitl_decision_line(details), || {
         let mut correction = details.clone();
         correction["event"] = HITL_DECISION_NOT_APPLIED_EVENT.into();
         correction["reason"] = "audit_not_confirmed".into();
-        line(&correction)
+        hitl_decision_line(&correction)
     })
     .await
+}
+
+/// Send the line correcting a decision that did not do what it says; one
+/// the audit refuses is sent again (`services::audit::correct`).
+pub async fn correct_hitl_decision(state: &AppState, details: &serde_json::Value) {
+    crate::services::audit::correct(state, hitl_decision_line(details)).await;
+}
+
+fn hitl_decision_line(details: &serde_json::Value) -> crate::ipc::AuditEvent {
+    let text = |key: &str| details[key].as_str().unwrap_or_default().to_string();
+    crate::ipc::AuditEvent::new(
+        shared::messages::AuditEventType::McpHitlDecided,
+        details.to_string(),
+    )
+    .user(text("actor_user_id"))
+    .session(text("session_id"))
 }
 
 /// Forward HITL approve|deny to the proxy; its answer comes back on the

@@ -184,7 +184,7 @@ async fn cut_and_sanction(
     })
     .await;
     if ended == Ok(true) {
-        crate::services::mcp_recheck::decide_or_defer(state, &session_id).await;
+        crate::services::mcp_recheck::decide_or_defer(state, session.uuid).await;
     }
 
     let mut removed: Vec<i32> = Vec::new();

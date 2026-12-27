@@ -698,6 +698,23 @@ mod tests {
         );
         assert!(new_tool.approved_description.is_none() && !new_tool.schema_changed);
 
+        let extras = McpToolRow::from_tool(
+            &DiscoveredTool {
+                name: "x".into(),
+                status: Some(ToolCatalogStatus::Pending),
+                pending_reason: Some(PendingReason::DefinitionChanged),
+                changed_fields: vec![CHANGED_EXTRAS.into()],
+                ..Default::default()
+            },
+            chrono_tz::UTC,
+        );
+        assert!(extras.extras_changed);
+        let said = extras.pending_message.unwrap();
+        assert!(
+            said.contains("title, annotations or output schema"),
+            "{said}"
+        );
+
         let approved = McpToolRow::from_tool(
             &DiscoveredTool {
                 name: "a".into(),

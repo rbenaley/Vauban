@@ -180,6 +180,42 @@ async fn attack_no_mcp_rule_is_deleted_without_its_audit_line() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// A rule without MCP is deleted as before: one line, sent after the
+/// delete, that an audit which refuses does not stop.
+#[tokio::test]
+#[serial]
+async fn e2e_a_rule_without_mcp_is_deleted_from_its_page_as_before() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_ssh").await;
+    for accepts in [true, false] {
+        let r = rule(app, &f, (None, None, None)).await;
+        let mut conn = app.get_conn().await;
+        diesel::sql_query("UPDATE access_rules SET allowed_protocols = '{ssh}' WHERE uuid = $1")
+            .bind::<diesel::sql_types::Uuid, _>(r)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let mut state = app.app_state.clone();
+        let log = fake_audit(&mut state, accepts);
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let path = format!("/assets/access/{r}/delete");
+        let said = flash_of(&post(app, &server, &f.admin, &path, &[]).await);
+        assert!(said.contains("Access rule deleted"), "{said}");
+        assert_eq!(rules_of(app, &f).await, 0);
+        let mut said = Vec::new();
+        for _ in 0..200 {
+            said = lines(&log, AuditEventType::AccessRuleDeleted);
+            if !said.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(said, [json!({ "rule": r.to_string() })]);
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
 /// A rule that cannot be read may grant MCP: the page of the other rules
 /// deletes nothing.
 #[tokio::test]
