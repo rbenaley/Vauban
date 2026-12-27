@@ -673,6 +673,96 @@ async fn battle_the_general_form_never_takes_mcp_from_a_rule_just_given_it() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: an MCP server is given another address, and the database is lost
+/// right after the audit confirmed it, or right after it refused the write.
+/// The address stays and the line is corrected, over the API and on the page,
+/// where the identity forwarding asked for with it is corrected too.
+#[tokio::test]
+#[serial]
+async fn attack_a_database_lost_while_a_server_moves_leaves_its_address() {
+    use crate::fixtures::create_real_api_key;
+    use vauban_web::models::api_key::ApiKeyScope;
+    use vauban_web::schema::assets;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let f = fixture(app, "ra_move").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+    let taken = mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+    let id = asset.uuid.to_string();
+    let port = asset.port + 1;
+    let (_, key) =
+        create_real_api_key(&mut conn, f.admin.user.id, &[ApiKeyScope::Admin], None).await;
+    // `at`: the line of the move at which the database is lost; at none, the
+    // audit refuses the first.
+    for (by_page, at) in [(false, 0), (false, 1), (false, 2), (true, 1)] {
+        let mut state = own_pool(app.app_state.clone()).await;
+        state.vault_client = Some(crate::web::mcp_gaps_e2e_test::fake_vault());
+        let pool = state.db_pool.clone();
+        let moves = std::sync::atomic::AtomicUsize::new(0);
+        let log = fake_audit_deciding(&mut state, move |_, d| {
+            if !d.contains("mcp_upstream") {
+                return true;
+            }
+            let line = moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if line == at {
+                pool.close();
+            }
+            at > 0 || line > 1
+        });
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        if by_page {
+            let port = port.to_string();
+            let form = [
+                ("name", asset.name.as_str()),
+                ("hostname", asset.hostname.as_str()),
+                ("port", port.as_str()),
+                ("status", "online"),
+                ("mcp_forward_identity", "on"),
+            ];
+            let path = format!("/assets/manage/{id}/edit");
+            let said = flash_of(&post(app, &server, &f.admin, &path, &form).await);
+            assert!(said.contains("Database connection error"), "{said}");
+        } else {
+            // A name already taken: the database refuses the write.
+            let name = if at == 2 { &taken.name } else { &asset.name };
+            let resp = server
+                .put(&format!("/api/v1/assets/manage/{id}"))
+                .add_header(AUTHORIZATION, app.api_key_header(&key))
+                .json(&json!({ "port": port, "name": name }))
+                .await;
+            assert_eq!(resp.status_code().as_u16(), 503, "{}", resp.text());
+        }
+        let said: Vec<Value> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, d)| serde_json::from_str(d).unwrap())
+            .collect();
+        let moved: Vec<&Value> = said
+            .iter()
+            .filter(|d| d["changes"].get("mcp_upstream").is_some())
+            .collect();
+        // A line the audit refused is not in the log: nothing to correct.
+        assert_eq!(moved.len(), if at == 0 { 1 } else { 2 }, "{said:?}");
+        assert_eq!(moved[0].get("applied"), None);
+        assert!(moved.iter().skip(1).all(|d| d["applied"] == false));
+        let identity: Vec<&Value> = said
+            .iter()
+            .filter(|d| d["action"] == "mcp_forward_identity_not_applied")
+            .collect();
+        assert_eq!(identity.len(), usize::from(by_page), "{said:?}");
+        assert!(identity.iter().all(|d| d["reason"] == "database_error"));
+        let (kept, name): (i32, String) = assets::table
+            .filter(assets::uuid.eq(asset.uuid))
+            .select((assets::port, assets::name))
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!((kept, &name), (asset.port, &asset.name));
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
 /// vauban-access made the change and its answer was lost: the log never
 /// says that it was not made. When the rule cannot be read again, it says
 /// that nobody knows.
@@ -995,7 +1085,7 @@ async fn attack_a_second_line_refused_takes_the_first_one_back() {
 #[serial]
 async fn e2e_an_unknown_error_is_checked_before_the_log_says_not_applied() {
     use vauban_web::error::AppError;
-    use vauban_web::services::mcp_rule_audit::RuleChange;
+    use vauban_web::services::mcp_rule_audit::{GroupJoin, RuleChange, announce_group_join};
     let app = TestApp::spawn().await;
     let f = fixture(app, "ra_unknown").await;
     let r = rule(app, &f, (pg(&["echo"]), None, None)).await;
@@ -1009,6 +1099,19 @@ async fn e2e_an_unknown_error_is_checked_before_the_log_says_not_applied() {
     let moved = RuleChange::server_group(true, "group", "server", "admin");
     let lost = AppError::Ipc("no answer".into());
     assert!(!moved.failed(&state, &lost).await);
+    let join = GroupJoin {
+        group_id: f.ug_id,
+        group_uuid: "group",
+        member_uuid: "member",
+        member_id: f.admin.user.id,
+        cause: None,
+        actor: "admin",
+    };
+    let joined = announce_group_join(&state, &join).await.unwrap().unwrap();
+    assert!(
+        joined.announced_rule().is_none(),
+        "only a deletion names it"
+    );
     for of in [
         AuditEventType::AccessRuleDeleted,
         AuditEventType::AssetGroupMemberAdded,

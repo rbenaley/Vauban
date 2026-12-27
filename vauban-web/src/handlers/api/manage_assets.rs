@@ -671,6 +671,21 @@ pub async fn update_asset(
             crate::services::mcp_session::MCP_SECRET_NEEDS_RETYPING
         );
     }
+    // An outage while an MCP server moves is not the caller's mistake: a
+    // script reads 503 and tries again.
+    macro_rules! unavailable {
+        ($said:expr) => {
+            if is_htmx {
+                return htmx_error_response(StatusCode::SERVICE_UNAVAILABLE, $said).into_response();
+            } else {
+                return AppError::Unavailable {
+                    sentence: $said,
+                    cause: format!("MCP server not moved: {}", $said),
+                }
+                .into_response();
+            }
+        };
+    }
     let moved = mcp_upstream_moved.then(|| {
         RuleChange::server_moved(
             &crate::services::mcp_session::mcp_upstream_change_details(
@@ -707,13 +722,13 @@ pub async fn update_asset(
     if let Some(change) = &moved {
         drop(conn);
         if let Err(said) = change.announce(&state).await {
-            handle_error!(StatusCode::SERVICE_UNAVAILABLE, said);
+            unavailable!(said);
         }
         conn = match state.db_pool.get().await {
             Ok(conn) => conn,
             Err(_) => {
                 change.not_written(&state).await;
-                handle_error!(StatusCode::SERVICE_UNAVAILABLE, "Database unavailable");
+                unavailable!("Database unavailable");
             }
         };
     }
@@ -762,7 +777,7 @@ pub async fn update_asset(
         conn = match state.db_pool.get().await {
             Ok(conn) => conn,
             Err(_) => {
-                handle_error!(StatusCode::SERVICE_UNAVAILABLE, "Database unavailable");
+                unavailable!("Database unavailable");
             }
         };
     }

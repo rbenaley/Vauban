@@ -313,12 +313,10 @@ vauban-web/src/services/policy_recheck.rs:269  # same unreachable IACS branch
 vauban-web/src/services/policy_recheck.rs:270  # same unreachable IACS branch
 vauban-web/src/services/policy_recheck.rs:271  # same unreachable IACS branch
 
-# An MCP open that failed or was ended meanwhile: the database fails between
-# two queries of one request, or the proxy's pipe breaks between its answer
-# and the terminate. Neither can be produced deterministically; both only
-# log, and the safety net resends the terminate
+# An MCP open that was ended meanwhile: the proxy's pipe breaks between its
+# answer and the terminate. It cannot be produced deterministically; it only
+# logs, and the safety net resends the terminate
 # (the_safety_net_resends_every_ended_mcp_visit).
-vauban-web/src/services/mcp_session.rs:~"row of a failed MCP open not removed"
 vauban-web/src/services/mcp_session.rs:~"MCP visit ended while opening: terminate not sent
 
 # The supervisor and its connections to MCP servers: errors the OS cannot be
@@ -410,3 +408,18 @@ vauban-web/src/services/mcp_session.rs:829
 # can time. It refuses (the same answer as the reads above it).
 vauban-web/src/handlers/web/mcp.rs:~"DB pool for connect_mcp"
 vauban-web/src/handlers/web/mcp.rs:297
+
+# The line of a `#[derive(QueryableByName)]` is reported as never run although
+# its rows are read (the queries around it are tested): code the macro writes.
+vauban-web/src/services/mcp_drift.rs:~#[derive(diesel::QueryableByName)]
+vauban-web/src/services/mcp_drift_hold.rs:~#[derive(QueryableByName)]
+
+# A spawned task that stops without an answer: only a panic does it, and
+# nothing in these tasks panics. Both only log.
+vauban-web/src/handlers/auth.rs:~Err(e) => Some(e.to_string()),
+vauban-web/src/services/mcp_evidence.rs:~"altered MCP recording: marking stopped"
+
+# Web `fn main` finishes the sanctions left halfway beside the boot reap;
+# the function is driven by
+# attack_a_sanction_vauban_web_left_halfway_is_finished_at_its_next_start.
+vauban-web/src/main.rs:~vauban_web::services::mcp_drift::finish_left_over_sanctions(&boot_state).await;

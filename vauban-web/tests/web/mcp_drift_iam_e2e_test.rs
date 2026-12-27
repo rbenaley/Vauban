@@ -505,6 +505,58 @@ async fn attack_a_sanction_whose_answer_was_lost_is_not_said_refused() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Battle: two sanctions were left halfway and the oldest cannot be read. It
+/// is left as it is, and does not hold back the other.
+#[tokio::test]
+#[serial]
+async fn battle_a_sanction_that_cannot_be_read_holds_back_no_other() {
+    use vauban_web::services::mcp_drift::{META_DRIFT_SANCTIONED, finish_left_over_sanctions};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "revoke_opener_key").await;
+    let user_id = fx.subject.user.id;
+    let (key, _raw) = create_real_api_key(&mut conn, user_id, &[ApiKeyScope::Write], None).await;
+    let mut visits = Vec::new();
+    for claim in [
+        serde_json::json!({ "run": "not a run" }),
+        serde_json::json!({
+            "run": Uuid::new_v4(), "tool": "purge_tasks", "reason": "binding",
+            "mandate_id": "M-left", "groups": [], "iam": "revoke_opener_key",
+        }),
+    ] {
+        let (_, visit) =
+            create_test_session_with_uuid(&mut conn, user_id, fx.asset_id, "mcp", "terminated")
+                .await;
+        let metadata = serde_json::json!({
+            "api_key_id": key.to_string(), (META_DRIFT_SANCTIONED): claim.clone(),
+        });
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(visit)))
+            .set(proxy_sessions::metadata.eq(metadata))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        visits.push((visit, claim));
+    }
+    let mut state = enabled_mailer_state(app);
+    let _log = crate::common::fake_audit(&mut state, true);
+    assert_eq!(finish_left_over_sanctions(&state).await, 1);
+    let active: bool = api_keys::table
+        .filter(api_keys::uuid.eq(key))
+        .select(api_keys::is_active)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(!active, "the other one is applied");
+    let kept: serde_json::Value = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(visits[0].0))
+        .select(proxy_sessions::metadata)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(kept[META_DRIFT_SANCTIONED], visits[0].1);
+    test_db::cleanup(&mut conn).await;
+}
+
 /// A sanction that is done is never applied again: vauban-web says so for as
 /// long as it takes, not for the few minutes of the other retries.
 #[test]

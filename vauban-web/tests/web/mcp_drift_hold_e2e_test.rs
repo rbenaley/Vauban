@@ -35,6 +35,7 @@ use crate::web::mcp_drift_iam_e2e_test::{
 };
 use crate::web::mcp_gaps_e2e_test::MockProxy;
 use crate::web::mcp_handler_paths_e2e_test::access_losing;
+use crate::web::mcp_refused_steps_e2e_test::own_pool;
 use crate::web::mcp_rule_audit_e2e_test::{api_delete, post, rules_of};
 use crate::web::mcp_rule_prune_e2e_test::{Fixture, catalogue, fixture, mcp_asset, pg, rule};
 
@@ -247,6 +248,80 @@ async fn attack_no_group_with_an_mcp_rule_is_joined_without_an_audit_line() {
             assert_eq!(said[0]["member"], user);
         }
     }
+    reset_stub_search();
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A person joins a group an MCP rule names, by a page or by a login, and
+/// vauban-access answers badly. The answer to the join is lost: it was made,
+/// and the log never says it was not. The rules cannot be read: nobody joins.
+#[tokio::test]
+#[serial]
+async fn e2e_a_group_joined_while_access_answers_badly_is_told_as_it_is() {
+    use vauban_web::schema::user_groups;
+    let app = TestApp::spawn_ldap_aggregation().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    from_directory(&mut conn, &fx).await;
+    let (id, group) = (fx.subject.user.id, group_uuid(&mut conn, fx.ug_id).await);
+    let path = format!("/accounts/groups/{group}/members");
+    let user = fx.subject.user.uuid.to_string();
+    for unreadable in [false, true] {
+        for by_page in [false, true] {
+            diesel::delete(user_groups::table.filter(user_groups::user_id.eq(id)))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let mut state = app.app_state.clone();
+            let log = fake_audit(&mut state, true);
+            state.access_client = access_losing(
+                app,
+                |r| matches!(r, AccessRequest::AddGroupMember { .. }),
+                move |r| unreadable && matches!(r, AccessRequest::ListAccessRules { .. }),
+            );
+            if by_page {
+                let server = TestServer::new(build_test_router(state)).unwrap();
+                let form = [("user_uuid", user.as_str())];
+                post(app, &server, &fx.admin, &path, &form).await;
+            } else {
+                assert!(login(app, &state, &fx.subject.user.username).await);
+            }
+            assert_eq!(member_of(&mut conn, id, fx.ug_id).await, !unreadable);
+            let said = lines_of(&log, AuditEventType::GroupMemberAdded);
+            assert!(said.iter().all(|d| d.get("applied").is_none()), "{said:?}");
+            assert_eq!(said.is_empty(), unreadable, "{said:?}");
+        }
+    }
+    reset_stub_search();
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the database is lost while the directory's groups are written.
+/// The login is refused: no session opens on what could not be read again.
+#[tokio::test]
+#[serial]
+async fn attack_a_database_lost_during_the_directory_sync_opens_no_session() {
+    let app = TestApp::spawn_ldap_aggregation().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    from_directory(&mut conn, &fx).await;
+    {
+        use vauban_web::schema::user_groups;
+        diesel::delete(user_groups::table.filter(user_groups::user_id.eq(fx.subject.user.id)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let mut state = own_pool(app.app_state.clone()).await;
+    let pool = state.db_pool.clone();
+    let log = fake_audit_deciding(&mut state, move |t, _| {
+        if *t == AuditEventType::GroupMemberAdded {
+            pool.close();
+        }
+        true
+    });
+    assert!(!login(app, &state, &fx.subject.user.username).await);
+    assert_eq!(lines_of(&log, AuditEventType::GroupMemberAdded).len(), 1);
     reset_stub_search();
     test_db::cleanup(&mut conn).await;
 }
