@@ -373,6 +373,36 @@ async fn battle_a_cut_decided_since_the_list_is_not_decided_again() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// A cut the audit refused to decide is decided by the check that runs by
+/// itself, with nobody asking.
+#[tokio::test]
+#[serial]
+async fn e2e_the_check_in_the_background_decides_a_waiting_cut() {
+    let app = TestApp::spawn().await;
+    let t = three_visits(app, "rs_loop").await;
+    let mut refusing = app.app_state.clone();
+    let _refused = fake_audit(&mut refusing, false);
+    terminate_live_mcp_on_proxy_restart(&refusing).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let check = vauban_web::services::mcp_recheck::spawn_recheck(state);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(log.lock().unwrap().is_empty(), "not before its time");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    for (_, visit) in &t.visits {
+        while row(app, *visit).await.decision_id.is_none() {
+            assert!(std::time::Instant::now() < deadline, "never decided");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    check.abort();
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The audit confirms the decision of a cut too late: the visit is closed
 /// but undecided, the line is corrected, and the next pass decides it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
