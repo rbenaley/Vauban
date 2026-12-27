@@ -148,13 +148,13 @@ where
                         "deadline_or_buffer",
                     );
                 }
-                let mut classify_sleep = Box::pin(tokio::time::sleep_until(
+                let classify_sleep = std::pin::pin!(tokio::time::sleep_until(
                     tokio::time::Instant::from_std(deadline),
                 ));
                 let n = tokio::select! {
                     biased;
                     _ = handle.wait_close() => break,
-                    _ = classify_sleep.as_mut() => {
+                    _ = classify_sleep => {
                         return log_protocol_unconfirmed(
                             session_uuid,
                             expected,

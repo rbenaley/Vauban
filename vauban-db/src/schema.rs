@@ -159,6 +159,7 @@ diesel::table! {
         #[max_length = 253]
         db_tls_server_name -> Nullable<Varchar>,
         db_route_revision -> Nullable<Int4>,
+        created_by_api_key_uuid -> Nullable<Uuid>,
     }
 }
 

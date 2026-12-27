@@ -6,7 +6,7 @@
 
 > Supersedes
 > [Vauban_MCP_Architecture_EN(1.0).md](Vauban_MCP_Architecture_EN(1.0).md).
-> It describes the MCP asset type for crates **0.9.66**. It covers the
+> It describes the MCP asset type for crates **0.9.68**. It covers the
 > MCP security model (hop 3 always HTTPS with an SPKI pin, approved
 > tool cards and live drift, two-phase `tools/call` recording, MCP
 > secrets sealed for their asset), the MCP test pyramid (§13) and the
@@ -2312,6 +2312,21 @@ every upstream request: `initialize`, `tools/call`, the comparison's and
 the Discover's `tools/list`. Open visits keep the secret they opened
 with; a change applies to the next visit and the next Discover.
 
+**The same server over the API.** The asset API (`/api/v1/assets/manage`)
+creates and moves MCP servers with the rules of the form
+(`services/asset_credentials.rs` serves both). It takes `mcp_transport`
+and `mcp_tls_spki`, no secret and no identity forwarding: those two stay
+on the form. A change of host, port or pin is refused while an upstream
+secret is stored, for an admin key as for a provisioning key; sent with
+`credentials.clear` it goes through, without the secret. That clear
+erases what somebody gave and keeps the identity pair, which Vauban made
+and whose public half the server trusts. The move is in the audit log
+before it is written, as the server will be, with `via: "api"` and the
+key (`api_key_id`), and so is each asset group a server created with an
+admin key joins; open visits then end. A provisioning key refused at the
+last moment (the server joined a group, or was deleted) leaves the line
+corrected (`applied: false`).
+
 **Secrets sealed for their asset.** An MCP asset's upstream bearer
 (`password`) and identity signing seed (`identity_signing_key`) are
 vault ciphertext of their own key domains, `mcp_credentials` and
@@ -3154,6 +3169,8 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Trace: a call its agent leaves is recorded as unknown, once (`attack_a_call_its_agent_leaves_is_recorded_as_unknown`); no call runs while vauban-audit refuses events (`attack_no_call_runs_while_vauban_audit_refuses_events`); an incomplete seal marks its visit (`an_incomplete_mcp_seal_marks_its_visit`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs`, `vauban-proxy-mcp/src/audit.rs`, `vauban-web/tests/services/recording_hydrator_test.rs` |
 | Neighbours: an idle visit takes no tool from the others, a caller the server refuses costs only that caller (`attack_an_idle_visit_takes_no_tool_from_the_others`, `attack_a_caller_the_server_refuses_costs_only_that_caller`); bodies that never come hold no relay slot, a changed IPv6 address does not reset the limit (`attack_bodies_that_never_come_hold_no_relay_slot`, `attack_changing_ipv6_address_does_not_reset_the_rate_limit`); what the proxy says of another protocol's session changes nothing (`suspend_and_resume_need_an_mcp_visit_and_proxy_mcp`) | `vauban-proxy-mcp/src/mcp_watch_tests.rs`, `vauban-web/tests/web/mcp_relay_e2e_test.rs`, `vauban-web/tests/web/mcp_handler_paths_e2e_test.rs` |
 | Administration: every change of a rule is audited, creation and deletion included (`attack_no_change_of_an_mcp_rule_goes_unaudited`); the upstream secret never follows an asset to another server, page and API (`attack_the_upstream_secret_never_follows_the_asset_to_another_server`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
+| Servers over the asset API: a move is audited as the server will be, with the key (`wire_a_server_moved_by_a_key_is_audited_as_it_will_be`), a join too (`gwt_a_key_creates_a_server_in_a_group_then_the_join_names_the_key`); no key takes the upstream secret elsewhere (`attack_an_admin_key_cannot_take_the_upstream_secret_elsewhere`); a clear keeps the identity pair (`clearing_the_credentials_keeps_the_identity_pair`); a server that joins a group or is deleted meanwhile is not moved, and the log says so (`battle_a_server_that_joins_a_group_meanwhile_is_not_moved`, `battle_a_server_deleted_meanwhile_is_told_not_moved`) | `vauban-web/tests/api/provision_mcp_test.rs` |
+| No two migrations share a number: the runner would skip one in silence (`no_two_migrations_share_a_version`) | `vauban-db/tests/migrate_runner_test.rs` |
 | "Require approval" on the MCP rule form: ticked and unticked on create and edit, shown on the form, list and detail, named in the audit, applied to the next open (`the_box_on_the_mcp_rule_form_decides_whether_a_visit_needs_an_approval`, `a_new_mcp_rule_requires_an_approval_only_when_the_box_is_ticked`). Attack: a forged request or a user without the right does not remove it (`attack_the_requirement_is_not_removed_without_the_right`) | `vauban-web/tests/web/mcp_rule_approval_e2e_test.rs` |
 | `ping`: answered by Vauban alone, before `initialize` and on a paused visit (`e2e_a_ping_is_answered_by_vauban_alone`); it pins no client, opens no call and an ended visit does not answer it (`attack_a_ping_is_no_way_around_the_gates`); beside racing calls none reaches the server (`battle_pings_beside_calls_reach_nobody`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | Attack: an open that may pass later answers 503 with its sentence, leaks no cause and leaves no row; so does a server with another certificate, any other refusal stays a 500 (`attack_an_open_that_may_pass_later_says_so_and_leaks_no_cause`); a server without TLS is not said to have changed its certificate, whatever it writes (`attack_a_server_without_tls_is_not_said_to_have_changed`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
@@ -3514,7 +3531,7 @@ wait can miss a late failure; it never makes a good build fail.
 
 ## 14. Upgrade and Deployment
 
-This section lists what an operator does when upgrading to 0.9.66 and
+This section lists what an operator does when upgrading from 0.9.68 and
 what an auditor looks for afterwards.
 
 ### 14.1 Order
@@ -3539,9 +3556,13 @@ what an auditor looks for afterwards.
      UPDATE EXCLUSIVE`, while visits are still read and written; a
      no-op on a database that already ran the earlier, validated form
      of `20261217090100`)
-   - `20261226120000_removed_group_kept_as_record` (the group a cut took
+   - `20261226130000_removed_group_kept_as_record` (the group a cut took
      away and the group an overturn gave back are records, no longer
-     foreign keys: such a group can be deleted)
+     foreign keys: such a group can be deleted). It was numbered
+     `20261226120000` on the development branch, the number of
+     `asset_api_key_provenance`: a database that ran the branch before
+     the merge skips that one. Delete that row of
+     `__diesel_schema_migrations`, then migrate again
    - `20261226150000_mcp_recording_seals` (the digests of MCP recordings,
      §8)
 2. **Re-seal the MCP secrets** (§8, "Secrets sealed for their asset"):
@@ -3618,7 +3639,7 @@ Every down migration of this release loses something or refuses:
 
 - `20261226150000_mcp_recording_seals` drops the digests kept for the MCP
   recordings; the WORM log still holds them.
-- `20261226120000_removed_group_kept_as_record` puts the two foreign
+- `20261226130000_removed_group_kept_as_record` puts the two foreign
   keys back as `NOT VALID`: rows that name a deleted group stay, and a
   group that cut a visit can no longer be deleted.
 - `20261217090200_proxy_session_decision_authors_validated` does

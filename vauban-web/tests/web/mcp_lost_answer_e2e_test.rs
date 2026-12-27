@@ -448,7 +448,7 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
     for lost in LOST {
         for (what, needle) in [
             ("move by page", "UPDATE \"assets\""),
-            ("move by api", "UPDATE \"assets\""),
+            ("move by api", "COMMIT"),
             ("key by page", "UPDATE \"assets\""),
             ("join", "INSERT INTO \"asset_asset_groups\""),
             ("leave", "DELETE FROM \"asset_asset_groups\""),
@@ -647,7 +647,13 @@ async fn attack_a_server_move_nobody_can_tell_is_not_said_failed() {
             .unwrap();
         let mut state = app.app_state.clone();
         fake_audit(&mut state, true);
-        let relay = Relay::before(&mut state, "UPDATE \"assets\"", Lost::AnswerThenAll).await;
+        // The API writes in a transaction: only its end can be in doubt.
+        let needle = if by == "api" {
+            "COMMIT"
+        } else {
+            "UPDATE \"assets\""
+        };
+        let relay = Relay::before(&mut state, needle, Lost::AnswerThenAll).await;
         let port = async || -> i32 {
             assets::table
                 .filter(assets::id.eq(asset.id))

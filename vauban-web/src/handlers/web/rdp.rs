@@ -122,6 +122,7 @@ pub async fn connect_rdp(
 
     let asset_result = schema_assets::table
         .filter(schema_assets::uuid.eq(asset_uuid))
+        .filter(schema_assets::is_deleted.eq(false))
         .select((
             schema_assets::id,
             schema_assets::uuid,
@@ -660,7 +661,7 @@ pub async fn connect_rdp(
 /// The caller decides that this is a mismatch from the proxy's typed code
 /// (`rdp_open_failure::is_certificate_mismatch`), never from the wording
 /// of an error: text can be written by the target.
-async fn flag_rdp_cert_mismatch(
+pub(crate) async fn flag_rdp_cert_mismatch(
     conn: &mut diesel_async::AsyncPgConnection,
     asset_uuid: uuid::Uuid,
     seen_config: &serde_json::Value,
@@ -836,6 +837,7 @@ pub async fn fetch_rdp_server_cert(
 
     let asset: Asset = match dsl::assets
         .filter(dsl::uuid.eq(asset_uuid))
+        .filter(dsl::is_deleted.eq(false))
         .first(&mut conn)
         .await
     {
@@ -929,6 +931,7 @@ pub async fn fetch_rdp_server_cert(
         .set("rdp_server_cert_spki", server_spki.clone())
         .remove("rdp_server_cert_mismatch")
         .expecting("rdp_server_cert_spki", stored_spki.as_deref())
+        .at_address(&asset.hostname, asset.port)
         .stamped_by(actor_id);
     match crate::models::asset::patch_connection_config(&mut conn, asset_uuid, &patch).await {
         Ok(1) => {}
@@ -1007,6 +1010,7 @@ pub async fn verify_rdp_server_cert(
 
     let asset: Asset = match dsl::assets
         .filter(dsl::uuid.eq(asset_uuid))
+        .filter(dsl::is_deleted.eq(false))
         .first(&mut conn)
         .await
     {

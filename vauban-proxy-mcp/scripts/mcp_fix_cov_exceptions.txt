@@ -55,14 +55,14 @@ vauban-proxy-mcp/src/upstream_http.rs:712  # [race:UpstreamError::NotSent] conne
 
 # MCP access list and matrix: Askama render of a fixed template cannot fail
 # at run time.
+vauban-web/src/handlers/web/mcp_access.rs:554
 vauban-web/src/handlers/web/mcp_access.rs:556
-vauban-web/src/handlers/web/mcp_access.rs:558
+vauban-web/src/handlers/web/mcp_access.rs:678
+vauban-web/src/handlers/web/mcp_access.rs:679
 vauban-web/src/handlers/web/mcp_access.rs:680
 vauban-web/src/handlers/web/mcp_access.rs:681
 vauban-web/src/handlers/web/mcp_access.rs:682
 vauban-web/src/handlers/web/mcp_access.rs:683
-vauban-web/src/handlers/web/mcp_access.rs:684
-vauban-web/src/handlers/web/mcp_access.rs:685
 
 
 # The production router in main.rs is not built by `cargo test`; tests use
@@ -269,13 +269,13 @@ vauban-web/src/handlers/web/mcp_hitl.rs:~"MCP HITL template render failed"  # sa
 vauban-web/src/handlers/web/mcp_hitl.rs:~flash_redirect(flash.error("Failed to render HITL queue"), "/sessions")  # same
 vauban-web/src/handlers/web/mcp.rs:~"render mcp_session.html"  # same
 vauban-web/src/handlers/web/mcp.rs:~"Session opened but page render failed"  # same
-vauban-web/src/handlers/web/mcp_access.rs:559  # same
+vauban-web/src/handlers/web/mcp_access.rs:557  # same
 # Defence in depth: WebAuthUser (Connect) and AuthUser (API hop 1) only
 # extract an MFA-verified principal, so neither handler sees one without MFA.
 vauban-web/src/handlers/web/mcp.rs:~return fail_connect(is_htmx, flash, "MFA verification required for this asset");  # unreachable behind WebAuthUser
-vauban-web/src/handlers/api/mcp_sessions.rs:137  # unreachable behind the AuthUser extractor
-vauban-web/src/handlers/api/mcp_sessions.rs:138  # same
+vauban-web/src/handlers/api/mcp_sessions.rs:138  # unreachable behind the AuthUser extractor
 vauban-web/src/handlers/api/mcp_sessions.rs:139  # same
+vauban-web/src/handlers/api/mcp_sessions.rs:140  # same
 # The proxy-mcp pending list mutex is poisoned only by a panic under the
 # lock, and nothing under it can panic.
 # RateLimiter has only in-memory and disabled backends: check() never errs.
@@ -379,12 +379,12 @@ vauban-web/src/main.rs:1105
 vauban-web/src/main.rs:1108
 vauban-web/src/main.rs:1109
 vauban-web/src/main.rs:1110
-vauban-web/src/main.rs:2747
-vauban-web/src/main.rs:2748
-vauban-web/src/main.rs:2749
-vauban-web/src/main.rs:2750
 vauban-web/src/main.rs:2751
 vauban-web/src/main.rs:2752
+vauban-web/src/main.rs:2753
+vauban-web/src/main.rs:2754
+vauban-web/src/main.rs:2755
+vauban-web/src/main.rs:2756
 # Closing brace after a `return` (llvm-cov gap region): the MCP replay
 # itself is driven by mcp_recording_evidence_e2e_test.
 vauban-web/src/handlers/web/sessions.rs:5275

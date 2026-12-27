@@ -125,7 +125,8 @@ Detailed technical architecture documents are available in [`docs/technical/`](d
 
 User guides are in [`docs/user/`](docs/user/): [SQL access](docs/user/Vauban_DB_User_Guide_EN.md),
 [SFTP](docs/user/Vauban_SFTP_User_Guide_EN.md), [MCP](docs/user/Vauban_MCP_User_Guide_EN.md),
-[live session monitoring](docs/user/Vauban_Live_Session_Monitoring_User_Guide_EN.md)
+[live session monitoring](docs/user/Vauban_Live_Session_Monitoring_User_Guide_EN.md),
+[provisioning assets with the API](docs/user/Vauban_Provisioning_API_User_Guide_EN.md)
 and [capacity planning](docs/user/Vauban_Capacity_Planning_EN.md). Operator
 procedures are in [`docs/runbooks/`](docs/runbooks/).
 
@@ -447,7 +448,11 @@ exclusively via **API keys** (`vbn_…` prefix, sent as `X-API-Key` or
 **not** accepted on `/api/*`. Each key carries coarse scopes (`read`, `write`,
 `admin`) intersected with the owner's Casbin permissions, plus an isolated
 `secrets` scope (outside the read/write/admin hierarchy) dedicated to the
-Vault Secrets endpoints. Keys are managed in the web UI at `/accounts/apikeys`.
+Vault Secrets endpoints. The `provision` scope is exclusive: its key creates,
+configures and tests its own assets, and nothing else
+([IAM Architecture](docs/technical/Vauban_IAM_Architecture_EN(1.2).md), §5.7).
+Issuing `admin` and `provision` keys needs a permission. Keys are managed in
+the web UI at `/accounts/apikeys`.
 
 Unauthenticated endpoints (`POST /api/v1/auth/login`) exist for legacy clients
 but return session JWTs usable only on **web** routes, not on subsequent
@@ -456,11 +461,21 @@ but return session JWTs usable only on **web** routes, not on subsequent
 When `[api].enabled` is false, every `/api/v1/*` route returns
 **501 Not Implemented** (JSON body), all methods included.
 
-When the API is enabled, status codes are honest (no anti-enumeration on
-the M2M surface): **401** for a missing or invalid API key, **403** for an
-insufficient scope or a denied authorization (including Vault Secrets
-provenance), **404** for a nonexistent or inactive resource, **400** for a
-malformed identifier (e.g. bad UUID). Every `/api/*` response carries
+When the API is enabled, the status codes are:
+
+| Status | Meaning |
+|---|---|
+| **400** | A malformed identifier (e.g. bad UUID) or a field that is not accepted. The message names the field, never the value sent. A JSON body that cannot be read is a 400, 415 or 422 |
+| **401** | Missing, invalid, expired or revoked API key |
+| **403** | Insufficient scope or denied authorization (including Vault Secrets provenance) |
+| **404** | Nonexistent or inactive resource. For a `provision` key, also any asset that key did not create |
+| **409** | The request conflicts with the current state: name already taken, asset changed meanwhile, another identity than the expected one; for a `provision` key, asset that belongs to a group |
+| **429** | Too many requests. Pins and connection tests say when to retry in `Retry-After` |
+| **502**, **503** | The vault or a proxy does not answer, or the target could not be reached |
+
+These answers are honest: a denied request is a 403 and is not disguised as a
+404. The `provision` scope is the exception, on purpose: it does not reveal
+whether an asset out of its reach exists. Every `/api/*` response carries
 `Cache-Control: no-store`.
 
 ### Authentication
@@ -482,20 +497,21 @@ malformed identifier (e.g. bad UUID). Every `/api/*` response carries
 - `DELETE /api/v1/assets/{uuid}` - Delete asset (501 Not Implemented stub)
 
 ### Assets (Admin Zone -- `/api/v1/assets/manage/*`, requires `assets:manage`)
-- `POST /api/v1/assets/manage/` - Create asset
+- `POST /api/v1/assets/manage` - Create asset, with an optional `credentials` block (write-only)
 - `GET /api/v1/assets/manage/{uuid}` - Get asset
-- `PUT /api/v1/assets/manage/{uuid}` - Update asset
+- `PUT /api/v1/assets/manage/{uuid}` - Update asset, rotate or clear its credentials
+- `POST /api/v1/assets/manage/{uuid}/test-connection` - Test the stored destination (SSH key, SQL route, RDP certificate)
 - `GET /api/v1/assets/manage/groups` - List asset groups
 - `GET /api/v1/assets/manage/groups/{uuid}/assets` - List assets in a group
 
 ### SSH Host Key Verification (SSH assets, admin zone)
 - `GET /api/v1/assets/manage/{uuid}/ssh-host-key` - Host key status (`verified`, `mismatch`, or `no_key`)
-- `POST /api/v1/assets/manage/{uuid}/ssh-host-key` - Fetch host key from remote server (detects key changes)
+- `POST /api/v1/assets/manage/{uuid}/ssh-host-key` - Fetch host key from remote server (detects key changes). With `expected_new_fingerprint`, a first pin is stored only if it matches
 - `POST /api/v1/assets/manage/{uuid}/ssh-host-key?confirm=true&expected_old_fingerprint=...&expected_new_fingerprint=...` - Accept a changed host key: the two fingerprints are those of the `key_changed` answer (`confirm=true` alone is a 400)
 
 ### RDP Server Certificate Pinning (RDP assets, admin zone)
 - `GET /api/v1/assets/manage/{uuid}/rdp-server-cert` - Certificate status (`verified`, `mismatch`, or `no_key`)
-- `POST /api/v1/assets/manage/{uuid}/rdp-server-cert` - Fetch the server TLS certificate SPKI (detects certificate changes)
+- `POST /api/v1/assets/manage/{uuid}/rdp-server-cert` - Fetch the server TLS certificate SPKI (detects certificate changes), same use of `expected_new_fingerprint`
 - `POST /api/v1/assets/manage/{uuid}/rdp-server-cert?confirm=true&expected_old_fingerprint=...&expected_new_fingerprint=...` - Accept a changed certificate, same rule
 
 ### Access Rules

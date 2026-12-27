@@ -750,6 +750,9 @@ pub struct Asset {
     /// SQL assets only: bumped when the destination, the role, the
     /// gateway or a trust anchor changes.
     pub db_route_revision: Option<i32>,
+    /// `api_keys.uuid` of the key the asset was created with; `None` for
+    /// an asset created from the web pages. Not shown by the API.
+    pub created_by_api_key_uuid: Option<Uuid>,
 }
 
 /// `connection_config` as it may be printed: the names of its keys,
@@ -797,6 +800,7 @@ impl std::fmt::Debug for Asset {
             .field("ssh_gateway_asset_id", &self.ssh_gateway_asset_id)
             .field("db_tls_server_name", &self.db_tls_server_name)
             .field("db_route_revision", &self.db_route_revision)
+            .field("created_by_api_key_uuid", &self.created_by_api_key_uuid)
             .finish()
     }
 }
@@ -864,6 +868,14 @@ impl TrustAnchorFlag {
         }
     }
 
+    /// The key of the fingerprint shown next to that pin.
+    pub const fn fingerprint_key(self) -> &'static str {
+        match self {
+            TrustAnchorFlag::SshHostKeyMismatch => "ssh_host_key_fingerprint",
+            TrustAnchorFlag::RdpServerCertMismatch => "rdp_server_cert_fingerprint",
+        }
+    }
+
     /// The pin this flag is about, as a document read earlier holds it.
     pub fn pin_in(self, connection_config: &serde_json::Value) -> Option<&str> {
         connection_config
@@ -889,6 +901,7 @@ pub struct ConfigPatch {
     set: serde_json::Map<String, serde_json::Value>,
     remove: Vec<String>,
     expect: Option<(&'static str, Option<String>)>,
+    address: Option<(String, i32)>,
     stamp: Option<Option<i32>>,
 }
 
@@ -974,6 +987,14 @@ impl ConfigPatch {
         self
     }
 
+    /// Apply only if the asset is still at this address. A pin is what a
+    /// host presented: if the asset was sent to another host during the
+    /// round trip, it is not the identity of that one.
+    pub fn at_address(mut self, hostname: &str, port: i32) -> Self {
+        self.address = Some((hostname.to_string(), port));
+        self
+    }
+
     /// Also stamp `updated_at` and `updated_by_id`, as an edit of the
     /// asset does.
     pub fn stamped_by(mut self, actor_id: Option<i32>) -> Self {
@@ -1043,6 +1064,9 @@ pub async fn patch_connection_config(
 ) -> QueryResult<usize> {
     let mut target = diesel::update(assets::table)
         .filter(assets::uuid.eq(asset_uuid))
+        // An asset deleted during a round trip to its target is not
+        // written to: its document was scrubbed, and stays so.
+        .filter(assets::is_deleted.eq(false))
         .into_boxed();
     if let Some((key, value)) = &patch.expect {
         target = target.filter(
@@ -1053,6 +1077,12 @@ pub async fn patch_connection_config(
                 .nullable()
                 .is_not_distinct_from(value.clone()),
         );
+    }
+
+    if let Some((hostname, port)) = &patch.address {
+        target = target
+            .filter(assets::hostname.eq(hostname.clone()))
+            .filter(assets::port.eq(*port));
     }
 
     match patch.stamp {
@@ -1461,6 +1491,16 @@ pub struct CreateAssetRequest {
     /// SQL asset; refused on any other.
     #[serde(flatten)]
     pub db: crate::services::db_route::DbRouteFields,
+    /// Credentials of the asset, sealed by the vault before they are
+    /// stored. Write-only.
+    #[serde(default)]
+    pub credentials: Option<crate::services::asset_credentials::CredentialsRequest>,
+    /// MCP assets only: `direct` or `tunnel`.
+    #[serde(default)]
+    pub mcp_transport: Option<String>,
+    /// MCP assets only: SPKI pin of the upstream, `SHA256:<base64>`.
+    #[serde(default)]
+    pub mcp_tls_spki: Option<String>,
 }
 
 /// Asset update request.
@@ -1491,6 +1531,24 @@ pub struct UpdateAssetRequest {
     /// Refused on an asset that is not a SQL asset.
     #[serde(flatten)]
     pub db: crate::services::db_route::DbRouteFields,
+    /// Credentials of the asset, sealed by the vault before they are
+    /// stored. Write-only.
+    #[serde(default)]
+    pub credentials: Option<crate::services::asset_credentials::CredentialsRequest>,
+    /// MCP assets only: `direct` or `tunnel`.
+    #[serde(default)]
+    pub mcp_transport: Option<String>,
+    /// MCP assets only: SPKI pin of the upstream, `SHA256:<base64>`.
+    #[serde(default)]
+    pub mcp_tls_spki: Option<String>,
+    /// Not a field of an update: groups are managed from the web pages,
+    /// and other keys have always seen it ignored. It is read so that a
+    /// provisioning key is told, rather than answered 200.
+    #[serde(default)]
+    pub group_id: Option<serde_json::Value>,
+    /// See `group_id`.
+    #[serde(default)]
+    pub group_ids: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -1520,6 +1578,7 @@ mod tests {
             ssh_gateway_asset_id: None,
             db_tls_server_name: None,
             db_route_revision: None,
+            created_by_api_key_uuid: None,
         }
     }
 
@@ -2170,6 +2229,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "My Server".to_string(),
             hostname: "server.example.com".to_string(),
             port: Some(22),
@@ -2190,6 +2252,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "".to_string(), // Empty name (min 1)
             hostname: "server.example.com".to_string(),
             port: None,
@@ -2210,6 +2275,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "My Server".to_string(),
             hostname: "server.example.com".to_string(),
             port: Some(70000), // Invalid port (max 65535)
@@ -2230,6 +2298,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "My Server".to_string(),
             hostname: "server.example.com".to_string(),
             port: Some(0), // Invalid port (min 1)
@@ -2838,6 +2909,9 @@ mod tests {
     #[test]
     fn test_create_asset_request_debug() {
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "Debug Server".to_string(),
             hostname: "debug.example.com".to_string(),
             port: None,
@@ -2857,6 +2931,9 @@ mod tests {
     #[test]
     fn test_create_asset_request_clone() {
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "Clone Server".to_string(),
             hostname: "clone.example.com".to_string(),
             port: Some(22),
@@ -2878,6 +2955,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "A".repeat(101), // Too long
             hostname: "server.example.com".to_string(),
             port: None,
@@ -2898,6 +2978,9 @@ mod tests {
         use validator::Validate;
 
         let request = CreateAssetRequest {
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: "Server".to_string(),
             hostname: "a".repeat(256), // Too long
             port: None,
@@ -2918,6 +3001,11 @@ mod tests {
     #[test]
     fn test_update_asset_request_debug() {
         let request = UpdateAssetRequest {
+            group_id: None,
+            group_ids: None,
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: Some("Updated".to_string()),
             hostname: None,
             port: None,
@@ -2935,6 +3023,11 @@ mod tests {
     #[test]
     fn test_update_asset_request_clone() {
         let request = UpdateAssetRequest {
+            group_id: None,
+            group_ids: None,
+            credentials: None,
+            mcp_transport: None,
+            mcp_tls_spki: None,
             name: Some("Clone".to_string()),
             hostname: Some("clone.example.com".to_string()),
             port: Some(2222),

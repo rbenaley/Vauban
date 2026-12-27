@@ -66,8 +66,16 @@ impl ApiKeyAuth {
     ///   `secrets` (an admin automation key must not be able to read
     ///   organisational secret values), and `secrets` does NOT imply
     ///   `read` (a secrets key is useless outside `/api/v1/vault/*`).
+    ///
+    /// `provision` is an island too, and exclusive: next to another
+    /// scope it voids the key rather than add to it. Issuing refuses
+    /// that combination; a row that holds it was not written by us.
     pub fn satisfies(&self, required: ApiKeyScope) -> bool {
+        if self.scopes.contains(&ApiKeyScope::Provision) {
+            return required == ApiKeyScope::Provision && self.is_provision();
+        }
         match required {
+            ApiKeyScope::Provision => false,
             ApiKeyScope::Secrets => self.scopes.contains(&ApiKeyScope::Secrets),
             _ => self
                 .scopes
@@ -78,6 +86,105 @@ impl ApiKeyAuth {
                     scope_rank(required).is_some_and(|r| granted_rank >= r)
                 }),
         }
+    }
+
+    /// Whether this is a provisioning key: that scope and no other.
+    pub fn is_provision(&self) -> bool {
+        !self.scopes.is_empty() && self.scopes.iter().all(|s| *s == ApiKeyScope::Provision)
+    }
+
+    /// Whether the key may send this request, or why not.
+    ///
+    /// A provisioning key is matched against a closed list of routes
+    /// ([`provision_may`]); the others against the scope of the route.
+    pub fn admits(&self, method: &Method, path: &str) -> Result<(), String> {
+        if self.scopes.contains(&ApiKeyScope::Provision) {
+            return if self.is_provision() && provision_may(method, path) {
+                Ok(())
+            } else {
+                Err("A provision key cannot use this route".to_string())
+            };
+        }
+        let required = required_scope(method, path);
+        if self.satisfies(required) {
+            Ok(())
+        } else {
+            Err(format!(
+                "API key lacks required scope: {}",
+                required.as_str()
+            ))
+        }
+    }
+}
+
+/// Who is behind an API request, as far as assets are concerned.
+///
+/// Read from the key that authenticated the request, never from what
+/// the request says. Without a key (no such request reaches a handler)
+/// it is the most ordinary caller there is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApiCaller {
+    /// `api_keys.uuid` of the key.
+    pub key_uuid: Option<Uuid>,
+    provision: bool,
+}
+
+impl ApiCaller {
+    /// The UUID of the key when it is a provisioning key: the caller is
+    /// then held to the assets this key created.
+    pub fn provision_key(&self) -> Option<Uuid> {
+        self.key_uuid.filter(|_| self.provision)
+    }
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ApiCaller {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(parts
+            .extensions
+            .get::<ApiKeyAuth>()
+            .map(|auth| Self {
+                key_uuid: Some(auth.key_uuid),
+                provision: auth.is_provision(),
+            })
+            .unwrap_or_default())
+    }
+}
+
+/// Root of the asset administration API.
+const MANAGE_ROOT: &str = "/api/v1/assets/manage";
+
+/// The routes of a provisioning key, method by method and by exact
+/// path. Everything that is not here is refused, a route added later
+/// included.
+///
+/// The UUID must be written in its canonical form: a path the router
+/// would decode differently from this function matches nothing here.
+pub fn provision_may(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(MANAGE_ROOT) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return *method == Method::POST;
+    }
+    let mut segments = rest.split('/');
+    let (Some(""), Some(id)) = (segments.next(), segments.next()) else {
+        return false;
+    };
+    if id.len() != 36 || Uuid::try_parse(id).is_err() {
+        return false;
+    }
+    match (segments.next(), segments.next()) {
+        (None, None) => matches!(*method, Method::GET | Method::PUT),
+        (Some("ssh-host-key" | "rdp-server-cert"), None) => {
+            matches!(*method, Method::GET | Method::POST)
+        }
+        (Some("test-connection"), None) => *method == Method::POST,
+        _ => false,
     }
 }
 
@@ -90,7 +197,7 @@ fn scope_rank(scope: ApiKeyScope) -> Option<u8> {
         ApiKeyScope::Read => Some(0),
         ApiKeyScope::Write => Some(1),
         ApiKeyScope::Admin => Some(2),
-        ApiKeyScope::Secrets => None,
+        ApiKeyScope::Secrets | ApiKeyScope::Provision => None,
     }
 }
 
@@ -98,8 +205,17 @@ fn scope_rank(scope: ApiKeyScope) -> Option<u8> {
 ///
 /// Mirrors [`ApiKey::scopes_vec`]: a non-array value defaults to `read`;
 /// unknown entries are dropped. An explicit empty array yields no scope
-/// (the key can then do nothing -- fail-closed).
+/// (the key can then do nothing -- fail-closed). So does `provision`
+/// next to anything else, an unknown entry included: that scope is
+/// exclusive, and what stands beside it is not ignored.
 fn parse_scopes(value: &serde_json::Value) -> Vec<ApiKeyScope> {
+    let provision = ApiKeyScope::Provision.as_str();
+    if let Some(entries) = value.as_array()
+        && entries.iter().any(|v| v.as_str() == Some(provision))
+        && entries.iter().any(|v| v.as_str() != Some(provision))
+    {
+        return Vec::new();
+    }
     match value.as_array() {
         Some(arr) => arr
             .iter()
@@ -221,7 +337,7 @@ pub async fn authenticate_api_key(
 ///
 /// Coarse model (INV-3): the vault-secrets M2M zone (`/api/v1/vault*`)
 /// requires the isolated `secrets` scope regardless of method; the admin
-/// zone (`/api/v1/accounts*` and any `/assets/manage*` path) requires
+/// zone (`/api/v1/accounts*` and `/api/v1/assets/manage*`) requires
 /// `admin`; other mutations (POST/PUT/PATCH/DELETE) require `write`;
 /// safe methods require `read`.
 pub fn required_scope(method: &Method, path: &str) -> ApiKeyScope {
@@ -231,7 +347,7 @@ pub fn required_scope(method: &Method, path: &str) -> ApiKeyScope {
     if path.starts_with("/api/v1/vault") {
         return ApiKeyScope::Secrets;
     }
-    if path.starts_with("/api/v1/accounts") || path.contains("/assets/manage") {
+    if path.starts_with("/api/v1/accounts") || path.starts_with(MANAGE_ROOT) {
         return ApiKeyScope::Admin;
     }
     match *method {
@@ -243,19 +359,14 @@ pub fn required_scope(method: &Method, path: &str) -> ApiKeyScope {
 /// Layer (mounted on the `/api/v1` router) that enforces the API key scope.
 ///
 /// When the request was authenticated by an API key (an [`ApiKeyAuth`] is
-/// present), the key must satisfy [`required_scope`] or the request is
-/// rejected with `403`. When no API key is present this is a pass-through:
+/// present), the key must admit the route ([`ApiKeyAuth::admits`]) or the
+/// request is rejected with `403`. When no API key is present this is a pass-through:
 /// the downstream [`AuthUser`] extractor then produces the `401`.
 pub async fn api_scope_enforcement(request: Request, next: Next) -> Response {
-    if let Some(api_auth) = request.extensions().get::<ApiKeyAuth>().cloned() {
-        let required = required_scope(request.method(), request.uri().path());
-        if !api_auth.satisfies(required) {
-            return AppError::Authorization(format!(
-                "API key lacks required scope: {}",
-                required.as_str()
-            ))
-            .into_response();
-        }
+    if let Some(api_auth) = request.extensions().get::<ApiKeyAuth>()
+        && let Err(reason) = api_auth.admits(request.method(), request.uri().path())
+    {
+        return AppError::Authorization(reason).into_response();
     }
     next.run(request).await
 }
@@ -474,5 +585,180 @@ mod tests {
             parse_scopes(&serde_json::json!(["read", 42, "bogus", "admin"])),
             vec![ApiKeyScope::Read, ApiKeyScope::Admin]
         );
+    }
+
+    // ==================== Provisioning keys ====================
+
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    /// The whole surface of a provisioning key.
+    fn provision_routes() -> Vec<(Method, String)> {
+        let one = format!("{MANAGE_ROOT}/{ID}");
+        vec![
+            (Method::POST, MANAGE_ROOT.to_string()),
+            (Method::GET, one.clone()),
+            (Method::PUT, one.clone()),
+            (Method::GET, format!("{one}/ssh-host-key")),
+            (Method::POST, format!("{one}/ssh-host-key")),
+            (Method::GET, format!("{one}/rdp-server-cert")),
+            (Method::POST, format!("{one}/rdp-server-cert")),
+            (Method::POST, format!("{one}/test-connection")),
+        ]
+    }
+
+    const METHODS: [Method; 7] = [
+        Method::GET,
+        Method::HEAD,
+        Method::OPTIONS,
+        Method::POST,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+    ];
+
+    #[test]
+    fn a_provision_key_has_its_eight_routes() {
+        let key = auth(&[ApiKeyScope::Provision]);
+        for (method, path) in provision_routes() {
+            assert_eq!(key.admits(&method, &path), Ok(()), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn attack_provision_key_outside_its_routes_is_rejected() {
+        let key = auth(&[ApiKeyScope::Provision]);
+        let allowed = provision_routes();
+        let one = format!("{MANAGE_ROOT}/{ID}");
+        let paths = [
+            MANAGE_ROOT.to_string(),
+            format!("{MANAGE_ROOT}/"),
+            format!("{MANAGE_ROOT}/groups"),
+            format!("{MANAGE_ROOT}/groups/{ID}/assets"),
+            format!("{MANAGE_ROOT}X/{ID}"),
+            one.clone(),
+            format!("{one}/"),
+            format!("{one}/ssh-host-key"),
+            format!("{one}/ssh-host-key/"),
+            format!("{one}/ssh-host-key/x"),
+            format!("{one}/rdp-server-cert"),
+            format!("{one}/test-connection"),
+            format!("{one}/%74est-connection"),
+            format!("{MANAGE_ROOT}/{}", ID.replace('-', "")),
+            format!("{MANAGE_ROOT}/%7B{ID}%7D"),
+            format!("{MANAGE_ROOT}//{ID}"),
+            "/api/v1/assets".to_string(),
+            "/api/v1/accounts".to_string(),
+            "/api/v1/access-rules".to_string(),
+            "/api/v1/sessions".to_string(),
+            "/api/v1/mcp/sessions".to_string(),
+            "/api/v1/vault/secrets".to_string(),
+            "/api/v1/auth/login".to_string(),
+            format!("/x{one}"),
+        ];
+        for method in METHODS {
+            for path in &paths {
+                let expected = allowed.contains(&(method.clone(), path.clone()));
+                assert_eq!(
+                    key.admits(&method, path).is_ok(),
+                    expected,
+                    "{method} {path}"
+                );
+            }
+        }
+    }
+
+    /// Next to another scope, `provision` leaves the key with nothing.
+    #[test]
+    fn attack_provision_combined_with_another_scope_is_rejected() {
+        for other in ["read", "write", "admin", "secrets", "bogus"] {
+            let scopes = parse_scopes(&serde_json::json!(["provision", other]));
+            assert_eq!(scopes, vec![], "{other}");
+        }
+        assert_eq!(
+            parse_scopes(&serde_json::json!(["provision", 1])),
+            Vec::<ApiKeyScope>::new()
+        );
+        // The same for scopes that reached the struct another way.
+        for other in [
+            ApiKeyScope::Read,
+            ApiKeyScope::Write,
+            ApiKeyScope::Admin,
+            ApiKeyScope::Secrets,
+        ] {
+            let key = auth(&[ApiKeyScope::Provision, other]);
+            for (method, path) in provision_routes() {
+                assert!(key.admits(&method, &path).is_err(), "{other:?} {path}");
+            }
+            assert!(!key.satisfies(other));
+            assert!(!key.satisfies(ApiKeyScope::Provision));
+        }
+        assert_eq!(
+            parse_scopes(&serde_json::json!(["provision"])),
+            vec![ApiKeyScope::Provision]
+        );
+    }
+
+    #[test]
+    fn provision_is_outside_the_hierarchy_both_ways() {
+        let key = auth(&[ApiKeyScope::Provision]);
+        assert!(key.satisfies(ApiKeyScope::Provision));
+        for other in [
+            ApiKeyScope::Read,
+            ApiKeyScope::Write,
+            ApiKeyScope::Admin,
+            ApiKeyScope::Secrets,
+        ] {
+            assert!(!key.satisfies(other), "{other:?}");
+            assert!(
+                !auth(&[other]).satisfies(ApiKeyScope::Provision),
+                "{other:?}"
+            );
+        }
+    }
+
+    /// An admin key keeps every route it had, the new one included.
+    #[test]
+    fn an_admin_key_admits_every_provision_route() {
+        let key = auth(&[ApiKeyScope::Admin]);
+        for (method, path) in provision_routes() {
+            assert_eq!(key.admits(&method, &path), Ok(()), "{method} {path}");
+        }
+        assert!(
+            auth(&[ApiKeyScope::Write])
+                .admits(&Method::POST, MANAGE_ROOT)
+                .is_err()
+        );
+    }
+
+    proptest::proptest! {
+        /// Whatever the path, a provisioning key is admitted only under
+        /// the asset administration root, and never on a safe or an
+        /// unsafe method that is not in the list.
+        #[test]
+        fn provision_never_leaves_the_asset_routes(
+            path in "(/api/v1)?(/assets)?(/manage)?(/[a-z0-9%.-]{0,40}){0,3}/?",
+            method in 0usize..7,
+        ) {
+            let key = auth(&[ApiKeyScope::Provision]);
+            let method = &METHODS[method];
+            if key.admits(method, &path).is_ok() {
+                let shape = path.replace(
+                    path.strip_prefix("/api/v1/assets/manage/")
+                        .and_then(|r| r.split('/').next())
+                        .unwrap_or("none"),
+                    ID,
+                );
+                proptest::prop_assert!(provision_routes().contains(&(method.clone(), shape)));
+            }
+        }
+
+        #[test]
+        fn a_canonical_uuid_is_admitted_whatever_its_value(id in proptest::prelude::any::<u128>()) {
+            let id = Uuid::from_u128(id);
+            let key = auth(&[ApiKeyScope::Provision]);
+            let path = format!("{MANAGE_ROOT}/{id}");
+            proptest::prop_assert!(key.admits(&Method::GET, &path).is_ok());
+            proptest::prop_assert!(key.admits(&Method::DELETE, &path).is_err());
+        }
     }
 }

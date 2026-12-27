@@ -3452,6 +3452,17 @@ pub enum AuditEventType {
     /// access rule withdrawn, login expired, revalidation unavailable.
     /// Details carry the observation id, the duration and the cause.
     SessionObservationRevoked,
+    // ---- appended for asset provisioning over the API ----
+    /// API key (`vbn_`) issued from the account pages. Details carry the
+    /// key UUID, its scopes and its expiry. Never the key nor its hash.
+    ApiKeyIssued,
+    /// The API was asked to pin the identity of an asset (SSH host key,
+    /// RDP certificate). Details carry the asset, the key and the
+    /// outcome, whether it was stored or refused.
+    AssetAnchorPinned,
+    /// The API was asked to test the connection of an asset. Details
+    /// carry the asset, the key and the outcome code.
+    AssetConnectionTested,
     // ---- appended for contestation claims ----
     /// A contestation's claim changed hands without a decision: released
     /// after 24 h (`change: "expired"`) or taken over by an administrator
@@ -3462,7 +3473,7 @@ pub enum AuditEventType {
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 91;
+    pub const COUNT: usize = 94;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -3556,6 +3567,9 @@ impl AuditEventType {
         AuditEventType::SessionObservationStopped,
         AuditEventType::SessionObservationDenied,
         AuditEventType::SessionObservationRevoked,
+        AuditEventType::ApiKeyIssued,
+        AuditEventType::AssetAnchorPinned,
+        AuditEventType::AssetConnectionTested,
         AuditEventType::McpContestationClaimChanged,
     ];
 
@@ -3612,7 +3626,9 @@ impl AuditEventType {
             | AuditEventType::PolicyChange => "policy",
             AuditEventType::AssetCreated
             | AuditEventType::AssetUpdated
-            | AuditEventType::AssetDeleted => "asset",
+            | AuditEventType::AssetDeleted
+            | AuditEventType::AssetAnchorPinned
+            | AuditEventType::AssetConnectionTested => "asset",
             AuditEventType::ApprovalRequested
             | AuditEventType::ApprovalGranted
             | AuditEventType::ApprovalDenied
@@ -3653,7 +3669,9 @@ impl AuditEventType {
             | AuditEventType::McpContestationClaimChanged
             | AuditEventType::McpToolCallUpstreamFailed
             | AuditEventType::McpToolDefinitionDrift => "mcp",
-            AuditEventType::ApiKeyRevoked | AuditEventType::ApiKeyRotated => "user",
+            AuditEventType::ApiKeyRevoked
+            | AuditEventType::ApiKeyRotated
+            | AuditEventType::ApiKeyIssued => "user",
         }
     }
 }
@@ -6078,7 +6096,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 91);
+        assert_eq!(AuditEventType::COUNT, 94);
     }
 
     #[test]
@@ -7858,10 +7876,11 @@ mod tests {
         assert_eq!(serialize(&AuditEventType::DbMandateRevoked), vec![85]);
         assert_eq!(AuditEventType::ALL[85], AuditEventType::DbMandateRevoked);
         // The MCP contestation event came after the releases that added
-        // these and the live monitoring events, so it follows them all.
+        // these, the live monitoring events and those of the asset API, so
+        // it follows them all.
         assert_eq!(
             serialize(&AuditEventType::McpContestationClaimChanged),
-            vec![90]
+            vec![93]
         );
         assert_eq!(
             AuditEventType::ALL.last(),

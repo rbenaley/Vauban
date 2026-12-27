@@ -178,7 +178,9 @@ pub async fn login(
     client_addr: crate::middleware::ClientAddr,
     headers: HeaderMap,
     jar: CookieJar,
-    Json(request): Json<LoginRequest>,
+    crate::middleware::api_json::ApiJson(request): crate::middleware::api_json::ApiJson<
+        LoginRequest,
+    >,
 ) -> AppResult<Response> {
     let client_addr = client_addr.addr();
     let htmx = is_htmx_request(&headers);
@@ -820,7 +822,9 @@ pub async fn login_web(
     client_addr: crate::middleware::ClientAddr,
     headers: HeaderMap,
     jar: CookieJar,
-    Json(request): Json<LoginRequest>,
+    crate::middleware::api_json::ApiJson(request): crate::middleware::api_json::ApiJson<
+        LoginRequest,
+    >,
 ) -> AppResult<Response> {
     let htmx = is_htmx_request(&headers);
     let secret = state.config.secret_key.expose_secret().as_bytes();
@@ -841,7 +845,14 @@ pub async fn login_web(
         // (SEC-04).
         return login_csrf_error_response(htmx, jar, secret);
     }
-    login(State(state), client_addr, headers, jar, Json(request)).await
+    login(
+        State(state),
+        client_addr,
+        headers,
+        jar,
+        crate::middleware::api_json::ApiJson(request),
+    )
+    .await
 }
 
 /// Password-hash sentinel stored for directory-backed accounts. It is a

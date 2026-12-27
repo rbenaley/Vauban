@@ -1775,6 +1775,7 @@ fn test_apply_mcp_tls_spki_validates_and_stores() {
 #[test]
 fn mcp_secrets_go_to_domains_bound_to_the_asset() {
     use crate::models::asset::AssetType;
+    use crate::services::asset_credentials::mcp_secret_domain;
     assert_eq!(
         mcp_secret_domain(AssetType::Mcp, "password"),
         Some("mcp_credentials")
@@ -1851,6 +1852,7 @@ fn seal_recording_vault() -> (std::sync::Arc<crate::ipc::VaultCryptoClient>, Sea
 #[tokio::test]
 async fn saved_secrets_are_sealed_in_the_domain_of_their_asset_type() {
     use crate::models::asset::AssetType;
+    use crate::services::asset_credentials::{encrypt_connection_config, seal};
     let (vault, seen) = seal_recording_vault();
     let asset = ::uuid::Uuid::parse_str("0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01").unwrap();
 
@@ -1862,7 +1864,8 @@ async fn saved_secrets_are_sealed_in_the_domain_of_their_asset_type() {
     assert_eq!(ssh["username"], "root");
 
     let mut mcp = serde_json::json!({"password": "bearer", "identity_signing_key": "seed"});
-    encrypt_connection_config(&vault, &mut mcp, AssetType::Mcp, &asset)
+    let nothing = serde_json::Value::Null;
+    seal(Some(&vault), &mut mcp, &nothing, (AssetType::Mcp, &asset))
         .await
         .unwrap();
     assert_eq!(mcp["password"], "v1:SEALED");

@@ -6612,7 +6612,7 @@ async fn test_asset_create_form_no_vnc_option() {
 
 #[tokio::test]
 async fn test_asset_create_success() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("asset_creator");
@@ -6938,7 +6938,7 @@ async fn test_asset_group_update_normal_user_forbidden() {
 
 #[tokio::test]
 async fn test_asset_create_with_checkboxes() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("asset_cb_creator");
@@ -6995,7 +6995,7 @@ async fn test_asset_create_with_checkboxes() {
 
 #[tokio::test]
 async fn test_asset_create_without_checkboxes() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("asset_nocb_creator");
@@ -7064,7 +7064,7 @@ async fn test_asset_create_without_checkboxes() {
 /// suite to make sure the obvious operator scenario keeps working.
 #[tokio::test]
 async fn test_asset_create_after_tombstone_yields_fresh_uuid() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("asset_post_tombstone");

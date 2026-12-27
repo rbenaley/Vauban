@@ -16,6 +16,7 @@ use crate::AppState;
 use crate::auth::PermissionContext;
 use crate::error::{AppError, AppResult};
 use crate::handlers::web::rule_name_refusal;
+use crate::middleware::api_json::ApiJson;
 use crate::middleware::auth::AuthUser;
 use crate::models::access_rule::{
     AccessRuleResponse, CreateAccessRuleRequest, UpdateAccessRuleRequest,
@@ -186,14 +187,14 @@ pub async fn create_access_rule(
     State(state): State<AppState>,
     user: AuthUser,
     perms: PermissionContext,
-    Json(request): Json<CreateAccessRuleRequest>,
+    ApiJson(request): ApiJson<CreateAccessRuleRequest>,
 ) -> AppResult<Json<AccessRuleResponse>> {
     if !perms.access_rules_write {
         return Err(AppError::forbidden("access_rules:write"));
     }
 
     validator::Validate::validate(&request)
-        .map_err(|e| AppError::Validation(format!("Validation failed: {:?}", e)))?;
+        .map_err(|e| AppError::Validation(crate::error::validation_message(&e)))?;
 
     Uuid::parse_str(&request.user_group_uuid)
         .map_err(|_| AppError::Validation("Invalid user_group_uuid format".to_string()))?;
@@ -289,14 +290,14 @@ pub async fn update_access_rule(
     user: AuthUser,
     perms: PermissionContext,
     Path(rule_uuid_str): Path<String>,
-    Json(request): Json<UpdateAccessRuleRequest>,
+    ApiJson(request): ApiJson<UpdateAccessRuleRequest>,
 ) -> AppResult<Json<AccessRuleResponse>> {
     if !perms.access_rules_write {
         return Err(AppError::forbidden("access_rules:write"));
     }
 
     validator::Validate::validate(&request)
-        .map_err(|e| AppError::Validation(format!("Validation failed: {:?}", e)))?;
+        .map_err(|e| AppError::Validation(crate::error::validation_message(&e)))?;
 
     Uuid::parse_str(&rule_uuid_str)
         .map_err(|_| AppError::Validation("Invalid UUID format".to_string()))?;

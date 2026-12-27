@@ -1224,6 +1224,9 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
             | AuditEventType::SessionObservationStopped
             | AuditEventType::SessionObservationDenied
             | AuditEventType::SessionObservationRevoked
+            | AuditEventType::ApiKeyIssued
+            | AuditEventType::AssetAnchorPinned
+            | AuditEventType::AssetConnectionTested
     )
 }
 

@@ -14,6 +14,7 @@
 
 use super::sftp::{csrf_ok, no_store};
 use super::*;
+use crate::services::connection_test::{self, route_test_sentence, shown_code};
 use crate::services::db_mandate::{self, IssueError, IssueRequest, Revoker, Scope};
 use crate::templates::accounts::db_mandates::{DbMandateListTemplate, DbMandateRowsTemplate};
 use crate::templates::sessions::db_mandate::{DbMandateErrorTemplate, DbMandateResultTemplate};
@@ -46,70 +47,6 @@ fn refusal(error_message: &'static str, request: Option<Engine>, asset_uuid: &st
 #[derive(Debug, serde::Deserialize)]
 pub struct DbRouteTestForm {
     pub csrf_token: String,
-}
-
-/// What a code of the route test means, in a sentence an
-/// administrator can act on. The code itself is shown beside it.
-fn route_test_sentence(code: &str) -> &'static str {
-    match code {
-        "tls_name_mismatch" => {
-            "The certificate of the database does not carry the TLS server name of this asset."
-        }
-        "tls_unknown_issuer" => {
-            "The certificate of the database is not signed by an authority this asset trusts. \
-             Check the private CA of the asset."
-        }
-        "tls_pin_mismatch" => {
-            "The certificate of the database is not the one pinned on this asset."
-        }
-        "tls_not_valid_now" => "The certificate of the database is expired or not valid yet.",
-        "probe_busy" => "Other tests are running. Try again in a moment.",
-        "probe_timeout" | "tls_timeout" | "gateway_timeout" | "broker_timeout"
-        | "pg_engine_timeout" | "my_engine_timeout" => {
-            "Nothing answered in time. Check the address, the port and the network path."
-        }
-        "pg_engine_tls_refused" | "my_engine_tls_refused" => {
-            "The database does not offer TLS, which this route requires."
-        }
-        "pg_engine_refused" | "my_engine_refused" => {
-            "The database refused the sign-in of the role. \
-             Check the user name, the password and the database of the asset."
-        }
-        "pg_engine_no_password" | "my_engine_no_password" => {
-            "The database asks for a password and this asset has none."
-        }
-        "pg_engine_auth_method" | "my_engine_auth_method" | "pg_engine_scram" => {
-            "The database asks for a sign-in method Vauban does not serve for this role."
-        }
-        "gateway_invalid_key" => {
-            "The SSH gateway did not present the host key pinned on its asset."
-        }
-        "gateway_authentication_rejected" | "route_gateway_credential" => {
-            "The SSH gateway refused the credential of its asset."
-        }
-        "gateway_channel_refused" => {
-            "The SSH gateway refused to open a connection to the database."
-        }
-        c if c.starts_with("tls_") => "The TLS of the database could not be established.",
-        c if c.starts_with("gateway_") => "The SSH gateway could not be reached.",
-        c if c.starts_with("broker_") => {
-            "The database, or its gateway, could not be reached at its address and port."
-        }
-        c if c.starts_with("vault_") => "The credential of the asset could not be decrypted.",
-        c if c.starts_with("route_") => "The route of this asset could not be used.",
-        _ => "The database could not be reached or did not complete the sign-in.",
-    }
-}
-
-/// A code as the proxy writes them: lower-case letters, digits and
-/// underscores. Anything else is not shown.
-fn shown_code(code: &str) -> &str {
-    let plain = !code.is_empty()
-        && code.len() <= 48
-        && code
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    if plain { code } else { "unknown" }
 }
 
 fn route_test_failed(code: &str) -> Response {
@@ -149,9 +86,6 @@ pub async fn test_db_route(
     let Ok(uuid) = ::uuid::Uuid::parse_str(&asset_uuid) else {
         return not_found();
     };
-    let Some(proxy) = state.proxy_db.as_ref().filter(|p| p.is_ready()) else {
-        return route_test_failed("probe_proxy_unavailable");
-    };
     let mut conn = match state.db_pool.get().await {
         Ok(conn) => conn,
         Err(_) => return route_test_failed("probe_unavailable"),
@@ -164,30 +98,11 @@ pub async fn test_db_route(
         .await
         .ok();
     drop(conn);
-    let Some((asset_type, role)) = row.filter(|(t, _)| t.is_sql()) else {
+    let Some((_, role)) = row.filter(|(t, _)| t.is_sql()) else {
         return not_found();
     };
-
-    let resolution = match state
-        .access_client
-        .issue_db_probe(&auth_user.uuid, &asset_uuid)
-        .await
-    {
-        Ok(Some(resolution)) => resolution,
-        Ok(None) => return route_test_failed("route_refused"),
-        Err(e) => {
-            tracing::warn!(asset_uuid = %asset_uuid, error = %e, "SQL route test: no authorization");
-            return route_test_failed("probe_unavailable");
-        }
-    };
-    match proxy.probe(resolution).await {
-        Ok(None) => {
-            tracing::info!(
-                asset_uuid = %asset_uuid,
-                user_uuid = %auth_user.uuid,
-                engine = asset_type.as_str(),
-                "SQL route test succeeded"
-            );
+    match connection_test::sql_route(&state, &auth_user.uuid, &asset_uuid).await {
+        Ok(()) => {
             let html = include_str!("../../../templates/assets/_db_route_test_ok_fragment.html")
                 .replace(
                     "__ROLE__",
@@ -195,19 +110,7 @@ pub async fn test_db_route(
                 );
             no_store(html)
         }
-        Ok(Some(code)) => {
-            tracing::info!(
-                asset_uuid = %asset_uuid,
-                user_uuid = %auth_user.uuid,
-                code = shown_code(&code),
-                "SQL route test failed"
-            );
-            route_test_failed(&code)
-        }
-        Err(e) => {
-            tracing::warn!(asset_uuid = %asset_uuid, error = %e, "SQL route test: no outcome");
-            route_test_failed("probe_timeout")
-        }
+        Err(code) => route_test_failed(&code),
     }
 }
 

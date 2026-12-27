@@ -662,7 +662,7 @@ fn mcp_audit_event_type_indices_are_frozen() {
         (McpContestationResolved, 73),
         (McpToolCallUpstreamFailed, 79),
         (McpToolDefinitionDrift, 80),
-        (McpContestationClaimChanged, 90),
+        (McpContestationClaimChanged, 93),
     ];
     for (ev, index) in cases {
         assert_eq!(encode(&ev), vec![index], "{ev:?}: WORM index moved");

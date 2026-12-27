@@ -114,7 +114,7 @@ pub async fn seal_missing_identity_key(
     };
     let mut sealed = config.clone();
     ensure_identity_key(&mut sealed);
-    crate::handlers::web::encrypt_connection_config(
+    crate::services::asset_credentials::encrypt_connection_config(
         vault,
         &mut sealed,
         crate::models::asset::AssetType::Mcp,

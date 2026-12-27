@@ -145,6 +145,13 @@ pub struct PermissionContext {
     /// imply the right to read a secret VALUE through the API -- that
     /// path stays behind a covering secret_access_rule.
     pub vault_secrets_manage: bool,
+    /// Issue an API key with the `admin` scope from the account pages.
+    /// Granted to `role:staff` and, by wildcard, to `role:superuser`.
+    pub api_keys_issue_admin: bool,
+    /// Issue an API key with the `provision` scope, which creates and
+    /// tests assets. Same default grants, and a permission of its own:
+    /// a policy can let a role hand out the restricted key only.
+    pub api_keys_issue_provision: bool,
 }
 
 impl PermissionContext {
@@ -186,6 +193,8 @@ impl PermissionContext {
             assets_connect_postgres,
             vault_secrets_read,
             vault_secrets_manage,
+            api_keys_issue_admin,
+            api_keys_issue_provision,
         ) = tokio::join!(
             check_rbac(state, user, "users", "read"),
             check_rbac(state, user, "users", "write"),
@@ -218,6 +227,8 @@ impl PermissionContext {
             check_rbac(state, user, "assets", "connect_postgres"),
             check_rbac(state, user, "vault_secrets", "read"),
             check_rbac(state, user, "vault_secrets", "manage"),
+            check_rbac(state, user, "api_keys", "issue_admin"),
+            check_rbac(state, user, "api_keys", "issue_provision"),
         );
 
         // Kill-switch precedence: `[industrial].enabled = false` forces
@@ -266,6 +277,8 @@ impl PermissionContext {
             assets_connect_postgres: assets_connect_postgres && state.config.ssh.database.enabled,
             vault_secrets_read,
             vault_secrets_manage,
+            api_keys_issue_admin,
+            api_keys_issue_provision,
         }
     }
 }

@@ -146,6 +146,42 @@ impl IntoResponse for AppError {
     }
 }
 
+/// What a failed `validator` check tells the client: the fields and the
+/// rule each one broke, never the value.
+///
+/// The `Debug` form of the errors, used here before, carries the value
+/// under `params`: a refused password came back in the answer.
+pub fn validation_message(errors: &validator::ValidationErrors) -> String {
+    fn collect(prefix: &str, errors: &validator::ValidationErrors, out: &mut Vec<String>) {
+        use validator::ValidationErrorsKind;
+        for (field, kind) in errors.errors() {
+            let path = if prefix.is_empty() {
+                field.to_string()
+            } else {
+                format!("{prefix}.{field}")
+            };
+            match kind {
+                ValidationErrorsKind::Field(failed) => {
+                    for one in failed {
+                        out.push(format!("{path} ({})", one.code));
+                    }
+                }
+                ValidationErrorsKind::Struct(inner) => collect(&path, inner, out),
+                ValidationErrorsKind::List(items) => {
+                    for (index, inner) in items {
+                        collect(&format!("{path}[{index}]"), inner, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut failed = Vec::new();
+    collect("", errors, &mut failed);
+    // `errors()` is a hash map: sorted, the message is the same each time.
+    failed.sort();
+    format!("Validation failed: {}", failed.join(", "))
+}
+
 /// Result type alias for convenience.
 pub type AppResult<T> = Result<T, AppError>;
 
@@ -226,6 +262,27 @@ pub fn htmx_error_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attack_a_refused_value_is_not_in_the_validation_message() {
+        #[derive(validator::Validate)]
+        struct Form {
+            #[validate(length(min = 40))]
+            password: String,
+            #[validate(range(min = 1, max = 10))]
+            port: i32,
+        }
+        let errors = validator::Validate::validate(&Form {
+            password: "S3cr3t-value".to_string(),
+            port: 99,
+        })
+        .expect_err("both fields are invalid");
+        assert!(format!("{errors:?}").contains("S3cr3t-value"));
+        assert_eq!(
+            validation_message(&errors),
+            "Validation failed: password (length), port (range)"
+        );
+    }
 
     // ==================== AppError Display Tests ====================
 

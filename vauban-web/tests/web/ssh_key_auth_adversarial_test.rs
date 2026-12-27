@@ -194,7 +194,7 @@ async fn create_ssh_tampered_source_without_keys_is_rejected() {
 #[tokio::test]
 #[serial]
 async fn create_ssh_tampered_source_with_valid_pair_normalises_to_existing() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("adv_src_norm")).await;
@@ -254,7 +254,7 @@ async fn create_ssh_tampered_source_with_valid_pair_normalises_to_existing() {
 #[tokio::test]
 #[serial]
 async fn create_rdp_smuggled_public_key_is_dropped() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("adv_rdp_smug")).await;
@@ -286,7 +286,10 @@ async fn create_rdp_smuggled_public_key_is_dropped() {
         .expect("RDP asset must persist");
     let cfg = asset.connection_config;
     assert_eq!(
-        cfg.get("password").and_then(|v| v.as_str()),
+        cfg.get("password")
+            .and_then(|v| v.as_str())
+            .and_then(crate::common::provisioning_mocks::open_envelope)
+            .as_deref(),
         Some("rdp-secret")
     );
     assert!(
@@ -437,7 +440,7 @@ async fn edit_ssh_public_only_is_rejected_and_preserves_old() {
 #[tokio::test]
 #[serial]
 async fn edit_ssh_switch_to_password_strips_key_material() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("adv_to_pwd")).await;
@@ -481,7 +484,10 @@ async fn edit_ssh_switch_to_password_strips_key_material() {
         Some("password")
     );
     assert_eq!(
-        cfg.get("password").and_then(|v| v.as_str()),
+        cfg.get("password")
+            .and_then(|v| v.as_str())
+            .and_then(crate::common::provisioning_mocks::open_envelope)
+            .as_deref(),
         Some("now-a-password")
     );
     for stripped in [
@@ -576,7 +582,7 @@ async fn edit_ssh_description_only_preserves_keypair_and_pinning() {
 #[tokio::test]
 #[serial]
 async fn edit_ssh_rotate_valid_pair_resets_pushed_flag() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin =
@@ -644,7 +650,7 @@ async fn edit_ssh_rotate_valid_pair_resets_pushed_flag() {
 #[tokio::test]
 #[serial]
 async fn e2e_create_generated_then_navigate_detail_and_edit() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("e2e_gen_nav")).await;
@@ -721,7 +727,7 @@ async fn e2e_create_generated_then_navigate_detail_and_edit() {
 #[tokio::test]
 #[serial]
 async fn e2e_existing_public_key_comment_is_html_escaped_on_edit() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("e2e_xss_pub")).await;

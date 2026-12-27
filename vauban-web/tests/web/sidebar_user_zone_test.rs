@@ -86,6 +86,8 @@ fn admin_perms() -> PermissionContext {
         assets_connect_postgres: true,
         vault_secrets_read: true,
         vault_secrets_manage: true,
+        api_keys_issue_admin: true,
+        api_keys_issue_provision: true,
     }
 }
 

@@ -140,6 +140,15 @@ impl RuleChange {
         }
     }
 
+    /// Asked through the API, with this key when it was a key: the line
+    /// says so, like that of any other asset.
+    #[must_use]
+    pub fn over_the_api(mut self, key: Option<uuid::Uuid>) -> Self {
+        self.details["via"] = "api".into();
+        self.details["api_key_id"] = key.map(|k| k.to_string()).into();
+        self
+    }
+
     /// A user joins a user group an MCP rule names.
     #[must_use]
     pub fn group_join(join: &GroupJoin<'_>) -> Self {
@@ -212,7 +221,7 @@ impl RuleChange {
     /// [`Self::failed`], and what became of the change.
     pub async fn fate(&self, state: &AppState, error: &AppError) -> Fate<()> {
         let refused = match error {
-            AppError::Conflict(_) => true,
+            AppError::Conflict(_) | AppError::NotFound(_) => true,
             AppError::Ipc(said) => {
                 said.contains(shared::mcp_policy::RULE_TOOLS_NOT_APPROVED)
                     || is_pair_taken(said)

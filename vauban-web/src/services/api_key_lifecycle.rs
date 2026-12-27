@@ -5,6 +5,7 @@
 
 use crate::AppState;
 use crate::ipc::AuditEvent;
+use crate::models::api_key::ApiKeyScope;
 use crate::models::session::ProxySession;
 use crate::schema::{proxy_sessions, users};
 use crate::services::audit::emit_audit_critical;
@@ -53,6 +54,71 @@ pub async fn after_api_key_invalidated(
     if terminated > 0 {
         mcp_recheck::notify_policy_changed(state, decided_by).await;
     }
+}
+
+/// Why a request to issue a key is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum IssueRefusal {
+    /// The caller does not hold the Casbin permission named here.
+    #[error("Insufficient privileges: {0} required")]
+    MissingPermission(&'static str),
+    #[error("The Provision scope cannot be combined with another scope")]
+    ProvisionIsExclusive,
+}
+
+/// The scopes a new key gets from those posted, or a refusal.
+///
+/// Unknown values are dropped, as they always were. `admin` and
+/// `provision` each need their own permission: the form shows them only
+/// to those who hold it, and a posted form proves nothing about what
+/// was shown.
+pub fn scopes_to_issue(
+    posted: Option<&[String]>,
+    perms: &crate::auth::PermissionContext,
+) -> Result<Vec<ApiKeyScope>, IssueRefusal> {
+    let Some(posted) = posted else {
+        return Ok(vec![ApiKeyScope::Read]);
+    };
+    let mut scopes: Vec<ApiKeyScope> = Vec::new();
+    for scope in posted.iter().filter_map(|s| ApiKeyScope::parse(s)) {
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    if scopes.contains(&ApiKeyScope::Admin) && !perms.api_keys_issue_admin {
+        return Err(IssueRefusal::MissingPermission("api_keys:issue_admin"));
+    }
+    if scopes.contains(&ApiKeyScope::Provision) {
+        if !perms.api_keys_issue_provision {
+            return Err(IssueRefusal::MissingPermission("api_keys:issue_provision"));
+        }
+        if scopes.len() > 1 {
+            return Err(IssueRefusal::ProvisionIsExclusive);
+        }
+    }
+    Ok(scopes)
+}
+
+/// Record that a key was issued: who, which one, what it may do and
+/// until when. Never the key nor its hash.
+pub async fn after_api_key_issued(
+    state: &AppState,
+    key_uuid: Uuid,
+    scopes: &[ApiKeyScope],
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    actor_user_uuid: &str,
+) {
+    let details = serde_json::json!({
+        "api_key_id": key_uuid.to_string(),
+        "scopes": scopes,
+        "expires_at": expires_at.map(|at| at.to_rfc3339()),
+    })
+    .to_string();
+    let _ = emit_audit_critical(
+        state,
+        AuditEvent::new(AuditEventType::ApiKeyIssued, details).user(actor_user_uuid.to_string()),
+    )
+    .await;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,4 +201,81 @@ async fn terminate_mcp_sessions_for_api_key(
         n
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::PermissionContext;
+    use proptest::prelude::*;
+
+    fn perms(admin: bool, provision: bool) -> PermissionContext {
+        PermissionContext {
+            api_keys_issue_admin: admin,
+            api_keys_issue_provision: provision,
+            ..PermissionContext::default()
+        }
+    }
+
+    fn posted(scopes: &[&str]) -> Vec<String> {
+        scopes.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn self_service_scopes_need_no_permission() {
+        let none = perms(false, false);
+        assert_eq!(scopes_to_issue(None, &none), Ok(vec![ApiKeyScope::Read]));
+        assert_eq!(
+            scopes_to_issue(Some(&posted(&["read", "secrets", "read", "bogus"])), &none),
+            Ok(vec![ApiKeyScope::Read, ApiKeyScope::Secrets])
+        );
+    }
+
+    #[test]
+    fn attack_forged_scope_without_its_permission_is_rejected() {
+        for (scope, permission) in [
+            ("admin", "api_keys:issue_admin"),
+            ("provision", "api_keys:issue_provision"),
+        ] {
+            // Holding the other permission does not help.
+            let other = perms(scope != "admin", scope != "provision");
+            for held in [perms(false, false), other] {
+                assert_eq!(
+                    scopes_to_issue(Some(&posted(&[scope])), &held),
+                    Err(IssueRefusal::MissingPermission(permission))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provision_with_another_scope_is_rejected() {
+        for other in ["read", "write", "admin", "secrets"] {
+            assert_eq!(
+                scopes_to_issue(Some(&posted(&["provision", other])), &perms(true, true)),
+                Err(IssueRefusal::ProvisionIsExclusive)
+            );
+        }
+    }
+
+    proptest! {
+        /// Whatever is posted, a key that comes out holds only what the
+        /// caller may issue, and `provision` alone.
+        #[test]
+        fn issued_scopes_never_exceed_the_permissions(
+            posted in prop::collection::vec(
+                prop::sample::select(vec!["read", "write", "admin", "secrets", "provision", "x"]),
+                0..6,
+            ),
+            admin in any::<bool>(),
+            provision in any::<bool>(),
+        ) {
+            let posted: Vec<String> = posted.into_iter().map(str::to_string).collect();
+            if let Ok(scopes) = scopes_to_issue(Some(&posted), &perms(admin, provision)) {
+                prop_assert!(admin || !scopes.contains(&ApiKeyScope::Admin));
+                prop_assert!(provision || !scopes.contains(&ApiKeyScope::Provision));
+                prop_assert!(!scopes.contains(&ApiKeyScope::Provision) || scopes.len() == 1);
+            }
+        }
+    }
 }

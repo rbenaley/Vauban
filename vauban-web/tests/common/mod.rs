@@ -4,6 +4,8 @@
 // Re-export test macros for all test files
 pub use vauban_web::{assert_err, assert_none, assert_ok, assert_some, unwrap_ok, unwrap_some};
 
+pub mod provisioning_mocks;
+
 use axum::{Router, extract::Path, http::HeaderValue, response::Redirect};
 use axum_test::TestServer;
 use diesel::{ExpressionMethods, QueryDsl};
@@ -218,6 +220,10 @@ pub fn spawn_mock_proxy_ssh_recording() -> std::sync::Arc<vauban_web::ipc::Proxy
 /// refusal of the engine.
 pub const DB_PROBE_REFUSED_ROLE: &str = "refused_role";
 
+/// The SQL role whose route test the mock SQL proxy answers as the real
+/// one does when it already runs as many tests as it can.
+pub const DB_PROBE_BUSY_ROLE: &str = "busy_role";
+
 /// What vauban-web sent to the mock SQL proxy of the database test app.
 pub static DB_PROXY_LOG: std::sync::Mutex<Vec<shared::messages::Message>> =
     std::sync::Mutex::new(Vec::new());
@@ -280,8 +286,11 @@ pub fn spawn_mock_proxy_db_recording() -> std::sync::Arc<vauban_web::ipc::ProxyD
                     resolution,
                 } = &message
                 {
-                    let code = (resolution.sql_role == DB_PROBE_REFUSED_ROLE)
-                        .then(|| "my_engine_refused".to_string());
+                    let code = match resolution.sql_role.as_str() {
+                        DB_PROBE_REFUSED_ROLE => Some("my_engine_refused".to_string()),
+                        DB_PROBE_BUSY_ROLE => Some("probe_busy".to_string()),
+                        _ => None,
+                    };
                     let _ = proxy_side.send(&shared::messages::Message::DbProbeResult {
                         request_id: *request_id,
                         code,
@@ -915,6 +924,32 @@ impl TestApp {
             .await
     }
 
+    /// Variant for storing credentials and pinning identities: a mock
+    /// vault, a mock SSH and a mock RDP proxy, the SQL listener with its
+    /// own mock, and several groups per asset.
+    pub async fn spawn_provisioning() -> &'static TestApp {
+        static PROVISIONING_APP: OnceCell<TestApp> = OnceCell::const_new();
+        PROVISIONING_APP
+            .get_or_init(|| async {
+                let auth_client = Self::shared_ldap_auth_client().await;
+                Self::create_inner_with_mapping(
+                    Some(auth_client),
+                    |config| {
+                        config.ssh.database.enabled = true;
+                        config.ssh.database.bind_addr = "192.0.2.10:2223".to_string();
+                        config.ssh.database.advertised_host = "bastion.contoso.com".to_string();
+                        config.assets.allow_multiple_groups_per_asset = true;
+                        // Its own pool, next to the others': kept small.
+                        config.database.max_connections = 16;
+                    },
+                    None,
+                    true,
+                )
+                .await
+            })
+            .await
+    }
+
     /// Variant with `[rdp] ntlm_policy = "deny"`: RDP sessions in a mode
     /// that is not a Kerberos mode are refused, and the asset forms
     /// disable the NTLM option. Its own singleton, so the default app
@@ -1016,8 +1051,13 @@ impl TestApp {
                     )
                     .expect("test aggregation mapping"),
                 );
-                Self::create_inner_with_mapping(Some(auth_client), enable_test_ldap, Some(mapping))
-                    .await
+                Self::create_inner_with_mapping(
+                    Some(auth_client),
+                    enable_test_ldap,
+                    Some(mapping),
+                    false,
+                )
+                .await
             })
             .await
     }
@@ -1029,7 +1069,7 @@ impl TestApp {
         auth_ipc_client: Option<std::sync::Arc<vauban_web::ipc::AuthIpcClient>>,
         mutate_config: impl FnOnce(&mut Config),
     ) -> Self {
-        Self::create_inner_with_mapping(auth_ipc_client, mutate_config, None).await
+        Self::create_inner_with_mapping(auth_ipc_client, mutate_config, None, false).await
     }
 
     /// Same as [`Self::create_inner_with`] plus an optional compiled mapping.
@@ -1039,6 +1079,7 @@ impl TestApp {
         ldap_mapping: Option<
             std::sync::Arc<vauban_web::services::ldap_aggregation::LdapMappingRuntime>,
         >,
+        provisioning: bool,
     ) -> Self {
         // Load test configuration from workspace root config/testing.toml
         let mut config = unwrap_ok!(Config::load_with_environment(
@@ -1046,6 +1087,15 @@ impl TestApp {
             Environment::Testing
         ));
         use_given_database(&mut config);
+
+        // `DATABASE_URL` wins over `config/testing.toml`, as it does in
+        // the suites of vauban-access and vauban-supervisor. Runs on
+        // databases of their own can then go side by side.
+        if let Ok(url) = std::env::var("DATABASE_URL")
+            && !url.is_empty()
+        {
+            config.database.url = secrecy::SecretString::from(url);
+        }
 
         // Per-variant config overrides (IP ACL, trusted proxies, LDAP, ...).
         // Presence of the auth stub does not enable LDAP: every TestApp
@@ -1146,16 +1196,24 @@ impl TestApp {
             rate_limiter,
             // No SSH proxy in tests, except in the SFTP variant, where
             // a recording mock stands for it.
-            ssh_proxy: config.ssh.sftp.enabled.then(spawn_mock_proxy_ssh_recording),
-            rdp_proxy: None, // No RDP proxy in tests
+            ssh_proxy: if provisioning {
+                Some(provisioning_mocks::spawn_proxy_ssh())
+            } else {
+                config.ssh.sftp.enabled.then(spawn_mock_proxy_ssh_recording)
+            },
+            // No RDP proxy either, except in the provisioning variant.
+            rdp_proxy: provisioning.then(provisioning_mocks::spawn_proxy_rdp),
             proxy_iacs,
             proxy_mcp: None,
             proxy_db: proxy_db.clone(),
-            supervisor: None,   // No supervisor in tests
-            vault_client: None, // No vault in tests (dev mode fallback)
-            audit_client: None, // No audit sink in tests (emissions no-op)
-            access_client,      // Real Casbin-backed IPC client
-            auth_ipc_client,    // Optional in-process Auth IPC (LDAP tests only)
+            supervisor: None, // No supervisor in tests
+            // No vault, except in the provisioning variant: several
+            // tests check what happens without one.
+            vault_client: provisioning.then(provisioning_mocks::spawn_vault),
+            // No audit sink either (emissions are no-ops), except there.
+            audit_client: provisioning.then(provisioning_mocks::spawn_audit),
+            access_client,   // Real Casbin-backed IPC client
+            auth_ipc_client, // Optional in-process Auth IPC (LDAP tests only)
             mailer: vauban_web::services::mailer::Mailer::new(
                 std::sync::Arc::new(tokio::sync::Notify::new()),
                 false, // disabled in tests; Mailer::queue is a no-op
@@ -1589,6 +1647,10 @@ pub fn build_test_router(state: AppState) -> Router {
                     get(handlers::api::get_rdp_server_cert_status)
                         .post(handlers::api::fetch_rdp_server_cert_api),
                 )
+                .route(
+                    "/{uuid}/test-connection",
+                    post(handlers::api::test_connection),
+                )
                 .route_layer(axum::middleware::from_fn(
                     middleware::require_assets_manage::require_assets_manage,
                 )),
@@ -1872,6 +1934,10 @@ pub fn build_test_router(state: AppState) -> Router {
                 .route(
                     "/{uuid}/fetch-host-key",
                     post(handlers::web::fetch_ssh_host_key),
+                )
+                .route(
+                    "/{uuid}/fetch-rdp-cert",
+                    post(handlers::web::fetch_rdp_server_cert),
                 )
                 .route(
                     "/{uuid}/push-public-key",

@@ -381,7 +381,7 @@ async fn test_create_rdp_with_private_key_rejects_400_and_drops_field() {
 #[tokio::test]
 #[serial]
 async fn test_create_rdp_with_password_succeeds() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("asset_proto_rdp_ok");
@@ -444,7 +444,7 @@ async fn test_create_rdp_with_password_succeeds() {
 #[tokio::test]
 #[serial]
 async fn test_create_ssh_with_existing_key_succeeds() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("asset_proto_ssh_pk");
@@ -630,7 +630,7 @@ async fn test_create_ssh_existing_without_private_key_is_rejected() {
 #[tokio::test]
 #[serial]
 async fn test_create_ssh_with_generated_key_succeeds() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("asset_proto_ssh_gen");
@@ -691,8 +691,10 @@ async fn test_create_ssh_with_generated_key_succeeds() {
         .and_then(|v| v.as_str())
         .expect("generated private key must be persisted");
     assert!(
-        priv_key.contains("OPENSSH PRIVATE KEY"),
-        "private key must be stored (plaintext here; vault is None in tests)"
+        !priv_key.contains("OPENSSH PRIVATE KEY")
+            && crate::common::provisioning_mocks::open_envelope(priv_key)
+                .is_some_and(|clear| clear.contains("OPENSSH PRIVATE KEY")),
+        "the private key is stored sealed"
     );
 }
 
@@ -702,7 +704,7 @@ async fn test_create_ssh_with_generated_key_succeeds() {
 #[tokio::test]
 #[serial]
 async fn test_create_rdp_with_domain_persists_in_connection_config() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("asset_proto_rdp_dom");
@@ -1135,7 +1137,7 @@ async fn test_edit_rdp_with_blank_password_preserves_existing() {
 #[tokio::test]
 #[serial]
 async fn test_edit_rdp_with_new_password_replaces_existing() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("ass03_replace_pwd");
@@ -1386,7 +1388,7 @@ async fn test_edit_ssh_description_only_preserves_full_host_key_state() {
 #[tokio::test]
 #[serial]
 async fn test_edit_ssh_password_rotation_preserves_host_key_pinning() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("sec12_rotate_pwd");
@@ -1477,7 +1479,7 @@ async fn test_edit_ssh_password_rotation_preserves_host_key_pinning() {
 #[tokio::test]
 #[serial]
 async fn test_edit_ssh_switch_auth_type_preserves_host_key_pinning() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_provisioning().await;
     let mut conn = app.get_conn().await;
 
     let admin_name = unique_name("sec12_switch_auth");

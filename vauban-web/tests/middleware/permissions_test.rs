@@ -135,6 +135,8 @@ async fn check_rbac_staff_grants_admin_set_only() {
         ("iacs", "manage"),
         ("vault_secrets", "read"),
         ("vault_secrets", "manage"),
+        ("api_keys", "issue_admin"),
+        ("api_keys", "issue_provision"),
     ];
 
     for (resource, action) in TRACKED_PERMS {
@@ -659,7 +661,7 @@ async fn permission_context_load_perf_budget() {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Re-create the 20 (resource, action) couples loaded by
+/// Re-create the (resource, action) couples loaded by
 /// [`PermissionContext::load`] so the matrix tests stay aligned with the
 /// loader implementation. If the loader gains a new permission the const
 /// below MUST be updated, and a matching grant must be added to one of the
@@ -696,6 +698,8 @@ const TRACKED_PERMS: &[(&str, &str)] = &[
     ("assets", "connect_postgres"),
     ("vault_secrets", "read"),
     ("vault_secrets", "manage"),
+    ("api_keys", "issue_admin"),
+    ("api_keys", "issue_provision"),
 ];
 
 async fn manual_load(state: &vauban_web::AppState, user: &AuthUser) -> PermissionContext {
@@ -738,6 +742,8 @@ async fn manual_load(state: &vauban_web::AppState, user: &AuthUser) -> Permissio
             && state.config.ssh.database.enabled,
         vault_secrets_read: check_rbac(state, user, "vault_secrets", "read").await,
         vault_secrets_manage: check_rbac(state, user, "vault_secrets", "manage").await,
+        api_keys_issue_admin: check_rbac(state, user, "api_keys", "issue_admin").await,
+        api_keys_issue_provision: check_rbac(state, user, "api_keys", "issue_provision").await,
     }
 }
 
@@ -901,6 +907,8 @@ fn policy_csv_never_grants_admin_couples_to_role_user() {
         ("admin", "view"),
         ("iacs", "manage"),
         ("vault_secrets", "manage"),
+        ("api_keys", "issue_admin"),
+        ("api_keys", "issue_provision"),
     ];
 
     for raw in csv.lines() {

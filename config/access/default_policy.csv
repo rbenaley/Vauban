@@ -2,6 +2,8 @@ p, role:superuser, *, *
 p, role:staff, admin, view
 p, role:staff, access_rules, read
 p, role:staff, access_rules, write
+p, role:staff, api_keys, issue_admin
+p, role:staff, api_keys, issue_provision
 p, role:staff, assets, connect_iacs
 p, role:staff, assets, connect_mcp
 p, role:staff, assets, connect_mysql

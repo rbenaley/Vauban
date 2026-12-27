@@ -633,11 +633,23 @@ async fn a_new_gateway_host_key_moves_the_revision_of_what_is_behind_it() {
 /// the pin on its own.
 #[test]
 fn both_host_key_approvals_reversion_the_dependents() {
-    for (name, source) in [
-        ("web", include_str!("../../src/handlers/web/ssh.rs")),
+    // The API adds the lock of a provisioning key around the same
+    // function.
+    assert!(
+        include_str!("../../src/services/provision_scope.rs")
+            .contains("crate::services::db_route::pin_host_key("),
+        "store_pin writes through pin_host_key"
+    );
+    for (name, source, through) in [
+        (
+            "web",
+            include_str!("../../src/handlers/web/ssh.rs"),
+            "crate::services::db_route::pin_host_key(",
+        ),
         (
             "api",
             include_str!("../../src/handlers/api/manage_assets.rs"),
+            "provision_scope::store_pin(",
         ),
     ] {
         let pins: Vec<&str> = source
@@ -647,7 +659,7 @@ fn both_host_key_approvals_reversion_the_dependents() {
         assert_eq!(pins.len(), 1, "{name}: one place stores a fetched key");
         let after = &pins[0][..pins[0].len().min(1200)];
         assert!(
-            after.contains("crate::services::db_route::pin_host_key("),
+            after.contains(through),
             "{name}: the pin goes through pin_host_key"
         );
         assert!(

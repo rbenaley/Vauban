@@ -1163,7 +1163,8 @@ async fn an_mcp_asset_the_vault_cannot_seal_is_not_created() {
         ])
         .await;
     let flash = crate::common::flash_of(&resp);
-    assert!(flash.contains("Failed to encrypt credentials"), "{flash}");
+    let refused = vauban_web::services::asset_credentials::VAULT_UNAVAILABLE_MESSAGE;
+    assert!(flash.contains(refused), "{flash}");
     let n: i64 = assets::table
         .filter(assets::hostname.eq(&hostname))
         .count()

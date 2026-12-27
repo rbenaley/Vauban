@@ -71,9 +71,19 @@ fn create_api_key_parses_raw_body_not_form_extractor() {
 #[test]
 fn create_api_key_whitelists_scopes_through_apikeyscope_parse() {
     let body = create_api_key_fn_body();
+    let decided = body
+        .find("scopes_to_issue(form.scopes.as_deref(), &perms)")
+        .expect("create_api_key must decide the scopes through scopes_to_issue");
+    let generated = body
+        .find("ApiKey::generate_key()")
+        .expect("create_api_key must generate the key");
     assert!(
-        body.contains("ApiKeyScope::parse"),
-        "create_api_key must filter posted scopes through \
+        decided < generated,
+        "the scopes are decided, and refused, before a key exists"
+    );
+    assert!(
+        include_str!("../../src/services/api_key_lifecycle.rs").contains("ApiKeyScope::parse(s)"),
+        "scopes_to_issue must filter posted scopes through \
          ApiKeyScope::parse so arbitrary strings never land in the \
          JSONB scopes column"
     );

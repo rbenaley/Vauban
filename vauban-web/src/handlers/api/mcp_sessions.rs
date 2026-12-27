@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::permissions::PermissionContext;
 use crate::error::{AppError, AppResult};
+use crate::middleware::api_json::ApiJson;
 use crate::middleware::api_key::ApiKeyAuth;
 use crate::middleware::auth::AuthUser;
 use crate::models::asset::Asset;
@@ -64,7 +65,7 @@ pub async fn open_mcp_session(
     api_key: Option<axum::Extension<ApiKeyAuth>>,
     headers: HeaderMap,
     client_addr: crate::middleware::ClientAddr,
-    Json(request): Json<OpenMcpSessionRequest>,
+    ApiJson(request): ApiJson<OpenMcpSessionRequest>,
 ) -> AppResult<Response> {
     if !perms.assets_connect_mcp {
         return Err(AppError::forbidden("assets:connect_mcp"));

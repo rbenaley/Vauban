@@ -7,6 +7,11 @@
 > Supersedes
 > [Vauban_IAM_Architecture_EN(1.1).md](Vauban_IAM_Architecture_EN(1.1).md).
 >
+> **Amended 26 December 2026 (crates 0.9.68):** the `admin` and
+> `provision` scopes of an API key are issued behind the permissions
+> `api_keys:issue_admin` and `api_keys:issue_provision`, and a
+> `provision` key is held to the assets it created. See §5.7.
+>
 > **Amended 19 December 2026 (crates 0.9.65):** access rules gain the
 > protocols `mysql` and `postgres`, roles gain the permissions
 > `assets:connect_mysql` and `assets:connect_postgres`, and
@@ -566,6 +571,7 @@ only (`/accounts/groups/*`) — asset groups live under `assets:manage`.
 | `sessions` | `read`, `write`, `supervise`, `bypass_access_rules` | Session catalogue / terminate / Bastion Watch; bypass = superuser only |
 | `admin` | `view` | Admin sidebar visibility, dashboard |
 | `profile` | `read`, `write` | User's own profile management |
+| `api_keys` | `issue_admin`, `issue_provision` | Issue an API key with the scope of that name (`/accounts/apikeys/create`). Staff and superuser by default. The other scopes need no permission: a user issues them for their own account (§5.7) |
 
 **BAC July 2026 — fail-closed admin nests.** Each admin web sub-tree is
 fenced by a route-layer minimum permission *and* handler re-checks:
@@ -579,6 +585,77 @@ fenced by a route-layer minimum permission *and* handler re-checks:
 
 See `middleware/require_permission.rs` and
 `scripts/check_bac_handler_gates.sh`.
+
+### 5.7 API Key Scopes
+
+A scope limits what a key may ask for. It never widens the role of the
+owner: every request also needs the Casbin permission of its route.
+
+| Scope | Reaches | Combined with others | Issued by |
+|---|---|---|---|
+| `read`, `write` | Safe methods; mutations outside the admin zones | Yes, `write` covers `read` | Any user, for their own account |
+| `admin` | `/api/v1/accounts*` and `/api/v1/assets/manage*`, and what `write` reaches | Yes, covers `write` | `api_keys:issue_admin` |
+| `secrets` | `/api/v1/vault/*` only | Yes, independent | Any user, for their own account |
+| `provision` | The eight routes below, on the assets this key created | **No.** Next to any other entry, the key has no right at all | `api_keys:issue_provision` |
+
+The scopes are decided from the Casbin permissions when the form is
+posted, before a key exists. Issuing is written to the audit log
+(`ApiKeyIssued`).
+
+**A custom policy is not touched by an upgrade.** Until the two lines
+below are added to it, only a role that holds the wildcard can issue
+these keys. Keys already issued keep working.
+
+```csv
+p, role:staff, api_keys, issue_admin
+p, role:staff, api_keys, issue_provision
+```
+
+#### The `provision` scope
+
+An automation creates, configures and tests assets; people decide who
+reaches them. The key is matched against a closed list of methods and
+exact paths (`middleware::api_key::provision_may`), under
+`/api/v1/assets/manage`:
+
+| Method | Path | |
+|---|---|---|
+| `POST` | (root) | Create |
+| `GET`, `PUT` | `/{uuid}` | Read, update |
+| `GET`, `POST` | `/{uuid}/ssh-host-key` | Status, first pin |
+| `GET`, `POST` | `/{uuid}/rdp-server-cert` | Status, first pin |
+| `POST` | `/{uuid}/test-connection` | Test |
+
+**Reach.** `assets.created_by_api_key_uuid` holds the key an asset was
+created with. Any other asset answers 404, whether it exists or not. The
+column is not a foreign key: revoked and expired keys are deleted by the
+cleanup task, which must neither be blocked nor erase the provenance.
+Assets created from the web pages, and those that existed before, have
+none, and no `provision` key reaches them.
+
+**Handover.** Once the asset is in a group, the key reads and tests it
+but no longer writes (409). The membership is read under a lock of the
+asset, taken before the write, so an asset that joins a group at the
+same moment is always seen. An asset taken out of all its groups can be
+written again by its key, if the key is still active.
+
+**No pending state.** An asset without a group is not hidden: access
+rules on the virtual group "All assets" apply to it from the start.
+That group has no membership rows, so it does not end the key's writes.
+
+**Stored credentials do not travel.** A change of host, port, gateway,
+SQL route, TLS name or anchor, RDP mode or domain, MCP transport or pin
+is refused (400) while a stored credential would remain. The request
+sends every credential again, or clears them. The rule looks at what is
+stored, not at the type of the asset. When the address changes, the
+pinned SSH key or RDP certificate of the former address is forgotten.
+
+**Identities.** A pin needs `expected_new_fingerprint`, obtained out of
+band. The key never replaces a pin, and never moves or pins a gateway
+that SQL assets go through.
+
+For the people who run it, see the
+[user guide](../user/Vauban_Provisioning_API_User_Guide_EN.md).
 
 ---
 
@@ -1689,7 +1766,7 @@ sequenceDiagram
     T->>U: HTML where {% if sc.perms.users_write %} ...
 ```
 
-`PermissionContext` is a flat struct of 20 pre-computed booleans, in
+`PermissionContext` is a flat struct of pre-computed booleans, in
 1:1 correspondence with the Casbin `(resource, action)` couples loaded
 by `permission_context_middleware`. The full catalogue is:
 
@@ -1720,6 +1797,8 @@ by `permission_context_middleware`. The full catalogue is:
 | `admin`        | `admin_view`                 | staff, superuser    |
 | `profile`      | `profile_read`               | user, staff, superuser |
 | `profile`      | `profile_write`              | user, staff, superuser |
+| `api_keys`     | `api_keys_issue_admin`       | staff, superuser    |
+| `api_keys`     | `api_keys_issue_provision`   | staff, superuser    |
 
 The `manage_admins`, `bypass_access_rules` pair is the
 privilege-separation boundary between `role:staff` and

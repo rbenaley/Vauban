@@ -6,13 +6,13 @@
 >
 > Audience: release / staging operators.
 > Severity: **BLOCKING** for the release that carries these fixes. Do
-> not ship without A-C.
+> not ship without A-D.
 
 Related:
 
 - Remediation note: [authz_shadowing_and_api_gaps.md](../remediation/authz_shadowing_and_api_gaps.md)
 - [Approval audit](approval_audit.md)
-- [IAM Architecture 1.1](../technical/Vauban_IAM_Architecture_EN(1.1).md)
+- [IAM Architecture 1.2](../technical/Vauban_IAM_Architecture_EN(1.2).md)
 - [Adversarial review](adversarial_review.md)
 - Lints: `vauban-web/scripts/check_session_access_centralized.sh`,
   `vauban-web/scripts/check_no_handler_role_gates.sh`
@@ -134,6 +134,30 @@ Pass criteria:
   event for the request.
 - Step 5: `expires_at` is about 900 seconds after the approval. It is
   not `NULL`.
+
+## D -- Issuing restricted API keys
+
+1. As `alice`, open **API keys**, then **Create**.
+2. As `sam`, do the same.
+3. As `sam`, tick **Provision** and **Read**, and submit.
+4. As `sam`, issue a key with **Provision** alone, `<prov-key>`.
+5. As `alice`, replay the creation form with `scopes=admin`, then with
+   `scopes=provision` (browser developer tools).
+6. With `<prov-key>`, request `GET /api/v1/assets`,
+   `GET /api/v1/accounts` and `GET /api/v1/assets/manage/groups`.
+
+Pass criteria:
+
+- Step 1 offers Read, Write and Secrets only. Step 2 also offers Admin
+  and Provision, unticked, with the note on groups and "All assets".
+- Step 3: the form comes back with the reason. No key is listed.
+- Step 5: HTTP 403, and no key is listed for `alice`.
+- Step 6: HTTP 403 three times.
+- The audit trail holds one `ApiKeyIssued` event for step 4, with the
+  UUID of the key, its scopes and its expiry, and not the key.
+
+The rest of the `provision` scope is checked by the
+[asset provisioning smoke test](asset_provisioning_api_smoke_test.md).
 
 ## Rollback signal
 
