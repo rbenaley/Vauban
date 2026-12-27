@@ -1422,8 +1422,8 @@ fn render_mcp_mandate_drift(e: &McpMandateDriftEvent) -> Result<RenderedEmail, R
         &e.base_url,
         "[Vauban] MCP mandate drift",
         &format!(
-            "{} / {}.\n{}\n",
-            e.requester_username, e.tool, e.session_url
+            "{} / {}.\nReason: {}\nSanction set on the access rule: {}\nThe audit log holds what was applied.\n{}\n",
+            e.requester_username, e.tool, e.reason, e.iam_consequence, e.session_url
         ),
     )
 }

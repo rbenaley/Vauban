@@ -898,3 +898,82 @@ fn e2e_a_stopped_mcp_proxy_leaves_the_loop_to_the_others() {
         "the stopped proxy is told nothing"
     );
 }
+
+/// Ask for a connection to `port` as vauban-web does, with a true token.
+fn ask_as_web(b: &Bastion, request_id: u64, port: u16) {
+    let sid = format!("asked-{port}-{request_id}");
+    handle_tcp_connect_request(
+        TcpConnectPayload {
+            request_id,
+            session_id: sid.clone(),
+            host: "127.0.0.1".into(),
+            port,
+            target_service: Service::ProxyMcp,
+            session_token: tests::token_for_at("127.0.0.1", port, &sid, Service::ProxyMcp, "mcp"),
+        },
+        &b.children["web"].channel,
+        "web",
+        &b.children,
+        &crate::config::MailerConfig::default(),
+        &crate::config::LdapConfig::default(),
+        &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
+        &b.guards,
+    );
+}
+
+/// Attack: opens go on while the watchdog left the MCP proxy stopped. Its
+/// socket is still there, and connections nobody takes would fill it and
+/// stop the loop of every service: each open is refused, no server reached.
+#[test]
+fn attack_opens_on_a_stopped_mcp_proxy_never_reach_its_socket() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let mut b = bastion();
+    b.children.get_mut("proxy_mcp").unwrap().pid = 0;
+    for id in 0..200 {
+        ask_as_web(&b, id, port);
+        assert_eq!(refusal(&b.web), crate::mcp_connect::PROXY_STOPPED);
+    }
+    assert_eq!(b.guards.connects.under_way(), 0);
+    assert!(server.accept().is_err(), "the server saw nothing");
+    // Asked before it stopped, ready after: dropped, not handed over.
+    let late = Asked {
+        proxy_pid: 0,
+        ..asked(900, port)
+    };
+    b.guards
+        .connects
+        .start(late, Duration::from_secs(5), |_| false)
+        .unwrap();
+    b.guards.connects.settle(&b.children);
+    assert!(answers(&b.web).is_empty() && answers(&b.proxy).is_empty());
+    b.fds.set_nonblocking(true).unwrap();
+    let mut byte = [0u8; 1];
+    assert!(std::io::Read::read(&mut b.fds, &mut byte).is_err());
+}
+
+/// A proxy that hangs without dying takes no descriptor any more: past what
+/// its socket holds web reads a failure, and the loop goes on.
+#[test]
+fn battle_a_proxy_that_hangs_never_holds_the_loop() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let (done, ended) = std::sync::mpsc::channel();
+    // On its own thread: a loop that waits is a failure, not a test stuck.
+    std::thread::spawn(move || {
+        let b = bastion();
+        let mut refused = 0;
+        // The proxy reads its pipe no more than its socket.
+        for id in 0..400 {
+            connect_once(&b, &server, id);
+            while server.accept().is_ok() {}
+            refused += answers(&b.web).iter().filter(|(_, ok)| !ok).count();
+            if refused == 3 {
+                break;
+            }
+        }
+        done.send(refused).unwrap();
+    });
+    assert_eq!(ended.recv_timeout(Duration::from_secs(60)), Ok(3));
+}

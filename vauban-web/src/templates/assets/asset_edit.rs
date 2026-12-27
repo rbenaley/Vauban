@@ -163,6 +163,8 @@ pub struct McpInstructionsRow {
     pub text: String,
     pub pending_message: Option<String>,
     pub approved_text: Option<String>,
+    /// Its Approve button is there.
+    pub approvable: bool,
     /// As [`McpToolRow::hidden_characters`].
     pub hidden_characters: bool,
 }
@@ -175,6 +177,7 @@ impl McpInstructionsRow {
         Self {
             approve_key: INSTRUCTIONS_KEY.to_string(),
             fingerprint: e.fingerprint.clone(),
+            approvable: e.approvable(),
             hidden_characters: holds_hidden(&e.text),
             status,
             text: visible(&e.text),

@@ -18,9 +18,17 @@ pub struct RecordingData {
     pub bytes_sent: i64,
     pub bytes_received: i64,
     pub commands_count: i32,
+    /// `proxy_sessions.recording_lossy`.
+    pub recording_lossy: bool,
 }
 
 impl RecordingData {
+    /// The replay of a visit whose recording misses its end or some events
+    /// says so.
+    pub fn is_incomplete_visit(&self) -> bool {
+        self.is_mcp() && self.recording_lossy
+    }
+
     /// Get session type badge class.
     pub fn type_class(&self) -> &str {
         match self.session_type.as_str() {
@@ -96,6 +104,7 @@ mod tests {
             bytes_sent: 10240,
             bytes_received: 20480,
             commands_count: 50,
+            recording_lossy: false,
         }
     }
 

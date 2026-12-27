@@ -42,6 +42,9 @@ pub const FROZEN_MESSAGE: &str = "This asset belongs to a group: a provision key
 /// Answer to a change of a gateway other assets go through.
 pub const GATEWAY_IN_USE_MESSAGE: &str = "SQL assets use this asset as their gateway: a provision key cannot change its address or its host key. Use the web pages or an admin key.";
 
+/// Answer to a move of an MCP server that is told who its users are.
+pub const FORWARDS_IDENTITY_MESSAGE: &str = "This MCP server receives the identity of its users: a provision key cannot send it elsewhere. Use the web pages or an admin key.";
+
 /// Answer to a group sent by a provisioning key.
 pub const GROUPS_REFUSED_MESSAGE: &str =
     "A provision key cannot place an asset in a group: remove group_id and group_ids";

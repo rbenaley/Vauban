@@ -832,6 +832,7 @@ pub async fn recording_play(
         i64,
         i64,
         i32,
+        bool,
     ) = match proxy_sessions::table
         .inner_join(schema_assets::table)
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
@@ -850,6 +851,7 @@ pub async fn recording_play(
             proxy_sessions::bytes_sent,
             proxy_sessions::bytes_received,
             proxy_sessions::commands_count,
+            proxy_sessions::recording_lossy,
         ))
         .first(&mut conn)
         .await
@@ -879,6 +881,7 @@ pub async fn recording_play(
         r_bytes_sent,
         r_bytes_received,
         r_commands_count,
+        recording_lossy,
     ) = recording_row;
 
     // An SFTP session has no player: its recording is a journal.
@@ -923,6 +926,7 @@ pub async fn recording_play(
         bytes_sent: r_bytes_sent,
         bytes_received: r_bytes_received,
         commands_count: r_commands_count,
+        recording_lossy,
     };
 
     let base = BaseTemplate::new(
@@ -2015,20 +2019,28 @@ pub async fn revoke_access_request(
     // session of the (requester, asset) couple. Best-effort per
     // session -- layer 3 (WS probe) and the IACS watchdog backstop
     // any failure here.
-    if let ApprovalOutcome::Recorded { session_uuid, .. } = &outcome {
+    // MCP visits have neither probe: they are cut with the decision itself.
+    let mut said = "Access grant revoked; live sessions terminated";
+    if let ApprovalOutcome::Recorded {
+        session_uuid,
+        mcp_done,
+        ..
+    } = &outcome
+    {
         let decided_by = crate::services::dashboard::snapshot::resolve_user_id_from_uuid(
             &state.db_pool,
             &auth_user.uuid,
         )
         .await;
         cascade_terminate_grant_sessions(&state, *session_uuid, decided_by).await;
+        if !mcp_done {
+            said = "Access grant revoked. The database did not answer: open MCP visits \
+                    end as soon as it does.";
+        }
     }
 
     Ok(approval_outcome_to_response(
-        flash,
-        &uuid_str,
-        outcome,
-        "Access grant revoked; live sessions terminated",
+        flash, &uuid_str, outcome, said,
     ))
 }
 
@@ -2098,21 +2110,29 @@ pub async fn update_access_duration(
     .await?;
 
     // Clamp live sessions to the new horizon (reduction only).
-    if let ApprovalOutcome::Recorded { session_uuid, .. } = &outcome {
+    let mut said = "Access grant duration updated";
+    if let ApprovalOutcome::Recorded {
+        session_uuid,
+        mcp_done,
+        ..
+    } = &outcome
+    {
         clamp_grant_live_sessions(&state, *session_uuid).await;
+        if !mcp_done {
+            said = "Access grant duration updated. The database did not answer: open MCP \
+                    visits follow as soon as it does.";
+        }
     }
 
     Ok(approval_outcome_to_response(
-        flash,
-        &uuid_str,
-        outcome,
-        "Access grant duration updated",
+        flash, &uuid_str, outcome, said,
     ))
 }
 
 /// Terminate every open (live or suspended) proxy session of the (requester, asset) couple
-/// of a just-revoked grant. Best-effort: each failure is logged; the
-/// WS revalidation probe and the IACS watchdog backstop leftovers.
+/// of a just-revoked grant, MCP visits excepted
+/// (`rule_revoke::revoke_visits_of_grant`). Best-effort: each failure is
+/// logged; the WS revalidation probe and the IACS watchdog backstop leftovers.
 async fn cascade_terminate_grant_sessions(
     state: &AppState,
     grant_uuid: ::uuid::Uuid,
@@ -2145,6 +2165,7 @@ async fn cascade_terminate_grant_sessions(
     let live_sessions: Vec<ProxySession> = proxy_sessions::table
         .filter(proxy_sessions::user_id.eq(grant_user_id))
         .filter(proxy_sessions::asset_id.eq(grant_asset_id))
+        .filter(proxy_sessions::session_type.ne(SessionType::Mcp.as_str()))
         .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
         .load(&mut conn)
         .await
@@ -2183,7 +2204,8 @@ async fn cascade_terminate_grant_sessions(
 /// (requester, asset) couple to the grant's new horizon. NULL
 /// `expires_at` counts as "unbounded" and is clamped too; later
 /// horizons are reduced; earlier ones are left as-is (a duration
-/// update NEVER extends an in-flight session).
+/// update NEVER extends an in-flight session). MCP visits have their own
+/// (`rule_revoke::shorten_visits_of_grant`).
 async fn clamp_grant_live_sessions(state: &AppState, grant_uuid: ::uuid::Uuid) {
     let mut conn = match state.db_pool.get().await {
         Ok(c) => c,
@@ -2216,6 +2238,7 @@ async fn clamp_grant_live_sessions(state: &AppState, grant_uuid: ::uuid::Uuid) {
         proxy_sessions::table
             .filter(proxy_sessions::user_id.eq(grant_user_id))
             .filter(proxy_sessions::asset_id.eq(grant_asset_id))
+            .filter(proxy_sessions::session_type.ne(SessionType::Mcp.as_str()))
             .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
             .filter(
                 proxy_sessions::expires_at
@@ -2255,6 +2278,8 @@ enum ApprovalOutcome {
         requester_id: Option<i32>,
         session_uuid: ::uuid::Uuid,
         decision: shared::messages::ApprovalDecisionKind,
+        /// Every open MCP visit of the grant has followed.
+        mcp_done: bool,
     },
     Denied(shared::messages::ApprovalDenyReason),
 }
@@ -2307,9 +2332,28 @@ async fn dispatch_approval_decision(
             user_agent,
             Some(request_id.0.clone()),
         )
-        .await?;
+        .await;
 
-    match outcome {
+    // Before the audit and the mail, which may be slow. Whatever access
+    // answered: a revocation whose answer was lost is made all the same, and
+    // cannot be asked twice.
+    let mcp_done = match decision {
+        shared::messages::ApprovalDecisionKind::Revoke => {
+            let decided_by = crate::services::dashboard::snapshot::resolve_user_id_from_uuid(
+                &state.db_pool,
+                &auth_user.uuid,
+            )
+            .await;
+            crate::services::rule_revoke::revoke_visits_of_grant(state, session_uuid, decided_by)
+                .await
+        }
+        shared::messages::ApprovalDecisionKind::UpdateDuration if matches!(outcome, Ok(Ok(_))) => {
+            crate::services::rule_revoke::shorten_visits_of_grant(state, session_uuid).await
+        }
+        _ => true,
+    };
+
+    match outcome? {
         Ok(audit_log_id) => {
             // Resolve the requester for the WS notification (best-effort,
             // does not block the response).
@@ -2436,6 +2480,7 @@ async fn dispatch_approval_decision(
                 requester_id,
                 session_uuid,
                 decision,
+                mcp_done,
             })
         }
         Err(reason) => {
@@ -4072,6 +4117,7 @@ pub async fn download_recording(
             let filename = format!("{}.mcp.jsonl", session_uuid_db);
             axum::http::Response::builder()
                 .header(header::CONTENT_TYPE, "application/x-ndjson")
+                .header(header::CACHE_CONTROL, "no-store")
                 .header(
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{}\"", filename),

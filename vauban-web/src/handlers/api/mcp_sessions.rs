@@ -24,7 +24,7 @@ use crate::models::asset::Asset;
 use crate::models::session::{NewProxySession, SessionType};
 use crate::services::access_request::{APPROVAL_REQUIRED_MESSAGE, ApprovalGate};
 use crate::services::mcp_session::{
-    MCP_PROTOCOL_VERSIONS, PREVIOUS_VISIT_CUT, approval, clamp_ttl_capped,
+    MCP_PROTOCOL_VERSIONS, NotedGrant, PREVIOUS_VISIT_CUT, RuleAsks, approval, clamp_ttl_capped,
     effective_tools_from_access, granted_by, insert_opening_visit, open_on_proxy,
     rule_cap_beside_grant, under_approval, visit_metadata, was_cut,
 };
@@ -100,7 +100,10 @@ pub async fn open_mcp_session(
         .select(crate::schema::users::id)
         .first(&mut conn)
         .await
-        .map_err(|_| AppError::Authorization("User not found".into()))?;
+        .map_err(|e| match e {
+            diesel::result::Error::NotFound => AppError::Authorization("User not found".into()),
+            other => AppError::Database(other),
+        })?;
 
     let asset: Asset = crate::schema::assets::table
         .filter(crate::schema::assets::uuid.eq(request.asset_id))
@@ -151,6 +154,7 @@ pub async fn open_mcp_session(
         return Err(AppError::Authorization(APPROVAL_REQUIRED_MESSAGE.into()));
     }
     let granted_by = granted_by(&gate);
+    let grant = NotedGrant::of(&gate);
     let rule_cap = rule_cap_beside_grant(&gate, access_result.max_session_duration);
     let (duration_cap, justification) =
         under_approval(gate, access_result.max_session_duration, justification);
@@ -198,7 +202,11 @@ pub async fn open_mcp_session(
     let connected_at = Utc::now();
     let trusted = state.config.security.parsed_trusted_proxies();
     let client_ip = crate::middleware::extract_client_ip(&headers, client_addr.addr(), &trusted);
-    let metadata = visit_metadata(&asset, Some(&api_key_id), rule_cap);
+    let asks = RuleAsks {
+        mfa: access_result.require_mfa,
+        approval: access_result.require_approval,
+    };
+    let metadata = visit_metadata(&asset, Some(&api_key_id), rule_cap, asks, grant);
 
     let new_session = NewProxySession {
         uuid: session_uuid,
@@ -234,6 +242,7 @@ pub async fn open_mcp_session(
         expires_at,
         &justification,
         connected_at,
+        user.mfa_verified,
     )
     .await
     {
@@ -273,7 +282,7 @@ mod tests {
     #[test]
     fn hop1_notes_the_key_that_opened_the_visit() {
         let src = include_str!("mcp_sessions.rs");
-        assert!(src.contains("visit_metadata(&asset, Some(&api_key_id), rule_cap)"));
+        assert!(src.contains("visit_metadata(&asset, Some(&api_key_id), rule_cap, asks, grant)"));
     }
 
     #[test]

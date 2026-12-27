@@ -50,6 +50,7 @@ pub fn normalize_justification(raw: Option<&str>) -> Option<String> {
 /// What an approved request grants to the session opened under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedGrant {
+    pub uuid: uuid::Uuid,
     /// Justification the requester gave and the approver read.
     pub justification: Option<String>,
     /// Session duration the approver granted, in seconds.
@@ -117,15 +118,17 @@ pub async fn find_approved_grant(
                 .or(proxy_sessions::expires_at.gt(now)),
         )
         .select((
+            proxy_sessions::uuid,
             proxy_sessions::justification,
             proxy_sessions::max_session_duration,
             proxy_sessions::approved_by_id,
         ))
-        .first::<(Option<String>, Option<i32>, Option<i32>)>(conn)
+        .first::<(uuid::Uuid, Option<String>, Option<i32>, Option<i32>)>(conn)
         .await
         .ok()
         .map(
-            |(justification, max_session_duration, approved_by_id)| ApprovedGrant {
+            |(uuid, justification, max_session_duration, approved_by_id)| ApprovedGrant {
+                uuid,
                 justification,
                 max_session_duration,
                 approved_by_id,
@@ -289,6 +292,7 @@ mod tests {
 
     fn grant() -> ApprovedGrant {
         ApprovedGrant {
+            uuid: uuid::Uuid::nil(),
             justification: Some("planned maintenance".to_string()),
             max_session_duration: Some(600),
             approved_by_id: Some(1),
@@ -416,6 +420,7 @@ mod tests {
                 )),
             ) {
                 let held = held.map(|(justification, max_session_duration)| ApprovedGrant {
+                    uuid: uuid::Uuid::nil(),
                     justification,
                     max_session_duration,
                     approved_by_id: None,

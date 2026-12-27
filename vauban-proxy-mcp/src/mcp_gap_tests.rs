@@ -1206,6 +1206,14 @@ async fn a_lost_control_pipe_ends_the_process_at_once() {
     tx.send(ExitCode::SUCCESS).unwrap();
     assert_eq!(until_a_link_ends(work(), Some(rx)).await, ExitCode::FAILURE);
     assert_eq!(until_a_link_ends(work(), None).await, ExitCode::FAILURE);
+    // What ends the process then waits for vauban-audit.
+    let main = include_str!("main.rs");
+    let end = main
+        .split("until_a_link_ends(data, link).await")
+        .nth(1)
+        .unwrap();
+    let waits = end.find("audit_at_exit.all_told(").unwrap();
+    assert!(waits < end.find("return code;").unwrap());
     let (_tx, rx) = oneshot::channel();
     assert_eq!(
         until_a_link_ends(std::future::ready(ExitCode::FAILURE), Some(rx)).await,
@@ -1390,8 +1398,8 @@ async fn attack_a_plan_approved_meanwhile_is_still_checked_by_access() {
     }
 }
 
-/// Attack: the same while the mission before it, done, is taken out of
-/// access: the new mission found in its place is access's to judge too.
+/// Attack: the same while the mission before it, done, is taken out of the
+/// visit: the new one found in its place stays, and is access's to judge.
 #[tokio::test]
 async fn attack_a_mission_that_takes_the_place_of_a_done_one_is_checked_by_access() {
     use shared::messages::{AccessRequest, AccessResponse};
@@ -1417,13 +1425,17 @@ async fn attack_a_mission_that_takes_the_place_of_a_done_one_is_checked_by_acces
     };
     install(&e.state, &e.sid, done);
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (seen, state, sid) = (Arc::clone(&asked), e.state.clone(), e.sid.clone());
+    let seen = Arc::clone(&asked);
+    // The next one arrives between the look at the done one and its end.
+    install(&e.state, &e.sid, next);
+    {
+        let mut inner = e.state.lock_inner();
+        let visit = inner.sessions.get_mut(&e.sid).unwrap();
+        assert_eq!(clear_local_mandate(visit, "m-done"), 0);
+        assert_eq!(visit.mandate.as_ref().unwrap().mandate_id, "m-next");
+    }
     e.state.access_guard = Some(crate::mcp_fix_e2e_tests::scripted_access_guard(
         move |req| match req {
-            AccessRequest::ClearMcpMandate { .. } => {
-                install(&state, &sid, next.clone());
-                AccessResponse::McpMandateAck
-            }
             AccessRequest::CheckStepAuthorized { mandate_id, .. } => {
                 seen.lock().unwrap().push(mandate_id.clone());
                 AccessResponse::McpCheckStepAllowed {

@@ -249,32 +249,47 @@ async fn an_approved_request_opens_the_visit_as_it_was_approved() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// The rule starts to require an approval after the open looked at it:
-/// the flag of the token refuses, before anything reaches the proxy.
+/// The rule starts to require an approval, or a second factor, after the
+/// open looked at it: the flag of the token refuses, before anything reaches
+/// the proxy.
 #[tokio::test]
 #[serial]
 async fn attack_the_token_flag_alone_refuses_an_unapproved_open() {
+    use vauban_web::schema::access_rules;
+    use vauban_web::services::access_request::APPROVAL_REQUIRED_MESSAGE;
+    use vauban_web::services::mcp_session::MFA_REQUIRED;
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let (user, asset) = scene(app, &mut conn, "gate_token").await;
     let proxy = MockProxy::spawn(None, None);
     let now = Utc::now();
-    let refused = vauban_web::services::mcp_session::open_on_proxy(
-        &proxy.state(app),
-        &user.user.uuid.to_string(),
-        None,
-        &asset,
-        Uuid::new_v4(),
-        now + Duration::minutes(5),
-        ASKED,
-        now,
-    )
-    .await;
-    assert!(
-        matches!(&refused, Err(vauban_web::error::AppError::Authorization(m))
-            if m == vauban_web::services::access_request::APPROVAL_REQUIRED_MESSAGE),
-        "refused for the approval"
-    );
+    for (asks_mfa, mfa_verified, sentence) in [
+        (false, false, APPROVAL_REQUIRED_MESSAGE),
+        (true, false, MFA_REQUIRED),
+        (true, true, APPROVAL_REQUIRED_MESSAGE),
+    ] {
+        diesel::update(access_rules::table)
+            .set(access_rules::require_mfa.eq(asks_mfa))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let refused = vauban_web::services::mcp_session::open_on_proxy(
+            &proxy.state(app),
+            &user.user.uuid.to_string(),
+            None,
+            &asset,
+            Uuid::new_v4(),
+            now + Duration::minutes(5),
+            ASKED,
+            now,
+            mfa_verified,
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(vauban_web::error::AppError::Authorization(m)) if m == sentence),
+            "{sentence}: {refused:?}"
+        );
+    }
     assert_eq!(opens(&proxy.received().await), 0);
 
     test_db::cleanup(&mut conn).await;
@@ -807,6 +822,7 @@ async fn an_open_dropped_as_the_server_stops_does_not_panic() {
             now + Duration::hours(1),
             ASKED,
             now,
+            true,
         )
         .await
         .is_ok()
@@ -1178,5 +1194,86 @@ async fn attack_a_visit_whose_insert_answer_is_lost_does_not_stay_open() {
     assert_eq!(resp.status_code().as_u16(), 500, "{}", resp.text());
     assert_eq!(rows_of(&mut conn, user.user.id).await, 2, "no third row");
     assert_eq!(abandoned(terminates(&proxy.received().await)), before);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A visit keeps what its rule asked for when it opened, by hop 1 as by the
+/// Connect page; asked for since the caller looked, and given, it is noted
+/// too, so no check takes it for a change.
+#[tokio::test]
+#[serial]
+async fn e2e_a_visit_notes_what_its_rule_asked_for() {
+    use vauban_web::schema::access_rules;
+    use vauban_web::services::mcp_session::RuleAsks;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let (user, asset) = scene(app, &mut conn, "gate_asks").await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let noted = async |conn: &mut vauban_web::db::DbConnection| -> Vec<Option<RuleAsks>> {
+        let all: Vec<serde_json::Value> = proxy_sessions::table
+            .filter(proxy_sessions::user_id.eq(user.user.id))
+            .filter(proxy_sessions::connected_at.is_not_null())
+            .order(proxy_sessions::id)
+            .select(proxy_sessions::metadata)
+            .load(conn)
+            .await
+            .unwrap();
+        all.iter().map(RuleAsks::at_open).collect()
+    };
+    let asks = |mfa, approval| Some(RuleAsks { mfa, approval });
+    let set = async |conn: &mut vauban_web::db::DbConnection, approval: bool| {
+        diesel::update(access_rules::table)
+            .set(access_rules::require_approval.eq(approval))
+            .execute(conn)
+            .await
+            .unwrap();
+    };
+    set(&mut conn, false).await;
+    let r = api_open(app, &server, &user, &asset).await;
+    assert!(r.status_code().is_success(), "{}", r.text());
+    let r = web_connect(app, &server, &user, &asset).await;
+    assert!(r.status_code().is_success(), "{}", r.text());
+    assert_eq!(noted(&mut conn).await, [asks(false, false); 2]);
+
+    // An approval is required, and given, since the caller read the rule.
+    set(&mut conn, true).await;
+    let until = Utc::now() + Duration::hours(1);
+    request(
+        &mut conn,
+        user.user.id,
+        asset.id,
+        SessionType::Mcp,
+        "approved",
+        until,
+        None,
+    )
+    .await;
+    let sid: Uuid = proxy_sessions::table
+        .filter(proxy_sessions::user_id.eq(user.user.id))
+        .filter(proxy_sessions::connected_at.is_not_null())
+        .order(proxy_sessions::id)
+        .select(proxy_sessions::uuid)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let now = Utc::now();
+    vauban_web::services::mcp_session::open_on_proxy(
+        &proxy.state(app),
+        &user.user.uuid.to_string(),
+        None,
+        &asset,
+        sid,
+        now + Duration::minutes(5),
+        ASKED,
+        now,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        noted(&mut conn).await,
+        [asks(false, true), asks(false, false)]
+    );
     test_db::cleanup(&mut conn).await;
 }

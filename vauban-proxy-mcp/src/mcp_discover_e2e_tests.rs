@@ -11,7 +11,9 @@ use crate::mcp_fix_e2e_tests::{
     wire_reconnecting_rebroker,
 };
 use crate::test_upstream::{FakeUpstream, Mode};
-use shared::mcp_policy::{DISCOVER_LIST_TOO_LARGE, DISCOVER_TOO_SLOW, DISCOVER_UNKNOWN_VERSION};
+use shared::mcp_policy::{
+    DISCOVER_LIST_TOO_LARGE, DISCOVER_TEXT_TOO_LARGE, DISCOVER_TOO_SLOW, DISCOVER_UNKNOWN_VERSION,
+};
 
 /// The tools a discovery found, or the sentence it failed with.
 async fn discovered(
@@ -268,4 +270,33 @@ async fn attack_a_message_that_is_no_discovery_opens_nothing() {
     let read = discover_catalogue(&state, Some(Arc::clone(&pending)), None, ping()).await;
     assert!(read.is_none(), "{read:?}");
     assert!(pending.lock().await.is_empty());
+}
+
+/// The list fits and the server's instructions do not fit with it, once
+/// escaped: the administrator reads why, instead of a server said to be slow.
+#[tokio::test]
+async fn limit_a_discovery_with_huge_instructions_says_so() {
+    let up = FakeUpstream::start(Mode {
+        // Two bytes each once written in JSON, four in the JSON in JSON.
+        instructions: Some("\"".repeat(shared::ipc::MAX_MESSAGE_SIZE / 2)),
+        ..Mode::default()
+    })
+    .await;
+    let refused = discovered(&discover_state(), &up, None).await;
+    assert_eq!(refused.unwrap_err(), DISCOVER_TEXT_TOO_LARGE);
+}
+
+/// Attack: a server answers its list with an error of a megabyte. What web
+/// gets of it is short, and the message leaves.
+#[tokio::test]
+async fn attack_a_huge_error_of_the_server_is_cut() {
+    let mut mode = Mode::default();
+    mode.raw_replies.insert(
+        "tools/list".into(),
+        json!({"jsonrpc": "2.0", "id": 2, "error": {"code": 1, "message": "é".repeat(400_000)}}),
+    );
+    let up = FakeUpstream::start(mode).await;
+    let refused = discovered(&discover_state(), &up, None).await.unwrap_err();
+    assert!(refused.contains("é"), "the server's error, not another");
+    assert!(refused.chars().count() <= 1025, "{}", refused.len());
 }

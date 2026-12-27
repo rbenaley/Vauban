@@ -632,7 +632,8 @@ async fn mcp_a_take_over_whose_reviewer_cannot_be_read_changes_nothing() {
         users.commit().await;
     };
     let (r, ()) = tokio::join!(request, drive);
-    assert!(flash_of(&r).contains("User not found"), "{}", flash_of(&r));
+    let said = flash_of(&r);
+    assert!(said.contains("The database did not answer"), "{said}");
     let claimed: Option<i32> = access_contestations::table
         .filter(access_contestations::id.eq(row.id))
         .select(access_contestations::claimed_by_id)

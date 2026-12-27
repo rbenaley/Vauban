@@ -42,18 +42,55 @@ async fn config_of(conn: &mut AsyncPgConnection, id: &str) -> Value {
 /// What the web form stores on a server that has a secret and forwards
 /// identities.
 async fn give_secrets(conn: &mut AsyncPgConnection, id: &str) -> Value {
-    use vauban_web::schema::assets;
     let mut config = config_of(conn, id).await;
     config["password"] = json!(TOKEN);
     config["forward_identity_headers"] = json!(true);
     config["identity_signing_key"] = json!(SEED);
     config["identity_public_key"] = json!("public-half");
+    set_config(conn, id, &config).await;
+    config
+}
+
+async fn set_config(conn: &mut AsyncPgConnection, id: &str, config: &Value) {
+    use vauban_web::schema::assets;
     diesel::update(assets::table.filter(assets::uuid.eq(Uuid::parse_str(id).expect("uuid"))))
-        .set(assets::connection_config.eq(&config))
+        .set(assets::connection_config.eq(config))
         .execute(conn)
         .await
-        .expect("secrets of the web form");
-    config
+        .expect("settings of the web form");
+}
+
+/// Attack: a provisioning key sends a server that is told who its users are
+/// to a machine of its own. Their signed names, which the former server
+/// accepts, would go there. Refused, nothing changed and nothing announced;
+/// an edit that leaves the server where it is goes through.
+#[tokio::test]
+#[serial]
+async fn attack_a_provision_key_cannot_move_a_server_that_forwards_identity() {
+    let mut s = scene().await;
+    let id = s.key.created(server()).await;
+    let mut config = config_of(&mut s.conn, &id).await;
+    config["forward_identity_headers"] = json!(true);
+    set_config(&mut s.conn, &id, &config).await;
+    for change in [
+        json!({ "hostname": "elsewhere.contoso.com" }),
+        json!({ "port": 8443 }),
+        json!({ "mcp_transport": "tunnel" }),
+        json!({ "mcp_tls_spki": spki('B') }),
+    ] {
+        let (status, answer) = s.key.put(&id, change.clone()).await;
+        assert_eq!(status, 409, "{change}: {answer}");
+        assert!(
+            answer.to_string().contains("identity of its users"),
+            "{answer}"
+        );
+        assert_eq!(config_of(&mut s.conn, &id).await, config, "{change}");
+    }
+    let (status, answer) = s.key.put(&id, json!({ "description": "same place" })).await;
+    assert_eq!(status, 200, "{answer}");
+    // An administrator's key may: it is no provisioning key.
+    let (status, answer) = s.admin.put(&id, json!({ "port": 8443 })).await;
+    assert_eq!(status, 200, "{answer}");
 }
 
 /// The lines of `asset` that tell a change of server, once `count` are there.
@@ -145,8 +182,11 @@ async fn clearing_the_credentials_keeps_the_identity_pair() {
     assert!(now.get("password").is_none());
     assert_eq!(now["identity_signing_key"], SEED);
     assert_eq!(now["identity_public_key"], "public-half");
-    // The pair alone is no credential to send again: the key may move
-    // its server.
+    // The pair alone is no credential to send again: once nobody's
+    // identity goes there, the key may move its server.
+    let mut quiet = now;
+    quiet["forward_identity_headers"] = json!(false);
+    set_config(&mut s.conn, &id, &quiet).await;
     let (status, answer) = s.key.put(&id, json!({ "port": 8443 })).await;
     assert_eq!(status, 200, "{answer}");
 }

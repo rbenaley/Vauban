@@ -571,6 +571,15 @@ impl RowHold {
         hold
     }
 
+    /// Lock the rows `select` finds (a fixed text of the test, ended by `id`).
+    pub async fn lock_rows(&mut self, select: &str, id: i32) {
+        use diesel_async::RunQueryDsl;
+        diesel::sql_query(format!("{select}{id} FOR UPDATE"))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+    }
+
     /// Lock the whole `table` (a fixed table name from the test) `ACCESS
     /// EXCLUSIVE`: every statement on it, reads included, waits until
     /// [`RowHold::commit`]. Pair with [`RowHold::cancel_waiter`] to make

@@ -97,6 +97,13 @@ impl PolicyFlagTracker {
         }
     }
 
+    /// What the rule asked for when the visit opened, for a visit no pass saw
+    /// yet: a change made before the first pass, or while vauban-web
+    /// restarted, is one too.
+    fn opened_with(&mut self, id: Uuid, asks: PolicyFlags) {
+        self.by_session.entry(id).or_insert(asks);
+    }
+
     /// The cut for `reason` failed: the next pass finds the change again.
     fn rearm(&mut self, id: Uuid, reason: &str) {
         if let Some(flags) = self.by_session.get_mut(&id) {
@@ -320,24 +327,8 @@ pub(crate) async fn run_once(
                     if should_advance {
                         let _ = set_horizon(state, sid, rule_exp, rule_secs).await;
                         // MCP proxy keeps a local expires_at — push shrink now.
-                        if session.session_type == SessionType::Mcp
-                            && let Some(ref proxy) = state.proxy_mcp
-                        {
-                            let req = crate::ipc::McpSessionUpdateRequest {
-                                session_id: sid.to_string(),
-                                allowed_tools: None,
-                                tool_constraints_json: "{}".to_string(),
-                                envelope_max_calls:
-                                    crate::services::mcp_session::ENVELOPE_MAX_CALLS,
-                                envelope_window_seconds:
-                                    crate::services::mcp_session::ENVELOPE_WINDOW_SECONDS,
-                                // Empty = do not clobber live on_exceed (e.g. suspend).
-                                envelope_on_exceed: String::new(),
-                                expires_at: Some(
-                                    rule_exp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                                ),
-                            };
-                            let _ = proxy.update_session(req);
+                        if session.session_type == SessionType::Mcp {
+                            crate::services::mcp_recheck::push_end(state, sid, rule_exp);
                         }
                         if now >= rule_exp && terminate(state, &session, "duration_reduced").await {
                             failures.forget(sid);
@@ -353,6 +344,18 @@ pub(crate) async fn run_once(
                     require_mfa: result.require_mfa,
                     require_approval: result.require_approval,
                 };
+                if session.session_type == SessionType::Mcp
+                    && let Some(at_open) =
+                        crate::services::mcp_session::RuleAsks::at_open(&session.metadata)
+                {
+                    policy_flags.opened_with(
+                        sid,
+                        PolicyFlags {
+                            require_mfa: at_open.mfa,
+                            require_approval: at_open.approval,
+                        },
+                    );
+                }
                 if let Some(reason) = policy_flags.evaluate_newly_required(sid, flags) {
                     if terminate(state, &session, reason).await {
                         failures.forget(sid);

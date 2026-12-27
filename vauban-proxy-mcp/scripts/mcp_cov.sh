@@ -47,6 +47,7 @@ MCP_FILES=(
   vauban-proxy-mcp/src/sealed_step.rs
   vauban-proxy-mcp/src/server_compare.rs
   vauban-proxy-mcp/src/server_watch.rs
+  vauban-proxy-mcp/src/spelling.rs
   vauban-proxy-mcp/src/tls_pin.rs
   vauban-proxy-mcp/src/tool_constraints.rs
   vauban-proxy-mcp/src/tool_drift.rs

@@ -654,7 +654,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 blake3_hex: meta.blake3_hex,
                 size_bytes: meta.total_bytes as i64,
                 duration_ms: meta.duration_ms as i64,
-                event_count: Some(meta.total_events as i32),
+                event_count: Some(i32::try_from(meta.total_events).unwrap_or(i32::MAX)),
                 format,
                 width: 0,
                 height: 0,
@@ -1101,6 +1101,17 @@ mod tests {
             path,
             "recordings/2026/04/00000000-0000-0000-0000-000000000001/"
         );
+    }
+
+    /// Attack: a count no `i32` holds is shown as the largest, never negative.
+    #[test]
+    fn attack_a_count_of_events_out_of_range_is_not_negative() {
+        let hash = "a".repeat(64);
+        let meta = format!(
+            r#"{{"blake3_hex":"{hash}","total_bytes":1,"total_events":3000000000,"duration_ms":1}}"#
+        );
+        let bundle = parse_meta(SessionKind::Mcp, &meta).unwrap();
+        assert_eq!(bundle.event_count, Some(i32::MAX));
     }
 
     #[test]

@@ -1240,7 +1240,7 @@ fn a_rollback_never_drops_a_kept_removal_author() {
 }
 
 /// Migrations dated before the last one of the version already released
-/// (20261218120000), and that it did not have.
+/// (20261226120000), and that it did not have.
 const OLDER_DATED: [&str; 7] = [
     "20261216090000",
     "20261216170000",
@@ -1250,7 +1250,7 @@ const OLDER_DATED: [&str; 7] = [
     "20261217090100",
     "20261217090200",
 ];
-const RELEASED: &str = "20261218120000";
+const RELEASED: &str = "20261226120000";
 
 /// A database of the released version gets the migrations it misses, those
 /// dated before its last one included, and ends like a new database.
@@ -1258,7 +1258,7 @@ const RELEASED: &str = "20261218120000";
 fn a_database_of_the_released_version_gets_the_older_dated_migrations() {
     let db = ScratchDb::create("released");
     let mut conn = db.connect();
-    let (tmp, _) = migrations_before("20261218120001");
+    let (tmp, _) = migrations_before("20261226120001");
     for entry in std::fs::read_dir(tmp.path()).expect("read copy") {
         let path = entry.expect("dir entry").path();
         let name = path.file_name().unwrap().to_string_lossy().to_string();

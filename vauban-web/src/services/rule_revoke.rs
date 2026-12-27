@@ -1,5 +1,5 @@
 //! Revoke every open MCP visit covered by an access rule that was just
-//! created, edited or deleted.
+//! created, edited or deleted, or by an access grant just revoked.
 //!
 //! Covered means: the session is MCP, the user is in the rule's user group,
 //! and the asset is in the rule's asset group (every asset of those users
@@ -13,7 +13,8 @@ use diesel_async::RunQueryDsl;
 
 use crate::AppState;
 use crate::error::AppResult;
-use crate::models::session::{ProxySession, SessionStatus};
+use crate::models::session::{ProxySession, SessionStatus, SessionType};
+use crate::services::mcp_session::NotedGrant;
 use crate::services::session_termination::{
     broadcast_session_list_updates, terminate_live_session,
 };
@@ -75,8 +76,15 @@ pub fn covered_ticket_ids(
     ids
 }
 
+/// How far the clocks of the web and of the database may differ: a visit
+/// opened this soon after a change is ended with it, never missed.
+const CLOCKS_APART: chrono::Duration = chrono::Duration::seconds(5);
+
 /// End every open MCP visit covered by `cohorts` and tell proxy-mcp why.
-/// Returns how many visits were ended.
+/// Returns how many visits were ended before it answers. The rule is
+/// changed already: a database that cannot say which visits are covered is
+/// asked again in the background until it does, and they end then: those
+/// opened since the change were judged under the new rule, and stay.
 /// `decided_by` is the user who changed the rule (see
 /// [`terminate_live_session`]).
 pub async fn revoke_sessions_for_rule_change(
@@ -84,9 +92,179 @@ pub async fn revoke_sessions_for_rule_change(
     rule_name: &str,
     cohorts: &[RuleCohort],
     decided_by: Option<i32>,
-) -> AppResult<usize> {
+) -> usize {
+    let reason = shared::access_rule_revoke::wire_reason(rule_name);
+    let (state_of, cohorts) = (state.clone(), cohorts.to_vec());
+    let list = move || {
+        let (state, cohorts) = (state_of.clone(), cohorts.clone());
+        async move { covered_visits(&state, &cohorts).await }
+    };
+    cut_listed(state, reason, decided_by, list).await.0
+}
+
+/// End every open MCP visit of the (requester, server) pair of an access
+/// grant that is revoked; one that is not ends nothing. `false`: the database did not list or end
+/// them all; it is asked again in the background until it does.
+pub async fn revoke_visits_of_grant(
+    state: &AppState,
+    grant: uuid::Uuid,
+    decided_by: Option<i32>,
+) -> bool {
+    let state_of = state.clone();
+    let list = move || {
+        let state = state_of.clone();
+        async move { visits_of_grant(&state, grant).await }
+    };
+    cut_listed(state, "access_revoked".to_string(), decided_by, list)
+        .await
+        .1
+}
+
+/// End the visits `list` names: how many ended, and whether that is all of
+/// them. When the database cannot tell, it is asked again in the background
+/// until it does.
+async fn cut_listed<F, Fut>(
+    state: &AppState,
+    reason: String,
+    decided_by: Option<i32>,
+    list: F,
+) -> (usize, bool)
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = AppResult<Vec<ProxySession>>> + Send,
+{
+    let changed = chrono::Utc::now() + CLOCKS_APART;
+    match list().await {
+        Ok(covered) => {
+            let (ended, all) = end_all(state, &covered, &reason, decided_by).await;
+            (ended.len(), all)
+        }
+        Err(e) => {
+            tracing::warn!(reason, error = %e, "MCP visits an administrator's change closes not read; asked again");
+            let state = state.clone();
+            std::mem::drop(tokio::spawn(async move {
+                let mut covered = crate::services::mcp_persist::until_it_is(
+                    "MCP visits an administrator's change closes",
+                    &crate::services::mcp_persist::RETRY_WAITS,
+                    list,
+                )
+                .await;
+                covered.retain(|visit| visit.created_at <= changed);
+                end_visits(&state, &covered, &reason, decided_by).await;
+            }));
+            (0, false)
+        }
+    }
+}
+
+/// The open MCP visits `grant` carried, when it is revoked. A
+/// grant that is gone went with its user or its server, and their visits too.
+async fn visits_of_grant(state: &AppState, grant: uuid::Uuid) -> AppResult<Vec<ProxySession>> {
+    use crate::schema::proxy_sessions;
+    use diesel::OptionalExtension;
+    let mut conn = connection(state).await?;
+    type Pair = (i32, i32, Option<chrono::DateTime<chrono::Utc>>);
+    let pair: Option<Pair> = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(grant))
+        .filter(proxy_sessions::status.eq("revoked"))
+        .select((
+            proxy_sessions::user_id,
+            proxy_sessions::asset_id,
+            proxy_sessions::revoked_at,
+        ))
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(crate::error::AppError::Database)?;
+    let Some((user, asset, revoked_at)) = pair else {
+        return Ok(Vec::new());
+    };
+    let mut open = proxy_sessions::table
+        .filter(proxy_sessions::user_id.eq(user))
+        .filter(proxy_sessions::asset_id.eq(asset))
+        .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
+        .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
+        .load::<ProxySession>(&mut conn)
+        .await
+        .map_err(crate::error::AppError::Database)?;
+    // Opened under another grant, or since: this one never carried it.
+    open.retain(|visit| match NotedGrant::at_open(&visit.metadata) {
+        Some(noted) => noted.uuid == grant,
+        None => revoked_at.is_none_or(|at| visit.created_at <= at + CLOCKS_APART),
+    });
+    Ok(open)
+}
+
+/// Bring the open MCP visits of the pair of `grant` to its new end, when
+/// theirs is later. `false`: the database did not do it; it is asked again
+/// in the background until it does.
+pub async fn shorten_visits_of_grant(state: &AppState, grant: uuid::Uuid) -> bool {
+    let Err(e) = shorten_now(state, grant).await else {
+        return true;
+    };
+    tracing::warn!(%grant, error = %e, "MCP visits of a shortened grant not shortened; asked again");
+    let state = state.clone();
+    std::mem::drop(tokio::spawn(async move {
+        crate::services::mcp_persist::until_it_is(
+            "MCP visits of a shortened grant",
+            &crate::services::mcp_persist::RETRY_WAITS,
+            || shorten_now(&state, grant),
+        )
+        .await;
+    }));
+    false
+}
+
+/// A visit whose end was brought forward.
+#[derive(diesel::QueryableByName)]
+struct Shortened {
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
+    uuid: uuid::Uuid,
+    #[diesel(sql_type = diesel::sql_types::Timestamptz)]
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The row, then the proxy, which keeps its own copy of the end.
+async fn shorten_now(state: &AppState, grant: uuid::Uuid) -> AppResult<()> {
+    let mut conn = connection(state).await?;
+    let shortened: Vec<Shortened> = diesel::sql_query(
+        "UPDATE proxy_sessions v SET expires_at = g.expires_at, updated_at = NOW() \
+         FROM proxy_sessions g \
+         WHERE g.uuid = $1 AND g.expires_at IS NOT NULL \
+         AND v.user_id = g.user_id AND v.asset_id = g.asset_id \
+         AND v.session_type = 'mcp' AND v.status = ANY($2) \
+         AND COALESCE(v.metadata->'mcp_grant'->>'uuid', g.uuid::text) = g.uuid::text \
+         AND (v.expires_at IS NULL OR v.expires_at > g.expires_at) \
+         RETURNING v.uuid, v.expires_at",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(grant)
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(
+        SessionStatus::OPEN_AS_STR.to_vec(),
+    )
+    .load(&mut conn)
+    .await
+    .map_err(crate::error::AppError::Database)?;
+    drop(conn);
+    for visit in shortened {
+        crate::services::mcp_recheck::push_end(state, visit.uuid, visit.expires_at);
+    }
+    Ok(())
+}
+
+async fn connection(
+    state: &AppState,
+) -> AppResult<diesel_async::pooled_connection::deadpool::Object<diesel_async::AsyncPgConnection>> {
+    state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| crate::error::AppError::Internal(anyhow::anyhow!("DB error: {e}")))
+}
+
+/// The open MCP visits `cohorts` cover now.
+async fn covered_visits(state: &AppState, cohorts: &[RuleCohort]) -> AppResult<Vec<ProxySession>> {
     if cohorts.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let scopes = scopes_of(cohorts);
     let user_group_ids: Vec<i32> = scopes.iter().map(|s| s.user_group_id).collect();
@@ -98,12 +276,7 @@ pub async fn revoke_sessions_for_rule_change(
 
     use crate::schema::{asset_asset_groups, proxy_sessions, user_groups};
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| crate::error::AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
-
+    let mut conn = connection(state).await?;
     let user_memberships: Vec<(i32, i32)> = user_groups::table
         .filter(user_groups::group_id.eq_any(&user_group_ids))
         .select((user_groups::user_id, user_groups::group_id))
@@ -111,7 +284,7 @@ pub async fn revoke_sessions_for_rule_change(
         .await
         .map_err(crate::error::AppError::Database)?;
     if user_memberships.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let user_ids: Vec<i32> = user_memberships.iter().map(|(id, _)| *id).collect();
 
@@ -147,13 +320,10 @@ pub async fn revoke_sessions_for_rule_change(
         })
         .collect();
     let wanted = covered_ticket_ids(&tickets, &user_memberships, &asset_memberships, &scopes);
-    let reason = shared::access_rule_revoke::wire_reason(rule_name);
-
-    let covered: Vec<ProxySession> = open
+    Ok(open
         .into_iter()
         .filter(|session| wanted.contains(&session.id))
-        .collect();
-    Ok(end_visits(state, &covered, &reason, decided_by).await.len())
+        .collect())
 }
 
 /// Open MCP visits on `asset` that are granted `tool` right now: the
@@ -220,12 +390,24 @@ async fn end_visits(
     reason: &str,
     decided_by: Option<i32>,
 ) -> Vec<ProxySession> {
+    end_all(state, visits, reason, decided_by).await.0
+}
+
+/// [`end_visits`], and whether none is left to the background, which goes on
+/// for as long as it takes: nothing else looks for these visits again.
+async fn end_all(
+    state: &AppState,
+    visits: &[ProxySession],
+    reason: &str,
+    decided_by: Option<i32>,
+) -> (Vec<ProxySession>, bool) {
     let (ended, left) = end_each(state, visits, reason, decided_by).await;
-    if !left.is_empty() {
+    let all = left.is_empty();
+    if !all {
         let (state, reason) = (state.clone(), reason.to_string());
         std::mem::drop(tokio::spawn(async move {
             let left = std::sync::Mutex::new(left);
-            let _ = crate::services::mcp_persist::until_done(
+            crate::services::mcp_persist::until_it_is(
                 "end of the visits an administrator's change closes",
                 &crate::services::mcp_persist::RETRY_WAITS,
                 || async {
@@ -243,7 +425,7 @@ async fn end_visits(
             .await;
         }));
     }
-    ended
+    (ended, all)
 }
 
 /// `(ended, refused by the database)`.

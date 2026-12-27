@@ -3,6 +3,7 @@
 //! on that error alone: the row is read again first.
 
 use crate::error::AppError;
+use chrono::{DateTime, Utc};
 use diesel::result::{DatabaseErrorKind, Error};
 use std::future::Future;
 use std::time::Duration;
@@ -113,6 +114,30 @@ where
         };
         tokio::time::sleep(*wait).await;
     }
+}
+
+/// Whether the row of the asset `edited`, stamped `before`, carries the stamp
+/// `now` of an edit.
+pub async fn edit_seen(
+    state: &crate::AppState,
+    edited: uuid::Uuid,
+    (before, now): (DateTime<Utc>, DateTime<Utc>),
+) -> Result<Seen<()>, String> {
+    use crate::schema::assets::dsl::{assets, updated_at, uuid};
+    use diesel::{ExpressionMethods, QueryDsl};
+    use diesel_async::RunQueryDsl;
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let row = assets.filter(uuid.eq(edited)).select(updated_at);
+    let stamp: DateTime<Utc> = row.first(&mut conn).await.map_err(|e| e.to_string())?;
+    // PostgreSQL keeps microseconds.
+    let stamp = stamp.timestamp_micros();
+    Ok(if stamp == now.timestamp_micros() {
+        Seen::Made(())
+    } else if stamp == before.timestamp_micros() {
+        Seen::Before
+    } else {
+        Seen::Other
+    })
 }
 
 #[cfg(test)]

@@ -487,6 +487,23 @@ fn main_loop(
     }
 }
 
+/// Answer an access request. One too large for a message is answered as an
+/// error: the caller waits without a limit.
+fn send_reply(channel: &IpcChannel, request_id: u64, response: AccessResponse) -> Result<()> {
+    let reply = |response| Message::AccessResponse {
+        request_id,
+        response,
+    };
+    match channel.send(&reply(response)) {
+        Err(shared::ipc::IpcError::MessageTooLarge { size }) => {
+            error!(request_id, size, "access answer too large for a message");
+            channel.send(&reply(AccessResponse::Error("answer too large".into())))?;
+        }
+        sent => sent?,
+    }
+    Ok(())
+}
+
 /// Authorize `(peer, verb)` on the supervisor-attested channel
 /// label BEFORE any handler runs (`peer_authz` matrix). An unknown label is
 /// `None` and denies everything.
@@ -756,12 +773,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                 }
             };
 
-            let msg = Message::AccessResponse {
-                request_id,
-                response,
-            };
-            channel.send(&msg)?;
-            Ok(())
+            send_reply(channel, request_id, response)
         }
 
         _ => {
@@ -842,6 +854,26 @@ mod tests {
             enforcer: Some(test_enforcer()),
             ..ServiceState::default()
         }
+    }
+
+    /// The caller waits without a limit: an answer no message can carry is
+    /// told as an error, under its own request.
+    #[test]
+    fn limit_an_answer_too_large_for_a_message_is_an_error_not_a_silence() {
+        let (web, service) = IpcChannel::pair().unwrap();
+        let long = AccessResponse::Error("x".repeat(shared::ipc::MAX_MESSAGE_SIZE + 1));
+        send_reply(&service, 7, long).unwrap();
+        let Message::AccessResponse {
+            request_id,
+            response: AccessResponse::Error(said),
+        } = web.recv().unwrap()
+        else {
+            panic!("an error");
+        };
+        assert_eq!((request_id, said.as_str()), (7, "answer too large"));
+        // A caller that is gone is an error of the pipe.
+        drop(web);
+        assert!(send_reply(&service, 8, AccessResponse::Error("x".into())).is_err());
     }
 
     // ==================== Basic Tests ====================

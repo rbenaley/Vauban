@@ -133,11 +133,13 @@ fn is_own_address(ip: IpAddr) -> bool {
         IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
         IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
-    let source = UdpSocket::bind(SocketAddr::new(any, 0))
-        .and_then(|socket| socket.connect(SocketAddr::new(ip, 9)).map(|()| socket))
-        .and_then(|socket| socket.local_addr());
-    // No route: the connect that follows fails on its own.
-    source.is_ok_and(|addr| addr.ip().to_canonical() == ip)
+    // Without a socket to ask with, it may be ours.
+    UdpSocket::bind(SocketAddr::new(any, 0)).map_or(true, |socket| {
+        // No route: the connect that follows fails on its own.
+        let source = socket.connect(SocketAddr::new(ip, 9));
+        let source = source.and_then(|()| socket.local_addr());
+        source.is_ok_and(|addr| addr.ip().to_canonical() == ip)
+    })
 }
 
 #[cfg(test)]

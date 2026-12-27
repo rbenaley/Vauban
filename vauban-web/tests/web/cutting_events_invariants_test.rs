@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 /// Shared seams that end or tighten live sessions in DB **and** proxy.
-const SEAMS: [&str; 10] = [
+const SEAMS: [&str; 11] = [
     "terminate_live_session",
     "api::sessions::terminate_session(",
     "terminate_open_sessions_on_asset",
@@ -22,6 +22,7 @@ const SEAMS: [&str; 10] = [
     "deactivate_user(",
     "after_api_key_invalidated(",
     "cascade_terminate_grant_sessions(",
+    "revoke_visits_of_grant(",
 ];
 
 /// The single list of events that take access away: (source file under
@@ -463,9 +464,22 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
 
     let seam = read("services/rule_revoke.rs");
     let body = fn_body(prod(&seam), "revoke_sessions_for_rule_change").expect("seam");
-    assert!(body.contains("end_visits(") && body.contains("wire_reason"));
-    let all = fn_body(prod(&seam), "end_visits").expect("end_visits");
-    assert!(all.contains("end_each("));
+    assert!(body.contains("cut_listed(") && body.contains("wire_reason"));
+    let grant = fn_body(prod(&seam), "revoke_visits_of_grant").expect("grant");
+    assert!(grant.contains("cut_listed("));
+    let (_, listed) = prod(&seam).split_once("async fn cut_listed<").unwrap();
+    let (listed, _) = listed.split_once("\n}\n").unwrap();
+    assert!(
+        listed.contains("end_all(") && listed.contains("end_visits("),
+        "now, or once listed"
+    );
+    let visits = fn_body(prod(&seam), "end_visits").expect("end_visits");
+    assert!(visits.contains("end_all("));
+    let all = fn_body(prod(&seam), "end_all").expect("end_all");
+    assert!(
+        all.contains("end_each(") && all.contains("until_it_is("),
+        "asked again for as long as it takes: nothing else looks for these visits"
+    );
     let each = fn_body(prod(&seam), "end_each").expect("end_each");
     assert!(each.contains("terminate_live_session("));
     let select = fn_body(prod(&seam), "covered_ticket_ids").expect("select");

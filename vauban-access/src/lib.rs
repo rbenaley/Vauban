@@ -36,6 +36,8 @@ pub use vauban_db::schema;
 mod approval_audit_tests;
 #[cfg(test)]
 mod iacs_audit_tests;
+#[cfg(test)]
+mod mcp_rule_page_tests;
 
 /// Locks shared by tests of every module of this crate.
 #[cfg(test)]

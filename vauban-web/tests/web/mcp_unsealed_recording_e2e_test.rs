@@ -766,3 +766,46 @@ async fn attack_a_start_of_web_does_not_ask_a_refusing_audit_for_ever() {
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }
+
+/// The replay of a recording that misses its end says so, and only that one.
+#[tokio::test]
+#[serial]
+async fn e2e_the_replay_says_a_recording_is_incomplete() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let rig = Rig::new(app, true, 301).await;
+    let admin = crate::fixtures::create_admin_user(
+        &mut conn,
+        &app.auth_service,
+        &crate::fixtures::unique_name("replay"),
+    )
+    .await;
+    let row = proxy_sessions::table.filter(proxy_sessions::uuid.eq(rig.uuid));
+    let id: i32 = row
+        .select(proxy_sessions::id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    for lossy in [true, false] {
+        diesel::update(row)
+            .set((
+                proxy_sessions::recording_lossy.eq(lossy),
+                proxy_sessions::is_recorded.eq(true),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let page = app
+            .server
+            .get(&format!("/sessions/recordings/{id}/play"))
+            .add_header(
+                axum::http::header::COOKIE,
+                format!("access_token={}", admin.token),
+            )
+            .await
+            .text();
+        assert!(page.contains("Recording Playback"), "{page}");
+        assert_eq!(page.contains("recording-incomplete"), lossy);
+    }
+    test_db::cleanup(&mut conn).await;
+}

@@ -13,6 +13,7 @@ use crate::tool_constraints::ToolConstraint;
 use serde_json::Value;
 use shared::mcp_tool_fingerprint::ToolDefinition;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// `data.message` of `-32002` for a quarantined tool. Plain text so the
 /// agent can relay it to the human.
@@ -47,7 +48,7 @@ pub struct ToolDrift {
     pub approved_fp: String,
     pub live_fp: String,
     /// Upstream tool object, or `{}` above [`MAX_LIVE_DEFINITION_BYTES`].
-    pub live_definition_json: String,
+    pub live_definition_json: Arc<str>,
 }
 
 /// `live_fp` of an approved tool the server no longer lists, and of one
@@ -82,6 +83,8 @@ struct LiveCard<'a> {
     /// The card without extras, and with them (computed on first use).
     plain: String,
     with_extras: std::cell::OnceCell<String>,
+    /// What a report says of it, written on first use.
+    told: std::cell::OnceCell<Arc<str>>,
     def_fp: String,
 }
 
@@ -96,6 +99,7 @@ impl<'a> LiveTools<'a> {
                     tool: t,
                     plain: shared::mcp_tool_fingerprint::card_fingerprint(&def_fp, None),
                     with_extras: std::cell::OnceCell::new(),
+                    told: std::cell::OnceCell::new(),
                     def_fp,
                     name: def.name,
                 })
@@ -146,7 +150,7 @@ impl<'a> LiveTools<'a> {
                 if let Some(others) = self.others_named(&card.name) {
                     // Reported once, whichever of its cards changed.
                     return first.then(|| ToolDrift {
-                        live_definition_json: with_same_name(card.tool, &others),
+                        live_definition_json: card.told(|| with_same_name(card.tool, &others)),
                         tool: card.name.clone(),
                         approved_fp,
                         live_fp: DUPLICATE_LIVE_FP.to_string(),
@@ -154,7 +158,7 @@ impl<'a> LiveTools<'a> {
                 }
                 let live_fp = card.fp(c).to_string();
                 (live_fp != approved_fp).then(|| ToolDrift {
-                    live_definition_json: capped_json(card.tool),
+                    live_definition_json: card.told(|| capped_json(card.tool)),
                     tool: card.name.clone(),
                     approved_fp,
                     live_fp,
@@ -169,7 +173,7 @@ impl<'a> LiveTools<'a> {
                     tool: name.clone(),
                     approved_fp: approved_fp(c)?,
                     live_fp: ABSENT_LIVE_FP.to_string(),
-                    live_definition_json: "{}".to_string(),
+                    live_definition_json: "{}".into(),
                 })
             })
             .collect();
@@ -180,6 +184,11 @@ impl<'a> LiveTools<'a> {
 }
 
 impl LiveCard<'_> {
+    /// What a report says of the card: one text for every visit.
+    fn told(&self, text: impl FnOnce() -> String) -> Arc<str> {
+        Arc::clone(self.told.get_or_init(|| text().into()))
+    }
+
     /// The live fingerprint as `c`'s approval pinned it (see
     /// [`live_card_fp`]).
     fn fp(&self, c: &ToolConstraint) -> &str {
@@ -410,7 +419,7 @@ mod tests {
         assert!(
             drifts
                 .iter()
-                .all(|d| d.live_fp == ABSENT_LIVE_FP && d.live_definition_json == "{}")
+                .all(|d| d.live_fp == ABSENT_LIVE_FP && &*d.live_definition_json == "{}")
         );
     }
 
@@ -455,5 +464,59 @@ mod tests {
         let big = json!({"name": "t", "description": "x".repeat(MAX_LIVE_DEFINITION_BYTES)});
         assert_eq!(capped_json(&big), "{}");
         assert_eq!(capped_json(&json!({"name": "t"})), r#"{"name":"t"}"#);
+    }
+
+    /// Attack: a server changes all its cards, for each of many callers. The
+    /// visits share one text per card, the comparison keeps four mebibytes of
+    /// them at most, and a change past that is told all the same.
+    #[test]
+    fn limit_a_comparison_keeps_a_bounded_text_of_the_changes() {
+        let long = "x".repeat(60 * 1024);
+        let mut kept = crate::server_compare::KeptTexts::default();
+        let mut all: Vec<ToolDrift> = Vec::new();
+        let constraints: HashMap<String, ToolConstraint> = (0..10)
+            .map(|i| (format!("t{i}"), approved("old")))
+            .collect();
+        for caller in 0..20 {
+            let tools: Vec<Value> = (0..10)
+                .map(|i| json!({"name": format!("t{i}"), "description": format!("{caller}{long}")}))
+                .collect();
+            let live = LiveTools::new(&tools);
+            // Written once for every visit, before anything is kept.
+            for (one, other) in live
+                .detect(&constraints)
+                .iter()
+                .zip(&live.detect(&constraints))
+            {
+                assert!(Arc::ptr_eq(
+                    &one.live_definition_json,
+                    &other.live_definition_json
+                ));
+            }
+            for _visit in 0..5 {
+                for mut d in live.detect(&constraints) {
+                    kept.keep(&mut d);
+                    all.push(d);
+                }
+            }
+        }
+        assert_eq!(all.len(), 20 * 5 * 10, "each change is there");
+        let texts: HashMap<*const u8, usize> = all
+            .iter()
+            .filter(|d| &*d.live_definition_json != "{}")
+            .map(|d| {
+                (
+                    d.live_definition_json.as_ptr(),
+                    d.live_definition_json.len(),
+                )
+            })
+            .collect();
+        let bytes: usize = texts.values().sum();
+        assert!(bytes <= 4 << 20, "{bytes}");
+        assert_eq!(
+            texts.len(),
+            (4 << 20) / (bytes / texts.len()),
+            "up to the bound"
+        );
     }
 }

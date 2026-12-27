@@ -317,6 +317,20 @@ async fn apply_terminate_keeps_group_cuts_session_and_mails() {
         .await
         .unwrap();
     assert!(n >= 1, "mailer-on clone must queue mcp.mandate_drift");
+    let body: String = email_outbox::table
+        .filter(email_outbox::event_kind.eq("mcp.mandate_drift"))
+        .select(email_outbox::body_text)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let sanction = shared::mcp_drift_iam::McpDriftIam::Terminate.mail_consequence();
+    for told in [
+        "Reason: binding\n",
+        sanction,
+        "audit log holds what was applied",
+    ] {
+        assert!(body.contains(told), "{told}: {body}");
+    }
     test_db::cleanup(&mut conn).await;
 }
 

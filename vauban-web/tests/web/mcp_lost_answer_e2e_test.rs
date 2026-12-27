@@ -39,14 +39,14 @@ use crate::web::mcp_contestation_claims_e2e_test::contested;
 use crate::web::mcp_contestation_user_zone_e2e_test::seed_terminated_mcp;
 use crate::web::mcp_drift_iam_e2e_test::{drift_through, lines_of, member_of, seed_rule};
 use crate::web::mcp_gaps_e2e_test::{
-    MockProxy, PIN, access_with_diagnostic_token, fake_vault, supervisor_that_connects,
+    MockProxy, PIN, access_with_diagnostic_token, connect, fake_vault, supervisor_that_connects,
 };
 use crate::web::mcp_rule_audit_e2e_test::post;
 use crate::web::mcp_rule_prune_e2e_test::{catalogue, cookie, fixture, mcp_asset, pg, rule};
 
 /// What becomes of the statement a [`Relay`] waits for.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Lost {
+pub(crate) enum Lost {
     /// Written; the answer never comes, and the database is back at once.
     Answer,
     /// Written; the answer never comes, and neither does the database.
@@ -59,7 +59,7 @@ enum Lost {
 
 /// A relay in front of the test database. It breaks the connection around
 /// the first statement whose text holds `needle`.
-struct Relay {
+pub(crate) struct Relay {
     needle: &'static str,
     lost: Lost,
     armed: AtomicBool,
@@ -69,7 +69,11 @@ struct Relay {
 
 impl Relay {
     /// `state` on a pool that goes through the relay.
-    async fn before(state: &mut AppState, needle: &'static str, lost: Lost) -> Arc<Self> {
+    pub(crate) async fn before(
+        state: &mut AppState,
+        needle: &'static str,
+        lost: Lost,
+    ) -> Arc<Self> {
         let url = state.config.database.url.expose_secret().to_string();
         let (who, place) = url.rsplit_once('@').unwrap();
         let (host, name) = place.split_once('/').unwrap();
@@ -105,7 +109,7 @@ impl Relay {
     }
 
     /// The statement came, and was lost as asked.
-    fn assert_lost(&self, what: &str) {
+    pub(crate) fn assert_lost(&self, what: &str) {
         assert!(
             !self.is(&self.armed),
             "{what}: no statement held {}",
@@ -454,6 +458,9 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
             ("leave", "DELETE FROM \"asset_asset_groups\""),
             ("made by api", "COMMIT"),
             ("made by page", "INSERT INTO \"assets\""),
+            ("made quiet by page", "INSERT INTO \"assets\""),
+            ("described by page", "UPDATE \"assets\""),
+            ("described by api", "COMMIT"),
         ] {
             let mut config = catalogue(&["read"], true);
             if what == "key by page" {
@@ -468,7 +475,8 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
             let relay = Relay::before(&mut state, needle, lost).await;
             let server = TestServer::new(build_test_router(state)).unwrap();
             let id = asset.uuid.to_string();
-            let port = (asset.port + i32::from(what != "key by page")).to_string();
+            let stays = what == "key by page" || what.starts_with("described");
+            let port = (asset.port + i32::from(!stays)).to_string();
             let fresh = unique_name("la-new");
             let host = format!("{fresh}.example.test");
             let edit = [
@@ -503,11 +511,26 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
                     page(format!("/assets/manage/groups/{group}/remove-asset"), &one).await
                 }
                 "made by page" => page("/assets/manage/new".into(), &new).await,
+                // Nobody's identity goes there: no other line tells of it.
+                "made quiet by page" => {
+                    page("/assets/manage/new".into(), &new[..new.len() - 1]).await
+                }
+                "described by page" => {
+                    let mut said = edit.to_vec();
+                    said.pop();
+                    said.push(("description", fresh.as_str()));
+                    page(format!("/assets/manage/{id}/edit"), &said).await
+                }
                 _ => {
-                    let request = if what == "move by api" {
+                    let request = if what != "made by api" {
+                        let change = if what == "move by api" {
+                            json!({ "port": asset.port + 1 })
+                        } else {
+                            json!({ "description": fresh })
+                        };
                         server
                             .put(&format!("/api/v1/assets/manage/{id}"))
-                            .json(&json!({ "port": asset.port + 1 }))
+                            .json(&change)
                     } else {
                         server
                             .post("/api/v1/assets/manage")
@@ -522,21 +545,36 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
             };
             relay.assert_lost(&format!("{what} {lost:?}: {said}"));
             let done = match what {
-                "move by page" | "key by page" => "updated successfully",
-                "move by api" => "200",
+                "move by page" | "key by page" | "described by page" => "updated successfully",
+                "move by api" | "described by api" => "200",
                 "leave" => "removed from group",
-                "made by page" => "created successfully",
+                "made by page" | "made quiet by page" => "created successfully",
+                "made by api" => "200",
                 _ => "",
             };
             if lost == Lost::Answer {
                 assert!(said.contains(done), "{what}: {said}");
             }
-            if lost == Lost::AnswerThenAll && what.ends_with("by page") {
+            if lost == Lost::AnswerThenAll && !what.ends_with("by api") {
                 let doubt = vauban_web::services::mcp_lost_answer::ASSET_CHANGE_UNKNOWN;
                 assert!(said.contains(doubt), "{what}: {said}");
             }
-            if what == "move by page" && lost == Lost::AnswerThenAll {
-                // The move, and the identity that goes with it.
+            if what.ends_with("by api") && lost == Lost::AnswerThenAll {
+                assert!(said.contains("503"), "{what}: {said}");
+            }
+            if what.starts_with("made") {
+                let made = log.lock().unwrap();
+                let made = made.iter().filter(|(t, d)| {
+                    *t == AuditEventType::AssetCreated && d.contains(fresh.as_str())
+                });
+                // Announced, then in doubt.
+                let lines = 1 + usize::from(lost == Lost::AnswerThenAll);
+                assert_eq!(made.count(), lines, "{what} {lost:?}");
+            }
+            let two =
+                ["move by page", "key by page", "made by page", "made by api"].contains(&what);
+            if two && lost == Lost::AnswerThenAll {
+                // The change, and the identity or the group that goes with it.
                 let said = second_thoughts(&log);
                 assert_eq!(said.len(), 2, "{said:?}");
                 for line in &said {
@@ -547,9 +585,13 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
             }
             // Written each time, as the log says.
             let there: i64 = match what {
-                "made by api" | "made by page" => {
+                "made by api" | "made by page" | "made quiet by page" => {
                     let made = assets::table.filter(assets::name.eq(&fresh)).count();
                     made.get_result(&mut conn).await.unwrap()
+                }
+                "described by api" | "described by page" => {
+                    let told = assets::table.filter(assets::description.eq(&fresh)).count();
+                    told.get_result(&mut conn).await.unwrap()
                 }
                 "key by page" => {
                     let config = config_of(app, &asset).await;
@@ -606,8 +648,10 @@ async fn attack_an_identity_key_that_was_not_written_is_said_not_made() {
     relay.assert_lost("key");
     assert!(said.contains("Failed to update asset"), "{said}");
     let back = second_thoughts(&log);
-    assert_eq!(back.len(), 1, "{back:?}");
-    assert_eq!(back[0]["reason"], "database_error", "{back:?}");
+    // The edit, then the key it was to bring.
+    assert_eq!(back.len(), 2, "{back:?}");
+    assert_eq!(back[0]["reason"], "not_written", "{back:?}");
+    assert_eq!(back[1]["reason"], "database_error", "{back:?}");
     assert_eq!(config_of(app, &asset).await, config);
     test_db::cleanup(&mut conn).await;
 }
@@ -639,7 +683,13 @@ async fn attack_a_server_move_nobody_can_tell_is_not_said_failed() {
         let (_, visit) =
             create_test_session_with_uuid(&mut conn, owner.user.id, asset.id, "mcp", "active")
                 .await;
-        let opened = vauban_web::services::mcp_session::visit_metadata(&asset, None, None);
+        let opened = vauban_web::services::mcp_session::visit_metadata(
+            &asset,
+            None,
+            None,
+            Default::default(),
+            None,
+        );
         diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(visit)))
             .set(proxy_sessions::metadata.eq(opened))
             .execute(&mut conn)
@@ -654,6 +704,8 @@ async fn attack_a_server_move_nobody_can_tell_is_not_said_failed() {
             "UPDATE \"assets\""
         };
         let relay = Relay::before(&mut state, needle, Lost::AnswerThenAll).await;
+        // One connection for everything: none is kept while others are asked.
+        state.db_pool.resize(1);
         let port = async || -> i32 {
             assets::table
                 .filter(assets::id.eq(asset.id))
@@ -686,7 +738,10 @@ async fn attack_a_server_move_nobody_can_tell_is_not_said_failed() {
             assert_eq!(answer.status_code().as_u16(), 503);
             answer.text()
         };
-        let (said, ()) = tokio::join!(act, other);
+        let both = async { tokio::join!(act, other).0 };
+        let said = tokio::time::timeout(std::time::Duration::from_secs(60), both)
+            .await
+            .unwrap_or_else(|_| panic!("{by}: a connection is kept"));
         relay.assert_lost(by);
         assert!(said.contains(ASSET_CHANGE_UNKNOWN), "{by}: {said}");
         let cut: (String, Option<String>, Option<i32>) = proxy_sessions::table
@@ -1174,6 +1229,20 @@ async fn attack_no_mcp_right_changes_without_an_audit_client() {
         .await
         .unwrap();
     assert_eq!(status, STATUS_OPEN);
+    // Nor is a report of the proxy acknowledged: it sends it again.
+    let (_, visit) =
+        create_test_session_with_uuid(&mut conn, f.admin.user.id, asset.id, "mcp", "active").await;
+    for session in [visit.to_string(), uuid::Uuid::new_v4().to_string()] {
+        vauban_web::services::mcp_tool_drift::handle_unverifiable(
+            &state,
+            &session,
+            &asset.uuid.to_string(),
+            "d",
+        )
+        .await
+        .unwrap_err();
+    }
+    assert_eq!(config_of(app, &asset).await, asset.connection_config);
     // Read by the program at its start.
     let main = include_str!("../../src/main.rs");
     assert!(main.contains("audit::mcp_needs_the_audit(true);"));
@@ -1206,5 +1275,638 @@ async fn attack_a_contestation_step_of_unknown_outcome_is_not_denied() {
     assert!(said.contains(STEP_UNKNOWN), "{said}");
     assert!(!said.contains("Nothing was changed"), "{said}");
     assert_told(&log, Lost::AnswerThenAll, "claim");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The database fails before the change reaches it: a key is told that the
+/// service is unavailable, not that its request is wrong. Nothing is there,
+/// and the log takes its line back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn an_api_change_that_never_reached_the_database_is_unavailable() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let f = fixture(app, "la_never").await;
+    // Not the prelude's traits: `or` here is the one of SQL.
+    use diesel::BoolExpressionMethods;
+    for (what, needle) in [
+        ("move", "UPDATE \"assets\""),
+        ("make", "INSERT INTO \"assets\""),
+    ] {
+        let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+        let mut state = app.app_state.clone();
+        state.vault_client = Some(fake_vault());
+        let log = fake_audit(&mut state, true);
+        let relay = Relay::before(&mut state, needle, Lost::Statement).await;
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let fresh = unique_name("la-never");
+        let request = if what == "move" {
+            server
+                .put(&format!("/api/v1/assets/manage/{}", asset.uuid))
+                .json(&json!({ "port": asset.port + 1 }))
+        } else {
+            server.post("/api/v1/assets/manage").json(
+                &json!({"name": fresh, "hostname": format!("{fresh}.example.test"),
+                    "port": 19003, "asset_type": "mcp", "group_ids": [f.ag_id]}),
+            )
+        };
+        let answer = request
+            .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+            .await;
+        relay.assert_lost(what);
+        assert_eq!(answer.status_code().as_u16(), 503, "{what}");
+        let back = second_thoughts(&log);
+        // The server, and the group it was to join.
+        assert_eq!(back.len(), 1 + usize::from(what == "make"), "{back:?}");
+        for line in &back {
+            assert!(
+                line["applied"] == json!(false) && line["reason"] == "not_written",
+                "{what}: {line}"
+            );
+        }
+        let there: i64 = assets::table
+            .filter(
+                assets::name
+                    .eq(&fresh)
+                    .or(assets::port.eq(asset.port + 1).and(assets::id.eq(asset.id))),
+            )
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(there, 0, "{what}");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the audit log confirms nothing. No MCP server is made, and none
+/// gets another secret, by the page or by the API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_no_mcp_server_is_made_or_edited_without_the_audit() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let f = fixture(app, "la_quiet").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+    let id = asset.uuid.to_string();
+    let port = asset.port.to_string();
+    let mut state = app.app_state.clone();
+    state.vault_client = Some(fake_vault());
+    let _log = fake_audit(&mut state, false);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let before = config_of(app, &asset).await;
+    let fresh = unique_name("la-quiet");
+    let host = format!("{fresh}.example.test");
+    let same = [
+        ("name", asset.name.as_str()),
+        ("hostname", asset.hostname.as_str()),
+        ("port", port.as_str()),
+        ("status", "online"),
+        ("description", fresh.as_str()),
+        ("mcp_upstream_secret", "s3cret-other"),
+    ];
+    let new = [
+        ("name", fresh.as_str()),
+        ("hostname", host.as_str()),
+        ("port", "19003"),
+        ("asset_type", "mcp"),
+        ("status", "online"),
+    ];
+    for (path, form) in [
+        (format!("/assets/manage/{id}/edit"), &same[..]),
+        ("/assets/manage/new".to_string(), &new[..]),
+    ] {
+        let said = flash_of(&post(app, &server, &f.admin, &path, form).await);
+        assert!(said.contains("Nothing was saved"), "{path}: {said}");
+    }
+    for request in [
+        server
+            .put(&format!("/api/v1/assets/manage/{id}"))
+            .json(&json!({ "description": fresh })),
+        server
+            .post("/api/v1/assets/manage")
+            .json(&json!({"name": fresh, "hostname": host, "port": 19003, "asset_type": "mcp"})),
+    ] {
+        let answer = request
+            .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+            .await;
+        assert_eq!(answer.status_code().as_u16(), 503, "{}", answer.text());
+    }
+    use diesel::BoolExpressionMethods;
+    let there: i64 = assets::table
+        .filter(assets::name.eq(&fresh).or(assets::description.eq(&fresh)))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(there, 0);
+    assert_eq!(config_of(app, &asset).await, before);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A database that fails is not a missing right nor a missing account: an
+/// agent that opens a visit reads a server error, and a person who takes a
+/// contestation reads "try again".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_user_that_cannot_be_read_is_not_said_missing() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let f = fixture(app, "la_who").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+    let (row, _) = contested(app, &mut conn, f.admin.user.id).await;
+    let needle = "SELECT \"users\".\"id\" FROM \"users\" WHERE (\"users\".\"uuid\" = $1)";
+
+    let mut state = app.app_state.clone();
+    state.config.mcp.enabled = true;
+    let relay = Relay::before(&mut state, needle, Lost::Statement).await;
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let answer = server
+        .post("/api/v1/mcp/sessions")
+        .json(&json!({ "asset_id": asset.uuid, "justification": "read the tickets" }))
+        .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+        .await;
+    relay.assert_lost("open");
+    assert_eq!(answer.status_code().as_u16(), 500, "{}", answer.text());
+
+    let mut state = app.app_state.clone();
+    let relay = Relay::before(&mut state, needle, Lost::Statement).await;
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let path = format!("/sessions/mcp/contestations/{}/claim", row.uuid);
+    let said = flash_of(&post(app, &server, &f.admin, &path, &[]).await);
+    relay.assert_lost("claim");
+    assert!(said.contains("The database did not answer"), "{said}");
+
+    let visit = row.session_uuid;
+    let contest = format!("/sessions/{visit}/contest");
+    let one = |step: &str| format!("/sessions/mcp/contestations/{}/{step}", row.uuid);
+    let note = [
+        ("resolution_note", "read again"),
+        ("open_reason", "I need this access"),
+    ];
+    let session = "FROM \"proxy_sessions\" WHERE (\"proxy_sessions\".\"uuid\" = $1)";
+    for (path, needle) in [
+        (contest.clone(), needle),
+        (contest, session),
+        (one("uphold"), needle),
+        (one("overturn"), needle),
+        (String::new(), needle),
+    ] {
+        let mut state = app.app_state.clone();
+        let relay = Relay::before(&mut state, needle, Lost::Statement).await;
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let answer = if path.is_empty() {
+            server
+                .get(&format!("/sessions/mcp/contestations/{}", row.uuid))
+                .add_header(COOKIE, format!("access_token={}", f.admin.token))
+                .await
+        } else {
+            post(app, &server, &f.admin, &path, &note).await
+        };
+        relay.assert_lost(&path);
+        let said = flash_of(&answer);
+        assert!(
+            said.contains("The database did not answer"),
+            "{path}: {said}"
+        );
+    }
+
+    // The API: a failure of ours, not an unknown user.
+    let mut state = app.app_state.clone();
+    state.config.mcp.enabled = true;
+    let needle = "SELECT \"users\".\"id\" FROM \"users\" WHERE (\"users\".\"uuid\" = $1)";
+    let relay = Relay::before(&mut state, needle, Lost::Statement).await;
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let body = json!({"asset_id": asset.uuid, "justification": "read the reports"});
+    let r = crate::web::mcp_gaps_e2e_test::hop1(&server, app, &f.admin, body).await;
+    relay.assert_lost(&r.text());
+    assert_eq!(r.status_code().as_u16(), 500, "{}", r.text());
+
+    // The Connect page, for the server and for the user.
+    for needle in [
+        "FROM \"assets\" WHERE ((\"assets\".\"uuid\" = $1)",
+        "SELECT \"users\".\"id\", \"users\".\"is_active\"",
+    ] {
+        let mut state = app.app_state.clone();
+        state.config.mcp.enabled = true;
+        let relay = Relay::before(&mut state, needle, Lost::Statement).await;
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let csrf = app.generate_csrf_token();
+        let answer = connect(&server, &f.admin, asset.uuid, &csrf, &csrf, "read it all").await;
+        relay.assert_lost(needle);
+        let said = crate::web::mcp_gaps_e2e_test::toast(&answer);
+        assert!(said.contains("Database unavailable"), "{needle}: {said}");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The audit refuses the second group of a server made over the API: what was
+/// announced is corrected, and no connection waits for the audit meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_refused_join_corrects_its_lines_without_a_connection() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let (f, g) = (fixture(app, "la_j1").await, fixture(app, "la_j2").await);
+    let mut state = app.app_state.clone();
+    state.config.assets.allow_multiple_groups_per_asset = true;
+    state.vault_client = Some(fake_vault());
+    state.db_pool = vauban_web::db::create_pool(&state.config).await.unwrap();
+    let pool = state.db_pool.clone();
+    let held: Arc<std::sync::Mutex<Vec<usize>>> = Arc::default();
+    let seen = Arc::clone(&held);
+    let joins = std::sync::atomic::AtomicUsize::new(0);
+    let log = crate::common::fake_audit_deciding(&mut state, move |kind, line| {
+        if line.contains("\"applied\":false") {
+            let now = pool.status();
+            seen.lock().unwrap().push(now.size - now.available);
+            return true;
+        }
+        *kind != AuditEventType::AssetGroupMemberAdded || joins.fetch_add(1, Ordering::SeqCst) == 0
+    });
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let fresh = unique_name("la-join");
+    let answer = server
+        .post("/api/v1/assets/manage")
+        .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+        .json(
+            &json!({"name": fresh, "hostname": format!("{fresh}.example.test"),
+                "port": 19003, "asset_type": "mcp", "group_ids": [f.ag_id, g.ag_id]}),
+        )
+        .await;
+    assert_eq!(answer.status_code().as_u16(), 503, "{}", answer.text());
+    let back = second_thoughts(&log);
+    // The first join and the server; the refused one is in no log.
+    assert_eq!(back.len(), 2, "{back:?}");
+    assert_eq!(*held.lock().unwrap(), [0, 0], "connections kept");
+    let made = assets::table.filter(assets::name.eq(&fresh)).count();
+    assert_eq!(made.get_result::<i64>(&mut conn).await.unwrap(), 0);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The name of an MCP server that does not fit as it is stored (`&` counts
+/// for five) is the caller's mistake: 400 before the audit log hears of it,
+/// not an outage a script tries again for ever.
+#[tokio::test]
+#[serial]
+async fn limit_a_server_name_too_long_once_stored_is_refused_first() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let f = fixture(app, "la_name").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+    let mut state = app.app_state.clone();
+    state.vault_client = Some(fake_vault());
+    let log = crate::common::fake_audit_deciding(&mut state, |_, _| true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    for (name, status) in [
+        (format!("{id}{}&", "x".repeat(67)), 400),
+        (format!("{id}{}&", "x".repeat(63)), 200),
+    ] {
+        for edit in [true, false] {
+            let name = if edit {
+                name.clone()
+            } else {
+                name.replacen('x', "y", 1)
+            };
+            let request = if edit {
+                server
+                    .put(&format!("/api/v1/assets/manage/{}", asset.uuid))
+                    .json(&json!({ "name": name }))
+            } else {
+                server
+                    .post("/api/v1/assets/manage")
+                    .json(&json!({"name": name,
+                    "hostname": format!("{id}.example.test"), "port": 19004,
+                    "asset_type": "mcp", "group_ids": [f.ag_id]}))
+            };
+            let r = request
+                .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+                .await;
+            assert_eq!(r.status_code().as_u16(), status, "{edit}: {}", r.text());
+        }
+        assert_eq!(all_lines(&log).is_empty(), status == 400);
+    }
+
+    // The pages say the same, first.
+    let before = all_lines(&log).len();
+    let long = format!("{id}{}&", "z".repeat(67));
+    let edit = format!("/assets/manage/{}/edit", asset.uuid);
+    for path in ["/assets/manage/new", edit.as_str()] {
+        let form = [
+            ("name", long.as_str()),
+            ("hostname", asset.hostname.as_str()),
+            ("port", "19004"),
+            ("asset_type", "mcp"),
+            ("status", "online"),
+        ];
+        let said = flash_of(&post(app, &server, &f.admin, path, &form).await);
+        assert!(said.contains("The name is too long"), "{path}: {said}");
+    }
+    assert_eq!(all_lines(&log).len(), before, "nothing announced");
+
+    // A write the database gives up is not the caller's mistake.
+    let mut hold = crate::common::RowHold::take(app, "assets", asset.id).await;
+    let request = server
+        .put(&format!("/api/v1/assets/manage/{}", asset.uuid))
+        .json(&json!({"description": "given up"}))
+        .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key));
+    let give_up = async {
+        hold.cancel_waiter("UPDATE").await;
+        hold.commit().await;
+    };
+    let (r, ()) = tokio::join!(async { request.await }, give_up);
+    assert_eq!(r.status_code().as_u16(), 500, "{}", r.text());
+    test_db::cleanup(&mut conn).await;
+}
+
+/// An edit whose answer is lost, over a row somebody else changed since:
+/// nobody can tell, and the audit log says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_an_edit_lost_under_another_is_unknown() {
+    use vauban_web::services::mcp_lost_answer::Fate;
+    use vauban_web::services::mcp_rule_audit::RuleChange;
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "la_other").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let now = chrono::Utc::now() + chrono::Duration::hours(1);
+    let before = now - chrono::Duration::hours(2);
+    let change =
+        RuleChange::server_edited(asset.uuid, (before, now), &f.admin.user.uuid.to_string());
+    change.announce(&state).await.unwrap();
+    let lost = diesel::result::Error::BrokenTransactionManager;
+    let fate = change
+        .fate(&state, &vauban_web::error::AppError::Database(lost))
+        .await;
+    assert!(matches!(fate, Fate::Unknown));
+    assert_told(&log, Lost::AnswerThenAll, "edit");
+}
+
+/// A server is taken out of its group and the database refuses for good: the
+/// line is corrected, and the page says it was not done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_refused_removal_from_a_group_is_corrected() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let f = fixture(app, "la_out").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let mut hold = crate::common::RowHold::take(app, "assets", asset.id).await;
+    hold.lock_rows(
+        "SELECT * FROM asset_asset_groups WHERE asset_id = ",
+        asset.id,
+    )
+    .await;
+    let id = asset.uuid.to_string();
+    let form = [("asset_uuid", id.as_str())];
+    let path = format!("/assets/manage/groups/{}/remove-asset", f.ag_uuid);
+    let refuse = async {
+        hold.cancel_waiter("DELETE").await;
+        hold.commit().await;
+    };
+    let (answer, ()) = tokio::join!(post(app, &server, &f.admin, &path, &form), refuse);
+    let said = flash_of(&answer);
+    assert!(said.contains("Failed to remove asset from group"), "{said}");
+    let back = second_thoughts(&log);
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert_eq!(back[0]["applied"], false);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// An asset of another protocol is told once it is made, by the page as by
+/// the API: nothing announced, nothing to correct, and none when refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn an_asset_that_is_no_mcp_server_is_told_once_made() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let f = fixture(app, "la_ssh").await;
+    let mut state = app.app_state.clone();
+    state.vault_client = Some(fake_vault());
+    let log = fake_audit(&mut state, true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let key = app.api_key_header(&f.admin.api_key);
+    let name = unique_name("la-ssh");
+    let host = format!("{name}.example.test");
+    let body = json!({"name": name, "hostname": host, "port": 22, "asset_type": "ssh"});
+    let make = || {
+        server
+            .post("/api/v1/assets/manage")
+            .json(&body)
+            .add_header(AUTHORIZATION, key.clone())
+    };
+    let made = make().await;
+    assert_eq!(made.status_code().as_u16(), 200, "{}", made.text());
+    let id = made.json::<Value>()["uuid"].as_str().unwrap().to_string();
+    assert_eq!(make().await.status_code().as_u16(), 409, "the same name");
+    let edited = server
+        .put(&format!("/api/v1/assets/manage/{id}"))
+        .json(&json!({"description": "edited"}))
+        .add_header(AUTHORIZATION, key.clone())
+        .await;
+    assert_eq!(edited.status_code().as_u16(), 200, "{}", edited.text());
+    let other = unique_name("la-page");
+    let there = format!("{other}.example.test");
+    let form = [
+        ("name", other.as_str()),
+        ("hostname", there.as_str()),
+        ("port", "22"),
+        ("asset_type", "ssh"),
+        ("status", "online"),
+        ("ssh_username", "ops"),
+        ("ssh_auth_type", "password"),
+        ("ssh_password", "hunter-2-long"),
+    ];
+    let page = post(app, &server, &f.admin, "/assets/manage/new", &form).await;
+    assert!(
+        flash_of(&page).contains("created successfully"),
+        "{}",
+        flash_of(&page)
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while lines_of(&log, AuditEventType::AssetCreated).len() < 2
+        || lines_of(&log, AuditEventType::AssetUpdated).is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            all_lines(&log)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(lines_of(&log, AuditEventType::AssetCreated).len(), 2);
+    assert_eq!(lines_of(&log, AuditEventType::AssetUpdated).len(), 1);
+    assert!(second_thoughts(&log).is_empty(), "{:?}", all_lines(&log));
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Without a vault, a new secret is refused by the edit page and nothing is
+/// written; a key to forward identities is not made at an open either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_no_secret_is_kept_without_a_vault() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let f = fixture(app, "la_novault").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+    let mut state = app.app_state.clone();
+    state.vault_client = None;
+    let _log = fake_audit(&mut state, true);
+    let none = vauban_web::services::rule_revoke::revoke_sessions_for_rule_change;
+    assert_eq!(none(&state, "a rule of no group", &[], None).await, 0);
+    let server = TestServer::new(build_test_router(state.clone())).unwrap();
+    let port = asset.port.to_string();
+    let form = [
+        ("name", asset.name.as_str()),
+        ("hostname", asset.hostname.as_str()),
+        ("port", port.as_str()),
+        ("status", "online"),
+        ("mcp_upstream_secret", "sk-not-sealed"),
+    ];
+    let path = format!("/assets/manage/{}/edit", asset.uuid);
+    let answer = post(app, &server, &f.admin, &path, &form).await;
+    let said = flash_of(&answer);
+    assert!(!said.is_empty() && !said.contains("updated"), "{said}");
+    let config: Value = assets::table
+        .filter(assets::id.eq(asset.id))
+        .select(assets::connection_config)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(config, asset.connection_config);
+
+    // A vault that answers no more: refused too.
+    let (side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+    let (read, write) = (side.read_fd(), side.write_fd());
+    std::mem::forget(side);
+    drop(peer);
+    let mut away = state.clone();
+    away.vault_client = Some(vauban_web::ipc::VaultCryptoClient::new(read, write).unwrap());
+    let server = TestServer::new(build_test_router(away)).unwrap();
+    let said = flash_of(&post(app, &server, &f.admin, &path, &form).await);
+    assert!(!said.is_empty() && !said.contains("updated"), "{said}");
+    let config: Value = assets::table
+        .filter(assets::id.eq(asset.id))
+        .select(assets::connection_config)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(config, asset.connection_config);
+
+    let forwards = json!({"mcp_forward_identity": true});
+    let kept = vauban_web::services::mcp_identity_key::seal_missing_identity_key(
+        &state,
+        asset.id,
+        &asset.uuid,
+        &forwards,
+    )
+    .await
+    .unwrap();
+    assert_eq!(kept, forwards, "no key is kept unsealed");
+}
+
+/// An access grant is revoked, then shortened, while the database loses the
+/// statement about its open MCP visit: the page says so, and the visit
+/// follows as soon as the database answers. One opened since stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_grant_revoked_during_an_outage_still_ends_its_visits() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for (step, needle, says) in [
+        (
+            "revoke",
+            "\"session_type\" = $3",
+            "open MCP visits end as soon as it does",
+        ),
+        (
+            "duration",
+            "UPDATE proxy_sessions v",
+            "open MCP visits follow as soon as it does",
+        ),
+    ] {
+        test_db::cleanup(&mut conn).await;
+        let f = fixture(app, "la_grant").await;
+        let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+        let owner = crate::fixtures::create_simple_user(&mut conn, &unique_name("la_owner")).await;
+        crate::fixtures::setup_approval_rule(&mut conn, owner, asset.id).await;
+        let grant =
+            crate::fixtures::create_approved_session(&mut conn, owner, asset.id, Some(7200)).await;
+        let mut visits = Vec::new();
+        for (kind, later) in [("mcp", 0), ("mcp", 60), ("ssh", 0)] {
+            let (id, visit) = crate::fixtures::create_test_session_with_uuid(
+                &mut conn, owner, asset.id, kind, "active",
+            )
+            .await;
+            diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+                .set((
+                    proxy_sessions::created_at
+                        .eq(chrono::Utc::now() + chrono::Duration::seconds(later)),
+                    proxy_sessions::expires_at.eq(None::<chrono::DateTime<chrono::Utc>>),
+                ))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            visits.push(visit);
+        }
+        let mut state = app.app_state.clone();
+        let relay = Relay::before(&mut state, needle, Lost::Statement).await;
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let form = [
+            ("reason", "contract ended"),
+            ("duration_value", "30"),
+            ("duration_unit", "minutes"),
+        ];
+        let path = format!("/sessions/approvals/{grant}/{step}");
+        let said = flash_of(&post(app, &server, &f.admin, &path, &form).await);
+        relay.assert_lost(&format!("{step}: {said}"));
+        assert!(said.contains(says), "{step}: {said}");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let rows = loop {
+            let mut rows = Vec::new();
+            for visit in &visits {
+                let row: (String, Option<chrono::DateTime<chrono::Utc>>) = proxy_sessions::table
+                    .filter(proxy_sessions::uuid.eq(visit))
+                    .select((proxy_sessions::status, proxy_sessions::expires_at))
+                    .first(&mut conn)
+                    .await
+                    .unwrap();
+                rows.push(row);
+            }
+            let done = if step == "revoke" {
+                rows[0].0 == "terminated"
+            } else {
+                rows[0].1.is_some()
+            };
+            if done {
+                break rows;
+            }
+            assert!(std::time::Instant::now() < deadline, "{step}: {rows:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        if step == "revoke" {
+            assert_eq!(rows[1].0, "active", "opened since the revocation");
+            assert_eq!(rows[2].0, "terminated", "SSH, at once");
+        } else {
+            assert!(
+                rows.iter().all(|r| r.0 == "active" && r.1 == rows[0].1),
+                "{rows:?}"
+            );
+        }
+    }
     test_db::cleanup(&mut conn).await;
 }

@@ -363,6 +363,14 @@ pub struct UpstreamInstructionsEntry {
     pub approved_text: Option<String>,
 }
 
+impl UpstreamInstructionsEntry {
+    /// Waits for an approval, and its text is there to be read.
+    #[must_use]
+    pub fn approvable(&self) -> bool {
+        self.status == ToolCatalogStatus::Pending && self.text != INSTRUCTIONS_UNREAD
+    }
+}
+
 pub const INSTRUCTIONS_CONFIG_KEY: &str = "mcp_upstream_instructions";
 
 /// Discover result: catalogue entries plus the upstream instructions.
@@ -887,9 +895,32 @@ fn next_instructions(
     // Of what the server sent, so that the same text is not a change; the
     // text is kept as the database can hold it.
     let fingerprint = instructions_fingerprint(text);
-    let text = &*mcp_storable::text(text);
+    next_instructions_of(prev, fingerprint, &mcp_storable::text(text), now)
+}
+
+/// Stands for new instructions the proxy could not send with its report
+/// (over 64 KiB). Nobody approves a text that is not shown: a discovery puts
+/// the server's own in its place.
+pub const INSTRUCTIONS_UNREAD: &str = "(The server's new instructions are too long for a change notice. Discover the tools again to read them.)";
+
+/// The instructions that wait for an approval, and can be approved.
+fn approvable_instructions(config: &Value) -> Option<UpstreamInstructionsEntry> {
+    instructions_from_config(config).filter(UpstreamInstructionsEntry::approvable)
+}
+
+fn next_instructions_of(
+    prev: Option<UpstreamInstructionsEntry>,
+    fingerprint: String,
+    text: &str,
+    now: &str,
+) -> Option<UpstreamInstructionsEntry> {
     match prev {
-        Some(p) if p.fingerprint == fingerprint => None,
+        Some(p)
+            if p.fingerprint == fingerprint
+                && (p.text != INSTRUCTIONS_UNREAD || text == INSTRUCTIONS_UNREAD) =>
+        {
+            None
+        }
         Some(p) if p.status == ToolCatalogStatus::Approved => Some(UpstreamInstructionsEntry {
             text: text.to_string(),
             fingerprint,
@@ -941,18 +972,44 @@ pub fn apply_discovered_instructions_at(
 /// when `text` differs from another approval than the current one
 /// (`approved_fp`: what the visit held, empty when nothing was approved).
 pub fn apply_live_instructions_drift(
-    mut config: Value,
+    config: Value,
     text: &str,
     approved_fp: &str,
     live_fp: &str,
     now: &str,
 ) -> Option<Value> {
-    if instructions_fingerprint(text) != live_fp
-        || approved_instructions_fingerprint(&config).is_some_and(|now| now != approved_fp)
-    {
+    if instructions_fingerprint(text) != live_fp {
         return None;
     }
-    let next = next_instructions(instructions_from_config(&config), text, now)?;
+    instructions_drift(config, live_fp, &mcp_storable::text(text), approved_fp, now)
+}
+
+/// [`apply_live_instructions_drift`] of a text too long to be reported.
+pub fn apply_unread_instructions_drift(
+    config: Value,
+    approved_fp: &str,
+    live_fp: &str,
+    now: &str,
+) -> Option<Value> {
+    instructions_drift(config, live_fp, INSTRUCTIONS_UNREAD, approved_fp, now)
+}
+
+fn instructions_drift(
+    mut config: Value,
+    live_fp: &str,
+    text: &str,
+    approved_fp: &str,
+    now: &str,
+) -> Option<Value> {
+    if approved_instructions_fingerprint(&config).is_some_and(|now| now != approved_fp) {
+        return None;
+    }
+    let next = next_instructions_of(
+        instructions_from_config(&config),
+        live_fp.to_string(),
+        text,
+        now,
+    )?;
     store_instructions(&mut config, Some(next));
     Some(config)
 }
@@ -1236,7 +1293,8 @@ fn approve_tool(t: &mut DiscoveredTool) {
 }
 
 fn approve_instructions(config: &mut Value) {
-    if let Some(mut e) = instructions_from_config(config) {
+    if let Some(mut e) = instructions_from_config(config).filter(|e| e.text != INSTRUCTIONS_UNREAD)
+    {
         e.status = ToolCatalogStatus::Approved;
         e.pending_reason = None;
         e.drift_detected_at = None;
@@ -1333,9 +1391,7 @@ pub fn approvable_count(config: &Value) -> usize {
         .iter()
         .filter(|t| approvable(t))
         .count();
-    let instructions =
-        instructions_from_config(config).is_some_and(|e| e.status == ToolCatalogStatus::Pending);
-    tools + usize::from(instructions)
+    tools + usize::from(approvable_instructions(config).is_some())
 }
 
 /// Most names an "Approve all" audit event lists; its count is always
@@ -1351,7 +1407,7 @@ pub fn approvable_names(config: &Value) -> Vec<String> {
         .filter(approvable)
         .map(|t| t.name)
         .collect();
-    if instructions_from_config(config).is_some_and(|e| e.status == ToolCatalogStatus::Pending) {
+    if approvable_instructions(config).is_some() {
         names.push(INSTRUCTIONS_KEY.to_string());
     }
     names
@@ -1408,9 +1464,7 @@ pub fn approve_all_digest(config: &Value) -> String {
         hasher.update(&[0]);
     }
     hasher.update(b"instructions\0");
-    if let Some(e) =
-        instructions_from_config(config).filter(|e| e.status == ToolCatalogStatus::Pending)
-    {
+    if let Some(e) = approvable_instructions(config) {
         hasher.update(e.fingerprint.as_bytes());
     }
     hasher.finalize().to_hex().to_string()
@@ -1426,9 +1480,7 @@ pub fn approve_all_digest(config: &Value) -> String {
 /// nobody reviewed.
 pub fn approval_is_current(config: &Value, tool_name: Option<&str>, shown: &str) -> bool {
     let current = match tool_name {
-        Some(INSTRUCTIONS_KEY) => instructions_from_config(config)
-            .filter(|e| e.status == ToolCatalogStatus::Pending)
-            .map(|e| e.fingerprint),
+        Some(INSTRUCTIONS_KEY) => approvable_instructions(config).map(|e| e.fingerprint),
         Some(name) => catalog_from_config(config)
             .into_iter()
             .find(|t| t.name == name)

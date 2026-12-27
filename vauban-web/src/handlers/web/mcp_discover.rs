@@ -824,6 +824,7 @@ mod tests {
             (p::DISCOVER_TOO_SLOW, p::DISCOVER_TOO_SLOW),
             (p::DISCOVER_UNKNOWN_VERSION, p::DISCOVER_UNKNOWN_VERSION),
             (p::DISCOVER_LIST_TOO_LARGE, p::DISCOVER_LIST_TOO_LARGE),
+            (p::DISCOVER_TEXT_TOO_LARGE, p::DISCOVER_TEXT_TOO_LARGE),
             (p::OPEN_CERTIFICATE_CHANGED, p::SERVER_CERTIFICATE_CHANGED),
         ] {
             let got = discovery_failed_sentence(&AppError::Validation(cause.into()));

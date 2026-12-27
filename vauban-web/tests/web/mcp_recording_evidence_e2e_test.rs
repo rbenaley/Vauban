@@ -161,7 +161,9 @@ async fn gwt_a_sealed_recording_when_an_admin_reads_it_then_it_is_verified_and_w
     assert!(page.contains("Verified: the files"));
     // Each look reads the files whole: the page stops asking.
     assert!(!page.contains("every 5s"));
-    assert_eq!(reader.journal().await.text(), JOURNAL);
+    let journal = reader.journal().await;
+    assert_eq!(journal.text(), JOURNAL);
+    assert_eq!(journal.header("cache-control"), "no-store");
     let replay = reader.replay().await;
     assert_eq!(replay.text(), REPLAY);
     assert_eq!(replay.header("cache-control"), "no-store");

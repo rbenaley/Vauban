@@ -46,7 +46,7 @@ use crate::models::asset::{
 };
 use crate::schema::asset_asset_groups::dsl as aag;
 use crate::schema::assets::dsl::*;
-use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate};
+use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate, answer_lost_in};
 use crate::services::mcp_rule_audit::RuleChange;
 use crate::services::{asset_credentials, connection_test, provision_scope};
 
@@ -265,6 +265,9 @@ pub async fn create_asset(
     };
     let sanitized_name = strip(&request.name);
     let sanitized_description = request.description.map(|d| strip(&d));
+    if request.asset_type == AssetType::Mcp && !name_fits(&sanitized_name) {
+        return Err(AppError::Validation(NAME_TOO_LONG.to_string()));
+    }
 
     let mut group_ids: Vec<i32> = request.group_ids.clone();
     if let Some(single) = request.group_id
@@ -290,6 +293,7 @@ pub async fn create_asset(
 
     // Outside any transaction: the vault answers over a pipe.
     let new_uuid = Uuid::new_v4();
+    let made_name = sanitized_name.clone();
     asset_credentials::seal(
         state.vault_client.as_deref(),
         &mut new_connection_config,
@@ -338,8 +342,12 @@ pub async fn create_asset(
     // An MCP server joins its groups like on the group page: their rules
     // are cleaned, then each join is in the audit log before it is made,
     // with no connection held meanwhile.
+    // So is the server itself.
     let mut joins = Vec::new();
-    if new_asset.asset_type == crate::models::asset::AssetType::Mcp && !group_ids.is_empty() {
+    let server = (new_asset.asset_type == AssetType::Mcp).then(|| {
+        RuleChange::server_created(new_uuid, &made_name, &user.uuid).over_the_api(caller.key_uuid)
+    });
+    if let Some(server) = &server {
         use crate::schema::asset_groups;
         let groups: Vec<(i32, Uuid)> = asset_groups::table
             .filter(asset_groups::id.eq_any(&group_ids))
@@ -348,6 +356,13 @@ pub async fn create_asset(
             .await
             .map_err(AppError::Database)?;
         drop(conn);
+        server
+            .announce(&state)
+            .await
+            .map_err(|sentence| AppError::Unavailable {
+                sentence,
+                cause: "audit did not confirm an MCP server".into(),
+            })?;
         let announced = announce_joins(
             &state,
             &mut joins,
@@ -356,14 +371,19 @@ pub async fn create_asset(
             (&user.uuid, caller),
         )
         .await;
-        let again = state.db_pool.get().await;
-        conn = match (announced, again) {
-            (Ok(()), Ok(conn)) => conn,
-            (announced, _) => {
-                not_joined(&state, &joins).await;
-                return Err(announced.err().unwrap_or_else(|| {
+        let ready =
+            match announced {
+                Ok(()) => state.db_pool.get().await.map_err(|_| {
                     AppError::Internal(anyhow::anyhow!("DB connection not given back"))
-                }));
+                }),
+                Err(e) => Err(e),
+            };
+        conn = match ready {
+            Ok(conn) => conn,
+            Err(e) => {
+                not_joined(&state, &joins).await;
+                server.not_written(&state).await;
+                return Err(e);
             }
         };
     }
@@ -407,33 +427,75 @@ pub async fn create_asset(
         .await;
 
     let asset = match inserted {
-        Ok(asset) => asset,
-        Err(e) => {
-            drop(conn);
-            for change in &joins {
-                change.failed(&state, &e).await;
+        Ok(asset) => {
+            if server.is_none() {
+                let line = serde_json::json!({
+                    "asset": new_uuid,
+                    "name": made_name,
+                    "via": "api",
+                    "api_key_id": caller.key_uuid,
+                });
+                let event = crate::ipc::AuditEvent::new(
+                    shared::messages::AuditEventType::AssetCreated,
+                    line.to_string(),
+                );
+                crate::services::emit_audit(&state, event.user(user.uuid.clone()));
             }
-            return Err(e);
+            asset
+        }
+        Err(e) => {
+            let Some(server) = server else {
+                return Err(e);
+            };
+            drop(conn);
+            let unknown = || AppError::Unavailable {
+                sentence: ASSET_CHANGE_UNKNOWN,
+                cause: format!("MCP server perhaps created: {e}"),
+            };
+            match server.fate(&state, &e).await {
+                Fate::Made(()) => {
+                    conn = state.db_pool.get().await.map_err(|_| unknown())?;
+                    assets
+                        .filter(uuid.eq(new_uuid))
+                        .select(Asset::as_select())
+                        .first(&mut conn)
+                        .await
+                        .map_err(|_| unknown())?
+                }
+                // Its groups come with it, or not at all.
+                Fate::NotMade => {
+                    not_joined(&state, &joins).await;
+                    if answer_lost_in(&e) {
+                        return Err(AppError::Unavailable {
+                            sentence: "Database unavailable",
+                            cause: format!("MCP server not created: {e}"),
+                        });
+                    }
+                    return Err(e);
+                }
+                Fate::Unknown => {
+                    for change in &joins {
+                        change.failed(&state, &e).await;
+                    }
+                    return Err(unknown());
+                }
+            }
         }
     };
 
-    crate::services::emit_audit(
-        &state,
-        crate::ipc::AuditEvent::new(
-            shared::messages::AuditEventType::AssetCreated,
-            serde_json::json!({
-                "asset": asset.uuid,
-                "name": asset.name,
-                "via": "api",
-                "api_key_id": caller.key_uuid,
-            })
-            .to_string(),
-        )
-        .user(user.uuid.clone()),
-    );
-
     Ok(Json(detail_of(&mut conn, asset).await))
 }
+
+/// Whether an MCP server's name fits its column as it is stored, where an
+/// escaped character counts for more than one: told before anything is
+/// announced to the audit log.
+pub(crate) fn name_fits(stored: &str) -> bool {
+    stored.chars().count() <= 100
+}
+
+/// The refusal of a name that does not.
+pub(crate) const NAME_TOO_LONG: &str =
+    "The name is too long: 100 characters at most, where `&`, `<` and `>` count for four or five.";
 
 /// Announce that the MCP server `asset` joins each of `groups`; `joins`
 /// keeps the lines confirmed.
@@ -779,6 +841,15 @@ pub async fn update_asset(
             return AppError::Validation(asset_credentials::RESUBMIT_MESSAGE.to_string())
                 .into_response();
         }
+        // The new server would get identities the former one still accepts:
+        // both are signed for this asset, with one key.
+        if before != after
+            && existing.asset_type == AssetType::Mcp
+            && crate::services::mcp_session::mcp_forward_identity(&new_connection_config)
+        {
+            return AppError::Conflict(provision_scope::FORWARDS_IDENTITY_MESSAGE.to_string())
+                .into_response();
+        }
         if !before.same_address(&after) {
             asset_credentials::forget_pins(&mut new_connection_config);
         }
@@ -824,6 +895,19 @@ pub async fn update_asset(
             crate::services::mcp_session::MCP_SECRET_NEEDS_RETYPING
         );
     }
+    let strip = |s: &str| -> String {
+        ammonia::Builder::new()
+            .tags(std::collections::HashSet::new())
+            .clean(s)
+            .to_string()
+    };
+    let sanitized_name = request
+        .name
+        .map(|n| strip(&n))
+        .unwrap_or_else(|| existing.name.clone());
+    if existing.asset_type == AssetType::Mcp && !name_fits(&sanitized_name) {
+        handle_error!(StatusCode::BAD_REQUEST, NAME_TOO_LONG);
+    }
     // An outage while an MCP server moves is not the caller's mistake: a
     // script reads 503 and tries again.
     macro_rules! unavailable {
@@ -839,8 +923,9 @@ pub async fn update_asset(
             }
         };
     }
-    let moved = mcp_upstream_moved.then(|| {
-        RuleChange::server_moved(
+    let stamp = Utc::now();
+    let change = if mcp_upstream_moved {
+        Some(RuleChange::server_moved(
             &crate::services::mcp_session::mcp_upstream_change_details(
                 &existing,
                 &new_hostname,
@@ -848,17 +933,14 @@ pub async fn update_asset(
                 &new_connection_config,
             ),
             &user.uuid,
-        )
-        .over_the_api(caller.key_uuid)
-    });
-
-    let strip = |s: &str| -> String {
-        ammonia::Builder::new()
-            .tags(std::collections::HashSet::new())
-            .clean(s)
-            .to_string()
+        ))
+    } else {
+        (existing.asset_type == AssetType::Mcp).then(|| {
+            RuleChange::server_edited(asset_uuid, (existing.updated_at, stamp), &user.uuid)
+        })
     };
-    let sanitized_name = request.name.map(|n| strip(&n)).unwrap_or(existing.name);
+    let change = change.map(|change| change.over_the_api(caller.key_uuid));
+
     let sanitized_description = request
         .description
         .map(|d| strip(&d))
@@ -871,9 +953,10 @@ pub async fn update_asset(
     // live user row) collapses to the muted em-dash on render.
     let actor_id = crate::services::audit_authors::resolve_actor_id(&mut conn, &user.uuid).await;
 
-    // Where the agents' calls go is in the audit log first, with no
-    // connection held meanwhile.
-    if let Some(change) = &moved {
+    // Every edit of an MCP server is in the audit log first, with no
+    // connection held meanwhile: where the agents' calls go, and the secret
+    // Vauban signs in with.
+    if let Some(change) = &change {
         drop(conn);
         if let Err(said) = change.announce(&state).await {
             unavailable!(said);
@@ -911,7 +994,7 @@ pub async fn update_asset(
             &new_connection_config,
         )
         .expression()),
-        updated_at.eq(Utc::now()),
+        updated_at.eq(stamp),
         updated_by_col.eq(actor_id),
         crate::schema::assets::connection_username.eq(new_role),
         // Unchanged for an asset that is not a SQL asset: its route
@@ -936,35 +1019,47 @@ pub async fn update_asset(
             })
         })
         .await;
-    if let (Err(e), Some(change)) = (&written, &moved) {
+    if let (Err(e), Some(change)) = (&written, &change) {
         // The audit takes its time: no connection waits for it.
         drop(conn);
         let made = change.fate(&state, e).await;
-        let again = state.db_pool.get().await;
-        conn = match (&made, again) {
-            (Fate::Made(()) | Fate::NotMade, Ok(conn)) => conn,
-            (Fate::NotMade, Err(_)) => {
+        // Nor for the visits that are looked at again.
+        let again = match made {
+            Fate::Unknown => None,
+            Fate::Made(()) | Fate::NotMade => state.db_pool.get().await.ok(),
+        };
+        let ready = match (made, again) {
+            (Fate::NotMade, Some(own)) => Some(own),
+            (Fate::NotMade, None) => {
                 unavailable!("Database unavailable");
             }
-            // Moved, or perhaps: a visit whose server is another one ends.
-            (Fate::Made(()), Err(_)) | (Fate::Unknown, _) => {
+            (Fate::Made(()), Some(mut own)) => {
+                let row = assets
+                    .filter(uuid.eq(asset_uuid))
+                    .select(Asset::as_select())
+                    .first(&mut own)
+                    .await;
+                row.ok().map(|row| {
+                    written = Ok(row);
+                    own
+                })
+            }
+            _ => None,
+        };
+        conn = match ready {
+            Some(own) => own,
+            // Written, or perhaps: a visit whose server is another one ends.
+            None => {
                 crate::services::mcp_recheck::notify_policy_changed(&state, actor_id).await;
                 unavailable!(ASSET_CHANGE_UNKNOWN);
             }
         };
-        if matches!(made, Fate::Made(())) {
-            written = assets
-                .filter(uuid.eq(asset_uuid))
-                .select(Asset::as_select())
-                .first(&mut conn)
-                .await
-                .map_err(AppError::Database);
-        }
     }
     let asset: Asset = match written {
         Ok(a) => a,
         // No row: the asset was edited, pinned or deleted since it was
-        // read above. Nothing is written and nothing is audited.
+        // read above. Nothing is written; the line of an MCP server was
+        // corrected.
         Err(AppError::Database(diesel::result::Error::NotFound)) => {
             let message = crate::models::asset::ASSET_CHANGED_MESSAGE;
             if is_htmx {
@@ -995,6 +1090,14 @@ pub async fn update_asset(
         Err(e @ (AppError::Conflict(_) | AppError::NotFound(_))) => return e.into_response(),
         Err(e) => {
             tracing::error!("Database error updating asset: {}", e);
+            // Refused for good, the same request is refused again.
+            if change.is_some() && answer_lost_in(&e) {
+                unavailable!("Database unavailable");
+            }
+            // The database's own refusal is not the caller's mistake.
+            if change.is_some() && !is_htmx {
+                return e.into_response();
+            }
             handle_error!(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Database operation failed"
@@ -1019,20 +1122,17 @@ pub async fn update_asset(
         }
     }
 
-    if moved.is_none() {
-        crate::services::emit_audit(
-            &state,
-            crate::ipc::AuditEvent::new(
-                shared::messages::AuditEventType::AssetUpdated,
-                serde_json::json!({
-                    "asset": asset_uuid,
-                    "via": "api",
-                    "api_key_id": caller.key_uuid,
-                })
-                .to_string(),
-            )
-            .user(user.uuid.clone()),
+    if change.is_none() {
+        let line = serde_json::json!({
+            "asset": asset_uuid,
+            "via": "api",
+            "api_key_id": caller.key_uuid,
+        });
+        let event = crate::ipc::AuditEvent::new(
+            shared::messages::AuditEventType::AssetUpdated,
+            line.to_string(),
         );
+        crate::services::emit_audit(&state, event.user(user.uuid.clone()));
     }
     let detail = detail_of(&mut conn, asset.clone()).await;
     // Given back before the visits are cut: each cut takes its own.

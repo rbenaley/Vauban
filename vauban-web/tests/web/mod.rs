@@ -134,6 +134,7 @@ pub mod mcp_drift_hold_e2e_test;
 pub mod mcp_drift_iam_e2e_test;
 pub mod mcp_failure_paths_e2e_test;
 pub mod mcp_gaps_e2e_test;
+mod mcp_grant_end_e2e_test;
 pub mod mcp_groups_rules_e2e_test;
 pub mod mcp_gwt_pins_test;
 pub mod mcp_handler_paths_e2e_test;

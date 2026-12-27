@@ -114,7 +114,8 @@ fn target(method: &Method, path: &str) -> Option<Target> {
 }
 
 /// Whether the target is an MCP server, visit or rule, or a group with one.
-/// A database that does not answer says no: the action is then only watched.
+/// A database that does not answer says yes: the database may be back for the
+/// action, and its audit line announced when the browser leaves.
 async fn is_mcp(state: &AppState, target: Target) -> bool {
     use crate::schema::{access_rules, assets, proxy_sessions};
     let id = match target {
@@ -124,7 +125,7 @@ async fn is_mcp(state: &AppState, target: Target) -> bool {
         Target::Asset(id) | Target::Session(id) | Target::Rule(id) => id,
     };
     let Ok(mut conn) = state.db_pool.get().await else {
-        return false;
+        return true;
     };
     let found = match target {
         Target::Asset(_) => assets::table
@@ -152,12 +153,11 @@ async fn is_mcp(state: &AppState, target: Target) -> bool {
             .await
             .optional(),
     };
-    matches!(found, Ok(Some(_)))
+    !matches!(found, Ok(None))
 }
 
-/// Whether an MCP rule names the group, or an MCP server is in it. Unlike
-/// [`is_mcp`], no answer says yes: its lines may already be announced when
-/// the browser leaves.
+/// Whether an MCP rule names the group, or an MCP server is in it. No answer
+/// says yes, as in [`is_mcp`].
 async fn group_is_mcp(state: &AppState, id: Uuid) -> bool {
     use crate::schema::{access_rules, asset_asset_groups, asset_groups, assets, vauban_groups};
     use diesel::dsl::{exists, select};

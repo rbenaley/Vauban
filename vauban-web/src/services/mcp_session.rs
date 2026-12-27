@@ -313,6 +313,77 @@ pub const META_UPSTREAM: &str = "mcp_upstream";
 /// (0: no limit).
 pub const META_RULE_CAP: &str = "mcp_rule_cap_secs";
 
+/// Key of `proxy_sessions.metadata`: what the access rule asked for, and
+/// got, when the visit opened ([`RuleAsks`]).
+pub const META_RULE_ASKS: &str = "mcp_rule_asks";
+
+/// Key of `proxy_sessions.metadata`: the access grant a visit was opened
+/// under ([`NotedGrant`]).
+pub const META_GRANT: &str = "mcp_grant";
+
+/// The access grant of a visit, and the duration it gave then: the recheck
+/// ends the visit when that grant is revoked, and shortens it when the grant
+/// was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NotedGrant {
+    pub uuid: Uuid,
+    pub secs: Option<i32>,
+}
+
+impl NotedGrant {
+    #[must_use]
+    pub fn of(gate: &ApprovalGate) -> Option<Self> {
+        match gate {
+            ApprovalGate::Granted(grant) => Some(Self {
+                uuid: grant.uuid,
+                secs: grant.max_session_duration,
+            }),
+            ApprovalGate::NotRequired | ApprovalGate::RequestNeeded => None,
+        }
+    }
+
+    /// As noted on a visit; `None` on one opened without a grant, or before
+    /// Vauban noted it.
+    #[must_use]
+    pub fn at_open(metadata: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value(metadata.get(META_GRANT)?.clone()).ok()
+    }
+
+    /// Whether the grant gives less now than it did.
+    #[must_use]
+    pub fn shortened_to(self, now: Option<i32>) -> bool {
+        now.is_some_and(|now| self.secs.is_none_or(|then| now < then))
+    }
+}
+
+/// What an access rule asks for before a visit opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuleAsks {
+    pub mfa: bool,
+    pub approval: bool,
+}
+
+impl RuleAsks {
+    /// As noted on a visit; `None` on one opened before Vauban noted it.
+    #[must_use]
+    pub fn at_open(metadata: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value(metadata.get(META_RULE_ASKS)?.clone()).ok()
+    }
+
+    fn noted(self) -> serde_json::Value {
+        serde_json::json!({ "mfa": self.mfa, "approval": self.approval })
+    }
+
+    /// What either asks for.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            mfa: self.mfa || other.mfa,
+            approval: self.approval || other.approval,
+        }
+    }
+}
+
 impl McpUpstreamIdentity {
     pub fn of_asset(asset: &Asset) -> Self {
         Self::of(&asset.hostname, asset.port, &asset.connection_config)
@@ -350,18 +421,26 @@ pub fn opened_for_this_server(metadata: &serde_json::Value, asset: &Asset) -> bo
 /// `proxy_sessions.metadata` of a visit about to open. `api_key_id` is read
 /// back by `mcp_drift` and the recheck; absent for a Connect (no key).
 /// `rule_cap`: the rule's own limit, when the approver granted another.
+/// `asks`: what the rule asked for, and the caller has. `grant`: the access
+/// grant that answered it.
 #[must_use]
 pub fn visit_metadata(
     asset: &Asset,
     api_key_id: Option<&str>,
     rule_cap: Option<Option<i32>>,
+    asks: RuleAsks,
+    grant: Option<NotedGrant>,
 ) -> serde_json::Value {
     let mut meta = serde_json::json!({
         "mcp_protocol_versions": MCP_PROTOCOL_VERSIONS,
         META_UPSTREAM: McpUpstreamIdentity::of_asset(asset).digest(),
+        META_RULE_ASKS: asks.noted(),
     });
     if let Some(key) = api_key_id {
         meta["api_key_id"] = key.into();
+    }
+    if let Some(grant) = grant {
+        meta[META_GRANT] = serde_json::json!({ "uuid": grant.uuid, "secs": grant.secs });
     }
     if let Some(cap) = rule_cap {
         meta[META_RULE_CAP] = cap.filter(|c| *c > 0).unwrap_or(0).into();
@@ -749,6 +828,9 @@ pub struct OpenedVisit {
     pub expires_at: DateTime<Utc>,
 }
 
+/// The rule asks for a second factor the caller did not give.
+pub const MFA_REQUIRED: &str = "MFA verification required for this asset";
+
 /// How long the answer of a failed open waits for the end of its row.
 const END_SEEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -773,6 +855,7 @@ pub async fn open_on_proxy(
     expires_at: DateTime<Utc>,
     justification: &str,
     connected_at: DateTime<Utc>,
+    mfa_verified: bool,
 ) -> AppResult<OpenedVisit> {
     if let Some(ref proxy) = state.proxy_mcp {
         let opening = OpenInProgress {
@@ -793,6 +876,7 @@ pub async fn open_on_proxy(
                 expires_at,
                 justification,
                 connected_at,
+                mfa_verified,
             ),
         )
         .await;
@@ -851,6 +935,7 @@ async fn open_via_ipc(
     expires_at: DateTime<Utc>,
     justification: &str,
     connected_at: DateTime<Utc>,
+    mfa_verified: bool,
 ) -> AppResult<Option<OpenedVisit>> {
     // The visit's row is written: an edit of the asset from now on ends it.
     // One that landed before is seen here, so no visit opens for a server
@@ -906,18 +991,24 @@ async fn open_via_ipc(
         .await
         .map_err(|e| AppError::Authorization(format!("session token mint failed: {e}")))?;
 
-    // The flag of the token itself: whichever path asked for this open,
+    // The flags of the token itself: whichever path asked for this open,
     // and even if the rule changed since it looked, no visit opens without
-    // the approval its rule requires.
+    // the second factor or the approval its rule requires.
+    if issued.require_mfa && !mfa_verified {
+        return Err(AppError::Authorization(MFA_REQUIRED.into()));
+    }
+    let mut granted_secs = None;
     if issued.require_approval {
         let mut conn = state
             .db_pool
             .get()
             .await
             .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
-        if approval(&mut conn, user_id, asset.id, true).await == ApprovalGate::RequestNeeded {
+        let Some(grant) = NotedGrant::of(&approval(&mut conn, user_id, asset.id, true).await)
+        else {
             return Err(AppError::Authorization(APPROVAL_REQUIRED_MESSAGE.into()));
-        }
+        };
+        granted_secs = grant.secs;
     }
 
     // Access is the source of truth for the tool whitelist.
@@ -934,11 +1025,16 @@ async fn open_via_ipc(
             ));
         }
     };
-    // The rule may have been shortened since the caller read it.
+    // The rule and the grant may have been shortened since the caller read
+    // them.
     let expires_at = shorten_to_rule(
         state,
         session_uuid,
-        issued.max_session_duration,
+        (issued.max_session_duration, granted_secs),
+        RuleAsks {
+            mfa: issued.require_mfa,
+            approval: issued.require_approval,
+        },
         connected_at,
         expires_at,
     )
@@ -1120,12 +1216,15 @@ async fn open_via_ipc(
 pub const ASSET_CHANGED_WHILE_OPENING: &str =
     "The MCP server's settings changed while the visit was opening. Open it again.";
 
-/// The end of a visit about to open, brought forward when its rule allows
-/// less than the caller read ([`cap_on_visit`]); the row says the same.
+/// The end of a visit about to open, brought forward when its rule or its
+/// grant (`limits`, in seconds) allows less than the caller read
+/// ([`cap_on_visit`]), or its row says so already; the row says the same, and
+/// what the rule asks for since, which the caller has.
 async fn shorten_to_rule(
     state: &AppState,
     session_uuid: Uuid,
-    rule_secs: Option<i32>,
+    limits: (Option<i32>, Option<i32>),
+    asks: RuleAsks,
     connected_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
 ) -> AppResult<DateTime<Utc>> {
@@ -1136,18 +1235,31 @@ async fn shorten_to_rule(
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
     let row = || proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid));
-    let metadata: serde_json::Value = row()
-        .select(proxy_sessions::metadata)
+    let (mut metadata, written): (serde_json::Value, Option<DateTime<Utc>>) = row()
+        .select((proxy_sessions::metadata, proxy_sessions::expires_at))
         .first(&mut conn)
         .await?;
-    let Some(secs) = cap_on_visit(rule_secs, &metadata) else {
+    // A grant shortened since the row was written brought it forward.
+    let expires_at = written.map_or(expires_at, |end| end.min(expires_at));
+    if let Some(before) = RuleAsks::at_open(&metadata)
+        && before.and(asks) != before
+    {
+        metadata[META_RULE_ASKS] = before.and(asks).noted();
+        diesel::update(row())
+            .set(proxy_sessions::metadata.eq(&metadata))
+            .execute(&mut conn)
+            .await?;
+    }
+    let limits = [cap_on_visit(limits.0, &metadata), limits.1];
+    let Some(secs) = limits.into_iter().flatten().filter(|s| *s > 0).min() else {
         return Ok(expires_at);
     };
     let end = connected_at + chrono::Duration::seconds(i64::from(secs));
     if end >= expires_at {
         return Ok(expires_at);
     }
-    diesel::update(row())
+    // Never later than the row says: a grant shortened meanwhile wrote it.
+    diesel::update(row().filter(proxy_sessions::expires_at.gt(end)))
         .set((
             proxy_sessions::expires_at.eq(end),
             proxy_sessions::max_session_duration.eq(secs),
@@ -1197,6 +1309,7 @@ mod tests {
 
     fn granted(duration: Option<i32>, justification: Option<&str>) -> ApprovalGate {
         ApprovalGate::Granted(crate::services::access_request::ApprovedGrant {
+            uuid: Uuid::nil(),
             max_session_duration: duration,
             justification: justification.map(str::to_string),
             approved_by_id: Some(7),

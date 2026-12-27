@@ -179,6 +179,9 @@ pub const DISCOVER_UNKNOWN_VERSION: &str = "The MCP server speaks a version of t
 /// is over the limits.
 pub const DISCOVER_LIST_TOO_LARGE: &str = "The MCP server's tool list is too long for Vauban to read whole. Nothing was saved. Ask the server for fewer tools or shorter definitions.";
 
+/// The list fits, not with what the server says of itself.
+pub const DISCOVER_TEXT_TOO_LARGE: &str = "The MCP server's instructions and tool list are too long together for Vauban to read whole. Nothing was saved. Ask the server for shorter instructions.";
+
 /// What the administrator reads when a discovery failed for a reason they
 /// can act on, or `None`: `error` can hold text chosen by the server, so
 /// only a sentence of Vauban's own is ever shown.
@@ -188,6 +191,7 @@ pub fn discover_sentence(error: &str) -> Option<&'static str> {
         DISCOVER_TOO_SLOW,
         DISCOVER_UNKNOWN_VERSION,
         DISCOVER_LIST_TOO_LARGE,
+        DISCOVER_TEXT_TOO_LARGE,
     ]
     .into_iter()
     .find(|s| *s == error)

@@ -995,6 +995,45 @@ async fn limit_the_layer_that_carries_an_action_bounds_its_body() {
     }
 }
 
+/// Attack: the database is away when the layer asks what the action is about,
+/// and the browser leaves: the action still goes to its end, for its audit
+/// line may already be announced.
+#[tokio::test]
+#[serial]
+async fn attack_an_action_nobody_can_name_still_goes_to_its_end() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    let app = TestApp::spawn().await;
+    let id = Uuid::new_v4();
+    for path in [
+        format!("/assets/manage/{id}/edit"),
+        format!("/assets/access/{id}/edit"),
+        format!("/sessions/{id}/terminate"),
+    ] {
+        let (began, go, ended) = <(Arc<Notify>, Arc<Notify>, Arc<Notify>)>::default();
+        let (b, g, e) = (began.clone(), go.clone(), ended.clone());
+        let router = Router::new()
+            .fallback(move || async move {
+                b.notify_one();
+                g.notified().await;
+                e.notify_one();
+            })
+            .layer(axum::middleware::from_fn_with_state(
+                dead_pool(app),
+                vauban_web::middleware::run_to_end::run_to_end,
+            ));
+        let req = Request::builder().method("POST").uri(&path);
+        let browser = tokio::spawn(router.oneshot(req.body(Body::empty()).unwrap()));
+        began.notified().await;
+        browser.abort();
+        let _ = browser.await;
+        go.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), ended.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{path}: left before its end"));
+    }
+}
+
 /// The link to the proxy is dated when it is made: the visits left over by
 /// the proxy before are the ones older than it.
 #[tokio::test]

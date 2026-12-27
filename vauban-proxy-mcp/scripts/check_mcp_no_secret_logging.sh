@@ -11,15 +11,17 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
 # Every production module that handles MCP, found and not listed by hand: a
-# new one is read the day it is written.
+# new one is read the day it is written. `asset_credentials.rs` seals the
+# secrets of every asset, those of an MCP server included.
 files=()
 while IFS= read -r f; do files+=("$f"); done < <(
   find shared/src vauban-*/src -name '*.rs' |
-    grep -E '^(vauban-proxy-mcp|vauban-mcp)/src/|/([a-z_]*_)?mcp(_[^/]*)?\.rs$' |
+    grep -E '^(vauban-proxy-mcp|vauban-mcp)/src/|/([a-z_]*_)?mcp(_[^/]*)?\.rs$|/asset_credentials\.rs$' |
     grep -vE '(_tests?|/test_(upstream|support))\.rs$' | sort)
 for must in vauban-web/src/handlers/mcp_relay.rs vauban-web/src/ipc/proxy_mcp_data.rs \
   vauban-web/src/ipc/mcp_pipe_writer.rs vauban-web/src/services/recording_hydrator/mcp_*.rs \
-  vauban-web/src/handlers/api/mcp_sessions.rs shared/src/mcp_policy.rs; do
+  vauban-web/src/handlers/api/mcp_sessions.rs shared/src/mcp_policy.rs \
+  vauban-web/src/services/asset_credentials.rs; do
   if [[ " ${files[*]} " != *" $must "* ]]; then
     echo "[lint] an MCP module is not read: $must" >&2
     exit 1
@@ -47,7 +49,7 @@ forbidden='bearer|credential|session_token|token_key|authorization|password|plai
 hits() {
   macros "$@" | perl -pe '
     s/"((?:[^"\\]|\\.)*)"/my $t = $1; $t =~ s!\{\{|\}\}!!g; " " . join(" ", $t =~ m!\{([A-Za-z_]\w*)!g) . " "/ge' \
-    | grep -i -E "$forbidden" || true
+    | grep -i -E "^[^:]*:[0-9]+:.*($forbidden)" || true
 }
 
 trial="$(mktemp)"

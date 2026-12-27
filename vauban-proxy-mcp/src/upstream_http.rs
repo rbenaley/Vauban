@@ -329,6 +329,9 @@ pub struct McpSession {
     lost: bool,
     /// Renewed, not told yet ([`Upstream::take_renewed`]).
     renewed: bool,
+    /// The repeated `initialize` was accepted: only
+    /// `notifications/initialized` is still to be sent.
+    note_owed: bool,
 }
 
 /// One brokered upstream connection plus the MCP session it carries.
@@ -528,7 +531,7 @@ impl Upstream {
             {
                 let mut s = self.session();
                 s.hello = Some((body.clone(), r["protocolVersion"].clone()));
-                s.lost = false;
+                (s.lost, s.note_owed) = (false, false);
             }
             if !(forgotten && carried) {
                 return out;
@@ -552,7 +555,8 @@ impl Upstream {
     /// another protocol version is not the one the agent agreed with. A
     /// connection that died meanwhile says nothing of the server: `NotSent`,
     /// so that the request goes on a new one instead of meeting this one for
-    /// ever.
+    /// ever. That new one goes on from where this one stopped: a server that
+    /// never ends its streams uses a connection up with each answer.
     async fn renew(
         &self,
         conn: &mut Connection,
@@ -574,18 +578,40 @@ impl Upstream {
                 failed(e.to_string())
             }
         };
-        match self.send(conn, bearer, identity, hello, limit).await {
-            Ok((200..300, a))
-                if a["result"].is_object() && a["result"]["protocolVersion"] == *version => {}
-            Ok((status, _)) => return Err(failed(format!("HTTP {status}, `initialize` refused"))),
-            Err(e) => return Err(broken(e)),
-        }
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        self.send(conn, bearer, identity, &note, limit)
-            .await
-            .map_err(broken)?;
+        loop {
+            let greeted = self.session().note_owed;
+            if !greeted {
+                match self.send(conn, bearer, identity, hello, limit).await {
+                    Ok((200..300, a))
+                        if a["result"].is_object()
+                            && a["result"]["protocolVersion"] == *version => {}
+                    Ok((status, _)) => {
+                        return Err(failed(format!("HTTP {status}, `initialize` refused")));
+                    }
+                    Err(e) => return Err(broken(e)),
+                }
+                self.session().note_owed = true;
+            }
+            let said = self.send(conn, bearer, identity, &note, limit).await;
+            match said {
+                Ok((200..300, _)) => break,
+                // Greeted on this very connection: the call will tell.
+                Ok(_) if !greeted => break,
+                Err(e) if e.is_dead() => return Err(broken(e)),
+                _ => {}
+            }
+            // The session greeted before is gone too: from the start.
+            self.session().note_owed = false;
+            if conn.poisoned {
+                return Err(UpstreamError::NotSent(POISONED.into()));
+            }
+            if let (Err(e), false) = (said, greeted) {
+                return Err(broken(e));
+            }
+        }
         let mut s = self.session();
-        (s.lost, s.renewed) = (false, true);
+        (s.lost, s.renewed, s.note_owed) = (false, true, false);
         Ok(())
     }
 
@@ -844,18 +870,22 @@ fn decode(
     bytes: &[u8],
     id: Option<&Value>,
 ) -> Result<(u16, Value), UpstreamError> {
+    if id.is_none() && (200..300).contains(&status) {
+        // A notification is answered by a bare status: some servers write a
+        // word beside it, or an empty stream, which refuses nothing.
+        return Ok((status, Value::Null));
+    }
     if is_sse {
         let answer = pick_response(sse_messages(bytes)?, id).ok_or_else(|| {
             UpstreamError::Protocol("SSE stream ended without a JSON-RPC response".into())
         })?;
-        return Ok((status, writable(without_nulls(answer))?));
+        return Ok((status, writable(only_the_answer(answer, id))?));
     }
     if ParsedSize::of(bytes) > MAX_PARSED_BYTES {
         return Err(UpstreamError::Protocol(TOO_MANY_VALUES.into()));
     }
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        // A notification is answered by a bare status; a request with an
-        // id must get its response, never an empty success.
+        // A request with an id must get its response, never an empty success.
         return match id {
             None => Ok((status, Value::Null)),
             Some(_) if !(200..300).contains(&status) => Err(UpstreamError::Http { status }),
@@ -876,7 +906,7 @@ fn decode(
                 "upstream answer is not the JSON-RPC response to this request".into(),
             ))
         }
-        Ok(v) => Ok((status, writable(without_nulls(v))?)),
+        Ok(v) => Ok((status, writable(only_the_answer(v, id))?)),
         Err(_) if !(200..300).contains(&status) => Err(UpstreamError::Http { status }),
         Err(e) => Err(UpstreamError::Protocol(format!("upstream JSON body: {e}"))),
     }
@@ -1001,13 +1031,32 @@ fn announces_list_changed(buf: &[u8]) -> bool {
 /// The MCP notification a server sends when its tool list changed.
 pub const LIST_CHANGED: &str = "notifications/tools/list_changed";
 
-/// The answer without the `null` half some servers add, which strict
-/// clients refuse.
-fn without_nulls(mut answer: Value) -> Value {
-    if let Some(m) = answer.as_object_mut() {
-        m.retain(|k, v| !(v.is_null() && matches!(k.as_str(), "result" | "error")));
+/// The answer rebuilt from what Vauban read of it: `jsonrpc`, `id`, and
+/// `result` or `error` (`code`, `message`, `data`). Another key (`method`,
+/// `Error`) would let the server put a request, or a second answer in another
+/// spelling, in what the agent reads. The answer to a notification is a bare
+/// status: nothing of it is kept.
+fn only_the_answer(mut answer: Value, id: Option<&Value>) -> Value {
+    let Some(id) = id else {
+        return Value::Null;
+    };
+    let mut out = json!({ "jsonrpc": "2.0", "id": id });
+    for half in ["result", "error"] {
+        let Some(mut said) = answer
+            .get_mut(half)
+            .map(Value::take)
+            .filter(|v| !v.is_null())
+        else {
+            continue;
+        };
+        if half == "error"
+            && let Some(error) = said.as_object_mut()
+        {
+            error.retain(|k, _| matches!(k.as_str(), "code" | "message" | "data"));
+        }
+        out[half] = said;
     }
-    answer
+    out
 }
 
 fn pick_response(messages: Vec<Value>, id: Option<&Value>) -> Option<Value> {
@@ -1406,8 +1455,16 @@ mod tests {
             decode(401, false, b"denied", None).unwrap_err(),
             UpstreamError::Http { status: 401 }
         );
+        // The status is the whole answer to a notification.
+        for (is_sse, body) in [
+            (false, &b"Accepted"[..]),
+            (true, b""),
+            (true, b"data: x\n\n"),
+        ] {
+            assert_eq!(decode(202, is_sse, body, None).unwrap(), (202, Value::Null));
+        }
         assert!(matches!(
-            decode(200, false, b"denied", None).unwrap_err(),
+            decode(200, false, b"denied", Some(&json!(3))).unwrap_err(),
             UpstreamError::Protocol(m) if m.starts_with("upstream JSON body")
         ));
         assert_eq!(decode(400, false, b"{\"e\":1}", None).unwrap().0, 400);

@@ -273,7 +273,7 @@ pub async fn create_access_rule(
             }],
             crate::services::session_termination::decided_by(&state, &user.uuid).await,
         )
-        .await?;
+        .await;
     } else {
         crate::services::mcp_recheck::notify_policy_changed(
             &state,
@@ -316,7 +316,12 @@ pub async fn update_access_rule(
         .allowed_protocols
         .as_deref()
         .unwrap_or(&info.allowed_protocols);
-    check_mcp_duration(protocols, request.max_session_duration)?;
+    // The duration written, unless it is the one an MCP rule already had: an
+    // old rule without a limit can still be switched off.
+    let written = request
+        .max_session_duration
+        .or(info.max_session_duration.filter(|_| !was_mcp));
+    check_mcp_duration(protocols, written)?;
     let mcp = was_mcp || protocols.iter().any(|p| p == "mcp");
     check_mcp_name(mcp, request.name.as_deref())?;
 
@@ -373,7 +378,7 @@ pub async fn update_access_rule(
             }],
             crate::services::session_termination::decided_by(&state, &user.uuid).await,
         )
-        .await?;
+        .await;
     } else {
         crate::services::mcp_recheck::notify_policy_changed(
             &state,
@@ -427,7 +432,7 @@ pub async fn delete_access_rule(
             }],
             crate::services::session_termination::decided_by(&state, &user.uuid).await,
         )
-        .await?;
+        .await;
     } else {
         crate::services::mcp_recheck::notify_policy_changed(
             &state,

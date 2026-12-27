@@ -2917,6 +2917,46 @@ async fn e2e_finished_plan_opens_a_new_approval() {
     assert_eq!(e.up.tool_calls(), 2);
 }
 
+/// Attack: a clear names no mission. Sent for the finished or expired one
+/// while a supervisor approves the next, it would erase the next: none is
+/// sent, and access replaces or forgets the old one by itself.
+#[tokio::test]
+async fn attack_the_end_of_a_mission_sends_no_late_clear() {
+    use shared::messages::AccessRequest;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    for expired in [false, true] {
+        let mut e = hitl_session(true).await;
+        approved_echo_plan(&mut e).await;
+        if expired {
+            let mut inner = e.state.lock_inner();
+            let live = inner.sessions.get_mut(&e.sid).unwrap();
+            live.mandate.as_mut().unwrap().expires_at = 0.0;
+        } else {
+            let (_, out) = e.call("echo", json!({"msg": "seal-ok"})).await;
+            assert!(out.get("error").is_none(), "{out}");
+        }
+        let (asked, cleared) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let counts = (Arc::clone(&asked), Arc::clone(&cleared));
+        let guard = scripted_access_guard(move |req| {
+            counts.0.fetch_add(1, Ordering::SeqCst);
+            if matches!(req, AccessRequest::ClearMcpMandate { .. }) {
+                counts.1.fetch_add(1, Ordering::SeqCst);
+            }
+            shared::messages::AccessResponse::McpMandateAck
+        });
+        e.state.access_guard = Some(Arc::clone(&guard));
+        let next = json!({"msg": "seal-ok", "vauban": echo_mission("Seal the lab echo again.")});
+        let (_, out) = e.call("echo", next).await;
+        assert!(out.get("error").is_some(), "{out}");
+        assert!(e.state.lock_inner().sessions[&e.sid].mandate.is_none());
+        // The pipe answers in order: a clear sent before this one is counted.
+        tokio::task::yield_now().await;
+        guard.clear_mcp_mandate("s-flush").await;
+        assert_eq!(cleared.load(Ordering::SeqCst), 1, "expired: {expired}");
+        assert!(asked.load(Ordering::SeqCst) >= 1);
+    }
+}
+
 async fn approved_echo_plan(e: &mut E2e) -> String {
     let pid = first_hitl_call(
         e,

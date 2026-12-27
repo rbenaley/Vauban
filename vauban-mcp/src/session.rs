@@ -56,7 +56,8 @@ pub fn accept_pin(origin: &str, advertised: &str, path: &Path) -> Result<String,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("known hosts: {e}")),
     };
-    let mut store = tofu::parse_store(&text);
+    let mut store = tofu::parse_store(&text)
+        .map_err(|e| format!("{}: {e}; correct it or remove it", path.display()))?;
     let legacy = tofu::legacy_keys(&store, origin);
     match tofu::observe(&mut store, origin, advertised) {
         TofuDecision::Mismatch if !store.contains_key(origin) => Err(format!(
@@ -444,7 +445,7 @@ mod tests {
             vec![0],
             "only the legacy pin of shared.example is accepted"
         );
-        let store = tofu::parse_store(&std::fs::read_to_string(path.as_ref()).unwrap());
+        let store = tofu::parse_store(&std::fs::read_to_string(path.as_ref()).unwrap()).unwrap();
         assert_eq!(store.len(), 9);
         assert!(
             store.keys().all(|k| k.contains(':')),
@@ -550,7 +551,7 @@ mod tests {
         assert!(!path.exists());
 
         accept_pin("b.example:443", "SHA256:aaaa", &path).unwrap();
-        let store = tofu::parse_store(&std::fs::read_to_string(&path).unwrap());
+        let store = tofu::parse_store(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(
             store.keys().all(|k| k.contains(':')),
             "only host:port keys are ever written: {store:?}"

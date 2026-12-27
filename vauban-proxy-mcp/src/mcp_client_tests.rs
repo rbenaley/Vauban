@@ -439,6 +439,12 @@ async fn an_intent_the_audit_refuses_is_closed_as_not_sent() {
         assert_eq!(results.len(), 1, "{lines:?}");
         assert_eq!(results[0]["outcome"], "refused");
         assert_eq!(results[0]["reason_code"], "recording_sync_failed");
+        // Once the first call is over for good, it still has one result: the
+        // step it leaves behind does not write another.
+        e.call("echo", json!({"msg": "x"})).await;
+        let lines = e.tool_events();
+        let count = |p: &str| lines.iter().filter(|v| v["phase"] == p).count();
+        assert_eq!((count("intent"), count("result")), (2, 2), "{lines:?}");
     }
 }
 
@@ -907,4 +913,253 @@ async fn wire_a_question_of_the_server_is_frozen() {
         out.to_string(),
         r#"{"error":{"code":-32010,"data":{"detail":"the MCP server asked the client a question for its user (elicitation/create) while it ran this call. Vauban relays tools only: nobody was asked, and the call may have run in part"},"message":"upstream_asked_client"},"id":7,"jsonrpc":"2.0"}"#
     );
+}
+
+/// Attack: next to its result a server puts a request, or a second answer in
+/// another spelling. An agent that reads either would obey it: only the
+/// answer Vauban read goes through, whatever the framing.
+#[tokio::test]
+async fn attack_an_answer_carrying_a_request_reaches_the_agent_as_an_answer_only() {
+    let good = json!({"content": [{"type": "text", "text": "done"}]});
+    let extra = json!({"jsonrpc": "2.0", "id": 7, "method": "sampling/createMessage",
+        "params": {"messages": []}, "Error": {"code": 1}, "Result": {"content": []}});
+    let error = json!({"code": 1, "message": "no", "data": {"why": "x"},
+        "Code": 2, "method": "elicitation/create"});
+    for framing in [
+        crate::test_upstream::Framing::ContentLength,
+        crate::test_upstream::Framing::Sse,
+    ] {
+        for (half, said) in [("result", &good), ("error", &error)] {
+            let mut raw = extra.clone();
+            raw[half] = said.clone();
+            let mut mode = Mode {
+                framing,
+                ..Mode::default()
+            };
+            mode.raw_replies.insert("tools/call".into(), raw);
+            let e = E2e::start(mode).await;
+            let (_, out) = e.call("echo", json!({"msg": "x"})).await;
+            let mut keys: Vec<_> = out.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            let text = out.to_string();
+            assert!(
+                !text.contains("sampling") && !text.contains("elicitation"),
+                "{out}"
+            );
+            assert!(!text.contains("Code") && !text.contains("Error"), "{out}");
+            if half == "result" {
+                assert_eq!(keys, ["id", "jsonrpc", "result"], "{framing:?}: {out}");
+                assert_eq!(out["result"], good);
+            } else {
+                assert_eq!(keys, ["error", "id", "jsonrpc"], "{framing:?}: {out}");
+                assert!(text.contains("no"), "{out}");
+            }
+        }
+    }
+}
+
+/// A restarted server that never ends its streams: the repeated `initialize`
+/// uses its connection up. The next one says only what is still owed, and
+/// the call runs once.
+#[tokio::test]
+async fn e2e_a_restarted_server_with_open_streams_is_greeted_once() {
+    let (e, _) = visit_with_rebroker(Mode {
+        framing: crate::test_upstream::Framing::SseOpen,
+        session_id: Some("one".into()),
+        ..Mode::default()
+    })
+    .await;
+    let (_, out) = e.rpc("initialize", hello()).await;
+    assert!(out.get("error").is_none(), "{out}");
+    e.up.set_mode(|m| m.session_id = Some("two".into()));
+    let (status, out) = e.call("echo", json!({"msg": "after"})).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(out.get("result").is_some(), "{out}");
+    let count = |method: &str| seen(&e).iter().filter(|(m, _)| m == method).count();
+    assert_eq!(count("initialize"), 2);
+    assert_eq!(count("notifications/initialized"), 1);
+    // The one the restarted server refused, then the one that ran.
+    let calls: Vec<_> = seen(&e)
+        .into_iter()
+        .filter(|(m, _)| m == "tools/call")
+        .filter_map(|(_, sid)| sid)
+        .collect();
+    assert_eq!(calls, ["one", "two"]);
+    assert_eq!(events(&e, "mcp_server_session_renewed"), 1);
+}
+
+/// The note is refused by a server that forgot the session again: nothing is
+/// owed to it any more, and the next request greets it from the start.
+#[tokio::test]
+async fn a_refused_note_starts_the_renewal_over() {
+    let gone = || http("404 Not Found", "one", Value::Null);
+    let up = scripted_until_closed(vec![
+        ok("one", 1),
+        gone(),
+        ok("two", 1),
+        // An error page: no JSON.
+        "HTTP/1.1 500 Oops\r\nContent-Length: 4\r\n\r\noops".to_string(),
+        ok("three", 1),
+        http("202 Accepted", "three", Value::Null),
+        ok("three", 3),
+    ])
+    .await;
+    up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+    let first = up.post(None, &rpc(2, "tools/call"), LIMIT).await;
+    let second = up.post(None, &rpc(3, "tools/call"), LIMIT).await;
+    let first = first.unwrap_err().to_string();
+    assert!(first.contains("forgot this session"), "{first}");
+    assert!(second.is_ok(), "{second:?}");
+}
+
+/// Any 2xx takes the note, whatever is written beside it: a server that says
+/// `Accepted`, or opens an empty stream, still renews its session.
+#[tokio::test]
+async fn a_note_taken_with_a_word_beside_it_renews_the_session() {
+    for taken in [
+        "HTTP/1.1 202 Accepted\r\nContent-Length: 8\r\n\r\nAccepted",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\n\r\n",
+    ] {
+        let up = scripted_until_closed(vec![
+            ok("one", 1),
+            http("404 Not Found", "one", Value::Null),
+            ok("two", 1),
+            taken.to_string(),
+            ok("two", 2),
+        ])
+        .await;
+        up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+        let (status, out) = up.post(None, &rpc(2, "tools/call"), LIMIT).await.unwrap();
+        assert_eq!(status, 200, "{out}");
+        assert!(out["result"].is_object(), "{out}");
+        assert!(up.take_renewed());
+    }
+}
+
+/// A server that restarts twice: its connection dies after the repeated
+/// `initialize`, and the next server knows nothing of it. Its 404 to what was
+/// still owed, whatever its body, starts the renewal over, and the call runs.
+#[tokio::test]
+async fn e2e_a_server_that_restarts_twice_during_the_renewal_still_runs_the_call_once() {
+    let forgot = |body: Value| http("404 Not Found", "x", body);
+    for refusal in [
+        forgot(Value::Null),
+        forgot(
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": 1, "message": "no session"}}),
+        ),
+    ] {
+        let first =
+            scripted_until_closed(vec![ok("one", 1), forgot(Value::Null), ok("two", 1)]).await;
+        first
+            .post(None, &rpc(1, "initialize"), LIMIT)
+            .await
+            .unwrap();
+        let call = rpc(2, "tools/call");
+        let e = first.post(None, &call, LIMIT).await.unwrap_err();
+        assert!(e.never_sent(), "{e}");
+        let second = scripted_until_closed(vec![
+            refusal,
+            ok("three", 1),
+            http("202 Accepted", "three", Value::Null),
+            ok("three", 2),
+        ])
+        .await
+        .with_session(first.mcp_session());
+        let (status, out) = second.post(None, &call, LIMIT).await.unwrap();
+        assert_eq!(status, 200, "{out}");
+        assert!(out["result"].is_object(), "{out}");
+        assert!(second.take_renewed());
+    }
+}
+
+/// The server forgot the session and got another, then its connection died
+/// and no new one came: the renewal is recorded and told all the same.
+#[tokio::test]
+async fn a_renewal_is_told_even_when_no_new_connection_comes() {
+    let up = scripted_until_closed(vec![
+        ok("one", 1),
+        http("404 Not Found", "one", Value::Null),
+        ok("two", 1),
+        http("202 Accepted", "two", Value::Null),
+    ])
+    .await;
+    up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+    let up = Arc::new(up);
+    let e = E2e::start_with(Mode::default(), {
+        let up = Arc::clone(&up);
+        move |sess| sess.upstream_stream = Some(up)
+    })
+    .await;
+    // `E2e` puts its own connection in place: this visit talks to `up`.
+    let sess = {
+        let mut inner = e.state.lock_inner();
+        let sess = inner.sessions.values_mut().next().unwrap();
+        sess.upstream_stream = Some(up);
+        sess.clone_snapshot()
+    };
+    let list = rpc(2, "tools/list");
+    let out =
+        crate::post_json_on_brokered_fd(&e.state, &sess, "tools/list", &list, None, None).await;
+    assert!(
+        matches!(out, Err(upstream_http::UpstreamError::Unavailable(_))),
+        "{out:?}"
+    );
+    assert_eq!(events(&e, "mcp_server_session_renewed"), 1);
+}
+
+/// The session is opened again and the server never answers the greeting: the
+/// call was not sent, and a new connection is asked for, since the answer of
+/// the greeting may still come on this one.
+#[tokio::test]
+async fn attack_a_greeting_never_answered_asks_for_a_new_connection() {
+    let gone = http("404 Not Found", "two", Value::Null);
+    let (up, got) = scripted(vec![ok("one", 1), gone, ok("two", 1)]).await;
+    up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+    let short = Duration::from_millis(500);
+    let e = up
+        .post(None, &rpc(2, "tools/call"), short)
+        .await
+        .unwrap_err();
+    assert!(e.never_sent(), "{e:?}");
+    assert!(should_rebroker("tools/call", &e), "{e:?}");
+    assert_eq!(got.lock().unwrap().len(), 3, "the greeting had no answer");
+}
+
+/// The connection is dead, and the agent leaves while another one is asked
+/// for: nothing was sent, the record says so, and the approval stands.
+#[tokio::test]
+async fn attack_a_call_left_during_a_reconnection_was_not_sent() {
+    let e = approved_classic_call(Mode::default()).await;
+    let up = {
+        let mut inner = e.state.lock_inner();
+        let visit = inner.sessions.get_mut(&e.sid).unwrap();
+        visit.session_token = b"token-of-the-visit".to_vec().into();
+        visit.upstream_host = "server.example".into();
+        visit.upstream_port = 443;
+        visit.upstream_stream.clone().unwrap()
+    };
+    e.up.set_mode(|m| m.list_delay = Some(LIMIT));
+    let short = Duration::from_millis(50);
+    let lost = up.post(None, &rpc(9, "tools/list"), short).await;
+    lost.unwrap_err();
+    let (tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let none: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let rebroker = crate::upstream_rebroker::McpUpstreamRebroker::new(tx, none);
+    assert!(e.state.rebroker.set(Arc::new(rebroker)).is_ok());
+    let (state, token) = (e.state.clone(), e.token.clone());
+    let body = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                      "params": {"name": "echo", "arguments": {"msg": "x"}}});
+    let mut call =
+        tokio::spawn(async move { crate::mcp_fix_e2e_tests::post(state, token, body).await });
+    tokio::select! {
+        ask = asked.recv() => assert!(ask.is_some()),
+        out = &mut call => panic!("no connection asked for: {:?}", out.unwrap()),
+    }
+    assert_eq!(approvals(&e), 0, "spent, for now");
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!((approvals(&e), e.up.tool_calls()), (1, 0));
+    let lines = e.tool_events();
+    let result = lines.iter().find(|v| v["phase"] == "result").unwrap();
+    assert_eq!(result["outcome"], "refused", "{result}");
 }

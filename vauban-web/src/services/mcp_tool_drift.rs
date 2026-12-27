@@ -20,7 +20,7 @@ use crate::services::mail_templates::html_escape;
 use crate::services::mcp_discover::{
     CHANGED_DESCRIPTION, CHANGED_EXTRAS, CHANGED_INPUT_SCHEMA, CHANGED_INSTRUCTIONS,
     INSTRUCTIONS_KEY, ToolCatalogStatus, apply_live_instructions_drift, apply_live_tool_drift,
-    catalog_from_config, schema_problem,
+    apply_unread_instructions_drift, catalog_from_config, schema_problem,
 };
 use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, fate};
 use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
@@ -43,11 +43,17 @@ pub struct DriftReport {
 /// Catalogue transition for one report. `None` when nothing changes.
 pub fn apply_report(config: &Value, r: &DriftReport, now: &str) -> Option<Value> {
     if r.tool == INSTRUCTIONS_KEY {
-        let text = serde_json::from_str::<Value>(&r.live_definition_json)
-            .ok()?
-            .get("instructions")?
-            .as_str()?
-            .to_string();
+        let sent = serde_json::from_str::<Value>(&r.live_definition_json).ok()?;
+        // The proxy sends an empty definition for one over 64 KiB.
+        if sent.as_object().is_some_and(serde_json::Map::is_empty) {
+            return apply_unread_instructions_drift(
+                config.clone(),
+                &r.approved_fp,
+                &r.live_fp,
+                now,
+            );
+        }
+        let text = sent.get("instructions")?.as_str()?.to_string();
         apply_live_instructions_drift(config.clone(), &text, &r.approved_fp, &r.live_fp, now)
     } else {
         apply_live_tool_drift(
@@ -177,7 +183,7 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
         mcp_visit_of(&mut conn, &r.session_id).await
     };
     let Some((owner, visit_asset)) = visit.map_err(|e| format!("session lookup: {e}"))? else {
-        return refuse_report(state, &r).await;
+        return refuse_report(state, &r.session_id, &r.asset_id, &r.tool).await;
     };
     let owner = Some(owner);
     let label = tool_label(&r.tool);
@@ -202,7 +208,7 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
         // The asset's id and type never change: checked on the first read,
         // before anything is announced.
         if asset.id != visit_asset {
-            return refuse_report(state, &r).await;
+            return refuse_report(state, &r.session_id, &r.asset_id, &r.tool).await;
         }
         if asset.asset_type != AssetType::Mcp {
             tracing::warn!(asset_id = %r.asset_id, tool = %r.tool, "MCP drift for a non-MCP asset ignored");
@@ -214,7 +220,10 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
         // and what follows it is done, once more or at last. Approved since,
         // the tool is nobody's to take.
         let Some(next) = apply_report(&asset.connection_config, &r, &now) else {
-            if is_approved(&asset.connection_config, &r.tool) {
+            // Approved since, or taken off the catalogue: nothing was held.
+            let gone = announced.is_some() && !is_listed(&asset.connection_config, &r.tool);
+            if gone || is_approved(&asset.connection_config, &r.tool) {
+                correct_quarantine(state, announced.as_ref(), NOT_APPLIED_CONFLICT).await;
                 return Ok(());
             }
             applied = Some((asset, None));
@@ -314,8 +323,20 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
     Ok(())
 }
 
-/// `tool` is approved in the catalogue as it is.
+/// The catalogue holds `tool`, or the server's instructions.
+fn is_listed(config: &Value, tool: &str) -> bool {
+    if tool == INSTRUCTIONS_KEY {
+        return crate::services::mcp_discover::instructions_from_config(config).is_some();
+    }
+    catalog_from_config(config).iter().any(|t| t.name == tool)
+}
+
+/// `tool`, or the server's instructions, is approved in the catalogue as it is.
 fn is_approved(config: &Value, tool: &str) -> bool {
+    if tool == INSTRUCTIONS_KEY {
+        return crate::services::mcp_discover::instructions_from_config(config)
+            .is_some_and(|i| i.status == ToolCatalogStatus::Approved);
+    }
     catalog_from_config(config)
         .iter()
         .any(|t| t.name == tool && t.status == Some(ToolCatalogStatus::Approved))
@@ -450,10 +471,21 @@ pub async fn handle_unverifiable(
             tracing::warn!(asset_id = %asset_id, "MCP unverifiable for a non-MCP asset ignored");
             return Ok(());
         }
+        // As for a drift: the visit that reports must be on this server.
+        if !audited {
+            let visit = {
+                let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+                mcp_visit_of(&mut conn, session_id).await
+            };
+            let visit = visit.map_err(|e| format!("session lookup: {e}"))?;
+            if visit.is_none_or(|(_, on)| on != asset.id) {
+                return refuse_report(state, session_id, asset_id, UNVERIFIABLE_CHANGE_TOOL).await;
+            }
+        }
         // Critical: the event is confirmed by the audit before anything is
         // noted; refused, nothing is acknowledged and the proxy resends.
         if !audited {
-            crate::services::emit_audit_critical(
+            confirmed(
                 state,
                 crate::ipc::AuditEvent::new(
                     shared::messages::AuditEventType::McpToolDefinitionDrift,
@@ -514,19 +546,34 @@ pub const DRIFT_REFUSED_EVENT: &str = "mcp_tool_drift_refused";
 /// `reason` of that refusal.
 pub const REFUSED_SESSION_NOT_ON_ASSET: &str = "session_not_on_asset";
 
+/// The line is written, or the report is not acknowledged: without an audit
+/// client too, once vauban-web needs one.
+async fn confirmed(state: &AppState, event: crate::ipc::AuditEvent) -> Result<(), String> {
+    if state.audit_client.is_none() {
+        return crate::services::audit::without_a_client();
+    }
+    let sent = crate::services::emit_audit_critical(state, event).await;
+    sent.map_err(|e| e.to_string())
+}
+
 /// Refuse a drift report whose visit is not on its asset: audited, then
 /// acknowledged (resending it would change nothing). Not confirmed by the
 /// audit, it is not acknowledged and the proxy sends it again.
-async fn refuse_report(state: &AppState, r: &DriftReport) -> Result<(), String> {
-    tracing::warn!(session_id = %r.session_id, asset_id = %r.asset_id, tool = %r.tool, "MCP drift report refused: the visit is not on the asset");
+async fn refuse_report(
+    state: &AppState,
+    session_id: &str,
+    asset_id: &str,
+    tool: &str,
+) -> Result<(), String> {
+    tracing::warn!(session_id = %session_id, asset_id = %asset_id, tool = %tool, "MCP drift report refused: the visit is not on the asset");
     let details = serde_json::json!({
         "event": DRIFT_REFUSED_EVENT,
         "reason": REFUSED_SESSION_NOT_ON_ASSET,
-        "asset": r.asset_id,
-        "session_id": r.session_id,
-        "tool": r.tool,
+        "asset": asset_id,
+        "session_id": session_id,
+        "tool": tool,
     });
-    crate::services::emit_audit_critical(
+    confirmed(
         state,
         crate::ipc::AuditEvent::new(
             shared::messages::AuditEventType::McpToolDefinitionDrift,

@@ -22,6 +22,23 @@ pub(crate) const DISCOVER_DEADLINE: Duration = Duration::from_secs(15);
 /// server card and the escaping of the JSON text.
 pub(crate) const MAX_DISCOVER_BYTES: usize = shared::ipc::MAX_MESSAGE_SIZE - 32 * 1024;
 
+/// Most bytes of everything a discovery hands to web, with room for the
+/// envelope of the IPC message. Past it the message would not leave, and web
+/// would say that the server is slow.
+pub(crate) const MAX_DISCOVERED_BYTES: usize = shared::ipc::MAX_MESSAGE_SIZE - 1024;
+
+/// Most characters kept of why a discovery failed: the server may have
+/// written it.
+const MAX_ERROR_CHARS: usize = 1024;
+
+/// `error`, cut to what web shows.
+pub(crate) fn bounded(error: String) -> String {
+    match error.char_indices().nth(MAX_ERROR_CHARS) {
+        Some((end, _)) => format!("{}…", &error[..end]),
+        None => error,
+    }
+}
+
 /// Fields of a tool that Vauban reads; the rest stays with the server.
 const CARD_FIELDS: [&str; 6] = [
     "name",

@@ -802,7 +802,7 @@ pub async fn create_mcp_access_rule_web(
                 &data,
                 &auth_user.uuid,
             );
-            let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
+            crate::services::rule_revoke::revoke_sessions_for_rule_change(
                 &state,
                 &info.name,
                 &[crate::services::rule_revoke::RuleCohort {
@@ -1184,7 +1184,7 @@ pub async fn update_mcp_access_rule_web(
                     asset_group_id: data.asset_group_id,
                 });
             }
-            let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
+            crate::services::rule_revoke::revoke_sessions_for_rule_change(
                 &state,
                 &data.name,
                 &cohorts,
@@ -1259,7 +1259,7 @@ pub async fn delete_mcp_access_rule_web(
         .await
     {
         Ok(()) => {
-            let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
+            crate::services::rule_revoke::revoke_sessions_for_rule_change(
                 &state,
                 &previous.name,
                 &[crate::services::rule_revoke::RuleCohort {

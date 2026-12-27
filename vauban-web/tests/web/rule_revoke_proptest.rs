@@ -174,8 +174,7 @@ async fn run_case(app: &TestApp, state: &vauban_web::AppState, mcp: &IpcChannel,
         }],
         None,
     )
-    .await
-    .unwrap();
+    .await;
 
     let wire = shared::access_rule_revoke::wire_reason(RULE_NAME);
     let sentence = shared::access_rule_revoke::sentence(RULE_NAME);
@@ -223,8 +222,7 @@ async fn run_case(app: &TestApp, state: &vauban_web::AppState, mcp: &IpcChannel,
         }],
         None,
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(again, 0, "{case:?}");
     assert!(
         drain(mcp).await.is_empty(),
@@ -245,9 +243,7 @@ async fn an_empty_change_ends_nothing() {
     state.proxy_mcp = Some(Arc::clone(&client));
     client.set_runtime(state.clone());
 
-    let ended = revoke_sessions_for_rule_change(&state, "unused", &[], None)
-        .await
-        .unwrap();
+    let ended = revoke_sessions_for_rule_change(&state, "unused", &[], None).await;
     assert_eq!(ended, 0);
     assert!(drain(&mcp).await.is_empty(), "no cohort, so no terminate");
 }

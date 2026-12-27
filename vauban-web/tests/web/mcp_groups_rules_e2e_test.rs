@@ -666,3 +666,54 @@ async fn attack_an_old_zero_duration_neither_cuts_nor_hides_a_limit() {
     assert!(left.num_seconds() <= 600 && left.num_seconds() > 500);
     test_db::cleanup(&mut conn).await;
 }
+
+/// An SSH rule may have a duration of zero; made an MCP rule, it would have
+/// no limit. The API asks for one, and an old MCP rule without a limit can
+/// still be switched off.
+#[tokio::test]
+#[serial]
+async fn limit_a_rule_that_becomes_an_mcp_rule_never_keeps_no_limit() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "gr_zero").await;
+    let api = Api::new(app, &f);
+    let mut conn = app.get_conn().await;
+    let ug: Uuid = vauban_groups::table
+        .filter(vauban_groups::id.eq(f.ug_id))
+        .select(vauban_groups::uuid)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let made = api
+        .server
+        .post("/api/v1/access-rules")
+        .add_header(AUTHORIZATION, app.api_key_header(&api.key))
+        .json(
+            &json!({"name": "was ssh", "user_group_uuid": ug, "asset_group_uuid": f.ag_uuid,
+            "allowed_protocols": ["ssh"], "max_session_duration": 0}),
+        )
+        .await;
+    assert_eq!(made.status_code().as_u16(), 200, "{}", made.text());
+    let id = made.json::<Value>()["uuid"].as_str().unwrap().to_string();
+    let mcp = json!({"allowed_protocols": ["mcp"]});
+    let r = api.put(app, &id, mcp).await;
+    assert_eq!(r.status_code().as_u16(), 400, "{}", r.text());
+    let r = api
+        .put(
+            app,
+            &id,
+            json!({"allowed_protocols": ["mcp"], "max_session_duration": 600}),
+        )
+        .await;
+    assert_eq!(r.status_code().as_u16(), 200, "{}", r.text());
+
+    use vauban_web::schema::access_rules;
+    diesel::update(
+        access_rules::table.filter(access_rules::uuid.eq(Uuid::parse_str(&id).unwrap())),
+    )
+    .set(access_rules::max_session_duration.eq(0))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let r = api.put(app, &id, json!({"is_active": false})).await;
+    assert_eq!(r.status_code().as_u16(), 200, "{}", r.text());
+}

@@ -435,8 +435,8 @@ async fn creating_a_forwarding_asset_is_audited_first() {
     let (quiet, none) = bench(app, false);
     let host = create_mcp(&quiet, app, &f, "off").await;
     assert!(
-        by_hostname(app, &host).await.is_some(),
-        "no forwarding change, no critical line: the save is not held back"
+        by_hostname(app, &host).await.is_none(),
+        "no identity goes there: the creation itself is not in the audit log"
     );
     assert!(forwarding_lines(&none).is_empty());
     let mut conn = app.get_conn().await;
@@ -717,6 +717,38 @@ async fn battle_a_disapproval_overtaken_after_its_audit_is_corrected_as_stale() 
     assert_eq!(said.len(), 2, "{said:?}");
     assert_eq!(said[1]["action"], "mcp_disapprove_tool_not_applied");
     assert_eq!(said[1]["reason"], "stale");
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: an edit that turns forwarding on also carries the route of a SQL
+/// asset, which an MCP server has not. It is refused before anything is
+/// announced: no line says that forwarding is on.
+#[tokio::test]
+#[serial]
+async fn attack_a_refused_edit_leaves_no_forwarding_line() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "aa_fwd_sql").await;
+    let (server, log) = bench(app, true);
+    let host = create_mcp(&server, app, &f, "off").await;
+    let asset = by_hostname(app, &host).await.unwrap();
+    let port = asset.port.to_string();
+    let form = [
+        ("name", asset.name.as_str()),
+        ("hostname", asset.hostname.as_str()),
+        ("port", port.as_str()),
+        ("status", "online"),
+        ("mcp_forward_identity", "on"),
+        ("db_tls_server_name", "db.contoso.com"),
+    ];
+    let path = format!("/assets/manage/{}/edit", asset.uuid);
+    let said = post(&server, app, &f, &path, &form).await;
+    let why = vauban_web::services::db_route::DbRouteRefusal::NotASqlAsset.to_string();
+    assert!(said.contains(&why), "{said}");
+    let after = by_hostname(app, &host).await.unwrap();
+    assert_eq!(after.connection_config, asset.connection_config);
+    let said = forwarding_lines(&log);
+    assert!(said.is_empty(), "{said:?}");
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }

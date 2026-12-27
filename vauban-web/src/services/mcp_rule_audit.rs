@@ -11,7 +11,7 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::ipc::AuditEvent;
 use crate::services::audit::{announce, correct};
-use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, look};
+use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, edit_seen, look};
 use serde_json::Value;
 use shared::messages::{AccessRuleData, AccessRuleInfo, AuditEventType};
 
@@ -57,6 +57,14 @@ enum Made {
     ServerGroup(bool),
     /// The asset names the server the line says.
     ServerMoved,
+    /// The row of the MCP server, stamped `.1`, has the stamp `.2`.
+    ServerEdited(
+        uuid::Uuid,
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+    ),
+    /// The MCP server exists.
+    ServerCreated(uuid::Uuid),
 }
 
 fn parsed(details: &str) -> Value {
@@ -137,6 +145,33 @@ impl RuleChange {
             details: parsed(details),
             actor: actor.to_string(),
             made: Made::ServerMoved,
+        }
+    }
+
+    /// An edit of an MCP server that names the same one: its secret may be
+    /// another. `before` and `now` are the stamps of its row.
+    #[must_use]
+    pub fn server_edited(
+        asset: uuid::Uuid,
+        (before, now): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+        actor: &str,
+    ) -> Self {
+        Self {
+            event_type: AuditEventType::AssetUpdated,
+            details: serde_json::json!({"asset": asset}),
+            actor: actor.to_string(),
+            made: Made::ServerEdited(asset, before, now),
+        }
+    }
+
+    /// An MCP server about to be created.
+    #[must_use]
+    pub fn server_created(asset: uuid::Uuid, name: &str, actor: &str) -> Self {
+        Self {
+            event_type: AuditEventType::AssetCreated,
+            details: serde_json::json!({"asset": asset, "name": name}),
+            actor: actor.to_string(),
+            made: Made::ServerCreated(asset),
         }
     }
 
@@ -288,6 +323,19 @@ impl RuleChange {
                 })
                 .await
             }
+            Made::ServerEdited(asset, before, now) => {
+                settled("edit of a server", || {
+                    edit_seen(state, *asset, (*before, *now))
+                })
+                .await
+            }
+            Made::ServerCreated(asset) => {
+                settled("creation of a server", || async {
+                    let made = server_exists(state, *asset).await?;
+                    Ok(Seen::made_or_before(made.then_some(())))
+                })
+                .await
+            }
             Made::Joined {
                 group_id,
                 member_id,
@@ -371,6 +419,18 @@ async fn server_in(state: &AppState, group: &str, asset: &str) -> Result<bool, S
     .get_result(&mut conn)
     .await
     .map_err(|e| e.to_string())
+}
+
+async fn server_exists(state: &AppState, asset: uuid::Uuid) -> Result<bool, String> {
+    use crate::schema::assets;
+    use diesel::dsl::{exists, select};
+    use diesel::{ExpressionMethods, QueryDsl};
+    use diesel_async::RunQueryDsl;
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    select(exists(assets::table.filter(assets::uuid.eq(asset))))
+        .get_result(&mut conn)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The server the asset names now, as its audit line writes it.
@@ -510,6 +570,19 @@ pub async fn announce_group_deletion(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Attack: a rule access could not read is not a rule that is gone: the
+    /// log would call it deleted, or never made, while it gives its rights.
+    #[test]
+    fn attack_a_rule_that_could_not_be_read_is_not_gone() {
+        let said = |s: &str| AppError::Ipc(s.into());
+        assert!(is_not_found(&said(
+            "Access rule not found: Record not found"
+        )));
+        assert!(!is_not_found(&said(
+            "Access rule could not be read: server closed the connection"
+        )));
+    }
 
     /// Wire: the two lines of a creation that was not made.
     #[test]

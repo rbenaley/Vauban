@@ -27,9 +27,10 @@
 //! `submit_access_request`, `request-access`, `/sessions/request`,
 //! `wss://` or `WebSocket`. The admin zone is structurally session-free.
 use super::*;
+use crate::handlers::api::manage_assets::{NAME_TOO_LONG, name_fits};
 use crate::models::asset::{Asset, AssetStatus, AssetType};
 use crate::services::asset_credentials::{KeyPair, apply_mcp_transport, seal, seal_failure};
-use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate, Seen, answer_lost, fate};
+use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate};
 use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 use crate::services::mcp_rule_audit::RuleChange;
 
@@ -436,6 +437,9 @@ pub async fn create_asset_web(
     let now = chrono::Utc::now();
 
     let sanitized_name = sanitize(form.name.trim());
+    if parsed_asset_type == AssetType::Mcp && !name_fits(&sanitized_name) {
+        return flash_redirect(flash.error(NAME_TOO_LONG), &create_form_draft_path(&form));
+    }
     let sanitized_description =
         sanitize_opt(form.description.as_ref().filter(|s| !s.is_empty()).cloned());
 
@@ -578,23 +582,42 @@ pub async fn create_asset_web(
         );
     }
 
-    let mut conn = match state.db_pool.get().await {
+    // An MCP server is in the audit log before it exists.
+    let change = (parsed_asset_type == AssetType::Mcp)
+        .then(|| RuleChange::server_created(new_uuid, &sanitized_name, &auth_user.uuid));
+    let refused = match &change {
+        Some(change) => change.announce(&state).await.err(),
+        None => None,
+    };
+    let ready = match refused {
+        Some(said) => Err((said, "audit_not_confirmed")),
+        None => match state.db_pool.get().await {
+            Ok(conn) => Ok(conn),
+            Err(e) => {
+                tracing::error!(error = %e, "asset not created: no database connection");
+                if let Some(change) = &change {
+                    change.not_written(&state).await;
+                }
+                Err((
+                    "Database connection error. Please try again.",
+                    "not_created",
+                ))
+            }
+        },
+    };
+    let mut conn = match ready {
         Ok(conn) => conn,
-        Err(e) => {
-            tracing::error!(error = %e, "asset not created: no database connection");
+        Err((said, reason)) => {
             if let Some(ref details) = forwarding {
                 crate::services::mcp_identity_key::correct_forwarding(
                     &state,
                     &auth_user.uuid,
                     details,
-                    "not_created",
+                    reason,
                 )
                 .await;
             }
-            return flash_redirect(
-                flash.error("Database connection error. Please try again."),
-                "/assets/manage/new",
-            );
+            return flash_redirect(flash.error(said), "/assets/manage/new");
         }
     };
 
@@ -639,20 +662,9 @@ pub async fn create_asset_web(
     drop(conn);
 
     let mut why = "not_created";
-    if let (Err(e), Some(_)) = (&result, &forwarding) {
-        let created = || async {
-            let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-            a::assets
-                .filter(a::uuid.eq(new_uuid))
-                .select(a::id)
-                .first::<i32>(&mut conn)
-                .await
-                .optional()
-                .map(Seen::made_or_before)
-                .map_err(|e| e.to_string())
-        };
-        match fate("asset created", answer_lost(e), created).await {
-            Fate::Made(_) => result = Ok(1),
+    if let (Err(e), Some(change)) = (&result, &change) {
+        match change.write_failed(&state, e).await {
+            Fate::Made(()) => result = Ok(1),
             Fate::Unknown => why = OUTCOME_UNKNOWN,
             Fate::NotMade => {}
         }
@@ -670,14 +682,14 @@ pub async fn create_asset_web(
     }
     match result {
         Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
+            if change.is_none() {
+                let line = serde_json::json!({"asset": new_uuid, "name": sanitized_name});
+                let event = crate::ipc::AuditEvent::new(
                     shared::messages::AuditEventType::AssetCreated,
-                    format!(r#"{{"asset":"{}","name":"{}"}}"#, new_uuid, sanitized_name),
-                )
-                .user(auth_user.uuid.clone()),
-            );
+                    line.to_string(),
+                );
+                crate::services::emit_audit(&state, event.user(auth_user.uuid.clone()));
+            }
             flash_redirect(
                 flash.success(format!("Asset '{}' created successfully", sanitized_name)),
                 &format!("/assets/manage/{}", new_uuid),
@@ -2278,6 +2290,39 @@ pub async fn update_asset_web(
             &format!("/assets/manage/{asset_uuid}/edit"),
         );
     }
+    // Route of a SQL asset: the form carries the whole route. Checked
+    // by the service the API uses; the revision moves when anything a
+    // connection is routed by or trusts has changed.
+    let edit_path = format!("/assets/manage/{asset_uuid}/edit");
+    let db_fields = crate::services::db_route::fields_from_form(
+        form.db_route_mode.as_deref(),
+        form.db_gateway_asset_uuid.as_deref(),
+        form.db_tls_server_name.as_deref(),
+        form.db_tls_ca_pem.as_deref(),
+        form.db_tls_cert_pin.as_deref(),
+        form.db_database.as_deref(),
+        if effective_asset_type.is_sql() {
+            // A blank account keeps the stored role.
+            form.ssh_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(Some(existing.connection_username.as_str()))
+        } else {
+            None
+        },
+    );
+    // Refused before anything is announced: no line tells an edit that is
+    // not made.
+    if !effective_asset_type.is_sql()
+        && let Err(e) = crate::services::db_route::refuse_on_non_sql(&db_fields)
+    {
+        return htmx_or_flash_redirect(&headers, flash.error(e.to_string()), &edit_path);
+    }
+    let sanitized_name = sanitize(&form.name);
+    if effective_asset_type == AssetType::Mcp && !name_fits(&sanitized_name) {
+        return htmx_or_flash_redirect(&headers, flash.error(NAME_TOO_LONG), &edit_path);
+    }
     // A forwarding asset gets its identity signing pair only when the vault
     // can seal it: a private key never rests in clear in the database.
     // Without a vault the open is refused until a key is sealed.
@@ -2323,31 +2368,8 @@ pub async fn update_asset_web(
         );
     }
 
-    let sanitized_name = sanitize(&form.name);
     let sanitized_description = sanitize_opt(form.description.clone());
 
-    // Route of a SQL asset: the form carries the whole route. Checked
-    // by the service the API uses; the revision moves when anything a
-    // connection is routed by or trusts has changed.
-    let edit_path = format!("/assets/manage/{asset_uuid}/edit");
-    let db_fields = crate::services::db_route::fields_from_form(
-        form.db_route_mode.as_deref(),
-        form.db_gateway_asset_uuid.as_deref(),
-        form.db_tls_server_name.as_deref(),
-        form.db_tls_ca_pem.as_deref(),
-        form.db_tls_cert_pin.as_deref(),
-        form.db_database.as_deref(),
-        if effective_asset_type.is_sql() {
-            // A blank account keeps the stored role.
-            form.ssh_username
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or(Some(existing.connection_username.as_str()))
-        } else {
-            None
-        },
-    );
     let mut new_route_columns: Option<(String, Option<i32>, Option<String>, i32)> = None;
     let mut conn = match state.db_pool.get().await {
         Ok(conn) => conn,
@@ -2418,8 +2440,6 @@ pub async fn update_asset_web(
             resolved.route.tls_server_name().map(str::to_string),
             revision,
         ));
-    } else if let Err(e) = crate::services::db_route::refuse_on_non_sql(&db_fields) {
-        return htmx_or_flash_redirect(&headers, flash.error(e.to_string()), &edit_path);
     }
     // An SSH asset used as a gateway: when its address or its port
     // changes, the SQL assets behind it are re-versioned.
@@ -2446,12 +2466,12 @@ pub async fn update_asset_web(
         form.port,
         &connection_config,
     );
-    // Where the agents' calls go, and whose identity goes with them: in the
-    // audit log first, with no connection held meanwhile.
-    let mut moved = None;
-    if mcp_upstream_moved {
-        drop(conn);
-        let change = RuleChange::server_moved(
+    // Every edit of an MCP server is in the audit log first, with no
+    // connection held meanwhile: where the agents' calls go, whose identity
+    // goes with them, the secret Vauban signs in with.
+    let stamp = Utc::now();
+    let change = if mcp_upstream_moved {
+        Some(RuleChange::server_moved(
             &crate::services::mcp_session::mcp_upstream_change_details(
                 &existing,
                 form.hostname.trim(),
@@ -2459,7 +2479,15 @@ pub async fn update_asset_web(
                 &connection_config,
             ),
             &auth_user.uuid,
-        );
+        ))
+    } else {
+        (effective_asset_type == AssetType::Mcp).then(|| {
+            let stamps = (existing.updated_at, stamp);
+            RuleChange::server_edited(asset_uuid, stamps, &auth_user.uuid)
+        })
+    };
+    if let Some(change) = &change {
+        drop(conn);
         let refused = match change.announce(&state).await {
             Err(said) => Some((said, "audit_not_confirmed")),
             Ok(()) => None,
@@ -2492,7 +2520,6 @@ pub async fn update_asset_web(
                 return htmx_or_flash_redirect(&headers, flash.error(said), &edit_path);
             }
         };
-        moved = Some(change);
     }
 
     // Written only over the row this request read and validated the
@@ -2520,7 +2547,7 @@ pub async fn update_asset_web(
         )
         .expression()),
         a::connection_username.eq(updated_username),
-        a::updated_at.eq(Utc::now()),
+        a::updated_at.eq(stamp),
         a::updated_by_id.eq(actor_id),
         a::db_route_mode.eq(new_route_columns.as_ref().map(|c| c.0.clone())),
         a::ssh_gateway_asset_id.eq(new_route_columns.as_ref().and_then(|c| c.1)),
@@ -2538,7 +2565,7 @@ pub async fn update_asset_web(
         Err(_) => Some("database_error"),
         Ok(_) => None,
     };
-    if let Some(change) = &moved {
+    if let Some(change) = &change {
         match &result {
             Ok(0) => change.not_written(&state).await,
             Err(e) => match change.write_failed(&state, e).await {
@@ -2550,30 +2577,6 @@ pub async fn update_asset_web(
                 Fate::NotMade => {}
             },
             Ok(_) => {}
-        }
-    } else if let (Err(e), Some(_)) = (&result, &forwarding) {
-        // Only the signing pair is new: the server did not move.
-        let kept = || async {
-            let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-            let now: serde_json::Value = a::assets
-                .filter(a::uuid.eq(asset_uuid))
-                .select(a::connection_config)
-                .first(&mut conn)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(crate::services::mcp_identity_key::key_seen(
-                now,
-                &existing.connection_config,
-                &connection_config,
-            ))
-        };
-        match fate("identity key", answer_lost(e), kept).await {
-            Fate::Made(_) => {
-                lost = None;
-                result = Ok(1);
-            }
-            Fate::Unknown => lost = Some(OUTCOME_UNKNOWN),
-            Fate::NotMade => {}
         }
     }
     if let (Some(reason), Some(details)) = (lost, forwarding.as_ref()) {
@@ -2595,15 +2598,13 @@ pub async fn update_asset_web(
             &format!("/assets/manage/{asset_uuid}/edit"),
         ),
         Ok(_) => {
-            if moved.is_none() {
-                crate::services::emit_audit(
-                    &state,
-                    crate::ipc::AuditEvent::new(
-                        shared::messages::AuditEventType::AssetUpdated,
-                        format!(r#"{{"asset":"{asset_uuid}"}}"#),
-                    )
-                    .user(auth_user.uuid.clone()),
+            if change.is_none() {
+                let line = serde_json::json!({"asset": asset_uuid}).to_string();
+                let event = crate::ipc::AuditEvent::new(
+                    shared::messages::AuditEventType::AssetUpdated,
+                    line,
                 );
+                crate::services::emit_audit(&state, event.user(auth_user.uuid.clone()));
             }
             if mcp_upstream_moved {
                 crate::services::session_termination::end_visits_on_reconfigured_asset(

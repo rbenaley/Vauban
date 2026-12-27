@@ -1499,7 +1499,11 @@ async fn load_access_rule_by_uuid(
         .select(access_rule_columns!())
         .first(conn)
         .await
-        .map_err(|e| format!("Access rule not found: {}", e))?;
+        .map_err(|e| match e {
+            diesel::result::Error::NotFound => format!("Access rule not found: {e}"),
+            // Said missing, a rule that is there would be told deleted.
+            e => format!("Access rule could not be read: {e}"),
+        })?;
 
     Ok(to_access_rule_info(row))
 }
@@ -2314,10 +2318,7 @@ async fn handle_list_access_rules(conn: &mut DbConnection, page: IpcPageParams) 
                 rows.truncate(base_limit as usize);
             }
             let infos: Vec<AccessRuleInfo> = rows.into_iter().map(to_access_rule_info).collect();
-            AccessResponse::AccessRulePage(IpcPage {
-                items: infos,
-                has_more,
-            })
+            AccessResponse::AccessRulePage(shared::ipc::page_that_fits(infos, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to list access rules: {}", e)),
     }
@@ -8828,6 +8829,33 @@ mod tests {
         )
         .await;
         assert!(matches!(out, AccessResponse::Error(_)), "{out:?}");
+    }
+
+    /// Attack: a rule the database could not give is not said missing:
+    /// vauban-web would write in the log that it is deleted, or never made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attack_a_rule_that_cannot_be_read_is_not_said_missing() {
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://vauban_test:vauban_test@localhost/vauban_test".to_string()
+        });
+        let ask = async |pool: &DbPool| {
+            let uuid = Uuid::new_v4().to_string();
+            let out = handle_access_request(pool, AccessRequest::GetAccessRule { uuid }).await;
+            let AccessResponse::AccessRule(Err(said)) = out else {
+                panic!("{out:?}")
+            };
+            said
+        };
+        let missing = ask(&test_pool().await).await;
+        assert!(missing.contains("not found"), "{missing}");
+        let blind = format!("{url}?options=-csearch_path%3Dnowhere");
+        let blind = AsyncDieselConnectionManager::<AsyncPgConnection>::new(&blind);
+        let blind = ask(&Pool::builder(blind).max_size(1).build().unwrap()).await;
+        assert!(
+            blind.starts_with("Access rule could not be read"),
+            "{blind}"
+        );
+        assert!(!blind.to_lowercase().contains("not found"), "{blind}");
     }
 
     /// Battle: readers compute the MCP effective tools while a writer flips

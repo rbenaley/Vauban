@@ -9,7 +9,7 @@
 
 use crate::tcp_resolve::{self, AddrDecision};
 use crate::{ChildState, McpConnectBudget};
-use shared::ipc::send_fd;
+use shared::ipc::send_fd_now;
 use shared::messages::Message;
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, TcpStream};
@@ -23,6 +23,10 @@ use tracing::{debug, error, info, warn};
 pub const MAX_CONNECTS: usize = 64;
 /// Of these, to one `(host, port)`.
 pub const MAX_CONNECTS_PER_SERVER: usize = 16;
+
+/// What an open reads back while the MCP proxy is stopped: nobody would take
+/// the connection.
+pub const PROXY_STOPPED: &str = "The MCP proxy is not running";
 
 /// What a request past one of these limits reads back.
 pub const CONNECTS_BUSY: &str = "Too many MCP connections are being opened; try again";
@@ -225,7 +229,7 @@ fn hand_over(done: Done, children: &HashMap<String, ChildState>, budget: &Mutex<
         began,
         result,
     } = done;
-    let same = |key: &str, pid: i32| children.get(key).filter(|c| c.pid == pid);
+    let same = |key: &str, pid: i32| children.get(key).filter(|c| c.pid == pid && pid > 0);
     let (Some(requester), Some(proxy)) = (
         same(&asked.requester, asked.requester_pid),
         same("proxy_mcp", asked.proxy_pid),
@@ -261,7 +265,9 @@ fn hand_over(done: Done, children: &HashMap<String, ChildState>, budget: &Mutex<
         return refuse("FD passing not available for target service".into());
     };
     // The socket first: the proxy looks for it as soon as it reads the word.
-    if let Err(e) = send_fd(fd_socket.as_raw_fd(), stream.as_raw_fd()) {
+    // Never waited for: this is the loop of every service, and a proxy that
+    // hangs takes no more of them.
+    if let Err(e) = send_fd_now(fd_socket.as_raw_fd(), stream.as_raw_fd()) {
         return refuse(format!("Failed to pass connection to proxy: {e}"));
     }
     if let Err(e) = proxy.channel.send(&answer(true, None)) {

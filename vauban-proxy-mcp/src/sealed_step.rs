@@ -133,7 +133,8 @@ pub struct SealedStep {
     ticket: Option<HitlPending>,
     may_have_sent: Arc<AtomicBool>,
     /// The tool of a call whose intent is recorded and whose result is not
-    /// yet: a dropped request writes it as `unknown`.
+    /// yet: a dropped request writes it, as `unknown` once it may have been
+    /// sent, as `refused` before.
     owed: Option<(String, Option<String>, serde_json::Value)>,
     user_id: Option<String>,
 }
@@ -155,7 +156,7 @@ impl SealedStep {
         }
     }
 
-    /// The call's intent is on record: its result is owed.
+    /// The call's intent goes on record now: its result is owed.
     pub fn owe_result(&mut self, tool: &str, rpc_id: &serde_json::Value) {
         self.owed = Some((tool.to_string(), self.user_id.clone(), rpc_id.clone()));
     }
@@ -220,6 +221,11 @@ impl Drop for SealedStep {
         } else {
             mandate::StepOutcome::NotSent
         };
+        let result = if sent {
+            crate::audit::ToolCallOutcome::Unknown
+        } else {
+            crate::audit::ToolCallOutcome::Refused
+        };
         warn!(session_id = %self.session_id, may_have_sent = sent, "tools/call dropped before it was settled");
         let state = self.state.clone();
         let sid = self.session_id.clone();
@@ -231,7 +237,7 @@ impl Drop for SealedStep {
                         &sid,
                         user.as_deref(),
                         &tool,
-                        crate::audit::ToolCallOutcome::Unknown,
+                        result,
                         REQUEST_DROPPED,
                         None,
                         &rpc_id,

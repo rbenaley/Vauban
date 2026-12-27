@@ -3,7 +3,7 @@
 /// Asset group table operations delegate to AccessIpcClient when available,
 /// with fallback to direct SQL when IPC is not configured.
 use super::*;
-use crate::services::mcp_lost_answer::Fate;
+use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate};
 use crate::services::mcp_rule_audit::{RuleChange, announce_group_deletion, announced_rules};
 
 /// Parse an RFC3339 timestamp and render it in the browser timezone
@@ -825,15 +825,19 @@ pub async fn asset_group_add_asset(
             Ok(_) => {}
             Err(e) => {
                 drop(conn);
+                let mut said = "Failed to add assets to group. Please try again.";
                 // The one that failed may have joined all the same.
                 if let Some(at) = joining.iter().position(|(id, _)| *id == aid) {
                     let (_, change) = joining.swap_remove(at);
                     let left = change.write_failed(&state, &e).await;
                     added += usize::from(left != Fate::NotMade);
+                    if left == Fate::Unknown {
+                        said = ASSET_CHANGE_UNKNOWN;
+                    }
                 }
                 stopped_joining(&state, &joining, added).await;
                 return flash_redirect(
-                    flash.error("Failed to add assets to group. Please try again."),
+                    flash.error(said),
                     &format!("/assets/manage/groups/{}/add-asset", uuid_str),
                 );
             }
@@ -1071,11 +1075,22 @@ pub async fn asset_group_remove_asset(
     // The audit takes its time: no connection waits for it.
     drop(conn);
 
+    let mut said = "Failed to remove asset from group. Please try again.";
     if let Some(change) = &announced {
         match &deleted {
             Ok(0) => change.not_written(&state).await,
-            Err(e) if change.write_failed(&state, e).await == Fate::Made(()) => deleted = Ok(1),
-            _ => {}
+            Err(e) => match change.write_failed(&state, e).await {
+                Fate::Made(()) => deleted = Ok(1),
+                // Out of the group, or perhaps: the visits are looked at.
+                Fate::Unknown => {
+                    said = ASSET_CHANGE_UNKNOWN;
+                    let by = crate::services::session_termination::decided_by;
+                    let by = by(&state, &auth_user.uuid).await;
+                    crate::services::mcp_recheck::notify_policy_changed(&state, by).await;
+                }
+                Fate::NotMade => {}
+            },
+            Ok(_) => {}
         }
     }
     match deleted {
@@ -1117,7 +1132,7 @@ pub async fn asset_group_remove_asset(
         }
         Err(_) => htmx_or_flash_redirect(
             &headers,
-            flash.error("Failed to remove asset from group. Please try again."),
+            flash.error(said),
             &format!("/assets/manage/groups/{}", group_uuid),
         ),
     }

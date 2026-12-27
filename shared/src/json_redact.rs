@@ -561,6 +561,7 @@ fn loose_pass(s: &str, depth: usize, escaped: bool) -> String {
     let mut pending: Vec<PendingValue> = Vec::new();
     // A `'` never closed: no later one opens a key.
     let mut single_open = true;
+    let mut comments = Comments::default();
     // Keys whose comments ended at one place, by that place.
     let mut commented: HashMap<usize, usize> = HashMap::new();
     let mut i = 0;
@@ -606,9 +607,13 @@ fn loose_pass(s: &str, depth: usize, escaped: bool) -> String {
         j += run_len(&v[j..], |c| c.is_ascii_whitespace());
         // A comment may stand between a key and its colon too.
         if v.get(j) == Some(&b'/')
-            && let Some(at) = skip_comments(v, j)
+            && let Some(at) = comments.skip(v, j)
             && v.get(at) == Some(&b':')
         {
+            // Nothing reads it below: what it quotes may be a secret.
+            if v[j..at].iter().any(|c| matches!(c, b'"' | b'\'')) {
+                edits.push((raw(j), raw(at), EDIT_MASK, REDACTED.to_string()));
+            }
             j = at;
         }
         if v.get(j) != Some(&b':') {
@@ -670,11 +675,15 @@ fn loose_pass(s: &str, depth: usize, escaped: bool) -> String {
         if sensitive || is_value || is_name {
             // Comments before the value hide nothing; one never closed
             // runs to the end: nothing after it is read.
-            let Some(at) = skip_comments(v, j) else {
+            let Some(at) = comments.skip(v, j) else {
                 if sensitive || is_value {
                     edits.push((raw(j), raw(v.len()), EDIT_MASK, REDACTED.to_string()));
+                    break;
                 }
-                break;
+                // The name of a pair hides nothing itself: the text after it
+                // is read on, `//` being perhaps no comment at all.
+                i = j;
+                continue;
             };
             if at > j {
                 let keys = commented.entry(at).or_default();
@@ -688,6 +697,11 @@ fn loose_pass(s: &str, depth: usize, escaped: bool) -> String {
             }
             if sensitive {
                 if let Some((start, end, next)) = loose_value_span(v, at, &key) {
+                    // Nothing reads the comment below: what it quotes may be
+                    // a secret.
+                    if v[j..at].iter().any(|c| matches!(c, b'"' | b'\'')) {
+                        edits.push((raw(j), raw(at), EDIT_MASK, REDACTED.to_string()));
+                    }
                     edits.push((raw(start), raw(end), EDIT_MASK, REDACTED.to_string()));
                     i = next;
                     continue;
@@ -783,21 +797,60 @@ fn at_key_position(v: &[u8], i: usize) -> bool {
     i > blanks && matches!(v[i - blanks - 1], b'{' | b',')
 }
 
-/// Past the comments (`/* … */`, `// …` up to the line's end) and blanks
-/// at `j`; `None` when a comment never ends.
-fn skip_comments(v: &[u8], mut j: usize) -> Option<usize> {
-    loop {
-        let rest = &v[j..];
-        let len = if rest.starts_with(b"/*") {
-            rest[2..].windows(2).position(|w| w == b"*/")? + 4
-        } else if rest.starts_with(b"//") {
-            rest.iter().position(|&c| c == b'\n')?
-        } else {
-            return Some(j);
+/// Where the comments of one text end. Every key inside a comment asks for
+/// the end of the same one, so what was read once is kept: a text of nothing
+/// but keys in a comment costs one reading of it.
+#[derive(Default)]
+struct Comments {
+    /// The last search of `*/`, then of a line's end: from where, and what
+    /// was found. It holds for any search started between the two.
+    ends: [Option<(usize, Option<usize>)>; 2],
+    /// By the end of a comment: past those that follow it.
+    past: HashMap<usize, Option<usize>>,
+}
+
+impl Comments {
+    /// Past the comments (`/* … */`, `// …` up to the line's end) and blanks
+    /// at `j`; `None` when a comment never ends.
+    fn skip(&mut self, v: &[u8], mut j: usize) -> Option<usize> {
+        let mut walked = Vec::new();
+        let at = loop {
+            let rest = &v[j..];
+            let end = if rest.starts_with(b"/*") {
+                self.find(v, j + 2, b"*/").map(|at| at + 2)
+            } else if rest.starts_with(b"//") {
+                self.find(v, j, b"\n")
+            } else {
+                break Some(j);
+            };
+            let Some(end) = end else {
+                break None;
+            };
+            if let Some(known) = self.past.get(&end) {
+                break *known;
+            }
+            walked.push(end);
+            let blanks = run_len(&v[end..], |c| c.is_ascii_whitespace());
+            charge(blanks);
+            j = end + blanks;
         };
-        charge(len);
-        j += len;
-        j += run_len(&v[j..], |c| c.is_ascii_whitespace());
+        self.past.extend(walked.into_iter().map(|end| (end, at)));
+        at
+    }
+
+    fn find(&mut self, v: &[u8], from: usize, what: &[u8]) -> Option<usize> {
+        let last = &mut self.ends[what.len() % 2];
+        if let Some((start, found)) = *last
+            && start <= from
+            && found.is_none_or(|at| from <= at)
+        {
+            return found;
+        }
+        let found = v[from..].windows(what.len()).position(|w| w == what);
+        charge(found.unwrap_or(v.len() - from));
+        let found = found.map(|at| from + at);
+        *last = Some((from, found));
+        found
     }
 }
 
@@ -3399,6 +3452,14 @@ mod tests {
                 r#"{"name":"token","value":/*x*/"***","n":NaN}"#,
             ),
             (
+                r#"{"password":/* {"name":"X-Api-Key","value":"S2"} */"S1",}"#,
+                r#"{"password":***"***",}"#,
+            ),
+            (
+                r#"{"password":/* {'db/password':'S2'} */S1,"n":NaN}"#,
+                r#"{"password":******,"n":NaN}"#,
+            ),
+            (
                 r#"{"password": /* never closed "S3CRET""#,
                 r#"{"password": ***"#,
             ),
@@ -3759,9 +3820,11 @@ mod tests {
     /// must stay within a fixed number of byte reads per input byte.
     #[test]
     fn hostile_inputs_cost_linear_work() {
-        for unit in HOSTILE_UNITS {
-            let small = unit.repeat((64 << 10) / unit.len());
-            let big = unit.repeat((1 << 20) / unit.len());
+        // A `{` in front: what is no JSON is then read loosely.
+        for unit in HOSTILE_UNITS.iter().flat_map(|u| [("", u), ("{", u)]) {
+            let (head, unit) = unit;
+            let of = |size: usize| format!("{head}{}", unit.repeat(size / unit.len()));
+            let (small, big) = (of(64 << 10), of(1 << 20));
             let (w_small, w_big) = (work_of(&small), work_of(&big));
             assert!(
                 w_big <= WORK_PER_BYTE * big.len() as u64 + 4096,
@@ -3839,6 +3902,35 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Attack: a mebibyte of names, each followed by a comment nobody closes
+    /// or closed far away, before the colon. It held a worker for a minute.
+    /// A secret behind such a comment is still masked.
+    #[test]
+    fn attack_a_comment_before_every_colon_costs_linear_work() {
+        for unit in ["\"a\"/*", "\"a\"//", "\"a\"/*\"b\"//"] {
+            for tail in ["", "*/x", "\nx", "*/:1}", "\n:1}"] {
+                let text = format!("{{{}{tail}", unit.repeat((1 << 20) / unit.len()));
+                let work = work_of(&text);
+                assert!(
+                    work <= WORK_PER_BYTE * text.len() as u64 + 4096,
+                    "{unit:?} … {tail:?}: {work} reads"
+                );
+            }
+        }
+        for text in [
+            r#"{"password"/* "a"/* */:"S1",}"#,
+            "{\"password\"// \"a\"//\n/* x *//**/ :\"S1\",}",
+            r#"{"x"/* */,"password"/**/ /* */:"S1",}"#,
+            // What such a comment quotes itself, under a key of no secret.
+            r#"{"x"/* {"name":"X-Api-Key","value":"S1"} */:1,}"#,
+            r#"{"x"/* {'db/password':'S1'} */:1,}"#,
+            // `//` after the name of a pair, and no comment.
+            r#"{"name"://nas/share, "db/password":"S1"}"#,
+        ] {
+            assert!(!note(text).contains("S1"), "{text}");
         }
     }
 
@@ -3958,6 +4050,13 @@ mod tests {
         "{'a':",
         ",'",
         "{'a\\'",
+        "\"a\"/*",
+        "\"\"/*",
+        "\"a\"//",
+        "\"a\"/**/",
+        "/*\"a\"/**/",
+        "\"a\"//\"a\"/*",
+        "\"a\"//\n",
         "\"password\":/*",
         "\"password\"://",
         "\"password\":/**/",

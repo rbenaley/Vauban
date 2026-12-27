@@ -59,22 +59,50 @@ pub fn legacy_keys(store: &BTreeMap<String, String>, origin: &str) -> Vec<String
         .collect()
 }
 
-pub fn parse_store(text: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((host, pin)) = line.split_once(' ') else {
+/// Every line, or an error that names the one that cannot be read: a pin
+/// left out would be learned again, whatever the server shows. Spaces and
+/// the case of the host do not matter; two pins for one origin are refused.
+pub fn parse_store(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (at, line) in text.lines().enumerate() {
+        let mut words = line.split_whitespace();
+        let Some(host) = words.next().filter(|h| !h.starts_with('#')) else {
             continue;
         };
-        if host.is_empty() || !pin.starts_with("SHA256:") {
-            continue;
+        let at = at + 1;
+        let (Some(pin), None) = (words.next(), words.next()) else {
+            return Err(format!("line {at} is not `host:port SHA256:<pin>`"));
+        };
+        if !pin.starts_with("SHA256:") {
+            return Err(format!("line {at} has no SHA256 pin"));
         }
-        out.insert(host.to_string(), pin.to_string());
+        // A line without a port keeps its own spelling (`legacy_keys`).
+        let key = match host.rsplit_once(':') {
+            Some((name, port)) => {
+                let name = name.trim_end_matches('.').to_ascii_lowercase();
+                format!("{name}:{port}")
+            }
+            None => host.to_string(),
+        };
+        if !is_origin(&key) {
+            return Err(format!("line {at} does not start with `host:port`"));
+        }
+        let before = out.insert(key, pin.to_string());
+        if before.is_some_and(|known| !same_pin(&known, pin)) {
+            return Err(format!("line {at} gives {host} another pin"));
+        }
     }
-    out
+    Ok(out)
+}
+
+/// Whether `key` is one [`observe`] can look up: an [`origin_key`], or the
+/// bare host of an old line.
+fn is_origin(key: &str) -> bool {
+    if key.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    let bare = key.trim_end_matches('.').to_ascii_lowercase();
+    origin_key(&format!("https://{key}")).is_ok_and(|o| o == key || o == format!("{bare}:443"))
 }
 
 pub fn render_store(store: &BTreeMap<String, String>) -> String {
@@ -145,7 +173,7 @@ mod tests {
 
     #[test]
     fn attack_tofu_pin_change_is_rejected() {
-        let mut store = parse_store("bastion.example SHA256:aaaa\n");
+        let mut store = parse_store("bastion.example SHA256:aaaa\n").unwrap();
         assert_eq!(
             observe(&mut store, "bastion.example", "SHA256:evil"),
             TofuDecision::Mismatch
@@ -245,7 +273,8 @@ mod tests {
         ] {
             let mut store = parse_store(&format!(
                 "{legacy} SHA256:aaaa\nother.example SHA256:oooo\n"
-            ));
+            ))
+            .unwrap();
             assert_eq!(
                 observe(&mut store, origin, "SHA256:aaaa"),
                 TofuDecision::Migrated,
@@ -266,7 +295,7 @@ mod tests {
 
     #[test]
     fn bracketed_ipv6_origin_is_not_migrated() {
-        let mut store = parse_store("::1 SHA256:aaaa\n[::1] SHA256:aaaa\n");
+        let mut store = parse_store("::1 SHA256:aaaa\n[::1] SHA256:aaaa\n").unwrap();
         assert!(legacy_keys(&store, "[::1]:9443").is_empty());
         assert_eq!(
             observe(&mut store, "[::1]:9443", "SHA256:bbbb"),
@@ -276,7 +305,7 @@ mod tests {
 
     #[test]
     fn an_origin_entry_wins_over_a_legacy_line() {
-        let mut store = parse_store("b.example SHA256:old\nb.example:443 SHA256:new\n");
+        let mut store = parse_store("b.example SHA256:old\nb.example:443 SHA256:new\n").unwrap();
         assert_eq!(
             observe(&mut store, "b.example:443", "SHA256:new"),
             TofuDecision::Match
@@ -288,7 +317,7 @@ mod tests {
     fn attack_legacy_host_pin_still_refuses_a_changed_pin() {
         let text = "Bastion.example SHA256:aaaa\n";
         for origin in ["bastion.example:443", "bastion.example:8443"] {
-            let mut store = parse_store(text);
+            let mut store = parse_store(text).unwrap();
             assert_eq!(
                 observe(&mut store, origin, "SHA256:evil"),
                 TofuDecision::Mismatch,
@@ -296,7 +325,8 @@ mod tests {
             );
             assert_eq!(render_store(&store), text, "the store is left as it was");
         }
-        let mut split = parse_store("bastion.example SHA256:aaaa\nBASTION.example SHA256:bbbb\n");
+        let mut split =
+            parse_store("bastion.example SHA256:aaaa\nBASTION.example SHA256:bbbb\n").unwrap();
         assert_eq!(
             observe(&mut split, "bastion.example:443", "SHA256:aaaa"),
             TofuDecision::Mismatch,
@@ -314,7 +344,7 @@ mod tests {
             ("bastion", "bastion.example:443"),
             ("bastion.example", "xbastion.example:443"),
         ] {
-            let mut store = parse_store(&format!("{legacy} SHA256:aaaa\n"));
+            let mut store = parse_store(&format!("{legacy} SHA256:aaaa\n")).unwrap();
             assert!(
                 legacy_keys(&store, origin).is_empty(),
                 "{legacy} for {origin}"
@@ -459,7 +489,46 @@ mod tests {
         let mut store = BTreeMap::new();
         observe(&mut store, "a.example", "SHA256:aaaa");
         observe(&mut store, "b.example", "SHA256:bbbb");
-        let again = parse_store(&render_store(&store));
+        let again = parse_store(&render_store(&store)).unwrap();
         assert_eq!(again, store);
+    }
+
+    /// Attack: a line edited by hand (a tab, two spaces, capitals, a final
+    /// dot) still holds its pin; one that cannot be read refuses the start,
+    /// and is not learned again.
+    #[test]
+    fn attack_a_pin_edited_by_hand_is_never_learned_again() {
+        for line in [
+            "b.example:443\tSHA256:aaaa",
+            "  b.example:443   SHA256:aaaa  ",
+            "B.Example:443 SHA256:aaaa",
+            "b.example.:443 SHA256:aaaa",
+            "# mine\n\nb.example:443 SHA256:aaaa\nB.EXAMPLE:443 SHA256:aaaa",
+        ] {
+            let mut store = parse_store(line).unwrap();
+            assert_eq!(
+                observe(&mut store, "b.example:443", "SHA256:evil"),
+                TofuDecision::Mismatch,
+                "{line:?}"
+            );
+        }
+        for (line, said) in [
+            ("# a\nb.example:443", "line 2 is not"),
+            ("b.example:443 SHA256:aaaa of-mine", "line 1 is not"),
+            ("b.example:443 aaaa", "line 1 has no"),
+            ("https://b.example:443 SHA256:aaaa", "line 1 does not"),
+            ("https://b.example SHA256:aaaa", "line 1 does not"),
+            ("b.example/x SHA256:aaaa", "line 1 does not"),
+            ("b.example:0443 SHA256:aaaa", "line 1 does not"),
+            ("\u{feff}b.example:443 SHA256:aaaa", "line 1 does not"),
+            ("\u{feff}b.example SHA256:aaaa", "line 1 does not"),
+            (
+                "b.example:443 SHA256:aaaa\nB.example:443 SHA256:bbbb",
+                "line 2 gives",
+            ),
+        ] {
+            let e = parse_store(line).unwrap_err();
+            assert!(e.starts_with(said), "{line:?}: {e}");
+        }
     }
 }

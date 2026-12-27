@@ -851,7 +851,7 @@ async fn mcp_recheck_and_reap_on_a_failing_database_change_nothing() {
         "{text}"
     );
     assert!(
-        text.contains("mcp proxy restart reap: list failed"),
+        text.contains("mcp proxy restart reap: visits left"),
         "{text}"
     );
 
@@ -886,12 +886,49 @@ async fn mcp_recheck_and_reap_on_a_failing_database_change_nothing() {
         "{text}"
     );
     assert_eq!(
-        text.matches("mcp proxy restart reap: list failed").count(),
+        text.matches("mcp proxy restart reap: visits left").count(),
         2,
         "{text}"
     );
     assert!(terminates(&proxy.received().await).is_empty());
     fresh(app).await;
+}
+
+/// The visits of an earlier proxy end although the database refuses the
+/// list, or the cut: nothing else would end them before their time.
+#[tokio::test]
+#[serial]
+async fn battle_the_reap_goes_on_until_the_database_answers() {
+    use vauban_web::schema::proxy_sessions;
+    use vauban_web::services::mcp_recheck::reap_left_over_visits;
+    let app = TestApp::spawn().await;
+    fresh(app).await;
+    for (name, refused) in [("mr_list2", "SELECT"), ("mr_cut2", "UPDATE")] {
+        let g = granted(app, name).await;
+        let proxy = MockProxy::spawn(None, None);
+        let state = proxy.state(app);
+        let mut hold = if refused == "SELECT" {
+            RowHold::lock_table(app, "proxy_sessions").await
+        } else {
+            let mut conn = app.get_conn().await;
+            let pk: i32 = proxy_sessions::table
+                .filter(proxy_sessions::uuid.eq(g.visit))
+                .select(proxy_sessions::id)
+                .first(&mut conn)
+                .await
+                .unwrap();
+            RowHold::take(app, "proxy_sessions", pk).await
+        };
+        let since = chrono::Utc::now();
+        let reap = tokio::spawn(async move { reap_left_over_visits(&state, since).await });
+        hold.cancel_waiter(refused).await;
+        hold.commit().await;
+        reap.await.unwrap();
+        let (status, reason) = status_and_reason(app, g.visit).await;
+        assert_eq!(status, "terminated", "{refused}");
+        assert_eq!(reason.as_deref(), Some("mcp_proxy_restart"), "{refused}");
+        fresh(app).await;
+    }
 }
 
 /// A proxy restart with no live MCP visit tells the proxy nothing.
@@ -1241,5 +1278,47 @@ async fn mcp_recheck_retries_a_cut_the_database_refused() {
     assert_eq!(status_and_reason(app, g.visit).await.0, "active");
 
     assert_eq!(run_once(&state).await, (0, 1));
+    fresh(app).await;
+}
+
+/// Attack: the rule starts to ask for an approval, or for a second factor,
+/// before any pass saw the visit (or while vauban-web restarts). The first
+/// pass ends it: what the rule asked for at the open is on the visit. One
+/// that asked for it then goes on.
+#[tokio::test]
+#[serial]
+async fn attack_a_rule_tightened_before_the_first_check_ends_the_visit() {
+    let app = TestApp::spawn().await;
+    for (approval, reason) in [(true, "approval_now_required"), (false, "mfa_now_required")] {
+        for had_it in [false, true] {
+            fresh(app).await;
+            let g = granted(app, "pr_first").await;
+            let proxy = MockProxy::spawn(None, None);
+            let state = proxy.state(app);
+            let asks = serde_json::json!({"mfa": had_it, "approval": had_it});
+            set_visit_metadata(app, g.visit, serde_json::json!({ "mcp_rule_asks": asks })).await;
+            let mut conn = app.get_conn().await;
+            diesel::update(access_rules::table.filter(access_rules::uuid.eq(g.rule)))
+                .set((
+                    access_rules::require_approval.eq(approval),
+                    access_rules::require_mfa.eq(!approval),
+                ))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let (cut, _, _) = recheck_tick(&state, &mut FailureTracker::default()).await;
+            assert_eq!(
+                cut,
+                usize::from(!had_it),
+                "{reason}, asked at the open: {had_it}"
+            );
+            let now = status_and_reason(app, g.visit).await;
+            if had_it {
+                assert_eq!(now, ("active".into(), None));
+            } else {
+                assert_eq!(now, ("terminated".into(), Some(reason.into())));
+            }
+        }
+    }
     fresh(app).await;
 }

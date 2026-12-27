@@ -13,9 +13,11 @@
 //! MCP audit + JSONL session recording (06 — Preuves).
 //!
 //! - Typed audit events over the supervisor `ProxyMcp -> Audit` pipe.
-//!   A client-visible success waits until `send` on that pipe accepts the
-//!   event. A full, closed, or timed-out pipe refuses the visit; the event
-//!   stays at the head of a bounded queue and is not discarded.
+//!   A client-visible success waits until the event is accepted in the
+//!   queue of that pipe. A full, closed, or timed-out queue refuses the
+//!   visit; the event stays at the head of a bounded queue and is not
+//!   discarded. A process that ends by itself waits for the answers to what
+//!   it accepted (`McpAudit::all_told`).
 //! - Per-session JSONL under `YYYY/MM/{uuid}/session.mcp.jsonl` (+ `meta.json`),
 //!   via supervisor FD lease when wired (fail-closed; no local open escape),
 //!   else local lab open when no lease channel.
@@ -635,6 +637,13 @@ impl WormOverflow {
         }
     }
 
+    /// Nothing waits for `tx`, in it, or for an answer.
+    fn is_all_told(&self, tx: &mpsc::Sender<Message>) -> bool {
+        self.lock().queue.is_empty()
+            && tx.capacity() == tx.max_capacity()
+            && self.lock_unanswered().is_empty()
+    }
+
     /// vauban-audit has left an event unanswered for too long.
     fn is_mute(&self) -> bool {
         self.lock_unanswered()
@@ -800,9 +809,33 @@ impl WormOverflow {
     }
 }
 
+/// How long a process that ends by itself waits for vauban-audit.
+pub(crate) const LAST_WORDS: Duration = Duration::from_secs(2);
+
 impl McpAudit {
     pub fn from_env(lease_tx: Option<RecordingLeaseTx>) -> Self {
         Self::with_recording(McpRecording::from_env(lease_tx))
+    }
+
+    /// Wait until vauban-audit has answered every event this process
+    /// accepted, `within` at most. `false`: some may be lost with it.
+    pub(crate) async fn all_told(&self, within: Duration) -> bool {
+        let Some(tx) = &self.inner.audit_tx else {
+            return true;
+        };
+        let told = async {
+            // Twice: an event is in neither place while the writer takes it.
+            let mut looks = 0;
+            while looks < 2 {
+                looks = if self.inner.worm.is_all_told(tx) {
+                    looks + 1
+                } else {
+                    0
+                };
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(within, told).await.is_ok()
     }
 
     /// Hub over an explicit recording root, without the environment.
@@ -909,12 +942,12 @@ impl McpAudit {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        self.inner
-            .last_ts
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
-                Some(now.max(prev + 1))
-            })
-            .unwrap_or(now)
+        // The atomic gives back the value before: this line's own time is the
+        // one it wrote.
+        let last = &self.inner.last_ts;
+        let next = |prev: u64| now.max(prev + 1);
+        let prev = last.try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| Some(next(prev)));
+        next(prev.unwrap_or_else(|same| same))
     }
 
     /// The clock the WORM coalescing reads.
@@ -4200,6 +4233,47 @@ mod tests {
             .expect("writer exits after the peer is gone");
     }
 
+    /// The process ends by itself while vauban-audit reads slowly: it waits
+    /// until every event it accepted is written, and no longer than told
+    /// when nobody answers.
+    #[tokio::test]
+    async fn battle_the_last_events_are_written_before_the_process_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+        let audit = McpAudit::with_recording_dir(dir.path().to_path_buf());
+        assert!(
+            audit.all_told(LAST_WORDS).await,
+            "no pipe, nothing to wait for"
+        );
+        let tx = spawn_audit_writer(proxy_side, &audit);
+        let audit = audit.with_audit_tx(tx);
+        assert!(audit.all_told(LAST_WORDS).await, "nothing was said");
+        for i in 0..20 {
+            audit
+                .record_session_opened(&format!("s-{i}"), None, json!({}), 1_700_000_000)
+                .await
+                .unwrap();
+        }
+        let short = Duration::from_millis(100);
+        assert!(!audit.all_told(short).await, "nobody has read them");
+        let written = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&written);
+        let reader = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let Ok(Message::AuditEvent { timestamp, .. }) = audit_side.recv() else {
+                    panic!("an event");
+                };
+                std::thread::sleep(Duration::from_millis(10));
+                count.fetch_add(1, Ordering::SeqCst);
+                audit_side.send(&Message::AuditAck { timestamp }).unwrap();
+            }
+            audit_side
+        });
+        assert!(audit.all_told(Duration::from_secs(20)).await);
+        assert_eq!(written.load(Ordering::SeqCst), 20);
+        drop(reader.join().unwrap());
+    }
+
     /// Attack: vauban-audit is stopped (killed, or it stopped too often to
     /// be started again). Its pipe stays open, since the supervisor holds
     /// both ends, and nobody answers: no visit opens and no call runs, until
@@ -4252,6 +4326,26 @@ mod tests {
         assert_eq!(lost.await, Ok(false));
         assert_eq!(audit.worm_dropped(), 1, "the one it took with it");
         assert!(!worm.is_mute());
+    }
+
+    /// Each line has the time it is written at, the first one too, not the
+    /// time of the line before; two lines never have the same.
+    #[test]
+    fn wire_an_event_carries_its_own_time() {
+        let audit = McpAudit::with_recording_dir(std::env::temp_dir());
+        let now = || {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH);
+            since.unwrap().as_millis() as u64
+        };
+        let mut last = 0;
+        for _ in 0..3 {
+            let before = now();
+            let at = audit.next_timestamp();
+            assert!(at >= before.max(last + 1), "{at} is before {before}");
+            assert!(at <= now() + 2, "{at}");
+            last = at;
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// An event is answered in time: calls go on, whatever their number.

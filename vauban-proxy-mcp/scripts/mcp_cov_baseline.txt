@@ -23,6 +23,7 @@ vauban-proxy-mcp/src/request_body.rs 100.00
 vauban-proxy-mcp/src/sealed_step.rs 100.00
 vauban-proxy-mcp/src/server_compare.rs 100.00
 vauban-proxy-mcp/src/server_watch.rs 100.00
+vauban-proxy-mcp/src/spelling.rs 100.00
 vauban-proxy-mcp/src/tls_pin.rs 100.00
 vauban-proxy-mcp/src/tool_constraints.rs 100.00
 vauban-proxy-mcp/src/tool_drift.rs 100.00

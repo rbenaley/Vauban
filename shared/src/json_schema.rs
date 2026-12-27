@@ -392,6 +392,11 @@ fn ref_pointer(reference: &str) -> Option<String> {
     percent_decode(frag)
 }
 
+/// The schema a local `$ref` of `root` names, read as the check reads it.
+pub fn local_ref<'s>(root: &'s Value, reference: &str) -> Option<&'s Value> {
+    resolve(root, &pointer_tokens(&ref_pointer(reference)?))
+}
+
 /// The unescaped tokens of a JSON pointer (`/a~1b/0` is `a/b`, `0`).
 fn pointer_tokens(ptr: &str) -> Vec<String> {
     ptr.split('/')
@@ -1207,7 +1212,7 @@ fn num_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 }
 
 /// Largest quotient `x / m` a fractional `multipleOf` is judged at when
-/// `x` is a float: past it the answer is refused (fail closed).
+/// `x` is a float: past it the call is refused (fail closed).
 const MAX_FRACTIONAL_QUOTIENT: f64 = 9_007_199_254_740_992.0; // 2^53
 
 /// A number as an exact decimal `digits × 10^exp`: an integer as it is, a
@@ -1245,20 +1250,19 @@ fn pow10_mod(mut e: u32, m: u128) -> u128 {
 
 /// `x` is a multiple of `m` (`m > 0`, checked at compile). Exact: integers
 /// and integral floats as integers, a fractional `m` in decimal (`0.1`
-/// divides `0.3`; `0.5` does not divide `1000000000000000.2`). A float
-/// `x` more than 2^53 times `m` refuses.
-fn is_multiple_of(x: &Value, m: &Value) -> bool {
+/// divides `0.3`; `0.5` does not divide `1000000000000000.2`). `None`:
+/// it cannot be told (a float `x` more than 2^53 times a fractional `m`, or
+/// a whole one from 2^126 on), which is neither yes nor no.
+fn is_multiple_of(x: &Value, m: &Value) -> Option<bool> {
     let as_int = |n: Num| match n {
         Num::Int(i) => Some(i),
         Num::Float(f) => float_int(f),
     };
-    let (Some(xn), Some(mn)) = (num(x), num(m)) else {
-        return false;
-    };
+    let (xn, mn) = (num(x)?, num(m)?);
     match (as_int(xn), as_int(mn)) {
-        (Some(a), Some(b)) if b != 0 => return a % b == 0,
+        (Some(a), Some(b)) if b != 0 => return Some(a % b == 0),
         // A fraction is never a multiple of an integer.
-        (None, Some(_)) => return false,
+        (None, Some(_)) => return x.as_f64().filter(|f| f.fract() != 0.0).map(|_| false),
         _ => {}
     }
     let f = |n: Num| match n {
@@ -1266,21 +1270,19 @@ fn is_multiple_of(x: &Value, m: &Value) -> bool {
         Num::Float(f) => f,
     };
     // A float past 2^53 multiples of `m` may stand for several decimal
-    // texts: refused. An integer is exact at any size.
+    // texts: not told. An integer is exact at any size.
     let q = f(xn) / f(mn);
     if matches!(xn, Num::Float(_)) && !(q.is_finite() && q.abs() <= MAX_FRACTIONAL_QUOTIENT) {
-        return false;
+        return None;
     }
-    let (Some((xd, xe)), Some((md, me))) = (decimal(xn), decimal(mn)) else {
-        return false;
-    };
+    let ((xd, xe), (md, me)) = (decimal(xn)?, decimal(mn)?);
     let (xd, md) = (xd.unsigned_abs(), md.unsigned_abs());
     if md == 0 {
-        return false;
+        return None;
     }
     // x / m = (xd / md) × 10^(xe − me).
     let shift = xe - me;
-    if shift >= 0 {
+    Some(if shift >= 0 {
         // md < 10^18, so every product below stays under 2^128.
         ((xd % md) * pow10_mod(shift.unsigned_abs(), md)).is_multiple_of(md)
     } else {
@@ -1288,7 +1290,7 @@ fn is_multiple_of(x: &Value, m: &Value) -> bool {
             .checked_pow(shift.unsigned_abs())
             .and_then(|p| p.checked_mul(md));
         divisor.map_or(xd == 0, |d| xd.is_multiple_of(d))
-    }
+    })
 }
 
 fn usize_of(v: Option<&Value>) -> Option<usize> {
@@ -1351,7 +1353,8 @@ struct Check<'v> {
     steps: usize,
     /// Pattern work done: bytes read times the pattern's weight.
     match_work: usize,
-    /// Set once the step or depth budget is spent: every branch that
+    /// Set once the step or depth budget is spent, or a `multipleOf` cannot
+    /// be told: every branch that
     /// follows refuses the call instead of reading the failure as a
     /// branch not taken.
     exhausted: bool,
@@ -1529,7 +1532,7 @@ impl Compiled {
         self.generic(obj, v, at, c)?;
         match v {
             Value::String(s) => self.string(obj, s, at, c)?,
-            Value::Number(_) => self.number(obj, v, at)?,
+            Value::Number(_) => self.number(obj, v, at, c)?,
             Value::Array(items) => self.array(obj, items, at, depth, c)?,
             Value::Object(map) => self.object(obj, v, map, at, depth, c)?,
             _ => {}
@@ -1648,7 +1651,13 @@ impl Compiled {
         Ok(())
     }
 
-    fn number(&self, obj: &Map<String, Value>, v: &Value, at: At) -> Result<(), Fail<'static>> {
+    fn number(
+        &self,
+        obj: &Map<String, Value>,
+        v: &Value,
+        at: At,
+        c: &mut Check<'_>,
+    ) -> Result<(), Fail<'static>> {
         use std::cmp::Ordering::{Greater, Less};
         // `None` (not comparable) refuses: fail closed.
         let vs = |k: &str| obj.get(k).map(|b| num_cmp(v, b));
@@ -1664,12 +1673,15 @@ impl Compiled {
         if vs("exclusiveMinimum").is_some_and(|o| o.is_none_or(|o| o != Greater)) {
             return Err(fail(at, "number is not above exclusiveMinimum"));
         }
-        if let Some(m) = obj.get("multipleOf")
-            && !is_multiple_of(v, m)
-        {
-            return Err(fail(at, "number is not a multiple of multipleOf"));
+        match obj.get("multipleOf").map(|m| is_multiple_of(v, m)) {
+            None | Some(Some(true)) => Ok(()),
+            Some(Some(false)) => Err(fail(at, "number is not a multiple of multipleOf")),
+            // Not told: the call is refused, under a `not` or an `if` too.
+            Some(None) => {
+                c.exhausted = true;
+                Err(WORK)
+            }
         }
-        Ok(())
     }
 
     fn array<'v>(
@@ -1998,8 +2010,30 @@ mod tests {
             !ok(json!({"multipleOf": 1e-300}), json!(1e300)),
             "overflow refuses"
         );
-        assert!(!is_multiple_of(&json!("x"), &json!(1)));
-        assert!(!is_multiple_of(&json!(1), &json!(0)));
+        assert_eq!(is_multiple_of(&json!("x"), &json!(1)), None);
+        assert_eq!(is_multiple_of(&json!(1), &json!(0)), None);
+    }
+
+    /// A number written another way, too large to be told a multiple, never
+    /// takes the branch its integer form is refused in.
+    #[test]
+    fn attack_a_multiple_that_cannot_be_told_takes_no_branch() {
+        let when = json!({"if": {"multipleOf": 0.5}, "then": {"maximum": 5}});
+        for n in [json!(10_000_000_000_000_000_u64), json!(1e16), json!(1e300)] {
+            assert!(!ok(when.clone(), n.clone()), "{n}");
+        }
+        assert!(ok(when, json!(1.2)), "told: no multiple");
+        for divisor in [json!(2), json!(0.5), json!(2.0)] {
+            for schema in [
+                json!({"multipleOf": divisor}),
+                json!({"not": {"multipleOf": divisor}}),
+                json!({"oneOf": [{"multipleOf": divisor}, {}]}),
+            ] {
+                assert!(!ok(schema.clone(), json!(1e300)), "{schema}");
+            }
+        }
+        assert!(ok(json!({"not": {"multipleOf": 2}}), json!(3)));
+        assert!(ok(json!({"not": {"multipleOf": 2}}), json!(2.5)));
     }
 
     /// Bounds compare exactly beyond 2^53, integers against floats too.

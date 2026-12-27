@@ -300,6 +300,7 @@ async fn limit_a_duration_shortened_during_an_open_is_respected() {
         read,
         "shortened meanwhile",
         opened_at,
+        true,
     )
     .await
     .unwrap();
@@ -406,6 +407,7 @@ async fn limit_a_duration_lengthened_during_an_open_gives_no_more_time() {
         read,
         "lengthened meanwhile",
         opened_at,
+        true,
     )
     .await
     .unwrap();

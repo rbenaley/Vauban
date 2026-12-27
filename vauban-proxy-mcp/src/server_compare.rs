@@ -348,6 +348,36 @@ async fn read_through<'a>(
     })
 }
 
+/// The changed cards one comparison holds until every caller's list is read:
+/// one text for all the visits that saw the same card, and
+/// [`MAX_KEPT_TEXTS`] in all. Past it a change is still refused and
+/// reported, without its text.
+#[derive(Default)]
+pub(crate) struct KeptTexts {
+    texts: HashMap<(String, String), Arc<str>>,
+    bytes: usize,
+}
+
+/// As much as one list may weigh.
+const MAX_KEPT_TEXTS: usize = 4 << 20;
+
+impl KeptTexts {
+    pub(crate) fn keep(&mut self, d: &mut tool_drift::ToolDrift) {
+        let key = (d.tool.clone(), d.live_fp.clone());
+        if let Some(known) = self.texts.get(&key) {
+            d.live_definition_json = Arc::clone(known);
+            return;
+        }
+        let size = d.live_definition_json.len();
+        if self.bytes + size > MAX_KEPT_TEXTS {
+            d.live_definition_json = "{}".into();
+            return;
+        }
+        self.bytes += size;
+        self.texts.insert(key, Arc::clone(&d.live_definition_json));
+    }
+}
+
 /// Compare the server's cards with the approved copies of every live visit
 /// of `asset`. A changed or missing tool is quarantined in all of them and
 /// reported once.
@@ -375,6 +405,7 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
     // caller's list is read, and only if no list still justifies the hold.
     let mut matched: Vec<(String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut texts = KeptTexts::default();
     // A visit whose agent never said `initialize` may be refused by the
     // server: its silence says nothing of the server, and its cards are
     // compared when it says it. Read through one only when no visit did.
@@ -424,7 +455,8 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
                     matched.push((tool.clone(), fp));
                 }
             }
-            for d in drifts {
+            for mut d in drifts {
+                texts.keep(&mut d);
                 seen.insert(d.tool.clone());
                 changed.push((v, d, per_caller));
             }
@@ -627,7 +659,7 @@ pub(crate) async fn report_instructions_drift(
             tool: shared::mcp_tool_fingerprint::INSTRUCTIONS_KEY.to_string(),
             approved_fp: sess.approved_instructions_fp.clone().unwrap_or_default(),
             live_fp,
-            live_definition_json: tool_drift::capped_json(&json!({ "instructions": text })),
+            live_definition_json: tool_drift::capped_json(&json!({ "instructions": text })).into(),
         },
     );
 }
@@ -653,7 +685,7 @@ pub(crate) fn report_definition_drift(
         tool: d.tool.clone(),
         approved_fp: d.approved_fp.clone(),
         live_fp: d.live_fp.clone(),
-        live_definition_json: d.live_definition_json.clone(),
+        live_definition_json: d.live_definition_json.to_string(),
     };
     let (sid, user) = (sess.session_id.clone(), sess.user_id.clone());
     resend_until_acked(state, key, msg, move |state: GatewayState| {

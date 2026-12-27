@@ -119,6 +119,15 @@ pub async fn handle(pool: Option<&DbPool>, request: AccessRequest) -> AccessResp
         request,
         AccessRequest::SealMcpMandate { .. } | AccessRequest::ClearMcpMandate { .. }
     );
+    // A mission that ended while the database was away left its row: it is
+    // erased before anything is read from it.
+    if let (Some(pool), Some(session_id), true) = (pool, &sid, needs_state)
+        && is_left(session_id)
+        && let Err(e) = sync_db(pool, session_id).await
+    {
+        tracing::error!(session_id = %session_id, error = %e, "ended mcp mandate still not erased");
+        return AccessResponse::Error(format!("ended mandate not erased: {e}"));
+    }
     if let (Some(pool), Some(session_id), true) = (pool, &sid, needs_state)
         && !lock_store().contains_key(session_id.as_str())
     {
@@ -157,6 +166,9 @@ pub async fn handle(pool: Option<&DbPool>, request: AccessRequest) -> AccessResp
         }
         if let Err(e) = sync_db(pool, &session_id).await {
             tracing::error!(session_id = %session_id, error = %e, "mcp mandate persist failed");
+            if is_seal || ends {
+                leave(&session_id);
+            }
             if is_seal {
                 lock_store().remove(&session_id);
                 return AccessResponse::McpMandateSealDenied {
@@ -284,17 +296,61 @@ async fn sync_db(pool: &DbPool, session_id: &str) -> Result<(), String> {
         (store.get(session_id).map(stored_copy), next_version())
     };
     let mut conn = pool.get().await.map_err(|e| format!("db pool: {e}"))?;
-    persist(&mut conn, session_id, snapshot, version).await
+    if persist(&mut conn, session_id, snapshot.clone(), version).await? == 0 {
+        // No row to erase, or one above this version: a former access whose
+        // clock was ahead wrote it. This turn is the newest all the same.
+        let above: Option<i64> = mcp_mandates::table
+            .filter(mcp_mandates::session_id.eq(session_id))
+            .select(mcp_mandates::version)
+            .first(&mut conn)
+            .await
+            .optional()
+            .map_err(|e| format!("select mcp_mandates: {e}"))?;
+        if let Some(above) = above {
+            note_version(above);
+            if persist(&mut conn, session_id, snapshot, next_version()).await? == 0 {
+                return Err("mcp_mandates: the row was not replaced".into());
+            }
+        }
+    }
+    // The table says what the memory says.
+    lock_left().remove(session_id);
+    Ok(())
+}
+
+/// Visits whose mission ended, or was never told sealed, while its row could
+/// not be erased, and since when. Read back, that row would bring the mission
+/// to life again. Forgotten once the sweep has erased every such row.
+static LEFT: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+
+/// A row lives no longer than its mission; the sweep passes every minute.
+const LEFT_FOR: std::time::Duration =
+    std::time::Duration::from_secs(mcp_mandate::MISSION_TTL_DEFAULT_SECS as u64 + 300);
+
+fn lock_left() -> std::sync::MutexGuard<'static, HashMap<String, std::time::Instant>> {
+    LEFT.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn leave(session_id: &str) {
+    let mut left = lock_left();
+    left.retain(|_, since| since.elapsed() < LEFT_FOR);
+    left.insert(session_id.to_string(), std::time::Instant::now());
+}
+
+fn is_left(session_id: &str) -> bool {
+    lock_left().contains_key(session_id)
 }
 
 /// Write `snapshot` (or its absence) at `version`: a row of the same or a
-/// higher version is left as it is.
+/// higher version is left as it is. Returns the number of rows written.
 async fn persist(
     conn: &mut diesel_async::AsyncPgConnection,
     session_id: &str,
     snapshot: Option<MandateState>,
     version: i64,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     use diesel::sql_types::{BigInt, Jsonb, Text, Timestamptz};
     match snapshot {
         Some(m) => {
@@ -317,20 +373,17 @@ async fn persist(
             .bind::<BigInt, _>(version)
             .execute(conn)
             .await
-            .map_err(|e| format!("upsert mcp_mandates: {e}"))?;
+            .map_err(|e| format!("upsert mcp_mandates: {e}"))
         }
-        None => {
-            diesel::delete(
-                mcp_mandates::table
-                    .filter(mcp_mandates::session_id.eq(session_id))
-                    .filter(mcp_mandates::version.lt(version)),
-            )
-            .execute(conn)
-            .await
-            .map_err(|e| format!("delete mcp_mandates: {e}"))?;
-        }
+        None => diesel::delete(
+            mcp_mandates::table
+                .filter(mcp_mandates::session_id.eq(session_id))
+                .filter(mcp_mandates::version.lt(version)),
+        )
+        .execute(conn)
+        .await
+        .map_err(|e| format!("delete mcp_mandates: {e}")),
     }
-    Ok(())
 }
 
 /// Why a mission was not read back.
@@ -1110,7 +1163,10 @@ mod tests {
             "a refused seal is not kept"
         );
 
-        // Sealed in memory only (as before a database outage), then settled.
+        // Another visit, sealed in memory only (as before a database outage),
+        // then settled.
+        lock_left().remove(&sid);
+        let sid = super::tests::sid();
         let sealed = ram_handle(AccessRequest::SealMcpMandate {
             session_id: sid.clone(),
             mandate_id: "m-dead".into(),
@@ -1210,6 +1266,121 @@ mod tests {
         let again = ram_handle(echo_check(&sid, "m-stored", "r2"));
         assert!(matches!(again, AccessResponse::McpCheckStepAllowed { .. }));
         lock_store().remove(&sid);
+    }
+
+    fn seal_of(sid: &str) -> AccessRequest {
+        AccessRequest::SealMcpMandate {
+            session_id: sid.into(),
+            mandate_id: "m-left".into(),
+            asset_id: "asset-1".into(),
+            contract_json: contract_json(),
+            now_unix: 1_000.0,
+        }
+    }
+
+    /// Attack: a mission ends while the database is away. Its row is still
+    /// there when the database is back: read, it would let the ended mission
+    /// go on. It is erased first, and nothing runs until it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attack_a_mission_ended_without_the_database_stays_ended() {
+        let pool = test_pool().await;
+        let sid = sid();
+        let sealed = handle(Some(&pool), seal_of(&sid)).await;
+        assert!(matches!(sealed, AccessResponse::McpMandateSealed { .. }));
+        let clear = AccessRequest::ClearMcpMandate {
+            session_id: sid.clone(),
+        };
+        let out = handle(Some(&dead_pool()), clear).await;
+        assert!(matches!(out, AccessResponse::Error(_)), "{out:?}");
+        assert!(mandate_row_exists(&pool, &sid).await, "the row is left");
+        let out = handle(Some(&dead_pool()), echo_check(&sid, "m-left", "r")).await;
+        match out {
+            AccessResponse::Error(e) => assert!(e.starts_with("ended mandate not erased"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        let out = handle(Some(&pool), echo_check(&sid, "m-left", "r")).await;
+        assert!(
+            matches!(out, AccessResponse::McpCheckStepDenied { .. }),
+            "{out:?}"
+        );
+        assert!(!mandate_row_exists(&pool, &sid).await);
+        assert!(!is_left(&sid), "erased: nothing to remember");
+        // A new mission of the same visit runs.
+        let sealed = handle(Some(&pool), seal_of(&sid)).await;
+        assert!(matches!(sealed, AccessResponse::McpMandateSealed { .. }));
+        let out = handle(Some(&pool), echo_check(&sid, "m-left", "r")).await;
+        assert!(
+            matches!(out, AccessResponse::McpCheckStepAllowed { .. }),
+            "{out:?}"
+        );
+        lock_store().remove(&sid);
+        delete_mandate_row(&pool, &sid).await;
+    }
+
+    /// Attack: a new seal the database refused was told refused. The mission
+    /// it replaced does not come back from its row either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attack_a_refused_seal_does_not_bring_the_former_mission_back() {
+        let pool = test_pool().await;
+        let sid = sid();
+        handle(Some(&pool), seal_of(&sid)).await;
+        let out = handle(Some(&dead_pool()), seal_of(&sid)).await;
+        assert!(
+            matches!(out, AccessResponse::McpMandateSealDenied { .. }),
+            "{out:?}"
+        );
+        let out = handle(Some(&pool), echo_check(&sid, "m-left", "r")).await;
+        assert!(
+            matches!(out, AccessResponse::McpCheckStepDenied { .. }),
+            "{out:?}"
+        );
+        delete_mandate_row(&pool, &sid).await;
+    }
+
+    /// The clock of the machine was set back: the row carries a version above
+    /// any this run would give. It is replaced and erased all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attack_a_row_from_a_clock_ahead_is_replaced_and_erased() {
+        let pool = test_pool().await;
+        let ahead = async |sid: &str| {
+            let above = next_version() + 1_000_000_000;
+            let mut conn = pool.get().await.unwrap();
+            diesel::update(mcp_mandates::table.filter(mcp_mandates::session_id.eq(sid)))
+                .set(mcp_mandates::version.eq(above))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            above
+        };
+        let sid = sid();
+        handle(Some(&pool), seal_of(&sid)).await;
+        let above = ahead(&sid).await;
+        let sealed = handle(Some(&pool), seal_of(&sid)).await;
+        assert!(
+            matches!(sealed, AccessResponse::McpMandateSealed { .. }),
+            "{sealed:?}"
+        );
+        assert!(stored_version(&pool, &sid).await.unwrap() > above);
+        ahead(&sid).await;
+        let clear = AccessRequest::ClearMcpMandate {
+            session_id: sid.clone(),
+        };
+        let out = handle(Some(&pool), clear).await;
+        assert!(matches!(out, AccessResponse::McpMandateAck), "{out:?}");
+        assert!(!mandate_row_exists(&pool, &sid).await);
+    }
+
+    /// What is remembered goes once every such row has expired.
+    #[test]
+    fn a_left_mission_is_forgotten_after_its_life() {
+        let (old, new) = (sid(), sid());
+        let long_ago = std::time::Instant::now().checked_sub(LEFT_FOR);
+        if let Some(then) = long_ago {
+            lock_left().insert(old.clone(), then);
+        }
+        leave(&new);
+        assert!(!is_left(&old) && is_left(&new));
+        lock_left().remove(&new);
     }
 
     /// A settle the database refused is answered as an error, so the proxy

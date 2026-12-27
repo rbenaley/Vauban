@@ -77,6 +77,7 @@ mod sealed_step;
 mod server_compare;
 mod server_error;
 mod server_watch;
+mod spelling;
 mod tls_pin;
 mod tool_constraints;
 mod tool_drift;
@@ -120,7 +121,7 @@ use shared::session_token::proxy_gate as session_token_gate;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::io::RawFd;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -857,8 +858,24 @@ impl GatewayState {
             .unwrap_or_else(|| "mcp".into())
     }
 
-    /// Enter `suspended` if not already terminated. Returns true when newly suspended.
+    /// Enter `suspended` if not already terminated. Returns true when newly
+    /// suspended. In a task of its own: the call that caused it may be left
+    /// while the audit is waited for, and web must be told all the same.
     async fn suspend_session(
+        &self,
+        session_id: &str,
+        reason: &str,
+        actor_user_id: Option<&str>,
+    ) -> bool {
+        let state = self.clone();
+        let (sid, reason) = (session_id.to_string(), reason.to_string());
+        let actor = actor_user_id.map(str::to_string);
+        tokio::spawn(async move { state.suspend_now(&sid, &reason, actor.as_deref()).await })
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn suspend_now(
         &self,
         session_id: &str,
         reason: &str,
@@ -1037,14 +1054,13 @@ impl GatewayState {
         args: Option<&Value>,
         response: Option<&Value>,
     ) -> std::io::Result<()> {
-        let recorded = self
-            .audit
+        // Its agent may leave while the audit is waited for.
+        let _counted = Always(|| self.count_refusal(session_id, decision, reason));
+        self.audit
             .record_tool_call(
                 session_id, user_id, tool_name, decision, reason, args, response,
             )
-            .await;
-        self.count_refusal(session_id, decision, reason);
-        recorded
+            .await
     }
 
     /// A refusal recorded for the visit: a policy refusal counts, and the
@@ -1767,6 +1783,25 @@ fn sync_local_mandate_after_pdp_allow(
     }
 }
 
+/// Access says `mandate_id` is over. The local copy may have missed how: a
+/// step allowed while it still held another one. Left as it is, it would
+/// send every call, and every new plan, back to a mission that is no more.
+fn end_local_copy(state: &GatewayState, session_id: &str, mandate_id: &str, reason: &str) {
+    let mut g = state.lock_inner();
+    let Some(live) = g.sessions.get_mut(session_id) else {
+        return;
+    };
+    if reason == mandate::REASON_MISSION_DONE {
+        clear_local_mandate(live, mandate_id);
+    } else if let Some(m) = live.mandate.as_mut()
+        && m.mandate_id == mandate_id
+        && m.interrupted.is_none()
+    {
+        let left = m.steps.iter().find(|s| !m.answered.contains(&s.step_id));
+        m.interrupted = Some(left.map_or_else(String::new, |s| s.step_id.clone()));
+    }
+}
+
 /// Refuse a call the mission refuses: the visit's mission is `mission` (its
 /// id and sealed digest).
 ///
@@ -1814,6 +1849,9 @@ async fn refuse_step(
             Err(e) => jsonl_sync_failed(state, sid, req_id.clone(), e),
             Ok(()) => Json(step_denied(req_id, name, reason, mission)).into_response(),
         };
+    }
+    if reason == mandate::REASON_MISSION_DONE || reason == mandate::REASON_MISSION_INTERRUPTED {
+        end_local_copy(state, sid, mission.0, reason);
     }
     if reason == mandate::REASON_MISSION_DONE || reason == mandate::REASON_MISSION_CHANGED {
         let reason = relay_recheck::REFUSED_WHILE_WAITING;
@@ -1898,7 +1936,8 @@ async fn pdp_check_via_access(
         }
     };
     if matches!(plan, mandate::MandatePdpPlan::Replace) {
-        guard.clear_mcp_mandate(&sess.session_id).await;
+        // Access keeps the finished mission until the next seal replaces it: a
+        // clear names no mission, and could erase the one sealed meanwhile.
         let retired = {
             let mut g = state.lock_inner();
             g.sessions
@@ -2135,7 +2174,6 @@ async fn handle_hitl_tools_call(
     let mut mandate_early: Option<Response> = None;
     let mut mandate_allow = None;
     let mut ask_access = false;
-    let mut clear_access_mandate = false;
     enum MandateAudit {
         None,
         Expired,
@@ -2161,7 +2199,7 @@ async fn handle_hitl_tools_call(
                 );
                 let id = live.mandate.as_ref().map(|m| m.mandate_id.clone());
                 clear_local_mandate(live, &id.unwrap_or_default());
-                clear_access_mandate = true;
+                // Access forgets it by itself.
                 mandate_audit = MandateAudit::Expired;
             } else {
                 match mandate::plan_mandate_pdp(live.mandate.as_ref(), require_plan, params) {
@@ -2280,9 +2318,6 @@ async fn handle_hitl_tools_call(
             mandate_early =
                 Some(refuse_step(state, sess, req_id, name, args, reason, mission).await);
         }
-    }
-    if clear_access_mandate {
-        state.spawn_clear_mcp_mandate(&sess.session_id);
     }
     if let Some(resp) = mandate_early {
         return Err(resp);
@@ -2717,6 +2752,18 @@ async fn handle_hitl_tools_call(
                 data["message"] = json!(mission_memory::PLAN_NOT_READ_MESSAGE);
             }
             if created {
+                // Not recorded, or its agent left meanwhile, so not opened:
+                // web is never told of it, an approver can never approve
+                // it, and the call sent again opens another.
+                let told = AtomicBool::new(false);
+                let opened_or_not = Always(|| {
+                    if !told.load(Ordering::SeqCst)
+                        && let Some(live) = state.lock_inner().sessions.get_mut(&sess.session_id)
+                        && live.hitl_pendings.remove(&p.pending_id).is_some()
+                    {
+                        live.memory.forget(&key);
+                    }
+                });
                 if let Err(e) = state
                     .audit
                     .record_hitl_pending(
@@ -2729,12 +2776,7 @@ async fn handle_hitl_tools_call(
                     )
                     .await
                 {
-                    // Not recorded, so not opened: web is never told of
-                    // it, and an approver can never approve it.
-                    if let Some(live) = state.lock_inner().sessions.get_mut(&sess.session_id) {
-                        live.hitl_pendings.remove(&p.pending_id);
-                        live.memory.forget(&key);
-                    }
+                    drop(opened_or_not);
                     return Err(jsonl_sync_failed(
                         state,
                         &sess.session_id,
@@ -2760,6 +2802,8 @@ async fn handle_hitl_tools_call(
                         String::new()
                     },
                 };
+                told.store(true, Ordering::SeqCst);
+                drop(opened_or_not);
                 // Told under the lock that ends a visit: web never hears of a
                 // request after the end that closed it.
                 let still_waits = {
@@ -2832,6 +2876,7 @@ async fn compare_client_info(
         }
     };
     let (pinned_l, got_l) = drift?;
+    let ended = Always(|| state.terminate_session(&sess.session_id, "clientinfo_drift"));
     if let Err(e) = state
         .audit
         .record_clientinfo_drift(&sess.session_id, sess.user_id.as_deref(), &pinned_l, &got_l)
@@ -2841,7 +2886,7 @@ async fn compare_client_info(
         // swapped client running.
         warn!(session_id = %sess.session_id, error = %e, "MCP clientinfo drift was not accepted by the audit pipe");
     }
-    state.terminate_session(&sess.session_id, "clientinfo_drift");
+    drop(ended);
     Some(
         (
             StatusCode::BAD_REQUEST,
@@ -2908,7 +2953,8 @@ async fn record_method_refusal(
     let (event, mut extra) = recorded_method(method);
     extra.insert("decision".into(), json!(decision));
     extra.insert("reason".into(), json!(reason));
-    let recorded = state
+    let _counted = Always(|| state.count_refusal(&sess.session_id, decision, reason));
+    state
         .audit
         .record_method_refused(
             &sess.session_id,
@@ -2916,9 +2962,17 @@ async fn record_method_refusal(
             event,
             Value::Object(extra),
         )
-        .await;
-    state.count_refusal(&sess.session_id, decision, reason);
-    recorded
+        .await
+}
+
+/// What must follow the wait it is held across, also when the request is
+/// dropped in the middle: its agent left.
+struct Always<F: Fn()>(F);
+
+impl<F: Fn()> Drop for Always<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// `event` of a refused request's line: its method when Vauban relays
@@ -3324,15 +3378,10 @@ async fn handle_mcp(
         if let Ok(version) = protocol_version::negotiate(params.get("protocolVersion")) {
             asked_version = Some(version);
         } else {
-            let recorded = record_method_refusal(
-                &state,
-                &sess,
-                &method,
-                "deny",
-                "unsupported_protocol_version",
-            )
-            .await;
-            state.terminate_session(&sess.session_id, "unsupported_protocol_version");
+            let reason = "unsupported_protocol_version";
+            let ended = Always(|| state.terminate_session(&sess.session_id, reason));
+            let recorded = record_method_refusal(&state, &sess, &method, "deny", reason).await;
+            drop(ended);
             if let Err(e) = recorded {
                 return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
             }
@@ -3350,15 +3399,11 @@ async fn handle_mcp(
         if sess.clientinfo_pin {
             match ClientInfo::from_params(&params) {
                 None => {
-                    let recorded = record_method_refusal(
-                        &state,
-                        &sess,
-                        &method,
-                        "deny",
-                        "missing_client_info",
-                    )
-                    .await;
-                    state.terminate_session(&sess.session_id, "missing_client_info");
+                    let reason = "missing_client_info";
+                    let ended = Always(|| state.terminate_session(&sess.session_id, reason));
+                    let recorded =
+                        record_method_refusal(&state, &sess, &method, "deny", reason).await;
+                    drop(ended);
                     if let Err(e) = recorded {
                         return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
                     }
@@ -3695,6 +3740,9 @@ async fn handle_mcp(
         } else {
             "allow"
         };
+        // The intent is written first, then the audit is waited for: the agent
+        // may leave meanwhile, and the intent still needs its result.
+        step.owe_result(&call_tool_name, &req_id);
         if let Err(e) = state
             .audit
             .record_tool_call_intent(
@@ -3708,8 +3756,9 @@ async fn handle_mcp(
             .await
         {
             error!(error = %e, "audit JSONL intent sync failed; tools/call not sent");
-            step.settle(mandate::StepOutcome::NotSent).await;
+            step.result_given();
             if state.audit.recording_full(&sess.session_id) {
+                step.settle(mandate::StepOutcome::NotSent).await;
                 return state
                     .end_on_recording_limit(&sess.session_id)
                     .into_response();
@@ -3731,6 +3780,7 @@ async fn handle_mcp(
             {
                 error!(error = %w, "audit JSONL result sync failed for a call not sent");
             }
+            step.settle(mandate::StepOutcome::NotSent).await;
             return Json(jsonrpc_err(
                 req_id,
                 rpc_codes::UPSTREAM_OR_RECORDING,
@@ -3739,7 +3789,6 @@ async fn handle_mcp(
             ))
             .into_response();
         }
-        step.owe_result(&call_tool_name, &req_id);
     }
 
     // A call is checked again once it holds the connection.
@@ -3911,6 +3960,9 @@ async fn handle_mcp(
         let sent = asked_version.unwrap_or(protocol_version::LATEST);
         let Ok(told) = protocol_version::answered(result.get("protocolVersion"), sent) else {
             warn!(session_id = %sess.session_id, "upstream answered a protocol version Vauban does not speak");
+            let ended = Always(|| {
+                state.terminate_session(&sess.session_id, "upstream_protocol_version");
+            });
             let recorded = record_method_refusal(
                 &state,
                 &sess,
@@ -3919,7 +3971,7 @@ async fn handle_mcp(
                 "upstream_protocol_error",
             )
             .await;
-            state.terminate_session(&sess.session_id, "upstream_protocol_version");
+            drop(ended);
             if let Err(e) = recorded {
                 return jsonl_sync_failed(&state, &sess.session_id, req_id, e);
             }
@@ -4329,13 +4381,16 @@ async fn post_json_on_brokered_fd(
         if !again {
             break out;
         }
+        if let Some(call) = recheck.filter(|_| e.never_sent()) {
+            call.not_sent();
+        }
         attempt += 1;
         info!(
             session_id = %sess.session_id,
             error = %e,
             "mcp rebroker: hop-1 FD dead — supervisor TcpConnect retry"
         );
-        stream = tokio::time::timeout_at(deadline, next_connection(state, sess, &stream, left()))
+        let next = tokio::time::timeout_at(deadline, next_connection(state, sess, &stream, left()))
             .await
             .unwrap_or_else(|_| {
                 Err(anyhow::anyhow!(
@@ -4343,7 +4398,12 @@ async fn post_json_on_brokered_fd(
                     timeout.as_secs()
                 ))
             })
-            .map_err(|e| UpstreamError::Unavailable(format!("{e:#}")))?;
+            .map_err(|e| UpstreamError::Unavailable(format!("{e:#}")));
+        // What the dead connection learned is still told below.
+        stream = match next {
+            Ok(next) => next,
+            Err(e) => break Err(e),
+        };
     };
     if renewed {
         info!(session_id = %sess.session_id, "the MCP server forgot its session; `initialize` said again");
@@ -5693,7 +5753,7 @@ async fn discover_catalogue(
             session_id: session_id.clone(),
             success: false,
             tools_json: None,
-            error: Some(error),
+            error: Some(discover_list::bounded(error)),
         })
     };
 
@@ -5871,6 +5931,9 @@ async fn discover_catalogue(
     }
     // A `Value` always serializes (its keys are strings).
     let tools_json = listed.to_string();
+    if tools_json.len() > discover_list::MAX_DISCOVERED_BYTES {
+        return fail(shared::mcp_policy::DISCOVER_TEXT_TOO_LARGE.into());
+    }
 
     info!(
         session_id = %session_id,
@@ -6578,12 +6641,17 @@ async fn main() -> ExitCode {
     }
 
     if let Some((read_fd, write_fd)) = data_fds {
+        let audit_at_exit = state.audit.clone();
         let channel = unsafe { IpcChannel::from_raw_fds(read_fd, write_fd) };
         let config = data_pipe::DataLoopConfig::from_env(|name| std::env::var(name).ok());
         info!(?config, "MCP data loop limits");
         let shutdown_rx_data = shutdown_tx.subscribe();
         let data = data_pipe::data_ipc_loop(channel, router, config, shutdown_rx_data);
         let code = until_a_link_ends(data, link).await;
+        // Nothing of what the visits did is lost with this process.
+        if code != ExitCode::SUCCESS && !audit_at_exit.all_told(audit::LAST_WORDS).await {
+            error!("vauban-audit has not answered every event before the respawn");
+        }
         let _ = shutdown_tx.send(());
         return code;
     }
@@ -6860,7 +6928,7 @@ mod gwt_tests {
         let start = src
             .find("audit JSONL intent sync failed; tools/call not sent")
             .expect("tools/call intent JSONL sync path");
-        let window = &src[start.saturating_sub(700)..start];
+        let window = &src[start.saturating_sub(1_000)..start];
         assert!(
             window.contains("strip_vauban_args")
                 && window.contains("args.as_ref()")
@@ -7565,7 +7633,8 @@ mod gwt_tests {
         let mut sess = base_session("s-rb-ok");
         sess.upstream_stream = Some(wrap_plain(tcp).await);
         insert_session(&state, sess.clone_snapshot());
-        let (status, v) = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None, None)
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        let (status, v) = post_json_on_brokered_fd(&state, &sess, "ping", &ping, None, None)
             .await
             .expect("live FD");
         assert_eq!(status, 200);
@@ -7679,7 +7748,7 @@ mod gwt_tests {
         let mut sess = base_session("s-rb-json");
         sess.upstream_stream = Some(wrap_plain(tcp).await);
         insert_session(&state, sess.clone_snapshot());
-        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({}), None, None)
+        let err = post_json_on_brokered_fd(&state, &sess, "ping", &json!({"id": 1}), None, None)
             .await
             .unwrap_err();
         assert!(

@@ -208,6 +208,15 @@ async fn judge(state: &AppState, row: &LiveMcp) -> Verdict {
         Ok(None) => return Verdict::Cut("asset_gone"),
         Err(e) => return unreadable("asset", e),
     };
+    match grant_of(state, &row.metadata).await {
+        Ok(GrantNow::Holds) => {}
+        Ok(GrantNow::Revoked) => return Verdict::Cut("access_revoked"),
+        Ok(GrantNow::Shorter(grant)) => {
+            // Its push or its write was lost, or the visit was opening.
+            crate::services::rule_revoke::shorten_visits_of_grant(state, grant).await;
+        }
+        Err(e) => return unreadable("access grant", e),
+    }
     // Opened for another server than the asset names now: an edit that
     // landed while the visit was opening, or whose own cut was lost.
     if !crate::services::mcp_session::opened_for_this_server(&row.metadata, &asset) {
@@ -249,6 +258,56 @@ async fn judge(state: &AppState, row: &LiveMcp) -> Verdict {
         &gates.plan,
     );
     Verdict::Update(tools, constraints)
+}
+
+/// The access grant a visit was opened under, as it is now.
+enum GrantNow {
+    /// None was needed, or it gives what it gave.
+    Holds,
+    Revoked,
+    /// It gives less, and the visit may not know.
+    Shorter(Uuid),
+}
+
+async fn grant_of(state: &AppState, metadata: &serde_json::Value) -> Result<GrantNow, String> {
+    use crate::schema::proxy_sessions;
+    let Some(noted) = crate::services::mcp_session::NotedGrant::at_open(metadata) else {
+        return Ok(GrantNow::Holds);
+    };
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let now: Option<(String, Option<i32>)> = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(noted.uuid))
+        .select((proxy_sessions::status, proxy_sessions::max_session_duration))
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(match now {
+        Some((status, _)) if status == "revoked" => GrantNow::Revoked,
+        Some((_, secs)) if noted.shortened_to(secs) => GrantNow::Shorter(noted.uuid),
+        _ => GrantNow::Holds,
+    })
+}
+
+/// Tell the proxy the earlier end of a visit: it keeps its own copy, and
+/// only ever brings it forward.
+pub(crate) fn push_end(state: &AppState, visit: Uuid, end: chrono::DateTime<Utc>) {
+    let Some(proxy) = state.proxy_mcp.as_ref() else {
+        return;
+    };
+    let sent = proxy.update_session(McpSessionUpdateRequest {
+        session_id: visit.to_string(),
+        allowed_tools: None,
+        tool_constraints_json: "{}".to_string(),
+        envelope_max_calls: ENVELOPE_MAX_CALLS,
+        envelope_window_seconds: ENVELOPE_WINDOW_SECONDS,
+        // Empty = leave live on_exceed unchanged (preserve suspend).
+        envelope_on_exceed: String::new(),
+        expires_at: Some(end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+    });
+    if let Err(e) = sent {
+        tracing::warn!(session_id = %visit, error = %e, "mcp policy: earlier end not sent");
+    }
 }
 
 /// Why the API key that opened a visit no longer carries it; `None` when it
@@ -833,18 +892,32 @@ pub fn spawn_recheck(state: AppState) -> tokio::task::JoinHandle<()> {
 }
 
 /// Hop-2 RAM is empty (the link to the proxy died). Terminate every live
-/// MCP row. Do not resurrect `vbw_`.
+/// MCP row. Do not resurrect `vbw_`. One pass: this process ends with its
+/// link, and the next one reaps what is left.
 pub async fn terminate_live_mcp_on_proxy_restart(state: &AppState) {
-    reap_left_over_visits(state, Utc::now()).await;
+    if let Err(e) = reap_once(state, Utc::now()).await {
+        tracing::warn!(error = %e, "mcp proxy restart reap: visits left");
+    }
 }
 
 /// End the MCP visits opened before `since`: those of an earlier life of
 /// the proxy, whose tickets it no longer knows (web boot, `McpProxyReady`).
-/// A visit opened since goes on: the proxy that just started has it.
+/// A visit opened since goes on: the proxy that just started has it. Tried
+/// again until the database answers: nothing else ends such a visit before
+/// its time.
 pub async fn reap_left_over_visits(state: &AppState, since: chrono::DateTime<Utc>) {
+    use crate::services::mcp_persist::{RETRY_WAITS, until_it_is};
+    until_it_is("visits of an earlier MCP proxy", &RETRY_WAITS, || {
+        reap_once(state, since)
+    })
+    .await;
+}
+
+/// `Err`: the list could not be read, or the database refused a cut.
+async fn reap_once(state: &AppState, since: chrono::DateTime<Utc>) -> Result<(), String> {
     use crate::schema::proxy_sessions;
 
-    let listed = async {
+    let rows = {
         let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
         proxy_sessions::table
             .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
@@ -857,29 +930,21 @@ pub async fn reap_left_over_visits(state: &AppState, since: chrono::DateTime<Utc
             .select((proxy_sessions::id, proxy_sessions::uuid))
             .load::<(i32, Uuid)>(&mut conn)
             .await
-            .map_err(|e| e.to_string())
-    }
-    .await;
-    let rows = match listed {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(error = %e, "mcp proxy restart reap: list failed");
-            return;
-        }
+            .map_err(|e| format!("list failed: {e}"))?
     };
+    let mut refused = None;
     let ended = cut_then_decide(state, async {
         let mut n = 0usize;
         for (id, uuid) in rows {
-            if terminate_mcp_with_actor(
-                state,
-                id,
-                uuid,
-                "mcp_proxy_restart",
-                crate::services::access_decision::ACTOR_MCP_PROXY_RESTART,
-            )
-            .await
-            {
-                n += 1;
+            let actor = crate::services::access_decision::ACTOR_MCP_PROXY_RESTART;
+            let cut = cut_visit(state, id, &uuid.to_string(), "mcp_proxy_restart", actor).await;
+            match cut {
+                Ok(true) => {
+                    decide_or_defer(state, uuid).await;
+                    n += 1;
+                }
+                Ok(false) => {}
+                Err(e) => refused = Some(format!("cut refused: {e}")),
             }
         }
         n
@@ -892,6 +957,7 @@ pub async fn reap_left_over_visits(state: &AppState, since: chrono::DateTime<Utc
         );
         crate::services::session_termination::broadcast_session_list_updates(state).await;
     }
+    refused.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

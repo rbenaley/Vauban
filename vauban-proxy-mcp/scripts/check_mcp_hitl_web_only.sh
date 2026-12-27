@@ -36,8 +36,20 @@ only_in 'Message::McpHitlDecision {' "$web/ipc/proxy_mcp.rs"
 # Proxy client → called only by the decision service.
 only_in '.hitl_decision(' "$web/services/mcp_control.rs"
 # Decision service → called only by the logged-in web handler.
-only_in 'mcp_control::hitl_decide(' "$web/handlers/web/mcp_hitl.rs"
+# Under whatever name it is imported; its definition apart.
+decided="$(prod $(rs_files) | grep -E '\bhitl_decide\b' | grep -vE ":[0-9]+: *//" |
+  grep -v -F "$web/handlers/web/mcp_hitl.rs:" |
+  grep -vE "^$web/services/mcp_control\.rs:[0-9]+:pub fn hitl_decide\($" || true)"
+if [[ -n "$decided" ]]; then
+  printf '%s\n' "$decided" >&2
+  echo "[lint] hitl_decide outside handlers/web/mcp_hitl.rs (HITL decisions are web-only)" >&2
+  fail=1
+fi
 
+if grep -R -n -E 'hitl_deci|McpHitlDecision|mcp_hitl::' "$web/handlers/api" | grep -v -E '^\S+:[0-9]+:\s*//'; then
+  echo "[lint] an /api handler reaches a HITL decision" >&2
+  fail=1
+fi
 # No API route may reach the decision path.
 if grep -R -n -E 'hitl|hitl_decide|approve|deny' "$web/handlers/api/mcp_sessions.rs" \
      | grep -v -E '^\S+:[0-9]+:\s*//' | grep -v -i 'justification'; then

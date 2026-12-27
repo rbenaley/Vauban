@@ -3803,11 +3803,17 @@ fn handle_tcp_connect_request(
             requester_pid: children.get(requesting_service_key).map_or(0, |c| c.pid),
             proxy_pid: target_state.pid,
         };
-        let started = mcp_guards
-            .connects
-            .start(asked, MCP_CONNECT_TIMEOUT, move |addr| {
-                mcp_target_refused(addr.ip(), addr.port(), &guards)
-            });
+        // Stopped alone, it stays in the table with its socket: connections
+        // would pile up there, unread.
+        let started = if target_state.pid <= 0 {
+            Err(mcp_connect::PROXY_STOPPED)
+        } else {
+            mcp_guards
+                .connects
+                .start(asked, MCP_CONNECT_TIMEOUT, move |addr| {
+                    mcp_target_refused(addr.ip(), addr.port(), &guards)
+                })
+        };
         if let Err(why) = started {
             warn!(session_id = %session_id, "MCP connect not started: {why}");
             let response = Message::TcpConnectResponse {
@@ -4402,9 +4408,10 @@ fn handle_recording_file_request(
         match std::fs::File::open(&full_path) {
             Ok(f) => f,
             Err(e) => {
-                // Said only of a file that is not there, in a store that is.
+                // Said only of a file that is not there, in a store that is: the
+                // empty folder of a volume that is not mounted is no store.
                 let absent = e.kind() == std::io::ErrorKind::NotFound
-                    && std::path::Path::new(storage_base).is_dir();
+                    && std::fs::read_dir(storage_base).is_ok_and(|mut d| d.next().is_some());
                 let refusal = if absent {
                     shared::recording_open::FILE_NOT_FOUND.to_string()
                 } else {
@@ -7972,6 +7979,10 @@ mod tests {
             assert!(fd.is_none());
             recording_refusal(&replies).expect("a reason")
         };
+        // The empty folder of a volume that is not mounted.
+        let unmounted = read(dir.path());
+        assert!(unmounted.starts_with("open: "), "{unmounted}");
+        std::fs::create_dir(dir.path().join("2025")).unwrap();
         // Wire: read by vauban-web.
         assert_eq!(read(dir.path()), "recording_file_not_found");
         assert_eq!(

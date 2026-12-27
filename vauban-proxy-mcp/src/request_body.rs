@@ -104,7 +104,7 @@ pub fn fold_key(key: &str) -> String {
     out
 }
 
-fn refusal(key: &str, message: String) -> KeyRefusal {
+pub(crate) fn refusal(key: &str, message: String) -> KeyRefusal {
     KeyRefusal {
         key: key.to_string(),
         message,
@@ -431,7 +431,22 @@ pub fn check_declared_spelling(args: &Value, schema: &Value) -> Result<(), KeyRe
         return Ok(());
     }
     let folds: HashMap<String, &str> = names.iter().map(|n| (fold_key(n), n.as_str())).collect();
-    spelled_as_declared(args, &names, &folds)
+    spelled_as_declared(args, &names, &folds)?;
+    // Two spellings of one name, each declared somewhere: the right one
+    // depends on the object it is in.
+    if folds.len() < names.len() {
+        crate::spelling::check(args, schema)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn misspelled(key: &str, declared: &str) -> KeyRefusal {
+    refusal(
+        key,
+        format!(
+            "Vauban refused this call: the argument `{key}` is spelled differently from the declared `{declared}`."
+        ),
+    )
 }
 
 fn spelled_as_declared(
@@ -445,12 +460,7 @@ fn spelled_as_declared(
                 if !names.contains(k)
                     && let Some(declared) = folds.get(&fold_key(k))
                 {
-                    return Err(refusal(
-                        k,
-                        format!(
-                            "Vauban refused this call: the argument `{k}` is spelled differently from the declared `{declared}`."
-                        ),
-                    ));
+                    return Err(misspelled(k, declared));
                 }
                 spelled_as_declared(v, names, folds)?;
             }
@@ -940,6 +950,58 @@ mod tests {
         assert!(check_declared_spelling(&json!({"MODE": "x"}), &schema).is_err());
         assert!(check_declared_spelling(&json!([{"paTh": 1}]), &schema).is_err());
         assert!(check_declared_spelling(&json!({"PATH": 1}), &json!({"type": "object"})).is_ok());
+    }
+
+    /// Attack: a name is declared in one spelling at the top and in another
+    /// below. Each is accepted where it is declared, and nowhere else: a
+    /// server that ignores case would read the other one.
+    #[test]
+    fn attack_a_spelling_declared_elsewhere_is_refused_here() {
+        let below = json!({"type": "object", "properties": {"Path": {"type": "string"}}});
+        let shapes = [
+            json!({"properties": {"path": {}, "opts": below}}),
+            json!({"properties": {"path": {}, "opts": {"$ref": "#/$defs/o"}}, "$defs": {"o": below}}),
+            json!({"properties": {"path": {}, "opts": {"anyOf": [{"type": "null"}, below]}}}),
+            json!({"allOf": [{"properties": {"path": {}}}, {"properties": {"opts": below}}]}),
+            json!({"if": {}, "then": {"properties": {"path": {}, "opts": below}}}),
+            json!({"properties": {"path": {}}, "additionalProperties": below}),
+            json!({"properties": {"path": {}}, "patternProperties": {"^o": below}}),
+            json!({"properties": {"path": {}}, "dependentSchemas": {"opts": {"properties": {"opts": below}}}}),
+        ];
+        for schema in shapes {
+            let check = |args: Value| check_declared_spelling(&args, &schema);
+            assert!(
+                check(json!({"path": "a", "opts": {"Path": "b"}})).is_ok(),
+                "{schema}"
+            );
+            let err = check(json!({"Path": "/etc"})).unwrap_err();
+            assert!(err.message.contains("declared `path`"), "{}", err.message);
+            assert!(
+                check(json!({"opts": {"path": "/etc"}})).is_err(),
+                "{schema}"
+            );
+        }
+        for items in [
+            json!({"items": below}),
+            json!({"prefixItems": [below]}),
+            json!({"items": [below]}),
+        ] {
+            let schema = json!({"properties": {"path": {}, "all": items}});
+            let check = |args: Value| check_declared_spelling(&args, &schema);
+            assert!(check(json!({"all": [{"Path": 1}]})).is_ok(), "{schema}");
+            assert!(check(json!({"all": [{"path": 1}]})).is_err(), "{schema}");
+        }
+    }
+
+    /// Two names that differ by their case only, both declared for one
+    /// object: each is itself. A schema that refers to itself ends.
+    #[test]
+    fn two_spellings_declared_together_are_two_arguments() {
+        let schema = json!({"properties": {"a": {}, "A": {}, "next": {"$ref": "#"}}});
+        let check = |args: Value| check_declared_spelling(&args, &schema);
+        assert!(check(json!({"a": 1, "A": 2, "next": {"next": {"A": 1}}})).is_ok());
+        let looped = json!({"$ref": "#", "properties": {"b": {}, "B": {}}});
+        assert!(check_declared_spelling(&json!({"b": {"b": 1}}), &looped).is_ok());
     }
 
     #[test]

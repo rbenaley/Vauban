@@ -94,9 +94,31 @@ pub fn identity_key_blob(config: &serde_json::Value) -> AppResult<Vec<u8>> {
 /// changed the row meanwhile; a write that does not land is corrected
 /// ([`SEAL_NOT_APPLIED_ACTION`]). Returns the config the visit uses;
 /// [`identity_key_blob`] still refuses when nothing could be sealed (no
-/// vault, or the audit refused the line).
+/// vault, or the audit refused the line). On a task of its own: the open is
+/// dropped when its caller leaves, and an announced key must be written or
+/// corrected all the same.
 pub async fn seal_missing_identity_key(
     state: &crate::AppState,
+    asset_id: i32,
+    asset_uuid: &uuid::Uuid,
+    config: &serde_json::Value,
+) -> AppResult<serde_json::Value> {
+    let Some(vault) = state
+        .vault_client
+        .clone()
+        .filter(|_| identity_key_blob(config).is_err())
+    else {
+        return Ok(config.clone());
+    };
+    let (state, asset_uuid, config) = (state.clone(), *asset_uuid, config.clone());
+    tokio::spawn(async move { seal_key(&state, &vault, asset_id, &asset_uuid, &config).await })
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("seal identity key: {e}")))?
+}
+
+async fn seal_key(
+    state: &crate::AppState,
+    vault: &crate::ipc::VaultCryptoClient,
     asset_id: i32,
     asset_uuid: &uuid::Uuid,
     config: &serde_json::Value,
@@ -105,13 +127,6 @@ pub async fn seal_missing_identity_key(
     use diesel::prelude::*;
     use diesel_async::RunQueryDsl;
 
-    let Some(vault) = state
-        .vault_client
-        .as_ref()
-        .filter(|_| identity_key_blob(config).is_err())
-    else {
-        return Ok(config.clone());
-    };
     let mut sealed = config.clone();
     ensure_identity_key(&mut sealed);
     crate::services::asset_credentials::encrypt_connection_config(

@@ -379,7 +379,7 @@ async fn battle_a_cut_tried_again_spares_a_visit_opened_since() {
         hold
     };
     let (ended, hold) = tokio::join!(revoke, refuse_once);
-    assert_eq!(ended.unwrap(), 2, "the refused one is not counted");
+    assert_eq!(ended, 2, "the refused one is not counted");
     assert_eq!(row(app, t.visits[0].1).await.status, "active");
     let (_, since) =
         create_test_session_with_uuid(&mut conn, t.users[0].user.id, t.asset.id, "mcp", "active")
@@ -405,7 +405,13 @@ async fn attack_a_visit_never_outlives_the_server_it_was_opened_for() {
     let t = three_visits(app, "ve_server").await;
     let mut conn = app.get_conn().await;
     let note = async |conn: &mut vauban_web::db::DbConnection, visit: Uuid, asset: &Asset| {
-        let meta = vauban_web::services::mcp_session::visit_metadata(asset, None, None);
+        let meta = vauban_web::services::mcp_session::visit_metadata(
+            asset,
+            None,
+            None,
+            Default::default(),
+            None,
+        );
         diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(visit)))
             .set(proxy_sessions::metadata.eq(meta))
             .execute(conn)
@@ -823,4 +829,74 @@ async fn battle_the_page_of_a_visit_needs_one_connection() {
     }
     drop(held);
     test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the rule is changed, then the database loses the list of the
+/// visits it covers. The change is said made, by the page as by the API, and
+/// the visits end as soon as the database answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_visits_the_database_could_not_list_still_end_with_their_rule() {
+    let app = TestApp::spawn().await;
+    for api in [true, false] {
+        let t = three_visits(app, "ve_list").await;
+        let mut conn = app.get_conn().await;
+        // Opened after the change, under the new rules, before the list
+        // could be read.
+        let after = create_test_session_with_uuid(
+            &mut conn,
+            t.users[0].user.id,
+            t.asset.id,
+            "mcp",
+            "active",
+        )
+        .await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(after.0)))
+            .set(proxy_sessions::created_at.eq(chrono::Utc::now() + chrono::Duration::minutes(1)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let proxy = MockProxy::spawn(None, None);
+        let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+        let mut hold = crate::common::RowHold::lock_table(app, "proxy_sessions").await;
+        let change = async {
+            if api {
+                let r = server
+                    .delete(&format!("/api/v1/access-rules/{}", t.rule))
+                    .add_header(
+                        axum::http::header::AUTHORIZATION,
+                        app.api_key_header(&t.admin.api_key),
+                    )
+                    .await;
+                r.status_code().as_u16()
+            } else {
+                post(
+                    app,
+                    &server,
+                    &t.admin,
+                    &format!("/sessions/mcp/access/{}/delete", t.rule),
+                    &[],
+                )
+                .await
+            }
+        };
+        let lose = async {
+            hold.cancel_waiter("SELECT").await;
+            hold
+        };
+        let (status, hold) = tokio::join!(change, lose);
+        assert_eq!(status, if api { 200 } else { 303 }, "api: {api}");
+        let left: i64 = access_rules::table
+            .filter(access_rules::uuid.eq(t.rule))
+            .filter(access_rules::is_active.eq(true))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "the rule is gone");
+        hold.commit().await;
+        all_end(app, &t.visits).await;
+        assert_eq!(row(app, after.1).await.status, "active", "opened since");
+        test_db::cleanup(&mut conn).await;
+    }
 }

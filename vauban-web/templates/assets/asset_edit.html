@@ -697,7 +697,7 @@
                             {% if ins.status == "approved" %}bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200
                             {% else %}bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200{% endif %}">{{ ins.status }}</span>
                     </div>
-                    {% if ins.status == "pending" %}
+                    {% if ins.approvable %}
                     <form method="post" action="/assets/manage/{{ asset.uuid }}/approve-mcp-tools" x-data="csrf" class="shrink-0">
                         <input type="hidden" name="csrf_token" x-model="token" />
                         <input type="hidden" name="tool_name" value="{{ ins.approve_key }}" />

@@ -1165,6 +1165,103 @@ async fn battle_a_call_meeting_the_end_of_its_mission_is_no_drift() {
     assert_eq!(drifts(&told(&mut e)), 0);
     assert!(!live(&e, |s| s.terminated));
     assert_eq!(e.up.tool_calls(), 0);
+    // Sent again, it meets the access rule alone, as it was told.
+    let (_, out) = e.call("echo", json!({"msg": "next"})).await;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(e.up.tool_calls(), 1);
+}
+
+/// Access says the mission was interrupted, and the visit's own copy missed
+/// it: it is over there too, so a new plan can be asked for.
+#[tokio::test]
+async fn attack_a_copy_that_missed_the_interruption_never_blocks_the_visit() {
+    let over = AccessResponse::McpCheckStepDenied {
+        reason: mandate::REASON_MISSION_INTERRUPTED.into(),
+    };
+    let (mut e, _) = supervised(Duration::ZERO, over).await;
+    assert!(!live(&e, |s| mandate::all_steps_done(
+        s.mandate.as_ref().unwrap()
+    )));
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert_eq!(reason(&out), mandate::REASON_MISSION_INTERRUPTED, "{out}");
+    let step = live(&e, |s| s.mandate.as_ref().unwrap().interrupted.clone());
+    assert_eq!(step.as_deref(), Some("a"), "the step not answered");
+    assert_eq!((drifts(&told(&mut e)), e.up.tool_calls()), (0, 0));
+    // Another mission, or a visit that is gone, is left alone.
+    crate::end_local_copy(&e.state, "gone", "m-1", mandate::REASON_MISSION_DONE);
+    crate::end_local_copy(&e.state, &e.sid, "other", mandate::REASON_MISSION_DONE);
+    assert!(live(&e, |s| s.mandate.is_some()));
+}
+
+/// The agent leaves while the audit has no room for its line: what must
+/// follow the line follows all the same.
+#[tokio::test]
+async fn attack_an_agent_that_leaves_during_the_audit_leaves_nothing_half_done() {
+    for case in ["approval", "client", "pause", "refusal", "method"] {
+        let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+        live(&e, |s| {
+            s.clientinfo_pin = true;
+            s.client_info = ClientInfo::from_params(&json!({"clientInfo": {"name": "a"}}));
+            if case == "pause" {
+                (s.envelope_max, s.on_exceed) = (0, "suspend".into());
+            }
+        });
+        let mut audit = slow_audit(&mut e);
+        let (method, params) = match case {
+            "client" => ("initialize", json!({"clientInfo": {"name": "b"}})),
+            "refusal" => ("tools/call", json!({"name": "unknown", "arguments": {}})),
+            "method" => ("tools/list", json!({})),
+            _ => (
+                "tools/call",
+                json!({"name": "echo", "arguments": {"msg": "x"}}),
+            ),
+        };
+        // Not a call: refused for its `id`.
+        let id = if case == "method" {
+            json!([3])
+        } else {
+            json!(3)
+        };
+        let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let mut request = std::pin::pin!(post(e.state.clone(), e.token.clone(), body));
+        // Asked as far as the audit, which has no room.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut request)
+                .await
+                .is_err(),
+            "{case}"
+        );
+        if case == "approval" {
+            assert_eq!(live(&e, |s| s.hitl_pendings.len()), 1);
+        }
+        request.set(post(e.state.clone(), "gone".into(), json!({})));
+        match case {
+            // Nobody was told of it: the call sent again opens another.
+            "approval" => {
+                assert!(live(&e, |s| s.hitl_pendings.is_empty()));
+                assert!(told(&mut e).is_empty());
+            }
+            "client" => assert!(live(&e, |s| s.terminated)),
+            "pause" => {
+                while !matches!(audit.recv().await, Some(Message::AuditEvent { .. })) {}
+                let paused = |m: &Message| {
+                    matches!(m, Message::McpSessionStateNotify { status, .. }
+                        if status == "suspended")
+                };
+                let mut all = Vec::new();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while !all.iter().any(paused) {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "web is told: {all:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    all.extend(told(&mut e));
+                }
+            }
+            _ => assert_eq!(live(&e, |s| s.policy_refusals.len()), 1),
+        }
+    }
 }
 
 /// A call through on a classic approval waits for the connection while its

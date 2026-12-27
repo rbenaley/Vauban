@@ -100,6 +100,14 @@ impl<'a> CallRecheck<'a> {
         Err(UpstreamError::Cut(CUT_REFUSED))
     }
 
+    /// The connection was found unusable before a byte left on it: the call
+    /// waits for another one, not sent.
+    pub fn not_sent(&self) {
+        if let Some(mark) = &self.sent {
+            mark.store(false, Ordering::SeqCst);
+        }
+    }
+
     pub fn take(&self) -> Option<Recheck> {
         self.found.lock().unwrap_or_else(|p| p.into_inner()).take()
     }

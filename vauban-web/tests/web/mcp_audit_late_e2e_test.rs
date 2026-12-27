@@ -170,6 +170,52 @@ async fn attack_a_signing_key_confirmed_too_late_is_not_kept() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: the caller leaves while the key of its first visit is announced.
+/// The log never names a key the asset does not have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_caller_that_leaves_during_the_seal_leaves_no_false_line() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let f = fixture(app, "late_left").await;
+    let mut config = catalogue(&["read"], true);
+    config["forward_identity_headers"] = serde_json::json!(true);
+    let asset = mcp_asset(app, f.ag_id, config.clone()).await;
+    let mut state = app.app_state.clone();
+    state.vault_client = Some(crate::web::mcp_gaps_e2e_test::fake_vault());
+    let (announced, seen) = std::sync::mpsc::channel::<()>();
+    let (answer, go) = std::sync::mpsc::channel::<()>();
+    let log = fake_audit_deciding(&mut state, move |_, _| {
+        announced.send(()).unwrap();
+        go.recv().is_ok()
+    });
+    let (id, uuid) = (asset.id, asset.uuid);
+    let open = tokio::spawn(async move {
+        vauban_web::services::mcp_identity_key::seal_missing_identity_key(
+            &state, id, &uuid, &config,
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || seen.recv().unwrap())
+        .await
+        .unwrap();
+    open.abort();
+    assert!(open.await.unwrap_err().is_cancelled());
+    answer.send(()).unwrap();
+    let mut kept = Value::Null;
+    for _ in 0..500 {
+        kept = config_of(app, &asset).await["identity_public_key"].clone();
+        if kept.is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let said: Value = serde_json::from_str(&log.lock().unwrap()[0].1).unwrap();
+    assert!(kept.is_string(), "announced, and not made: {said}");
+    assert_eq!(kept, said["identity_public_key"], "{said}");
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The audit refuses a correction: it is sent again by itself, once
 /// confirmed no more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -241,8 +287,18 @@ async fn attack_an_identity_change_the_database_loses_is_corrected() {
             .await;
         let said = flash_of(&r);
         assert!(said.contains("Database connection error"), "{path}: {said}");
-        let lines = two_lines(&log).await;
-        assert_eq!(lines[1]["reason"], reason, "{lines:?}");
+        // Its identity, and the server when it got that far: each corrected.
+        let announced = 1 + usize::from(reason == "not_created");
+        let lines: Vec<Value> = {
+            let log = log.lock().unwrap();
+            let lines = log.iter().map(|(_, d)| serde_json::from_str(d).unwrap());
+            lines.collect()
+        };
+        assert_eq!(lines.len(), 2 * announced, "{lines:?}");
+        assert_eq!(lines[lines.len() - 1]["reason"], reason, "{lines:?}");
+        if announced == 2 {
+            assert_eq!(lines[2]["reason"], "not_written", "{lines:?}");
+        }
     }
     assert_eq!(config_of(app, &asset).await, before);
     let created: i64 = vauban_web::schema::assets::table

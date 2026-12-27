@@ -1621,6 +1621,30 @@ async fn attack_a_call_its_agent_leaves_is_recorded_as_unknown() {
     assert_eq!(results, 1, "one result per intent");
 }
 
+/// Attack: the agent leaves while its call waits for an audit service that
+/// refuses events. The intent is written already: one result says the call
+/// was not sent.
+#[tokio::test]
+async fn attack_a_call_left_while_the_audit_is_waited_for_has_its_result() {
+    let mut e = E2e::start(Mode::default()).await;
+    let _worm = worm_tap(&mut e);
+    e.state.audit.refuse_events();
+    e.state.audit.set_worm_send_timeout(Duration::from_secs(60));
+    let call = spawn_call(&e, 7, "echo", json!({"msg": "x"}));
+    wait_until("the intent is written", || {
+        e.tool_events().iter().any(|v| v["phase"] == "intent")
+    })
+    .await;
+    call.abort();
+    let line = wait_for("the result line", || {
+        e.tool_events().into_iter().find(|v| v["phase"] == "result")
+    })
+    .await;
+    assert_eq!(line["outcome"], "refused", "{line}");
+    assert_eq!(line["reason_code"], "request_dropped");
+    assert_eq!((e.tool_events().len(), e.up.tool_calls()), (2, 0));
+}
+
 /// The audit pipe breaks while a call is at the server, then its agent
 /// leaves: the visit's recording still says what became of the call.
 #[tokio::test]

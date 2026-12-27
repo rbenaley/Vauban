@@ -13,8 +13,9 @@ use crate::services::access_request::{
     APPROVAL_REQUIRED_MESSAGE, ApprovalGate, request_modal_response,
 };
 use crate::services::mcp_session::{
-    MCP_PROTOCOL_VERSIONS, approval, clamp_ttl_capped, effective_tools_from_access, granted_by,
-    insert_opening_visit, open_on_proxy, rule_cap_beside_grant, under_approval, visit_metadata,
+    MCP_PROTOCOL_VERSIONS, NotedGrant, RuleAsks, approval, clamp_ttl_capped,
+    effective_tools_from_access, granted_by, insert_opening_visit, open_on_proxy,
+    rule_cap_beside_grant, under_approval, visit_metadata,
 };
 use askama::Template;
 use axum::http::HeaderMap;
@@ -189,7 +190,13 @@ pub async fn connect_mcp(
         .await
     {
         Ok(a) => a,
-        Err(_) => return fail_connect(is_htmx, flash, "Asset not found"),
+        Err(diesel::result::Error::NotFound) => {
+            return fail_connect(is_htmx, flash, "Asset not found");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "asset for connect_mcp");
+            return fail_connect(is_htmx, flash, "Database unavailable");
+        }
     };
 
     if asset.asset_type != AssetType::Mcp {
@@ -211,7 +218,13 @@ pub async fn connect_mcp(
         .await
     {
         Ok(row) => row,
-        Err(_) => return fail_connect(is_htmx, flash, "User not found"),
+        Err(diesel::result::Error::NotFound) => {
+            return fail_connect(is_htmx, flash, "User not found");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "user for connect_mcp");
+            return fail_connect(is_htmx, flash, "Database unavailable");
+        }
     };
     if !is_active {
         return fail_connect(is_htmx, flash, "Account deactivated");
@@ -260,6 +273,7 @@ pub async fn connect_mcp(
         };
     }
     let granted_by = granted_by(&gate);
+    let grant = NotedGrant::of(&gate);
     let rule_cap = rule_cap_beside_grant(&gate, access_result.max_session_duration);
     let (duration_cap, justification) =
         under_approval(gate, access_result.max_session_duration, justification);
@@ -342,7 +356,16 @@ pub async fn connect_mcp(
         justification: Some(justification.clone()),
         is_recorded: true,
         // Connect UI: no API token — omit api_key_id (M7).
-        metadata: visit_metadata(&asset, None, rule_cap),
+        metadata: visit_metadata(
+            &asset,
+            None,
+            rule_cap,
+            RuleAsks {
+                mfa: access_result.require_mfa,
+                approval: access_result.require_approval,
+            },
+            grant,
+        ),
         max_session_duration: Some(ttl as i32),
         expires_at: Some(expires_at),
         industrial_protocol: None,
@@ -369,6 +392,7 @@ pub async fn connect_mcp(
         expires_at,
         &justification,
         connected_at,
+        auth_user.mfa_verified,
     )
     .await
     {
