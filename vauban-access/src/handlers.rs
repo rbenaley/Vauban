@@ -5346,6 +5346,87 @@ mod tests {
         cleanup_vauban_group(&pool, &ug.uuid).await;
     }
 
+    /// The version of a rule cannot be read (its row is held longer than the
+    /// database waits): the edit is refused with the cause, nothing is saved.
+    #[tokio::test]
+    async fn attack_an_edit_whose_version_cannot_be_read_saves_nothing() {
+        let pool = test_pool().await;
+        let ug = create_test_vauban_group(&pool, &unique_name("ar_held_ug")).await;
+        let ag = create_test_asset_group(&pool, &unique_name("ar_held_ag")).await;
+        let data = AccessRuleData {
+            name: unique_name("ar_held"),
+            description: None,
+            user_group_id: ug.id,
+            asset_group_id: ag.id,
+            allowed_protocols: vec!["mcp".to_string()],
+            valid_from: None,
+            valid_until: None,
+            require_mfa: false,
+            require_approval: true,
+            max_session_duration: None,
+            is_active: true,
+            priority: 7,
+            mcp_allowed_tools: None,
+            mcp_hitl_tools: None,
+            mcp_require_plan_tools: None,
+            mcp_drift_iam: "suspend_group".into(),
+        };
+        let create = AccessRequest::CreateAccessRule {
+            data: data.clone(),
+            actor_uuid: None,
+        };
+        let AccessResponse::AccessRule(Ok(rule)) = handle_access_request(&pool, create).await
+        else {
+            panic!("not created");
+        };
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://vauban_test:vauban_test@localhost/vauban_test".to_string()
+        });
+        let hurried = format!("{url}?options=-cstatement_timeout%3D1000");
+        let hurried = crate::db::create_pool_sandboxed(&hurried, 1).unwrap();
+        let mut holder = pool.get().await.unwrap();
+        diesel::sql_query("BEGIN")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        diesel::sql_query("SELECT 1 FROM access_rules WHERE uuid = $1 FOR UPDATE")
+            .bind::<diesel::sql_types::Uuid, _>(Uuid::parse_str(&rule.uuid).unwrap())
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let edit = AccessRequest::UpdateAccessRule {
+            uuid: rule.uuid.clone(),
+            data: AccessRuleData {
+                require_approval: false,
+                priority: 1,
+                ..data
+            },
+            actor_uuid: None,
+            held: Some(rule.updated_at.clone()),
+        };
+        let answer = handle_access_request(&hurried, edit).await;
+        diesel::sql_query("ROLLBACK")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        drop(holder);
+        match answer {
+            AccessResponse::AccessRule(Err(e)) => assert!(e.contains("statement timeout"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        let get = AccessRequest::GetAccessRule {
+            uuid: rule.uuid.clone(),
+        };
+        let AccessResponse::AccessRule(Ok(kept)) = handle_access_request(&pool, get).await else {
+            panic!("not read");
+        };
+        assert!(kept.require_approval && kept.priority == 7);
+        assert_eq!(kept.updated_at, rule.updated_at);
+        cleanup_rule(&pool, &rule.uuid).await;
+        cleanup_asset_group(&pool, &ag.uuid).await;
+        cleanup_vauban_group(&pool, &ug.uuid).await;
+    }
+
     /// Battle: edits made from one version at the same time: one is
     /// written, the others change nothing and say why. Without a version,
     /// as for the rules of the other protocols, each is written.
