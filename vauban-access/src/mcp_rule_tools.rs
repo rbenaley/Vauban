@@ -236,6 +236,7 @@ mod tests {
     /// (its tables cannot be read): it returns, it does not panic.
     #[tokio::test]
     async fn a_failed_boot_prune_never_stops_the_boot() {
+        let _alone = crate::test_isolation::RULE_CATALOGUE.write().await;
         let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
             "postgresql://vauban_test:vauban_test@localhost/vauban_test".to_string()
         });
