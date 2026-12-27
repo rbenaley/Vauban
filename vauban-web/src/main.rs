@@ -931,6 +931,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
     // Create audit client if running under supervisor and spawn its ack/nack
     // reader. Emissions flow through `services::audit::emit_audit{,_critical}`.
     let audit_client = init_audit_client();
+    vauban_web::services::audit::mcp_needs_the_audit(true);
     if let Some(ref client) = audit_client {
         let client_clone = Arc::clone(client);
         spawn_ipc_pump(

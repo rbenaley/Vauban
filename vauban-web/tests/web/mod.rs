@@ -138,6 +138,7 @@ pub mod mcp_groups_rules_e2e_test;
 pub mod mcp_gwt_pins_test;
 pub mod mcp_handler_paths_e2e_test;
 pub mod mcp_hitl_decide_e2e_test;
+mod mcp_lost_answer_e2e_test;
 pub mod mcp_open_gate_e2e_test;
 pub mod mcp_open_limits_e2e_test;
 pub mod mcp_overturn_restore_e2e_test;

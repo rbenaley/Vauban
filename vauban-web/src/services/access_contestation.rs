@@ -28,6 +28,7 @@ use crate::models::session::ProxySession;
 use crate::schema::{access_contestations, proxy_sessions, users, vauban_groups};
 use crate::services::audit::{announce, correct};
 use crate::services::list_filters::{PageWindow, paginate};
+use crate::services::mcp_lost_answer::{Fate, answer_lost_in, fate};
 use crate::services::mcp_rule_audit::is_member;
 use chrono::Utc;
 use diesel::prelude::*;
@@ -194,11 +195,46 @@ pub async fn open_contestation(
             })
     }
     .await;
-    if created.is_err() {
-        // Announced but not written: the audit says so.
-        correct(state, event(false)).await;
+    let Err(e) = created else {
+        return created;
+    };
+    // Announced but not written: the audit says so.
+    let kept = |now: &AccessContestation| now.uuid == row.uuid;
+    match row_after(state, &e, row.uuid, kept).await {
+        Fate::Made(made) => return Ok(made),
+        Fate::NotMade => correct(state, event(false)).await,
+        Fate::Unknown => correct(state, in_doubt(event(true))).await,
     }
-    created
+    Err(e)
+}
+
+/// What became of a step that ended with `error`: the row `uuid`, when it
+/// is as the step `left` it although the answer was lost.
+async fn row_after(
+    state: &AppState,
+    error: &AppError,
+    uuid: Uuid,
+    left: impl Fn(&AccessContestation) -> bool,
+) -> Fate<AccessContestation> {
+    let read = || async {
+        let found = access_contestations::table
+            .filter(access_contestations::uuid.eq(uuid))
+            .first::<AccessContestation>(&mut db(state).await.map_err(|e| e.to_string())?)
+            .await
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(found.filter(|row| left(row)))
+    };
+    fate("contestation step", answer_lost_in(error), read).await
+}
+
+/// The line of a step that nobody can tell was made.
+fn in_doubt(line: AuditEvent) -> AuditEvent {
+    let details = serde_json::from_str(&line.details).unwrap_or_default();
+    AuditEvent {
+        details: crate::services::mcp_drift::outcome_unknown(&details).to_string(),
+        ..line
+    }
 }
 
 /// What a contestation step tells the person when the audit service did
@@ -269,7 +305,10 @@ pub async fn claim_contestation(
     match updated {
         Ok(Some(claimed)) => Ok(claimed),
         other => {
-            undo_claim_change(state, &row, "claimed", None, Some(actor_user_id)).await;
+            let (from, to) = (None, Some(actor_user_id));
+            if let Some(made) = undo_claim_change(state, &row, "claimed", from, to, &other).await {
+                return Ok(made);
+            }
             other?;
             Err(not_open())
         }
@@ -560,7 +599,20 @@ async fn resolve(
     match updated {
         Ok(Some(updated)) => Ok(updated),
         other => {
-            correct(state, resolved_event(false)).await;
+            let line = match &other {
+                Ok(_) => resolved_event(false),
+                Err(e) => {
+                    let left = |now: &AccessContestation| {
+                        now.status == new_status && now.resolved_by_id == Some(actor_user_id)
+                    };
+                    match row_after(state, e, row.uuid, left).await {
+                        Fate::Made(made) => return Ok(made),
+                        Fate::NotMade => resolved_event(false),
+                        Fate::Unknown => in_doubt(resolved_event(true)),
+                    }
+                }
+            };
+            correct(state, line).await;
             other?;
             Err(already())
         }
@@ -725,15 +777,34 @@ async fn audit_claim_change(
         })
 }
 
-/// Correct an audited change of claim that did not land.
+/// Correct an audited change of claim that did not land. One `ended` without
+/// its answer may have: the row comes back when it did.
 async fn undo_claim_change(
     state: &AppState,
     row: &AccessContestation,
     change: &str,
     from: Option<i32>,
     to: Option<i32>,
-) {
-    correct(state, claim_event(row, undone(change), to, from)).await;
+    ended: &AppResult<Option<AccessContestation>>,
+) -> Option<AccessContestation> {
+    let status = if to.is_some() {
+        STATUS_UNDER_REVIEW
+    } else {
+        STATUS_OPEN
+    };
+    let left = |now: &AccessContestation| {
+        now.status == status && now.claimed_by_id == to && now.claimed_at != row.claimed_at
+    };
+    let line = match ended {
+        Ok(_) => claim_event(row, undone(change), to, from),
+        Err(e) => match row_after(state, e, row.uuid, left).await {
+            Fate::Made(made) => return Some(made),
+            Fate::NotMade => claim_event(row, undone(change), to, from),
+            Fate::Unknown => in_doubt(claim_event(row, change, from, to)),
+        },
+    };
+    correct(state, line).await;
+    None
 }
 
 /// Put back in the queue every claim older than [`CLAIM_TIMEOUT_HOURS`]
@@ -787,7 +858,13 @@ pub async fn release_expired_claims(
                 // Decided or taken over while the audit answered (or the
                 // write failed): the log must not keep a release that did
                 // not happen.
-                undo_claim_change(state, &row, "expired", row.claimed_by_id, None).await;
+                let from = row.claimed_by_id;
+                if let Some(made) =
+                    undo_claim_change(state, &row, "expired", from, None, &other).await
+                {
+                    released.push(made);
+                    continue;
+                }
                 // One the database refuses does not hold back the others:
                 // the next pass tries it again.
                 if let Err(e) = other {
@@ -853,14 +930,11 @@ pub async fn take_over_contestation(
             // The claim changed while the line above waited for the audit
             // (or the write failed): the log must not keep a change of
             // claim that did not happen.
-            undo_claim_change(
-                state,
-                &row,
-                "taken_over",
-                Some(previous),
-                Some(admin_user_id),
-            )
-            .await;
+            let (from, to) = (Some(previous), Some(admin_user_id));
+            if let Some(made) = undo_claim_change(state, &row, "taken_over", from, to, &other).await
+            {
+                return Ok(made);
+            }
             other?;
             Err(not_claimed())
         }

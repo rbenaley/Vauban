@@ -418,6 +418,19 @@ pub fn mcp_secret_would_follow(
         || (before.host, before.port, before.pin) != (after.host, after.port, after.pin)
 }
 
+/// A server as the audit log writes it.
+#[must_use]
+pub fn upstream_said(host: &str, port: i32, cfg: &serde_json::Value) -> serde_json::Value {
+    let id = McpUpstreamIdentity::of(host, port, cfg);
+    serde_json::json!({
+        "host": id.host,
+        "port": id.port,
+        "transport": id.transport,
+        "tls_pin": id.pin,
+        "forward_identity": id.forward_identity,
+    })
+}
+
 /// Details of an MCP asset's update that changed its upstream: where its
 /// visits went and where they go now.
 pub fn mcp_upstream_change_details(
@@ -426,21 +439,11 @@ pub fn mcp_upstream_change_details(
     new_port: i32,
     new_cfg: &serde_json::Value,
 ) -> String {
-    let upstream = |host: &str, port: i32, cfg: &serde_json::Value| {
-        let id = McpUpstreamIdentity::of(host, port, cfg);
-        serde_json::json!({
-            "host": id.host,
-            "port": id.port,
-            "transport": id.transport,
-            "tls_pin": id.pin,
-            "forward_identity": id.forward_identity,
-        })
-    };
     serde_json::json!({
         "asset": existing.uuid,
         "changes": { "mcp_upstream": {
-            "before": upstream(&existing.hostname, existing.port, &existing.connection_config),
-            "after": upstream(new_hostname, new_port, new_cfg),
+            "before": upstream_said(&existing.hostname, existing.port, &existing.connection_config),
+            "after": upstream_said(new_hostname, new_port, new_cfg),
         }},
     })
     .to_string()

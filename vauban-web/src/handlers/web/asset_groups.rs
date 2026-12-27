@@ -3,6 +3,7 @@
 /// Asset group table operations delegate to AccessIpcClient when available,
 /// with fallback to direct SQL when IPC is not configured.
 use super::*;
+use crate::services::mcp_lost_answer::Fate;
 use crate::services::mcp_rule_audit::{RuleChange, announce_group_deletion, announced_rules};
 
 /// Parse an RFC3339 timestamp and render it in the browser timezone
@@ -822,8 +823,14 @@ pub async fn asset_group_add_asset(
                 joining.retain(|(id, _)| *id != aid);
             }
             Ok(_) => {}
-            Err(_) => {
+            Err(e) => {
                 drop(conn);
+                // The one that failed may have joined all the same.
+                if let Some(at) = joining.iter().position(|(id, _)| *id == aid) {
+                    let (_, change) = joining.swap_remove(at);
+                    let left = change.write_failed(&state, &e).await;
+                    added += usize::from(left != Fate::NotMade);
+                }
                 stopped_joining(&state, &joining, added).await;
                 return flash_redirect(
                     flash.error("Failed to add assets to group. Please try again."),
@@ -1048,7 +1055,7 @@ pub async fn asset_group_remove_asset(
         announced = Some(change);
     }
 
-    let deleted = diesel::delete(
+    let mut deleted = diesel::delete(
         aag::asset_asset_groups
             .filter(aag::asset_id.eq(asset_pk))
             .filter(aag::asset_group_id.eq(group_pk)),
@@ -1064,8 +1071,12 @@ pub async fn asset_group_remove_asset(
     // The audit takes its time: no connection waits for it.
     drop(conn);
 
-    if let (Some(change), Ok(0) | Err(_)) = (&announced, &deleted) {
-        change.not_written(&state).await;
+    if let Some(change) = &announced {
+        match &deleted {
+            Ok(0) => change.not_written(&state).await,
+            Err(e) if change.write_failed(&state, e).await == Fate::Made(()) => deleted = Ok(1),
+            _ => {}
+        }
     }
     match deleted {
         Ok(0) => htmx_or_flash_redirect(

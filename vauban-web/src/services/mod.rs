@@ -45,6 +45,7 @@ pub mod mcp_drift_mail;
 pub mod mcp_evidence;
 pub mod mcp_hitl_outcome;
 pub mod mcp_identity_key;
+pub mod mcp_lost_answer;
 pub mod mcp_mail;
 pub mod mcp_persist;
 pub mod mcp_recheck;

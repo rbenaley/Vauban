@@ -36,6 +36,23 @@ pub async fn emit_audit_critical(state: &AppState, event: AuditEvent) -> Result<
     }
 }
 
+static MCP_NEEDS_THE_AUDIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The program itself says so at its start; tests that need no audit do not.
+/// From then on an MCP action is refused when vauban-web has no audit client.
+pub fn mcp_needs_the_audit(needed: bool) {
+    MCP_NEEDS_THE_AUDIT.store(needed, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The answer to an audited MCP action when there is no audit client.
+pub fn without_a_client() -> Result<(), String> {
+    if MCP_NEEDS_THE_AUDIT.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("vauban-web has no audit client".to_string());
+    }
+    Ok(())
+}
+
 /// Announce an action before it is done: `Ok` only when the audit confirmed
 /// the line. On `Err` the caller does nothing.
 ///
@@ -49,7 +66,7 @@ pub async fn announce(
 ) -> Result<(), String> {
     let Some(client) = &state.audit_client else {
         debug!(event_type = ?event.event_type, "audit: no client; critical event not emitted (dev mode)");
-        return Ok(());
+        return without_a_client();
     };
     match client.emit_confirmed(event).await {
         Ok(()) => Ok(()),

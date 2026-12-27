@@ -1653,7 +1653,9 @@ visit still open, to one that ended after the notice came (whoever ended
 it, while the database was away for example), and to one that its own user
 left, or that the proxy ended by itself or by restarting, in the minute
 before. Such an end then becomes the drift's, which the user can contest. It is claimed once, so a repeated notice sanctions
-nobody twice. A cut the database refuses is tried again, and the sanction
+nobody twice. The claim names the notice it answers: one written while its
+answer was lost is known as this notice's own, and is tried for as long as the
+database is away. A cut the database refuses is tried again, and the sanction
 and the mail follow. The mail names the person by the name the account had
 before a sanction deleted it. The claim keeps the sanction it started: when
 `vauban-web` stops in the middle, its next start finishes it
@@ -2057,7 +2059,8 @@ themselves at the first event written again.
 
 **No MCP without the audit log.** When vauban-web starts without its audit
 channel, it does not take the link to the MCP proxy: no MCP visit opens and
-the log says why.
+the log says why. Every MCP action that is audited first (a tool approved or
+taken away, a rule, a server moved, a contestation) is then refused too.
 
 **A changed recording is never shown as evidence.** `meta.json` lies next
 to the files it describes: whoever can change one can change the other.
@@ -2603,6 +2606,17 @@ read again, the line is corrected only if the change was not made, and says
 `"applied": null` with `outcome_unknown` when nobody can tell; the visits are
 then looked at again.
 
+The same holds for every audited MCP write of vauban-web
+(`services/mcp_lost_answer.rs`): the catalogue of a server, its address, its
+groups and its creation, the steps of a contestation, the decision of a cut,
+the quarantine of a changed tool, the signing key. PostgreSQL may have made a
+write although the connection broke before its answer: the row is read again,
+three more times over about four seconds. Made, the action goes on as if the answer had come.
+Not made, the line is corrected. Unreadable, or changed by somebody else
+meanwhile, the log says `outcome_unknown` and the administrator is told to
+look at the server again; a tool that may have been taken away ends the
+visits that had it all the same.
+
 A user group or asset group deleted takes its rules with it: each of its MCP
 rules is announced the same way first, and the group stays when one is not
 confirmed or when the rules cannot be read. So is an MCP server that joins or
@@ -3091,6 +3105,8 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | A NUL in a changed card, or in the instructions, does not stop the quarantine (`attack_a_nul_in_a_changed_card_still_quarantines_it`), nor the review of the other tools (`attack_a_nul_in_one_card_does_not_stop_the_review_of_the_others`); a number the database spells otherwise is no drift (`a_number_the_database_rewrites_is_no_change_of_the_card`) | `vauban-web/tests/web/mcp_storable_e2e_test.rs` |
 | No answer of a sealed step rests in the database, and none interrupts the mission (`attack_no_answer_of_a_step_rests_in_the_database_or_interrupts_it`) | `vauban-access/src/mcp_pdp.rs` |
 | An outage while a change is made: a server whose move the audit refuses, or whose database is lost, keeps its address, its lines are corrected and the API answers 503 (`attack_a_database_lost_while_a_server_moves_leaves_its_address`); a group joined while access answers badly is told as it is (`e2e_a_group_joined_while_access_answers_badly_is_told_as_it_is`); a database lost during the directory sync opens no session (`attack_a_database_lost_during_the_directory_sync_opens_no_session`) | `vauban-web/tests/web/mcp_rule_audit_e2e_test.rs`, `vauban-web/tests/web/mcp_drift_hold_e2e_test.rs` |
+| A write PostgreSQL made whose answer never came is never said "not applied", and what follows it is done: the claim of a drift (`attack_a_drift_whose_claim_lost_its_answer_is_sanctioned_all_the_same`), a catalogue (`attack_a_catalogue_change_whose_answer_is_lost_is_never_called_stale`, `battle_a_lost_approval_overtaken_by_another_change_is_in_doubt`), a server (`attack_a_server_change_whose_answer_is_lost_stays_in_the_log`), a contestation (`attack_a_contestation_step_whose_answer_is_lost_is_kept`), a cut, a quarantine and a key (`attack_a_write_of_vauban_itself_whose_answer_is_lost_stays_in_the_log`) | `vauban-web/tests/web/mcp_lost_answer_e2e_test.rs`, `vauban-web/src/services/mcp_lost_answer.rs` |
+| No MCP right changes without an audit client (`attack_no_mcp_right_changes_without_an_audit_client`) | `vauban-web/tests/web/mcp_lost_answer_e2e_test.rs` |
 | A sanction whose answer was lost is found applied, and one somebody else applied is not the drift's (`attack_a_sanction_whose_answer_was_lost_is_not_said_refused`) | `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
 | Constraints too large for one message are never mixed: web writes each set whole (`battle_large_constraints_of_one_visit_never_mix`), a busy visit keeps the parts of each update (`battle_large_updates_waiting_for_a_busy_visit_keep_their_parts`), and a marker without its parts is no constraint list (`blank_constraints_are_empty_and_garbage_is_refused`) | `vauban-web/tests/web/mcp_answers_lost_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `vauban-proxy-mcp/src/tool_constraints.rs` |
 | A step of a mission approved while its call is judged is allowed by access, never by the proxy's copy (`attack_a_plan_approved_meanwhile_is_still_checked_by_access`, `attack_a_mission_that_takes_the_place_of_a_done_one_is_checked_by_access`); a mission that ended meanwhile sends the call back (`a_mission_that_ended_meanwhile_sends_the_call_back`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |

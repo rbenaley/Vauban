@@ -22,6 +22,8 @@ use crate::services::mcp_discover::{
     INSTRUCTIONS_KEY, ToolCatalogStatus, apply_live_instructions_drift, apply_live_tool_drift,
     catalog_from_config, schema_problem,
 };
+use crate::services::mcp_lost_answer::{Fate, answer_lost, fate};
+use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 
 pub use shared::mcp_tool_fingerprint::QUARANTINED_TOOL_MESSAGE as USER_NOTICE;
 
@@ -242,9 +244,23 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
         );
         let n = match replace_config(state, &asset, &next).await {
             Ok(n) => n,
-            Err(e) => {
-                correct_quarantine(state, announced.as_ref(), NOT_APPLIED_DATABASE).await;
-                return Err(format!("asset update: {e}"));
+            Err((lost, e)) => {
+                let kept = || async {
+                    let now = live_asset(state, asset_uuid).await?;
+                    Ok(now.filter(|a| a.connection_config == next))
+                };
+                match fate("quarantine of a tool", lost, kept).await {
+                    Fate::Made(_) => 1,
+                    end => {
+                        let why = if matches!(end, Fate::NotMade) {
+                            NOT_APPLIED_DATABASE
+                        } else {
+                            OUTCOME_UNKNOWN
+                        };
+                        correct_quarantine(state, announced.as_ref(), why).await;
+                        return Err(format!("asset update: {e}"));
+                    }
+                }
             }
         };
         if n != 1 {
@@ -295,9 +311,14 @@ async fn live_asset(state: &AppState, uuid: Uuid) -> Result<Option<Asset>, Strin
 }
 
 /// Write `next` if the asset still holds the document that was read. The
-/// number of rows written.
-async fn replace_config(state: &AppState, asset: &Asset, next: &Value) -> Result<usize, String> {
-    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+/// number of rows written, or whether the answer was lost, and the error.
+async fn replace_config(
+    state: &AppState,
+    asset: &Asset,
+    next: &Value,
+) -> Result<usize, (bool, String)> {
+    let conn = state.db_pool.get().await;
+    let mut conn = conn.map_err(|e| (false, e.to_string()))?;
     diesel::update(
         assets::table
             .filter(assets::id.eq(asset.id))
@@ -306,7 +327,7 @@ async fn replace_config(state: &AppState, asset: &Asset, next: &Value) -> Result
     .set(assets::connection_config.eq(next))
     .execute(&mut conn)
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| (answer_lost(&e), e.to_string()))
 }
 
 /// `event` of the audited quarantine of a drifted tool.
@@ -429,7 +450,7 @@ pub async fn handle_unverifiable(
         );
         let n = replace_config(state, &asset, &next)
             .await
-            .map_err(|e| format!("asset update: {e}"))?;
+            .map_err(|(_, e)| format!("asset update: {e}"))?;
         if n == 1 {
             crate::services::mcp_drift_mail::schedule(state, asset_uuid, due);
             return Ok(());

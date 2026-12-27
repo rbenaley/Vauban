@@ -70,8 +70,8 @@ vauban-web/src/handlers/web/mcp_access.rs:685
 # The production router in main.rs is not built by `cargo test`; tests use
 # the mirror in tests/common/mod.rs, and mcp_route_sweep_invariants_test
 # fails until every MCP POST route of main.rs is listed with its gates.
-vauban-web/src/main.rs:2249  # `.route(` of the disapprove route (same reason)
-vauban-web/src/main.rs:2252  # `)` of the disapprove route (same reason)
+vauban-web/src/main.rs:2251  # `.route(` of the disapprove route (same reason)
+vauban-web/src/main.rs:2254  # `)` of the disapprove route (same reason)
 vauban-web/src/main.rs:~"/{uuid}/disapprove-mcp-tool",
 vauban-web/src/main.rs:~post(handlers::web::disapprove_mcp_tool_web),
 
@@ -133,8 +133,8 @@ vauban-web/src/ipc/proxy_mcp.rs:~"MCP unverifiable dropped: runtime AppState not
 # The take-over route of the production router (same reason as the
 # disapprove route above: tests use the mirror in tests/common/mod.rs, and
 # mcp_route_sweep_invariants_test lists the route with its gates).
-vauban-web/src/main.rs:1979  # `.route(` of the take-over route
-vauban-web/src/main.rs:1982  # `)` of the take-over route
+vauban-web/src/main.rs:1981  # `.route(` of the take-over route
+vauban-web/src/main.rs:1984  # `)` of the take-over route
 vauban-web/src/main.rs:~"/contestations/{uuid}/take-over",
 vauban-web/src/main.rs:~post(handlers::web::contestation_take_over_web),
 # run_cleanup_pass runs only in the background loop main starts; the
@@ -292,7 +292,7 @@ vauban-web/src/handlers/api/mcp_sessions.rs:139  # same
 vauban-web/src/handlers/mcp_relay.rs:~Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),  # RateLimiter::check never returns Err
 # The virtual "All assets" group is seeded by migration and holds every
 # asset, so an asset is never in no group at all.
-vauban-web/src/services/mcp_drift.rs:983  # return None when the asset is in no group (virtual group always present)
+vauban-web/src/services/mcp_drift.rs:1017  # return None when the asset is in no group (virtual group always present)
 vauban-web/src/services/mcp_session.rs:204  # same: return when the asset is in no group
 # A database error (not a refusal) from the last-superuser check, between
 # two statements of the serializable account-delete transaction: not
@@ -334,8 +334,8 @@ vauban-proxy-mcp/src/data_pipe.rs:511
 # The boot of web hands its audit client to the hydrator; the daily pass
 # first sleeps until a clock hour. What both run, run_bootstrap_hydration with
 # an audit client, is driven by e2e_a_start_of_web_and_a_late_cut_seal_too.
-vauban-web/src/main.rs:1286
-vauban-web/src/main.rs:1299
+vauban-web/src/main.rs:1288
+vauban-web/src/main.rs:1301
 vauban-web/src/tasks/recording_hydrator.rs:187
 vauban-web/src/tasks/recording_hydrator.rs:214
 vauban-web/src/tasks/recording_hydrator.rs:231
@@ -382,26 +382,26 @@ vauban-web/src/handlers/web/mcp_hitl.rs:297  # `});` of the same arm
 # and e2e_the_link_to_the_proxy_dates_the_visits_left_over), and the layer
 # that carries an MCP action to its end (tests/common mirrors it;
 # the_server_and_the_test_router_apply_it pins both).
-vauban-web/src/main.rs:1040
-vauban-web/src/main.rs:1101
-vauban-web/src/main.rs:1102
+vauban-web/src/main.rs:1042
 vauban-web/src/main.rs:1103
-vauban-web/src/main.rs:1106
-vauban-web/src/main.rs:1107
+vauban-web/src/main.rs:1104
+vauban-web/src/main.rs:1105
 vauban-web/src/main.rs:1108
-vauban-web/src/main.rs:2745
-vauban-web/src/main.rs:2746
+vauban-web/src/main.rs:1109
+vauban-web/src/main.rs:1110
 vauban-web/src/main.rs:2747
 vauban-web/src/main.rs:2748
 vauban-web/src/main.rs:2749
 vauban-web/src/main.rs:2750
+vauban-web/src/main.rs:2751
+vauban-web/src/main.rs:2752
 # Closing brace after a `return` (llvm-cov gap region): the MCP replay
 # itself is driven by mcp_recording_evidence_e2e_test.
 vauban-web/src/handlers/web/sessions.rs:5275
 # The asset read again while a visit opens: the database fails between two
 # queries of one open, after the visit's row is written. A lock on the table
 # stops the row first (its foreign key), so no test can place it.
-vauban-web/src/services/mcp_session.rs:829
+vauban-web/src/services/mcp_session.rs:835
 
 # connect_mcp has read the asset and its rules from the same pool a moment
 # before: only a database lost between the two reads gets here, a race no test

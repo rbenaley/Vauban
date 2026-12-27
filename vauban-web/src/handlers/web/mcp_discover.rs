@@ -14,6 +14,7 @@ use crate::services::mcp_discover::{
     approval_is_current, approve_all_catalog, approve_tool_in_catalog, catalog_from_asset,
     disapprove_tool_in_catalog, discover_tools_from_upstream, merge_approved_group_catalog,
 };
+use crate::services::mcp_lost_answer::answer_lost;
 use crate::services::mcp_rule_prune::prune_after_asset_change;
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::RunQueryDsl;
@@ -64,26 +65,48 @@ async fn store_catalogue(
 ) -> Result<Stored, String> {
     use crate::models::asset::{ConfigUpdate, update_connection_config_on};
     use crate::services::mcp_session::mcp_upstream_tls_pin;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let pin = mcp_upstream_tls_pin(&asset.connection_config).ok();
-    let moved = std::sync::atomic::AtomicBool::new(false);
+    let moved = AtomicBool::new(false);
+    // What the last try sent, and whether the answer of one was lost: such a
+    // write may have been made.
+    let sent = std::sync::Mutex::new(None::<serde_json::Value>);
+    let (landed, lost) = (AtomicBool::new(false), AtomicBool::new(false));
     let guarded = |current: &serde_json::Value, host: &str, port: i32| {
         if host != asset.hostname || port != asset.port || mcp_upstream_tls_pin(current).ok() != pin
         {
-            moved.store(true, std::sync::atomic::Ordering::Relaxed);
+            moved.store(true, Relaxed);
             return None;
         }
-        next(current)
+        let mut sent = sent.lock().unwrap_or_else(|e| e.into_inner());
+        if AtomicBool::load(&lost, Relaxed) && sent.as_ref() == Some(current) {
+            landed.store(true, Relaxed);
+            return None;
+        }
+        sent.clone_from(&next(current));
+        sent.clone()
     };
-    let guarded = &guarded;
+    let (guarded, lost_ref) = (&guarded, &lost);
     let done =
         crate::services::mcp_persist::until_done("MCP catalogue", &STORE_WAITS, || async move {
             let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
             update_connection_config_on(&mut conn, asset.id, guarded)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| {
+                    lost_ref.fetch_or(answer_lost(&e), Relaxed);
+                    e.to_string()
+                })
         })
-        .await?;
+        .await;
+    let in_doubt = lost.into_inner();
+    let done = match done {
+        Ok(done) => done,
+        Err(_) if in_doubt => return Ok(Stored::Unknown),
+        Err(e) => return Err(e),
+    };
     Ok(match done {
+        ConfigUpdate::Unchanged if landed.into_inner() => Stored::Written,
+        ConfigUpdate::Unchanged | ConfigUpdate::Conflict if in_doubt => Stored::Unknown,
         ConfigUpdate::Unchanged if moved.into_inner() => Stored::ServerChanged,
         ConfigUpdate::Unchanged => Stored::Unchanged,
         ConfigUpdate::Conflict => Stored::Conflict,
@@ -100,6 +123,8 @@ enum Stored {
     Conflict,
     /// The asset names another server since it was read.
     ServerChanged,
+    /// The answer of a write was lost, and the catalogue does not say.
+    Unknown,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -201,6 +226,10 @@ pub async fn discover_mcp_tools_web(
         ))
     };
     match store_catalogue(&state, &asset, merge).await {
+        Ok(Stored::Unknown) => {
+            nobody_knows(&state, &auth_user.uuid, &details).await;
+            return flash_redirect(flash.error(OUTCOME_UNKNOWN_MESSAGE), &edit_url);
+        }
         Ok(Stored::Conflict) => {
             tracing::warn!(asset = %uuid_str, "MCP catalogue changed concurrently; not saved");
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_CONFLICT).await;
@@ -309,6 +338,21 @@ async fn audited_first(state: &AppState, user: &str, details: &serde_json::Value
 /// `reason` of a correction: the audit confirmed the line too late, and
 /// the action was refused.
 pub const NOT_APPLIED_AUDIT: &str = "audit_not_confirmed";
+
+/// The line of a catalogue action whose write may have been made.
+async fn nobody_knows(state: &AppState, user: &str, details: &serde_json::Value) {
+    let line = crate::services::mcp_drift::outcome_unknown(details);
+    let event = crate::ipc::AuditEvent::new(
+        shared::messages::AuditEventType::AssetUpdated,
+        line.to_string(),
+    )
+    .user(user.to_string());
+    crate::services::audit::correct(state, event).await;
+}
+
+/// Shown when the database went away before it said whether a catalogue
+/// action was saved.
+pub const OUTCOME_UNKNOWN_MESSAGE: &str = "The database went away before it answered: this action may have been saved. Open the asset again to see its tools.";
 
 /// Correct an audited catalogue action whose write did not land: the same
 /// details, `action` suffixed `_not_applied` and the `reason`, through the
@@ -423,6 +467,10 @@ pub async fn approve_mcp_tools_web(
         })
     };
     match store_catalogue(&state, &asset, approve).await {
+        Ok(Stored::Unknown) => {
+            nobody_knows(&state, &auth_user.uuid, &details).await;
+            return flash_redirect(flash.error(OUTCOME_UNKNOWN_MESSAGE), &edit_url);
+        }
         Ok(Stored::Conflict) => {
             tracing::warn!(asset = %uuid_str, "MCP catalogue changed concurrently; approval not saved");
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_CONFLICT).await;
@@ -553,7 +601,13 @@ pub async fn disapprove_mcp_tool_web(
         };
     let disapprove =
         |current: &serde_json::Value| disapprove_tool_in_catalog(current.clone(), tool_name);
+    let mut in_doubt = false;
     match store_catalogue(&state, &asset, disapprove).await {
+        // The tool may be gone: the visits that had it end all the same.
+        Ok(Stored::Unknown) => {
+            nobody_knows(&state, &auth_user.uuid, &details).await;
+            in_doubt = true;
+        }
         Ok(Stored::Conflict) => {
             tracing::warn!(asset = %uuid_str, "MCP catalogue changed concurrently; disapproval not saved");
             not_applied(&state, &auth_user.uuid, &details, NOT_APPLIED_CONFLICT).await;
@@ -612,6 +666,9 @@ pub async fn disapprove_mcp_tool_web(
             .await;
     }
 
+    if in_doubt {
+        return flash_redirect(flash.error(OUTCOME_UNKNOWN_MESSAGE), &edit_url);
+    }
     let n = ended.len();
     flash_redirect(
         flash.success(format!(
@@ -721,12 +778,23 @@ mod tests {
             let after_refusal = &after_refusal[after_refusal.find('}').unwrap()..];
             let exits: Vec<&str> = after_refusal.split("return flash_redirect(").collect();
             assert!(exits.len() > 1, "{name} has lost-write exits");
-            for (i, before) in exits[..exits.len() - 1].iter().enumerate() {
+            let mut in_doubt = 0;
+            for (i, pair) in exits.windows(2).enumerate() {
+                // The one that cannot tell says so in the log, and only there.
+                let doubt = pair[1].starts_with("flash.error(OUTCOME_UNKNOWN_MESSAGE)");
+                in_doubt += usize::from(doubt);
+                let corrected = if doubt {
+                    exits[..=i].concat().contains(" nobody_knows(&state")
+                } else {
+                    pair[0].contains(" not_applied(")
+                };
                 assert!(
-                    before.contains(" not_applied("),
+                    corrected,
                     "{name}: exit {i} after the audit leaves the audited line uncorrected"
                 );
             }
+            assert_eq!(in_doubt, 1, "{name}: one exit in doubt");
+            assert_eq!(body.matches(" nobody_knows(&state").count(), 1, "{name}");
         }
         assert_eq!(writers, 3, "discover, approve, disapprove");
     }

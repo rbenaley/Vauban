@@ -1079,8 +1079,8 @@ async fn attack_a_second_line_refused_takes_the_first_one_back() {
 }
 
 /// An error that is no refusal of vauban-access: the rule is read again
-/// before the log says it was not deleted. A move of a server is a write of
-/// web's own, whose failure is certain.
+/// before the log says it was not deleted, and so is the group before it
+/// says a server did not join.
 #[tokio::test]
 #[serial]
 async fn e2e_an_unknown_error_is_checked_before_the_log_says_not_applied() {
@@ -1096,7 +1096,10 @@ async fn e2e_an_unknown_error_is_checked_before_the_log_says_not_applied() {
     let error = AppError::Validation("unreadable answer".into());
     let deletion = RuleChange::deletion(&held, "admin");
     assert!(!deletion.failed(&state, &error).await, "still there");
-    let moved = RuleChange::server_group(true, "group", "server", "admin");
+    let away = fixture(app, "ra_unknown_away").await;
+    let asset = mcp_asset(app, away.ag_id, catalogue(&["echo"], true)).await;
+    let (group, server) = (f.ag_uuid.to_string(), asset.uuid.to_string());
+    let moved = RuleChange::server_group(true, &group, &server, "admin");
     let lost = AppError::Ipc("no answer".into());
     assert!(!moved.failed(&state, &lost).await);
     let join = GroupJoin {

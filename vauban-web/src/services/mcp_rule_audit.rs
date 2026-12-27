@@ -11,6 +11,7 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::ipc::AuditEvent;
 use crate::services::audit::{announce, correct};
+use crate::services::mcp_lost_answer::{Fate, answer_lost};
 use serde_json::Value;
 use shared::messages::{AccessRuleData, AccessRuleInfo, AuditEventType};
 
@@ -52,8 +53,10 @@ enum Made {
     Deleted { uuid: String, held: String },
     /// The user is in the group.
     Joined { group_id: i32, member_id: i32 },
-    /// Nothing to read: the failure is certain.
-    Certain,
+    /// The MCP server is in the group (`true`), or no more.
+    ServerGroup(bool),
+    /// The asset names the server the line says.
+    ServerMoved,
 }
 
 fn parsed(details: &str) -> Value {
@@ -121,7 +124,7 @@ impl RuleChange {
             },
             details: serde_json::json!({"asset_group": asset_group, "asset": asset}),
             actor: actor.to_string(),
-            made: Made::Certain,
+            made: Made::ServerGroup(joins),
         }
     }
 
@@ -133,7 +136,7 @@ impl RuleChange {
             event_type: AuditEventType::AssetUpdated,
             details: parsed(details),
             actor: actor.to_string(),
-            made: Made::Certain,
+            made: Made::ServerMoved,
         }
     }
 
@@ -198,6 +201,16 @@ impl RuleChange {
     /// says "not applied" only of a change that was not made. `true`: the
     /// change was made, or may have been, and the visits must be looked at.
     pub async fn failed(&self, state: &AppState, error: &AppError) -> bool {
+        self.fate(state, error).await != Fate::NotMade
+    }
+
+    /// [`Self::failed`], of a write of vauban-web's own.
+    pub async fn write_failed(&self, state: &AppState, error: &diesel::result::Error) -> Fate<()> {
+        self.told(state, !answer_lost(error)).await
+    }
+
+    /// [`Self::failed`], and what became of the change.
+    pub async fn fate(&self, state: &AppState, error: &AppError) -> Fate<()> {
         let refused = match error {
             AppError::Conflict(_) => true,
             AppError::Ipc(said) => {
@@ -205,8 +218,13 @@ impl RuleChange {
                     || is_pair_taken(said)
                     || is_not_found(error)
             }
+            AppError::Database(e) => !answer_lost(e),
             _ => false,
         };
+        self.told(state, refused).await
+    }
+
+    async fn told(&self, state: &AppState, refused: bool) -> Fate<()> {
         let made = if refused {
             Some(false)
         } else {
@@ -225,7 +243,11 @@ impl RuleChange {
                 correct(state, line).await;
             }
         }
-        made != Some(false)
+        match made {
+            Some(true) => Fate::Made(()),
+            Some(false) => Fate::NotMade,
+            None => Fate::Unknown,
+        }
     }
 
     /// `None`: it cannot be told.
@@ -233,7 +255,17 @@ impl RuleChange {
         use super::mcp_attribute_diff::rule_data;
         let access = &state.access_client;
         match &self.made {
-            Made::Certain => Some(false),
+            Made::ServerGroup(joins) => {
+                let said = |key: &str| self.details[key].as_str().unwrap_or_default();
+                let (group, asset) = (said("asset_group"), said("asset"));
+                let is_in = settled("server in a group", || server_in(state, group, asset)).await?;
+                Some(is_in == *joins)
+            }
+            Made::ServerMoved => {
+                let asset = self.details["asset"].as_str().unwrap_or_default();
+                let now = settled("server of an asset", || server_of(state, asset)).await?;
+                Some(now == self.details["changes"]["mcp_upstream"]["after"])
+            }
             Made::Joined {
                 group_id,
                 member_id,
@@ -260,6 +292,56 @@ impl RuleChange {
             }
         }
     }
+}
+
+/// What `read` finds, tried again for a moment; `None`: it cannot be read.
+async fn settled<T, F, Fut>(what: &str, read: F) -> Option<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    super::mcp_persist::until_done(what, &super::mcp_lost_answer::LOOK_WAITS, read)
+        .await
+        .ok()
+}
+
+/// Whether the asset is in the group, by its row.
+async fn server_in(state: &AppState, group: &str, asset: &str) -> Result<bool, String> {
+    use crate::schema::{asset_asset_groups, asset_groups, assets};
+    use diesel::dsl::{exists, select};
+    use diesel::{ExpressionMethods, JoinOnDsl, QueryDsl};
+    use diesel_async::RunQueryDsl;
+    let id = |text: &str| uuid::Uuid::parse_str(text).map_err(|e| e.to_string());
+    let (group, asset) = (id(group)?, id(asset)?);
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    select(exists(
+        asset_asset_groups::table
+            .inner_join(assets::table.on(assets::id.eq(asset_asset_groups::asset_id)))
+            .inner_join(
+                asset_groups::table.on(asset_groups::id.eq(asset_asset_groups::asset_group_id)),
+            )
+            .filter(assets::uuid.eq(asset))
+            .filter(asset_groups::uuid.eq(group)),
+    ))
+    .get_result(&mut conn)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The server the asset names now, as its audit line writes it.
+async fn server_of(state: &AppState, asset: &str) -> Result<Value, String> {
+    use crate::schema::assets;
+    use diesel::{ExpressionMethods, QueryDsl};
+    use diesel_async::RunQueryDsl;
+    let asset = uuid::Uuid::parse_str(asset).map_err(|e| e.to_string())?;
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let (host, port, config): (String, i32, Value) = assets::table
+        .filter(assets::uuid.eq(asset))
+        .select((assets::hostname, assets::port, assets::connection_config))
+        .first(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(super::mcp_session::upstream_said(&host, port, &config))
 }
 
 /// The refusal says a rule is already on these two groups.

@@ -343,6 +343,9 @@ impl MetaFd for SupervisorMetaFd {
             .flatten()
             .map_err(|e| format!("read journal: {e}"))?;
         // On record before the page shows a seal.
+        if self.audit.is_none() {
+            crate::services::audit::without_a_client()?;
+        }
         if let Some(audit) = &self.audit {
             let details = seal.details(&sid, &path, &cast_path).to_string();
             audit

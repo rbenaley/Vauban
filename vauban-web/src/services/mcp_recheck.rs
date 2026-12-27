@@ -25,6 +25,8 @@ use crate::ipc::{McpSessionUpdateRequest, ProxyMcpClient};
 use crate::models::asset::Asset;
 use crate::models::session::SessionType;
 use crate::services::mcp_discover::{catalog_from_asset, tool_constraints_json_for_session_extra};
+use crate::services::mcp_lost_answer::{Fate, answer_lost, fate};
+use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 use crate::services::mcp_session::{ENVELOPE_MAX_CALLS, ENVELOPE_WINDOW_SECONDS, rule_gates};
 
 tokio::task_local! {
@@ -754,6 +756,7 @@ async fn decide_cuts(state: &AppState, only: Option<Vec<Uuid>>) -> usize {
             tracing::error!(session_id = %sid, error = %e, "undecided MCP cut: the audit did not confirm its decision; the rest waits for the next pass");
             break;
         }
+        let mut lost = false;
         let written = async {
             let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
             diesel::update(
@@ -770,7 +773,10 @@ async fn decide_cuts(state: &AppState, only: Option<Vec<Uuid>>) -> usize {
             ))
             .execute(&mut conn)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| {
+                lost = answer_lost(&e);
+                e.to_string()
+            })
         }
         .await;
         let why = match written {
@@ -779,7 +785,26 @@ async fn decide_cuts(state: &AppState, only: Option<Vec<Uuid>>) -> usize {
                 continue;
             }
             Ok(_) => NOT_APPLIED_ALREADY_DECIDED,
-            Err(_) => NOT_APPLIED_DATABASE,
+            Err(_) => {
+                let kept = || async {
+                    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+                    let kept: Option<String> = proxy_sessions::table
+                        .filter(proxy_sessions::uuid.eq(uuid))
+                        .select(proxy_sessions::decision_id)
+                        .first(&mut conn)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(kept.filter(|id| *id == decision_id))
+                };
+                match fate("decision of a cut", lost, kept).await {
+                    Fate::Made(_) => {
+                        decided += 1;
+                        continue;
+                    }
+                    Fate::NotMade => NOT_APPLIED_DATABASE,
+                    Fate::Unknown => OUTCOME_UNKNOWN,
+                }
+            }
         };
         crate::services::audit::correct(state, correction(why)).await;
     }

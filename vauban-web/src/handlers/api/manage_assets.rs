@@ -45,6 +45,7 @@ use crate::models::asset::{
 };
 use crate::schema::asset_asset_groups::dsl as aag;
 use crate::schema::assets::dsl::*;
+use crate::services::mcp_lost_answer::Fate;
 use crate::services::mcp_rule_audit::RuleChange;
 
 /// Get asset by UUID handler (admin zone).
@@ -313,7 +314,9 @@ pub async fn create_asset(
         Ok(asset) => asset,
         Err(e) => {
             drop(conn);
-            not_joined(&state, &joins).await;
+            for change in &joins {
+                change.failed(&state, &e).await;
+            }
             return Err(e);
         }
     };
@@ -738,7 +741,7 @@ pub async fn update_asset(
     // request that gives no hostname, port or status takes them from
     // that row: over a row changed since, it would put the old values
     // back.
-    let written: diesel::QueryResult<Asset> = diesel::update(
+    let mut written: diesel::QueryResult<Asset> = diesel::update(
         assets
             .filter(uuid.eq(asset_uuid))
             .filter(updated_at.eq(existing.updated_at)),
@@ -770,16 +773,19 @@ pub async fn update_asset(
     ))
     .get_result(&mut conn)
     .await;
-    if let (Err(_), Some(change)) = (&written, &moved) {
+    if let (Err(e), Some(change)) = (&written, &moved) {
         // The audit takes its time: no connection waits for it.
         drop(conn);
-        change.not_written(&state).await;
+        let made = change.write_failed(&state, e).await;
         conn = match state.db_pool.get().await {
             Ok(conn) => conn,
             Err(_) => {
                 unavailable!("Database unavailable");
             }
         };
+        if matches!(made, Fate::Made(())) {
+            written = assets.filter(uuid.eq(asset_uuid)).first(&mut conn).await;
+        }
     }
     let asset: Asset = match written {
         Ok(a) => a,

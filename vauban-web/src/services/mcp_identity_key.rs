@@ -14,6 +14,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use zeroize::Zeroize as _;
 
 use crate::error::{AppError, AppResult};
+use crate::services::mcp_lost_answer::{Fate, answer_lost, fate};
+use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 
 /// `connection_config` field holding the seed (vault ciphertext once saved).
 pub const SIGNING_KEY_FIELD: &str = "identity_signing_key";
@@ -128,6 +130,7 @@ pub async fn seal_missing_identity_key(
         tracing::error!(asset_id, error = %e, "MCP identity key not sealed: the audit did not confirm it");
         return Ok(config.clone());
     }
+    let mut lost = false;
     let write = async {
         let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
         diesel::update(
@@ -141,12 +144,30 @@ pub async fn seal_missing_identity_key(
         ))
         .execute(&mut conn)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| {
+            lost = answer_lost(&e);
+            e.to_string()
+        })
     };
     let written = match write.await {
         Ok(n) => n,
         Err(e) => {
-            correct_seal(state, &details, "database_error").await;
+            let kept = || async {
+                let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+                let now: serde_json::Value = assets::table
+                    .filter(assets::id.eq(asset_id))
+                    .select(assets::connection_config)
+                    .first(&mut conn)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(Some(()).filter(|()| now == sealed))
+            };
+            let why = match fate("identity key", lost, kept).await {
+                Fate::Made(()) => return Ok(sealed),
+                Fate::NotMade => "database_error",
+                Fate::Unknown => OUTCOME_UNKNOWN,
+            };
+            correct_seal(state, &details, why).await;
             return Err(AppError::Internal(anyhow::anyhow!(
                 "seal identity key: {e}"
             )));

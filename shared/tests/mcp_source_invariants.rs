@@ -557,9 +557,16 @@ fn drift_key_revoke_is_audited_first() {
         revoke,
         "ApiKeyRevoked",
         "return;",
-        ".set(api_keys::is_active.eq(false))",
+        "run_serializable::<bool, _>(",
     )
     .unwrap_or_else(|e| panic!("{e}"));
+    // The one write of the key is in that transaction.
+    let write = ".set(api_keys::is_active.eq(false))";
+    let (before, transaction) = revoke
+        .split_once("run_serializable::<bool, _>(")
+        .expect("one transaction");
+    assert!(!before.contains(write) && transaction.contains(write));
+    assert_eq!(src.matches(write).count(), 1);
 }
 
 /// Revocation is a soft delete (tombstone + purge memberships), applied

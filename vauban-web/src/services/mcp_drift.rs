@@ -116,6 +116,7 @@ pub async fn apply_mandate_drift(
 
     let claim = SanctionClaim {
         run: *THIS_RUN,
+        notice: Uuid::new_v4(),
         tool: tool.to_string(),
         reason: reason.to_string(),
         mandate_id: mandate_id.to_string(),
@@ -123,10 +124,12 @@ pub async fn apply_mandate_drift(
         iam: iam.as_str().to_string(),
     };
     // One notify sanctions a visit, once, even one that ended meanwhile.
-    let claimed = until_done("claim of a drift", &RETRY_WAITS, || {
+    // Tried for as long as it takes: a claim written whose answer was lost
+    // would be left for the next start of vauban-web, days later.
+    let claimed = until_it_is("claim of a drift", &RETRY_WAITS, || {
         claim_sanction(state, session.id, received, &claim)
     })
-    .await?;
+    .await;
     if !claimed {
         return Ok(());
     }
@@ -140,6 +143,10 @@ pub async fn apply_mandate_drift(
 struct SanctionClaim {
     /// The run of vauban-web that took it.
     run: Uuid,
+    /// Names the notice it answers: a claim found on the visit is this one's
+    /// or another's.
+    #[serde(default)]
+    notice: Uuid,
     tool: String,
     reason: String,
     mandate_id: String,
@@ -418,11 +425,21 @@ async fn claim_sanction(
     .bind::<diesel::sql_types::Timestamptz, _>(received)
     .bind::<diesel::sql_types::Timestamptz, _>(received - DRIFT_AFTER_LEAVING)
     .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(ENDED_BY_THE_PROXY)
-    .bind::<diesel::sql_types::Jsonb, _>(claim)
+    .bind::<diesel::sql_types::Jsonb, _>(&claim)
     .execute(&mut conn)
     .await
     .map_err(|e| format!("drift claim: {e}"))?;
-    Ok(claimed == 1)
+    if claimed == 1 {
+        return Ok(true);
+    }
+    // Written by an earlier try whose answer was lost?
+    let kept: serde_json::Value = proxy_sessions::table
+        .filter(proxy_sessions::id.eq(session_pk))
+        .select(proxy_sessions::metadata)
+        .first(&mut conn)
+        .await
+        .map_err(|e| format!("drift claim: {e}"))?;
+    Ok(kept.get(META_DRIFT_SANCTIONED) == Some(&claim))
 }
 
 /// End a claimed visit for its drift. One nobody decided against (its own

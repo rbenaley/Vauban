@@ -42,7 +42,7 @@ use crate::fixtures::{
     create_test_session_with_uuid, create_test_user, create_test_vauban_group, unique_name,
 };
 
-const PIN: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+pub(crate) const PIN: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const HOP1: &str = "/api/v1/mcp/sessions";
 const GOOD_JUSTIFICATION: &str = "gap test: open a visit";
 

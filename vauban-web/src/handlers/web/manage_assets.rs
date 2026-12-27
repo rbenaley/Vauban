@@ -28,6 +28,8 @@
 //! `wss://` or `WebSocket`. The admin zone is structurally session-free.
 use super::*;
 use crate::models::asset::{Asset, AssetStatus, AssetType};
+use crate::services::mcp_lost_answer::{Fate, answer_lost, fate};
+use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 use crate::services::mcp_rule_audit::RuleChange;
 
 const ASSETS_PER_PAGE: i64 = 30;
@@ -658,7 +660,7 @@ pub async fn create_asset_web(
     let actor_id =
         crate::services::audit_authors::resolve_actor_id(&mut conn, &auth_user.uuid).await;
 
-    let result = diesel::insert_into(a::assets)
+    let mut result = diesel::insert_into(a::assets)
         .values((
             a::uuid.eq(new_uuid),
             a::name.eq(&sanitized_name),
@@ -688,6 +690,24 @@ pub async fn create_asset_web(
         .await;
     drop(conn);
 
+    let mut why = "not_created";
+    if let (Err(e), Some(_)) = (&result, &forwarding) {
+        let created = || async {
+            let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+            a::assets
+                .filter(a::uuid.eq(new_uuid))
+                .select(a::id)
+                .first::<i32>(&mut conn)
+                .await
+                .optional()
+                .map_err(|e| e.to_string())
+        };
+        match fate("asset created", answer_lost(e), created).await {
+            Fate::Made(_) => result = Ok(1),
+            Fate::Unknown => why = OUTCOME_UNKNOWN,
+            Fate::NotMade => {}
+        }
+    }
     if result.is_err()
         && let Some(ref details) = forwarding
     {
@@ -695,7 +715,7 @@ pub async fn create_asset_web(
             &state,
             &auth_user.uuid,
             details,
-            "not_created",
+            why,
         )
         .await;
     }
@@ -2539,7 +2559,7 @@ pub async fn update_asset_web(
     // form against (`updated_at` is stamped by every edit and every
     // pin): a combination of keys is checked against that row, and must
     // not be stored over another one.
-    let result = diesel::update(
+    let mut result = diesel::update(
         a::assets
             .filter(a::uuid.eq(asset_uuid))
             .filter(a::updated_at.eq(existing.updated_at)),
@@ -2571,14 +2591,26 @@ pub async fn update_asset_web(
     .await;
     drop(conn);
 
-    // An audited MCP forwarding change that was not written is corrected.
-    let lost = match &result {
+    // An audited MCP forwarding change that was not written is corrected; it
+    // is written, or not, with the change of server.
+    let mut lost = match &result {
         Ok(0) => Some("asset_changed"),
         Err(_) => Some("database_error"),
         Ok(_) => None,
     };
-    if let (Some(_), Some(change)) = (lost, &moved) {
-        change.not_written(&state).await;
+    if let Some(change) = &moved {
+        match &result {
+            Ok(0) => change.not_written(&state).await,
+            Err(e) => match change.write_failed(&state, e).await {
+                Fate::Made(()) => {
+                    lost = None;
+                    result = Ok(1);
+                }
+                Fate::Unknown => lost = Some(OUTCOME_UNKNOWN),
+                Fate::NotMade => {}
+            },
+            Ok(_) => {}
+        }
     }
     if let (Some(reason), Some(details)) = (lost, forwarding.as_ref()) {
         crate::services::mcp_identity_key::correct_forwarding(
