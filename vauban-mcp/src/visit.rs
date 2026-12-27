@@ -243,6 +243,8 @@ mod tests {
         /// The asset wants the tunnel; this client came in directly.
         tunnel_only: Cell<bool>,
         down: Cell<bool>,
+        /// The network is lost for the messages that want no answer.
+        notes_lost: Cell<bool>,
         refuse_hello: Cell<bool>,
         /// What the MCP server itself says to refuse `initialize`.
         server_says: RefCell<Option<(i64, String)>>,
@@ -266,6 +268,7 @@ mod tests {
             cut_idle: RefCell::default(),
             tunnel_only: Cell::new(false),
             down: Cell::new(false),
+            notes_lost: Cell::new(false),
             refuse_hello: Cell::new(false),
             server_says: RefCell::default(),
             closed: RefCell::default(),
@@ -328,7 +331,7 @@ mod tests {
         }
 
         async fn post(&self, hop: &Hop1, request: &Value) -> Result<String, String> {
-            if self.down.get() {
+            if self.down.get() || (self.notes_lost.get() && request.get("id").is_none()) {
                 return Err("network is unreachable".into());
             }
             let n: usize = hop.bearer.expose_secret()[4..].parse().unwrap();
@@ -573,6 +576,18 @@ mod tests {
             say(&mut shim, &door, &req(3, "tools/call")).await;
         }
         assert_eq!(door.ran("tools/call"), [1, 2]);
+        // The new visit greets the server, then the network is lost before
+        // it says it is ready: the request does not run, and the next one
+        // greets again.
+        door.now.set(3_000);
+        door.notes_lost.set(true);
+        let out = say(&mut shim, &door, &req(4, "tools/call")).await;
+        assert_eq!(out["error"], gone);
+        assert_eq!(door.ran("tools/call"), [1, 2]);
+        door.notes_lost.set(false);
+        say(&mut shim, &door, &req(5, "tools/call")).await;
+        assert_eq!(door.ran("tools/call"), [1, 2, 3]);
+        assert_eq!(door.ran("initialize"), [1, 2, 3, 3]);
     }
 
     /// Two refusals share a code; only one says the visit is over.

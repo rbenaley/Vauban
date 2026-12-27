@@ -385,7 +385,7 @@ fn a_cut_visit_takes_its_hitl_calls_with_it() {
         forget.contains("e.session_id != session_id") && forget.contains("sid != session_id"),
         "the visit's open and claimed calls both leave the queue"
     );
-    let send_at = terminate.find("send_fire_and_forget").expect("IPC send");
+    let send_at = terminate.find("self.send(Rank::").expect("IPC send");
     assert!(
         drop_at < send_at,
         "drop the pendings before the IPC send, so a lost send cannot leave them approvable"

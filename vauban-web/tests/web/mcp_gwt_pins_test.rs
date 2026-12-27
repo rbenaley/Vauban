@@ -862,7 +862,7 @@ fn gwt_hitl_mirror_comes_back_when_the_ipc_write_fails() {
     let end = body.find("\n    pub fn ").unwrap_or(body.len().min(1200));
     let fn_src = &body[..end];
     let send_at = fn_src
-        .find("send_fire_and_forget")
+        .find("self.send(Rank::")
         .expect("HITL decide must send IPC");
     let back_at = fn_src
         .find("self.hitl.not_sent(&pending_id)")

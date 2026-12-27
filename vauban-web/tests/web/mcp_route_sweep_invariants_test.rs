@@ -91,6 +91,12 @@ const ROUTES: &[Route] = &[
         perm: "sessions_supervise",
     },
     Route {
+        path: "/sessions/mcp-hitl/{U}/p1/deny",
+        handler: "mcp_hitl_deny_web",
+        src: MCP_HITL,
+        perm: "sessions_supervise",
+    },
+    Route {
         path: "/sessions/{U}/contest",
         handler: "contestation_open_web",
         src: CONTESTATION,

@@ -22,7 +22,7 @@ use crate::services::mcp_discover::{
     INSTRUCTIONS_KEY, ToolCatalogStatus, apply_live_instructions_drift, apply_live_tool_drift,
     catalog_from_config, schema_problem,
 };
-use crate::services::mcp_lost_answer::{Fate, answer_lost, fate};
+use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, fate};
 use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 
 pub use shared::mcp_tool_fingerprint::QUARANTINED_TOOL_MESSAGE as USER_NOTICE;
@@ -184,7 +184,8 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
     // The details of the audited quarantine, once the audit confirmed it:
     // from then on every way out that does not write it corrects it.
     let mut announced: Option<Value> = None;
-    let mut applied: Option<(Asset, i64)> = None;
+    // The asset, and when its mail is due if this call wrote the change.
+    let mut applied: Option<(Asset, Option<i64>)> = None;
     for _ in 0..CAS_ATTEMPTS {
         let asset = match live_asset(state, asset_uuid).await {
             Ok(Some(a)) => a,
@@ -207,10 +208,17 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
             tracing::warn!(asset_id = %r.asset_id, tool = %r.tool, "MCP drift for a non-MCP asset ignored");
             return Ok(());
         }
-        // Already reflecting the live definition (another report of the
-        // same drift landed meanwhile): the quarantine announced stands.
+        // Already reflecting the live definition: another report of the same
+        // drift landed meanwhile, or this one, sent again because nobody
+        // could tell that it was written. The quarantine announced stands,
+        // and what follows it is done, once more or at last. Approved since,
+        // the tool is nobody's to take.
         let Some(next) = apply_report(&asset.connection_config, &r, &now) else {
-            return Ok(());
+            if is_approved(&asset.connection_config, &r.tool) {
+                return Ok(());
+            }
+            applied = Some((asset, None));
+            break;
         };
         // Critical and first: the quarantine is confirmed by the audit
         // before it is written; refused, nothing is written and nothing is
@@ -246,8 +254,14 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
             Ok(n) => n,
             Err((lost, e)) => {
                 let kept = || async {
-                    let now = live_asset(state, asset_uuid).await?;
-                    Ok(now.filter(|a| a.connection_config == next))
+                    let row = live_asset(state, asset_uuid).await?;
+                    Ok(match row.map(|a| a.connection_config) {
+                        // Another tool of the server may have been put back
+                        // since: this one alone is looked at.
+                        Some(c) if apply_report(&c, &r, &now).is_none() => Seen::Made(()),
+                        Some(c) if c == asset.connection_config => Seen::Before,
+                        _ => Seen::Other,
+                    })
                 };
                 match fate("quarantine of a tool", lost, kept).await {
                     Fate::Made(_) => 1,
@@ -266,7 +280,7 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
         if n != 1 {
             continue;
         }
-        applied = Some((asset, mail_due));
+        applied = Some((asset, Some(mail_due)));
         break;
     }
     let Some((asset, mail_due)) = applied else {
@@ -281,9 +295,12 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
     )
     .await;
 
-    crate::services::mcp_drift_mail::schedule(state, asset_uuid, mail_due);
+    if let Some(due) = mail_due {
+        crate::services::mcp_drift_mail::schedule(state, asset_uuid, due);
+    }
 
-    if r.tool != INSTRUCTIONS_KEY
+    if mail_due.is_some()
+        && r.tool != INSTRUCTIONS_KEY
         && let Some(owner) = owner.as_deref()
     {
         let html = sidebar_notice_html(&asset.name, &label);
@@ -295,6 +312,13 @@ pub async fn handle_drift(state: &AppState, r: DriftReport) -> Result<(), String
 
     crate::services::mcp_recheck::notify_policy_changed(state, None).await;
     Ok(())
+}
+
+/// `tool` is approved in the catalogue as it is.
+fn is_approved(config: &Value, tool: &str) -> bool {
+    catalog_from_config(config)
+        .iter()
+        .any(|t| t.name == tool && t.status == Some(ToolCatalogStatus::Approved))
 }
 
 /// The asset of a report, on a connection given back at once: a report
@@ -380,9 +404,14 @@ async fn correct_quarantine(state: &AppState, announced: Option<&Value>, reason:
 }
 
 fn quarantine_correction(details: &Value, reason: &str) -> crate::ipc::AuditEvent {
+    let details = if reason == OUTCOME_UNKNOWN {
+        crate::services::mcp_drift::outcome_unknown(details)
+    } else {
+        quarantine_not_applied_details(details, reason)
+    };
     crate::ipc::AuditEvent::new(
         shared::messages::AuditEventType::McpToolDefinitionDrift,
-        quarantine_not_applied_details(details, reason).to_string(),
+        details.to_string(),
     )
 }
 

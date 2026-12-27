@@ -13,11 +13,11 @@ use uuid::Uuid;
 use vauban_web::models::asset::AssetType;
 use vauban_web::schema::proxy_sessions;
 
-use crate::common::{TestApp, test_db};
+use crate::common::{RowHold, TestApp, flash_of, test_db};
 use crate::fixtures::{
-    create_admin_user, create_staff_only_user, create_test_asset_group,
-    create_test_asset_in_group_with_type, create_test_session_with_uuid, create_test_user,
-    unique_name,
+    TestUserWithMfa, create_admin_user, create_admin_user_with_mfa, create_real_api_key,
+    create_staff_only_user, create_test_asset_group, create_test_asset_in_group_with_type,
+    create_test_session_with_uuid, create_test_user, unique_name,
 };
 
 /// A live MCP visit of `user`; returns its uuid.
@@ -806,5 +806,196 @@ async fn attack_a_caller_that_hangs_up_does_not_stop_the_end_of_its_visit() {
         cut_of(&mut conn, visit).await,
         ("terminated".to_string(), Some(owner.user.id))
     );
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: an administrator tries to close an account, and the database
+/// refuses. They decided nothing about its visits: nobody is noted on them,
+/// so the one who does close it is, and cannot judge their own decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_refused_closing_names_nobody_on_the_visits() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let tries =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("ca_try")).await;
+    let closes =
+        create_admin_user_with_mfa(&mut conn, &app.auth_service, &unique_name("ca_close")).await;
+    for by in ["page", "api", "deletion"] {
+        let target = create_test_user(&mut conn, &app.auth_service, &unique_name("ca_kept")).await;
+        let visit = live_visit(&mut conn, target.user.id, tries.user.id).await;
+        let send = async |who: &TestUserWithMfa| {
+            let user = &target.user;
+            if by == "api" {
+                let mut conn = app.get_conn().await;
+                let admin = [vauban_web::models::api_key::ApiKeyScope::Admin];
+                let (_, key) = create_real_api_key(&mut conn, who.user.id, &admin, None).await;
+                return app
+                    .server
+                    .put(&format!("/api/v1/accounts/{}", user.uuid))
+                    .add_header(header::AUTHORIZATION, app.api_key_header(&key))
+                    .json(&json!({ "is_active": false }))
+                    .await;
+            }
+            let csrf = app.generate_csrf_token();
+            let code = crate::fixtures::current_totp_for(&who.mfa_secret);
+            let path = format!("/accounts/users/{}", user.uuid);
+            let (path, form) = if by == "page" {
+                let named = [("username", &user.username), ("email", &user.email)];
+                (path, named.map(|(k, v)| (k, v.clone())).to_vec())
+            } else {
+                (format!("{path}/delete"), vec![("totp_code", code)])
+            };
+            let mut form = form;
+            form.push(("csrf_token", csrf.clone()));
+            let cookie = format!("access_token={}; __vauban_csrf={csrf}", who.token);
+            app.server
+                .post(&path)
+                .add_header(COOKIE, cookie)
+                .form(&form)
+                .await
+        };
+        let mut hold = RowHold::take(app, "users", target.user.id).await;
+        let refused = async {
+            hold.cancel_waiter("UPDATE \"users\"").await;
+            hold.commit().await;
+        };
+        let (r, ()) = tokio::join!(send(&tries), refused);
+        let said = flash_of(&r);
+        assert!(
+            !r.status_code().is_success() || said.contains("Failed"),
+            "{by}: {said}"
+        );
+        assert_eq!(stamp_of(&mut conn, visit).await.0, None, "{by}");
+        assert_eq!(
+            cut_of(&mut conn, visit).await,
+            ("active".into(), None),
+            "{by}"
+        );
+
+        send(&closes).await;
+        let closer = Some(closes.user.id);
+        assert_eq!(
+            cut_of(&mut conn, visit).await,
+            ("terminated".into(), closer),
+            "{by}"
+        );
+        assert_eq!(stamp_of(&mut conn, visit).await.0, closer, "{by}");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: a rule is changed, or deleted, over the API and the answer is
+/// lost. The visits it ends name who asked, so that person cannot judge the
+/// contestation of their own decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_an_api_rule_change_whose_answer_is_lost_still_names_its_author() {
+    use shared::messages::AccessRequest;
+    let app = TestApp::spawn().await;
+    for by in ["edit", "deletion"] {
+        let t = crate::web::mcp_visits_end_e2e_test::three_visits(app, "ca_api_lost").await;
+        let mut state = crate::web::mcp_gaps_e2e_test::MockProxy::spawn(None, None).state(app);
+        crate::common::fake_audit(&mut state, true);
+        state.access_client = crate::web::mcp_handler_paths_e2e_test::access_losing(
+            app,
+            |r| {
+                matches!(
+                    r,
+                    AccessRequest::DeleteAccessRule { .. } | AccessRequest::UpdateAccessRule { .. }
+                )
+            },
+            |_| false,
+        );
+        let server = axum_test::TestServer::new(crate::common::build_test_router(state)).unwrap();
+        let path = format!("/api/v1/access-rules/{}", t.rule);
+        let request = if by == "edit" {
+            server.put(&path).json(&json!({ "is_active": false }))
+        } else {
+            server.delete(&path)
+        };
+        let answer = request
+            .add_header(header::AUTHORIZATION, app.api_key_header(&t.admin.api_key))
+            .await;
+        assert!(
+            !answer.status_code().is_success(),
+            "{by}: the answer is lost"
+        );
+        let mut conn = app.get_conn().await;
+        for (_, visit) in &t.visits {
+            assert_eq!(
+                cut_of(&mut conn, *visit).await,
+                ("terminated".into(), Some(t.admin.user.id)),
+                "{by}"
+            );
+        }
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The account may be closed although nobody answered: its closer stays
+/// noted. A refusal takes off this closer only, on the visits just noted.
+#[tokio::test]
+#[serial]
+async fn a_closing_in_doubt_keeps_its_author() {
+    use diesel::result::{DatabaseErrorKind, Error};
+    use vauban_web::services::access_decision::{
+        database_error, forget_account_closer, stamp_account_closer,
+    };
+    use vauban_web::services::role_invariants::{CheckError, RoleViolation};
+    // A rule that refuses leaves no doubt; the database may.
+    let by_rule = CheckError::Violation(RoleViolation::LastActiveSuperuserDelete);
+    assert!(database_error(&by_rule).is_none());
+    assert!(database_error(&CheckError::Db(Error::NotFound)).is_some());
+    let app = TestApp::spawn().await;
+    let state = &app.app_state;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_dbt")).await;
+    let other = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_dbo")).await;
+    let target = create_test_user(&mut conn, &app.auth_service, &unique_name("ca_dbu")).await;
+    let visit = live_visit(&mut conn, target.user.id, admin.user.id).await;
+    let (by, not_by) = (Some(admin.user.id), Some(other.user.id));
+    let noted = stamp_account_closer(state, target.user.id, by).await;
+    assert_eq!(noted, [visit]);
+    assert!(
+        stamp_account_closer(state, target.user.id, not_by)
+            .await
+            .is_empty()
+    );
+    assert!(
+        stamp_account_closer(state, target.user.id, None)
+            .await
+            .is_empty()
+    );
+
+    let lost = Error::DatabaseError(DatabaseErrorKind::ClosedConnection, Box::new(String::new()));
+    forget_account_closer(state, &noted, by, Some(&lost)).await;
+    assert_eq!(stamp_of(&mut conn, visit).await.0, by, "in doubt");
+    forget_account_closer(state, &[], by, None).await;
+    forget_account_closer(state, &noted, not_by, None).await;
+    assert_eq!(stamp_of(&mut conn, visit).await.0, by, "another's note");
+    let away = crate::web::mcp_failure_paths_e2e_test::dead_pool(app);
+    forget_account_closer(&away, &noted, by, None).await;
+    assert_eq!(
+        stamp_of(&mut conn, visit).await.0,
+        by,
+        "it could not be written"
+    );
+    // Sent twice at once: the other request closed the account.
+    let set_open = async |conn: &mut diesel_async::AsyncPgConnection, open: bool| {
+        use vauban_web::schema::users;
+        diesel::update(users::table.filter(users::id.eq(target.user.id)))
+            .set(users::is_active.eq(open))
+            .execute(conn)
+            .await
+            .unwrap();
+    };
+    set_open(&mut conn, false).await;
+    forget_account_closer(state, &noted, by, Some(&Error::NotFound)).await;
+    assert_eq!(stamp_of(&mut conn, visit).await.0, by, "it is closed");
+    set_open(&mut conn, true).await;
+    forget_account_closer(state, &noted, by, Some(&Error::NotFound)).await;
+    assert_eq!(stamp_of(&mut conn, visit).await.0, None);
     test_db::cleanup(&mut conn).await;
 }

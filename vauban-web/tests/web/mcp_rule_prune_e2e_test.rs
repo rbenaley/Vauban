@@ -273,6 +273,54 @@ async fn gwt_taking_an_mcp_asset_out_of_its_group_erases_its_modes() {
     assert_eq!(cols_of(app, rule).await, (Some(vec![]), None, None));
 }
 
+/// Attack: a tool was put back to pending and nobody could tell; the proxy
+/// sends its report again. The catalogue already says it, and what follows
+/// is still done: the rule stops naming the tool, and the visit that has no
+/// other one ends.
+#[tokio::test]
+#[serial]
+async fn attack_a_quarantine_left_in_doubt_is_followed_when_reported_again() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "prune_again").await;
+    let asset = mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+    let mut conn = app.get_conn().await;
+    let (_, session) =
+        create_test_session_with_uuid(&mut conn, f.admin.user.id, asset.id, "mcp", "active").await;
+    let live = serde_json::json!({
+        "name": "echo", "description": "another one", "inputSchema": {"type": "object"},
+    });
+    let fp = catalog_from_config(&asset.connection_config)[0]
+        .schema_fingerprint
+        .clone()
+        .unwrap();
+    let report = || DriftReport {
+        session_id: session.to_string(),
+        asset_id: asset.uuid.to_string(),
+        tool: "echo".into(),
+        approved_fp: fp.clone(),
+        live_fp: ToolDefinition::from_tool(&live).unwrap().fingerprint(),
+        live_definition_json: live.to_string(),
+    };
+    handle_drift(&app.app_state, report()).await.unwrap();
+    // As if nothing had followed that write.
+    let rule = rule(app, &f, (pg(&["echo"]), None, None)).await;
+    let visit = vauban_web::schema::proxy_sessions::table
+        .filter(vauban_web::schema::proxy_sessions::uuid.eq(session));
+    diesel::update(visit)
+        .set(vauban_web::schema::proxy_sessions::status.eq("active"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    handle_drift(&app.app_state, report()).await.unwrap();
+    assert_eq!(cols_of(app, rule).await.0, pg(&[]), "no longer named");
+    let status: String = visit
+        .select(vauban_web::schema::proxy_sessions::status)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(status, "terminated");
+}
+
 #[tokio::test]
 #[serial]
 async fn gwt_a_quarantined_tool_loses_its_mode_and_reapproval_keeps_it_off() {

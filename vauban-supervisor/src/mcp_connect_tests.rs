@@ -305,6 +305,48 @@ fn attack_a_connection_of_a_former_proxy_reaches_no_one() {
     assert!(shared::ipc::recv_fd(b.fds.as_raw_fd()).is_err());
 }
 
+/// The same with web, which asked for the connection: the new one is not
+/// answered for a request it never made, and the proxy gets no socket nobody
+/// waits for.
+#[test]
+fn attack_a_connection_of_a_former_web_reaches_no_one() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let mut b = bastion();
+    let connects = b.guards.connects.clone();
+    connects
+        .start(asked(4, port), Duration::from_secs(5), |_| false)
+        .unwrap();
+    b.children.get_mut("web").unwrap().pid = 98;
+    connects.settle(&b.children);
+    assert!(answers(&b.web).is_empty());
+    assert!(answers(&b.proxy).is_empty());
+    b.fds.set_nonblocking(true).unwrap();
+    assert!(shared::ipc::recv_fd(b.fds.as_raw_fd()).is_err());
+}
+
+/// The proxy asks for itself (a connection it opens again): it gets its
+/// socket and one word, and web hears nothing.
+#[test]
+fn a_proxy_that_asks_for_itself_is_told_once() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let b = bastion();
+    let connects = b.guards.connects.clone();
+    let own = Asked {
+        requester: "proxy_mcp".into(),
+        requester_pid: 12,
+        ..asked(5, port)
+    };
+    connects
+        .start(own, Duration::from_secs(5), |_| false)
+        .unwrap();
+    connects.settle(&b.children);
+    assert_eq!(answers(&b.proxy), [(5, true)]);
+    assert!(answers(&b.web).is_empty());
+    assert!(shared::ipc::recv_fd(b.fds.as_raw_fd()).is_ok());
+}
+
 /// Two connects of one visit at once: each that arrives counts as reached.
 #[test]
 fn two_connects_at_once_are_both_counted_as_reached() {

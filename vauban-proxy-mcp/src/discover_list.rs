@@ -263,6 +263,19 @@ mod tests {
         );
     }
 
+    /// A thousand tools pass, over several pages too; one more is refused.
+    #[tokio::test]
+    async fn limit_a_discovery_of_one_thousand_tools_passes_and_one_more_is_refused() {
+        let listed = |n: usize| {
+            let first = page(&vec!["a"; 600], Some("n"));
+            read_whole_list(paged(vec![first, page(&vec!["b"; n - 600], None)]))
+        };
+        let whole = listed(MAX_COMPARE_TOOLS).await.unwrap();
+        assert_eq!(whole["result"]["tools"].as_array().unwrap().len(), 1000);
+        let over = listed(MAX_COMPARE_TOOLS + 1).await;
+        assert_eq!(over.unwrap_err(), DISCOVER_LIST_TOO_LARGE);
+    }
+
     #[tokio::test]
     async fn an_error_or_a_broken_page_fails_the_whole_list() {
         for (second, want) in [

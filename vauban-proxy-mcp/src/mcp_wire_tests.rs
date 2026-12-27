@@ -1512,6 +1512,7 @@ fn tunnel_close_reasons_and_bounds_are_frozen() {
     assert_eq!(crate::tunnel::TUNNEL_CLOSED_DONE, "done");
     assert_eq!(crate::tunnel::TUNNEL_CLOSED_IDLE, "idle");
     assert_eq!(crate::tunnel::TUNNEL_CLOSED_MAX_LIFE, "max_life");
+    assert_eq!(crate::tunnel::TUNNEL_CLOSED_HEADERS, "header_timeout");
     assert_eq!(crate::tunnel::TUNNEL_UNAUTHORIZED_LIMIT, 3);
     assert_eq!(
         crate::tunnel::TUNNEL_HEADER_READ_TIMEOUT,

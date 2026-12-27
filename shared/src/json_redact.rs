@@ -43,6 +43,9 @@
 //! `{"name": "Authorization", "value": …}` pair hides its value, whatever
 //! the case of its field names (`Name`/`Value`, `Key`, `Header`, `Field`).
 //! A number under a `…tokens` name is a token count (LLM usage) and stays.
+//! In a list, the item after a lone option of a sensitive name goes
+//! (`["--password", "hunter2"]`, `["-u", "user:password"]`), and so does a
+//! PEM text in base64 (`LS0tLS1CRUdJTi…`), a certificate included.
 //!
 //! A string that is itself a JSON text is read member by member, a key
 //! given twice included, and only the masked spans of it are rewritten:
@@ -139,6 +142,14 @@ const SENSITIVE_SUFFIXES: &[&str] = &[
     "privkey",
     "priv_key",
     "licensekey",
+    // A kubeconfig (`client-key-data`), the pull secret of a cluster, and
+    // the hash of a password (tried offline).
+    "key_data",
+    "keydata",
+    "dockerconfigjson",
+    "dockercfg",
+    "password_hash",
+    "passwordhash",
     // Wallet seeds and recovery phrases.
     "seed_phrase",
     "seedphrase",
@@ -245,7 +256,20 @@ fn redact_value(value: &Value, depth: usize) -> Value {
     }
     match value {
         Value::Object(map) => Value::Object(redact_object(map, depth)),
-        Value::Array(arr) => Value::Array(arr.iter().map(|v| redact_value(v, depth + 1)).collect()),
+        Value::Array(arr) => {
+            let mut before: Option<&Value> = None;
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let flag = before.replace(v).and_then(Value::as_str);
+                let hidden = flag.is_some_and(|f| flag_hides(f, v.as_str(), v.is_number()));
+                out.push(if hidden {
+                    Value::String(REDACTED.to_string())
+                } else {
+                    redact_value(v, depth + 1)
+                });
+            }
+            Value::Array(out)
+        }
         Value::String(s) => Value::String(redact_text(s, depth)),
         other => other.clone(),
     }
@@ -300,6 +324,37 @@ fn unique_key(
             return candidate;
         }
     }
+}
+
+/// In a list of arguments (`["login", "--password", "hunter2"]`), the item
+/// `flag` hides the one after it, a text or a number: a lone option whose
+/// name is sensitive, or `-u` before a `user:password`.
+fn flag_hides(flag: &str, next: Option<&str>, next_is_number: bool) -> bool {
+    if next.is_none() && !next_is_number {
+        return false;
+    }
+    if USER_PASSWORD_FLAGS.contains(&flag) {
+        return next.is_some_and(|n| n.contains(':'));
+    }
+    let Some(name) = flag.strip_prefix('-') else {
+        return false;
+    };
+    let name = name.strip_prefix('-').unwrap_or(name);
+    if takes_no_value(name) {
+        return false;
+    }
+    let digits = |n: &str| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit());
+    name.len() <= MAX_TEXT_KEY
+        && name.bytes().all(is_name_byte)
+        && masks_by(name, next_is_number || next.is_some_and(digits))
+}
+
+/// `no-password`, `no-ask-password`: an option that switches something off
+/// takes no value. What follows it is a command, and the approver reads it.
+fn takes_no_value(option: &str) -> bool {
+    option
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("no-") || p.eq_ignore_ascii_case("no_"))
 }
 
 /// `key` hides `value`. A number under a `…tokens` name is a count
@@ -579,6 +634,27 @@ fn loose_pass(s: &str, depth: usize, escaped: bool) -> String {
                     }
                 }
                 i = close + 1;
+                // `"--password", "hunter2"` in a list, not in an object.
+                if frames.last().is_some_and(|f| f & FRAME_OBJECT == 0)
+                    && body.starts_with('-')
+                    && v.get(j) == Some(&b',')
+                {
+                    let next = j + 1 + run_len(&v[j + 1..], |c| c.is_ascii_whitespace());
+                    let flag = decode_loose(body);
+                    if v.get(next) == Some(&b'"') {
+                        let end = loose_string_close(v, next + 1, b'"').unwrap_or(v.len());
+                        if flag_hides(&flag, view.get(next + 1..end), false) {
+                            edits.push((raw(next + 1), raw(end), EDIT_MASK, REDACTED.to_string()));
+                            i = (end + 1).min(v.len());
+                        }
+                    } else if v.get(next).is_some_and(u8::is_ascii_digit)
+                        && flag_hides(&flag, None, true)
+                    {
+                        let end = next + loose_scalar_len(v, next);
+                        edits.push((raw(next), raw(end), EDIT_MASK, REDACTED.to_string()));
+                        i = end;
+                    }
+                }
             } else {
                 // An apostrophe of prose: the text after it is read on.
                 i += 1;
@@ -1071,8 +1147,19 @@ fn redact_spanned(v: &Spanned, depth: usize, edits: &mut Vec<(usize, usize, Stri
             }
         }
         Node::Array(items) => {
+            let mut before = None;
             for item in items {
-                redact_spanned(item, depth + 1, edits);
+                let text = match &item.node {
+                    Node::String(s) => Some(s.as_str()),
+                    _ => None,
+                };
+                let is_number = matches!(item.node, Node::Number);
+                if before.is_some_and(|flag| flag_hides(flag, text, is_number)) {
+                    edits.push((item.start, item.end, masked_json()));
+                } else {
+                    redact_spanned(item, depth + 1, edits);
+                }
+                before = text;
             }
         }
         Node::String(text) => {
@@ -1651,7 +1738,11 @@ fn assignment_at(t: &str) -> Result<(usize, usize), usize> {
         }
         // `--password value`: a long option, then a value that is not
         // another option.
-        Some(&c) if before > 0 && b.starts_with(b"--") && c != b'-' => j,
+        Some(&c)
+            if before > 0 && b.starts_with(b"--") && c != b'-' && !takes_no_value(&t[2..name]) =>
+        {
+            j
+        }
         // `PASSWORD 'value'` (SQL): a quoted value right after the name.
         Some(b'\'') if before > 0 => j,
         _ => return fail,
@@ -1809,7 +1900,9 @@ fn json_block_end(b: &[u8], q: Quote) -> usize {
 /// {"access_token":"…"}`), with escaped quotes (`{\"password\":…}`), or
 /// single-quoted (Python `{'password': '…'}`), whose key is sensitive:
 /// `(length, bytes kept)`. A string value keeps its quotes; any other
-/// value (a number, an object) goes whole.
+/// value (a number, an object) goes whole. An option in a quoted list of
+/// arguments (`['mysql', '--password', '…']`) hides the item after it
+/// ([`flag_hides`]).
 fn json_pair_at(t: &str) -> Option<(usize, usize)> {
     let b = t.as_bytes();
     let quote = match b[0] {
@@ -1829,24 +1922,18 @@ fn json_pair_at(t: &str) -> Option<(usize, usize)> {
         return None;
     }
     let key = &t[k0..k0 + key_len];
-    if !key_is_sensitive(key) {
-        return None;
-    }
     let mut j = k0 + key_len + q.len();
     j += run_len(&b[j..], |c| c.is_ascii_whitespace());
-    if b.get(j) != Some(&b':') {
+    if b.get(j) == Some(&b',') && key.starts_with('-') {
+        return quoted_argument_at(t, key, j + 1, quote);
+    }
+    if b.get(j) != Some(&b':') || !key_is_sensitive(key) {
         return None;
     }
     j += 1;
     j += run_len(&b[j..], |c| c.is_ascii_whitespace());
     let v = &b[j..];
-    // A Python literal may quote its value either way.
-    let value_quote = if v.starts_with(q) {
-        Some(quote)
-    } else {
-        (quote == Quote::Single && v.first() == Some(&b'"')).then_some(Quote::Double)
-    };
-    if let Some(vq) = value_quote {
+    if let Some(vq) = value_quote(v, quote) {
         let start = j + vq.mark().len();
         let end = start + quoted_len(&t[start..], json_string_end(&b[start..], vq));
         return (end > start).then_some((end, start));
@@ -1859,6 +1946,36 @@ fn json_pair_at(t: &str) -> Option<(usize, usize)> {
     };
     let count = v[..len].iter().all(u8::is_ascii_digit) && is_count_name(key);
     (len > 0 && !count).then_some((j + len, j))
+}
+
+/// The quote opening `v`. A Python literal may quote its value either way.
+fn value_quote(v: &[u8], quote: Quote) -> Option<Quote> {
+    if v.starts_with(quote.mark()) {
+        Some(quote)
+    } else {
+        (quote == Quote::Single && v.first() == Some(&b'"')).then_some(Quote::Double)
+    }
+}
+
+/// The item of a quoted list after the option `flag`, from `from`, just
+/// after the comma: `(length, bytes kept)` when the option hides it.
+fn quoted_argument_at(t: &str, flag: &str, from: usize, quote: Quote) -> Option<(usize, usize)> {
+    let b = t.as_bytes();
+    let j = from + run_len(&b[from..], |c| c.is_ascii_whitespace());
+    let Some(vq) = value_quote(&b[j..], quote) else {
+        let digits = run_len(&b[j..], |c| c.is_ascii_digit());
+        return (digits > 0 && flag_hides(flag, None, true)).then_some((j + digits, j));
+    };
+    let start = j + vq.mark().len();
+    let closed = start + json_string_end(&b[start..], vq);
+    let after = (closed + vq.mark().len()).min(b.len());
+    // In an object, the text after a value is the next key.
+    let next = after + run_len(&b[after..], |c| c.is_ascii_whitespace());
+    if b.get(next) == Some(&b':') {
+        return None;
+    }
+    let end = start + quoted_len(&t[start..], closed - start);
+    (end > start && flag_hides(flag, Some(&t[start..end]), false)).then_some((end, start))
 }
 
 /// `<password>…</password>` (XML, HTML forms) with a sensitive element
@@ -1920,6 +2037,9 @@ fn user_password_at(t: &str) -> Result<(usize, usize), usize> {
     }
     Ok((j + password, j))
 }
+
+/// `-----BEGIN` in base64, up to the last letter its next byte leaves alone.
+const BASE64_PEM_START: &str = "LS0tLS1CRUdJTi";
 
 /// Shortest word of a key's body that needs no `-----END` after it: a
 /// shorter one in the middle may be a command.
@@ -2105,7 +2225,26 @@ fn secret_at(s: &str, i: usize, in_query: bool, dead: &mut Dead) -> Option<(usiz
             return Some((6 + n, 6));
         }
     }
-    pem_at(t).or_else(|| putty_at(t))
+    pem_at(t)
+        .or_else(|| putty_at(t))
+        .or_else(|| base64_pem_at(t))
+}
+
+/// A PEM text in base64 (`-----BEGIN` encoded), as a kubeconfig or a
+/// cluster secret holds it: its lines, up to the first word that is not
+/// one. A certificate goes too: a key may follow it in the same text.
+fn base64_pem_at(t: &str) -> Option<(usize, usize)> {
+    let b = t.strip_prefix(BASE64_PEM_START)?.as_bytes();
+    let word = |b: &[u8]| run_len(b, |c| c.is_ascii_alphanumeric() || b"+/=".contains(&c));
+    let mut n = word(b);
+    loop {
+        let next = n + breaks_len(&b[n..]);
+        let more = word(&b[next..]);
+        if next == n || more < MIN_KEY_WORD {
+            return Some((BASE64_PEM_START.len() + n, 0));
+        }
+        n = next + more;
+    }
 }
 
 /// A `-----BEGIN …PRIVATE KEY…-----` block (PEM, PGP `PRIVATE KEY
@@ -3406,6 +3545,215 @@ mod tests {
         assert_eq!(split_camel("snake_case"), "snake_case");
     }
 
+    /// A kubeconfig, a pull secret and a stored hash give their secret by the
+    /// name of the field, or by the base64 of a PEM text whatever holds it.
+    #[test]
+    fn attack_a_kubeconfig_client_key_is_masked() {
+        let pem = "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2UUlCQURBTkJna3Foa2lHOXcwQg==";
+        for key in [
+            "client-key-data",
+            "client_key_data",
+            "clientKeyData",
+            ".dockerconfigjson",
+            ".dockercfg",
+            "password_hash",
+            "passwordHash",
+        ] {
+            assert_eq!(
+                redact_sensitive_json(&json!({key: "Zm9vYmFy"}))[key],
+                "***",
+                "{key}"
+            );
+            assert!(!note(&format!("a {{\"{key}\": \"Zm9vYmFy\"}} b")).contains("Zm9v"));
+        }
+        assert_eq!(
+            note(&format!("    client-key-data: {pem}\n")),
+            "    client-key-data: ***\n"
+        );
+        assert_eq!(note(&format!("tls.key={pem};ls")), "tls.key=***;ls");
+        assert_eq!(note(&format!("got {pem} here")), "got *** here");
+        let (a, b) = pem.split_at(40);
+        for cut in ["\n", "\r\n", "\\n", " "] {
+            assert_eq!(note(&format!("{a}{cut}{b}, then")), "***, then", "{cut:?}");
+        }
+        // The next line is a command, not a line of the key.
+        assert_eq!(note(&format!("{pem}\nrm -rf /srv")), "***\nrm -rf /srv");
+        for kept in [
+            "LS0tLS1CRUdJT",
+            "key_database",
+            "hash of the file",
+            "ls0tls1crudjti",
+        ] {
+            assert_eq!(note(kept), kept);
+        }
+    }
+
+    /// A command given as a list: the item after a lone option of a sensitive
+    /// name is the secret, in a value, a JSON text and a broken one.
+    /// Attack: an option that takes no value (`--no-ask-password`) is
+    /// written before a command. The command stays readable, in a list, in a
+    /// text and in a list written in a text.
+    #[test]
+    fn attack_a_flag_that_takes_no_value_hides_no_command() {
+        for flag in [
+            "--no-ask-password",
+            "--no-password",
+            "-no-token",
+            "--No_Password",
+        ] {
+            for args in [
+                json!(["systemctl", flag, "poweroff"]),
+                json!(format!("systemctl {flag} poweroff")),
+                json!(format!("run ['systemctl', '{flag}', 'poweroff']")),
+                json!(format!(
+                    r#"{{"argv": ["systemctl", "{flag}", "poweroff"]}}"#
+                )),
+            ] {
+                assert_eq!(redact_sensitive_json(&args), args);
+            }
+        }
+        // Not an option that says no: its value still goes.
+        for args in [
+            json!(["x", "--note-password", "hunter2"]),
+            json!("x --note-password hunter2"),
+        ] {
+            assert!(!redact_sensitive_json(&args).to_string().contains("hunter2"));
+        }
+    }
+
+    /// Attack: an error text quotes the command it ran as a list (Python,
+    /// Docker, JSON in JSON). The password after its option goes, the rest
+    /// of the command stays.
+    #[test]
+    fn attack_a_password_in_a_quoted_command_list_inside_a_text_is_masked() {
+        for (text, shown) in [
+            (
+                "Command '['mysql', '--password', 'hunter2', 'db']' returned 1",
+                "Command '['mysql', '--password', '***', 'db']' returned 1",
+            ),
+            (
+                r#"exec ["mysql","--password","hunter2","db"] failed"#,
+                r#"exec ["mysql","--password","***","db"] failed"#,
+            ),
+            (
+                r#"said [\"mysql\", \"--password\", \"hunter2\"] twice"#,
+                r#"said [\"mysql\", \"--password\", \"***\"] twice"#,
+            ),
+            (
+                r#"['--password', "hunter2"], ['--pin', 1234]"#,
+                r#"['--password', "***"], ['--pin', ***]"#,
+            ),
+            (
+                "['curl', '-u', 'bob:hunter2', 'h']",
+                "['curl', '-u', '***', 'h']",
+            ),
+            ("['--password','hunter2", "['--password','***"),
+        ] {
+            assert_eq!(redact_text(text, 0), shown, "{text}");
+        }
+        for text in [
+            "['sort', '-u', 'names']",
+            "['--token', '']",
+            r#"{'a': '--password', 'b': 'kept'"#,
+            "['--max-tokens', 4096]",
+            "['--verbose', 'hunter2']",
+        ] {
+            assert_eq!(redact_text(text, 0), text);
+        }
+    }
+
+    /// A key in base64 ends at the first character base64 does not have: a
+    /// word glued to it by a dash stays readable.
+    #[test]
+    fn a_key_in_base64_takes_no_word_with_it() {
+        let key = format!("{BASE64_PEM_START}{}", "A".repeat(40));
+        assert_eq!(redact_text(&format!("{key}== -delete"), 0), "*** -delete");
+        assert_eq!(redact_text(&format!("{key}_rm-rf"), 0), "***_rm-rf");
+    }
+
+    #[test]
+    fn attack_a_password_after_its_flag_in_a_list_is_masked() {
+        for (list, masked) in [
+            (json!(["login", "--password", "hunter2", "-v"]), 2),
+            (json!(["x", "-token", "hunter2"]), 2),
+            (json!(["x", "--api-key", "-hunter2"]), 2),
+            (json!(["x", "--pin", 4821]), 2),
+            (json!(["curl", "-u", "bob:hunter2"]), 2),
+            (json!(["curl", "--user", "bob:hunter2", "h"]), 2),
+        ] {
+            let mut wanted = list.clone();
+            wanted[masked] = json!("***");
+            assert_eq!(redact_sensitive_json(&list), wanted);
+            assert_eq!(note(&list.to_string()), wanted.to_string());
+            // Not JSON for the parser: a trailing comma.
+            let broken = |v: &Value| v.to_string().replace(']', ",]");
+            if list[masked].is_string() {
+                assert_eq!(note(&broken(&list)), broken(&wanted));
+                let quoted = |v: &Value| broken(v).replace('"', "\\\"");
+                assert_eq!(note(&quoted(&list)), quoted(&wanted));
+            }
+        }
+        for kept in [
+            json!(["--max-tokens", "100", "--max-tokens", 100]),
+            json!(["-u", "bob"]),
+            json!(["--password"]),
+            json!(["--password", ["a"], null]),
+            json!(["password", "reset"]),
+            json!(["--verbose", "yes"]),
+            json!([format!("--{}password", "k".repeat(MAX_TEXT_KEY)), "x"]),
+        ] {
+            assert_eq!(redact_sensitive_json(&kept), kept);
+            assert_eq!(note(&kept.to_string()), kept.to_string());
+        }
+        // In an object the next text is a key, and a list cut short hides all.
+        let object = r#"{"a": "--password", "b": "kept",}"#;
+        assert_eq!(note(object), object);
+        assert_eq!(note(r#"["--password", "hunter2"#), r#"["--password", "***"#);
+        assert_eq!(note(r#"["--password""#), r#"["--password""#);
+        assert_eq!(note(r#"["--pin", 4821,]"#), r#"["--pin", ***,]"#);
+        let count = r#"["--max-tokens", 100, "--password", null,]"#;
+        assert_eq!(note(count), count);
+    }
+
+    /// The bounds of a reading inside a text, at the limit and one past it.
+    /// Past one, the text is no secret this module knows (MCP Arch §8).
+    #[test]
+    fn limit_the_bounds_of_a_text_reading_are_exact() {
+        let key = |n: usize| format!("{}_password", "k".repeat(n - "_password".len()));
+        let (longest, over) = (key(MAX_TEXT_KEY), key(MAX_TEXT_KEY + 1));
+        for (open, close) in [("\"", "\": \"hunter2\""), ("<", ">hunter2</x>")] {
+            let masked = note(&format!("say {open}{longest}{close} now"));
+            assert!(!masked.contains("hunter2"), "{masked}");
+            let read = format!("say {open}{over}{close} now");
+            assert_eq!(note(&read), read);
+        }
+
+        let url = |n: usize| format!("see https://u:pa/{}@h.example/x", "w".repeat(n));
+        let longest = MAX_WIDE_USERINFO - 2;
+        assert_eq!(note(&url(longest)), "see https://u:***@h.example/x");
+        assert_eq!(note(&url(longest + 1)), url(longest + 1));
+
+        let block = |n: usize| {
+            let (word, line) = ("A".repeat(n), "MIIEowIBAAKCAQEA".repeat(2));
+            note(&format!(
+                "-----BEGIN RSA PRIVATE KEY-----\n{word}\n{line}\nls -l the rest"
+            ))
+        };
+        assert_eq!(block(MIN_KEY_WORD), "***\nls -l the rest");
+        assert!(block(MIN_KEY_WORD - 1).contains("MIIEowIBAAKCAQEA"));
+
+        let header = |n: usize| note(&format!("Authorization: {} hunter2", "S".repeat(n)));
+        let scheme = "S".repeat(MAX_SCHEME);
+        assert_eq!(header(MAX_SCHEME), format!("Authorization: {scheme} ***"));
+        assert_eq!(header(MAX_SCHEME + 1), "Authorization: *** hunter2");
+
+        // Keys that read one value through one comment, up to the bound; past
+        // it the value goes with what precedes it.
+        let named = |n: usize| note(&format!("{{{} */\"v\", oops}}", "\"value\":/*".repeat(n)));
+        assert!(named(MAX_KEYS_PER_VALUE).contains("\"v\""));
+        assert!(!named(MAX_KEYS_PER_VALUE + 1).contains("\"v\""));
+    }
+
     /// Audit: `"eyJ-".repeat(n)` made every word start rescan the whole
     /// run (256 KiB took 25 s). Each rule is fed a hostile mebibyte and
     /// must stay within a fixed number of byte reads per input byte.
@@ -3561,6 +3909,10 @@ mod tests {
 
     /// Hostile repeat units, one or more per rule.
     const HOSTILE_UNITS: &[&str] = &[
+        "'--password', ",
+        "'-u', '",
+        "\"-u\",\"a",
+        "\\\"--pin\\\", \\\"",
         "eyJ-",
         "eyJ.",
         "eyJaaaaaaaaaa.",

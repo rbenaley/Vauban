@@ -33,6 +33,7 @@ pub(crate) fn e2e_session(sid: &str, token: &str) -> Session {
         terminated: false,
         close_message: None,
         suspended: false,
+        pauses_asked: 0,
         justification: "e2e".into(),
         user_id: Some("user-e2e".into()),
         api_key_id: None,
@@ -2628,7 +2629,7 @@ async fn e2e_hitl_requester_cannot_approve() {
     assert_eq!(e.up.tool_calls(), 0);
 }
 
-fn with_pending(arguments: Value, pid: &str) -> Value {
+pub(crate) fn with_pending(arguments: Value, pid: &str) -> Value {
     json!({"name": "echo", "arguments": arguments, "_meta": {"vauban": {"pending_id": pid}}})
 }
 

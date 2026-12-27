@@ -25,6 +25,12 @@ async fn a_resume_the_audit_refuses_leaves_the_visit_paused() {
     e.state.audit = e.state.audit.clone().with_audit_tx(tx);
     assert!(!e.state.resume_session(&e.sid, "ops-1").await);
     assert!(live(&e, |s| s.suspended));
+    // The correction meets the same audit: it stays in the visit's journal.
+    wait_until("the correction is written", || {
+        has_line(&e, "mcp_session_resume_not_applied")
+    })
+    .await;
+    assert!(live(&e, |s| s.suspended));
 }
 
 /// A WORM channel the test answers: full until the test reads it, so the

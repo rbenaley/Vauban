@@ -338,20 +338,29 @@ fn statement_head(rest: &str, i: usize) -> &str {
     &rest[start..i]
 }
 
-/// Whether the block opened at `open` is the step of an `until_done` that
+/// What runs its step at least once, and how many `|` its arguments hold up
+/// to that step: `sanction_until_told` takes a closure of its own first.
+const RETRIES: [(&str, &[usize]); 2] = [("until_done(", &[2]), ("sanction_until_told(", &[2, 4])];
+
+/// Whether the block opened at `open` is the step of one of [`RETRIES`] that
 /// is awaited where it stands.
 fn retried_here(rest: &str, open: usize) -> bool {
     let head = statement_head(rest, open).trim_end();
     let head = head.strip_suffix("async").unwrap_or(head).trim_end();
-    let Some((before, args)) = head.split_once("until_done(") else {
+    let Some((before, args, bars)) = RETRIES.iter().find_map(|(name, bars)| {
+        let (before, args) = head.split_once(name)?;
+        Some((before, args, bars))
+    }) else {
         return false;
     };
     let awaited = rest[block_end(rest, open)..]
         .trim_start()
+        .trim_start_matches(',')
+        .trim_start()
         .strip_prefix(')')
         .is_some_and(|after| after.trim_start().starts_with(".await"));
     !before.contains(['(', '|'])
-        && args.matches('|').count() == 2
+        && bars.contains(&args.matches('|').count())
         && args.ends_with("||")
         && awaited
 }
@@ -361,8 +370,9 @@ fn retried_here(rest: &str, open: usize) -> bool {
 /// too) are skipped, the walk stops when that block closes. A block that
 /// always runs where it stands (`async { .. }.await`, a bare `{ .. }`
 /// statement or `= { .. }` expression) is part of the path, and so is the
-/// step of an awaited `until_done(what, waits, || { .. }).await`, which
-/// always runs its step at least once; a branch,
+/// step of an awaited `until_done(what, waits, || { .. }).await` or
+/// `sanction_until_told(what, away, || { .. }).await`, which always runs its
+/// step at least once; a branch,
 /// loop or closure body, an async block that is not awaited where it
 /// stands (kept for later, spawned) is not. A write in a brace-less
 /// closure (`|| x.apply(..)`) or after `||` is not on the path either, and
@@ -462,8 +472,18 @@ fn audited_first_refuses_the_regressed_forms() {
             Ok(())
         );
     }
+    for away in ["is_away", "|(_, left): &(String, bool)| *left"] {
+        let told = format!(
+            "{gate}let removal = sanction_until_told(\"x\", {away}, || async {{ x.remove_group_member(gid, session.user_id) }},\n    )\n    .await;"
+        );
+        assert_eq!(audited_first(&told, event, "return false;", apply), Ok(()));
+    }
     // Kept for later, spawned, or behind another closure: it may not.
     for kept in [
+        "let later = sanction_until_told(\"x\", |e| away(e), || async { x.remove_group_member(gid, session.user_id) });",
+        "tokio::spawn(sanction_until_told(\"x\", is_away, || async { x.remove_group_member(gid, session.user_id) })).await;",
+        "let later = || sanction_until_told(\"x\", is_away, || async { x.remove_group_member(gid, session.user_id) }).await;",
+        "sanction_until_told(\"x\", |e| { x.remove_group_member(gid, session.user_id) }, step).await;",
         "let later = until_done(\"x\", &WAITS, || { x.remove_group_member(gid, session.user_id) });",
         "tokio::spawn(until_done(\"x\", &WAITS, || { x.remove_group_member(gid, session.user_id) })).await;",
         "let later = || until_done(\"x\", &WAITS, || { x.remove_group_member(gid, session.user_id) }).await;",

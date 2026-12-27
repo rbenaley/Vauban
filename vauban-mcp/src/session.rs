@@ -1,7 +1,7 @@
 //! One visit: hop 1, then either direct HTTPS posts or one inner tunnel.
 
 use crate::hop::{self, Hop1, OpenRefused};
-use crate::inner::{mcp_post, mcp_post_pinned};
+use crate::inner::mcp_post_pinned;
 use crate::relay::{self, PostError};
 use crate::tofu::{self, TofuDecision};
 use futures_util::{Sink, Stream};
@@ -348,14 +348,6 @@ impl crate::visit::Door for Bastion {
             None => Ok(()),
         }
     }
-}
-
-/// Used by tests that already hold a byte stream (no WebSocket).
-pub async fn post_on_stream<S>(stream: S, bearer: &str, body: &str) -> Result<String, PostError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    mcp_post(stream, bearer, body.as_bytes()).await
 }
 
 #[cfg(test)]

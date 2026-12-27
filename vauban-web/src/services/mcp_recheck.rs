@@ -25,7 +25,7 @@ use crate::ipc::{McpSessionUpdateRequest, ProxyMcpClient};
 use crate::models::asset::Asset;
 use crate::models::session::SessionType;
 use crate::services::mcp_discover::{catalog_from_asset, tool_constraints_json_for_session_extra};
-use crate::services::mcp_lost_answer::{Fate, answer_lost, fate};
+use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, fate};
 use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 use crate::services::mcp_session::{ENVELOPE_MAX_CALLS, ENVELOPE_WINDOW_SECONDS, rule_gates};
 
@@ -603,7 +603,8 @@ pub fn cut_decision_details(
 
 /// The line correcting an announced cut decision that did not land: the
 /// announced details, `event` [`DECISION_NOT_APPLIED_EVENT`], `applied:
-/// false` and why (`not_applied`).
+/// false` and why (`not_applied`). One nobody can tell the end of
+/// ([`OUTCOME_UNKNOWN`]) is not denied: `applied` is null.
 #[must_use]
 pub fn cut_decision_not_applied_details(
     decision_id: &str,
@@ -613,9 +614,13 @@ pub fn cut_decision_not_applied_details(
     why: &str,
 ) -> serde_json::Value {
     let mut details = cut_decision_details(decision_id, session_uuid, reason, actor, None);
-    details["event"] = DECISION_NOT_APPLIED_EVENT.into();
-    details["applied"] = false.into();
     details["not_applied"] = why.into();
+    if why == OUTCOME_UNKNOWN {
+        details["applied"] = serde_json::Value::Null;
+    } else {
+        details["event"] = DECISION_NOT_APPLIED_EVENT.into();
+        details["applied"] = false.into();
+    }
     details
 }
 
@@ -794,7 +799,9 @@ async fn decide_cuts(state: &AppState, only: Option<Vec<Uuid>>) -> usize {
                         .first(&mut conn)
                         .await
                         .map_err(|e| e.to_string())?;
-                    Ok(kept.filter(|id| *id == decision_id))
+                    // One taken by another decision was never this one's.
+                    let ours = kept.filter(|id| *id == decision_id);
+                    Ok(Seen::made_or_before(ours))
                 };
                 match fate("decision of a cut", lost, kept).await {
                     Fate::Made(_) => {

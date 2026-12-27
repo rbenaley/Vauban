@@ -440,7 +440,10 @@ where
             }
         };
 
-        let outcome = match self.meta_fd.read_meta(uuid, &meta_relative).await {
+        // `meta.json` of a visit is written by its proxy: never read past
+        // the most a seal needs.
+        let most = (session_kind == SessionKind::Mcp).then_some(MCP_META_MAX_BYTES);
+        let outcome = match self.meta_fd.read_meta(uuid, &meta_relative, most).await {
             Ok(o) => o,
             Err(e) => return HydrationOutcome::Error(format!("meta fd: {e}")),
         };
@@ -454,6 +457,11 @@ where
             }
             MetaFdOutcome::Missing | MetaFdOutcome::Refused(_) => {
                 return HydrationOutcome::MissingMeta;
+            }
+            MetaFdOutcome::TooLarge => {
+                return HydrationOutcome::CorruptMeta(format!(
+                    "meta.json larger than {MCP_META_MAX_BYTES} bytes"
+                ));
             }
         };
 
@@ -501,6 +509,9 @@ impl Drop for Sealing {
             .remove(&self.0);
     }
 }
+
+/// Largest `meta.json` of an MCP visit read: a real one is under a kibibyte.
+pub const MCP_META_MAX_BYTES: u64 = 64 * 1024;
 
 enum HydrationOutcome {
     Bundle(IntegrityBundle),
@@ -1308,18 +1319,28 @@ mod unsealed_tests {
 
     /// `meta` of a `meta.json` that cannot be opened.
     const REFUSED: &str = "too many open files";
+    /// `meta` of a `meta.json` past the most asked for.
+    const HUGE: &str = "huge";
 
     /// What `meta.json` holds and what sealing the journal gives.
     struct Files {
         meta: Option<&'static str>,
         seal: Result<Option<IntegrityBundle>, String>,
         asked: Mutex<Vec<String>>,
+        most: Mutex<Vec<Option<u64>>>,
     }
 
     #[async_trait::async_trait]
     impl MetaFd for Files {
-        async fn read_meta(&self, _: &Uuid, _: &str) -> Result<MetaFdOutcome, String> {
+        async fn read_meta(
+            &self,
+            _: &Uuid,
+            _: &str,
+            most: Option<u64>,
+        ) -> Result<MetaFdOutcome, String> {
+            self.most.lock().unwrap().push(most);
             Ok(match self.meta {
+                Some(HUGE) => MetaFdOutcome::TooLarge,
                 Some(REFUSED) => MetaFdOutcome::Refused(REFUSED.into()),
                 Some(json) => MetaFdOutcome::Found(MetaOpen { json: json.into() }),
                 None => MetaFdOutcome::Missing,
@@ -1341,6 +1362,8 @@ mod unsealed_tests {
         persisted: Mutex<Vec<IntegrityBundle>>,
         lost: Mutex<usize>,
         down: bool,
+        /// Sealed by another pass since the list was read.
+        sealed_since: bool,
     }
 
     #[async_trait::async_trait]
@@ -1349,6 +1372,9 @@ mod unsealed_tests {
             Ok(self.candidate.lock().unwrap().iter().cloned().collect())
         }
         async fn load_pending_by_id(&self, _: i32) -> Result<Option<PendingCandidate>, String> {
+            if self.sealed_since {
+                return Ok(None);
+            }
             Ok(self.candidate.lock().unwrap().clone())
         }
         async fn persist_bundle(&self, _: i32, bundle: &IntegrityBundle) -> Result<(), String> {
@@ -1400,6 +1426,7 @@ mod unsealed_tests {
         lost: usize,
         told: usize,
         asked: Vec<String>,
+        most: Vec<Option<u64>>,
     }
 
     async fn hydrate(
@@ -1426,6 +1453,7 @@ mod unsealed_tests {
             meta,
             seal,
             asked: Mutex::default(),
+            most: Mutex::default(),
         };
         let told = Arc::new(Told::default());
         let hydrator = RecordingHydrator::new(
@@ -1441,7 +1469,9 @@ mod unsealed_tests {
         let lost = *hydrator.db.lost.lock().unwrap();
         let asked = hydrator.meta_fd.asked.lock().unwrap().clone();
         let told = *told.0.lock().unwrap();
+        let most = hydrator.meta_fd.most.lock().unwrap().clone();
         Seen {
+            most,
             report,
             persisted,
             lost,
@@ -1494,6 +1524,21 @@ mod unsealed_tests {
         assert_eq!((seen.report.marked_finalized_lost, seen.lost), (1, 1));
     }
 
+    /// Attack: a proxy writes a `meta.json` without end. It is asked for
+    /// bounded, refused as corrupt, and its row leaves the list of those
+    /// looked at again. The other kinds are read as before.
+    #[tokio::test]
+    async fn attack_a_huge_meta_json_leaves_the_pending_list() {
+        let seal = Ok(Some(sealed()));
+        let seen = hydrate(SessionKind::Mcp, 60, Some(HUGE), seal, false).await;
+        let corrupt = seen.report.marked_finalized_corrupt;
+        assert_eq!((corrupt, seen.lost, seen.told), (1, 1, 1));
+        assert!(seen.asked.is_empty() && seen.persisted.is_empty());
+        assert_eq!(seen.most, [Some(MCP_META_MAX_BYTES)]);
+        let seen = hydrate(SessionKind::Ssh, 60, Some("{}"), Ok(None), false).await;
+        assert_eq!(seen.most, [None]);
+    }
+
     /// Files whose sealing lasts until the test lets it end.
     struct SlowSeal {
         asked: Arc<tokio::sync::Notify>,
@@ -1503,7 +1548,12 @@ mod unsealed_tests {
 
     #[async_trait::async_trait]
     impl MetaFd for SlowSeal {
-        async fn read_meta(&self, _: &Uuid, _: &str) -> Result<MetaFdOutcome, String> {
+        async fn read_meta(
+            &self,
+            _: &Uuid,
+            _: &str,
+            _: Option<u64>,
+        ) -> Result<MetaFdOutcome, String> {
             Ok(MetaFdOutcome::Missing)
         }
         async fn seal_journal(&self, _: &Uuid, _: &str) -> Result<Option<IntegrityBundle>, String> {
@@ -1561,6 +1611,48 @@ mod unsealed_tests {
         assert_eq!(hydrator.db.persisted.lock().unwrap().len(), 1);
     }
 
+    /// Battle: the daily pass reads its list, and another task seals one of
+    /// the recordings before its turn. It is not sealed again: a recording
+    /// has one audit line.
+    #[tokio::test]
+    async fn battle_a_recording_sealed_since_the_list_was_read_is_not_sealed_again() {
+        let ended = Utc::now() - chrono::Duration::seconds(301);
+        for sealed_since in [true, false] {
+            let candidate = PendingCandidate {
+                id: 1,
+                uuid: Uuid::new_v4(),
+                session_kind: SessionKind::Mcp,
+                recording_path: "/rec/2026/12/visit/".into(),
+                disconnected_at: Some(ended),
+                created_at: ended,
+            };
+            let db = Db {
+                candidate: Mutex::new(Some(candidate)),
+                sealed_since,
+                ..Db::default()
+            };
+            let files = Files {
+                meta: None,
+                seal: Ok(Some(sealed())),
+                asked: Mutex::default(),
+                most: Mutex::default(),
+            };
+            let hydrator = RecordingHydrator::new(
+                db,
+                files,
+                10,
+                "/rec".into(),
+                Duration::from_secs(300),
+                None::<Arc<Told>>,
+            );
+            hydrator.tick().await.unwrap();
+            let once = usize::from(!sealed_since);
+            assert_eq!(hydrator.meta_fd.asked.lock().unwrap().len(), once);
+            assert_eq!(hydrator.db.persisted.lock().unwrap().len(), once);
+            assert_eq!(*hydrator.db.lost.lock().unwrap(), 0, "nor said lost");
+        }
+    }
+
     /// The other kinds keep their own rule, and a written `meta.json` that
     /// does not read is still corrupt.
     #[tokio::test]
@@ -1597,7 +1689,12 @@ mod unsealed_tests {
         struct Slow;
         #[async_trait::async_trait]
         impl MetaFd for Slow {
-            async fn read_meta(&self, _: &Uuid, _: &str) -> Result<MetaFdOutcome, String> {
+            async fn read_meta(
+                &self,
+                _: &Uuid,
+                _: &str,
+                _: Option<u64>,
+            ) -> Result<MetaFdOutcome, String> {
                 std::thread::sleep(super::super::mcp_pace::BURST / 10);
                 Ok(MetaFdOutcome::Missing)
             }

@@ -28,7 +28,7 @@
 //! `wss://` or `WebSocket`. The admin zone is structurally session-free.
 use super::*;
 use crate::models::asset::{Asset, AssetStatus, AssetType};
-use crate::services::mcp_lost_answer::{Fate, answer_lost, fate};
+use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate, Seen, answer_lost, fate};
 use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 use crate::services::mcp_rule_audit::RuleChange;
 
@@ -700,6 +700,7 @@ pub async fn create_asset_web(
                 .first::<i32>(&mut conn)
                 .await
                 .optional()
+                .map(Seen::made_or_before)
                 .map_err(|e| e.to_string())
         };
         match fate("asset created", answer_lost(e), created).await {
@@ -743,6 +744,9 @@ pub async fn create_asset_web(
         ),
         Err(e) => {
             tracing::error!("Failed to create asset: {}", e);
+            if why == OUTCOME_UNKNOWN {
+                return flash_redirect(flash.error(ASSET_CHANGE_UNKNOWN), "/assets/manage");
+            }
             flash_redirect(flash.error("Failed to create asset"), "/assets/manage/new")
         }
     }
@@ -2611,6 +2615,30 @@ pub async fn update_asset_web(
             },
             Ok(_) => {}
         }
+    } else if let (Err(e), Some(_)) = (&result, &forwarding) {
+        // Only the signing pair is new: the server did not move.
+        let kept = || async {
+            let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+            let now: serde_json::Value = a::assets
+                .filter(a::uuid.eq(asset_uuid))
+                .select(a::connection_config)
+                .first(&mut conn)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(crate::services::mcp_identity_key::key_seen(
+                now,
+                &existing.connection_config,
+                &connection_config,
+            ))
+        };
+        match fate("identity key", answer_lost(e), kept).await {
+            Fate::Made(_) => {
+                lost = None;
+                result = Ok(1);
+            }
+            Fate::Unknown => lost = Some(OUTCOME_UNKNOWN),
+            Fate::NotMade => {}
+        }
     }
     if let (Some(reason), Some(details)) = (lost, forwarding.as_ref()) {
         crate::services::mcp_identity_key::correct_forwarding(
@@ -2686,6 +2714,17 @@ pub async fn update_asset_web(
         ),
         Err(e) => {
             tracing::error!("Failed to update asset: {}", e);
+            if lost == Some(OUTCOME_UNKNOWN) {
+                if mcp_upstream_moved {
+                    // Moved or not: a visit whose server is another one ends.
+                    crate::services::mcp_recheck::notify_policy_changed(&state, actor_id).await;
+                }
+                return htmx_or_flash_redirect(
+                    &headers,
+                    flash.error(ASSET_CHANGE_UNKNOWN),
+                    &edit_path,
+                );
+            }
             htmx_or_flash_redirect(
                 &headers,
                 flash.error("Failed to update asset. Please try again."),

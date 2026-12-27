@@ -694,6 +694,10 @@ fn overturn_flash(
 pub const STEP_FAILED: &str =
     "Nothing was changed: the contestation could not be saved. Try again in a moment.";
 
+/// Shown when the database went away before it said whether a contestation
+/// step was saved.
+pub const STEP_UNKNOWN: &str = "The database went away before it answered: this step may have been saved. Look at the contestation again before you retry.";
+
 /// What the person reads of a refused step: Vauban's own sentence, never
 /// the words of the database or of another process.
 fn failed_step_sentence(e: &AppError) -> String {
@@ -704,7 +708,8 @@ fn failed_step_sentence(e: &AppError) -> String {
         | AppError::Conflict(_) => e.to_string(),
         _ => {
             tracing::error!(error = %e, "contestation step failed");
-            STEP_FAILED.to_string()
+            let lost = crate::services::mcp_lost_answer::answer_lost_in(e);
+            if lost { STEP_UNKNOWN } else { STEP_FAILED }.to_string()
         }
     }
 }

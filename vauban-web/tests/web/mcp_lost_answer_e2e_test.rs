@@ -23,14 +23,18 @@ use vauban_web::handlers::web::OUTCOME_UNKNOWN_MESSAGE;
 use vauban_web::models::access_contestation::{STATUS_OPEN, STATUS_OVERTURNED};
 use vauban_web::models::asset::Asset;
 use vauban_web::schema::{
-    access_contestations, asset_asset_groups, assets, proxy_sessions, user_groups,
+    access_contestations, api_keys, asset_asset_groups, assets, proxy_sessions, user_groups, users,
 };
 use vauban_web::services::access_contestation as svc;
+use vauban_web::services::mcp_discover::catalog_from_config;
+use vauban_web::services::mcp_tool_drift::{DriftReport, handle_drift};
 
 use crate::common::{
-    AuditLog, TestApp, build_test_router, config_of, fake_audit, flash_of, test_db,
+    AuditLog, RowHold, TestApp, build_test_router, config_of, fake_audit, flash_of, test_db,
 };
-use crate::fixtures::{create_admin_user, create_test_session_with_uuid, unique_name};
+use crate::fixtures::{
+    create_admin_user, create_real_api_key, create_test_session_with_uuid, unique_name,
+};
 use crate::web::mcp_contestation_claims_e2e_test::contested;
 use crate::web::mcp_contestation_user_zone_e2e_test::seed_terminated_mcp;
 use crate::web::mcp_drift_iam_e2e_test::{drift_through, lines_of, member_of, seed_rule};
@@ -49,6 +53,8 @@ enum Lost {
     AnswerThenAll,
     /// Cut before PostgreSQL has it.
     Statement,
+    /// Cut while PostgreSQL works on it: it is written later.
+    Late,
 }
 
 /// A relay in front of the test database. It breaks the connection around
@@ -128,6 +134,10 @@ impl Relay {
         let mut texts: HashMap<Vec<u8>, bool> = HashMap::new();
         let mut typed = false;
         while let Some(frame) = frame(&mut from_client, typed).await {
+            // A database that is away answers no old connection either.
+            if self.is(&self.down) {
+                break;
+            }
             let named = |at: usize| -> Vec<u8> {
                 frame[at..]
                     .iter()
@@ -170,6 +180,11 @@ impl Relay {
                 } else {
                     to_server.write_all(&frame).await.unwrap();
                 }
+                if self.lost == Lost::Late {
+                    // PostgreSQL has it, and nobody listens any more.
+                    answers.abort();
+                    return;
+                }
                 answers.await.unwrap();
                 return;
             }
@@ -199,11 +214,24 @@ fn all_lines(log: &AuditLog) -> Vec<Value> {
     lines.collect()
 }
 
+fn is_denied(line: &Value) -> bool {
+    let named = |k: &str| {
+        line[k]
+            .as_str()
+            .is_some_and(|n| n.ends_with("_not_applied"))
+    };
+    ["event", "action", "change"].into_iter().any(named)
+}
+
 /// The lines that take another one back, or say that nobody knows.
 fn second_thoughts(log: &AuditLog) -> Vec<Value> {
     let mut said = all_lines(log);
     said.retain(|d| {
-        d.get("reason").is_some_and(|r| r != "binding") && d.get("applied") != Some(&json!(true))
+        // The decision of a cut says why it was made: no second thought.
+        let why = d.get("decision_id").is_none()
+            && d.get("reason").is_some_and(|r| r != "binding")
+            && d.get("applied") != Some(&json!(true));
+        why || is_denied(d)
             || d.get("applied").is_some_and(|a| *a != true)
             || d.get("not_applied").is_some()
     });
@@ -218,10 +246,15 @@ fn assert_told(log: &AuditLog, lost: Lost, what: &str) {
         return;
     }
     assert_eq!(said.len(), 1, "{what}: {said:?}");
-    let unknown = said[0]["reason"] == "outcome_unknown" && said[0]["applied"].is_null()
-        || said[0]["reason"] == "outcome_unknown"
-        || said[0]["not_applied"] == "outcome_unknown";
-    assert!(unknown, "{what}: {said:?}");
+    assert_unknown(&said[0], what);
+}
+
+/// The line says that nobody knows, and denies nothing.
+fn assert_unknown(line: &Value, what: &str) {
+    let unknown = line["reason"] == "outcome_unknown" || line["not_applied"] == "outcome_unknown";
+    let denied = is_denied(line);
+    let null = line.get("applied").is_some_and(Value::is_null);
+    assert!(unknown && null && !denied, "{what}: {line}");
 }
 
 const LOST: [Lost; 2] = [Lost::Answer, Lost::AnswerThenAll];
@@ -416,12 +449,18 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
         for (what, needle) in [
             ("move by page", "UPDATE \"assets\""),
             ("move by api", "UPDATE \"assets\""),
+            ("key by page", "UPDATE \"assets\""),
             ("join", "INSERT INTO \"asset_asset_groups\""),
             ("leave", "DELETE FROM \"asset_asset_groups\""),
             ("made by api", "COMMIT"),
             ("made by page", "INSERT INTO \"assets\""),
         ] {
-            let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+            let mut config = catalogue(&["read"], true);
+            if what == "key by page" {
+                // Identity forwarded without a signing key: this edit makes it.
+                config["forward_identity_headers"] = json!(true);
+            }
+            let asset = mcp_asset(app, f.ag_id, config).await;
             let mut state = app.app_state.clone();
             state.config.assets.allow_multiple_groups_per_asset = true;
             state.vault_client = Some(fake_vault());
@@ -429,7 +468,7 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
             let relay = Relay::before(&mut state, needle, lost).await;
             let server = TestServer::new(build_test_router(state)).unwrap();
             let id = asset.uuid.to_string();
-            let port = (asset.port + 1).to_string();
+            let port = (asset.port + i32::from(what != "key by page")).to_string();
             let fresh = unique_name("la-new");
             let host = format!("{fresh}.example.test");
             let edit = [
@@ -452,7 +491,9 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
                 flash_of(&post(app, &server, &f.admin, &path, form).await)
             };
             let said = match what {
-                "move by page" => page(format!("/assets/manage/{id}/edit"), &edit).await,
+                "move by page" | "key by page" => {
+                    page(format!("/assets/manage/{id}/edit"), &edit).await
+                }
                 "join" => {
                     let group = away.ag_uuid;
                     page(format!("/assets/manage/groups/{group}/add-asset"), &one).await
@@ -481,7 +522,7 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
             };
             relay.assert_lost(&format!("{what} {lost:?}: {said}"));
             let done = match what {
-                "move by page" => "updated successfully",
+                "move by page" | "key by page" => "updated successfully",
                 "move by api" => "200",
                 "leave" => "removed from group",
                 "made by page" => "created successfully",
@@ -490,11 +531,17 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
             if lost == Lost::Answer {
                 assert!(said.contains(done), "{what}: {said}");
             }
+            if lost == Lost::AnswerThenAll && what.ends_with("by page") {
+                let doubt = vauban_web::services::mcp_lost_answer::ASSET_CHANGE_UNKNOWN;
+                assert!(said.contains(doubt), "{what}: {said}");
+            }
             if what == "move by page" && lost == Lost::AnswerThenAll {
                 // The move, and the identity that goes with it.
                 let said = second_thoughts(&log);
                 assert_eq!(said.len(), 2, "{said:?}");
-                assert!(said.iter().all(|d| d["reason"] == "outcome_unknown"));
+                for line in &said {
+                    assert_unknown(line, what);
+                }
             } else {
                 assert_told(&log, lost, what);
             }
@@ -503,6 +550,10 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
                 "made by api" | "made by page" => {
                     let made = assets::table.filter(assets::name.eq(&fresh)).count();
                     made.get_result(&mut conn).await.unwrap()
+                }
+                "key by page" => {
+                    let config = config_of(app, &asset).await;
+                    i64::from(config["identity_signing_key"].is_string())
                 }
                 "join" | "leave" => {
                     let held = asset_asset_groups::table
@@ -521,6 +572,133 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
             };
             assert_eq!(there, 1, "{what}");
         }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the signing key of a server never reaches PostgreSQL. The page
+/// says it failed, the log takes its line back, and no key is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_an_identity_key_that_was_not_written_is_said_not_made() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let f = fixture(app, "la_nokey").await;
+    let mut config = catalogue(&["read"], true);
+    config["forward_identity_headers"] = json!(true);
+    let asset = mcp_asset(app, f.ag_id, config.clone()).await;
+    let mut state = app.app_state.clone();
+    state.vault_client = Some(fake_vault());
+    let log = fake_audit(&mut state, true);
+    let relay = Relay::before(&mut state, "UPDATE \"assets\"", Lost::Statement).await;
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let port = asset.port.to_string();
+    let form = [
+        ("name", asset.name.as_str()),
+        ("hostname", asset.hostname.as_str()),
+        ("port", port.as_str()),
+        ("status", "online"),
+        ("mcp_forward_identity", "on"),
+    ];
+    let path = format!("/assets/manage/{}/edit", asset.uuid);
+    let said = flash_of(&post(app, &server, &f.admin, &path, &form).await);
+    relay.assert_lost("key");
+    assert!(said.contains("Failed to update asset"), "{said}");
+    let back = second_thoughts(&log);
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert_eq!(back[0]["reason"], "database_error", "{back:?}");
+    assert_eq!(config_of(app, &asset).await, config);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: a server moves, the answer is lost and somebody writes the asset
+/// again before it is read. Nobody can tell, so nobody is told "failed", and
+/// a visit opened for the server of before ends at once, by who moved it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_server_move_nobody_can_tell_is_not_said_failed() {
+    use vauban_web::services::mcp_lost_answer::ASSET_CHANGE_UNKNOWN;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let f = fixture(app, "la_told").await;
+    rule(app, &f, (pg(&["read"]), None, None)).await;
+    let owner =
+        crate::fixtures::create_test_user(&mut conn, &app.auth_service, &unique_name("lt")).await;
+    diesel::insert_into(user_groups::table)
+        .values((
+            user_groups::user_id.eq(owner.user.id),
+            user_groups::group_id.eq(f.ug_id),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for by in ["page", "api"] {
+        let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+        let (_, visit) =
+            create_test_session_with_uuid(&mut conn, owner.user.id, asset.id, "mcp", "active")
+                .await;
+        let opened = vauban_web::services::mcp_session::visit_metadata(&asset, None, None);
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(visit)))
+            .set(proxy_sessions::metadata.eq(opened))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let mut state = app.app_state.clone();
+        fake_audit(&mut state, true);
+        let relay = Relay::before(&mut state, "UPDATE \"assets\"", Lost::AnswerThenAll).await;
+        let port = async || -> i32 {
+            assets::table
+                .filter(assets::id.eq(asset.id))
+                .select(assets::port)
+                .first(&mut app.get_conn().await)
+                .await
+                .unwrap()
+        };
+        let other = async {
+            while port().await == asset.port {
+                a_moment().await;
+            }
+            diesel::update(assets::table.filter(assets::id.eq(asset.id)))
+                .set(assets::port.eq(asset.port + 2))
+                .execute(&mut app.get_conn().await)
+                .await
+                .unwrap();
+            relay.down.store(false, Ordering::SeqCst);
+        };
+        let act = async {
+            if by == "page" {
+                return move_by_page(app, &state, &f.admin, &asset).await;
+            }
+            let server = TestServer::new(build_test_router(state.clone())).unwrap();
+            let answer = server
+                .put(&format!("/api/v1/assets/manage/{}", asset.uuid))
+                .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+                .json(&json!({ "port": asset.port + 1 }))
+                .await;
+            assert_eq!(answer.status_code().as_u16(), 503);
+            answer.text()
+        };
+        let (said, ()) = tokio::join!(act, other);
+        relay.assert_lost(by);
+        assert!(said.contains(ASSET_CHANGE_UNKNOWN), "{by}: {said}");
+        let cut: (String, Option<String>, Option<i32>) = proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(visit))
+            .select((
+                proxy_sessions::status,
+                proxy_sessions::termination_reason,
+                proxy_sessions::decision_by_id,
+            ))
+            .first(&mut conn)
+            .await
+            .unwrap();
+        let expected = (
+            "terminated".to_string(),
+            Some("asset_reconfigured".to_string()),
+            Some(f.admin.user.id),
+        );
+        assert_eq!(cut, expected, "{by}");
     }
     test_db::cleanup(&mut conn).await;
 }
@@ -617,7 +795,6 @@ async fn attack_a_contestation_step_whose_answer_is_lost_is_kept() {
 async fn attack_a_write_of_vauban_itself_whose_answer_is_lost_stays_in_the_log() {
     use vauban_web::services::mcp_identity_key::seal_missing_identity_key;
     use vauban_web::services::mcp_recheck::decide_undecided_cuts;
-    use vauban_web::services::mcp_tool_drift::{DriftReport, handle_drift};
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     // A visit another test left open would be rechecked here.
@@ -664,22 +841,7 @@ async fn attack_a_write_of_vauban_itself_whose_answer_is_lost_stays_in_the_log()
                     assert_eq!(decided, usize::from(known), "{lost:?}");
                 }
                 "quarantine" => {
-                    let live = json!({"name": "read", "description": "another one",
-                                      "inputSchema": {"type": "object"}});
-                    let approved = vauban_web::services::mcp_discover::catalog_from_config(&config)
-                        [0]
-                    .approved_card_fingerprint();
-                    let live_fp = shared::mcp_tool_fingerprint::ToolDefinition::from_tool(&live)
-                        .unwrap()
-                        .fingerprint();
-                    let report = DriftReport {
-                        session_id: visit.to_string(),
-                        asset_id: asset.uuid.to_string(),
-                        tool: "read".into(),
-                        approved_fp: approved,
-                        live_fp,
-                        live_definition_json: live.to_string(),
-                    };
+                    let report = changed_tool(visit, &asset);
                     let done = handle_drift(&state, report).await;
                     assert_eq!(done.is_ok(), known, "{lost:?}: {done:?}");
                 }
@@ -693,17 +855,7 @@ async fn attack_a_write_of_vauban_itself_whose_answer_is_lost_stays_in_the_log()
                 }
             }
             relay.assert_lost(what);
-            if known || what == "decision" {
-                let mut said = all_lines(&log);
-                said.retain(|d| {
-                    d.get("not_applied").is_some()
-                        || d["reason"] == "outcome_unknown"
-                        || d["reason"] == "database_error"
-                });
-                assert_eq!(said.len(), usize::from(!known), "{what}: {said:?}");
-            } else {
-                assert_told(&log, lost, what);
-            }
+            assert_told(&log, lost, what);
             let decision: Option<String> = row
                 .select(proxy_sessions::decision_id)
                 .first(&mut conn)
@@ -717,6 +869,265 @@ async fn attack_a_write_of_vauban_itself_whose_answer_is_lost_stays_in_the_log()
             );
             diesel::delete(row).execute(&mut conn).await.unwrap();
         }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The proxy's report that the server changed its tool `read`.
+fn changed_tool(visit: uuid::Uuid, asset: &Asset) -> DriftReport {
+    let live = json!({"name": "read", "description": "another one",
+                      "inputSchema": {"type": "object"}});
+    let approved = &catalog_from_config(&asset.connection_config)[0];
+    DriftReport {
+        session_id: visit.to_string(),
+        asset_id: asset.uuid.to_string(),
+        tool: "read".into(),
+        approved_fp: approved.approved_card_fingerprint(),
+        live_fp: shared::mcp_tool_fingerprint::ToolDefinition::from_tool(&live)
+            .unwrap()
+            .fingerprint(),
+        live_definition_json: live.to_string(),
+    }
+}
+
+/// `asset` through the edit page, its server on another port.
+async fn move_by_page(
+    app: &TestApp,
+    state: &AppState,
+    who: &crate::fixtures::TestUser,
+    asset: &Asset,
+) -> String {
+    let server = TestServer::new(build_test_router(state.clone())).unwrap();
+    let port = (asset.port + 1).to_string();
+    let form = [
+        ("name", asset.name.as_str()),
+        ("hostname", asset.hostname.as_str()),
+        ("port", port.as_str()),
+        ("status", "online"),
+    ];
+    let path = format!("/assets/manage/{}/edit", asset.uuid);
+    flash_of(&post(app, &server, who, &path, &form).await)
+}
+
+async fn a_moment() {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+}
+
+/// Attack: the connection breaks while PostgreSQL still works on the write
+/// (here it waits for a lock). It is not there at the first look, and lands
+/// after it: the log does not deny it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_write_that_lands_after_the_first_look_is_not_denied() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let f = fixture(app, "la_late").await;
+    for what in ["move", "quarantine"] {
+        let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
+        let (_, visit) =
+            create_test_session_with_uuid(&mut conn, f.admin.user.id, asset.id, "mcp", "active")
+                .await;
+        let mut state = app.app_state.clone();
+        let log = fake_audit(&mut state, true);
+        let hold = RowHold::take(app, "assets", asset.id).await;
+        let relay = Relay::before(&mut state, "UPDATE \"assets\"", Lost::Late).await;
+        let release = async {
+            while relay.is(&relay.armed) {
+                a_moment().await;
+            }
+            // Past the first look, before the last.
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            hold.commit().await;
+        };
+        let act = async {
+            if what == "move" {
+                let said = move_by_page(app, &state, &f.admin, &asset).await;
+                assert!(said.contains("updated successfully"), "{said}");
+            } else {
+                let done = handle_drift(&state, changed_tool(visit, &asset)).await;
+                assert!(done.is_ok(), "{done:?}");
+            }
+        };
+        tokio::join!(act, release);
+        assert_told(&log, Lost::Answer, what);
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Battle: a write is made, its answer lost, and somebody else changes the
+/// same row before it is read again. What is still there is known as made;
+/// what is not is told as unknown, never denied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn battle_a_write_overtaken_before_it_is_read_again_is_not_denied() {
+    use vauban_web::services::mcp_identity_key::seal_missing_identity_key;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let f = fixture(app, "la_race").await;
+    let first = create_admin_user(&mut conn, &app.auth_service, &unique_name("la_r1")).await;
+    let second = create_admin_user(&mut conn, &app.auth_service, &unique_name("la_r2")).await;
+    for what in ["quarantine", "quarantine undone", "key", "move", "claim"] {
+        let mut config = catalogue(&["read"], true);
+        config["forward_identity_headers"] = json!(what == "key");
+        let asset = mcp_asset(app, f.ag_id, config.clone()).await;
+        let (_, visit) =
+            create_test_session_with_uuid(&mut conn, f.admin.user.id, asset.id, "mcp", "active")
+                .await;
+        let (row, _) = contested(app, &mut conn, f.admin.user.id).await;
+        let mut state = app.app_state.clone();
+        state.vault_client = Some(fake_vault());
+        let log = fake_audit(&mut state, true);
+        let needle = if what == "claim" {
+            "UPDATE \"access_contestations\""
+        } else {
+            "UPDATE \"assets\""
+        };
+        let relay = Relay::before(&mut state, needle, Lost::AnswerThenAll).await;
+        let now = async || -> Asset {
+            assets::table
+                .filter(assets::id.eq(asset.id))
+                .first(&mut app.get_conn().await)
+                .await
+                .unwrap()
+        };
+        let other = async {
+            if what == "claim" {
+                while svc::take_over_contestation(&app.app_state, row.uuid, second.user.id)
+                    .await
+                    .is_err()
+                {
+                    a_moment().await;
+                }
+            } else {
+                let mut written = now().await;
+                while (written.port, &written.connection_config) == (asset.port, &config) {
+                    a_moment().await;
+                    written = now().await;
+                }
+                if what == "quarantine undone" {
+                    // Approved again, as the server was.
+                    written.connection_config = config.clone();
+                }
+                written.connection_config["seen_by"] = json!("somebody else");
+                diesel::update(assets::table.filter(assets::id.eq(asset.id)))
+                    .set((
+                        assets::connection_config.eq(&written.connection_config),
+                        assets::port.eq(written.port + i32::from(what == "move")),
+                    ))
+                    .execute(&mut app.get_conn().await)
+                    .await
+                    .unwrap();
+            }
+            relay.down.store(false, Ordering::SeqCst);
+        };
+        let act = async {
+            match what {
+                "quarantine" => {
+                    let done = handle_drift(&state, changed_tool(visit, &asset)).await;
+                    assert!(done.is_ok(), "{done:?}");
+                }
+                "quarantine undone" => {
+                    // Not acknowledged: the proxy reports it again.
+                    let done = handle_drift(&state, changed_tool(visit, &asset)).await;
+                    assert!(done.is_err());
+                }
+                "key" => {
+                    let sealed = seal_missing_identity_key(&state, asset.id, &asset.uuid, &config);
+                    let sealed = sealed.await.unwrap();
+                    assert_eq!(sealed["seen_by"], "somebody else", "the row as it is");
+                    assert!(sealed["identity_signing_key"].is_string());
+                }
+                "move" => {
+                    move_by_page(app, &state, &f.admin, &asset).await;
+                }
+                _ => {
+                    let claimed = svc::claim_contestation(&state, row.uuid, first.user.id).await;
+                    assert!(claimed.is_err(), "it is another's by now");
+                }
+            }
+        };
+        tokio::join!(act, other);
+        relay.assert_lost(what);
+        let said = second_thoughts(&log);
+        if matches!(what, "quarantine" | "key") {
+            assert!(said.is_empty(), "{what}: {said:?}");
+        } else {
+            assert_eq!(said.len(), 1, "{what}: {said:?}");
+            assert_unknown(&said[0], what);
+        }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the sanction of a drift is made, its answer lost, and the database
+/// stays away longer than the tries of a refusal last. The log never denies
+/// it, and what follows it is done: the other visits of the key, or of the
+/// account, end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_sanction_is_not_denied_while_the_database_is_away() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for (iam, kind) in [
+        ("revoke_opener_key", AuditEventType::ApiKeyRevoked),
+        ("soft_delete_user", AuditEventType::UserDeleted),
+    ] {
+        let fx = seed_rule(&mut conn, app, iam).await;
+        let user = fx.subject.user.id;
+        let scopes = [vauban_web::models::api_key::ApiKeyScope::Write];
+        let (key, _) = create_real_api_key(&mut conn, user, &scopes, None).await;
+        let meta = json!({ "api_key_id": key.to_string() });
+        let (_, other) =
+            create_test_session_with_uuid(&mut conn, user, fx.asset_id, "mcp", "active").await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(other)))
+            .set(proxy_sessions::metadata.eq(&meta))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let mut state = app.app_state.clone();
+        let relay = Relay::before(&mut state, "COMMIT", Lost::AnswerThenAll).await;
+        // Its own transaction, not one before it.
+        relay.armed.store(false, Ordering::SeqCst);
+        let arming = Arc::clone(&relay);
+        let log = crate::common::fake_audit_deciding(&mut state, move |t, _| {
+            if *t == kind {
+                arming.armed.store(true, Ordering::SeqCst);
+            }
+            true
+        });
+        let back = async {
+            while !relay.is(&relay.down) {
+                a_moment().await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            relay.down.store(false, Ordering::SeqCst);
+        };
+        let ((_, done), ()) = tokio::join!(drift_through(&state, &mut conn, &fx, meta, None), back);
+        done.unwrap();
+        let said = lines_of(&log, kind);
+        assert_eq!(said.len(), 1, "{iam}: {said:?}");
+        assert_eq!(said[0]["applied"], true);
+        let kept = if kind == AuditEventType::ApiKeyRevoked {
+            let active = api_keys::table
+                .filter(api_keys::uuid.eq(key))
+                .select(api_keys::is_active);
+            active.first::<bool>(&mut conn).await.unwrap()
+        } else {
+            let active = users::table
+                .filter(users::id.eq(user))
+                .select(users::is_active);
+            active.first::<bool>(&mut conn).await.unwrap()
+        };
+        assert!(!kept, "{iam}");
+        let status: String = proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(other))
+            .select(proxy_sessions::status)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(status, "terminated", "{iam}: the other visit");
     }
     test_db::cleanup(&mut conn).await;
 }
@@ -761,5 +1172,33 @@ async fn attack_no_mcp_right_changes_without_an_audit_client() {
     let main = include_str!("../../src/main.rs");
     assert!(main.contains("audit::mcp_needs_the_audit(true);"));
 
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the step of a contestation is saved, and its answer lost for good.
+/// The person is not told that nothing changed. When the database refuses it,
+/// they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_contestation_step_of_unknown_outcome_is_not_denied() {
+    use vauban_web::handlers::web::STEP_UNKNOWN;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let author = create_admin_user(&mut conn, &app.auth_service, &unique_name("la_sa")).await;
+    let judge = create_admin_user(&mut conn, &app.auth_service, &unique_name("la_sj")).await;
+    let (row, _) = contested(app, &mut conn, author.user.id).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let needle = "UPDATE \"access_contestations\"";
+    let relay = Relay::before(&mut state, needle, Lost::AnswerThenAll).await;
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let path = format!("/sessions/mcp/contestations/{}/claim", row.uuid);
+    let r = post(app, &server, &judge, &path, &[]).await;
+    relay.assert_lost("claim");
+    let said = flash_of(&r);
+    assert!(said.contains(STEP_UNKNOWN), "{said}");
+    assert!(!said.contains("Nothing was changed"), "{said}");
+    assert_told(&log, Lost::AnswerThenAll, "claim");
     test_db::cleanup(&mut conn).await;
 }

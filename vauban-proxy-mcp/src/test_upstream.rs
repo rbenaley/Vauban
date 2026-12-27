@@ -86,6 +86,9 @@ pub struct Mode {
     pub filler_tools: usize,
     /// Bytes of description given to each filler tool.
     pub filler_bytes: usize,
+    /// Each filler tool also holds this many empty lists: few bytes, much
+    /// memory once read.
+    pub filler_lists: usize,
     /// Callers (`x-vauban-user-id`) whose `tools/list` gets HTTP 400.
     pub lists_fail_for: Vec<String>,
     /// Sleep before answering `tools/list`.
@@ -116,6 +119,7 @@ impl Default for Mode {
             endless_pages: false,
             filler_tools: 0,
             filler_bytes: 0,
+            filler_lists: 0,
             lists_fail_for: Vec::new(),
             list_delay: None,
             close_each: false,
@@ -387,8 +391,12 @@ pub(crate) fn tools_list(mode: &Mode) -> Value {
         .collect();
     let mut tools = tools;
     tools.extend((0..mode.filler_tools).map(|i| {
+        let mut schema = tool_input_schema();
+        if mode.filler_lists > 0 {
+            schema["examples"] = json!(vec![json!([]); mode.filler_lists]);
+        }
         json!({"name": format!("filler-{i}"), "description": "f".repeat(mode.filler_bytes),
-               "inputSchema": tool_input_schema()})
+               "inputSchema": schema})
     }));
     json!({ "tools": tools })
 }

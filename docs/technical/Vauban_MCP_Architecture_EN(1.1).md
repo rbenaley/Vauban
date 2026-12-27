@@ -133,7 +133,9 @@ enforcement point. It:
 | `vauban-supervisor` | Creates the pipes, brokers every upstream TCP connection, provisions TLS keys | Root |
 
 Configuration lives in `[services.proxy_mcp]` and `[mcp]`.
-`[mcp].enabled` defaults to **false**: the leaf is opt-in. The linked
+`[mcp].enabled` defaults to **false**: the leaf is opt-in. Off, no proxy
+runs, web holds no link to it, and `/mcp` and `/mcp/tunnel` answer 503
+before anything of the request is counted, read or queued. The linked
 restart group is `{web, proxy_ssh, proxy_rdp, proxy_mcp}`, and
 `proxy_db` with them since crates 0.9.65 when SQL access is enabled.
 
@@ -464,7 +466,8 @@ hop 1), the row ends with `open_timeout` and the proxy is told to close
 the visit. A visit the proxy opened but whose row Vauban cannot read back
 gives no ticket: it is closed at once with `open_not_confirmed`, the same
 reason on its page and in its recording. A caller that hangs up ends its
-visit with `open_abandoned`. The row of such a visit stays; only an open
+visit with `open_abandoned`, also when it hangs up, or the database answers no
+more, while the row of the visit is being written. The row of such a visit stays; only an open
 the proxy refused leaves no row. A visit keeps in its row the server it
 was opened for (`metadata.mcp_upstream`): the recheck ends it
 (`asset_reconfigured`) when the asset names another one. An approval rule
@@ -649,6 +652,28 @@ once, and so is a terminate of the visit itself, which also keeps its
 place in the visit's line (§3.4). A terminate that arrives during the open wins (the open answers
 "Session terminated" and nothing stays open). Every waiting message is
 handled before the visit's task ends.
+
+Web writes one message at a time on this pipe, whole, whoever sends it: an
+open may be larger than the pipe, and a terminate written in its middle
+would be lost with everything after it. A frame the proxy cannot read, or a
+pipe closed in either direction, ends the proxy (exit 100, as on the data
+pipe): the supervisor starts web and the proxy again, and every open visit
+ends. It never goes on serving visits that nobody can cut. The proxy writes
+to web on a thread of its own: a web that is slow to read never stops the
+reading of its cuts, and the two never wait for each other. Its control
+loop dying without a word counts as a lost pipe.
+
+The supervisor keeps both ends of every pipe open, so a proxy that is
+stopped does not close its pipes, they fill. Web therefore writes each of
+the two pipes on a thread of its own (`mcp_pipe_writer.rs`): no request, no
+page and no other protocol waits for the proxy. What waits for it is
+bounded in bytes, 32 MiB of relays and tunnels, 48 MiB of control. Past
+that, or once one write has waited 5 s, a relay is answered 503
+`relay_busy`, a tunnel closes, an open or an update is refused; a cut, a
+pause and the end of a tunnel still enter, up to twice the bound. A relay
+whose client left before its turn is dropped with its body, and is not
+carried out. A proxy stopped alone by the watchdog leaves web, and every
+other protocol, serving.
 
 Because the leaf no longer binds anything, its sandbox holds only
 pipes, the FD-passing socket from the supervisor, and the brokered
@@ -955,7 +980,9 @@ written with the decision. A cut made by the policy recheck that an
 administrator's change triggers (an access rule, a group member or an
 asset group changed, a tool disapproved) keeps that administrator as its
 author: `notify_policy_changed(state, decided_by)` carries the author
-into the pass. A group member removal also stamps, before it is
+into the pass. An account that is deactivated or deleted has its closer noted
+on its open visits first: a closing the database refuses takes the note back,
+one whose answer was lost keeps it. A group member removal also stamps, before it is
 written, the live visits of the member that lose their asset with it
 (`access_decision::stamp_live_mcp_source_groups`): each gets only the
 removed groups whose own active MCP rules grant its asset (what an
@@ -1008,9 +1035,11 @@ the MCP visits, and they alone, are looked at again at once. The cut of one
 MCP visit always ends, so a row never ends without the proxy knowing.
 Opening a visit is the exception:
 an open nobody waits for ends. A write the database refuses once the action
-has begun (the end of a visit, a cut, the sanction of a drift, an audited
-catalogue) is tried again for about four minutes at most
-(`mcp_persist.rs`). A cut tried again names the visits of the first try
+has begun (the end of a visit, a cut, an audited catalogue) is tried again
+for about four minutes at most (`mcp_persist.rs`). The sanction of a drift
+has no such end: read, claimed, cut and noted on the visit for as long as
+it takes, and no group is removed before the visit keeps its name, so a
+directory login cannot give it back. A cut tried again names the visits of the first try
 only: one opened since was judged under the new rules. No action holds a
 database connection while it asks the audit, access or the proxy, nor two
 at once.
@@ -1060,12 +1089,20 @@ member, the contestation and the decision); a group whose line the audit
 refuses is not given back, and a group whose add fails after its line is
 corrected (`contestation_restore_not_applied`). A lost answer is no
 failure: the membership is read again, and one that cannot be read is said
-so (`contestation_restore_unknown`, `applied` null). For each of these, the reviewer reads "Decision overturned, but the subject was not added back to: …",
+so (`contestation_restore_unknown`, `applied` null). A step of a contestation
+(contest, claim, uphold, overturn) whose answer was lost and cannot be read
+again is never said refused: the reviewer reads that its outcome is not known
+and is asked to look at the contestation again. For each of these, the reviewer reads "Decision overturned, but the subject was not added back to: …",
 and the contestation page shows "Not applied — add the subject to the
 group manually". Re-adding never revives the cut ticket.
 Contestation signals go to the supervisors' channel
 (`admin:mcp-supervision`) and, as a personal signal, to the opener and
 the subject; nobody else hears them.
+When the person who decides or the one who gets the groups back cannot be
+read, no line could name them: nothing is given back, and the page says so.
+Once every group is back, the overturn is made: a database that refuses its
+last write (`restore_applied_at`) does not make it look refused, and the
+write is tried again on its own.
 Revoking a user or a JIT grant sweeps live
 **and** suspended visits, so a suspended visit cannot be resumed after
 the revocation. A late proxy state notify never brings an ended visit
@@ -1508,7 +1545,10 @@ call equals the digest of the exact arguments. `approval` is `mission`
 same body replays its memorised result, a different body is a
 violation. A plan may name the same call several times: it runs as many
 times as it was approved, a step still to run goes before a replay, and a
-replay gives the latest answer. A call without `arguments` (or with
+replay gives the latest answer. Once the mission is done, each of its steps
+still gives its answer again, with the approval's ticket or without, for as
+long as that approval lasts; the ticket covers no other call. After that, a
+call of one of its tools is judged by the mode of the tool again (§5.1). A call without `arguments` (or with
 `null`) is the step whose arguments are `{}`. The digest over `null` that
 earlier builds stored for it still names the same call, so a mission sealed
 before an upgrade goes on.
@@ -1573,7 +1613,9 @@ An interrupted mission runs nothing more under its approval: the agent
 gets `-32010` with `data.reason` `step_outcome_unknown` and
 `data.mission` `interrupted`, then `-32033` `mission_interrupted` on a
 retry, which is not a drift and triggers no IAM action. A new Story and
-Contract, so a new human approval, replaces it. The call that stopped the
+Contract, so a new human approval, replaces it. The first call that shows the approval of an interrupted mission
+once more reads `mission_interrupted` and drops it; the next one is asked for
+a new plan. The call that stopped the
 mission stays barred when the mission is gone, whatever its tool's mode
 (Allow included): sent alone it gets `mission_interrupted`, and sending a
 plan is not enough, a human must approve that plan. So is a step still at
@@ -1634,8 +1676,10 @@ in any case, whether the directory or an administrator had made it
 administrator creates it. Limit: a name the directory accepts for the same
 person but that never signed in is another account to Vauban, and is not
 held. A removal whose answer was lost is read again before the log denies
-it; when it cannot be read, the line says `outcome_unknown` and the group
-is held.
+it. No sanction is given up while the database is away: it is tried until the
+database says whether it is done, and what follows it (the end of the other
+visits of the key or of the account) is done then. One that the database or
+vauban-access refuses is tried four times, then corrected.
 
 A mission TTL expiry does not
 notify and does not touch IAM; an HITL Deny and a `-32001` are not
@@ -2051,6 +2095,9 @@ themselves at the first event written again.
   error) is not missing: the supervisor says `recording_file_not_found`
   only of a file that does not exist, and after any other refusal nothing
   is sealed nor given up, the next pass looks again.
+  A `meta.json` of more than 64 KiB, or that is not text, is no seal of
+  Vauban's (a real one is under 1 KiB): it is not read whole, the recording
+  is marked "integrity unavailable" and is not looked at again.
 - *Limits.* This seal proves the files did not change since web read them,
   not since the proxy died. A visit already marked "integrity unavailable"
   before this version stays so. If a `meta.json` could not be written, or
@@ -2200,6 +2247,25 @@ character no name holds; one that goes on for more than 64 bytes past it
 (`MAX_ODD_NAME`) is masked whole, so a text of names that never end is not
 read again from each of them.
 
+Limits of a reading inside free text, frozen by
+`limit_the_bounds_of_a_text_reading_are_exact`: a quoted key or an element
+name of more than 128 characters is not read as a key; an auth scheme is one
+word of 32 characters at most (a longer one is masked, not what follows it);
+without its `-----END` line, a private key ends at the first line of fewer
+than 24 characters; more than four keys that read one value through the same
+comment are masked with it. The keys of a JSON argument have no such limit.
+
+In a list of arguments, the item after a lone option of a sensitive name is
+masked (`["login", "--password", "…"]`), and so is `user:password` after
+`-u` or `--user`; the same holds for such a list quoted in a text
+(`['mysql', '--password', '…']`). An option that says no
+(`--no-ask-password`) takes no value and hides nothing: the word after it is
+the command. `client-key-data`, `.dockerconfigjson`, `.dockercfg` and
+`password_hash` are sensitive names. A PEM text in base64
+(`LS0tLS1CRUdJTi…`) is masked wherever it stands, up to the first character
+base64 does not have, a certificate included: a key may follow it in the
+same text.
+
 The agent writes the text the masks are found in, so a mask in free text
 ends where the secret ends: at a separator (`;`, `|`, `&`), a line break,
 a `$(` or a backquote, after one word or the parameters of an auth
@@ -2211,7 +2277,9 @@ there is masked. The value of a sensitive key is masked whole whatever it
 holds, so every reader is told how much is hidden: the approver reads
 `MASKED: N characters are hidden as secrets (***).` above a call and in
 each step of a plan, with a warning when they hold spaces, line breaks or
-command characters; the intent line carries `args_masked_chars` and
+command characters, and another when a mask follows an option: the agent
+picks the option, and one that takes no value would hide a word of the
+command; the intent line carries `args_masked_chars` and
 `args_masked_commands` (both absent when nothing is masked).
 
 A refused `tools/call` (`deny`, `hitl_deny`, `suspended`, `throttle`)
@@ -2610,12 +2678,21 @@ The same holds for every audited MCP write of vauban-web
 (`services/mcp_lost_answer.rs`): the catalogue of a server, its address, its
 groups and its creation, the steps of a contestation, the decision of a cut,
 the quarantine of a changed tool, the signing key. PostgreSQL may have made a
-write although the connection broke before its answer: the row is read again,
-three more times over about four seconds. Made, the action goes on as if the answer had come.
-Not made, the line is corrected. Unreadable, or changed by somebody else
-meanwhile, the log says `outcome_unknown` and the administrator is told to
-look at the server again; a tool that may have been taken away ends the
-visits that had it all the same.
+write although the connection broke before its answer, or be still working on
+it: the row is read again until the write is seen, four times over about four
+seconds. Made, the action goes on as if the answer had come, even when
+somebody else changed another part of the row since. An access rule is read
+the same way, several times, whether it is created, changed or deleted, and
+the administrator of a change nobody can tell reads that it may have been
+made. The name of an MCP rule is refused past 100 characters, before the audit
+line. Still as it was before,
+the line is corrected. Unreadable, or changed by somebody else in a way that
+hides the write, the line keeps its name and says `"applied": null` with
+`outcome_unknown`, and the administrator is told to look at the server again;
+a tool that may have been taken away ends the visits that had it all the same.
+Limits: a write PostgreSQL still holds back after these four seconds is said
+not made, and so is a server put in a group that somebody else took out
+again within them (or the reverse; the log then holds the other's line too).
 
 A user group or asset group deleted takes its rules with it: each of its MCP
 rules is announced the same way first, and the group stays when one is not
@@ -2909,7 +2986,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Ticket never cached: both ticket responses of Connect (full page and HTMX) and the hop 1 answer set `TICKET_CACHE_CONTROL` themselves (`the_ticket_page_is_sent_no_store`) | `vauban-web/src/handlers/web/mcp.rs` |
 | Upstream TLS mandatory | `check_mcp_upstream_tls_mandatory.sh` |
 | HITL decisions web-only | `check_mcp_hitl_web_only.sh` |
-| No secret in logs | `check_mcp_no_secret_logging.sh` |
+| No secret in logs: every MCP file of the proxy, the shim, web, access, the supervisor and `shared`, the names printed inside a text (`{session_token}`) included; the check first tries itself on calls it must refuse and must keep | `check_mcp_no_secret_logging.sh` |
 | JSON-RPC codes single source | `check_mcp_error_codes_single_source.sh` |
 | The agent's `tools/list` is answered before any upstream code; outside Discover one place posts `tools/list` upstream (the comparison) and only a signal's task starts a comparison; the comparison lives in `server_compare.rs`, main never compares directly; every visit's first `initialize` starts or shares a comparison and starts the server's periodic task (one place marks a visit compared); a comparison takes the proxy-wide gate first and fingerprints the list once, before the visit loop; only the catalogue write (and the read of an older catalogue) compiles a schema, never the asset page or its handlers | `vauban-proxy-mcp/src/mcp_watch_tests.rs` (`tools_list_reaches_the_server_only_through_a_capped_comparison`) |
 | PDP in access, recording before relay, justification 10..1000, suspension = group remove, revocation = soft-delete, priority = sort only | `include_str!` pins in `shared/tests/mcp_source_invariants.rs` |
@@ -2923,8 +3000,8 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | The relay settles a sealed step only through the drop guard; every result line of a call clears the line the guard owes | `vauban-proxy-mcp/src/sealed_step.rs` (source pin, `every_step_in_flight_has_an_owner`) |
 | The one relay sends only the rebuilt request body | `vauban-proxy-mcp/src/request_body.rs` (source pin) |
 | A drift is held before it is reported and never dropped on an audit refusal; the unverifiable alert is resent the same way | `vauban-proxy-mcp/src/drift_report.rs` (`a_drift_is_held_first_and_never_dropped_on_an_audit_refusal`) |
-| Coverage ratchet | `just cov-mcp` (`vauban-proxy-mcp/scripts/mcp_cov.sh`): every MCP module, including the cutting-event seams (`session_termination.rs`, `policy_recheck.rs`, `access_decision.rs`) and the hop-2 relay, stays at or above `vauban-proxy-mcp/scripts/mcp_cov_baseline.txt` (raised in the commit that adds the tests, never lowered; a file may miss its floor by one line); fix modules stay at 100 % and every changed line is covered (`just cov-mcp-fixes`, `vauban-proxy-mcp/scripts/mcp_fix_cov.sh`, which measures `shared`, `vauban-vault`, `vauban-access`, `vauban-proxy-mcp`, `vauban-supervisor` and `vauban-web`, and also runs the API key revocation and group member tests that call the cutting seams; exceptions with their reason in `mcp_fix_cov_exceptions.txt`); a stale exception fails the gate: a numbered line that is covered or not instrumented, or a substring matching no uncovered line, except a numbered line only a race reaches, written `path:line  # [race:<text>] reason`, which a run may cover but which must still hold `<text>`; a bare `[race]` is refused |
-| Drift and identity pins: every drift report call site holds or withholds the tool first (`drift_report.rs`: `a_drift_is_held_first_and_never_dropped_on_an_audit_refusal`); every visit request carries `X-Vauban-Identity` when the asset forwards it (`mcp_fix_e2e_tests.rs`: `every_visit_request_carries_the_signed_identity`); the stale-exception rule of `mcp_fix_cov.sh` is self-tested (`vauban-proxy-mcp/scripts/check_mcp_fix_cov_selftest.sh`) | as named |
+| Coverage ratchet | `just cov-mcp` (`vauban-proxy-mcp/scripts/mcp_cov.sh`): every MCP module (`check_mcp_cov_lists_every_module.sh` fails when one is not listed or has no floor), including the cutting-event seams (`session_termination.rs`, `policy_recheck.rs`, `access_decision.rs`) and the hop-2 relay, stays at or above `vauban-proxy-mcp/scripts/mcp_cov_baseline.txt` (raised in the commit that adds the tests, never lowered; a file may miss its floor by one line); fix modules stay at 100 % and every changed line is covered (`just cov-mcp-fixes`, `vauban-proxy-mcp/scripts/mcp_fix_cov.sh`, which measures `shared`, `vauban-vault`, `vauban-access`, `vauban-proxy-mcp`, `vauban-supervisor`, `vauban-mcp`, `vauban-audit`, `vauban-web-evidence` and `vauban-web`, and also runs the API key revocation and group member tests that call the cutting seams; exceptions with their reason in `mcp_fix_cov_exceptions.txt`); a stale exception fails the gate: a numbered line that is covered or not instrumented, or a substring matching no uncovered line, except a numbered line only a race reaches, written `path:line  # [race:<text>] reason`, which a run may cover but which must still hold `<text>`; a bare `[race]` is refused |
+| Drift and identity pins: every drift report call site holds or withholds the tool first (`drift_report.rs`: `a_drift_is_held_first_and_never_dropped_on_an_audit_refusal`); every visit request carries `X-Vauban-Identity` when the asset forwards it (`mcp_fix_e2e_tests.rs`: `every_visit_request_carries_the_signed_identity`); the stale-exception rule of `mcp_fix_cov.sh`, and the refusal by both gates of a file the coverage report does not name, are self-tested (`vauban-proxy-mcp/scripts/check_mcp_fix_cov_selftest.sh`) | as named |
 | Steps have one owner: no `.await` between the HITL check and its guard (`every_step_in_flight_has_an_owner`) | `vauban-proxy-mcp/src/sealed_step.rs` |
 | MCP secrets stay out of the shared domain: the proxy never names the `credentials` domain nor the unbound decrypt (`the_proxy_never_asks_the_shared_credentials_domain`); `vauban-vault/scripts/check_vault_authz.sh` check 1b fails if `authz.rs` grants proxy_mcp the `credentials` domain or the plain `VaultDecrypt`, arm by arm: wrapped over several lines, after a string holding `//`, or through a wildcard peer (`check_1b_refuses_a_credentials_grant_to_proxy_mcp_however_it_is_wrapped`, `check_1b_reads_a_string_literal_holding_a_double_slash_as_code`, `check_1b_refuses_a_wildcard_peer_grant_of_the_unbound_verb`) | `vauban-proxy-mcp/src/vault.rs`, `vauban-vault/scripts/check_vault_authz.sh` |
 | An overturn restores only the groups the cut kept, never a guessed group, and only the removal's own cut keeps its group (`gwt_r1_contestation_sod_and_overturn_restores_group`) | `vauban-web/tests/web/mcp_gwt_pins_test.rs` |
@@ -3094,8 +3171,8 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Admin MCP actions audited first: Approve, Approve all, Disapprove and Discover refused by the audit write nothing and tell the administrator; confirmed they write and the line names the tool; Approve all lists the names with their count, bounded over 103 tools; creating an asset with forwarding on and turning it off are refused the same way, a save that leaves forwarding off is not held back; (attack) a stale approval and a Disapprove with nothing to take away record nothing (`an_approval_the_audit_refuses_approves_nothing`, `approve_all_is_audited_first_with_the_names_it_approves`, `approve_all_of_many_tools_lists_a_bounded_set_and_the_exact_count`, `attack_a_stale_approval_is_refused_before_the_audit`, `a_disapproval_the_audit_refuses_takes_nothing_away`, `creating_a_forwarding_asset_is_audited_first`, `turning_forwarding_off_is_audited_first`, `discover_is_audited_before_the_catalogue_is_written`, `a_discovery_is_audited_then_written`) | `vauban-web/tests/web/mcp_admin_audit_e2e_test.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | MCP decisions audited first: no contestation step (open, claim, decide, take-over, release) lands without a confirmed line (`attack_no_contestation_step_lands_without_a_confirmed_audit`, `an_expired_claim_is_kept_when_the_audit_refuses_its_release`); a group restore the audit refuses is not given back (`attack_a_group_restore_the_audit_refuses_is_not_given_back`); a drift the audit refuses is neither written nor acknowledged, and a quarantine that does not land is corrected (`attack_a_drift_the_audit_refuses_is_neither_written_nor_acknowledged`); a drift sanction the audit refuses is not applied, one that does not land or that the database refuses is corrected (`every_drift_sanction_is_audited_first_and_refused_ones_are_not_applied`, `a_drift_sanction_that_does_not_land_is_corrected`, `a_drift_sanction_the_database_refuses_is_corrected`); a cut whose decision the audit refuses is cut undecided, then decided by the next pass (`attack_an_mcp_cut_the_audit_refuses_is_cut_undecided_then_decided`, `a_deferred_cut_decision_that_does_not_land_is_corrected`); a key seal the audit refuses is not stored, a failed seal write is corrected (`attack_a_legacy_key_seal_the_audit_refuses_is_not_stored`, `a_legacy_key_seal_whose_write_fails_is_corrected`); an HITL decision the audit refuses is not sent, one not delivered is corrected (`attack_a_hitl_decision_the_audit_refuses_is_not_sent`, `a_hitl_decision_audited_but_not_sent_is_corrected`); (proxy) a resume waits for its record, a decision the audit refuses is not applied, a pending whose line is refused is withdrawn (`a_resume_waits_for_its_record_before_the_visit_runs`, `attack_a_hitl_decision_the_audit_refuses_is_not_applied`, `attack_a_pending_the_audit_refuses_is_withdrawn`) | `vauban-web/tests/web/mcp_contestation_claims_e2e_test.rs`, `mcp_overturn_restore_e2e_test.rs`, `mcp_security_fixes_e2e_test.rs`, `mcp_drift_iam_e2e_test.rs`, `mcp_failure_paths_e2e_test.rs`, `mcp_gaps_e2e_test.rs`, `mcp_hitl_decide_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_visit_tests.rs` |
 | A client without a valid ticket cannot exhaust the tunnel: 401s do not keep a tunnel and the third closes it (`attack_refused_requests_do_not_keep_a_tunnel`, `the_third_refusal_closes_the_tunnel`), three answers given before the ticket close it too (`attack_requests_refused_before_the_ticket_do_not_keep_a_tunnel`), a trickled request and a stalled body do not hold it (`attack_a_trickled_request_does_not_hold_the_tunnel`, `attack_a_stalled_body_does_not_hold_the_tunnel`), an oversized body is 413 (`an_oversized_body_is_refused`), requests keep it and its life is bounded (`completed_requests_keep_a_tunnel_and_its_life_is_bounded`); through the real `/mcp` handler only a verified ticket renews a tunnel (`attack_only_a_verified_ticket_renews_a_tunnel`); on web a browser upgrade (`Origin`) is refused with 403 and reaches no leaf (`attack_mcp_tunnel_upgrade_from_a_browser_is_refused`), leaf bytes reach the client over a real socket (`e2e_mcp_tunnel_bytes_from_the_leaf_reach_the_client`), idle tunnels free their slots once their socket task ends (`attack_idle_tunnels_do_not_exhaust_slots`) | `vauban-proxy-mcp/src/tunnel.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `vauban-web/tests/web/mcp_relay_e2e_test.rs` |
-| MCP stays off when vauban-web has no audit client; the other protocols are not concerned (`attack_mcp_without_an_audit_client_stays_off`) | `vauban-web/src/main.rs` |
-| A changed recording is not evidence: files and `meta.json` rewritten together before or after web's first look (`attack_a_recording_rewritten_with_its_meta_is_not_evidence`), the replay alone (`attack_a_rewritten_replay_is_seen_from_the_page`), the files rewritten during the visit (`attack_a_recording_rewritten_during_the_visit_is_not_what_is_sealed`); the proxy's word wins over the folder (`attack_the_word_of_the_proxy_wins_over_the_folder`); an audit log that refuses (`attack_an_alteration_the_audit_refuses_is_still_not_shown`); a replay without a digest is not served (`attack_a_replay_without_a_digest_is_not_said_verified`); the file rewritten while it is sent (`attack_a_recording_rewritten_while_it_is_sent_is_cut_and_marked`); no database, no supervisor or an unreadable file (`attack_a_recording_that_cannot_be_checked_is_not_shown`); the proxy's word over its link (`e2e_the_word_of_the_proxy_is_kept_from_its_link`); no seal or no file is never *Verified* (`attack_an_unsealed_or_missing_recording_is_never_said_verified`); the normal reading (`gwt_a_sealed_recording_when_an_admin_reads_it_then_it_is_verified_and_whole`, `e2e_web_is_told_the_digests_of_a_sealed_recording`); sixteen readers at once, one audit line (`battle_no_reader_of_a_changed_recording_gets_it`) | `vauban-web/tests/web/mcp_recording_evidence_e2e_test.rs`, `vauban-proxy-mcp/src/{mcp_recording,audit}.rs` |
+| MCP stays off when vauban-web has no audit client; the other protocols are not concerned (`attack_mcp_without_an_audit_client_stays_off`); off, web has no link to a proxy that does not run (`attack_mcp_that_is_off_has_no_link`) | `vauban-web/src/main.rs` |
+| A changed recording is not evidence: files and `meta.json` rewritten together before or after web's first look (`attack_a_recording_rewritten_with_its_meta_is_not_evidence`), the replay alone (`attack_a_rewritten_replay_is_seen_from_the_page`), the files rewritten during the visit (`attack_a_recording_rewritten_during_the_visit_is_not_what_is_sealed`); the proxy's word wins over the folder (`attack_the_word_of_the_proxy_wins_over_the_folder`); an audit log that refuses (`attack_an_alteration_the_audit_refuses_is_still_not_shown`); a replay without a digest is not served (`attack_a_replay_without_a_digest_is_not_said_verified`); the file rewritten while it is sent (`attack_a_recording_rewritten_while_it_is_sent_is_cut_and_marked`); no database, no supervisor or an unreadable file (`attack_a_recording_that_cannot_be_checked_is_not_shown`); the proxy's word over its link (`e2e_the_word_of_the_proxy_is_kept_from_its_link`); no seal or no file is never *Verified* (`attack_an_unsealed_or_missing_recording_is_never_said_verified`); the normal reading (`gwt_a_sealed_recording_when_an_admin_reads_it_then_it_is_verified_and_whole`, `e2e_web_is_told_the_digests_of_a_sealed_recording`); sixteen readers at once, one audit line (`battle_no_reader_of_a_changed_recording_gets_it`) | `vauban-web/tests/web/mcp_recording_evidence_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_recording.rs`, `vauban-proxy-mcp/src/audit.rs` |
 | Secrets never reach a recording in clear: every added secret form sent by the agent and echoed by the server is `***` in the JSONL, the cast and `meta.json`, while the agent reads its answer as sent (`attack_no_added_secret_form_reaches_the_recording`, `e2e_recording_masks_every_added_secret_shape`); a JSON text giving a key twice records no value of it (`attack_a_json_text_giving_a_key_twice_never_records_its_secret`); a hostile `eyJ-` text does not stall the call (`attack_a_hostile_text_does_not_stall_the_recording`); a refused call keeps only `{bytes, blake3}` of its arguments (`attack_refused_arguments_are_recorded_as_a_digest`); a refusal whose line fills the recording (its tool name is kept) ends the visit with `recording_limit` (`attack_a_refusal_that_fills_the_recording_ends_the_visit`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs`, `mcp_fix_e2e_tests.rs` |
 | A visit's recording is bounded: an agent that floods its recording is ended with `recording_limit` (this request and every later one), the server ran only recorded calls, web is told once, the seal says partial and counts the refused event (`attack_a_visit_that_fills_its_recording_is_terminated`); a large answer past the cap is still recorded, then the visit ends (`attack_a_large_answer_past_the_cap_is_still_recorded`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | A visit whose disk is slow holds no other visit, once open or while its recording opens (`a_visit_held_by_its_disk_holds_no_other`, `attack_a_recording_being_opened_holds_no_other`) | `vauban-proxy-mcp/src/mcp_recording.rs` |
@@ -3106,6 +3183,10 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | No answer of a sealed step rests in the database, and none interrupts the mission (`attack_no_answer_of_a_step_rests_in_the_database_or_interrupts_it`) | `vauban-access/src/mcp_pdp.rs` |
 | An outage while a change is made: a server whose move the audit refuses, or whose database is lost, keeps its address, its lines are corrected and the API answers 503 (`attack_a_database_lost_while_a_server_moves_leaves_its_address`); a group joined while access answers badly is told as it is (`e2e_a_group_joined_while_access_answers_badly_is_told_as_it_is`); a database lost during the directory sync opens no session (`attack_a_database_lost_during_the_directory_sync_opens_no_session`) | `vauban-web/tests/web/mcp_rule_audit_e2e_test.rs`, `vauban-web/tests/web/mcp_drift_hold_e2e_test.rs` |
 | A write PostgreSQL made whose answer never came is never said "not applied", and what follows it is done: the claim of a drift (`attack_a_drift_whose_claim_lost_its_answer_is_sanctioned_all_the_same`), a catalogue (`attack_a_catalogue_change_whose_answer_is_lost_is_never_called_stale`, `battle_a_lost_approval_overtaken_by_another_change_is_in_doubt`), a server (`attack_a_server_change_whose_answer_is_lost_stays_in_the_log`), a contestation (`attack_a_contestation_step_whose_answer_is_lost_is_kept`), a cut, a quarantine and a key (`attack_a_write_of_vauban_itself_whose_answer_is_lost_stays_in_the_log`) | `vauban-web/tests/web/mcp_lost_answer_e2e_test.rs`, `vauban-web/src/services/mcp_lost_answer.rs` |
+| A write still under way at the first look is waited for (`attack_a_write_that_lands_after_the_first_look_is_not_denied`, `attack_a_write_that_lands_after_the_first_look_is_seen`), and one somebody else wrote over is known as made, or told as unknown (`battle_a_write_overtaken_before_it_is_read_again_is_not_denied`) | `vauban-web/tests/web/mcp_lost_answer_e2e_test.rs`, `vauban-web/src/services/mcp_lost_answer.rs` |
+| No sanction is denied or given up while the database is away: a key, an account (`attack_a_sanction_is_not_denied_while_the_database_is_away`), a group (`a_drift_removal_whose_answer_is_lost_is_not_denied`) | `vauban-web/tests/web/mcp_lost_answer_e2e_test.rs`, `vauban-web/tests/web/mcp_drift_hold_e2e_test.rs` |
+| A visit suspended while it opens is closed and leaves no row to resume (`attack_a_visit_suspended_while_it_opens_leaves_no_ghost`) | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
+| A done mission gives the answer of each of its steps again while its approval lasts, an interrupted one asks for a new plan (`e2e_a_done_mission_gives_its_answer_again`, `e2e_every_step_of_a_done_mission_gives_its_answer_again`), and its ticket covers no other call (`attack_the_ticket_of_a_done_mission_covers_no_other_call`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | No MCP right changes without an audit client (`attack_no_mcp_right_changes_without_an_audit_client`) | `vauban-web/tests/web/mcp_lost_answer_e2e_test.rs` |
 | A sanction whose answer was lost is found applied, and one somebody else applied is not the drift's (`attack_a_sanction_whose_answer_was_lost_is_not_said_refused`) | `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
 | Constraints too large for one message are never mixed: web writes each set whole (`battle_large_constraints_of_one_visit_never_mix`), a busy visit keeps the parts of each update (`battle_large_updates_waiting_for_a_busy_visit_keep_their_parts`), and a marker without its parts is no constraint list (`blank_constraints_are_empty_and_garbage_is_refused`) | `vauban-web/tests/web/mcp_answers_lost_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `vauban-proxy-mcp/src/tool_constraints.rs` |
@@ -3152,7 +3233,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Refused opens store nothing: every refused open through the real IPC handler (access says no, no guard, no tool, no user or asset, forged token, URL as host, unreadable end, secret that cannot be decrypted and is never echoed, unknown overflow policy, unreadable constraints, no brokered connection) stores no visit; a spent pending id, other arguments under an approval, the fifth open request, Require plan without a whole plan; an update that would add a tool or extend the end; access without the mission (PDP unavailable); a done step answered from the cache | `vauban-proxy-mcp/src/main.rs` (`every_refused_open_stores_nothing_and_says_why`), `mcp_fix_e2e_tests.rs`, `mcp_attack_e2e_tests.rs` (`attack_an_update_never_widens_a_live_visit`), `mcp_pyramid_tests.rs` |
 | Hop 1 and Connect refuse cleanly: hop 1 refuses without `assets:connect_mcp`, with MCP off, without a vbn_ API key, with a justification outside 10..1000, on an unknown, deleted or non-MCP asset, without a rule, and leaves no row when the proxy is unreachable or refuses (its text never reaches the agent); Connect refuses without CSRF, permission, asset or justification and leaves no row; the `McpSessionOpen` web sends carries the granted tools and only their cards; the MCP recheck and the policy recheck change or end only the visit whose rule changed; the HITL page masks secrets in the plan; a failed Discover shows the fixed message, never the server's text | `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | Requests, signatures and contestations end to end: duplicated `params` (`attack_a_duplicated_params_key_never_reaches_the_server`); every forwarding request signed (`e2e_every_request_of_a_forwarding_visit_is_signed`); a replayed or long-lived identity token refused (`identity_jwt.rs`: `attack_a_replayed_or_long_lived_token_is_refused`); access never confirming a settle interrupts the mission (`attack_a_settle_access_never_confirms_interrupts_the_mission`); the cut's author never reviews it (`attack_the_administrator_who_cut_the_visit_never_reviews_it`); a user without supervision rights hears no contestation signal (`a_user_without_supervision_rights_receives_no_contestation_signal`); an unverifiable server noted only once audited (`unverifiable_server_is_noted_only_once_the_audit_confirms`); identity key sealed with a vault, absent without (`a_forwarding_asset_saved_with_a_vault_stores_a_sealed_key`, `mcp_asset_create_stores_identity_forwarding`) | as named |
-| Initialize and comparisons: an `initialize` the server refuses pins nothing and opens no call (`attack_a_refused_initialize_pins_nothing_and_opens_no_call`, `the_pin_is_compared_on_every_initialize`, `attack_two_clients_racing_initialize_end_the_visit`); a card changed for a tool the reader cannot see is caught for others (`attack_a_card_changed_for_a_tool_the_reader_cannot_see_is_caught_for_others`); a granted tool without an approved fingerprint is refused (`attack_a_granted_tool_without_an_approved_fingerprint_is_refused`); initialize floods hit the envelope, a paused visit cannot initialize or list, a refusal the recording refuses fails closed (`attack_initialize_floods_hit_the_envelope`, `attack_a_suspended_visit_cannot_initialize_or_list`, `a_refusal_the_recording_refuses_fails_closed`); unlisted `_meta` never reaches the server (`attack_unlisted_meta_never_reaches_the_server`); a drift landing during the access round trip stops the call (`attack_a_drift_landing_during_the_access_round_trip_stops_the_call`); an expired visit never makes its server unverifiable, the periodic task stops with the last expired visit, busy connections are no server failure (`an_expired_visit_never_makes_its_server_unverifiable`, `the_periodic_comparison_stops_when_the_last_visit_expires`, `a_comparison_that_finds_every_connection_busy_is_no_server_failure`); conforming refusals never make a server noisy (`conforming_call_refusals_never_make_a_server_noisy`); an expired approval is recorded at the next call (`an_expired_approval_is_recorded_at_the_next_call`); the web loop survives a closed channel (`the_web_loop_survives_a_closed_channel_and_stops_at_shutdown`). Web: a member removal stamps its author only on visits it cuts (`a_member_removal_stamps_its_author_only_on_visits_it_cuts`); an MCP asset whose hostname is a URL is refused before the proxy (`hop1_on_an_asset_whose_hostname_is_a_url_is_refused`). Validator: `regex_cpu_is_bounded` | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `mcp_watch_tests.rs`, `main.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `mcp_cut_authors_e2e_test.rs`, `shared/src/json_schema.rs` |
+| Initialize and comparisons: an `initialize` the server refuses pins nothing and opens no call (`attack_a_refused_initialize_pins_nothing_and_opens_no_call`, `the_pin_is_compared_on_every_initialize`, `attack_two_clients_racing_initialize_end_the_visit`); a card changed for a tool the reader cannot see is caught for others (`attack_a_card_changed_for_a_tool_the_reader_cannot_see_is_caught_for_others`); a granted tool without an approved fingerprint is refused (`attack_a_granted_tool_without_an_approved_fingerprint_is_refused`); initialize floods hit the envelope, a paused visit cannot initialize or list, a refusal the recording refuses fails closed (`attack_initialize_floods_hit_the_envelope`, `attack_a_suspended_visit_cannot_initialize_or_list`, `a_refusal_the_recording_refuses_fails_closed`); unlisted `_meta` never reaches the server (`attack_unlisted_meta_never_reaches_the_server`); a drift landing during the access round trip stops the call (`attack_a_drift_landing_during_the_access_round_trip_stops_the_call`); an expired visit never makes its server unverifiable, the periodic task stops with the last expired visit, busy connections are no server failure (`an_expired_visit_never_makes_its_server_unverifiable`, `the_periodic_comparison_stops_when_the_last_visit_expires`, `a_comparison_that_finds_every_connection_busy_is_no_server_failure`); conforming refusals never make a server noisy (`conforming_call_refusals_never_make_a_server_noisy`); an expired approval is recorded at the next call (`an_expired_approval_is_recorded_at_the_next_call`); a closed control pipe ends the proxy (`a_closed_control_pipe_ends_the_proxy_unless_vauban_stops`). Web: a member removal stamps its author only on visits it cuts (`a_member_removal_stamps_its_author_only_on_visits_it_cuts`); an MCP asset whose hostname is a URL is refused before the proxy (`hop1_on_an_asset_whose_hostname_is_a_url_is_refused`). Validator: `regex_cpu_is_bounded` | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `mcp_watch_tests.rs`, `main.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `mcp_cut_authors_e2e_test.rs`, `shared/src/json_schema.rs` |
 | Calls queued behind a slow one that outlive their grant are all refused, none sent (`attack_queued_calls_outliving_their_grant_are_all_refused`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs` |
 | What the server receives is bounded and recorded, every refusal too: an unbounded `id` (`e2e_an_unbounded_id_is_refused_and_recorded`), a call or `initialize` without an `id` (`attack_a_call_or_initialize_without_an_id_is_refused_and_recorded`), a `progressToken` (`e2e_a_progress_token_is_bounded_and_recorded`), `initialize` parameters and the negotiated version in its line (`e2e_initialize_params_are_bounded_and_recorded`), an `initialize` whose line fails is not sent (`e2e_an_initialize_whose_line_fails_is_not_sent`); the `initialize` line before the send is an intent, `allow` is written only once the answer passed, never next to a refusal (`e2e_an_initialize_line_claims_allow_only_once_the_answer_passed`), and a result line that fails is never answered (`e2e_an_initialize_whose_result_line_fails_is_not_answered`); a credential in `clientInfo` or a `progressToken` never reaches the JSONL or the WORM log (`e2e_a_token_in_client_info_or_progress_token_is_recorded_redacted`); recorded in the JSONL and the WORM log: a wrong `initialize` answer (`e2e_an_initialize_the_server_answers_wrong_is_recorded`), a tunnel visit reached directly (`e2e_a_tunnel_visit_reached_directly_is_recorded`), refused before its bounds and slots, a hundred and one bad `id`s ending nothing (`attack_the_direct_door_of_a_tunnel_visit_is_refused_before_bounds_and_slots`), unknown methods and requests before `initialize` (`e2e_unknown_methods_and_requests_before_initialize_are_recorded`), an unknown key and a paused visit (`e2e_refused_requests_other_than_calls_reach_the_worm`), an `initialize` that ends the visit (`e2e_an_initialize_that_ends_the_visit_is_recorded`); a refusal that cannot be recorded fails closed (`e2e_a_refusal_that_cannot_be_recorded_fails_closed`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs` |
 | A plan is not approved over an active mission (`e2e_a_plan_is_not_approved_over_an_active_mission`) | `vauban-proxy-mcp/src/mcp_visit_tests.rs` |
@@ -3188,6 +3269,82 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | An MCP rule is not saved without its audit line (`attack_no_mcp_rule_is_saved_without_its_audit_line`) nor deleted without it (`attack_no_mcp_rule_is_deleted_without_its_audit_line`, `attack_a_rule_that_cannot_be_read_is_not_deleted`), an edit overtaken by another writes nothing (`battle_an_edit_overtaken_by_another_writes_nothing`, and in access `battle_two_edits_of_one_version_keep_one`), a change that fails is corrected (`e2e_an_mcp_rule_change_that_fails_is_corrected_in_the_audit`), a rule changed once its deletion is announced is not deleted, nor is its group (`attack_an_mcp_rule_changed_once_announced_is_not_deleted`, `vauban-web/tests/web/mcp_drift_hold_e2e_test.rs`; in access `only_an_mcp_rule_announced_in_its_version_may_go`), one whose answer is lost is never called not applied (`e2e_a_change_whose_answer_is_lost_is_never_called_not_applied`), no group takes its MCP rules away and no MCP server changes group without a line (`attack_no_group_takes_its_mcp_rules_away_without_an_audit_line`, `attack_no_mcp_server_changes_group_without_an_audit_line`, `attack_no_mcp_server_is_made_in_a_group_without_an_audit_line`), a browser that leaves makes no announced change false (`attack_a_browser_that_leaves_never_makes_an_announced_change_false`), the general form takes no MCP away (`battle_the_general_form_never_takes_mcp_from_a_rule_just_given_it`); a change announced and then refused by the database or by the next audit line is not made and is corrected (`attack_a_server_the_database_keeps_out_is_corrected_in_the_audit`, `attack_a_database_lost_after_the_announcement_changes_no_group`, `attack_a_second_line_refused_takes_the_first_one_back`), an unknown error is checked before the log says so (`e2e_an_unknown_error_is_checked_before_the_log_says_not_applied`), and the visits of a deleted rule end even when the answer is lost (`attack_a_deletion_whose_answer_is_lost_leaves_no_visit_open`); the note of a decision has a length and a failed step names no cause (`limit_the_note_of_a_decision_is_bounded_and_a_failure_names_no_cause`) | `vauban-web/tests/web/mcp_rule_audit_e2e_test.rs` |
 | One step refused after the others were done: a visit the database refuses to end holds back no other and is ended by itself (`battle_a_visit_the_database_refuses_to_end_holds_back_no_other`, `battle_a_visit_refused_twice_is_still_ended_after_a_withdrawal`); what a check cannot read ends the visit or gives it nothing (`attack_a_visit_whose_key_or_server_cannot_be_read_is_ended`, `attack_a_visit_whose_approval_rules_cannot_be_read_gets_no_update`); a cut is decided and announced once (`battle_a_cut_decided_since_the_list_is_not_decided_again`, `battle_a_visit_gone_while_it_is_judged_is_not_announced`, `attack_a_cut_whose_decision_is_confirmed_too_late_stays_undecided`); an account closed, a contestation step, a page action or an asset delete during an outage (`attack_an_account_closed_during_an_outage_keeps_no_visit`, `attack_a_contestation_step_that_is_not_confirmed_is_not_made`, `attack_an_action_the_database_leaves_midway_does_nothing_more`, `e2e_an_asset_deleted_during_an_outage_stays_deleted`); the bound of a body (`limit_the_layer_that_carries_an_action_bounds_its_body`) and of the tries of a correction (`limit_a_correction_refused_every_time_is_given_up_in_the_log`) | `vauban-web/tests/web/mcp_refused_steps_e2e_test.rs` |
 | An audit that answers too late: nothing is done and the line is corrected (`attack_an_audit_answering_too_late_does_nothing_and_is_corrected`, `attack_a_late_audit_corrects_a_decision_and_an_identity_change`, `attack_a_signing_key_confirmed_too_late_is_not_kept`, `attack_a_quarantine_confirmed_too_late_is_corrected`, `attack_a_drift_sanction_confirmed_too_late_is_corrected`), as after a lost database (`attack_an_identity_change_the_database_loses_is_corrected`); a refused correction is sent again (`battle_a_refused_correction_is_sent_again_until_it_is_confirmed`); the lists reload after the last event of a burst (`e2e_the_mcp_lists_reload_after_the_last_of_two_close_events`); the drift mail keeps the name of the account it deletes (`the_drift_mail_keeps_the_real_name_of_the_account_it_deletes`) | `vauban-web/tests/web/mcp_audit_late_e2e_test.rs`, `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
+
+The other end-to-end, attack, battle, limit, property and wire tests of the
+feature, by file. Each name is the sentence it proves:
+
+| Tests | Where |
+|-------|-------|
+| `attack_no_unannounced_mcp_rule_is_deleted`, `battle_an_mcp_rule_added_while_its_group_is_deleted_is_never_lost` | `vauban-access/src/handlers.rs` |
+| `attack_the_requests_of_the_mission_before_leave_the_next_alone` | `vauban-access/src/mcp_pdp.rs` |
+| `limit_a_line_of_one_mebibyte_is_the_longest` | `vauban-mcp/src/lib.rs` |
+| `e2e_a_call_crosses_the_tunnel`, `attack_a_tunnel_cut_after_the_call_never_runs_it_twice`, `attack_a_call_that_is_never_answered_is_sent_once` | `vauban-mcp/tests/tunnel_e2e_test.rs` |
+| `limit_a_discovery_of_one_thousand_tools_passes_and_one_more_is_refused` | `vauban-proxy-mcp/src/discover_list.rs` |
+| `attack_an_expired_token_another_asset_or_another_key_is_refused`, `attack_a_token_signed_for_another_issuer_is_refused`, `attack_every_malformed_token_is_refused_with_why` | `vauban-proxy-mcp/src/identity_jwt.rs` |
+| `gwt_a_dropped_call_without_runtime_stays_quiet`, `gwt_pdp_check_without_a_mission_is_local`, `gwt_finalize_mandate_settles_the_named_step_only`, `attack_a_visit_asked_past_the_appliance_limit_is_cut_at_open` | `vauban-proxy-mcp/src/main.rs` |
+| `attack_call_to_a_disapproved_tool_is_rejected`, `attack_disapproval_during_a_call_refuses_the_next_one`, `attack_disapproval_beats_a_pending_hitl_approval`, `attack_disapproval_stops_the_rest_of_a_sealed_mission`, `attack_call_after_a_tool_disapproval_gets_the_closing_sentence`, `attack_drop_sent_with_backup_waits_for_it`, `attack_a_sealed_step_with_an_unknown_result_never_runs_twice`, `attack_a_misshapen_upstream_answer_is_never_relayed`, `attack_unapproved_fields_never_reach_the_agent`, `battle_concurrent_answers_are_never_mixed`, `battle_a_cut_whose_result_the_audit_refuses_still_ends_the_call`, `attack_a_call_queued_before_a_suspend_is_not_sent`, `attack_rebroker_of_an_ended_visit_installs_nothing`, `attack_methods_before_initialize_are_refused`, `attack_clientinfo_drift_ends_the_visit_without_audit`, `attack_unreadable_expiry_refuses_or_expires`, `attack_a_long_text_read_by_many_patterns_is_refused_fast`, `attack_case_folded_keys_never_reach_the_server`, `attack_an_argument_respelled_past_its_schema_is_refused`, `attack_the_server_gets_the_rebuilt_envelope_only`, `attack_a_sealed_call_dropped_in_flight_interrupts_the_mission`, `attack_a_recording_filled_between_two_requests_ends_the_visit` | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
+| `wire_reconnecting_rebroker`, `e2e_identity_forwarded_on_every_request`, `e2e_identity_not_forwarded_by_default`, `e2e_agent_cannot_forge_forwarded_identity`, `e2e_open_refuses_unforwardable_identity`, `e2e_a_non_ascii_name_reaches_the_upstream_encoded`, `e2e_open_rebuilds_constraints_sent_in_parts`, `e2e_incomplete_update_leaves_no_tool_callable`, `e2e_comparison_without_a_live_visit_does_nothing`, `e2e_hitl_a_spent_pending_id_is_refused`, `e2e_hitl_an_approval_does_not_cover_other_arguments`, `e2e_hitl_pending_requests_are_capped_per_visit`, `e2e_require_plan_refuses_a_call_without_a_whole_plan`, `e2e_a_plan_for_a_visit_without_identity_is_never_sealed` | `vauban-proxy-mcp/src/mcp_fix_e2e_tests.rs` |
+| `attack_unknown_keys_on_initialize_are_refused`, `attack_seal_refusals_are_recorded` | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
+| `attack_a_spent_missions_ticket_runs_nothing_and_is_no_drift`, `battle_a_ticket_racing_a_step_in_flight_waits_its_turn`, `battle_an_initialize_waiting_behind_a_call_is_cut_when_the_visit_ends` | `vauban-proxy-mcp/src/mcp_main_tests.rs` |
+| `prop_every_upstream_request_names_the_visits_caller`, `battle_forwarded_identity_never_crosses_visits`, `prop_added_or_folded_keys_never_reach_the_server` | `vauban-proxy-mcp/src/mcp_pyramid_tests.rs` |
+| `battle_opens_racing_the_reseal_fail_closed_until_it_lands` | `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
+| `battle_ten_thousand_signals_one_comparison`, `attack_a_changed_card_is_quarantined_in_every_visit_of_the_server`, `attack_a_tool_taken_away_is_quarantined`, `attack_a_mute_server_quarantines_nothing_and_is_asked_again`, `attack_a_conforming_call_refused_by_the_server_starts_a_comparison`, `attack_a_changed_server_card_starts_a_comparison`, `battle_an_announcement_during_running_calls`, `attack_a_visit_opened_after_a_change_is_refused_the_stale_approval`, `attack_a_drift_the_audit_refuses_is_quarantined_and_resent_until_acknowledged`, `attack_a_server_that_cannot_be_compared_refuses_every_tool`, `prop_open_and_periodic_compare_often_but_never_more_than_once_a_minute`, `battle_a_hundred_visits_opened_together_share_one_comparison`, `attack_a_silent_change_is_caught_when_the_next_visit_opens`, `attack_a_silent_change_is_caught_by_the_periodic_comparison`, `attack_a_list_over_the_tool_budget_is_never_compared`, `attack_a_list_over_the_byte_budget_stops_reading`, `attack_a_list_of_countless_values_stops_the_comparison`, `battle_twenty_servers_compared_at_once_run_a_few_at_a_time` | `vauban-proxy-mcp/src/mcp_watch_tests.rs` |
+| `wire_reason` | `vauban-proxy-mcp/src/tool_constraints.rs` |
+| `limit_a_duplicate_names_five_others_at_most` | `vauban-proxy-mcp/src/tool_drift.rs` |
+| `prop_the_pages_are_the_list` | `vauban-proxy-mcp/src/tool_pages.rs` |
+| `limit_a_tunnel_at_the_end_of_its_life_waits_longer_than_a_call`, `e2e_a_long_call_outlives_the_end_of_its_tunnel` | `vauban-proxy-mcp/src/tunnel.rs` |
+| `e2e_full_topology_boots_announces_itself_to_web_and_serves`, `attack_supervised_boot_without_a_data_pipe_is_refused`, `attack_supervised_boot_without_the_token_key_is_refused`, `attack_supervised_boot_without_access_is_refused`, `attack_supervised_boot_without_the_recording_lease_is_refused`, `attack_web_only_boot_without_fd_passing_is_refused`, `attack_web_only_boot_without_the_supervisor_channel_is_refused`, `attack_supervised_boot_with_no_data_pipe_at_all_is_refused` | `vauban-proxy-mcp/tests/leaf_identity_boot_e2e_test.rs` |
+| `attack_a_connection_of_a_former_web_reaches_no_one` | `vauban-supervisor/src/mcp_connect_tests.rs` |
+| `attack_the_loopback_written_as_ipv6_is_refused` | `vauban-supervisor/src/mcp_target.rs` |
+| `prop_the_shares_never_exceed_the_whole` | `vauban-supervisor/src/tcp_resolve.rs` |
+| `e2e_the_command_dry_runs_and_writes_only_when_asked` | `vauban-supervisor/tests/mcp_migrate_command_test.rs` |
+| `battle_a_recording_sealed_since_the_list_was_read_is_not_sealed_again`, `attack_a_huge_meta_json_leaves_the_pending_list` | `vauban-web-evidence/src/hydrator/pipeline.rs` |
+| `attack_a_huge_meta_json_is_refused_not_read_whole` | `vauban-web/src/services/recording_hydrator/adapters.rs` |
+| `battle_a_terminate_sent_during_a_large_open_is_received_whole`, `every_message_to_the_proxy_takes_its_turn`, `attack_a_proxy_that_never_answers_an_open_holds_nobody`, `attack_a_stopped_proxy_holds_no_task_of_web` | `vauban-web/src/ipc/proxy_mcp.rs` |
+| `attack_an_unreadable_control_frame_ends_the_proxy`, `attack_a_web_that_does_not_read_never_stops_its_cuts`, `a_closed_control_pipe_ends_the_proxy_unless_vauban_stops`, `a_lost_control_pipe_ends_the_process_at_once`, `a_control_loop_that_panics_ends_the_process`, `a_web_gone_while_an_open_waits_ends_the_loop` | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
+| `attack_no_decision_is_applied_unless_vauban_audit_wrote_it`, `attack_no_visit_resumes_unless_vauban_audit_wrote_it`, `battle_calls_racing_into_an_envelope_pause_all_read_it_paused`, `battle_an_admin_pause_during_a_refused_envelope_pause_holds`, `battle_a_late_refusal_undoes_only_its_own_pause` | `vauban-proxy-mcp/src/mcp_mission_tests.rs` |
+| `a_message_web_cannot_be_told_ends_the_loop_unless_it_is_too_large` | `vauban-proxy-mcp/src/mcp_main_tests.rs` |
+| `attack_an_overturn_whose_last_write_fails_is_not_said_undone`, `attack_an_overturn_that_cannot_name_its_people_restores_nothing` | `vauban-web/tests/web/mcp_overturn_restore_e2e_test.rs` |
+| `attack_a_rule_with_nanosecond_dates_is_not_denied_after_a_lost_answer`, `limit_an_api_rule_name_is_measured_as_stored` | `vauban-web/tests/web/mcp_rule_audit_e2e_test.rs` |
+| `attack_a_kubeconfig_client_key_is_masked`, `attack_a_password_after_its_flag_in_a_list_is_masked`, `attack_a_flag_that_takes_no_value_hides_no_command`, `attack_a_password_in_a_quoted_command_list_inside_a_text_is_masked`, `a_key_in_base64_takes_no_word_with_it` | `shared/src/json_redact.rs` |
+| `attack_a_reader_that_is_stopped_bounds_what_waits`, `limit_a_cut_enters_a_full_queue_up_to_twice_the_bound`, `battle_batches_of_many_senders_are_written_in_one_piece`, `prop_a_message_costs_at_least_what_it_holds`, `a_reader_that_stopped_is_refused_at_once_until_it_reads_again` | `vauban-web/src/ipc/mcp_pipe_writer.rs` |
+| `attack_a_leaf_that_never_reads_does_not_grow_web`, `limit_a_tunnel_is_refused_when_the_leaf_is_behind` | `vauban-web/src/ipc/proxy_mcp_data.rs` |
+| `limit_a_relay_too_large_for_the_pipe_is_aborted_alone`, `a_relay_nobody_will_answer_is_aborted`, `a_closed_pipe_refuses_tunnels_and_keeps_no_slot` | `vauban-web/src/ipc/proxy_mcp_data.rs` |
+| `attack_nothing_is_queued_behind_a_writer_that_ended` | `vauban-web/src/ipc/mcp_pipe_writer.rs` |
+| `attack_an_identity_key_that_was_not_written_is_said_not_made` | `vauban-web/tests/web/mcp_lost_answer_e2e_test.rs` |
+| `battle_an_edit_overtaken_before_it_is_read_again_is_in_doubt` | `vauban-web/tests/web/mcp_rule_audit_e2e_test.rs` |
+| `attack_an_answered_step_of_a_running_mission_never_runs_twice` | `vauban-proxy-mcp/src/mcp_main_tests.rs` |
+| `a_closed_data_pipe_ends_the_proxy_with_its_tunnels` | `vauban-proxy-mcp/src/data_pipe.rs` |
+| `attack_a_stdin_that_cannot_be_read_ends_the_shim`, `a_refused_visit_that_cannot_be_ended_holds_nobody` | `vauban-mcp/tests/visit_e2e_test.rs`, `vauban-mcp/src/hop.rs` |
+| `attack_a_relay_with_mcp_disabled_is_refused_and_queues_nothing`, `e2e_a_stopped_mcp_proxy_leaves_web_serving` | `vauban-web/tests/web/mcp_relay_e2e_test.rs` |
+| `e2e_an_open_tunnel_does_not_hold_the_end_of_the_data_loop` | `vauban-proxy-mcp/src/data_pipe.rs` |
+| `attack_a_word_hidden_after_an_option_is_announced` | `shared/src/mcp_args_view.rs` |
+| `attack_an_api_rule_change_whose_answer_is_lost_still_names_its_author` | `vauban-web/tests/web/mcp_cut_authors_e2e_test.rs` |
+| `attack_a_group_removed_after_a_long_outage_is_still_withheld_from_the_directory` | `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
+| `attack_a_server_move_nobody_can_tell_is_not_said_failed` | `vauban-web/tests/web/mcp_lost_answer_e2e_test.rs` |
+| `attack_a_quarantine_left_in_doubt_is_followed_when_reported_again` | `vauban-web/tests/web/mcp_rule_prune_e2e_test.rs` |
+| `attack_a_failed_discovery_shows_only_vauban_sentences` | `vauban-web/src/handlers/web/mcp_discover.rs` |
+| `attack_a_refusal_is_not_an_absence` | `vauban-web/src/ipc/supervisor.rs` |
+| `attack_a_file_changed_while_it_is_sent_never_arrives_complete`, `prop_only_the_sealed_bytes_arrive_whole` | `vauban-web/src/services/mcp_evidence.rs` |
+| `attack_a_key_in_clear_or_missing_is_never_shipped` | `vauban-web/src/services/mcp_identity_key.rs` |
+| `attack_an_endless_line_is_hashed_whole` | `vauban-web/src/services/recording_hydrator/mcp_seal.rs` |
+| `attack_catalogue_writes_need_assets_manage` | `vauban-web/tests/web/mcp_attack_e2e_test.rs` |
+| `gwt_unapproved_extras_are_flagged_and_an_approve_covers_them` | `vauban-web/tests/web/mcp_card_e2e_test.rs` |
+| `attack_a_forged_contestation_form_changes_nothing`, `limit_the_reason_of_a_contestation_is_bounded`, `attack_a_deleted_account_or_another_protocol_is_not_contested` | `vauban-web/tests/web/mcp_contestation_claims_e2e_test.rs` |
+| `attack_terminating_an_ended_visit_again_rewrites_nothing`, `attack_a_refused_closing_names_nobody_on_the_visits` | `vauban-web/tests/web/mcp_cut_authors_e2e_test.rs` |
+| `gwt_lost_tool_disapproval_terminate_is_resent`, `gwt_changing_identity_forwarding_ends_visits` | `vauban-web/tests/web/mcp_cutting_events_e2e_test.rs` |
+| `attack_a_rule_out_of_its_dates_sanctions_nobody` | `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
+| `attack_mcp_discover_and_approve_refuse_without_assets_manage_on_their_own` | `vauban-web/tests/web/mcp_failure_paths_e2e_test.rs` |
+| `gwt_hitl_mirror_comes_back_when_the_ipc_write_fails`, `gwt_mcp_ws_hitl_signals_are_escaped_and_supervisor_only` | `vauban-web/tests/web/mcp_gwt_pins_test.rs` |
+| `attack_a_contestation_step_of_unknown_outcome_is_not_denied` | `vauban-web/tests/web/mcp_lost_answer_e2e_test.rs` |
+| `attack_an_open_never_needs_two_database_connections`, `attack_an_abandoned_open_leaves_no_active_visit`, `attack_a_visit_whose_insert_answer_is_lost_does_not_stay_open`, `attack_a_row_that_lands_after_the_first_look_does_not_stay_open` | `vauban-web/tests/web/mcp_open_gate_e2e_test.rs` |
+| `e2e_an_ssh_session_follows_its_shortened_rule_as_before` | `vauban-web/tests/web/mcp_open_limits_e2e_test.rs` |
+| `e2e_the_check_in_the_background_decides_a_waiting_cut`, `e2e_a_note_of_the_closer_that_fails_changes_nothing`, `e2e_an_account_edited_and_kept_open_marks_no_visit`, `e2e_the_row_of_a_failed_open_left_by_an_outage_is_ended`, `e2e_a_group_that_cannot_be_read_is_not_said_to_be_gone`, `e2e_a_server_moved_over_the_api_answers_a_page_with_its_address`, `e2e_a_moved_gateway_moves_the_route_of_its_sql_assets_as_before`, `e2e_only_an_mcp_visit_is_always_recorded`, `e2e_the_link_to_the_proxy_dates_the_visits_left_over` | `vauban-web/tests/web/mcp_refused_steps_e2e_test.rs` |
+| `e2e_a_rule_without_mcp_is_deleted_from_its_page_as_before`, `attack_a_rule_change_that_lands_after_its_error_is_not_denied`, `limit_the_name_of_an_mcp_rule_is_refused_before_the_audit` | `vauban-web/tests/web/mcp_rule_audit_e2e_test.rs` |
+| `gwt_an_unverifiable_schema_is_flagged_and_never_approved`, `gwt_the_asset_page_reads_kept_verdicts_for_sixty_heavy_schemas` | `vauban-web/tests/web/mcp_schema_e2e_test.rs` |
+| `battle_changes_noted_during_a_send_reach_a_mail`, `battle_a_drift_that_loses_its_asset_is_acknowledged`, `battle_a_drift_that_keeps_losing_its_write_is_not_acknowledged`, `battle_an_unverifiable_note_that_keeps_losing_its_write_is_not_acknowledged` | `vauban-web/tests/web/mcp_security_fixes_e2e_test.rs` |
+| `gwt_disapproving_a_tool_ends_the_visits_that_held_it`, `gwt_disapproving_the_last_tool_ends_the_visit_for_that_reason`, `gwt_disapproving_an_unused_tool_ends_nothing`, `gwt_approve_all_lifts_refusals_and_brings_them_back_off`, `gwt_approve_by_name_lifts_a_refusal_for_the_definition_shown_only`, `attack_a_refused_tool_the_upstream_dropped_cannot_be_approved`, `gwt_the_page_shows_the_refusal_and_counts_what_approve_all_covers`, `attack_disapprove_refuses_forged_requests_and_changes_nothing`, `attack_disapprove_on_a_non_mcp_asset_writes_nothing`, `battle_disapprove_and_approve_race_on_one_catalogue` | `vauban-web/tests/web/mcp_tool_disapprove_e2e_test.rs` |
+| `attack_a_tool_named_with_markup_never_reaches_a_browser_as_markup`, `e2e_mcp_supervision_reaches_supervisors_only_over_the_socket` | `vauban-web/tests/web/mcp_ws_signal_e2e_test.rs` |
 
 ### 13.6 Wire
 
@@ -3341,10 +3498,17 @@ Three behaviours look like shortcuts and are kept on purpose:
   even though the tool ran. The intent line already proves the call was
   made; the alternative, holding the upstream reply until disk is healthy,
   would block the visit.
+- **A proxy stopped alone is noticed when its pipe is full.** Until then an
+  open waits its 30 s and is refused. No visit can act meanwhile: every call
+  goes through that proxy.
 - **Two proxy channels are unbounded** (web notifications and brokered TCP
   messages). Their volume is bounded by the number of visits, and a
   bounded channel would either block the control loop or drop a security
   notification.
+
+Some tests that prove an absence (no second mail, no acknowledgement) wait a
+short fixed time when nothing visible follows what must not happen. Such a
+wait can miss a late failure; it never makes a good build fail.
 
 ---
 

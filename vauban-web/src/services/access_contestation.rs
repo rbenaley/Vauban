@@ -28,8 +28,8 @@ use crate::models::session::ProxySession;
 use crate::schema::{access_contestations, proxy_sessions, users, vauban_groups};
 use crate::services::audit::{announce, correct};
 use crate::services::list_filters::{PageWindow, paginate};
-use crate::services::mcp_lost_answer::{Fate, answer_lost_in, fate};
-use crate::services::mcp_rule_audit::is_member;
+use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost_in, fate};
+use crate::services::mcp_rule_audit::joined;
 use chrono::Utc;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -199,8 +199,7 @@ pub async fn open_contestation(
         return created;
     };
     // Announced but not written: the audit says so.
-    let kept = |now: &AccessContestation| now.uuid == row.uuid;
-    match row_after(state, &e, row.uuid, kept).await {
+    match row_after(state, &e, row.uuid, None, |_| true).await {
         Fate::Made(made) => return Ok(made),
         Fate::NotMade => correct(state, event(false)).await,
         Fate::Unknown => correct(state, in_doubt(event(true))).await,
@@ -208,12 +207,13 @@ pub async fn open_contestation(
     Err(e)
 }
 
-/// What became of a step that ended with `error`: the row `uuid`, when it
-/// is as the step `left` it although the answer was lost.
+/// What became of a step on the row `uuid` that ended with `error`: made when
+/// the row is as the step `left` it, not made when it is as `before` it.
 async fn row_after(
     state: &AppState,
     error: &AppError,
     uuid: Uuid,
+    before: Option<&AccessContestation>,
     left: impl Fn(&AccessContestation) -> bool,
 ) -> Fate<AccessContestation> {
     let read = || async {
@@ -223,7 +223,19 @@ async fn row_after(
             .await
             .optional()
             .map_err(|e| e.to_string())?;
-        Ok(found.filter(|row| left(row)))
+        let step = |row: &AccessContestation| {
+            (
+                row.status.clone(),
+                row.claimed_by_id,
+                row.claimed_at,
+                row.resolved_by_id,
+            )
+        };
+        Ok(match found {
+            Some(row) if left(&row) => Seen::Made(row),
+            now if now.as_ref().map(step) == before.map(step) => Seen::Before,
+            _ => Seen::Other,
+        })
     };
     fate("contestation step", answer_lost_in(error), read).await
 }
@@ -405,6 +417,16 @@ async fn restore_groups(
         .await
         .pop()
         .unwrap_or_default();
+    if subject_uuid.is_empty() || actor_uuid.is_empty() {
+        // No line could say who gets what from whom.
+        tracing::error!(contestation = %updated.uuid, "overturn: no group restored, its people cannot be read");
+        return Ok(OverturnOutcome {
+            row: updated,
+            restored: Vec::new(),
+            not_restored: groups.iter().map(|g| g.name.clone()).collect(),
+            gone,
+        });
+    }
     let mut restored = Vec::new();
     let mut not_restored = Vec::new();
     // A right was given back, or may have been.
@@ -428,7 +450,7 @@ async fn restore_groups(
         let made = match added.await {
             Ok(()) => Some(true),
             Err(e) => {
-                let made = is_member(state, group.id, subject).await;
+                let made = joined(state, group.id, subject).await;
                 tracing::error!(contestation = %updated.uuid, group_id = group.id, error = %e, ?made, "overturn: group restore failed after its audit");
                 made
             }
@@ -454,19 +476,41 @@ async fn restore_groups(
             gone,
         });
     }
-    let mut conn = db(state).await?;
-    let final_row: AccessContestation =
-        diesel::update(access_contestations::table.filter(access_contestations::id.eq(updated.id)))
-            .set(access_contestations::restore_applied_at.eq(Utc::now()))
-            .get_result(&mut conn)
-            .await
-            .map_err(AppError::Database)?;
+    let row = note_restored(state, updated).await;
     Ok(OverturnOutcome {
-        row: final_row,
+        row,
         restored,
         not_restored,
         gone,
     })
+}
+
+/// How long the answer of an overturn waits for its last write.
+const NOTED_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Write that every group of an overturn is back. The groups are given
+/// back and audited by now: a database that is away does not make the
+/// overturn look refused, and the write is tried again on its own.
+async fn note_restored(state: &AppState, mut row: AccessContestation) -> AccessContestation {
+    let (state, id, at) = (state.clone(), row.id, Utc::now());
+    row.restore_applied_at = Some(at);
+    let noted = tokio::spawn(async move {
+        super::mcp_persist::until_done(
+            "restore of an overturn noted",
+            &super::mcp_persist::RETRY_WAITS,
+            || async {
+                let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+                diesel::update(access_contestations::table.filter(access_contestations::id.eq(id)))
+                    .set(access_contestations::restore_applied_at.eq(at))
+                    .execute(&mut conn)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .await
+    });
+    let _ = tokio::time::timeout(NOTED_WITHIN, noted).await;
+    row
 }
 
 /// `action` of the audited restore of one group by an overturn.
@@ -605,7 +649,7 @@ async fn resolve(
                     let left = |now: &AccessContestation| {
                         now.status == new_status && now.resolved_by_id == Some(actor_user_id)
                     };
-                    match row_after(state, e, row.uuid, left).await {
+                    match row_after(state, e, row.uuid, Some(&row), left).await {
                         Fate::Made(made) => return Ok(made),
                         Fate::NotMade => resolved_event(false),
                         Fate::Unknown => in_doubt(resolved_event(true)),
@@ -797,7 +841,7 @@ async fn undo_claim_change(
     };
     let line = match ended {
         Ok(_) => claim_event(row, undone(change), to, from),
-        Err(e) => match row_after(state, e, row.uuid, left).await {
+        Err(e) => match row_after(state, e, row.uuid, Some(row), left).await {
             Fate::Made(made) => return Some(made),
             Fate::NotMade => claim_event(row, undone(change), to, from),
             Fate::Unknown => in_doubt(claim_event(row, change, from, to)),

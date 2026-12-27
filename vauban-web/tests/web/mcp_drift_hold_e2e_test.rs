@@ -845,8 +845,9 @@ async fn attack_a_group_that_fails_spares_none_of_the_others() {
 }
 
 /// A drift removes the group and the answer is lost: the log does not deny
-/// it, and the directory does not give the group back. When the row cannot
-/// be read either, the line says so and the group is held all the same.
+/// it, and the directory does not give the group back. A row that cannot be
+/// read is asked for again: the log says "not applied" only once it was read
+/// and still holds the group, which an overturn then has not to give back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_drift_removal_whose_answer_is_lost_is_not_denied() {
@@ -869,9 +870,11 @@ async fn a_drift_removal_whose_answer_is_lost_is_not_denied() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             if !readable {
-                // Between the announcement and the last try.
+                // More often than a refusal is tried.
                 let mut hold = RowHold::lock_table(app, "user_groups").await;
-                hold.cancel_waiter("SELECT EXISTS").await;
+                for _ in 0..5 {
+                    hold.cancel_waiter("SELECT EXISTS").await;
+                }
                 hold.commit().await;
             }
         };
@@ -886,8 +889,8 @@ async fn a_drift_removal_whose_answer_is_lost_is_not_denied() {
             assert_eq!(said.len(), 1, "{said:?}");
         } else {
             assert_eq!(said.len(), 2, "{said:?}");
-            assert_eq!(said[1]["applied"], serde_json::Value::Null);
-            assert_eq!(said[1]["reason"], "outcome_unknown");
+            assert_eq!(said[1]["applied"], false);
+            assert_eq!(said[1]["reason"], "access_error");
         }
         let kept: serde_json::Value = proxy_sessions::table
             .filter(proxy_sessions::uuid.eq(visit))
@@ -895,7 +898,8 @@ async fn a_drift_removal_whose_answer_is_lost_is_not_denied() {
             .first(&mut conn)
             .await
             .unwrap();
-        assert_eq!(kept["mandate_drift_groups"], json!([fx.ug_id]));
+        let held = if readable { vec![fx.ug_id] } else { vec![] };
+        assert_eq!(kept["mandate_drift_groups"], json!(held));
         if readable {
             assert!(login(app, &app.app_state, &name).await);
             assert!(!member_of(&mut conn, id, fx.ug_id).await);

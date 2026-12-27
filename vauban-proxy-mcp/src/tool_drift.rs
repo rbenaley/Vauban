@@ -316,6 +316,19 @@ mod tests {
         assert!(detect(&[echo, other], &constraints).is_empty());
     }
 
+    /// The report of a duplicate names five others at most, each cut at 128
+    /// characters: a server cannot make it as long as it likes.
+    #[test]
+    fn limit_a_duplicate_names_five_others_at_most() {
+        let tool = json!({"name": "echo", "description": "Echo"});
+        let long = "é".repeat(200);
+        for (n, kept) in [(4, 4), (5, 5), (6, 5)] {
+            let others = vec![long.as_str(); n];
+            let sent: Value = serde_json::from_str(&with_same_name(&tool, &others)).unwrap();
+            assert_eq!(sent[SAME_NAME_KEY], json!(vec!["é".repeat(128); kept]));
+        }
+    }
+
     fn approved(fp: &str) -> ToolConstraint {
         ToolConstraint {
             status: Some("approved".into()),

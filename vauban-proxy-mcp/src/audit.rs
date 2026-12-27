@@ -493,6 +493,9 @@ struct WormOverflow {
     awaited: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     /// Events written on the pipe and not answered yet, in order.
     unanswered: Mutex<VecDeque<(u64, std::time::Instant)>>,
+    /// Events go to a real pipe, which answers them.
+    #[cfg(test)]
+    piped: AtomicBool,
 }
 
 /// Longest time vauban-audit may leave an event unanswered. Past it no call
@@ -502,6 +505,10 @@ const AUDIT_ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// Longest wait for vauban-audit's answer to a seal.
 const SEAL_ANSWER_WAIT: Duration = Duration::from_secs(2);
+
+/// Longest wait for vauban-audit's answer to a decision or a resume, which
+/// is applied only once it is written.
+const DECISION_ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 /// Wait before a refused seal is sent again: doubled each time, between
 /// these two.
@@ -556,6 +563,15 @@ impl WormOverflow {
     fn answered(&self, timestamp: u64, written: bool) {
         if let Some(waiting) = self.lock_awaited().remove(&timestamp) {
             let _ = waiting.send(written);
+        }
+    }
+
+    /// A test sink reads the events and has no pipe to answer on: it writes
+    /// every one, unless the test says that vauban-audit refuses them.
+    #[cfg(test)]
+    fn answer_without_a_pipe(&self, timestamp: u64) {
+        if !self.piped.load(Ordering::SeqCst) {
+            self.answered(timestamp, !self.refusing.load(Ordering::SeqCst));
         }
     }
 
@@ -990,6 +1006,42 @@ impl McpAudit {
         self.send_worm(event_type, user_id, session_id, details)
             .await
             .map_err(Into::into)
+    }
+
+    /// [`Self::emit_worm`], and wait until vauban-audit wrote the event: for
+    /// what is applied only once it is recorded. An error does not say the
+    /// line will never be written (it may still be queued, or answered
+    /// late): the caller corrects it.
+    async fn emit_worm_written(
+        &self,
+        event_type: AuditEventType,
+        user_id: Option<String>,
+        session_id: Option<String>,
+        details: Value,
+    ) -> std::io::Result<()> {
+        let worm = &self.inner.worm;
+        let timestamp = self.next_timestamp();
+        let answer = worm.await_answer(timestamp);
+        if let Err(refused) = self
+            .send_worm_at(timestamp, event_type, user_id, session_id, details)
+            .await
+        {
+            worm.answered(timestamp, false);
+            return Err(refused.into());
+        }
+        #[cfg(test)]
+        worm.answer_without_a_pipe(timestamp);
+        match tokio::time::timeout(DECISION_ANSWER_WAIT, answer).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(_) => Err(std::io::Error::other("vauban-audit did not write it")),
+            Err(_) => {
+                worm.answered(timestamp, false);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "vauban-audit did not answer",
+                ))
+            }
+        }
     }
 
     /// [`Self::emit_worm`], saying whether a refused event is still queued.
@@ -1649,7 +1701,7 @@ impl McpAudit {
             "actor_user_id": actor_user_id,
         });
         self.append_security_event(session_id, ev.clone());
-        self.emit_worm(
+        self.emit_worm_written(
             AuditEventType::McpSessionResumed,
             user_id.map(str::to_string),
             Some(session_id.to_string()),
@@ -1740,7 +1792,7 @@ impl McpAudit {
             ev["overridden"] = json!(why);
         }
         self.append_security_event(session_id, ev.clone());
-        self.emit_worm(
+        self.emit_worm_written(
             AuditEventType::McpHitlDecided,
             user_id.map(str::to_string),
             Some(session_id.to_string()),
@@ -2055,6 +2107,8 @@ pub fn spawn_audit_writer(
 ) -> mpsc::Sender<Message> {
     let worm = Arc::clone(&audit.inner.worm);
     let sent = Arc::clone(&worm);
+    #[cfg(test)]
+    worm.piped.store(true, Ordering::SeqCst);
     let channel = std::sync::Arc::new(channel);
     let reader = std::sync::Arc::clone(&channel);
     let spawned = std::thread::Builder::new()
@@ -4022,6 +4076,16 @@ mod tests {
         assert_eq!(got["args"]["oversized"], true);
         assert_eq!(got["args"]["blake3"], args_digest(&args)["blake3"]);
         assert_eq!(got["args"]["bytes"], args.to_string().len());
+        // A field of the bound keeps its text, quotes included; one more
+        // character and it becomes a digest.
+        for (long, digested) in [
+            (MAX_WORM_FIELD_BYTES - 2, false),
+            (MAX_WORM_FIELD_BYTES - 1, true),
+        ] {
+            let event = json!({"args": args, "text": "x".repeat(long)});
+            let got: Value = serde_json::from_str(&worm_details(event).unwrap()).unwrap();
+            assert_eq!(got["text"]["oversized"] == true, digested, "{long}");
+        }
         // Nothing left to shorten: refused, never cut silently.
         assert!(worm_details(json!("x".repeat(MAX_WORM_DETAILS_BYTES))).is_none());
         let many: serde_json::Map<String, Value> = (0..300)

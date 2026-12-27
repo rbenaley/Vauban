@@ -752,12 +752,14 @@ async fn result_sync_failure_after_relay_withholds_the_result() {
     let base = e.dir.join("leased");
     let rec = crate::mcp_fix_e2e_tests::leased_recording(&mut e, &base).await;
     let sid = e.sid.clone();
-    let killer = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let killer = async {
+        // The server has the call; its answer comes later.
+        while e.up.tool_calls() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         rec.abort_session(&sid);
-    });
-    let (_, out) = e.call("echo", json!({"msg": "x"})).await;
-    killer.await.unwrap();
+    };
+    let ((_, out), ()) = tokio::join!(e.call("echo", json!({"msg": "x"})), killer);
     assert_eq!(out["error"]["message"], "recording_sync_failed", "{out}");
     assert!(out.get("result").is_none());
     assert_eq!(e.up.tool_calls(), 1);

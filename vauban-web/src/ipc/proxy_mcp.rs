@@ -21,6 +21,7 @@ use crate::ipc::correlated::{
     CorrelatedIpcCore, CorrelatedIpcError, CorrelatedIpcErrorExt, deliver_or_warn,
 };
 use crate::ipc::mcp_hitl_queue::{HitlOutcome, HitlQueue, SentDecision};
+use crate::ipc::mcp_pipe_writer::{Hooks, PipeWriter, Rank};
 use shared::messages::Message;
 use std::collections::HashMap;
 use std::io;
@@ -171,10 +172,9 @@ pub struct ProxyMcpClient {
     /// When this link was made: web and the proxy start together, so a
     /// visit opened since is one the proxy at the other end knows.
     linked_at: chrono::DateTime<chrono::Utc>,
-    /// Held while the constraint parts of one open or update and the message
-    /// that names them are written: the proxy reads each set whole, whatever
-    /// two tasks send for one visit.
-    parts_in_order: StdMutex<()>,
+    /// The only write on this pipe. The parts of one open or update and the
+    /// message that names them are one batch: nothing lands between them.
+    writer: PipeWriter,
     pending_open_requests: StdMutex<HashMap<u64, oneshot::Sender<McpSessionOpened>>>,
     pending_discover_requests: StdMutex<HashMap<u64, oneshot::Sender<McpDiscovered>>>,
     hitl: HitlQueue,
@@ -184,14 +184,60 @@ pub struct ProxyMcpClient {
     data: StdMutex<Option<Arc<crate::ipc::proxy_mcp_data::ProxyMcpDataClient>>>,
 }
 
+/// Most bytes waiting for the proxy on this pipe: two of the largest opens
+/// (128 parts of constraints).
+pub const CONTROL_PIPE_MAX_BYTES: usize = 48 << 20;
+
+/// Constraints too large for one message go first, in `McpSessionCards`
+/// parts; the open or update then carries only their marker (count and
+/// digest). Small ones are returned as they are.
+fn constraint_parts(session_id: &str, json: &str) -> (Vec<Message>, String) {
+    use shared::mcp_constraint_parts::{INLINE_BYTES, plan};
+    let (parts, inline) = plan(json, INLINE_BYTES);
+    let n = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+    let cards = parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| Message::McpSessionCards {
+            session_id: session_id.to_string(),
+            part: u32::try_from(i).unwrap_or(u32::MAX),
+            parts: n,
+            chunk,
+        })
+        .collect();
+    (cards, inline)
+}
+
+/// The proxy's answer to one request, within [`MCP_OPEN_TIMEOUT`].
+async fn answered<T>(answer: oneshot::Receiver<T>) -> AppResult<T> {
+    match tokio::time::timeout(MCP_OPEN_TIMEOUT, answer).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => Err(CorrelatedIpcError::ChannelDropped.into_app_ipc()),
+        Err(_) => Err(CorrelatedIpcError::Timeout.into_app_ipc()),
+    }
+}
+
 impl ProxyMcpClient {
     /// Create a new MCP proxy client. File descriptors are passed by
     /// the supervisor.
     pub fn new(read_fd: RawFd, write_fd: RawFd) -> io::Result<Arc<Self>> {
+        let core = CorrelatedIpcCore::from_fds(read_fd, write_fd)?;
+        let hooks = Hooks {
+            wanted: Box::new(|_| true),
+            // The writer has logged it; whoever waits for an answer times out.
+            oversize: Box::new(|_| {}),
+        };
+        let (writer, started) = PipeWriter::start(
+            "mcp-control-writer",
+            core.channel_arc(),
+            CONTROL_PIPE_MAX_BYTES,
+            hooks,
+        );
+        started?;
         Ok(Arc::new(Self {
-            core: CorrelatedIpcCore::from_fds(read_fd, write_fd)?,
+            core,
             linked_at: chrono::Utc::now(),
-            parts_in_order: StdMutex::new(()),
+            writer,
             pending_open_requests: StdMutex::new(HashMap::new()),
             pending_discover_requests: StdMutex::new(HashMap::new()),
             hitl: HitlQueue::default(),
@@ -243,61 +289,54 @@ impl ProxyMcpClient {
         let (tx, answer) = oneshot::channel();
         let _pending =
             CorrelatedIpcCore::insert_pending(&self.pending_open_requests, request_id, tx);
-        let in_order = self.parts_in_order();
-        let tool_constraints_json =
-            self.send_constraint_parts(&session_id, &request.tool_constraints_json)?;
-        if !request.identity_signing_key.is_empty() {
-            // Same pipe, before the open: the proxy holds it for that open.
-            self.core
-                .send_fire_and_forget(&Message::McpSessionSigningKey {
+        {
+            let (mut batch, tool_constraints_json) =
+                constraint_parts(&session_id, &request.tool_constraints_json);
+            if !request.identity_signing_key.is_empty() {
+                // Same pipe, before the open: the proxy holds it for that open.
+                batch.push(Message::McpSessionSigningKey {
                     session_id: session_id.clone(),
                     key_blob: request.identity_signing_key.clone(),
-                })
-                .map_err(|e| e.into_app_ipc())?;
+                });
+            }
+            batch.push(Message::McpSessionOpen {
+                request_id,
+                ipc_version: 1,
+                session_id,
+                asset_id: request.asset_id,
+                user_id: request.user_id,
+                api_key_id: request.api_key_id,
+                expires_at: request.expires_at,
+                vbw_hash: request.vbw_hash,
+                allowed_tools: request.allowed_tools,
+                tool_constraints_json,
+                envelope_max_calls: request.envelope_max_calls,
+                envelope_window_seconds: request.envelope_window_seconds,
+                envelope_on_exceed: request.envelope_on_exceed,
+                upstream_host: request.upstream_host,
+                upstream_port: request.upstream_port,
+                upstream_tls_spki_pin: request.upstream_tls_spki_pin,
+                forward_identity_headers: request.forward_identity_headers,
+                credential_blob: request.credential_blob,
+                justification: request.justification,
+                max_body_bytes: request.max_body_bytes,
+                session_token: request.session_token,
+                recording_open_unix: request.recording_open_unix,
+                transport: request.transport,
+                require_seal: request.require_seal,
+                user_name: request.user_name,
+            });
+            self.send(Rank::Ordinary, batch)?;
         }
-        let msg = Message::McpSessionOpen {
-            request_id,
-            ipc_version: 1,
-            session_id,
-            asset_id: request.asset_id,
-            user_id: request.user_id,
-            api_key_id: request.api_key_id,
-            expires_at: request.expires_at,
-            vbw_hash: request.vbw_hash,
-            allowed_tools: request.allowed_tools,
-            tool_constraints_json,
-            envelope_max_calls: request.envelope_max_calls,
-            envelope_window_seconds: request.envelope_window_seconds,
-            envelope_on_exceed: request.envelope_on_exceed,
-            upstream_host: request.upstream_host,
-            upstream_port: request.upstream_port,
-            upstream_tls_spki_pin: request.upstream_tls_spki_pin,
-            forward_identity_headers: request.forward_identity_headers,
-            credential_blob: request.credential_blob,
-            justification: request.justification,
-            max_body_bytes: request.max_body_bytes,
-            session_token: request.session_token,
-            recording_open_unix: request.recording_open_unix,
-            transport: request.transport,
-            require_seal: request.require_seal,
-            user_name: request.user_name,
-        };
-
-        self.core
-            .send_fire_and_forget(&msg)
-            .map_err(|e| e.into_app_ipc())?;
-        drop(in_order);
-        match tokio::time::timeout(MCP_OPEN_TIMEOUT, answer).await {
-            Ok(Ok(opened)) => Ok(opened),
-            Ok(Err(_)) => Err(CorrelatedIpcError::ChannelDropped.into_app_ipc()),
-            Err(_) => Err(CorrelatedIpcError::Timeout.into_app_ipc()),
-        }
+        answered(answer).await
     }
 
-    fn parts_in_order(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.parts_in_order
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+    /// The only way to this pipe. Never waits: an error means nothing of
+    /// `batch` is sent.
+    fn send(&self, rank: Rank, batch: Vec<Message>) -> AppResult<()> {
+        self.writer
+            .push(rank, batch)
+            .map_err(|e| CorrelatedIpcError::SendFailed(e.to_string()).into_app_ipc())
     }
 
     /// Admin TOFU discover (Phase 2.1): proxy runs initialize+tools/list
@@ -312,47 +351,43 @@ impl ProxyMcpClient {
             port = request.upstream_port,
             "MCP discover via proxy"
         );
-        if let Some((user_name, key_blob)) = request.identity {
-            // Same pipe, before the discovery: the proxy holds it for it.
-            self.core
-                .send_fire_and_forget(&Message::McpDiscoverIdentity {
+        let (tx, answer) = oneshot::channel();
+        let _pending =
+            CorrelatedIpcCore::insert_pending(&self.pending_discover_requests, request_id, tx);
+        {
+            let mut batch = Vec::new();
+            if let Some((user_name, key_blob)) = request.identity {
+                // Same pipe, before the discovery: the proxy holds it for it.
+                batch.push(Message::McpDiscoverIdentity {
                     session_id: session_id.clone(),
                     user_name,
                     key_blob,
-                })
-                .map_err(|e| e.into_app_ipc())?;
-        }
-        let msg = Message::McpDiscover {
-            request_id,
-            session_id,
-            asset_id: request.asset_id,
-            user_id: request.user_id,
-            upstream_host: request.upstream_host,
-            upstream_port: request.upstream_port,
-            credential_blob: request.credential_blob,
-            session_token: request.session_token,
-            upstream_tls_spki_pin: request.upstream_tls_spki_pin,
-        };
-        self.core
-            .request(
-                &self.pending_discover_requests,
+                });
+            }
+            batch.push(Message::McpDiscover {
                 request_id,
-                &msg,
-                Some(MCP_OPEN_TIMEOUT),
-            )
-            .await
-            .map_err(|e| e.into_app_ipc())
+                session_id,
+                asset_id: request.asset_id,
+                user_id: request.user_id,
+                upstream_host: request.upstream_host,
+                upstream_port: request.upstream_port,
+                credential_blob: request.credential_blob,
+                session_token: request.session_token,
+                upstream_tls_spki_pin: request.upstream_tls_spki_pin,
+            });
+            self.send(Rank::Ordinary, batch)?;
+        }
+        answered(answer).await
     }
 
     /// Push a tightened envelope on the 30 s Access recheck.
     /// Fire-and-forget: the proxy applies rule T1 (never widen) and
     /// audits any dropped addition on its own.
     pub fn update_session(&self, request: McpSessionUpdateRequest) -> AppResult<()> {
-        let _in_order = self.parts_in_order();
-        let tool_constraints_json =
-            self.send_constraint_parts(&request.session_id, &request.tool_constraints_json)?;
+        let (mut batch, tool_constraints_json) =
+            constraint_parts(&request.session_id, &request.tool_constraints_json);
         let request_id = self.core.alloc_id();
-        let msg = Message::McpSessionUpdate {
+        batch.push(Message::McpSessionUpdate {
             request_id,
             session_id: request.session_id,
             allowed_tools: request.allowed_tools,
@@ -361,43 +396,19 @@ impl ProxyMcpClient {
             envelope_window_seconds: request.envelope_window_seconds,
             envelope_on_exceed: request.envelope_on_exceed,
             expires_at: request.expires_at,
-        };
-        self.core
-            .send_fire_and_forget(&msg)
-            .map_err(|e| e.into_app_ipc())
+        });
+        self.send(Rank::Ordinary, batch)
     }
 
     /// Web wrote the catalogue change of a drift report: the proxy stops
     /// resending it.
     pub fn ack_tool_drift(&self, asset_id: String, tool: String, live_fp: String) -> AppResult<()> {
-        self.core
-            .send_fire_and_forget(&Message::McpToolDefinitionDriftAck {
-                asset_id,
-                tool,
-                live_fp,
-            })
-            .map_err(|e| e.into_app_ipc())
-    }
-
-    /// Constraints too large for one message go first, in
-    /// `McpSessionCards` parts; the open or update then carries only
-    /// their marker (count and digest). Small ones are returned as they are.
-    fn send_constraint_parts(&self, session_id: &str, json: &str) -> AppResult<String> {
-        use shared::mcp_constraint_parts::{INLINE_BYTES, plan};
-        let (parts, inline) = plan(json, INLINE_BYTES);
-        let n = u32::try_from(parts.len()).unwrap_or(u32::MAX);
-        for (i, chunk) in parts.into_iter().enumerate() {
-            let msg = Message::McpSessionCards {
-                session_id: session_id.to_string(),
-                part: u32::try_from(i).unwrap_or(u32::MAX),
-                parts: n,
-                chunk,
-            };
-            self.core
-                .send_fire_and_forget(&msg)
-                .map_err(|e| e.into_app_ipc())?;
-        }
-        Ok(inline)
+        let ack = Message::McpToolDefinitionDriftAck {
+            asset_id,
+            tool,
+            live_fp,
+        };
+        self.send(Rank::Ordinary, vec![ack])
     }
 
     /// Force-terminate a live MCP session (session close, revocation
@@ -413,9 +424,7 @@ impl ProxyMcpClient {
             session_id: session_id.to_string(),
             reason: reason.to_string(),
         };
-        self.core
-            .send_fire_and_forget(&msg)
-            .map_err(|e| e.into_app_ipc())
+        self.send(Rank::Urgent, vec![msg])
     }
 
     /// Phase C: suspend live MCP session (`tools/call` → `-32031`).
@@ -432,9 +441,7 @@ impl ProxyMcpClient {
             reason: reason.to_string(),
             actor_user_id: actor_user_id.to_string(),
         };
-        self.core
-            .send_fire_and_forget(&msg)
-            .map_err(|e| e.into_app_ipc())
+        self.send(Rank::Urgent, vec![msg])
     }
 
     /// Phase C: resume from suspended (resets envelope counter).
@@ -445,9 +452,7 @@ impl ProxyMcpClient {
             session_id: session_id.to_string(),
             actor_user_id: actor_user_id.to_string(),
         };
-        self.core
-            .send_fire_and_forget(&msg)
-            .map_err(|e| e.into_app_ipc())
+        self.send(Rank::Ordinary, vec![msg])
     }
 
     /// Phase C: HITL approve|deny. What the proxy did comes back on the
@@ -465,10 +470,8 @@ impl ProxyMcpClient {
         };
         // Noted before the write: the answer may come before it returns.
         let answer = self.hitl.sending(request_id, sent);
-        self.core
-            .send_fire_and_forget(&msg)
-            .inspect_err(|_| self.hitl.not_sent(&pending_id))
-            .map_err(|e| e.into_app_ipc())?;
+        self.send(Rank::Ordinary, vec![msg])
+            .inspect_err(|_| self.hitl.not_sent(&pending_id))?;
         Ok(answer)
     }
 
@@ -894,9 +897,8 @@ mod tests {
         assert!(c.success);
     }
 
-    #[test]
-    fn test_open_request_clone_roundtrip() {
-        let r = McpSessionOpenRequest {
+    fn an_open() -> McpSessionOpenRequest {
+        McpSessionOpenRequest {
             session_id: "s".to_string(),
             asset_id: "a".to_string(),
             user_id: "u".to_string(),
@@ -921,11 +923,223 @@ mod tests {
             require_seal: false,
             user_name: "alice".to_string(),
             identity_signing_key: Vec::new(),
-        };
+        }
+    }
+
+    fn an_update(tool_constraints_json: String) -> McpSessionUpdateRequest {
+        McpSessionUpdateRequest {
+            session_id: "s".into(),
+            allowed_tools: None,
+            tool_constraints_json,
+            envelope_max_calls: 10,
+            envelope_window_seconds: 60,
+            envelope_on_exceed: "throttle".into(),
+            expires_at: None,
+        }
+    }
+
+    fn a_discovery() -> McpDiscoverRequest {
+        McpDiscoverRequest {
+            session_id: "d".into(),
+            asset_id: "a".into(),
+            user_id: "u".into(),
+            upstream_host: "127.0.0.1".into(),
+            upstream_port: 19001,
+            credential_blob: vec![7; 100 * 1024],
+            session_token: vec![1],
+            upstream_tls_spki_pin: None,
+            identity: None,
+        }
+    }
+
+    fn a_decision() -> SentDecision {
+        SentDecision {
+            entry: McpHitlPendingEntry {
+                session_id: "s".into(),
+                pending_id: "p".into(),
+                tool: "echo".into(),
+                args_blake3: String::new(),
+                expires_at: String::new(),
+                requester_user_id: String::new(),
+                requester_api_key_id: String::new(),
+                plan_contract_json: String::new(),
+                plan_story_json: String::new(),
+                mandate_id: String::new(),
+                sealed_digest: String::new(),
+                arguments_view: String::new(),
+            },
+            decision: "approve".into(),
+            actor_user_id: "a".into(),
+            actor_username: "admin".into(),
+        }
+    }
+
+    #[test]
+    fn test_open_request_clone_roundtrip() {
+        let r = an_open();
         let c = r.clone();
         assert_eq!(c.session_id, r.session_id);
         assert_eq!(c.upstream_port, r.upstream_port);
         assert_eq!(c.allowed_tools, r.allowed_tools);
+    }
+
+    /// A proxy that never answers, or whose link ends, holds no open for
+    /// ever: the visit is told refused, and nobody waits any more.
+    #[tokio::test(start_paused = true)]
+    async fn attack_a_proxy_that_never_answers_an_open_holds_nobody() {
+        let (web_side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+        let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+        std::mem::forget(web_side);
+        let begun = tokio::time::Instant::now();
+        let late = client.open_session(an_open()).await.unwrap_err();
+        assert!(late.to_string().contains("timed out"), "{late}");
+        assert_eq!(begun.elapsed().as_secs(), MCP_OPEN_TIMEOUT.as_secs());
+        assert!(client.pending_open_requests.lock().unwrap().is_empty());
+        let limit = std::time::Instant::now() + Duration::from_secs(20);
+        let sent = loop {
+            match peer.try_recv() {
+                Ok(msg) => break msg,
+                Err(e) => assert!(std::time::Instant::now() < limit, "{e}"),
+            }
+        };
+        assert!(matches!(sent, Message::McpSessionOpen { .. }));
+
+        let ended = async {
+            while client.pending_open_requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            client.pending_open_requests.lock().unwrap().clear();
+        };
+        let (cut, ()) = tokio::join!(client.open_session(an_open()), ended);
+        let cut = cut.unwrap_err().to_string();
+        assert!(!cut.contains("timed out"), "{cut}");
+    }
+
+    /// Attack: a proxy that is stopped while web serves. No verb waits for
+    /// it: each returns at once, sent or refused, and the runtime goes on.
+    #[tokio::test]
+    async fn attack_a_stopped_proxy_holds_no_task_of_web() {
+        let (web_side, _peer) = shared::ipc::IpcChannel::pair().unwrap();
+        let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+        std::mem::forget(web_side);
+        let big = serde_json::json!({"t": {"description": "x".repeat(2 << 20)}}).to_string();
+        let (done, all) = oneshot::channel();
+        std::thread::spawn({
+            let client = Arc::clone(&client);
+            move || {
+                let mut refused = 0;
+                for _ in 0..60 {
+                    refused += usize::from(client.update_session(an_update(big.clone())).is_err());
+                }
+                let cut = client.terminate_session("s", "cut").is_ok();
+                let _ = done.send((refused, cut));
+            }
+        });
+        let (refused, cut) = tokio::time::timeout(Duration::from_secs(30), all)
+            .await
+            .expect("a verb waits for a proxy that is stopped")
+            .unwrap();
+        assert!(refused > 0, "what waits is bounded");
+        assert!(cut, "a cut still enters");
+        assert!(client.writer.held() <= CONTROL_PIPE_MAX_BYTES + 4096);
+    }
+
+    /// One way to this pipe, the queue of its writer: a message sent beside
+    /// it could land inside another, and could wait for ever.
+    #[test]
+    fn every_message_to_the_proxy_takes_its_turn() {
+        let src = include_str!("proxy_mcp.rs");
+        let src = src.split("mod tests {").next().unwrap();
+        assert_eq!(src.matches(".push(rank, batch)").count(), 1);
+        assert_eq!(src.matches("channel_arc").count(), 1);
+        for beside in [
+            "send_fire_and_forget",
+            ".request(",
+            ".channel()",
+            "request_with_key",
+        ] {
+            assert!(!src.contains(beside), "{beside}");
+        }
+    }
+
+    type Sending = Box<dyn Fn(&ProxyMcpClient) -> AppResult<()> + Send>;
+
+    /// Cuts, pauses, decisions, acks and discoveries leave while opens and
+    /// updates larger than the pipe are being written: the proxy reads every
+    /// message whole, and not one cut is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_a_terminate_sent_during_a_large_open_is_received_whole() {
+        const ROUNDS: usize = 40;
+        const PER_ROUND: usize = 8;
+        let (web_side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+        let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+        std::mem::forget(web_side);
+        let reader = std::thread::spawn(move || {
+            let mut seen: HashMap<&'static str, usize> = HashMap::new();
+            let mut left = ROUNDS * PER_ROUND;
+            let limit = std::time::Instant::now() + Duration::from_secs(60);
+            while left > 0 {
+                assert!(std::time::Instant::now() < limit, "{left} lost: {seen:?}");
+                let kind = match peer.try_recv() {
+                    Ok(Message::McpSessionOpen { .. }) => "open",
+                    Ok(Message::McpSessionUpdate { .. }) => "update",
+                    Ok(Message::McpSessionTerminate { .. }) => "terminate",
+                    Ok(Message::McpSessionSuspend { .. }) => "suspend",
+                    Ok(Message::McpSessionResume { .. }) => "resume",
+                    Ok(Message::McpToolDefinitionDriftAck { .. }) => "ack",
+                    Ok(Message::McpDiscover { .. }) => "discover",
+                    Ok(Message::McpHitlDecision { .. }) => "decision",
+                    Ok(Message::McpSessionCards { .. }) => continue,
+                    Err(shared::ipc::IpcError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    other => panic!("not a whole message: {other:?}"),
+                };
+                *seen.entry(kind).or_insert(0) += 1;
+                left -= 1;
+            }
+            seen
+        });
+        let big = serde_json::json!({"t": {"description": "x".repeat(200 * 1024)}}).to_string();
+        let mut waiting = Vec::new();
+        for _ in 0..ROUNDS {
+            let mut open = an_open();
+            open.tool_constraints_json = big.clone();
+            let c = Arc::clone(&client);
+            waiting.push(tokio::spawn(
+                async move { drop(c.open_session(open).await) },
+            ));
+            let c = Arc::clone(&client);
+            waiting.push(tokio::spawn(async move {
+                drop(c.discover_tools(a_discovery()).await);
+            }));
+            let sends: [Sending; 6] = [
+                Box::new({
+                    let big = big.clone();
+                    move |c| c.update_session(an_update(big.clone()))
+                }),
+                Box::new(|c| c.terminate_session("s", "cut")),
+                Box::new(|c| c.suspend_session("s", "pause", "a")),
+                Box::new(|c| c.resume_session("s", "a")),
+                Box::new(|c| c.ack_tool_drift("a".into(), "t".into(), "f".into())),
+                Box::new(|c| c.hitl_decision(a_decision()).map(drop)),
+            ];
+            for send in sends {
+                let c = Arc::clone(&client);
+                std::thread::spawn(move || send(&c).unwrap());
+            }
+        }
+        let seen = tokio::task::spawn_blocking(move || reader.join().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(seen.len(), PER_ROUND, "{seen:?}");
+        assert!(seen.values().all(|n| *n == ROUNDS), "{seen:?}");
+        for w in waiting {
+            w.abort();
+        }
     }
 
     /// Constraints above one message leave as `McpSessionCards` parts

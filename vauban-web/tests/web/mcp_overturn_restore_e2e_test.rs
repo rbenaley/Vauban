@@ -1001,7 +1001,10 @@ async fn an_overturn_whose_answer_is_lost_says_what_was_done() {
             let mut lock = crate::common::RowHold::lock_table(app, "user_groups").await;
             let (outcome, ()) = tokio::join!(decide, async {
                 lock.cancel_waiter("INSERT INTO \"user_groups\"").await;
-                lock.cancel_waiter("SELECT EXISTS").await;
+                // The members are read again after each wait.
+                for _ in 0..=vauban_web::services::mcp_lost_answer::LOOK_WAITS.len() {
+                    lock.cancel_waiter("SELECT EXISTS").await;
+                }
                 lock.commit().await;
             });
             outcome.unwrap()
@@ -1023,5 +1026,123 @@ async fn an_overturn_whose_answer_is_lost_says_what_was_done() {
             assert_eq!(said[1]["applied"], serde_json::Value::Null);
         }
     }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A contested removal of one group, its reviewer and a state whose audit
+/// accepts: (contestation, subject, group, reviewer, state, audit).
+async fn one_group_to_give_back(
+    app: &TestApp,
+    conn: &mut vauban_web::db::DbConnection,
+    prefix: &str,
+) -> (
+    vauban_web::models::access_contestation::AccessContestation,
+    i32,
+    i32,
+    i32,
+    vauban_web::AppState,
+    crate::common::AuditLog,
+) {
+    let author = create_admin_user(conn, &app.auth_service, &unique_name(prefix)).await;
+    let (c, subject) =
+        crate::web::mcp_contestation_claims_e2e_test::contested(app, conn, author.user.id).await;
+    let group = crate::fixtures::create_test_vauban_group(conn, &unique_name(prefix)).await;
+    let group_id: i32 = vauban_groups::table
+        .filter(vauban_groups::uuid.eq(group))
+        .select(vauban_groups::id)
+        .first(conn)
+        .await
+        .unwrap();
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(c.session_uuid)))
+        .set((
+            proxy_sessions::decision_source_group_id.eq(Some(group_id)),
+            proxy_sessions::decision_source_group_ids.eq(Some(serde_json::json!([group_id]))),
+        ))
+        .execute(conn)
+        .await
+        .unwrap();
+    let reviewer = create_admin_user(conn, &app.auth_service, &unique_name(prefix)).await;
+    let mut state = app.app_state.clone();
+    let audit = crate::common::fake_audit(&mut state, true);
+    state.access_client =
+        crate::web::mcp_handler_paths_e2e_test::access_losing(app, |_| false, |_| false);
+    (c, subject, group_id, reviewer.user.id, state, audit)
+}
+
+/// The group is given back, then the database refuses the last write of the
+/// overturn: the reviewer is not told that nothing changed, and the row says
+/// the restore once the database accepts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_an_overturn_whose_last_write_fails_is_not_said_undone() {
+    const NOTES: &str = "UPDATE \"access_contestations\" SET \"restore_applied_at\"";
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let (c, subject, group, reviewer, state, _audit) =
+        one_group_to_give_back(app, &mut conn, "ovl_last").await;
+    let mut groups = crate::common::RowHold::lock_table(app, "user_groups").await;
+    let decide = svc::overturn_contestation(&state, c.uuid, reviewer, "justified");
+    let (outcome, ()) = tokio::join!(decide, async {
+        groups.wait_for_waiter("INSERT INTO \"user_groups\"").await;
+        let mut row = crate::common::RowHold::take(app, "access_contestations", c.id).await;
+        groups.commit().await;
+        row.cancel_waiter(NOTES).await;
+        row.commit().await;
+    });
+    let outcome = outcome.expect("the overturn is made");
+    assert_eq!(outcome.restored.len(), 1);
+    assert!(outcome.not_restored.is_empty());
+    assert!(outcome.row.restore_applied_at.is_some());
+    assert!(member_of(app, subject, group).await);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let noted: Option<chrono::DateTime<chrono::Utc>> = access_contestations::table
+            .filter(access_contestations::id.eq(c.id))
+            .select(access_contestations::restore_applied_at)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        if noted.is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "never written");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The person who gets the group back cannot be read: no line could name
+/// them, so nothing is given back, and the page names the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_an_overturn_that_cannot_name_its_people_restores_nothing() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let (c, subject, group, reviewer, state, audit) =
+        one_group_to_give_back(app, &mut conn, "ovl_who").await;
+    // The table is locked right behind the decision, which waits for the
+    // check of its reviewer: the next reading of a user waits in turn.
+    let mut key = crate::common::RowHold::take_key(app, "users", reviewer).await;
+    let decide = svc::overturn_contestation(&state, c.uuid, reviewer, "justified");
+    let (outcome, ()) = tokio::join!(decide, async {
+        key.wait_for_waiter("UPDATE \"access_contestations\"").await;
+        let release = async {
+            key.wait_for_waiter("LOCK TABLE users").await;
+            key.commit().await;
+        };
+        let lock = crate::common::RowHold::lock_table(app, "users");
+        let (mut users, ()) = tokio::join!(lock, release);
+        users
+            .cancel_waiter("SELECT \"users\".\"uuid\" FROM \"users\"")
+            .await;
+        users.commit().await;
+    });
+    let outcome = outcome.unwrap();
+    assert!(outcome.restored.is_empty());
+    assert_eq!(outcome.not_restored.len(), 1);
+    assert!(outcome.row.restore_applied_at.is_none());
+    assert!(!member_of(app, subject, group).await);
+    let added = AuditEventType::GroupMemberAdded;
+    assert!(!audit.lock().unwrap().iter().any(|(t, _)| *t == added));
     test_db::cleanup(&mut conn).await;
 }

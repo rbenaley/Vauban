@@ -1239,6 +1239,116 @@ fn a_rollback_never_drops_a_kept_removal_author() {
     assert!(column.is_empty(), "{column:?}");
 }
 
+/// Migrations dated before the last one of the version already released
+/// (20261218120000), and that it did not have.
+const OLDER_DATED: [&str; 7] = [
+    "20261216090000",
+    "20261216170000",
+    "20261216190000",
+    "20261216190100",
+    "20261217090000",
+    "20261217090100",
+    "20261217090200",
+];
+const RELEASED: &str = "20261218120000";
+
+/// A database of the released version gets the migrations it misses, those
+/// dated before its last one included, and ends like a new database.
+#[test]
+fn a_database_of_the_released_version_gets_the_older_dated_migrations() {
+    let db = ScratchDb::create("released");
+    let mut conn = db.connect();
+    let (tmp, _) = migrations_before("20261218120001");
+    for entry in std::fs::read_dir(tmp.path()).expect("read copy") {
+        let path = entry.expect("dir entry").path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if OLDER_DATED.iter().any(|v| name.starts_with(v)) {
+            std::fs::remove_dir_all(&path).expect("not in the released version");
+        }
+    }
+    let released = FileBasedMigrations::from_path(tmp.path()).expect("file-based source");
+    run_with_source(&mut conn, released).expect("the released version");
+    let had = tracked_versions(&mut conn);
+    assert_eq!(had.iter().max().map(String::as_str), Some(RELEASED));
+    let missing: Vec<String> = embedded_versions()
+        .into_iter()
+        .filter(|v| !had.contains(v))
+        .collect();
+    assert!(OLDER_DATED.iter().all(|v| missing.contains(&v.to_string())));
+
+    let report = run(&mut conn).expect("upgrade");
+    assert_eq!(report.applied, missing);
+    assert_eq!(tracked_versions(&mut conn), embedded_versions());
+    let fresh = ScratchDb::create("released_fresh");
+    let mut new = fresh.connect();
+    run(&mut new).expect("fresh migrate");
+    assert_eq!(schema_snapshot(&mut conn), schema_snapshot(&mut new));
+}
+
+/// A visit cut by a group removal and an overturned contestation name a
+/// group deleted since, and another overturn gave no group back. The
+/// rollback of the migrations that allowed it keeps these rows as they are.
+#[test]
+fn a_rollback_keeps_the_overturns_and_visits_whose_group_is_gone() {
+    let db = ScratchDb::create("gone_group_down");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "ggd_s");
+    let group = id_of(
+        &mut conn,
+        "INSERT INTO vauban_groups (uuid, name) VALUES (gen_random_uuid(), 'ggd') RETURNING id",
+    );
+    for (n, given) in [("1", group.to_string()), ("2", "NULL".to_string())] {
+        let cut = visit(
+            &mut conn,
+            (subject, asset),
+            "mcp",
+            "terminated",
+            &format!("'D-{n}', NULL, NULL"),
+        );
+        conn.batch_execute(&format!(
+            "UPDATE proxy_sessions SET decision_source_group_id = {given} WHERE id = {cut}; \
+             INSERT INTO access_contestations (uuid, decision_id, session_uuid, subject_user_id, \
+             status, opened_by_id, open_reason, restore_group_id) \
+             SELECT gen_random_uuid(), 'D-{n}', uuid, {subject}, 'overturned', {subject}, \
+             'needed for the close', {given} FROM proxy_sessions WHERE id = {cut}"
+        ))
+        .unwrap();
+    }
+    conn.batch_execute(&format!("DELETE FROM vauban_groups WHERE id = {group}"))
+        .expect("a group that cut a visit can be deleted");
+    let records = |conn: &mut PgConnection| {
+        text_rows(
+            conn,
+            "SELECT s.decision_id || ' ' || coalesce(s.decision_source_group_id::text, '-') \
+             || ' ' || c.status || ' ' || coalesce(c.restore_group_id::text, '-') AS item \
+             FROM proxy_sessions s JOIN access_contestations c ON c.session_uuid = s.uuid \
+             ORDER BY s.decision_id",
+        )
+    };
+    let before = records(&mut conn);
+    let gone = format!("D-1 {group} overturned {group}");
+    assert_eq!(before, [gone, "D-2 - overturned -".to_string()]);
+
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    revert_down_to(&mut conn, &source, REMOVAL_BY);
+    assert_eq!(records(&mut conn), before);
+    // New rows obey the old rules again.
+    let bad = conn.batch_execute(&format!(
+        "INSERT INTO access_contestations (uuid, decision_id, session_uuid, subject_user_id, \
+         status, opened_by_id, open_reason) SELECT gen_random_uuid(), 'D-3', uuid, {subject}, \
+         'overturned', {subject}, 'needed for the close' FROM proxy_sessions LIMIT 1"
+    ));
+    assert!(
+        bad.unwrap_err()
+            .to_string()
+            .contains("contestation_overturn_has_group")
+    );
+
+    run(&mut conn).expect("and forward again");
+    assert_eq!(records(&mut conn), before);
+}
+
 // ==================== digests of MCP recordings (20261226150000) ====================
 
 /// The upgrade keeps the journal digest of the MCP recordings already

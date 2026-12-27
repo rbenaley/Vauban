@@ -603,6 +603,8 @@ mod tests {
     #[test]
     fn gwt_mandate_postgres_write_through() {
         let src = include_str!("mcp_pdp.rs");
+        // Its production half: this test must not find its own words.
+        let src = src.split("\nmod tests {").next().unwrap();
         assert!(
             src.contains("mcp_mandates")
                 && src.contains("load_into_ram")
@@ -1210,6 +1212,54 @@ mod tests {
         lock_store().remove(&sid);
     }
 
+    /// A settle the database refused is answered as an error, so the proxy
+    /// sends it again: the second one is stored, and a restart of access
+    /// reads the step as done, not as still running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_the_database_refused_is_stored_by_its_retry() {
+        let pool = test_pool().await;
+        let sid = sid();
+        let sealed = handle(
+            Some(&pool),
+            AccessRequest::SealMcpMandate {
+                session_id: sid.clone(),
+                mandate_id: "m-retry".into(),
+                asset_id: "asset-1".into(),
+                contract_json: contract_json(),
+                now_unix: 1_000.0,
+            },
+        )
+        .await;
+        assert!(matches!(sealed, AccessResponse::McpMandateSealed { .. }));
+        let allowed = handle(Some(&pool), echo_check(&sid, "m-retry", "r1")).await;
+        let AccessResponse::McpCheckStepAllowed { call_digest, .. } = allowed else {
+            panic!("the step runs: {allowed:?}");
+        };
+        let settle = || AccessRequest::SettleMcpMandateStep {
+            session_id: sid.clone(),
+            mandate_id: "m-retry".into(),
+            run_id: "r1".into(),
+            call_digest: call_digest.clone(),
+            outcome: "committed".into(),
+            result_json: "{}".into(),
+        };
+        let refused = handle(Some(&dead_pool()), settle()).await;
+        assert!(matches!(refused, AccessResponse::Error(_)), "{refused:?}");
+        let again = handle(Some(&pool), settle()).await;
+        assert!(matches!(again, AccessResponse::McpMandateAck), "{again:?}");
+        // As after a restart: only the database remembers.
+        lock_store().remove(&sid);
+        load_into_ram(&pool, &sid).await.unwrap();
+        {
+            let store = lock_store();
+            let read = &store[&sid];
+            assert!(read.inflight.is_none(), "nothing is running");
+            assert!(read.steps[0].consumed, "the step is done");
+        }
+        lock_store().remove(&sid);
+        delete_mandate_row(&pool, &sid).await;
+    }
+
     /// A row access cannot read as a mission stays for an operator to look
     /// at: a settle that finds nothing in memory erases nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1346,7 +1396,7 @@ mod tests {
         .unwrap();
         let mut idle = IdleSweep {
             last: std::time::Instant::now(),
-            period: std::time::Duration::from_secs(1),
+            period: std::time::Duration::from_secs(60),
             clock: just_past_the_first_expiry,
         };
         let timed = |idle: &mut IdleSweep| {
@@ -1355,7 +1405,7 @@ mod tests {
             start.elapsed()
         };
         assert!(timed(&mut idle) < IDLE_SWEEP_LIMIT, "not due: no wait");
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        idle.last = std::time::Instant::now() - idle.period;
         let held = timed(&mut idle);
         assert!(held >= IDLE_SWEEP_LIMIT, "it did try: {held:?}");
         assert!(held < IDLE_SWEEP_LIMIT * 3, "{held:?}");

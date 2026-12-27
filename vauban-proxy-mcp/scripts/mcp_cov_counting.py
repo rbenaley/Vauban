@@ -32,11 +32,25 @@ def _ran_before(n, da):
     return bool(above) and da[max(above)] > 0
 
 
+STRING = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)\'')
+
+
+def _still_open(lines, first, n):
+    """The parenthesis line `first` ends with is not closed before line `n`."""
+    depth = 0
+    for text in lines[first - 1 : n - 1]:
+        bare = STRING.sub("", text)
+        depth += bare.count("(") - bare.count(")")
+        if depth <= 0:
+            return False
+    return True
+
+
 def _in_a_log_that_ran(lines, n, da):
     for m in range(n - 1, max(n - 40, 0), -1):
         text = lines[m - 1].strip()
         if LOG_OPEN.search(text):
-            return da.get(m, 0) > 0
+            return da.get(m, 0) > 0 and _still_open(lines, m, n)
         if text.endswith((";", "{", "}")):
             return False
     return False
@@ -52,3 +66,31 @@ def counted_apart(lines, n, da):
     if CLOSING.match(text) or (ERROR_ONLY.match(text) and _balanced(text)):
         return _ran_before(n, da)
     return False
+
+
+FN = re.compile(r"^\s*(pub(\([^)]*\))? )?((const|async|unsafe) )*fn \w+")
+
+
+def _has_body(src, at):
+    """The function at line index `at` has a body: a `{` comes before the `;`
+    that ends the signature of a trait."""
+    depth = 0
+    for line in src[at:]:
+        for c in STRING.sub("", line.split("//", 1)[0]):
+            if c in "([":
+                depth += 1
+            elif c in ")]":
+                depth -= 1
+            elif c == "{" and depth == 0:
+                return True
+            elif c == ";" and depth == 0:
+                return False
+    return False
+
+
+def never_measured(measured, src, cutoff):
+    """A file with functions that the report does not name was not built, or
+    not with coverage: its 0 lines are no 100 %."""
+    return not measured and any(
+        FN.match(line) and _has_body(src, i) for i, line in enumerate(src[: cutoff - 1])
+    )

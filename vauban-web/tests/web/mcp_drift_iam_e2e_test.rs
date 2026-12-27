@@ -571,6 +571,25 @@ fn attack_the_end_of_a_sanction_is_never_given_up() {
     assert!(!left.contains("until_done("));
 }
 
+/// Attack: the database is away for longer than the retries of a refusal. A
+/// drift is not forgotten, and no group goes before the visit keeps it: one
+/// taken and not kept would come back at the next directory login.
+#[test]
+fn attack_a_group_removed_after_a_long_outage_is_still_withheld_from_the_directory() {
+    let src = include_str!("../../src/services/mcp_drift.rs");
+    let of = |name: &str| {
+        let body = src.split(name).nth(1).unwrap();
+        body.split("\n}\n").next().unwrap()
+    };
+    let sanction = of("async fn cut_and_sanction(");
+    for body in [of("pub async fn apply_mandate_drift("), sanction] {
+        assert!(!body.contains("until_done("), "given up after a while");
+    }
+    let at = |what: &str| sanction.find(what).unwrap_or_else(|| panic!("{what}"));
+    assert!(at("until_it_is(\"cut of a drift\"") < at("mcp_drift_hold::keep_groups("));
+    assert!(at("mcp_drift_hold::keep_groups(") < at("remove_group_audited("));
+}
+
 #[tokio::test]
 #[serial]
 async fn apply_suspend_group_removes_membership() {

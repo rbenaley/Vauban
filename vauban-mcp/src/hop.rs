@@ -238,6 +238,49 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// A bastion that does not end the refused visit, or never answers: the
+    /// client is not held, and an error is not read as an end.
+    #[tokio::test]
+    async fn a_refused_visit_that_cannot_be_ended_holds_nobody() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bastion = format!("http://{}", door.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            let mut open = Vec::new();
+            for answers in [true, true, false] {
+                let (mut tcp, _) = door.accept().await.unwrap();
+                let mut head = vec![0; 4096];
+                let n = tcp.read(&mut head).await.unwrap();
+                let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                asked.push(head.lines().next().unwrap_or_default().to_string());
+                if answers {
+                    let no = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    tcp.write_all(no).await.unwrap();
+                } else {
+                    open.push(tcp);
+                }
+            }
+            (asked, open)
+        });
+        let client = reqwest::Client::new();
+        let key = SecretString::from("vbn_test".to_string());
+        let id = uuid::Uuid::from_u128(7);
+        let said = close_session(&client, &bastion, &key, id)
+            .await
+            .unwrap_err();
+        assert!(said.contains("503"), "{said}");
+        for _ in 0..2 {
+            let begun = std::time::Instant::now();
+            close_refused(&client, &bastion, &key, Some(id)).await;
+            assert!(begun.elapsed() < crate::visit::CLOSE_WITHIN * 2);
+        }
+        let (asked, _open) = served.await.unwrap();
+        let wanted = format!("POST /api/v1/sessions/{id}/terminate HTTP/1.1");
+        assert_eq!(asked, vec![wanted; 3]);
+    }
+
     #[test]
     fn a_refusal_says_what_vauban_said() {
         let said = refusal(

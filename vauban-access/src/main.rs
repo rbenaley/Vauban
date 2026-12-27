@@ -1003,6 +1003,23 @@ mod tests {
         assert_eq!(body.matches("idle_sweep.turn(").count(), 1);
     }
 
+    /// Expired missions leave the database at boot, whatever its answer, and
+    /// then every minute; MCP rules lose the names of tools gone meanwhile.
+    #[test]
+    fn a_start_sweeps_the_expired_missions_and_prunes_the_rules() {
+        let src = include_str!("main.rs");
+        let src = &src[..src.find("\nmod tests {").unwrap()];
+        let ready = src.find("Resources opened, preparing to enter").unwrap();
+        for step in [
+            "rt.block_on(vauban_access::mcp_rule_tools::prune_at_boot(&pool));",
+            "rt.block_on(vauban_access::mcp_pdp::sweep_expired(",
+            "vauban_access::mcp_pdp::spawn_expiry_sweep(rt.handle(), pool.clone());",
+        ] {
+            assert_eq!(src.matches(step).count(), 1, "{step}");
+            assert!(src.find(step).unwrap() < ready, "{step}");
+        }
+    }
+
     // ==================== No-enforcer deny-by-default test ====================
 
     #[test]

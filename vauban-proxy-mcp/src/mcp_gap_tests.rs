@@ -470,7 +470,7 @@ async fn attack_a_drift_landing_during_the_access_round_trip_stops_the_call() {
 struct WebSide {
     web: shared::ipc::IpcChannel,
     shutdown: tokio::sync::broadcast::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<ExitCode>,
     heard: Vec<Message>,
 }
 
@@ -523,7 +523,7 @@ impl WebSide {
 
     async fn stop(self) {
         self.shutdown.send(()).unwrap();
-        self.task.await.unwrap();
+        assert_eq!(self.task.await.unwrap(), ExitCode::SUCCESS);
     }
 }
 
@@ -1057,10 +1057,10 @@ async fn web_handlers_ignore_what_is_not_theirs() {
     assert!(!live(&e).terminated);
 }
 
-/// Web sends an open and closes its end while the open waits: the reply
-/// cannot be written, and the loop goes on until shutdown.
+/// Web leaves while an open waits: the loop ends at once, for the proxy to
+/// be started again, and does not wait for the open.
 #[tokio::test]
-async fn the_web_loop_survives_a_reply_web_no_longer_reads() {
+async fn a_web_gone_while_an_open_waits_ends_the_loop() {
     let e = E2e::start(Mode::default()).await;
     let (side, released) = send_held_open(&e, "s-gone").await;
     wait_until("the open is read", || {
@@ -1069,53 +1069,163 @@ async fn the_web_loop_survives_a_reply_web_no_longer_reads() {
     .await;
     let WebSide {
         web,
-        shutdown,
+        shutdown: _shutdown,
         task,
         ..
     } = side;
     drop(web);
-    released.store(true, std::sync::atomic::Ordering::SeqCst);
-    wait_until("the open is answered", || {
-        !e.state.lock_inner().busy_visits.contains_key("s-gone")
-    })
-    .await;
-    wait_until("the reply is written to the closed pipe", || {
-        e.state.lock_inner().web_replies_failed >= 1
-    })
-    .await;
-    assert!(!task.is_finished(), "a failed reply does not stop the loop");
-    shutdown.send(()).unwrap();
-    tokio::time::timeout(crate::test_support::WAIT_LIMIT, task)
+    let code = tokio::time::timeout(crate::test_support::WAIT_LIMIT, task)
         .await
-        .expect("the loop stops")
+        .expect("the loop ends")
         .unwrap();
+    assert_eq!(code, ExitCode::from(EXIT_CODE_RESPAWN as u8));
+    assert!(!released.load(std::sync::atomic::Ordering::SeqCst));
 }
 
-/// Web's end of the channel is gone: the loop reads an error, not a
-/// message, and still stops at shutdown.
+/// Web does not read while the proxy has more to tell it than the pipe
+/// holds: the cut web sends is applied all the same. Both would otherwise
+/// wait for each other for ever.
 #[tokio::test]
-async fn the_web_loop_survives_a_closed_channel_and_stops_at_shutdown() {
+async fn attack_a_web_that_does_not_read_never_stops_its_cuts() {
     let e = E2e::start(Mode::default()).await;
     let (leaf, web) = shared::ipc::IpcChannel::pair().unwrap();
-    drop(web);
     let (shutdown, shutdown_rx) = tokio::sync::broadcast::channel(1);
-    let (_notify_tx, notify_rx) = tokio::sync::mpsc::unbounded_channel();
-    let task = tokio::spawn(web_ipc_loop(
-        leaf,
-        shutdown_rx,
-        e.state.clone(),
-        None,
-        None,
-        None,
-        notify_rx,
-    ));
-    // On this single-threaded runtime the loop runs its first read now.
-    tokio::task::yield_now().await;
+    let (notify, notify_rx) = tokio::sync::mpsc::unbounded_channel();
+    for _ in 0..8 {
+        notify
+            .send(Message::McpSessionStateNotify {
+                session_id: "s".into(),
+                status: "suspended".into(),
+                reason: "x".repeat(200 * 1024),
+            })
+            .unwrap();
+    }
+    let state = e.state.clone();
+    let looped = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(web_ipc_loop(
+            leaf,
+            shutdown_rx,
+            state,
+            None,
+            None,
+            None,
+            notify_rx,
+        ))
+    });
+    web.send(&terminate(&e.sid)).unwrap();
+    wait_until("the cut is applied", || is_terminated(&e)).await;
     shutdown.send(()).unwrap();
-    tokio::time::timeout(crate::test_support::WAIT_LIMIT, task)
+    assert_eq!(looped.join().unwrap(), ExitCode::SUCCESS);
+}
+
+/// One run of the control loop over `leaf`, with nothing else attached.
+async fn control_loop(leaf: shared::ipc::IpcChannel, shutdown: bool) -> ExitCode {
+    let e = E2e::start(Mode::default()).await;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let (_notify_tx, notify_rx) = tokio::sync::mpsc::unbounded_channel();
+    if shutdown {
+        shutdown_tx.send(()).unwrap();
+    }
+    let state = e.state.clone();
+    let run = web_ipc_loop(leaf, shutdown_rx, state, None, None, None, notify_rx);
+    tokio::time::timeout(crate::test_support::WAIT_LIMIT, run)
         .await
-        .expect("the loop stops")
+        .expect("the loop ends")
+}
+
+/// Web is gone: the proxy ends to be started again, and does not go on
+/// serving visits nobody can cut. A stop asked by the supervisor stays a
+/// stop.
+#[tokio::test]
+async fn a_closed_control_pipe_ends_the_proxy_unless_vauban_stops() {
+    for shutdown in [false, true] {
+        let (leaf, web) = shared::ipc::IpcChannel::pair().unwrap();
+        drop(web);
+        let wanted = if shutdown {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(EXIT_CODE_RESPAWN as u8)
+        };
+        assert_eq!(control_loop(leaf, shutdown).await, wanted);
+    }
+}
+
+/// A frame that cannot be read hides where the next one starts: a cut sent
+/// after it may never be seen. The proxy ends instead of going on.
+#[tokio::test]
+async fn attack_an_unreadable_control_frame_ends_the_proxy() {
+    let too_long = u32::try_from(shared::ipc::MAX_MESSAGE_SIZE + 1).unwrap();
+    let frames: [Vec<u8>; 3] = [
+        0u32.to_le_bytes().to_vec(),
+        too_long.to_le_bytes().to_vec(),
+        [&4u32.to_le_bytes()[..], &[0xff; 4]].concat(),
+    ];
+    for frame in frames {
+        let (leaf, web) = shared::ipc::IpcChannel::pair().unwrap();
+        {
+            use std::io::Write;
+            use std::os::fd::FromRawFd;
+            // SAFETY: `web` owns the descriptor and outlives this block; the
+            // file is never dropped, so nothing is closed twice.
+            let file = unsafe { std::fs::File::from_raw_fd(web.write_fd()) };
+            std::mem::ManuallyDrop::new(file).write_all(&frame).unwrap();
+        }
+        web.send(&Message::McpSessionTerminate {
+            request_id: 1,
+            session_id: "s".into(),
+            reason: "cut".into(),
+        })
         .unwrap();
+        let code = control_loop(leaf, false).await;
+        assert_eq!(code, ExitCode::from(EXIT_CODE_RESPAWN as u8), "{frame:?}");
+    }
+}
+
+/// The process ends with the lost control pipe, though its main work goes
+/// on; without that pipe, or while it holds, the main work decides.
+#[tokio::test]
+async fn a_lost_control_pipe_ends_the_process_at_once() {
+    use tokio::sync::oneshot;
+    let respawn = ExitCode::from(EXIT_CODE_RESPAWN as u8);
+    let (tx, rx) = oneshot::channel();
+    tx.send(respawn).unwrap();
+    let ends = until_a_link_ends(std::future::pending(), Some(rx));
+    let code = tokio::time::timeout(Duration::from_secs(5), ends).await;
+    assert_eq!(code.expect("it does not wait for the work"), respawn);
+    // It ended well, a shutdown: the work ends in its own time. No pipe at
+    // all: the same.
+    let work = async || {
+        tokio::task::yield_now().await;
+        ExitCode::FAILURE
+    };
+    let (tx, rx) = oneshot::channel();
+    tx.send(ExitCode::SUCCESS).unwrap();
+    assert_eq!(until_a_link_ends(work(), Some(rx)).await, ExitCode::FAILURE);
+    assert_eq!(until_a_link_ends(work(), None).await, ExitCode::FAILURE);
+    let (_tx, rx) = oneshot::channel();
+    assert_eq!(
+        until_a_link_ends(std::future::ready(ExitCode::FAILURE), Some(rx)).await,
+        ExitCode::FAILURE
+    );
+}
+
+/// Attack: the loop that carries the cuts panics. The process does not run
+/// on deaf: it ends and is started again with its pipe.
+#[tokio::test]
+async fn a_control_loop_that_panics_ends_the_process() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<ExitCode>();
+    let control = tokio::spawn(async move {
+        let _ended = tx;
+        panic!("a message nobody foresaw");
+    });
+    let ends = until_a_link_ends(std::future::pending(), Some(rx));
+    let code = tokio::time::timeout(Duration::from_secs(5), ends).await;
+    assert_eq!(code.unwrap(), ExitCode::from(EXIT_CODE_RESPAWN as u8));
+    assert!(control.await.unwrap_err().is_panic());
 }
 
 // ---- 13.5 / 13.4: how a mission and a recording end --------------------
@@ -1339,6 +1449,125 @@ async fn attack_a_mission_that_takes_the_place_of_a_done_one_is_checked_by_acces
     .unwrap();
     assert!(matches!(allow, HitlAllow::Step(s) if s.mandate_id == "m-next"));
     assert_eq!(*asked.lock().unwrap(), ["m-next"]);
+}
+
+/// A done mission gives its answer again, as often as it is asked while its
+/// approval lasts: access, which judges no step of a done mission, is not
+/// asked, and the agent is not told to send the call again without end. One
+/// that was interrupted gives none, and its call is no drift.
+#[tokio::test]
+async fn e2e_a_done_mission_gives_its_answer_again() {
+    use crate::mcp_fix_e2e_tests::{decide, first_hitl_call, pending_status};
+    let mut e = hitl_session(true).await;
+    let ticket = first_hitl_call(&mut e, sealed_call("one")).await;
+    let (guard, _) = access_with_a_mission();
+    e.state.access_guard = Some(guard);
+    decide(&e, &ticket, "approve", "admin-e2e").await;
+    let (_, first) = e.call("echo", json!({"msg": "one"})).await;
+    assert!(first.get("result").is_some(), "{first}");
+    wait_until("the mission is done", || {
+        let live = live(&e);
+        live.mandate.as_ref().is_some_and(mandate::all_steps_done)
+    })
+    .await;
+    for _ in 0..3 {
+        let (_, again) = e.call("echo", json!({"msg": "one"})).await;
+        assert_eq!(again["result"], first["result"], "{again}");
+    }
+    assert_eq!(e.up.tool_calls(), 1);
+    {
+        let mut g = e.state.lock_inner();
+        let live = g.sessions.get_mut(&e.sid).unwrap();
+        live.mandate.as_mut().unwrap().interrupted = Some("1".into());
+    }
+    for why in ["mission_interrupted", "require_plan_story_for_human"] {
+        let (_, out) = e.call("echo", json!({"msg": "one"})).await;
+        assert_eq!(out["error"]["data"]["reason"], why, "{out}");
+        assert_eq!(pending_status(&e, &ticket), None, "the approval is spent");
+    }
+    assert_eq!(e.up.tool_calls(), 1);
+    assert!(!live(&e).terminated, "no drift");
+}
+
+/// A visit whose mission of two steps is done, its ticket, and the answer
+/// of each step.
+async fn a_done_mission_of_two_steps() -> (E2e, String, [(Value, Value); 2]) {
+    use crate::mcp_fix_e2e_tests::{decide, first_hitl_call};
+    let mut e = hitl_session(true).await;
+    let mut plan = sealed_call("one");
+    let steps = plan["vauban"]["contract"]["steps"].as_array_mut().unwrap();
+    let mut second = steps[0].clone();
+    second["step_id"] = json!("2");
+    second["arguments"] = json!({"msg": "two"});
+    steps.push(second);
+    plan["vauban"]["contract"]["edges"] = json!([["1", "2"]]);
+    let ticket = first_hitl_call(&mut e, plan).await;
+    let (guard, _) = access_with_a_mission();
+    e.state.access_guard = Some(guard);
+    decide(&e, &ticket, "approve", "admin-e2e").await;
+    let mut said = Vec::new();
+    for msg in ["one", "two"] {
+        let args = json!({ "msg": msg });
+        let (_, out) = e.call("echo", args.clone()).await;
+        assert!(out.get("result").is_some(), "{msg}: {out}");
+        said.push((args, out["result"].clone()));
+    }
+    wait_until("the mission is done", || {
+        let live = live(&e);
+        live.mandate.as_ref().is_some_and(mandate::all_steps_done)
+    })
+    .await;
+    assert_eq!(e.up.tool_calls(), 2);
+    (e, ticket, said.try_into().unwrap())
+}
+
+/// The answer of any step may be lost, the last one included: each is given
+/// again, with the ticket or without, and nothing runs twice.
+#[tokio::test]
+async fn e2e_every_step_of_a_done_mission_gives_its_answer_again() {
+    use crate::mcp_fix_e2e_tests::with_pending;
+    let (e, ticket, said) = a_done_mission_of_two_steps().await;
+    for (args, first) in said.iter().rev().chain(&said) {
+        let (_, bare) = e.call("echo", args.clone()).await;
+        let named = with_pending(args.clone(), &ticket);
+        let (_, named) = e.rpc("tools/call", named).await;
+        for again in [bare, named] {
+            assert_eq!(&again["result"], first, "{again}");
+        }
+    }
+    assert_eq!(e.up.tool_calls(), 2);
+}
+
+/// Attack: the ticket of a done mission is shown for a call nobody approved,
+/// or after its time. Nothing runs, and nothing is answered in its name.
+#[tokio::test]
+async fn attack_the_ticket_of_a_done_mission_covers_no_other_call() {
+    use crate::mcp_fix_e2e_tests::{pending_status, with_pending};
+    let (e, ticket, said) = a_done_mission_of_two_steps().await;
+    let other = json!({"msg": "three"});
+    let named = with_pending(other.clone(), &ticket);
+    let (_, out) = e.rpc("tools/call", named).await;
+    assert_eq!(
+        out["error"]["data"]["reason"], "hitl_args_mismatch",
+        "{out}"
+    );
+    let (_, out) = e.call("echo", other).await;
+    let reason = &out["error"]["data"]["reason"];
+    assert_eq!(reason, "require_plan_story_for_human", "{out}");
+    assert!(pending_status(&e, &ticket).is_some(), "the ticket is kept");
+    let (_, again) = e.call("echo", said[1].0.clone()).await;
+    assert_eq!(again["result"], said[1].1, "{again}");
+    {
+        let mut g = e.state.lock_inner();
+        let live = g.sessions.get_mut(&e.sid).unwrap();
+        live.hitl_pendings.get_mut(&ticket).unwrap().expires_at = unix_now() - 1.0;
+    }
+    for (args, _) in &said {
+        let (_, out) = e.call("echo", args.clone()).await;
+        assert!(out.get("result").is_none(), "{out}");
+    }
+    assert_eq!(e.up.tool_calls(), 2);
+    assert!(!live(&e).terminated, "no drift");
 }
 
 /// The mission ended between the two looks: the call is not judged by the

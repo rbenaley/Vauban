@@ -18,6 +18,8 @@
 # line: it is not stale when a run happens to cover it, but it is stale as
 # soon as the line no longer holds <text> (the code moved under the number).
 # A `[race]` marker without its text is refused.
+# A file with functions that the report does not name fails: nothing ran it
+# with coverage, and its 0 lines are no 100 %.
 # Lines the compiler counts apart from the code they hang on are left out and
 # their number is printed (mcp_cov_counting.py says which and why).
 set -euo pipefail
@@ -57,6 +59,9 @@ if [[ "${MCP_FIX_COV_SKIP_RUN:-0}" != "1" ]]; then
   cargo llvm-cov --no-report -p vauban-access -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-proxy-mcp -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-supervisor -- --test-threads=1
+  cargo llvm-cov --no-report -p vauban-mcp -- --test-threads=1
+  cargo llvm-cov --no-report -p vauban-audit -- --test-threads=1
+  cargo llvm-cov --no-report -p vauban-web-evidence -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-web --lib --bins -- --test-threads=1
   # Besides the MCP suites: the JIT revoke cascade and duration clamp end
   # suspended MCP sessions, cutting events end live sessions of every
@@ -75,12 +80,16 @@ if [[ "${MCP_FIX_COV_SKIP_RUN:-0}" != "1" ]]; then
   cargo llvm-cov report --lcov --output-path "$lcov"
 fi
 
-changed="$(git diff --name-only "$base" -- shared/src vauban-vault/src vauban-access/src vauban-proxy-mcp/src vauban-web/src vauban-supervisor/src | grep '\.rs$' || true)"
+sources=(shared/src vauban-vault/src vauban-access/src vauban-proxy-mcp/src vauban-web/src
+  vauban-supervisor/src vauban-mcp/src vauban-audit/src vauban-web-evidence/src)
+# A new file git does not know yet is changed too, every line of it.
+changed="$({ git diff --name-only "$base" -- "${sources[@]}"
+  git ls-files --others --exclude-standard -- "${sources[@]}"; } | grep '\.rs$' | sort -u || true)"
 
 export PYTHONPATH="$root/vauban-proxy-mcp/scripts" PYTHONDONTWRITEBYTECODE=1
 python3 - "$lcov" "$base" "$exceptions" "${FULL_FILES[*]}" "$changed" "$upstream" <<'PY'
 import os, re, subprocess, sys
-from mcp_cov_counting import counted_apart
+from mcp_cov_counting import counted_apart, never_measured
 
 lcov_path, base, exc_path, full_raw, changed_raw, upstream = sys.argv[1:7]
 root = os.getcwd()
@@ -142,9 +151,13 @@ def test_cutoff(path):
     return len(lines) + 1
 
 def test_only(path):
-    return re.search(r"(_tests?\.rs|/test_upstream\.rs|/tests/.*\.rs)$", path) is not None
+    return re.search(r"([_/]tests?\.rs|/test_upstream\.rs|/tests/.*\.rs)$", path) is not None
 
 def diff_lines(ref, path):
+    known = subprocess.run(["git", "ls-files", "--error-unmatch", "--", path],
+                           capture_output=True, check=False).returncode == 0
+    if not known:
+        return set(range(1, sum(1 for _ in open(path, encoding="utf-8")) + 1))
     out = subprocess.run(["git", "diff", "-U0", ref, "--", path],
                          capture_output=True, text=True, check=True).stdout
     nums = set()
@@ -169,6 +182,10 @@ def check(path, wanted):
     cutoff = test_cutoff(path)
     src_lines = open(path, encoding="utf-8").read().splitlines()
     da = hits.get(path, {})
+    if never_measured(da, src_lines, cutoff):
+        print(f"FAIL {path}: not in the coverage report")
+        fail = True
+        return
     lines = [n for n in sorted(da) if n < cutoff and (wanted is None or n in wanted)
              and not excluded(path, n, src_lines)]
     hang = {n for n in lines if counted_apart(src_lines, n, da)}

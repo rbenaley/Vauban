@@ -918,7 +918,10 @@ async fn attack_disapproval_during_a_call_refuses_the_next_one() {
     })
     .await;
     let (in_flight, ()) = tokio::join!(e.call("echo", json!({"msg": "slow"})), async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The server has the call.
+        while e.up.tool_calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         disapprove_live(&e, &["delete_task"], "echo").await;
     });
     assert!(in_flight.1.get("result").is_some(), "{}", in_flight.1);

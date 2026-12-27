@@ -842,6 +842,51 @@ async fn e2e_a_change_whose_answer_is_lost_is_never_called_not_applied() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Limit: over the API too, the name of an MCP rule is measured as it is
+/// stored, before anything is announced. A rule of other protocols is as it
+/// was.
+#[tokio::test]
+#[serial]
+async fn limit_an_api_rule_name_is_measured_as_stored() {
+    use vauban_web::handlers::web::RULE_NAME_MAX;
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_name").await;
+    let r = rule(app, &f, (pg(&[]), None, None)).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let put = async |name: &str| {
+        server
+            .put(&format!("/api/v1/access-rules/{r}"))
+            .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+            .json(&json!({ "name": name }))
+            .await
+            .status_code()
+            .as_u16()
+    };
+    // `&` is stored as `&amp;`: five characters.
+    let (fits, over) = ("a".repeat(RULE_NAME_MAX - 5), "a".repeat(RULE_NAME_MAX - 4));
+    assert_eq!(put(&format!("{over}&")).await, 400);
+    assert_eq!(put("   ").await, 400);
+    let ug: Uuid = vauban_groups::table
+        .filter(vauban_groups::id.eq(f.ug_id))
+        .select(vauban_groups::uuid)
+        .first(&mut app.get_conn().await)
+        .await
+        .unwrap();
+    let made = server
+        .post("/api/v1/access-rules")
+        .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+        .json(&json!({"name": format!("{over}&"), "user_group_uuid": ug,
+            "asset_group_uuid": f.ag_uuid, "allowed_protocols": ["mcp"]}))
+        .await;
+    assert_eq!(made.status_code().as_u16(), 400, "{}", made.text());
+    assert!(log.lock().unwrap().is_empty(), "nothing is announced");
+    assert_eq!(put(&format!("{fits}&")).await, 200);
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The rule is gone although the answer was lost: the visits it covered end
 /// with the request, from its page and from the page of all the rules.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1185,5 +1230,251 @@ async fn limit_the_note_of_a_decision_is_bounded_and_a_failure_names_no_cause() 
 
     post(app, &app.server, &judge, &path, &extra).await;
     assert_eq!(status(&mut conn).await, "upheld");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: vauban-access answers with an error, and its write lands a moment
+/// later. The log does not deny it and the administrator is not told that it
+/// failed: they would leave a tool given, or give it twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_rule_change_that_lands_after_its_error_is_not_denied() {
+    use vauban_web::handlers::web::RULE_CHANGE_UNKNOWN;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let f = fixture(app, "ra_late").await;
+    mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    state.access_client = access_failing(app, |r| {
+        matches!(
+            r,
+            AccessRequest::CreateAccessRule { .. }
+                | AccessRequest::UpdateAccessRule { .. }
+                | AccessRequest::DeleteAccessRule { .. }
+        )
+    });
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let whole = TestServer::new(build_test_router(app.app_state.clone())).unwrap();
+    let the_rule = async || -> Uuid {
+        let mut conn = app.get_conn().await;
+        let of_it = access_rules::table.filter(access_rules::user_group_id.eq(f.ug_id));
+        of_it
+            .select(access_rules::uuid)
+            .first(&mut conn)
+            .await
+            .unwrap()
+    };
+    // The same request, done by a vauban-access that answers: the late write.
+    let late = async |of: AuditEventType, path: &str, saves: bool| {
+        while lines(&log, of).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // After the first look, which finds nothing.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if saves {
+            save(app, &whole, &f, path).await;
+        } else {
+            post(app, &whole, &f.admin, path, &[]).await;
+        }
+    };
+    for of in [
+        AuditEventType::AccessRuleCreated,
+        AuditEventType::AccessRuleUpdated,
+        AuditEventType::AccessRuleDeleted,
+    ] {
+        let path = match of {
+            AuditEventType::AccessRuleCreated => "/sessions/mcp/access".to_string(),
+            AuditEventType::AccessRuleUpdated => {
+                let r = the_rule().await;
+                let old = access_rules::table.filter(access_rules::uuid.eq(r));
+                diesel::update(old)
+                    .set(access_rules::name.eq("another name"))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                format!("/sessions/mcp/access/{r}/edit")
+            }
+            _ => format!("/sessions/mcp/access/{}/delete", the_rule().await),
+        };
+        let saves = of != AuditEventType::AccessRuleDeleted;
+        let asked = async {
+            if saves {
+                save(app, &server, &f, &path).await
+            } else {
+                flash_of(&post(app, &server, &f.admin, &path, &[]).await)
+            }
+        };
+        let (said, ()) = tokio::join!(asked, late(of, &path, saves));
+        assert!(said.contains(RULE_CHANGE_UNKNOWN), "{of:?}: {said}");
+        let told = lines(&log, of);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(rules_of(app, &f).await, i64::from(saves), "{of:?}");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Battle: an edit gets an error and another administrator edits the same
+/// rule before it is read again. Nobody can tell what the first one did: the
+/// log says so, and never that it was not made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn battle_an_edit_overtaken_before_it_is_read_again_is_in_doubt() {
+    use vauban_web::handlers::web::RULE_CHANGE_UNKNOWN;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let f = fixture(app, "ra_over").await;
+    mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+    save(app, &app.server, &f, "/sessions/mcp/access").await;
+    let of_it = access_rules::table.filter(access_rules::user_group_id.eq(f.ug_id));
+    let r: Uuid = of_it
+        .select(access_rules::uuid)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    state.access_client =
+        access_failing(app, |r| matches!(r, AccessRequest::UpdateAccessRule { .. }));
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let (ug, ag) = (f.ug_id.to_string(), f.ag_id.to_string());
+    let form = [
+        ("name", "the first one"),
+        ("user_group_id", ug.as_str()),
+        ("asset_group_id", ag.as_str()),
+        ("is_active", "true"),
+    ];
+    let path = format!("/sessions/mcp/access/{r}/edit");
+    let asked = async { flash_of(&post(app, &server, &f.admin, &path, &form).await) };
+    let other = async {
+        while lines(&log, AuditEventType::AccessRuleUpdated).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        diesel::update(access_rules::table.filter(access_rules::uuid.eq(r)))
+            .set((
+                access_rules::name.eq("the other one"),
+                access_rules::updated_at.eq(chrono::Utc::now()),
+            ))
+            .execute(&mut app.get_conn().await)
+            .await
+            .unwrap();
+    };
+    let (said, ()) = tokio::join!(asked, other);
+    assert!(said.contains(RULE_CHANGE_UNKNOWN), "{said}");
+    let told = lines(&log, AuditEventType::AccessRuleUpdated);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[1]["applied"], Value::Null, "{told:?}");
+    assert_eq!(told[1]["reason"], "outcome_unknown", "{told:?}");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The name of a rule fits its column, in characters: one too many is refused
+/// with the reason, before anything is announced.
+#[tokio::test]
+#[serial]
+async fn limit_the_name_of_an_mcp_rule_is_refused_before_the_audit() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_name").await;
+    mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let (ug, ag) = (f.ug_id.to_string(), f.ag_id.to_string());
+    let named = async |path: &str, name: &str| {
+        let form = [
+            ("name", name),
+            ("user_group_id", ug.as_str()),
+            ("asset_group_id", ag.as_str()),
+            ("is_active", "true"),
+        ];
+        flash_of(&post(app, &server, &f.admin, path, &form).await)
+    };
+    let (most, over) = ("é".repeat(100), "é".repeat(101));
+    // Stored escaped, it would not fit either.
+    let escaped = "&".repeat(100);
+    let refused = async |path: &str| {
+        for name in [&over, &escaped] {
+            log.lock().unwrap().clear();
+            let said = named(path, name).await;
+            assert!(said.contains("at most 100 characters"), "{path}: {said}");
+            assert!(log.lock().unwrap().is_empty(), "{path}");
+        }
+    };
+    refused("/sessions/mcp/access").await;
+    assert_eq!(rules_of(app, &f).await, 0);
+    let said = named("/sessions/mcp/access", &most).await;
+    assert!(said.contains("created"), "{said}");
+    let mut conn = app.get_conn().await;
+    let (r, name): (Uuid, String) = access_rules::table
+        .filter(access_rules::user_group_id.eq(f.ug_id))
+        .select((access_rules::uuid, access_rules::name))
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(name, most);
+    let edit = format!("/sessions/mcp/access/{r}/edit");
+    refused(&edit).await;
+    let said = named(&edit, &"è".repeat(100)).await;
+    assert!(said.contains("updated"), "{said}");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The API takes dates to the nanosecond and PostgreSQL keeps microseconds:
+/// a rule made with such dates is recognised when its answer is lost, and
+/// the log does not say that an agent got nothing.
+#[tokio::test]
+#[serial]
+async fn attack_a_rule_with_nanosecond_dates_is_not_denied_after_a_lost_answer() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_nano").await;
+    let mut conn = app.get_conn().await;
+    let ug: Uuid = vauban_groups::table
+        .filter(vauban_groups::id.eq(f.ug_id))
+        .select(vauban_groups::uuid)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    state.access_client = access_losing(
+        app,
+        |r| {
+            matches!(
+                r,
+                AccessRequest::CreateAccessRule { .. } | AccessRequest::UpdateAccessRule { .. }
+            )
+        },
+        |_| false,
+    );
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let auth = app.api_key_header(&f.admin.api_key);
+    server
+        .post("/api/v1/access-rules")
+        .add_header(AUTHORIZATION, auth.clone())
+        .json(&json!({"name": "nano", "user_group_uuid": ug,
+            "asset_group_uuid": f.ag_uuid, "allowed_protocols": ["mcp"],
+            "valid_from": "2026-01-02T03:04:05.123456789Z",
+            "valid_until": "2036-01-02T03:04:05.000000999Z"}))
+        .await;
+    assert_eq!(rules_of(app, &f).await, 1, "made all the same");
+    let rule: Uuid = access_rules::table
+        .filter(access_rules::user_group_id.eq(f.ug_id))
+        .select(access_rules::uuid)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    server
+        .put(&format!("/api/v1/access-rules/{rule}"))
+        .add_header(AUTHORIZATION, auth)
+        .json(&json!({"valid_until": "2037-01-02T03:04:05.123456789Z"}))
+        .await;
+    for of in [
+        AuditEventType::AccessRuleCreated,
+        AuditEventType::AccessRuleUpdated,
+    ] {
+        let said = lines(&log, of);
+        assert!(!said.is_empty(), "{of:?}");
+        assert!(said.iter().all(|d| d.get("applied").is_none()), "{said:?}");
+    }
     test_db::cleanup(&mut conn).await;
 }

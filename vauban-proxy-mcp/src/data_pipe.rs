@@ -273,18 +273,18 @@ fn would_block(err: &IpcError) -> bool {
     matches!(err, IpcError::Io(e) if e.kind() == ErrorKind::WouldBlock)
 }
 
-/// What one poll of the data pipe should do.
+/// What one poll of a pipe of web (data or control) should do.
 ///
 /// Supervisor shutdown wins over a dead peer: exiting 0 keeps the
 /// supervisor from treating a graceful stop as [`EXIT_CODE_RESPAWN`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DataLoopPoll {
+pub(crate) enum DataLoopPoll {
     Continue,
     Shutdown,
     Respawn,
 }
 
-fn classify_data_poll(shutdown_ready: bool, recv_is_terminal: bool) -> DataLoopPoll {
+pub(crate) fn classify_data_poll(shutdown_ready: bool, recv_is_terminal: bool) -> DataLoopPoll {
     if shutdown_ready {
         DataLoopPoll::Shutdown
     } else if recv_is_terminal {
@@ -294,7 +294,7 @@ fn classify_data_poll(shutdown_ready: bool, recv_is_terminal: bool) -> DataLoopP
     }
 }
 
-fn shutdown_is_ready(rx: &mut tokio::sync::broadcast::Receiver<()>) -> bool {
+pub(crate) fn shutdown_is_ready(rx: &mut tokio::sync::broadcast::Receiver<()>) -> bool {
     match rx.try_recv() {
         Ok(())
         | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
@@ -549,6 +549,22 @@ fn write_or_drop(
     }
 }
 
+/// Longest wait for the last messages when the data loop ends.
+const LAST_WRITES: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The loop ends: what is queued is written, for [`LAST_WRITES`] at most.
+/// The open tunnels go first, each holds the queue open; so does a relay
+/// still under way, which nobody waits for.
+async fn last_writes(
+    tunnels: TunnelTable,
+    tx: PipeTx,
+    writer_done: tokio::sync::oneshot::Receiver<()>,
+) {
+    drop(tunnels);
+    drop(tx);
+    let _ = tokio::time::timeout(LAST_WRITES, writer_done).await;
+}
+
 /// Read the data pipe until supervisor shutdown or the peer closes.
 ///
 /// Shutdown returns success. An unexpected close returns
@@ -565,15 +581,25 @@ pub async fn data_ipc_loop(
     let writer = Arc::new(channel);
     let reader = Arc::clone(&writer);
     let writer_closed = closed_tx.clone();
-    let writer_task = tokio::spawn(async move {
-        // The credit a message holds is returned once it is written.
-        while let Some((msg, _credit)) = rx.recv().await {
-            if let Err(e) = write_or_drop(&writer, &msg, &writer_closed) {
-                warn!(error = %e, "MCP data pipe write failed; writer stopped");
-                return;
+    // A thread of its own: a write waits as long as web does not read, and
+    // must hold neither the runtime nor the end of the process.
+    let (written, writer_done) = tokio::sync::oneshot::channel::<()>();
+    let started = std::thread::Builder::new()
+        .name("mcp-data-writer".into())
+        .spawn(move || {
+            let _written = written;
+            // The credit a message holds is returned once it is written.
+            while let Some((msg, _credit)) = rx.blocking_recv() {
+                if let Err(e) = write_or_drop(&writer, &msg, &writer_closed) {
+                    warn!(error = %e, "MCP data pipe write failed; writer stopped");
+                    return;
+                }
             }
-        }
-    });
+        });
+    if let Err(e) = started {
+        warn!(error = %e, "MCP data pipe writer did not start, requesting respawn");
+        return ExitCode::from(EXIT_CODE_RESPAWN as u8);
+    }
     let permits = Arc::new(Semaphore::new(config.max_inflight.max(1)));
     let relay_timeout = config.relay_timeout;
     let mut assembler = RelayAssembler::default();
@@ -602,14 +628,12 @@ pub async fn data_ipc_loop(
         match classify_data_poll(shutdown_is_ready(&mut shutdown_rx), terminal) {
             DataLoopPoll::Shutdown => {
                 info!("MCP data pipe stopping for shutdown");
-                drop(tx);
-                let _ = writer_task.await;
+                last_writes(tunnels, tx, writer_done).await;
                 return ExitCode::SUCCESS;
             }
             DataLoopPoll::Respawn => {
                 info!("MCP data pipe closed, requesting respawn");
-                drop(tx);
-                let _ = writer_task.await;
+                last_writes(tunnels, tx, writer_done).await;
                 return ExitCode::from(EXIT_CODE_RESPAWN as u8);
             }
             DataLoopPoll::Continue => {}
@@ -710,15 +734,8 @@ pub async fn data_ipc_loop(
                     });
                 }
             },
-            Err(e) if would_block(&e) => {
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-            Err(_) => {
-                info!("MCP data pipe closed, requesting respawn");
-                drop(tx);
-                let _ = writer_task.await;
-                return ExitCode::from(EXIT_CODE_RESPAWN as u8);
-            }
+            // Nothing to read yet: a pipe that is lost has ended the loop above.
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(2)).await,
         }
     }
 }
@@ -1151,8 +1168,8 @@ mod tests {
         assert!(!prod.contains("is_err() {\n                break;"));
         assert!(prod.contains("SendRefused::Full"));
         assert!(!prod.contains("let _ = inbound.try_send"));
-        let web = include_str!("../../vauban-web/src/ipc/proxy_mcp_data.rs");
-        assert!(web.contains("write_or_drop(&writer, &msg"));
+        let web = include_str!("../../vauban-web/src/ipc/mcp_pipe_writer.rs");
+        assert!(web.contains("write_or_drop(channel, msg"));
         assert!(!web.contains("writer.send(&msg).is_err()"));
         let tunnel = include_str!("tunnel.rs");
         assert!(tunnel.contains("tokio::time::timeout(timeouts.handshake, acceptor.accept("));
@@ -1373,6 +1390,73 @@ mod tests {
             after.iter().all(|(_, r)| r == "handshake_timeout"),
             "every slot and the per-IP count came back: {after:?}"
         );
+    }
+
+    /// An open tunnel, and a web that reads nothing any more: the end of the
+    /// loop waits for neither. The tunnels' ends of the queue go first, and
+    /// the wait for the last write is bounded.
+    #[tokio::test]
+    async fn e2e_an_open_tunnel_does_not_hold_the_end_of_the_data_loop() {
+        install_test_identity();
+        for reads in [true, false] {
+            let (leaf, peer) = IpcChannel::pair().expect("pair");
+            let (stop, rx) = tokio::sync::broadcast::channel(1);
+            let answer = "x".repeat(300 * 1024);
+            let router = axum::Router::new().fallback(move || {
+                let answer = answer.clone();
+                async move { answer }
+            });
+            let task = tokio::spawn(data_ipc_loop(leaf, router, small_config(), rx));
+            for id in 1..=3 {
+                peer.send(&open(id, "198.51.100.13")).expect("open");
+            }
+            if !reads {
+                // An answer larger than the pipe: its write waits for web.
+                peer.send(&Message::McpRelayRequest {
+                    relay_id: 1,
+                    client_ip: "198.51.100.13".into(),
+                    authorization: shared::messages::SensitiveString::new("x".into()),
+                    content_type: "application/json".into(),
+                    accept: String::new(),
+                    mcp_session_id: None,
+                    mcp_protocol_version: None,
+                    body_len: 0,
+                })
+                .expect("relay");
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stop.send(()).expect("stop");
+            let begun = std::time::Instant::now();
+            let code = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the end of the loop waits for a tunnel")
+                .expect("task");
+            assert_eq!(code, ExitCode::SUCCESS);
+            let limit = if reads {
+                LAST_WRITES / 2
+            } else {
+                LAST_WRITES * 2
+            };
+            assert!(begun.elapsed() < limit, "{reads}: {:?}", begun.elapsed());
+        }
+    }
+
+    /// Web is gone: the loop ends to be started again, even with a tunnel
+    /// open, and does not go on without the pipe.
+    #[tokio::test]
+    async fn a_closed_data_pipe_ends_the_proxy_with_its_tunnels() {
+        install_test_identity();
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_stop, rx) = tokio::sync::broadcast::channel(1);
+        peer.send(&open(1, "198.51.100.13")).expect("open");
+        let task = tokio::spawn(data_ipc_loop(leaf, axum::Router::new(), small_config(), rx));
+        tokio::task::yield_now().await;
+        drop(peer);
+        let code = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the loop ends")
+            .expect("task");
+        assert_eq!(code, ExitCode::from(EXIT_CODE_RESPAWN as u8));
     }
 
     /// A reader that never drains: the frames are queued before the loop

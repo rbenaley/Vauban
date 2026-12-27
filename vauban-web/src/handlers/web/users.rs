@@ -1119,7 +1119,8 @@ pub async fn update_user_web(
     } else {
         None
     };
-    crate::services::access_decision::stamp_account_closer(&state, user_id, closer).await;
+    let noted =
+        crate::services::access_decision::stamp_account_closer(&state, user_id, closer).await;
 
     let pool_ref = &state.db_pool;
     let form_ref = &form;
@@ -1223,6 +1224,12 @@ pub async fn update_user_web(
         })
     })
     .await;
+    if !matches!(tx_outcome, Ok(true)) {
+        let refused = tx_outcome.as_ref().err();
+        let error = refused.and_then(crate::services::access_decision::database_error);
+        crate::services::access_decision::forget_account_closer(&state, &noted, closer, error)
+            .await;
+    }
 
     match tx_outcome {
         Ok(true) => {
@@ -1531,7 +1538,8 @@ pub async fn delete_user_web(
     // them ended up with zero superusers. The SERIALIZABLE wrap
     // collapses that race.
     let closer = crate::services::session_termination::decided_by(&state, &auth_user.uuid).await;
-    crate::services::access_decision::stamp_account_closer(&state, user_id, closer).await;
+    let noted =
+        crate::services::access_decision::stamp_account_closer(&state, user_id, closer).await;
 
     let pool_ref = &state.db_pool;
     let tx_outcome = run_serializable::<bool, _>(pool_ref, move |c| {
@@ -1611,6 +1619,12 @@ pub async fn delete_user_web(
         })
     })
     .await;
+    if !matches!(tx_outcome, Ok(true)) {
+        let refused = tx_outcome.as_ref().err();
+        let error = refused.and_then(crate::services::access_decision::database_error);
+        crate::services::access_decision::forget_account_closer(&state, &noted, closer, error)
+            .await;
+    }
 
     match tx_outcome {
         Ok(true) => {

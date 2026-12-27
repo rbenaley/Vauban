@@ -285,12 +285,32 @@ impl SupervisorMetaFd {
     }
 }
 
+/// At most `most` bytes of a `meta.json`. Bytes that are not text are read
+/// as such: the seal is then refused as corrupt, not looked at for ever.
+async fn bounded_meta(
+    file: impl tokio::io::AsyncRead + Unpin,
+    most: u64,
+) -> Result<MetaFdOutcome, String> {
+    let mut raw = Vec::new();
+    file.take(most.saturating_add(1))
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| format!("read meta.json: {e}"))?;
+    if raw.len() as u64 > most {
+        return Ok(MetaFdOutcome::TooLarge);
+    }
+    Ok(MetaFdOutcome::Found(MetaOpen {
+        json: String::from_utf8_lossy(&raw).into_owned(),
+    }))
+}
+
 #[async_trait]
 impl MetaFd for SupervisorMetaFd {
     async fn read_meta(
         &self,
         session_uuid: &Uuid,
         meta_relative: &str,
+        most_bytes: Option<u64>,
     ) -> Result<MetaFdOutcome, String> {
         let result = self
             .supervisor
@@ -305,6 +325,9 @@ impl MetaFd for SupervisorMetaFd {
         };
 
         let mut tokio_file = tokio::fs::File::from_std(std_file);
+        if let Some(most) = most_bytes {
+            return bounded_meta(tokio_file, most).await;
+        }
         let mut buf = String::new();
         tokio_file
             .read_to_string(&mut buf)
@@ -446,6 +469,25 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use vauban_web_evidence::hydrator::recording_detail_ws_filter_matches;
+
+    /// Attack: a `meta.json` without end is not read whole; one at the limit
+    /// is, and bytes that are no text are no reason to come back for ever.
+    #[tokio::test]
+    async fn attack_a_huge_meta_json_is_refused_not_read_whole() {
+        let endless = bounded_meta(tokio::io::repeat(b'a'), 64).await;
+        assert!(matches!(endless, Ok(MetaFdOutcome::TooLarge)));
+        for (n, whole) in [(63, true), (64, true), (65, false)] {
+            let read = bounded_meta(&vec![b'a'; n][..], 64).await.unwrap();
+            match read {
+                MetaFdOutcome::Found(open) => assert!(whole && open.json.len() == n),
+                other => assert!(!whole && matches!(other, MetaFdOutcome::TooLarge)),
+            }
+        }
+        let MetaFdOutcome::Found(open) = bounded_meta(&b"{\xff\xfe}"[..], 64).await.unwrap() else {
+            panic!("read as text");
+        };
+        assert!(hydrator::parse_meta(SessionKind::Mcp, &open.json).is_err());
+    }
 
     fn fn_body(source: &str, signature: &str) -> String {
         let start = source

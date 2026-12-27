@@ -478,6 +478,67 @@ fn slow_audit(e: &mut E2e) -> mpsc::Receiver<Message> {
     rx
 }
 
+/// The visit pauses by itself (its envelope) while the audit is slow, and an
+/// administrator pauses it meanwhile. The audit then refuses the first
+/// pause: the second one holds. Alone, or with another of its own kind, a
+/// refused pause is undone.
+#[tokio::test]
+async fn battle_an_admin_pause_during_a_refused_envelope_pause_holds() {
+    for (second, holds) in [
+        (None, false),
+        (Some(None), false),
+        (Some(Some("admin")), true),
+    ] {
+        let mut e = E2e::start(Mode::default()).await;
+        let rx = slow_audit(&mut e);
+        let (state, sid) = (e.state.clone(), e.sid.clone());
+        let first =
+            tokio::spawn(async move { state.suspend_session(&sid, "envelope", None).await });
+        wait_until("the first pause is asked", || {
+            e.state.lock_inner().sessions[&e.sid].suspended
+        })
+        .await;
+        if let Some(by) = second {
+            assert!(!e.state.suspend_session(&e.sid, "review", by).await);
+        }
+        // The audit is gone: the first pause is refused.
+        drop(rx);
+        assert!(!first.await.unwrap(), "refused");
+        let paused = e.state.lock_inner().sessions[&e.sid].suspended;
+        assert_eq!(paused, holds, "{second:?}");
+    }
+}
+
+/// A pause is lifted and asked again while the first is still being
+/// recorded: the refusal of the first does not undo the second.
+#[tokio::test]
+async fn battle_a_late_refusal_undoes_only_its_own_pause() {
+    let mut e = E2e::start(Mode::default()).await;
+    let rx = slow_audit(&mut e);
+    let pause = |by: Option<&'static str>| {
+        let (state, sid) = (e.state.clone(), e.sid.clone());
+        tokio::spawn(async move { state.suspend_session(&sid, "x", by).await })
+    };
+    let paused = || e.state.lock_inner().sessions[&e.sid].suspended;
+    let first = pause(None);
+    wait_until("the first pause", paused).await;
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut(&e.sid)
+        .unwrap()
+        .suspended = false;
+    let mut other = e.state.clone();
+    let (tx, _written) = mpsc::channel(8);
+    let recording = crate::mcp_recording::McpRecording::with_storage_base(e.dir.clone());
+    other.audit = McpAudit::with_recording(recording).with_audit_tx(tx);
+    let accepted = other.suspend_session(&e.sid, "review", Some("admin")).await;
+    drop(rx);
+    assert!(!first.await.unwrap(), "refused");
+    assert_eq!(paused(), accepted, "only the second pause decides");
+    assert!(accepted);
+}
+
 fn read_all(mut rx: mpsc::Receiver<Message>) {
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
 }
@@ -539,20 +600,182 @@ async fn attack_a_cut_visit_opens_no_request() {
 /// told of the end after the opening, or of no opening at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn battle_a_request_never_opens_after_the_end_that_closed_it() {
-    for turn in 0..40u64 {
+    let (mut before, mut after) = (0, 0);
+    let mut opening = Duration::ZERO;
+    for turn in 0..40u32 {
         let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+        let mut all = Vec::new();
+        let started = std::time::Instant::now();
         let call = spawn_echo(&e, "a");
-        // The whole length of the call, from before its record to its answer.
-        tokio::time::sleep(Duration::from_micros(turn * 250)).await;
+        if turn == 0 {
+            // Ended once web is told of the opening: how long one takes.
+            while !matches!(all.last(), Some(Message::McpHitlPendingNotify { .. })) {
+                all.push(e.web_rx.recv().await.unwrap());
+            }
+            opening = started.elapsed();
+        } else {
+            // From before the call to a little after its opening.
+            tokio::time::sleep(opening * (turn - 1) / 30).await;
+        }
         e.state.terminate_session(&e.sid, "user_terminated");
         call.await.unwrap();
-        let all = told(&mut e);
+        all.extend(told(&mut e));
         let at = |f: fn(&Message) -> bool| all.iter().position(f);
         let opened = at(|m| matches!(m, Message::McpHitlPendingNotify { .. }));
         let closed = at(|m| matches!(m, Message::McpHitlOutcome { .. }));
         if let Some(opened) = opened {
             assert!(closed.is_some_and(|c| c > opened), "turn {turn}: {all:?}");
+            after += 1;
+        } else {
+            before += 1;
         }
+    }
+    assert!(before > 0 && after > 0, "{before} before, {after} after");
+}
+
+/// vauban-audit at the other end of the visit's pipe: what it answers each
+/// event, by name (`None`: nothing), and the events it received.
+fn answered_by(
+    e: &mut E2e,
+    answer: impl Fn(&str) -> Option<bool> + Send + 'static,
+) -> mpsc::UnboundedReceiver<Value> {
+    let (pipe, audit_side) = shared::ipc::IpcChannel::pair().unwrap();
+    let writer = crate::audit::spawn_audit_writer(pipe, &e.state.audit);
+    e.state.audit = e.state.audit.clone().with_audit_tx(writer);
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        while let Ok(msg) = audit_side.recv() {
+            let Message::AuditEvent {
+                timestamp, details, ..
+            } = msg
+            else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(&details).unwrap();
+            let written = answer(event["event"].as_str().unwrap_or_default());
+            let _ = tx.send(event);
+            let reply = match written {
+                Some(true) => Message::AuditAck { timestamp },
+                Some(false) => Message::AuditNack {
+                    timestamp,
+                    error: "disk full".into(),
+                },
+                None => continue,
+            };
+            if audit_side.send(&reply).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// Attack: vauban-audit takes the line of an approval and does not write it,
+/// or says nothing. Nothing is approved, the call still waits, the reviewer
+/// is told so, and the line is corrected in case it comes late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_no_decision_is_applied_unless_vauban_audit_wrote_it() {
+    for silent in [false, true] {
+        let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+        let pid = first_hitl_call(&mut e, json!({"msg": "a"})).await;
+        let mut worm = answered_by(&mut e, move |event| match event {
+            "mcp_hitl_decided" if silent => None,
+            "mcp_hitl_decided" => Some(false),
+            _ => Some(true),
+        });
+        decide(&e, &pid, "approve", "admin").await;
+        let said = outcomes(&mut e);
+        let refused = (
+            pid.clone(),
+            "not_applied".into(),
+            "audit_refused".into(),
+            true,
+        );
+        assert_eq!(said, [refused], "silent: {silent}");
+        let status = crate::mcp_fix_e2e_tests::pending_status(&e, &pid);
+        assert_eq!(status, Some(HitlStatus::Pending));
+        let mut seen = Vec::new();
+        while seen.last() != Some(&json!("mcp_hitl_decided_not_applied")) {
+            seen.push(worm.recv().await.unwrap()["event"].clone());
+        }
+        assert!(seen.contains(&json!("mcp_hitl_decided")));
+        assert_eq!(e.up.tool_calls(), 0);
+    }
+}
+
+/// The same for a resume: the visit stays paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attack_no_visit_resumes_unless_vauban_audit_wrote_it() {
+    let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    live(&e, |s| s.suspended = true);
+    let mut worm = answered_by(&mut e, |event| Some(event != "mcp_session_resumed"));
+    assert!(!e.state.resume_session(&e.sid, "admin").await);
+    assert!(live(&e, |s| s.suspended));
+    assert_eq!(worm.recv().await.unwrap()["event"], "mcp_session_resumed");
+    assert_eq!(
+        worm.recv().await.unwrap()["event"],
+        "mcp_session_resume_not_applied"
+    );
+}
+
+/// Battle: thirty-two calls meet the envelope of a visit at once. One pauses
+/// it; all read that it is paused, and the log gives no other cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_calls_racing_into_an_envelope_pause_all_read_it_paused() {
+    let e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+    live(&e, |s| {
+        s.envelope_max = 0;
+        s.on_exceed = "suspend".into();
+    });
+    // As many as one visit may have in flight: one more is `relay_busy`.
+    let calls: Vec<_> = (0..crate::relay_busy::MAX_INFLIGHT_PER_VISIT)
+        .map(|i| spawn_echo(&e, &format!("{i}")))
+        .collect();
+    for call in calls {
+        let out = call.await.unwrap();
+        assert_eq!(out["error"]["message"], "session_suspended", "{out}");
+    }
+    let lines = e.jsonl();
+    let refused = lines.iter().filter(|v| v["event"] == "tools/call");
+    assert!(refused.clone().count() > 0, "{lines:?}");
+    for line in refused {
+        assert_eq!(line["decision"], "suspended", "{line}");
+        assert_eq!(line["reason_code"], "session_suspended", "{line}");
+    }
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// What a call past the envelope is told, and what is recorded: a visit
+/// already paused, one ended meanwhile, a pause the audit refuses.
+#[tokio::test]
+async fn an_envelope_pause_that_fails_says_its_own_cause() {
+    for (case, message, decision) in [
+        ("paused", "session_suspended", "suspended"),
+        ("ended", "session_terminated", "deny"),
+        ("no audit", "recording_sync_failed", "throttle"),
+    ] {
+        let mut e = crate::mcp_fix_e2e_tests::hitl_session(false).await;
+        let mut snapshot = live(&e, |s| {
+            s.envelope_max = 0;
+            s.on_exceed = "suspend".into();
+            s.clone_snapshot()
+        });
+        match case {
+            "paused" => live(&e, |s| s.suspended = true),
+            "ended" => {
+                e.state.terminate_session(&e.sid, "user_terminated");
+            }
+            _ => {
+                let (tx, _) = mpsc::channel(1);
+                e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+            }
+        }
+        let answer = crate::check_envelope(&e.state, &mut snapshot)
+            .await
+            .unwrap();
+        assert_eq!(answer["error"]["message"], message, "{case}");
+        let label = crate::envelope_label(&answer);
+        assert_eq!(label, (decision, message.to_string()), "{case}");
     }
 }
 

@@ -1,22 +1,39 @@
 //! Hop-2 data pipe (web -> proxy-mcp).
 //!
-//! Distinct from the control pipe. One writer task, correlated by
-//! `relay_id`. Bodies and tunnel bytes are chunked under
-//! `MCP_PIPE_CHUNK_BYTES`.
+//! Distinct from the control pipe. One writer thread with a bounded queue
+//! ([`crate::ipc::mcp_pipe_writer`]), correlated by `relay_id`. Bodies and
+//! tunnel bytes are chunked under `MCP_PIPE_CHUNK_BYTES`.
 
 use crate::error::{AppError, AppResult};
+use crate::ipc::mcp_pipe_writer::{Hooks, PipeRefused, PipeWriter, Rank};
 use shared::byte_queue;
 use shared::correlated_ipc::CorrelatedIpcCore;
-use shared::ipc::{IpcChannel, IpcError};
 use shared::messages::{MCP_PIPE_CHUNK_BYTES, Message, SensitiveString};
 use std::collections::HashMap;
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 const DEFAULT_RELAY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Most bytes waiting for the leaf: relays and tunnels of every client. Past
+/// it a relay is answered busy and a tunnel closes. Anyone may send bytes
+/// here before the leaf has read their ticket.
+pub const DATA_PIPE_MAX_BYTES: usize = 32 << 20;
+
+/// Why a relay has no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum RelayFailed {
+    /// The leaf is behind: nothing was sent, the client may retry.
+    #[error("{0}")]
+    NotSent(PipeRefused),
+    #[error("mcp relay aborted: {0}")]
+    Aborted(String),
+    #[error("mcp relay timed out")]
+    TimedOut,
+}
 
 #[derive(Debug)]
 pub struct RelayRequest {
@@ -58,6 +75,8 @@ pub enum TunnelRefused {
     Total,
     PerIp,
     PipeClosed,
+    /// The leaf is behind: the tunnel was not announced to it.
+    Busy,
 }
 
 struct Inflight {
@@ -66,7 +85,7 @@ struct Inflight {
     mcp_session_id: Option<String>,
     body_len: u32,
     chunks: HashMap<u32, Vec<u8>>,
-    waiter: Option<oneshot::Sender<AppResult<RelayedHttp>>>,
+    waiter: Option<oneshot::Sender<Result<RelayedHttp, RelayFailed>>>,
 }
 
 /// Leaf bytes queued for one tunnel's socket. A full queue closes the
@@ -144,55 +163,63 @@ pub struct ProxyMcpDataClient {
     relay_timeout_ms: AtomicU64,
     inflight: StdMutex<HashMap<u64, Inflight>>,
     tunnels: StdMutex<TunnelMap>,
-    writer_tx: mpsc::UnboundedSender<Message>,
+    writer: PipeWriter,
 }
 
-/// Send `msg`. A message over `MAX_MESSAGE_SIZE` is reported and the
-/// writer keeps going. Any other error means the pipe is gone.
-pub(crate) fn write_or_drop(
-    channel: &IpcChannel,
-    msg: &Message,
-    on_oversize: impl FnOnce(&Message),
-) -> Result<(), IpcError> {
-    match channel.send(msg) {
-        Ok(()) => Ok(()),
-        Err(IpcError::MessageTooLarge { size }) => {
-            tracing::warn!(size, "MCP data message too large; dropped");
-            on_oversize(msg);
-            Ok(())
-        }
-        Err(e) => Err(e),
+/// Forgets a relay when its caller leaves, answered or not: what it left in
+/// the queue is then not written.
+struct Waiting<'a> {
+    client: &'a ProxyMcpDataClient,
+    relay_id: u64,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.client.inflight().remove(&self.relay_id);
     }
 }
 
 impl ProxyMcpDataClient {
     pub fn new(read_fd: RawFd, write_fd: RawFd) -> std::io::Result<Arc<Self>> {
         let core = CorrelatedIpcCore::from_fds(read_fd, write_fd)?;
-        let writer = core.channel_arc();
-        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Message>();
-        let client = Arc::new(Self {
-            core,
-            next_id: AtomicU64::new(1),
-            relay_timeout_ms: AtomicU64::new(DEFAULT_RELAY_TIMEOUT.as_millis() as u64),
-            inflight: StdMutex::new(HashMap::new()),
-            tunnels: StdMutex::new(TunnelMap::default()),
-            writer_tx,
-        });
-        let weak: Weak<Self> = Arc::downgrade(&client);
-        tokio::spawn(async move {
-            while let Some(msg) = writer_rx.recv().await {
-                let sent = write_or_drop(&writer, &msg, |dropped| {
-                    if let Some(client) = weak.upgrade() {
-                        client.on_dropped(dropped);
+        let channel = core.channel_arc();
+        let mut started = Ok(());
+        let client = Arc::new_cyclic(|weak: &Weak<Self>| {
+            let (asked, told) = (weak.clone(), weak.clone());
+            let hooks = Hooks {
+                wanted: Box::new(move |msg| asked.upgrade().is_some_and(|c| c.still_wanted(msg))),
+                oversize: Box::new(move |msg| {
+                    if let Some(client) = told.upgrade() {
+                        client.on_dropped(msg);
                     }
-                });
-                if let Err(e) = sent {
-                    tracing::warn!(error = %e, "MCP data pipe write failed; writer stopped");
-                    return;
-                }
+                }),
+            };
+            let (writer, start) =
+                PipeWriter::start("mcp-data-writer", channel, DATA_PIPE_MAX_BYTES, hooks);
+            started = start;
+            Self {
+                core,
+                next_id: AtomicU64::new(1),
+                relay_timeout_ms: AtomicU64::new(DEFAULT_RELAY_TIMEOUT.as_millis() as u64),
+                inflight: StdMutex::new(HashMap::new()),
+                tunnels: StdMutex::new(TunnelMap::default()),
+                writer,
             }
         });
-        Ok(client)
+        started.map(|()| client)
+    }
+
+    fn inflight(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Inflight>> {
+        self.inflight.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Asked by the writer when the turn of a batch comes: a relay whose
+    /// client left is not carried out, and its body goes.
+    fn still_wanted(&self, msg: &Message) -> bool {
+        match msg {
+            Message::McpRelayRequest { relay_id, .. } => self.inflight().contains_key(relay_id),
+            _ => true,
+        }
     }
 
     pub fn set_relay_timeout(&self, timeout: Duration) {
@@ -218,67 +245,60 @@ impl ProxyMcpDataClient {
     }
 
     fn fail_relay(&self, relay_id: u64, reason: &str) {
-        let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.inflight();
         if let Some(mut slot) = map.remove(&relay_id)
             && let Some(waiter) = slot.waiter.take()
         {
-            let _ = waiter.send(Err(AppError::Internal(anyhow::anyhow!(
-                "mcp relay aborted: {reason}"
-            ))));
+            let _ = waiter.send(Err(RelayFailed::Aborted(reason.to_string())));
         }
     }
 
-    pub async fn relay(&self, request: RelayRequest) -> AppResult<RelayedHttp> {
+    pub async fn relay(&self, request: RelayRequest) -> Result<RelayedHttp, RelayFailed> {
         let relay_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let body_len = request.body.len() as u32;
         let (tx, rx) = oneshot::channel();
-        {
-            let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
-            map.insert(
+        self.inflight().insert(
+            relay_id,
+            Inflight {
+                status: None,
+                content_type: String::new(),
+                mcp_session_id: None,
+                body_len,
+                chunks: HashMap::new(),
+                waiter: Some(tx),
+            },
+        );
+        let _waiting = Waiting {
+            client: self,
+            relay_id,
+        };
+        let mut messages = vec![Message::McpRelayRequest {
+            relay_id,
+            client_ip: request.client_ip,
+            authorization: SensitiveString::new(request.authorization),
+            content_type: request.content_type,
+            accept: request.accept,
+            mcp_session_id: request.mcp_session_id,
+            mcp_protocol_version: request.mcp_protocol_version,
+            body_len,
+        }];
+        let pieces = request.body.len().div_ceil(MCP_PIPE_CHUNK_BYTES);
+        messages.extend(request.body.chunks(MCP_PIPE_CHUNK_BYTES).enumerate().map(
+            |(seq, chunk)| Message::McpRelayBody {
                 relay_id,
-                Inflight {
-                    status: None,
-                    content_type: String::new(),
-                    mcp_session_id: None,
-                    body_len: request.body.len() as u32,
-                    chunks: HashMap::new(),
-                    waiter: Some(tx),
-                },
-            );
-        }
-        self.writer_tx
-            .send(Message::McpRelayRequest {
-                relay_id,
-                client_ip: request.client_ip.clone(),
-                authorization: SensitiveString::new(request.authorization.clone()),
-                content_type: request.content_type.clone(),
-                accept: request.accept.clone(),
-                mcp_session_id: request.mcp_session_id.clone(),
-                mcp_protocol_version: request.mcp_protocol_version.clone(),
-                body_len: request.body.len() as u32,
-            })
-            .map_err(|_| AppError::Internal(anyhow::anyhow!("mcp data pipe closed")))?;
-        let pieces: Vec<&[u8]> = request.body.chunks(MCP_PIPE_CHUNK_BYTES).collect();
-        for (seq, chunk) in pieces.iter().enumerate() {
-            self.writer_tx
-                .send(Message::McpRelayBody {
-                    relay_id,
-                    seq: seq as u32,
-                    last: seq + 1 == pieces.len(),
-                    data: chunk.to_vec(),
-                })
-                .map_err(|_| AppError::Internal(anyhow::anyhow!("mcp data pipe closed")))?;
-        }
+                seq: seq as u32,
+                last: seq + 1 == pieces,
+                data: chunk.to_vec(),
+            },
+        ));
+        drop(request.body);
+        self.writer
+            .push(Rank::Ordinary, messages)
+            .map_err(RelayFailed::NotSent)?;
         match tokio::time::timeout(self.relay_timeout(), rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(AppError::Internal(anyhow::anyhow!(
-                "mcp relay waiter dropped"
-            ))),
-            Err(_) => {
-                if let Ok(mut map) = self.inflight.lock() {
-                    map.remove(&relay_id);
-                }
-                Err(AppError::Internal(anyhow::anyhow!("mcp relay timed out")))
-            }
+            Ok(Err(_)) => Err(RelayFailed::Aborted("waiter dropped".into())),
+            Err(_) => Err(RelayFailed::TimedOut),
         }
     }
 
@@ -326,31 +346,35 @@ impl ProxyMcpDataClient {
                 },
             );
         }
-        if self
-            .writer_tx
-            .send(Message::McpTunnelOpen {
-                tunnel_id,
-                client_ip,
-            })
-            .is_err()
-        {
-            self.forget_tunnel(tunnel_id);
-            return Err(TunnelRefused::PipeClosed);
-        }
+        let open = Message::McpTunnelOpen {
+            tunnel_id,
+            client_ip,
+        };
+        self.writer
+            .push(Rank::Ordinary, vec![open])
+            .map_err(|refused| {
+                self.forget_tunnel(tunnel_id);
+                match refused {
+                    PipeRefused::Busy => TunnelRefused::Busy,
+                    PipeRefused::Closed => TunnelRefused::PipeClosed,
+                }
+            })?;
         Ok(rx)
     }
 
-    /// Forward client bytes, split so no message exceeds the pipe cap.
+    /// Forward client bytes, split so no message exceeds the pipe cap. An
+    /// error means they were not sent: the caller closes the tunnel.
     pub fn send_tunnel(&self, tunnel_id: u64, data: Vec<u8>) -> AppResult<()> {
-        for piece in data.chunks(MCP_PIPE_CHUNK_BYTES) {
-            self.writer_tx
-                .send(Message::McpTunnelData {
-                    tunnel_id,
-                    data: piece.to_vec(),
-                })
-                .map_err(|_| AppError::Internal(anyhow::anyhow!("mcp data pipe closed")))?;
-        }
-        Ok(())
+        let pieces = data
+            .chunks(MCP_PIPE_CHUNK_BYTES)
+            .map(|piece| Message::McpTunnelData {
+                tunnel_id,
+                data: piece.to_vec(),
+            })
+            .collect();
+        self.writer
+            .push(Rank::Ordinary, pieces)
+            .map_err(|e| AppError::Internal(e.into()))
     }
 
     fn forget_tunnel(&self, tunnel_id: u64) -> bool {
@@ -365,11 +389,24 @@ impl ProxyMcpDataClient {
     /// Only this call frees a slot, so a task still running always counts.
     pub fn close_tunnel(&self, tunnel_id: u64, reason: &str) {
         if self.forget_tunnel(tunnel_id) {
-            let _ = self.writer_tx.send(Message::McpTunnelClose {
-                tunnel_id,
-                reason: reason.to_string(),
-            });
+            self.tell_tunnel_closed(tunnel_id, reason);
         }
+    }
+
+    /// Said even to a leaf that is behind: it would keep the tunnel.
+    fn tell_tunnel_closed(&self, tunnel_id: u64, reason: &str) {
+        let close = Message::McpTunnelClose {
+            tunnel_id,
+            reason: reason.to_string(),
+        };
+        if let Err(e) = self.writer.push(Rank::Urgent, vec![close]) {
+            tracing::warn!(tunnel_id, error = %e, "MCP tunnel end not told to the proxy");
+        }
+    }
+
+    /// Bytes waiting for the leaf.
+    pub fn bytes_waiting(&self) -> usize {
+        self.writer.held()
     }
 
     pub async fn process_incoming(&self) -> AppResult<()> {
@@ -390,7 +427,7 @@ impl ProxyMcpDataClient {
                 mcp_session_id,
                 body_len,
             } => {
-                let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                let mut map = self.inflight();
                 if let Some(slot) = map.get_mut(&relay_id) {
                     slot.status = Some(status);
                     slot.content_type = content_type;
@@ -407,7 +444,7 @@ impl ProxyMcpDataClient {
                 data,
                 ..
             } => {
-                let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                let mut map = self.inflight();
                 if let Some(slot) = map.get_mut(&relay_id) {
                     slot.chunks.insert(seq, data);
                     let total: usize = slot.chunks.values().map(Vec::len).sum();
@@ -434,10 +471,7 @@ impl ProxyMcpDataClient {
                 };
                 if overflow {
                     tracing::warn!(tunnel_id, "MCP tunnel closed: client not reading");
-                    let _ = self.writer_tx.send(Message::McpTunnelClose {
-                        tunnel_id,
-                        reason: "backpressure".into(),
-                    });
+                    self.tell_tunnel_closed(tunnel_id, "backpressure");
                 }
             }
             Message::McpTunnelClose { tunnel_id, .. } => {
@@ -481,6 +515,8 @@ impl ProxyMcpDataClient {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::ipc::mcp_pipe_writer::write_or_drop;
+    use shared::ipc::{IpcChannel, IpcError};
     use std::io::ErrorKind;
 
     fn drain(peer: &IpcChannel) -> Vec<Message> {
@@ -503,6 +539,154 @@ mod tests {
         let (r, w) = (web_side.read_fd(), web_side.write_fd());
         std::mem::forget(web_side);
         (ProxyMcpDataClient::new(r, w).unwrap(), peer)
+    }
+
+    fn a_relay(len: usize) -> RelayRequest {
+        RelayRequest {
+            client_ip: "198.51.100.9".into(),
+            authorization: "x".into(),
+            content_type: "application/json".into(),
+            accept: String::new(),
+            mcp_session_id: None,
+            mcp_protocol_version: None,
+            body: vec![1; len],
+        }
+    }
+
+    /// Attack: a leaf that never reads. Anyone may send relays here before
+    /// the ticket is checked: they are answered, busy past the bound, web
+    /// keeps serving on its only thread, and nothing is kept for them once
+    /// they were given up.
+    #[tokio::test]
+    async fn attack_a_leaf_that_never_reads_does_not_grow_web() {
+        let (data, peer) = client();
+        data.set_relay_timeout(Duration::from_millis(300));
+        let (mut busy, mut late) = (0, 0);
+        for _ in 0..4 {
+            let relays = (0..32).map(|_| data.relay(a_relay(1 << 20)));
+            for answer in futures_util::future::join_all(relays).await {
+                match answer.unwrap_err() {
+                    RelayFailed::NotSent(PipeRefused::Busy) => busy += 1,
+                    RelayFailed::TimedOut => late += 1,
+                    other => panic!("{other}"),
+                }
+            }
+            assert!(data.bytes_waiting() <= DATA_PIPE_MAX_BYTES);
+            assert!(data.inflight().is_empty(), "a relay given up is forgotten");
+        }
+        assert!(busy > 0 && late > 0, "busy {busy}, late {late}");
+        assert_eq!(busy + late, 128);
+
+        // The leaf reads again: only the relay whose write had begun comes.
+        let limit = std::time::Instant::now() + Duration::from_secs(20);
+        let mut begun = 0;
+        while data.bytes_waiting() > 0 {
+            assert!(std::time::Instant::now() < limit, "the queue empties");
+            if let Ok(Message::McpRelayRequest { .. }) = peer.try_recv() {
+                begun += 1;
+            }
+        }
+        assert!(begun <= 1, "{begun} calls carried out for nobody");
+    }
+
+    /// A tunnel is refused, and an open one closed, when the leaf is behind;
+    /// the end of a tunnel still goes.
+    #[tokio::test]
+    async fn limit_a_tunnel_is_refused_when_the_leaf_is_behind() {
+        let (data, peer) = client();
+        let ip = || "198.51.100.1".to_string();
+        let limits = TunnelLimits::default();
+        let _open = data.open_tunnel(1, ip(), limits).unwrap();
+        let mut sent = 0;
+        while data.send_tunnel(1, vec![0; 1 << 20]).is_ok() {
+            sent += 1;
+            assert!(sent <= 34, "the queue is bounded");
+        }
+        assert!(data.bytes_waiting() <= DATA_PIPE_MAX_BYTES);
+        // Fill the last bytes.
+        while data.send_tunnel(1, vec![0]).is_ok() {}
+        assert_eq!(
+            data.open_tunnel(2, ip(), limits).unwrap_err(),
+            TunnelRefused::Busy
+        );
+        assert_eq!(data.tunnel_count(), 1, "the refused one is not counted");
+        data.close_tunnel(1, "send_fail");
+        let limit = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(std::time::Instant::now() < limit, "the end is told");
+            if let Ok(Message::McpTunnelClose { tunnel_id, .. }) = peer.try_recv() {
+                assert_eq!(tunnel_id, 1);
+                break;
+            }
+        }
+    }
+
+    /// Limit: a request no message can carry is refused by name, and the
+    /// next one still goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn limit_a_relay_too_large_for_the_pipe_is_aborted_alone() {
+        let (data, peer) = client();
+        let huge = RelayRequest {
+            authorization: "x".repeat(shared::ipc::MAX_MESSAGE_SIZE + 1),
+            ..a_relay(0)
+        };
+        let refused = data.relay(huge).await.unwrap_err();
+        assert!(
+            matches!(&refused, RelayFailed::Aborted(why) if why == "relay message too large"),
+            "{refused:?}"
+        );
+        assert!(data.inflight().is_empty());
+        let rx = data.open_tunnel(3, "198.51.100.1".into(), TunnelLimits::default());
+        assert!(rx.is_ok());
+        let got = tokio::task::spawn_blocking(move || drain(&peer))
+            .await
+            .unwrap();
+        assert!(matches!(
+            got.as_slice(),
+            [Message::McpTunnelOpen { tunnel_id: 3, .. }]
+        ));
+    }
+
+    /// A relay whose slot is gone without an answer ends, it does not wait
+    /// for its time.
+    #[tokio::test]
+    async fn a_relay_nobody_will_answer_is_aborted() {
+        let (data, _peer) = client();
+        let forget = async {
+            while data.inflight().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            data.inflight().clear();
+        };
+        let (out, ()) = tokio::join!(data.relay(a_relay(1)), forget);
+        assert!(matches!(out, Err(RelayFailed::Aborted(_))), "{out:?}");
+    }
+
+    /// The proxy is gone: a tunnel is refused as such, leaves no slot, and
+    /// the end of an open one frees its slot all the same.
+    #[tokio::test]
+    async fn a_closed_pipe_refuses_tunnels_and_keeps_no_slot() {
+        let (data, peer) = client();
+        let ip = || "198.51.100.1".to_string();
+        let _open = data.open_tunnel(1, ip(), TunnelLimits::default()).unwrap();
+        drop(peer);
+        assert_eq!(
+            data.open_tunnel(2, ip(), TunnelLimits::default())
+                .unwrap_err(),
+            TunnelRefused::PipeClosed
+        );
+        assert_eq!(data.tunnel_count(), 1);
+        data.close_tunnel(1, "bye");
+        assert_eq!(data.tunnel_count(), 0);
+    }
+
+    /// A caller that leaves takes its relay with it.
+    #[tokio::test]
+    async fn a_relay_whose_client_left_is_forgotten() {
+        let (data, _peer) = client();
+        let left = tokio::time::timeout(Duration::from_millis(20), data.relay(a_relay(10))).await;
+        assert!(left.is_err());
+        assert!(data.inflight().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -138,6 +138,22 @@ mod tests {
         }
     }
 
+    /// A line of exactly the limit goes on, one byte more does not. The
+    /// spaces around it do not count.
+    #[test]
+    fn limit_a_line_of_one_mebibyte_is_the_longest() {
+        let line = |long: usize| {
+            let empty = json!({"id": 1, "method": "tools/call", "x": ""}).to_string();
+            let fill = "y".repeat(long - empty.len());
+            let whole = json!({"id": 1, "method": "tools/call", "x": fill}).to_string();
+            assert_eq!(whole.len(), long);
+            format!("  {whole}\r\n")
+        };
+        assert!(parse_line(line(MAX_LINE_BYTES).as_bytes()).is_ok());
+        let over = parse_line(line(MAX_LINE_BYTES + 1).as_bytes()).unwrap_err();
+        assert!(over.contains("over 1 MiB"));
+    }
+
     /// What the client reads of a line that is no request (frozen).
     #[test]
     fn a_bad_line_is_answered() {

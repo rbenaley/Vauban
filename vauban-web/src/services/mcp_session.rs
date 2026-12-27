@@ -528,17 +528,30 @@ pub fn granted_by(gate: &ApprovalGate) -> Option<i32> {
     }
 }
 
-/// The row of a visit about to open, with who granted it.
+/// The row of a visit about to open, with who granted it. A row whose
+/// answer is lost, or whose caller left meanwhile, may be there all the
+/// same: it is ended, and not left active for a visit nobody opens.
 pub async fn insert_opening_visit(
+    state: &AppState,
     conn: &mut diesel_async::AsyncPgConnection,
     visit: &crate::models::session::NewProxySession,
     granted_by: Option<i32>,
 ) -> diesel::QueryResult<usize> {
     use crate::schema::proxy_sessions;
-    diesel::insert_into(proxy_sessions::table)
+    let writing = OpenInProgress {
+        state: state.clone(),
+        session_uuid: visit.uuid,
+        answered: false,
+        written: false,
+    };
+    let written = diesel::insert_into(proxy_sessions::table)
         .values((visit, proxy_sessions::approved_by_id.eq(granted_by)))
         .execute(conn)
-        .await
+        .await;
+    if !matches!(&written, Err(e) if super::mcp_lost_answer::answer_lost(e)) {
+        writing.answered();
+    }
+    written
 }
 
 /// Drop the row of a visit that never opened ([`open_on_proxy`] does it). A row something ended
@@ -556,7 +569,10 @@ pub async fn forget_failed_open(state: &AppState, session_uuid: Uuid) -> bool {
     let deleted = diesel::delete(
         proxy_sessions::table
             .filter(proxy_sessions::uuid.eq(session_uuid))
-            .filter(proxy_sessions::status.eq("active")),
+            // Suspended while it opened included: there is no visit to resume.
+            .filter(
+                proxy_sessions::status.eq_any(crate::models::session::SessionStatus::OPEN_AS_STR),
+            ),
     )
     .execute(&mut conn)
     .await;
@@ -628,6 +644,13 @@ async fn ended_meanwhile(state: &AppState, session_uuid: Uuid) -> Option<String>
         .optional();
     match row {
         Ok(Some((status, _))) if status == "active" => None,
+        // The proxy may not have had the visit yet when it was told to
+        // suspend it: it would run although its row says it does not.
+        Ok(Some((status, _)))
+            if status == crate::models::session::SessionStatus::Suspended.as_str() =>
+        {
+            Some(REASON_OPEN_NOT_CONFIRMED.into())
+        }
         Ok(Some((_, reason))) => Some(reason.unwrap_or_else(|| "user_terminated".into())),
         Ok(None) | Err(_) => Some(REASON_OPEN_NOT_CONFIRMED.into()),
     }
@@ -644,6 +667,8 @@ struct OpenInProgress {
     state: AppState,
     session_uuid: Uuid,
     answered: bool,
+    /// The row is there: written and confirmed.
+    written: bool,
 }
 
 impl OpenInProgress {
@@ -658,9 +683,15 @@ impl Drop for OpenInProgress {
             return;
         }
         let (state, session_uuid) = (self.state.clone(), self.session_uuid);
+        let written = self.written;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                end_unopened(&state, session_uuid, REASON_OPEN_ABANDONED).await;
+                let mut waits = super::mcp_lost_answer::LOOK_WAITS.iter();
+                while !end_unopened(&state, session_uuid, REASON_OPEN_ABANDONED).await && !written {
+                    // PostgreSQL may still be writing the row.
+                    let Some(wait) = waits.next() else { break };
+                    tokio::time::sleep(*wait).await;
+                }
             });
         }
     }
@@ -670,7 +701,7 @@ impl Drop for OpenInProgress {
 /// told at once (it may open it late, or have opened it), and the row is
 /// ended, tried again while the database is away. A row something else
 /// ended meanwhile keeps its own reason.
-async fn end_unopened(state: &AppState, session_uuid: Uuid, reason: &'static str) {
+async fn end_unopened(state: &AppState, session_uuid: Uuid, reason: &'static str) -> bool {
     use crate::schema::proxy_sessions;
     if let Some(proxy) = state.proxy_mcp.as_ref()
         && let Err(e) = proxy.terminate_session(&session_uuid.to_string(), reason)
@@ -685,7 +716,10 @@ async fn end_unopened(state: &AppState, session_uuid: Uuid, reason: &'static str
             diesel::update(
                 proxy_sessions::table
                     .filter(proxy_sessions::uuid.eq(session_uuid))
-                    .filter(proxy_sessions::status.eq("active")),
+                    .filter(
+                        proxy_sessions::status
+                            .eq_any(crate::models::session::SessionStatus::OPEN_AS_STR),
+                    ),
             )
             .set((
                 proxy_sessions::status.eq("terminated"),
@@ -699,10 +733,12 @@ async fn end_unopened(state: &AppState, session_uuid: Uuid, reason: &'static str
         },
     )
     .await;
-    for id in ended.unwrap_or_default() {
+    let ended = ended.unwrap_or_default();
+    for id in &ended {
         tracing::info!(session_id = %session_uuid, reason, "MCP visit ended before its ticket was given");
-        super::mcp_control::show_recording_of_ended_visit(state, id);
+        super::mcp_control::show_recording_of_ended_visit(state, *id);
     }
+    !ended.is_empty()
 }
 
 /// A visit the proxy opened: its ticket, and its end as the access rules
@@ -743,6 +779,7 @@ pub async fn open_on_proxy(
             state: state.clone(),
             session_uuid,
             answered: false,
+            written: true,
         };
         let answer = tokio::time::timeout(
             OPEN_LIMIT,
@@ -1199,7 +1236,8 @@ mod tests {
             ("hop 1", include_str!("../handlers/api/mcp_sessions.rs")),
         ] {
             let gate = src.find("access_result.require_approval");
-            let insert = src.find("insert_opening_visit(&mut conn, &new_session, granted_by)");
+            let insert =
+                src.find("insert_opening_visit(&state, &mut conn, &new_session, granted_by)");
             assert!(gate.is_some() && insert.is_some(), "{name}");
             assert!(gate < insert, "{name}: the approval comes first");
             // `open_on_proxy` ends the row of an open that fails, for both.

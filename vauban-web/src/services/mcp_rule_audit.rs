@@ -11,7 +11,7 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::ipc::AuditEvent;
 use crate::services::audit::{announce, correct};
-use crate::services::mcp_lost_answer::{Fate, answer_lost};
+use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, look};
 use serde_json::Value;
 use shared::messages::{AccessRuleData, AccessRuleInfo, AuditEventType};
 
@@ -258,51 +258,87 @@ impl RuleChange {
             Made::ServerGroup(joins) => {
                 let said = |key: &str| self.details[key].as_str().unwrap_or_default();
                 let (group, asset) = (said("asset_group"), said("asset"));
-                let is_in = settled("server in a group", || server_in(state, group, asset)).await?;
-                Some(is_in == *joins)
+                settled("server in a group", || async {
+                    let is_in = server_in(state, group, asset).await?;
+                    Ok(Seen::made_or_before((is_in == *joins).then_some(())))
+                })
+                .await
             }
             Made::ServerMoved => {
                 let asset = self.details["asset"].as_str().unwrap_or_default();
-                let now = settled("server of an asset", || server_of(state, asset)).await?;
-                Some(now == self.details["changes"]["mcp_upstream"]["after"])
+                let change = &self.details["changes"]["mcp_upstream"];
+                settled("server of an asset", || async {
+                    let now = server_of(state, asset).await?;
+                    Ok(if now == change["after"] {
+                        Seen::Made(())
+                    } else if now == change["before"] {
+                        Seen::Before
+                    } else {
+                        Seen::Other
+                    })
+                })
+                .await
             }
             Made::Joined {
                 group_id,
                 member_id,
             } => {
-                let groups = access.list_user_groups(*member_id).await.ok()?;
-                Some(groups.iter().any(|g| g.id == *group_id))
+                settled("member of a group", || async {
+                    let groups = access.list_user_groups(*member_id).await;
+                    let groups = groups.map_err(|e| e.to_string())?;
+                    let is_in = groups.iter().any(|g| g.id == *group_id);
+                    Ok(Seen::made_or_before(is_in.then_some(())))
+                })
+                .await
             }
-            Made::Deleted { uuid, .. } => match access.get_access_rule(uuid).await {
-                Ok(_) => Some(false),
-                Err(e) if is_not_found(&e) => Some(true),
-                Err(_) => None,
-            },
+            Made::Deleted { uuid, .. } => {
+                settled("deletion of a rule", || async {
+                    match access.get_access_rule(uuid).await {
+                        Ok(_) => Ok(Seen::Before),
+                        Err(e) if is_not_found(&e) => Ok(Seen::Made(())),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+                .await
+            }
             Made::Edited { uuid, held, data } => {
-                let now = access.get_access_rule(uuid).await.ok()?;
-                if now.updated_at == *held {
-                    Some(false)
-                } else {
-                    (rule_data(&now) == **data).then_some(true)
-                }
+                settled("edit of a rule", || async {
+                    let now = access.get_access_rule(uuid).await;
+                    let now = now.map_err(|e| e.to_string())?;
+                    Ok(if now.updated_at == *held {
+                        Seen::Before
+                    } else if rule_data(&now) == **data {
+                        Seen::Made(())
+                    } else {
+                        Seen::Other
+                    })
+                })
+                .await
             }
             Made::Created(data) => {
-                let rules = access.list_access_rules().await.ok()?;
-                Some(rules.iter().any(|r| rule_data(r) == **data))
+                settled("creation of a rule", || async {
+                    let rules = access.list_access_rules().await;
+                    let rules = rules.map_err(|e| e.to_string())?;
+                    let made = rules.iter().any(|r| rule_data(r) == **data);
+                    Ok(Seen::made_or_before(made.then_some(())))
+                })
+                .await
             }
         }
     }
 }
 
-/// What `read` finds, tried again for a moment; `None`: it cannot be read.
-async fn settled<T, F, Fut>(what: &str, read: F) -> Option<T>
+/// Whether what `read` looks for was made; `None`: it cannot be told.
+async fn settled<F, Fut>(what: &str, read: F) -> Option<bool>
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<T, String>>,
+    Fut: std::future::Future<Output = Result<Seen<()>, String>>,
 {
-    super::mcp_persist::until_done(what, &super::mcp_lost_answer::LOOK_WAITS, read)
-        .await
-        .ok()
+    match look(what, read).await {
+        Fate::Made(()) => Some(true),
+        Fate::NotMade => Some(false),
+        Fate::Unknown => None,
+    }
 }
 
 /// Whether the asset is in the group, by its row.
@@ -373,6 +409,17 @@ pub async fn is_member(state: &AppState, group: i32, user: i32) -> Option<bool> 
     .get_result(&mut conn)
     .await
     .ok()
+}
+
+/// Whether the user joined the group, asked of a change whose answer was
+/// lost and that may still be under way. `None`: it cannot be read.
+pub async fn joined(state: &AppState, group: i32, user: i32) -> Option<bool> {
+    settled("member given back", || async {
+        let is_in = is_member(state, group, user).await;
+        let is_in = is_in.ok_or("the members cannot be read")?;
+        Ok(Seen::made_or_before(is_in.then_some(())))
+    })
+    .await
 }
 
 /// A user about to join a user group.

@@ -11,6 +11,7 @@ use axum_test::{TestResponse, TestServer};
 use chrono::{DateTime, Duration, Utc};
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use serial_test::serial;
 use shared::messages::{AccessRequest, Message};
@@ -510,6 +511,54 @@ async fn attack_an_open_the_proxy_refuses_as_ended_says_so() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: a supervisor suspends the visit while the proxy opens it. The
+/// proxy may have had no visit to suspend: none stays open, and no row is
+/// left that somebody could resume, whether the proxy opened it or refused.
+#[tokio::test]
+#[serial]
+async fn attack_a_visit_suspended_while_it_opens_leaves_no_ghost() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_susp")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    for refusal in [None, Some("Credential decrypt failed")] {
+        let (proxy, mut opening, go) = MockProxy::spawn_held_answering(refusal);
+        let state = proxy.state(app);
+        let server = TestServer::new(build_test_router(state.clone())).unwrap();
+        let mut db = app.get_conn().await;
+        let suspend = async {
+            let sid = Uuid::parse_str(&opening.recv().await.unwrap()).unwrap();
+            let visit = load(&mut db, sid).await;
+            let row = vauban_web::services::mcp_control::suspend_mcp_session(
+                &state, &visit, "a look", "admin",
+            )
+            .await
+            .unwrap();
+            assert_eq!(row.status, "suspended");
+            go.send(()).unwrap();
+            sid
+        };
+        let (resp, sid) = tokio::join!(api_open(app, &server, &user, &asset), suspend);
+        assert!(!resp.text().contains("vbw_"), "no ticket: {}", resp.text());
+        let left: Vec<(String, Option<String>)> = proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(sid))
+            .select((proxy_sessions::status, proxy_sessions::termination_reason))
+            .load(&mut conn)
+            .await
+            .unwrap();
+        if refusal.is_none() {
+            assert_eq!(resp.status_code().as_u16(), 409, "{}", resp.text());
+            let why = "open_not_confirmed".to_string();
+            assert_eq!(left, [("terminated".to_string(), Some(why.clone()))]);
+            assert!(terminates(&proxy.received().await).contains(&(sid.to_string(), why)));
+        } else {
+            assert!(left.is_empty(), "{left:?}");
+        }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The database is lost while the proxy opens the visit: whether it was
 /// ended meanwhile cannot be read, so it gives no ticket and is closed.
 #[tokio::test]
@@ -991,5 +1040,143 @@ async fn attack_a_refused_open_never_stays_active() {
         let reason = load(&mut conn, sid).await.termination_reason;
         assert_eq!(reason.as_deref(), Some("open_abandoned"));
     }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the write of a visit's row is abandoned and PostgreSQL lands it
+/// after the first look, which found nothing: it is looked for again, and
+/// ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_row_that_lands_after_the_first_look_does_not_stay_open() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_late")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    let visit = NewProxySession {
+        uuid: Uuid::new_v4(),
+        user_id: user.user.id,
+        asset_id: asset.id,
+        credential_id: "mcp".into(),
+        credential_username: "mcp".into(),
+        session_type: SessionType::Mcp,
+        status: "active".into(),
+        client_ip: "127.0.0.1".parse().unwrap(),
+        client_user_agent: None,
+        proxy_instance: Some("proxy_mcp".into()),
+        justification: Some(ASKED.into()),
+        is_recorded: true,
+        metadata: json!({}),
+        max_session_duration: Some(3600),
+        expires_at: Some(Utc::now() + Duration::hours(1)),
+        industrial_protocol: None,
+        ews_uuid: None,
+        tunnel_target_addr: None,
+        connected_at: Some(Utc::now()),
+    };
+    let mut hold = RowHold::take_key(app, "assets", asset.id).await;
+    // Outside the pool: a connection given back would make the first look
+    // wait behind the write.
+    let url = app
+        .app_state
+        .config
+        .database
+        .url
+        .expose_secret()
+        .to_string();
+    let mut own = <AsyncPgConnection as diesel_async::AsyncConnection>::establish(&url)
+        .await
+        .unwrap();
+    tokio::select! {
+        _ = vauban_web::services::mcp_session::insert_opening_visit(
+            &app.app_state, &mut own, &visit, None,
+        ) => panic!("the row is held"),
+        () = hold.wait_for_waiter("INSERT INTO \"proxy_sessions\"") => {}
+    }
+    drop(own);
+    // Past the first look, before the last.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert_eq!(rows_of(&mut conn, user.user.id).await, 0, "not there yet");
+    hold.commit().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let row: Option<(String, Option<String>)> = proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(visit.uuid))
+            .select((proxy_sessions::status, proxy_sessions::termination_reason))
+            .load(&mut conn)
+            .await
+            .unwrap()
+            .pop();
+        if row == Some(("terminated".into(), Some("open_abandoned".into()))) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{row:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The caller leaves, or the database cuts the link, while the row of the
+/// visit is being written: PostgreSQL goes on with it, and nobody opens the
+/// visit. The row is ended and the proxy told. A write PostgreSQL refused
+/// left no row: there is nothing to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_visit_whose_insert_answer_is_lost_does_not_stay_open() {
+    const WRITES: &str = "INSERT INTO \"proxy_sessions\"";
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_ins")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    // The row is written, then waits for the check of its asset.
+    let held = || RowHold::take_key(app, "assets", asset.id);
+    let abandoned = |told: Vec<(String, String)>| {
+        let of = |t: &&(String, String)| t.1 == "open_abandoned";
+        told.iter().filter(of).count()
+    };
+    for (web, n) in [(false, 1), (true, 2)] {
+        let mut hold = held().await;
+        let open = async {
+            if web {
+                web_connect(app, &server, &user, &asset).await
+            } else {
+                api_open(app, &server, &user, &asset).await
+            }
+        };
+        tokio::select! {
+            _ = open => panic!("the row is held"),
+            () = hold.wait_for_waiter(WRITES) => {}
+        }
+        hold.commit().await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let rows: Vec<(String, Option<String>)> = proxy_sessions::table
+                .filter(proxy_sessions::user_id.eq(user.user.id))
+                .select((proxy_sessions::status, proxy_sessions::termination_reason))
+                .load(&mut conn)
+                .await
+                .unwrap();
+            let ended = ("terminated".to_string(), Some("open_abandoned".to_string()));
+            if rows.len() == n && rows.iter().all(|r| *r == ended) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "web {web}: {rows:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    let before = abandoned(terminates(&proxy.received().await));
+    assert!(before >= 2, "the proxy is told of both");
+
+    let mut hold = held().await;
+    let (resp, ()) = tokio::join!(api_open(app, &server, &user, &asset), async {
+        hold.cancel_waiter(WRITES).await;
+        hold.commit().await;
+    });
+    assert_eq!(resp.status_code().as_u16(), 500, "{}", resp.text());
+    assert_eq!(rows_of(&mut conn, user.user.id).await, 2, "no third row");
+    assert_eq!(abandoned(terminates(&proxy.received().await)), before);
     test_db::cleanup(&mut conn).await;
 }

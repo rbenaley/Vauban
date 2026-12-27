@@ -82,11 +82,48 @@ pub fn masked_part(args: &Value) -> Option<(usize, bool)> {
     Some((all.saturating_sub(shown), commands_shown < commands))
 }
 
+/// Whether a mask of `masked` stands after an option (`--flag ***`), in a
+/// list, a text or a list written in a text. The agent picks the option: one
+/// that takes no value would hide the word of the command after it.
+fn after_an_option(masked: &Value, found: &mut bool) {
+    match masked {
+        Value::Array(items) => {
+            *found |= items.windows(2).any(|pair| {
+                pair[1].as_str() == Some("***")
+                    && pair[0].as_str().is_some_and(|flag| flag.starts_with('-'))
+            });
+            items.iter().for_each(|i| after_an_option(i, found));
+        }
+        Value::Object(members) => members.values().for_each(|i| after_an_option(i, found)),
+        Value::String(text) => {
+            *found |= text.match_indices("***").any(|(at, _)| {
+                // The longest option that hides something is far shorter.
+                let from = text.floor_char_boundary(at.saturating_sub(256));
+                let before = &text[from..at];
+                let word = before.trim_end_matches([' ', '\t', '"', '\'', ',', '\\']);
+                before[word.len()..].contains([' ', '\t', ','])
+                    && word
+                        .rsplit([' ', '\t', '\n', '"', '\'', ',', '[', '('])
+                        .next()
+                        .is_some_and(|w| w.starts_with('-'))
+            });
+        }
+        _ => {}
+    }
+}
+
 /// [`masked_part`] in words, for whoever decides on the call.
 pub fn mask_notice(args: &Value) -> Option<String> {
     let (hidden, commands) = masked_part(args)?;
+    let after_option = {
+        let mut found = false;
+        after_an_option(&redact_sensitive_json(args), &mut found);
+        found
+    };
     let more = if commands {
         " They hold spaces, line breaks or command characters and may be more than a secret: deny the call if you did not expect it."
+    } else if after_option {
+        " One follows an option: if that option takes no value, a word of the command is hidden. Deny the call if you did not expect it."
     } else {
         ""
     };
@@ -174,6 +211,29 @@ mod tests {
             &view[..80]
         );
         assert!(view.len() < MAX_ARGS_VIEW_BYTES + 200);
+    }
+
+    /// Attack: the agent writes an option that takes no value and whose name
+    /// reads like a secret's: the word after it is hidden, and whoever
+    /// decides is told to look, in a list, a text and a list in a text.
+    #[test]
+    fn attack_a_word_hidden_after_an_option_is_announced() {
+        let told = "MASKED: 8 characters are hidden as secrets (***). One follows an option: if that option takes no value, a word of the command is hidden. Deny the call if you did not expect it.";
+        for args in [
+            json!({"argv": ["ctl", "--show-password", "poweroff"]}),
+            json!({"cmd": "ctl --show-password poweroff"}),
+            json!({"cmd": "run ['ctl', '--show-password', 'poweroff']"}),
+        ] {
+            assert_eq!(mask_notice(&args).as_deref(), Some(told), "{args}");
+        }
+        for args in [
+            json!({"cmd": "PASSWORD=poweroff"}),
+            json!({"argv": ["ctl", "PASSWORD=poweroff"], "password": "x"}),
+            json!({"cmd": "a -b PASSWORD=poweroff"}),
+        ] {
+            let said = mask_notice(&args).unwrap();
+            assert!(!said.contains("option"), "{args}: {said}");
+        }
     }
 
     /// Audit: a mask can only be trusted if the approver knows how much it

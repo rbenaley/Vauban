@@ -207,27 +207,27 @@ async fn mcp_proxy_termination_is_recorded_with_its_reason() {
     assert_eq!(reason.chars().count(), 200, "the reason is bounded");
     let ended_at = row.disconnected_at.expect("end time stored");
 
-    p.peer
-        .send(&Message::McpSessionStateNotify {
-            session_id: sid.to_string(),
-            status: "terminated".into(),
-            reason: "missing_client_info".into(),
-        })
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Applied in full before the row is read.
+    let _ = mcp_control::apply_proxy_state_notify(
+        &p.state,
+        &sid.to_string(),
+        "terminated",
+        "missing_client_info",
+    )
+    .await;
     let again = load(app, sid).await;
     assert_eq!(again.termination_reason.as_deref(), Some(reason.as_str()));
     assert_eq!(again.disconnected_at, Some(ended_at));
 
     let (expired, _) = seed_mcp_session(app, "expired").await;
-    p.peer
-        .send(&Message::McpSessionStateNotify {
-            session_id: expired.to_string(),
-            status: "terminated".into(),
-            reason: "clientinfo_drift".into(),
-        })
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Applied in full before the row is read.
+    let _ = mcp_control::apply_proxy_state_notify(
+        &p.state,
+        &expired.to_string(),
+        "terminated",
+        "clientinfo_drift",
+    )
+    .await;
     assert_eq!(load(app, expired).await.status, "expired");
 }
 
@@ -239,14 +239,10 @@ async fn mcp_late_state_notify_never_revives_an_ended_session() {
     for ended in ["terminated", "expired", "failed"] {
         let (sid, _) = seed_mcp_session(app, ended).await;
         for status in ["active", "suspended"] {
-            p.peer
-                .send(&Message::McpSessionStateNotify {
-                    session_id: sid.to_string(),
-                    status: status.into(),
-                    reason: "late".into(),
-                })
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // Applied in full before the row is read.
+            let _ =
+                mcp_control::apply_proxy_state_notify(&p.state, &sid.to_string(), status, "late")
+                    .await;
             assert_eq!(
                 load(app, sid).await.status,
                 ended,

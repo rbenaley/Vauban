@@ -549,6 +549,19 @@ impl RowHold {
         Self { conn, watch }
     }
 
+    /// Lock row `id` of `table` against its foreign keys too: a statement
+    /// that names the row runs, then waits for the check of its key.
+    pub async fn take_key(app: &TestApp, table: &str, id: i32) -> Self {
+        use diesel_async::RunQueryDsl;
+        let mut hold = Self::take(app, table, id).await;
+        diesel::sql_query(format!("SELECT id FROM {table} WHERE id = $1 FOR UPDATE"))
+            .bind::<diesel::sql_types::Integer, _>(id)
+            .execute(&mut hold.conn)
+            .await
+            .unwrap();
+        hold
+    }
+
     /// Lock the whole `table` (a fixed table name from the test) `ACCESS
     /// EXCLUSIVE`: every statement on it, reads included, waits until
     /// [`RowHold::commit`]. Pair with [`RowHold::cancel_waiter`] to make

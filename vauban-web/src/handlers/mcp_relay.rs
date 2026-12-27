@@ -18,7 +18,8 @@ use shared::ip_bucket::ip_bucket;
 use tokio::sync::Semaphore;
 use tower_http::timeout::TimeoutLayer;
 
-use crate::ipc::proxy_mcp_data::TunnelLimits;
+use crate::ipc::mcp_pipe_writer::PipeRefused;
+use crate::ipc::proxy_mcp_data::{RelayFailed, TunnelLimits};
 use crate::middleware::client_addr::ClientAddr;
 use crate::middleware::resolve_client_ip;
 
@@ -126,8 +127,25 @@ pub async fn relay_mcp(
                 .body(axum::body::Body::from(relayed.body))
                 .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
         }
-        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+        Err(RelayFailed::NotSent(PipeRefused::Busy)) => relay_busy(RELAY_BUSY_SENTENCE),
+        Err(e) => {
+            tracing::debug!(error = %e, "MCP relay has no answer");
+            StatusCode::BAD_GATEWAY.into_response()
+        }
     }
+}
+
+/// `[mcp].enabled = false`: hop 2 is closed before anything of the request
+/// is counted, read or queued. No proxy runs to refuse it.
+async fn mcp_enabled_gate(
+    State(state): State<crate::AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !state.config.mcp.enabled {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    next.run(request).await
 }
 
 fn peer_addr(request: &Request) -> SocketAddr {
@@ -443,6 +461,10 @@ pub fn mcp_bare_router(state: &crate::AppState) -> Router<crate::AppState> {
         ));
     mcp_http
         .merge(mcp_ws)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            mcp_enabled_gate,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::ip_acl::ip_acl_middleware,

@@ -13,8 +13,31 @@ pub enum Fate<T> {
     /// Made all the same; what the row says.
     Made(T),
     NotMade,
-    /// The row cannot be read either.
+    /// The row cannot be read either, or somebody else changed it since.
     Unknown,
+}
+
+/// Shown when nobody can tell whether an MCP server was made or changed.
+pub const ASSET_CHANGE_UNKNOWN: &str =
+    "The answer was lost: this change may have been saved. Look at the asset before you try again.";
+
+/// What the row says, read after a write whose answer was lost.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Seen<T> {
+    /// What the write leaves.
+    Made(T),
+    /// As it was before the write, which may still be under way.
+    Before,
+    /// Neither: changed by somebody else, over the write or instead of it.
+    Other,
+}
+
+impl<T> Seen<T> {
+    /// `made` when the write is there, else [`Self::Before`]: for a row or a
+    /// value nobody else can take away meanwhile.
+    pub fn made_or_before(made: Option<T>) -> Self {
+        made.map_or(Self::Before, Self::Made)
+    }
 }
 
 /// Whether the write behind `error` may have been made: PostgreSQL did not
@@ -40,30 +63,55 @@ pub fn answer_lost_in(error: &AppError) -> bool {
 }
 
 /// Waits between two readings: long enough for a database that restarts its
-/// connections, short enough for the person who waits.
+/// connections and for a write still under way there, short enough for the
+/// person who waits.
 pub const LOOK_WAITS: [Duration; 3] = [
     Duration::from_millis(200),
     Duration::from_secs(1),
     Duration::from_secs(3),
 ];
 
-/// The fate of a write that failed, its answer `lost` or not. `read` looks
-/// for what the write leaves, `None` when it is not there.
+/// The fate of a write that failed, its answer `lost` or not. A write that is
+/// not there yet is looked for until the last wait: PostgreSQL goes on with a
+/// statement whose client is gone, and a commit may land after the first look.
 pub async fn fate<T, F, Fut>(what: &str, lost: bool, read: F) -> Fate<T>
 where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<Option<T>, String>>,
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Seen<T>, String>>,
 {
     if !lost {
         return Fate::NotMade;
     }
-    match super::mcp_persist::until_done(what, &LOOK_WAITS, read).await {
-        Ok(Some(row)) => {
-            tracing::warn!(what, "MCP write made although its answer was lost");
-            Fate::Made(row)
+    look(what, read).await
+}
+
+/// [`fate`], of a write whose answer is known to be missing.
+pub async fn look<T, F, Fut>(what: &str, read: F) -> Fate<T>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Seen<T>, String>>,
+{
+    let mut waits = LOOK_WAITS.iter();
+    loop {
+        let seen = read().await;
+        match seen {
+            Ok(Seen::Made(row)) => {
+                tracing::warn!(what, "MCP write made although its answer was lost");
+                return Fate::Made(row);
+            }
+            Ok(Seen::Other) => return Fate::Unknown,
+            Ok(Seen::Before) | Err(_) => {}
         }
-        Ok(None) => Fate::NotMade,
-        Err(_) => Fate::Unknown,
+        let Some(wait) = waits.next() else {
+            return match seen {
+                Ok(_) => Fate::NotMade,
+                Err(e) => {
+                    tracing::error!(what, error = %e, "whether an MCP write was made cannot be read");
+                    Fate::Unknown
+                }
+            };
+        };
+        tokio::time::sleep(*wait).await;
     }
 }
 
@@ -95,21 +143,52 @@ mod tests {
         assert!(!answer_lost_in(&AppError::Conflict("taken".into())));
     }
 
+    /// Reads `said` one after the other, the last one again and again.
+    async fn told(said: Vec<Result<Seen<u8>, String>>) -> (Fate<u8>, usize) {
+        let reads = std::cell::Cell::new(0);
+        let said = std::cell::RefCell::new(said);
+        let read = || {
+            reads.set(reads.get() + 1);
+            let mut said = said.borrow_mut();
+            let next = if said.len() > 1 {
+                said.remove(0)
+            } else {
+                match &said[0] {
+                    Ok(Seen::Made(n)) => Ok(Seen::Made(*n)),
+                    Ok(Seen::Before) => Ok(Seen::Before),
+                    Ok(Seen::Other) => Ok(Seen::Other),
+                    Err(e) => Err(e.clone()),
+                }
+            };
+            std::future::ready(next)
+        };
+        let fate = fate("t", true, read).await;
+        (fate, reads.get())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_doubt_is_settled_by_the_row_or_stays_a_doubt() {
-        let reads = std::cell::Cell::new(0);
-        let look = |row: Result<Option<u8>, String>| {
-            reads.set(reads.get() + 1);
-            std::future::ready(row)
-        };
-        assert_eq!(fate("t", false, || look(Ok(Some(1)))).await, Fate::NotMade);
-        assert_eq!(reads.get(), 0, "a refusal needs no reading");
-        assert_eq!(fate("t", true, || look(Ok(Some(1)))).await, Fate::Made(1));
-        assert_eq!(fate("t", true, || look(Ok(None))).await, Fate::NotMade);
-        assert_eq!(
-            fate("t", true, || look(Err("away".into()))).await,
-            Fate::Unknown
-        );
-        assert_eq!(reads.get(), 2 + 1 + LOOK_WAITS.len());
+        let all = LOOK_WAITS.len() + 1;
+        let away = || Err("away".to_string());
+        let never = || -> std::future::Ready<Result<Seen<u8>, String>> { unreachable!() };
+        assert_eq!(fate("t", false, never).await, Fate::NotMade, "a refusal");
+        assert_eq!(told(vec![Ok(Seen::Made(1))]).await, (Fate::Made(1), 1));
+        assert_eq!(told(vec![Ok(Seen::Other)]).await, (Fate::Unknown, 1));
+        assert_eq!(told(vec![Ok(Seen::Before)]).await, (Fate::NotMade, all));
+        assert_eq!(told(vec![away()]).await, (Fate::Unknown, all));
+        // The last reading decides, not one before it.
+        let gone = vec![Ok(Seen::Before), away()];
+        assert_eq!(told(gone).await, (Fate::Unknown, all));
+        let back = vec![away(), Ok(Seen::Before)];
+        assert_eq!(told(back).await, (Fate::NotMade, all));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attack_a_write_that_lands_after_the_first_look_is_seen() {
+        for late in 1..=LOOK_WAITS.len() {
+            let mut said: Vec<_> = (0..late).map(|_| Ok(Seen::Before)).collect();
+            said.push(Ok(Seen::Made(7)));
+            assert_eq!(told(said).await, (Fate::Made(7), late + 1));
+        }
     }
 }

@@ -233,16 +233,22 @@ const CLOSER_LOOKBACK_SECS: i64 = 120;
 ///
 /// Called before the account is closed and again after it, for a visit
 /// opened in between. An author another change left on the visit stays.
-pub async fn stamp_account_closer(state: &AppState, user_id: i32, closer: Option<i32>) {
+///
+/// Gives the visits it noted, for [`forget_account_closer`].
+pub async fn stamp_account_closer(
+    state: &AppState,
+    user_id: i32,
+    closer: Option<i32>,
+) -> Vec<uuid::Uuid> {
     let Some(closer) = closer else {
-        return;
+        return Vec::new();
     };
     let Ok(mut conn) = state.db_pool.get().await else {
         tracing::warn!(
             user_id,
             "account closer not noted on its MCP visits (no DB conn)"
         );
-        return;
+        return Vec::new();
     };
     let since = chrono::Utc::now() - chrono::Duration::seconds(CLOSER_LOOKBACK_SECS);
     let noted = diesel::update(
@@ -257,10 +263,61 @@ pub async fn stamp_account_closer(state: &AppState, user_id: i32, closer: Option
             ),
     )
     .set(proxy_sessions::decision_removal_by_id.eq(closer))
-    .execute(&mut conn)
+    .returning(proxy_sessions::uuid)
+    .get_results(&mut conn)
     .await;
-    if let Err(e) = noted {
+    noted.unwrap_or_else(|e| {
         tracing::warn!(user_id, error = %e, "account closer not noted on its MCP visits");
+        Vec::new()
+    })
+}
+
+/// The database error of a change of an account that was refused; `None` when
+/// a rule refused it.
+#[must_use]
+pub fn database_error(
+    refused: &super::role_invariants::CheckError,
+) -> Option<&diesel::result::Error> {
+    match refused {
+        super::role_invariants::CheckError::Db(e) => Some(e),
+        super::role_invariants::CheckError::Violation(_) => None,
+    }
+}
+
+/// The account was not closed: `closer` decided nothing about the visits
+/// [`stamp_account_closer`] `noted`, and may judge them. Kept when `error`
+/// leaves a doubt, and when the account is closed all the same: their other
+/// request, sent at the same time, closed it.
+pub async fn forget_account_closer(
+    state: &AppState,
+    noted: &[uuid::Uuid],
+    closer: Option<i32>,
+    error: Option<&diesel::result::Error>,
+) {
+    let in_doubt = error.is_some_and(crate::services::mcp_lost_answer::answer_lost);
+    if noted.is_empty() || in_doubt {
+        return;
+    }
+    let forgotten = async {
+        use crate::schema::users;
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        let open = users::table
+            .filter(users::is_active.eq(true))
+            .filter(users::is_deleted.eq(false))
+            .select(users::id);
+        diesel::update(
+            proxy_sessions::table
+                .filter(proxy_sessions::uuid.eq_any(noted))
+                .filter(proxy_sessions::user_id.eq_any(open))
+                .filter(proxy_sessions::decision_removal_by_id.is_not_distinct_from(closer)),
+        )
+        .set(proxy_sessions::decision_removal_by_id.eq(None::<i32>))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())
+    };
+    if let Err(e) = forgotten.await {
+        tracing::warn!(error = %e, "an account that was not closed keeps its closer on its MCP visits");
     }
 }
 

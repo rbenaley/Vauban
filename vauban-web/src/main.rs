@@ -445,15 +445,16 @@ fn init_vault_client() -> Option<Arc<VaultCryptoClient>> {
     }
 }
 
-/// The link to the MCP proxy, or none when vauban-web has no audit client:
-/// an MCP action whose audit line must come first would run and leave no
-/// trace. Without the link no MCP visit opens; the other protocols are not
-/// concerned.
-fn mcp_only_with_audit<T>(proxy_mcp: Option<T>, audited: bool) -> Option<T> {
-    if proxy_mcp.is_some() && !audited {
+/// The link to the MCP proxy, or none when MCP is off or vauban-web has no
+/// audit client. Off, no proxy runs and nobody reads the pipe. Without
+/// audit, an MCP action whose audit line must come first would run and leave
+/// no trace. Without the link no MCP visit opens; the other protocols are
+/// not concerned.
+fn mcp_link<T>(proxy_mcp: Option<T>, enabled: bool, audited: bool) -> Option<T> {
+    if proxy_mcp.is_some() && enabled && !audited {
         tracing::error!("MCP stays off: vauban-web has no audit client");
     }
-    proxy_mcp.filter(|_| audited)
+    proxy_mcp.filter(|_| enabled && audited)
 }
 
 /// Initialize the audit client if running under supervisor.
@@ -1038,7 +1039,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         ssh_proxy: ssh_proxy.clone(),
         rdp_proxy: rdp_proxy.clone(),
         proxy_iacs,
-        proxy_mcp: mcp_only_with_audit(proxy_mcp.clone(), audit_client.is_some()),
+        proxy_mcp: mcp_link(proxy_mcp, config.mcp.enabled, audit_client.is_some()),
         proxy_db: proxy_db.clone(),
         supervisor: supervisor_client.clone(),
         vault_client,
@@ -3274,26 +3275,32 @@ mod tests {
 
 #[cfg(test)]
 mod mcp_audit_boot_tests {
-    use super::mcp_only_with_audit;
+    use super::mcp_link;
 
     /// Attack: an audit channel that is missing or unreadable at boot does
     /// not leave MCP running without a trace.
     #[test]
     fn attack_mcp_without_an_audit_client_stays_off() {
-        assert_eq!(mcp_only_with_audit(Some("link"), false), None);
-        assert_eq!(mcp_only_with_audit(Some("link"), true), Some("link"));
-        assert_eq!(mcp_only_with_audit(None::<&str>, true), None);
+        assert_eq!(mcp_link(Some("link"), true, false), None);
+        assert_eq!(mcp_link(Some("link"), true, true), Some("link"));
+        assert_eq!(mcp_link(None::<&str>, true, true), None);
         let boot = include_str!("main.rs");
         let state = boot
             .split("let app_state = AppState {")
             .nth(1)
             .and_then(|s| s.split("};").next())
             .unwrap();
-        assert!(
-            state.contains(
-                "proxy_mcp: mcp_only_with_audit(proxy_mcp.clone(), audit_client.is_some())"
-            )
-        );
+        assert!(state.contains(
+            "proxy_mcp: mcp_link(proxy_mcp, config.mcp.enabled, audit_client.is_some())"
+        ));
+    }
+
+    /// Attack: with MCP off no proxy runs. web holds no link to it, so
+    /// nothing a client sends can wait for a reader that never comes.
+    #[test]
+    fn attack_mcp_that_is_off_has_no_link() {
+        assert_eq!(mcp_link(Some("link"), false, true), None);
+        assert_eq!(mcp_link(Some("link"), false, false), None);
     }
 }
 

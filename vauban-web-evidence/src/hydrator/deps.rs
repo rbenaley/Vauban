@@ -47,6 +47,8 @@ pub enum MetaFdOutcome {
     Missing,
     /// It could not be opened, and may well be there.
     Refused(String),
+    /// It is larger than the most asked for, and was not read whole.
+    TooLarge,
 }
 
 #[async_trait]
@@ -69,6 +71,7 @@ pub trait MetaFd: Send + Sync {
         &self,
         session_uuid: &Uuid,
         meta_relative: &str,
+        most_bytes: Option<u64>,
     ) -> Result<MetaFdOutcome, String>;
 
     /// The visit has no seal and none will come (its proxy died): seal

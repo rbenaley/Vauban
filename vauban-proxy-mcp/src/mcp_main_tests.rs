@@ -597,7 +597,8 @@ async fn an_interrupted_missions_ticket_runs_nothing() {
 
 /// The approved plan's steps are all spent without an answer to replay
 /// (access ran them): its ticket used again runs nothing and is no drift,
-/// the agent is told to send the call again, and then asked for a plan.
+/// the agent is asked for a new plan at once, and not to send the same call
+/// again without end.
 #[tokio::test]
 async fn attack_a_spent_missions_ticket_runs_nothing_and_is_no_drift() {
     let mut m = seal_ok_mission("s-spent");
@@ -607,7 +608,7 @@ async fn attack_a_spent_missions_ticket_runs_nothing_and_is_no_drift() {
     let mut e = approved_ticket(m).await;
     let out = call_with_ticket(&e).await;
     assert_eq!(
-        out["error"]["data"]["reason"], "refused_while_waiting",
+        out["error"]["data"]["reason"], "require_plan_story_for_human",
         "{out}"
     );
     let (_, out) = e.call("echo", json!({"msg": "seal-ok"})).await;
@@ -712,13 +713,10 @@ async fn a_perimeter_drift_after_a_hundred_refusals_is_never_a_refusal_flood() {
     }
 }
 
-/// Battle: the call waits on the record of an expired pending (the one
-/// `.await` between the mission check and the ticket lookup); meanwhile
-/// a step of a new mission is put in flight and the plan approved. The
-/// ticket then waits its turn (`upstream_or_recording_sync`, retry), it
-/// does not count as a drift.
-#[tokio::test]
-async fn battle_a_ticket_racing_a_step_in_flight_waits_its_turn() {
+/// What a call reads when, while it waits on the record of an expired
+/// pending (the one `.await` between the mission check and the ticket
+/// lookup), its plan is approved and `mission` becomes the visit's.
+async fn ticket_racing(mission: mandate::MandateState) -> Value {
     let (tx, mut rx) = mpsc::channel(1);
     tx.try_send(Message::McpProxyReady).unwrap();
     let audit = McpAudit::from_env(None).with_audit_tx(tx);
@@ -768,17 +766,11 @@ async fn battle_a_ticket_racing_a_step_in_flight_waits_its_turn() {
     })
     .await;
     {
-        let mut m = seal_ok_mission("s-race");
-        let mandate::CheckStepOutcome::Allow { .. } =
-            mandate::check_step(&mut m, "echo", Some(&args))
-        else {
-            panic!("the step runs once");
-        };
         let mut g = state.lock_inner();
         let live = g.sessions.get_mut("s-race").unwrap();
         let p = live.hitl_pendings.get_mut("p-1").unwrap();
         p.status = HitlStatus::Approved;
-        live.mandate = Some(m);
+        live.mandate = Some(mission);
     }
     rx.recv().await.unwrap();
     rx.recv().await.unwrap();
@@ -787,9 +779,52 @@ async fn battle_a_ticket_racing_a_step_in_flight_waits_its_turn() {
         .await
         .unwrap();
     let v: Value = serde_json::from_slice(&body).unwrap();
+    assert!(!state.lock_inner().sessions["s-race"].terminated);
+    v
+}
+
+/// The first step of `m` is allowed and in flight.
+fn first_step_runs(m: &mut mandate::MandateState) {
+    let args = json!({"msg": "seal-ok"});
+    let mandate::CheckStepOutcome::Allow { .. } = mandate::check_step(m, "echo", Some(&args))
+    else {
+        panic!("the step runs once");
+    };
+}
+
+/// Battle: a step of the new mission is in flight. The ticket waits its turn
+/// (`upstream_or_recording_sync`, retry), it does not count as a drift.
+#[tokio::test]
+async fn battle_a_ticket_racing_a_step_in_flight_waits_its_turn() {
+    let mut m = seal_ok_mission("s-race");
+    first_step_runs(&mut m);
+    let v = ticket_racing(m).await;
     assert_eq!(v["error"]["code"], rpc_codes::UPSTREAM_OR_RECORDING, "{v}");
     assert_eq!(v["error"]["data"]["reason"], "step_inflight", "{v}");
-    assert!(!state.lock_inner().sessions["s-race"].terminated);
+}
+
+/// Attack: that step is already answered, and the mission has another one to
+/// run. The ticket gives the answer kept: the step never runs twice.
+#[tokio::test]
+async fn attack_an_answered_step_of_a_running_mission_never_runs_twice() {
+    let mut plan = crate::mcp_fix_e2e_tests::echo_mission("Echo twice.")["contract"].clone();
+    let mut second = plan["steps"][0].clone();
+    second["step_id"] = json!("2");
+    second["arguments"] = json!({"msg": "later"});
+    plan["steps"].as_array_mut().unwrap().push(second);
+    let contract = mandate::parse_contract(&plan).unwrap();
+    let sealed = mandate::seal_mandate("m-ticket", "s-race", "asset-e2e", &contract, unix_now());
+    let mut m = sealed.unwrap();
+    first_step_runs(&mut m);
+    let digest = m.inflight.clone().unwrap().1;
+    let kept = json!({"jsonrpc": "2.0", "id": 9, "result": {"kept": true}});
+    mandate::settle_step(&mut m, &digest, mandate::StepOutcome::Committed(kept));
+    let v = ticket_racing(m).await;
+    assert_eq!(
+        (&v["id"], &v["result"]["kept"]),
+        (&json!(1), &json!(true)),
+        "{v}"
+    );
 }
 
 // ---- relay -----------------------------------------------------------------
@@ -892,22 +927,30 @@ async fn visit_handlers_ignore_other_messages() {
     assert!(s.suspended);
 }
 
-/// web's notices are dropped, not queued forever, once web is gone; the
-/// loop keeps running until shutdown.
+/// Web reads no more, though its own end still writes: what the proxy tells
+/// it is lost, so the loop ends, for both to be started again. A message too
+/// large for the pipe is only dropped: the next one arrives.
 #[tokio::test]
-async fn notices_for_a_gone_web_are_dropped_until_shutdown() {
-    let (leaf, web) = IpcChannel::pair().unwrap();
-    drop(web);
+async fn a_message_web_cannot_be_told_ends_the_loop_unless_it_is_too_large() {
+    use std::os::fd::{BorrowedFd, IntoRawFd};
+    let notice = |reason: String| Message::McpSessionStateNotify {
+        session_id: "s".into(),
+        status: "suspended".into(),
+        reason,
+    };
+    let again = |fd: i32| {
+        // SAFETY: the channel that owns `fd` is alive during the copy.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        fd.try_clone_to_owned().unwrap().into_raw_fd()
+    };
+    let (reads, web_writes) = IpcChannel::pair().unwrap();
+    let (writes, web_reads) = IpcChannel::pair().unwrap();
+    // SAFETY: both descriptors were just made for this channel.
+    let leaf =
+        unsafe { IpcChannel::from_raw_fds(again(reads.read_fd()), again(writes.write_fd())) };
     let state = GatewayState::new(McpAudit::from_env(None).attach_blackhole(), None);
-    let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+    let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
     let (notify_tx, notify_rx) = mpsc::unbounded_channel();
-    notify_tx
-        .send(Message::McpSessionStateNotify {
-            session_id: "s".into(),
-            status: "suspended".into(),
-            reason: "envelope".into(),
-        })
-        .unwrap();
     let task = tokio::spawn(web_ipc_loop(
         leaf,
         shutdown_rx,
@@ -917,17 +960,30 @@ async fn notices_for_a_gone_web_are_dropped_until_shutdown() {
         None,
         notify_rx,
     ));
-    // One turn of the loop (current-thread runtime): the notice is taken
-    // and its send fails; the loop then sleeps.
-    for _ in 0..3 {
-        tokio::task::yield_now().await;
-    }
-    assert!(!task.is_finished(), "a gone web does not stop the loop");
-    shutdown_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), task)
+    let too_large = "x".repeat(shared::ipc::MAX_MESSAGE_SIZE);
+    notify_tx.send(notice(too_large)).unwrap();
+    notify_tx.send(notice("envelope".into())).unwrap();
+    let heard = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match web_reads.try_recv() {
+                Ok(Message::McpSessionStateNotify { reason, .. }) => return reason,
+                Ok(Message::McpProxyReady) => {}
+                Ok(other) => panic!("{other:?}"),
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    });
+    assert_eq!(heard.await.expect("the next one arrives"), "envelope");
+    assert!(!task.is_finished());
+
+    drop(web_reads);
+    notify_tx.send(notice("envelope".into())).unwrap();
+    let code = tokio::time::timeout(Duration::from_secs(5), task)
         .await
-        .expect("the loop stops on shutdown")
+        .expect("the loop ends")
         .unwrap();
+    assert_eq!(code, ExitCode::from(EXIT_CODE_RESPAWN as u8));
+    drop((reads, writes, web_writes));
 }
 
 // ---- opens -------------------------------------------------------------------

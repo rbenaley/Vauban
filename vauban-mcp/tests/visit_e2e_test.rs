@@ -86,6 +86,7 @@ async fn answer(
     }
     let body: Value = serde_json::from_slice(&body).unwrap();
     if body["method"] == "test/silence" {
+        log.lock().unwrap().push(("silence".into(), ticket.clone()));
         std::future::pending::<()>().await;
     }
     let mut log = log.lock().unwrap();
@@ -248,7 +249,11 @@ async fn e2e_the_visit_ends_when_the_client_stops() {
                 .write_all(format!("{silent}\n").as_bytes())
                 .await
                 .unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // The signal comes while the request runs.
+            while !seen.lock().unwrap().iter().any(|s| s.0 == "silence") {
+                assert!(start.elapsed() < std::time::Duration::from_secs(2));
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
             let pid = shim.id().unwrap().to_string();
             assert!(
                 Command::new("kill")
@@ -307,12 +312,13 @@ async fn attack_stdin_closed_during_a_call_ends_the_visit() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The network lost the answer: past the limit a call may have run, and a
-/// list is asked once more, then reported as unreachable.
+/// The network lost the answer: past the limit a request that is no known
+/// list may have run, and the client is told so. The tunnel's side, calls
+/// and lists, is in `tunnel_e2e_test.rs`.
 #[tokio::test]
 async fn attack_an_answer_that_never_comes_is_given_up() {
     use vauban_mcp::{session, trust, visit::Door};
-    let (port, ca_pem, _) = bastion(600).await;
+    let (port, ca_pem, seen) = bastion(600).await;
     let ca = std::env::temp_dir().join(format!("vauban-mcp-silent-{}.pem", std::process::id()));
     std::fs::write(&ca, ca_pem).unwrap();
     let tls = trust::client_config(&trust::load_ca_file(&ca).unwrap()).unwrap();
@@ -336,11 +342,16 @@ async fn attack_an_answer_that_never_comes_is_given_up() {
     // The fake is silent on this method, whatever the message says it is.
     let ask = json!({"jsonrpc": "2.0", "id": 4, "method": "test/silence"});
     let out = door.post(&hop, &ask).await;
-    let text = out.unwrap_or_else(|e| e);
-    assert!(
-        text.contains("vauban_outcome_unknown") || text.contains("no answer within"),
-        "{text}"
-    );
+    let out: Value = serde_json::from_str(&out.unwrap()).unwrap();
+    assert_eq!(out["id"], 4);
+    assert_eq!(out["error"]["message"], "vauban_outcome_unknown", "{out}");
+    let asked = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.0 == "silence")
+        .count();
+    assert_eq!(asked, 1);
     let _ = std::fs::remove_file(ca);
 }
 
@@ -375,6 +386,17 @@ async fn attack_a_visit_the_client_refuses_is_ended() {
         let refused = door.open(None).await.expect_err("refused");
         assert!(refused.reason.contains(why), "{refused}");
         assert_eq!(closes(&seen), ended);
+        // A visit Vauban gave no name to is not ended by a guess.
+        let nameless = vauban_mcp::hop::Hop1 {
+            url: format!("https://localhost:{port}/mcp"),
+            bearer: "vbw_1".to_string().into(),
+            transport: "direct".into(),
+            tunnel_spki: None,
+            lasts: None,
+            session_id: None,
+        };
+        assert_eq!(door.close(&nameless).await, Ok(()));
+        assert_eq!(closes(&seen), ended);
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -404,11 +426,51 @@ async fn attack_a_bad_line_ends_neither_the_shim_nor_the_visit() {
         (&out["id"], &out["error"]["code"]),
         (&json!(8), &json!(-32600))
     );
+    // A notification gets no line of its own.
+    client
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/progress"}))
+        .await;
     let out = client.ask(9, "tools/call").await;
     assert_eq!(out, json!({"jsonrpc": "2.0", "id": 9, "result": {}}));
+    let Client {
+        mut shim, stdin, ..
+    } = client;
+    drop(stdin);
+    let end = tokio::time::timeout(std::time::Duration::from_secs(20), shim.wait())
+        .await
+        .expect("the shim stops")
+        .unwrap();
+    assert!(end.success(), "{end}");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.iter().filter(|s| s.0 == "open").count(), 2);
     assert_eq!(seen.iter().filter(|s| s.0 == "tools/call").count(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A stdin that cannot be read ends the shim with an error, not a loop.
+#[tokio::test]
+async fn attack_a_stdin_that_cannot_be_read_ends_the_shim() {
+    let (port, ca_pem, seen) = bastion(600).await;
+    let dir = tempdir("stdin");
+    let ca = dir.join("ca.pem");
+    std::fs::write(&ca, ca_pem).unwrap();
+    let shim = Command::new(env!("CARGO_BIN_EXE_vauban-mcp"))
+        .args(["--url", &format!("https://localhost:{port}")])
+        .args(["--asset", ASSET, "--justification", "visit e2e test"])
+        .args(["--transport", "direct", "--ca-file"])
+        .arg(&ca)
+        .env("VAUBAN_API_KEY", "vbn_test")
+        // Reading a folder is an error of the system.
+        .stdin(std::fs::File::open(&dir).unwrap())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), shim)
+        .await
+        .expect("the shim stops")
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(seen.lock().unwrap().is_empty(), "no visit was opened");
     let _ = std::fs::remove_dir_all(dir);
 }
 

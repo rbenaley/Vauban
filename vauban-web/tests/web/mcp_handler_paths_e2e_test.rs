@@ -774,7 +774,8 @@ async fn the_mcp_access_forms_say_when_vauban_access_fails() {
     assert_redirect(
         &r,
         "/sessions/mcp/access/new",
-        "Failed to create MCP access rule",
+        // Nobody can tell: it does not answer whether the rule exists.
+        vauban_web::handlers::web::RULE_CHANGE_UNKNOWN,
     );
 
     let mut state = app.app_state.clone();

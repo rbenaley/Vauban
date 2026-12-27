@@ -304,6 +304,14 @@ async fn decide(
         .await
     {
         error!(session_id, pending_id, error = %e, "MCP HITL decision not applied: its audit was refused");
+        // The line may still be written, late: it is corrected. In a task of
+        // its own: the reviewer does not wait for an audit that is silent.
+        let (gateway, sid, actor) = (
+            state.clone(),
+            session_id.to_string(),
+            actor_user_id.to_string(),
+        );
+        tokio::spawn(async move { correct(&gateway, &sid, &plan, effective, &actor).await });
         // The end of the visit, or the request's, may have come meanwhile.
         return blocked(state, session_id, pending_id, actor_user_id)
             .unwrap_or(Ended::waits_again(said::AUDIT_REFUSED));

@@ -57,6 +57,22 @@ fn attach_leaf(state: &mut vauban_web::AppState) -> Leaf {
     }
 }
 
+/// A request the relay accepts, sent after the refused ones over the same
+/// pipe: once the leaf has answered it, it has read all that came before.
+/// Returns how many requests it read before that one.
+async fn relayed_before_the_next(state: &vauban_web::AppState, relays: &Arc<Mutex<u32>>) -> u32 {
+    let mut open = TestApp::spawn().await.app_state.clone();
+    open.proxy_mcp = state.proxy_mcp.clone();
+    open.rate_limiter = RateLimiter::in_memory();
+    let router = mcp_bare_router(&open).with_state(open);
+    let next = router
+        .oneshot(post(b"{}", "Bearer vbw_next", None, None))
+        .await
+        .unwrap();
+    assert_eq!(next.status(), StatusCode::OK, "the pipe is open");
+    *relays.lock().unwrap() - 1
+}
+
 fn spawn_leaf(leaf: Leaf) {
     let Leaf {
         peer,
@@ -181,14 +197,13 @@ async fn attack_ip_outside_acl_never_reaches_leaf() {
         spawn_leaf(leaf);
         relays
     };
-    let router = mcp_bare_router(&state).with_state(state);
+    let router = mcp_bare_router(&state).with_state(state.clone());
     let response = router
         .oneshot(post(b"{}", "Bearer vbw_ticket", None, Some("203.0.113.9")))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(*relays.lock().unwrap(), 0);
+    assert_eq!(relayed_before_the_next(&state, &relays).await, 0);
 }
 
 #[tokio::test]
@@ -201,7 +216,7 @@ async fn post_oversize_is_413_before_the_pipe() {
         spawn_leaf(leaf);
         relays
     };
-    let router = mcp_bare_router(&state).with_state(state);
+    let router = mcp_bare_router(&state).with_state(state.clone());
     let big = vec![b'a'; 1_048_577];
     let request = Request::builder()
         .method("POST")
@@ -212,8 +227,7 @@ async fn post_oversize_is_413_before_the_pipe() {
         .unwrap();
     let response = router.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(*relays.lock().unwrap(), 0);
+    assert_eq!(relayed_before_the_next(&state, &relays).await, 0);
 }
 
 #[tokio::test]
@@ -280,19 +294,19 @@ fn tunnel_get(xff: Option<&str>, upgrade: bool) -> Request<Body> {
 async fn attack_ip_outside_acl_never_opens_tunnel() {
     let app = TestApp::spawn_ip_acl().await;
     let mut state = app.app_state.clone();
-    let opens = {
+    let (opens, relays) = {
         let leaf = attach_leaf(&mut state);
-        let opens = Arc::clone(&leaf.tunnel_opens);
+        let seen = (Arc::clone(&leaf.tunnel_opens), Arc::clone(&leaf.relays));
         spawn_leaf(leaf);
-        opens
+        seen
     };
-    let router = mcp_bare_router(&state).with_state(state);
+    let router = mcp_bare_router(&state).with_state(state.clone());
     let response = router
         .oneshot(tunnel_get(Some("203.0.113.9"), true))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    relayed_before_the_next(&state, &relays).await;
     assert_eq!(*opens.lock().unwrap(), 0);
 }
 
@@ -301,13 +315,13 @@ async fn tunnel_flood_is_429_before_open() {
     let app = TestApp::spawn().await;
     let mut state = app.app_state.clone();
     state.config.mcp.relay_rate_limit_per_minute = 2;
-    let opens = {
+    let (opens, relays) = {
         let leaf = attach_leaf(&mut state);
-        let opens = Arc::clone(&leaf.tunnel_opens);
+        let seen = (Arc::clone(&leaf.tunnel_opens), Arc::clone(&leaf.relays));
         spawn_leaf(leaf);
-        opens
+        seen
     };
-    let router = mcp_bare_router(&state).with_state(state);
+    let router = mcp_bare_router(&state).with_state(state.clone());
     let mut last = StatusCode::OK;
     for _ in 0..3 {
         let response = router
@@ -318,7 +332,7 @@ async fn tunnel_flood_is_429_before_open() {
         last = response.status();
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    relayed_before_the_next(&state, &relays).await;
     assert_eq!(*opens.lock().unwrap(), 0);
 }
 
@@ -327,16 +341,16 @@ async fn tunnel_at_cap_is_503_before_open() {
     let app = TestApp::spawn().await;
     let mut state = app.app_state.clone();
     state.config.mcp.max_tunnels = 0;
-    let opens = {
+    let (opens, relays) = {
         let leaf = attach_leaf(&mut state);
-        let opens = Arc::clone(&leaf.tunnel_opens);
+        let seen = (Arc::clone(&leaf.tunnel_opens), Arc::clone(&leaf.relays));
         spawn_leaf(leaf);
-        opens
+        seen
     };
-    let router = mcp_bare_router(&state).with_state(state);
+    let router = mcp_bare_router(&state).with_state(state.clone());
     let response = router.oneshot(tunnel_get(None, false)).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    relayed_before_the_next(&state, &relays).await;
     assert_eq!(*opens.lock().unwrap(), 0);
 }
 
@@ -382,7 +396,7 @@ async fn attack_huge_authorization_is_rejected() {
         spawn_leaf(leaf);
         relays
     };
-    let router = mcp_bare_router(&state).with_state(state);
+    let router = mcp_bare_router(&state).with_state(state.clone());
     let bearer = format!("Bearer vbw_{}", "a".repeat(9000));
     let response = router
         .clone()
@@ -402,9 +416,8 @@ async fn attack_huge_authorization_is_rejected() {
         response.status(),
         StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
     );
-    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
-        *relays.lock().unwrap(),
+        relayed_before_the_next(&state, &relays).await,
         0,
         "no relay for an oversize header"
     );
@@ -897,11 +910,12 @@ async fn attack_mcp_tunnel_upgrade_from_a_browser_is_refused() {
     let mut state = app.app_state.clone();
     let leaf = attach_leaf(&mut state);
     let opens = Arc::clone(&leaf.tunnel_opens);
+    let relays = Arc::clone(&leaf.relays);
     spawn_leaf(leaf);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let service = mcp_bare_router(&state)
-        .with_state(state)
+        .with_state(state.clone())
         .into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
         let _ = axum::serve(listener, service).await;
@@ -916,7 +930,7 @@ async fn attack_mcp_tunnel_upgrade_from_a_browser_is_refused() {
         Err(other) => panic!("unexpected error {other}"),
         Ok(_) => panic!("a browser upgrade must be refused"),
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    relayed_before_the_next(&state, &relays).await;
     assert_eq!(*opens.lock().unwrap(), 0, "no tunnel reached the leaf");
 
     let (_ws, resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/mcp/tunnel"))
@@ -1313,8 +1327,7 @@ async fn relay_refuses_what_its_gate_refuses_on_its_own() {
         .await;
         assert_eq!(response.status(), refusal);
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(*relays.lock().unwrap(), 0);
+    assert_eq!(relayed_before_the_next(&state, &relays).await, 0);
 }
 
 /// With proxy-mcp gone, or its data pipe not yet attached, a POST is
@@ -1398,4 +1411,74 @@ async fn relay_hands_back_the_session_id_the_leaf_chose() {
             expected
         );
     }
+}
+
+/// The largest body a relay takes.
+static LARGE: [u8; 1 << 20] = [b'x'; 1 << 20];
+
+/// Attack: MCP is off, so no proxy reads the pipe. A stranger who posts
+/// large bodies or asks for a tunnel is refused before anything is queued,
+/// even when a link was left in the state.
+#[tokio::test]
+async fn attack_a_relay_with_mcp_disabled_is_refused_and_queues_nothing() {
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    let leaf = attach_leaf(&mut state);
+    state.config.mcp.enabled = false;
+    let data = data_of(&state);
+    let router = mcp_bare_router(&state).with_state(state);
+    for _ in 0..8 {
+        let refused = router
+            .clone()
+            .oneshot(post(&LARGE, "x", None, None))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let tunnel = router.oneshot(tunnel_get(None, true)).await.unwrap();
+    assert_eq!(tunnel.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(data.bytes_waiting(), 0);
+    assert_eq!(data.tunnel_count(), 0);
+    assert!(
+        leaf.peer.try_recv().is_err_and(|e| would_block(&e)),
+        "nothing was written for the proxy"
+    );
+}
+
+/// End to end: the MCP proxy is stopped while web runs. On the only thread
+/// of this runtime relays are given up or refused busy, cuts are taken, and
+/// the ordinary pages answer all the while.
+#[tokio::test]
+async fn e2e_a_stopped_mcp_proxy_leaves_web_serving() {
+    let app = TestApp::spawn().await;
+    let mut state = app.app_state.clone();
+    let _stopped = attach_leaf(&mut state);
+    let data = data_of(&state);
+    data.set_relay_timeout(Duration::from_millis(300));
+    let control = Arc::clone(state.proxy_mcp.as_ref().unwrap());
+    let router = mcp_bare_router(&state).with_state(state.clone());
+    let pages = crate::common::build_test_router(state);
+    for _ in 0..3 {
+        let relays = (0..16).map(|n| {
+            let bearer = format!("Bearer vbw_{n}");
+            router.clone().oneshot(post(&LARGE, &bearer, None, None))
+        });
+        for answer in futures_util::future::join_all(relays).await {
+            let status = answer.unwrap().status();
+            assert!(status.is_server_error(), "{status}");
+        }
+        for _ in 0..200 {
+            control.terminate_session(&"s".repeat(400), "cut").unwrap();
+        }
+        let page = Request::get("/health").body(Body::empty()).unwrap();
+        let page = tokio::time::timeout(Duration::from_secs(10), pages.clone().oneshot(page))
+            .await
+            .expect("web is held by a proxy that is stopped")
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+    }
+    assert!(
+        data.bytes_waiting() <= vauban_web::ipc::proxy_mcp_data::DATA_PIPE_MAX_BYTES,
+        "what waits is bounded"
+    );
 }

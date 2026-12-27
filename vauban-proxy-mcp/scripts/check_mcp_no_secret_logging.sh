@@ -3,25 +3,28 @@
 # vault blob, session tokens, `vbw_` / `vbn_` bearers, raw request headers.
 # Message text may name them ("session token verify failed"); a field or
 # format argument may not. Each tracing macro is joined across lines, its
-# string literals removed, then the remaining tokens are checked.
+# string literals removed but for the names they print (`{session_token}`),
+# then the remaining tokens are checked. The rule is first tried on a call
+# of each kind (`trial`).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
+# Every production module that handles MCP, found and not listed by hand: a
+# new one is read the day it is written.
 files=()
-for f in vauban-proxy-mcp/src/*.rs; do
-  case "$f" in
-    *_tests.rs|*/test_upstream.rs) ;;
-    *) files+=("$f") ;;
-  esac
+while IFS= read -r f; do files+=("$f"); done < <(
+  find shared/src vauban-*/src -name '*.rs' |
+    grep -E '^(vauban-proxy-mcp|vauban-mcp)/src/|/([a-z_]*_)?mcp(_[^/]*)?\.rs$' |
+    grep -vE '(_tests?|/test_(upstream|support))\.rs$' | sort)
+for must in vauban-web/src/handlers/mcp_relay.rs vauban-web/src/ipc/proxy_mcp_data.rs \
+  vauban-web/src/ipc/mcp_pipe_writer.rs vauban-web/src/services/recording_hydrator/mcp_*.rs \
+  vauban-web/src/handlers/api/mcp_sessions.rs shared/src/mcp_policy.rs; do
+  if [[ " ${files[*]} " != *" $must "* ]]; then
+    echo "[lint] an MCP module is not read: $must" >&2
+    exit 1
+  fi
 done
-files+=(
-  vauban-web/src/services/mcp_*.rs
-  vauban-web/src/handlers/web/mcp*.rs
-  vauban-web/src/handlers/api/mcp_sessions.rs
-  vauban-web/src/ipc/proxy_mcp.rs
-  vauban-access/src/mcp_pdp.rs
-)
 
 macros() {
   awk 'FNR == 1 { skip=0; held=0; inmac=0 }
@@ -40,11 +43,35 @@ macros() {
 }
 
 forbidden='bearer|credential|session_token|token_key|authorization|password|plaintext|secret|[^a-z_]token[^a-z_]|headers|vbw_|vbn_|raw_key'
-hits="$(macros "${files[@]}" \
-  | sed -E 's/"([^"\\]|\\.)*"//g' \
-  | grep -i -E "$forbidden" || true)"
-if [[ -n "$hits" ]]; then
-  printf '%s\n' "$hits" | sed -E 's/  +/ /g' >&2
+# The values a call prints: its text goes, the `{names}` in it stay.
+hits() {
+  macros "$@" | perl -pe '
+    s/"((?:[^"\\]|\\.)*)"/my $t = $1; $t =~ s!\{\{|\}\}!!g; " " . join(" ", $t =~ m!\{([A-Za-z_]\w*)!g) . " "/ge' \
+    | grep -i -E "$forbidden" || true
+}
+
+trial="$(mktemp)"
+trap 'rm -f "$trial"' EXIT
+cat > "$trial" <<'RS'
+    warn!("session token {session_token} refused");
+    warn!("refused {credential:?}");
+    warn!(token = %bearer, "refused");
+    warn!(
+        "refused {}",
+        plaintext
+    );
+    warn!("session token refused {{password}} {error}");
+    warn!(error = %e, "no bearer: {}", why);
+RS
+if [[ "$(hits "$trial" | cut -d: -f2 | tr '\n' ' ')" != "1 2 3 4 " ]]; then
+  echo "[lint] the check no longer sees a credential it must see:" >&2
+  hits "$trial" >&2
+  exit 1
+fi
+
+found="$(hits "${files[@]}")"
+if [[ -n "$found" ]]; then
+  printf '%s\n' "$found" | sed -E 's/  +/ /g' >&2
   echo "[lint] MCP tracing call carries a credential-bearing value" >&2
   exit 1
 fi

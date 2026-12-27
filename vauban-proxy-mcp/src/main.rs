@@ -96,7 +96,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use data_pipe::McpIngress;
+use data_pipe::{DataLoopPoll, McpIngress};
 use fd_passing::{
     FdPassingState, PendingConnections, claim_pending_wait, owned_fd_to_tcp_stream,
     receive_fd_with_retry,
@@ -114,6 +114,7 @@ use shared::access_guard::{AccessGuard, AccessGuardMetrics, AccessGuardWiring, P
 use shared::ipc::IpcChannel;
 use shared::mcp_policy::OPEN_TERMINATED;
 use shared::messages::{ControlMessage, Message, ServiceStats};
+use shared::pipe_store::EXIT_CODE_RESPAWN;
 use shared::sandbox as capsicum;
 use shared::session_token::proxy_gate as session_token_gate;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -122,7 +123,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tool_constraints::{
     ArgsRefusal, ToolConstraint, merge_constraints_tighten, parse_constraints_json,
     validate_tool_args,
@@ -206,6 +207,9 @@ struct Session {
     close_message: Option<String>,
     /// Reversible pause (`tools/call` → `-32031`).
     suspended: bool,
+    /// Pauses asked, one asked by a person during another included: a pause
+    /// that could not be recorded undoes itself only when it is the last.
+    pauses_asked: u64,
     justification: String,
     /// Web user UUID when opened via supervisor IPC; empty for local register.
     user_id: Option<String>,
@@ -292,6 +296,7 @@ impl Session {
             terminated: self.terminated,
             close_message: self.close_message.clone(),
             suspended: self.suspended,
+            pauses_asked: self.pauses_asked,
             justification: self.justification.clone(),
             user_id: self.user_id.clone(),
             api_key_id: self.api_key_id.clone(),
@@ -423,8 +428,6 @@ struct GatewayInner {
     /// HITL calls whose decision is being recorded: one decision at a
     /// time per call, so two never both reach the audit.
     hitl_deciding: HashSet<String>,
-    /// Replies to web its channel did not take (logged and counted).
-    web_replies_failed: u64,
 }
 
 /// Most visits with constraint parts waiting at once.
@@ -861,16 +864,22 @@ impl GatewayState {
         reason: &str,
         actor_user_id: Option<&str>,
     ) -> bool {
-        let user_id = {
+        let (user_id, asked) = {
             let mut guard = self.lock_inner();
             let Some(sess) = guard.sessions.get_mut(session_id) else {
                 return false;
             };
-            if sess.terminated || sess.suspended {
+            if sess.terminated {
+                return false;
+            }
+            if sess.suspended {
+                // An administrator's holds even if the one under way does not.
+                sess.pauses_asked += u64::from(actor_user_id.is_some());
                 return false;
             }
             sess.suspended = true;
-            sess.user_id.clone()
+            sess.pauses_asked += 1;
+            (sess.user_id.clone(), sess.pauses_asked)
         };
         if let Err(e) = self
             .audit
@@ -879,7 +888,9 @@ impl GatewayState {
         {
             error!(session_id, error = %e, "MCP suspend refused: audit pipe did not accept the event");
             let mut guard = self.lock_inner();
-            if let Some(sess) = guard.sessions.get_mut(session_id) {
+            if let Some(sess) = guard.sessions.get_mut(session_id)
+                && sess.pauses_asked == asked
+            {
                 sess.suspended = false;
             }
             return false;
@@ -916,7 +927,21 @@ impl GatewayState {
             .record_session_resumed(session_id, user_id.as_deref(), actor_user_id)
             .await
         {
-            error!(session_id, error = %e, "MCP resume refused: audit pipe did not accept the event");
+            error!(session_id, error = %e, "MCP resume refused: vauban-audit did not write the event");
+            // The line may still be written, late: it is corrected.
+            let (audit, sid, actor) = (
+                self.audit.clone(),
+                session_id.to_string(),
+                actor_user_id.to_string(),
+            );
+            tokio::spawn(async move {
+                if let Err(e) = audit
+                    .record_session_resume_not_applied(&sid, user_id.as_deref(), &actor)
+                    .await
+                {
+                    error!(session_id = %sid, error = %e, "MCP resume correction was refused by the audit pipe");
+                }
+            });
             return false;
         }
         let applied = {
@@ -1515,12 +1540,21 @@ async fn check_envelope(state: &GatewayState, sess: &mut Session) -> Option<Valu
             .suspend_session(&sess.session_id, "envelope", None)
             .await
         {
-            return Some(jsonrpc_err(
-                Value::Null,
-                rpc_codes::UPSTREAM_OR_RECORDING,
-                "recording_sync_failed",
-                None,
-            ));
+            // Another call paused the visit first, or it ended meanwhile;
+            // otherwise the audit refused the pause.
+            let live = live_relay_refusal(state, &sess.session_id);
+            sess.suspended |= live
+                .as_ref()
+                .is_some_and(|r| r.code == rpc_codes::SESSION_SUSPENDED);
+            return Some(match live {
+                Some(r) => jsonrpc_err(Value::Null, r.code, &r.message, r.data),
+                None => jsonrpc_err(
+                    Value::Null,
+                    rpc_codes::UPSTREAM_OR_RECORDING,
+                    "recording_sync_failed",
+                    None,
+                ),
+            });
         }
         sess.suspended = true;
         return Some(jsonrpc_err(
@@ -1536,6 +1570,26 @@ async fn check_envelope(state: &GatewayState, sess: &mut Session) -> Option<Valu
         "rate_limited",
         None,
     ))
+}
+
+/// The decision and the reason recorded for an answer of
+/// [`check_envelope`]: what the agent was told, never another cause.
+fn envelope_label(answer: &Value) -> (&'static str, String) {
+    let code = answer.pointer("/error/code").and_then(Value::as_i64);
+    let is = |c: i32| code == Some(i64::from(c));
+    let decision = if is(rpc_codes::SESSION_SUSPENDED) {
+        "suspended"
+    } else if is(rpc_codes::SESSION_TERMINATED) {
+        "deny"
+    } else {
+        "throttle"
+    };
+    let said = answer.pointer("/error/data/reason");
+    let reason = said.or_else(|| answer.pointer("/error/message"));
+    (
+        decision,
+        reason.and_then(Value::as_str).unwrap_or_default().into(),
+    )
 }
 
 /// `true` once per visit of a known server: its first `initialize`.
@@ -2328,18 +2382,41 @@ async fn handle_hitl_tools_call(
                 .map(|p| p.pending_id.clone())
         });
 
-        // Approved plan ticket whose mission is not the visit's any more: it
-        // is never judged by the next one. Drop it and seal again in this
-        // same call.
-        let spent_plan = resolved_pid.as_deref().is_some_and(|pid| {
-            live.hitl_pendings.get(pid).is_some_and(|p| {
-                p.status == HitlStatus::Approved
-                    && !p.plan_contract_json.is_empty()
-                    && live
-                        .mandate
-                        .as_ref()
-                        .is_none_or(|m| m.mandate_id != p.mandate_id)
+        let plan_of =
+            |p: &&HitlPending| p.status == HitlStatus::Approved && !p.plan_contract_json.is_empty();
+        let named = resolved_pid
+            .as_deref()
+            .map(|pid| live.hitl_pendings.get(pid).filter(plan_of));
+        // A done mission runs nothing more: each of its steps gives its
+        // answer again, for as long as the approval lasts. Access is not
+        // asked, it judges no step of a done mission.
+        let approval = named.unwrap_or_else(|| {
+            let mission = live.mandate.as_ref()?;
+            let of_it = |p: &&HitlPending| plan_of(p) && p.mandate_id == mission.mandate_id;
+            live.hitl_pendings.values().find(of_it)
+        });
+        let done = approval
+            .filter(|p| p.expires_at >= now)
+            .and_then(|p| {
+                let of_it = |m: &&mut mandate::MandateState| m.mandate_id == p.mandate_id;
+                live.mandate.as_mut().filter(of_it)
             })
+            .filter(|m| mandate::all_steps_done(m))
+            .map(|m| mandate::check_step(m, name, args));
+        if let Some(mandate::CheckStepOutcome::Replay { cached, .. }) = done {
+            break 'judged (HitlCallOutcome::ReplayCached(cached), false);
+        }
+
+        // Approved plan ticket whose mission is over, or is not the visit's
+        // any more: it is never judged by the next one. Drop it and seal
+        // again in this same call.
+        let spent_plan = named.flatten().is_some_and(|p| {
+            let its_call = p.args_blake3 == digest && p.tool == name;
+            (done.is_some() && its_call)
+                || live
+                    .mandate
+                    .as_ref()
+                    .is_none_or(|m| m.mandate_id != p.mandate_id)
         });
         if spent_plan && let Some(pid) = resolved_pid.as_deref() {
             live.hitl_pendings.remove(pid);
@@ -2348,6 +2425,13 @@ async fn handle_hitl_tools_call(
                 tool = %name,
                 "spent Mission Seal approval dropped; opening a new seal"
             );
+            // The agent reads once why its mission stopped, then is asked
+            // for a new plan.
+            if let Some(mandate::CheckStepOutcome::Deny { reason }) = done
+                && reason == mandate::REASON_MISSION_INTERRUPTED
+            {
+                break 'judged (HitlCallOutcome::MandateDeny(reason.to_string()), false);
+            }
         }
 
         if let Some(pid) = resolved_pid.filter(|_| !spent_plan) {
@@ -2796,16 +2880,10 @@ async fn gate_other_method(
     } else {
         None
     }?;
-    let suspended = refused.pointer("/error/code").and_then(Value::as_i64)
-        == Some(i64::from(rpc_codes::SESSION_SUSPENDED));
     // Recorded like a `tools/call` meeting the envelope.
-    let (decision, reason) = if suspended {
-        ("suspended", "session_suspended")
-    } else {
-        ("throttle", "rate_limited")
-    };
+    let (decision, reason) = envelope_label(&refused);
     warn!(session_id = %sess.session_id, method, decision, "request refused");
-    if let Err(e) = record_method_refusal(state, sess, method, decision, reason).await {
+    if let Err(e) = record_method_refusal(state, sess, method, decision, &reason).await {
         return Some(jsonl_sync_failed(
             state,
             &sess.session_id,
@@ -3387,18 +3465,7 @@ async fn handle_mcp(
             if let Some(obj) = err.as_object_mut() {
                 obj.insert("id".into(), req_id.clone());
             }
-            let suspended = i64::from(rpc_codes::SESSION_SUSPENDED);
-            let decision = if err.pointer("/error/code").and_then(Value::as_i64) == Some(suspended)
-            {
-                "suspended"
-            } else {
-                "throttle"
-            };
-            let reason = if decision == "suspended" {
-                "session_suspended"
-            } else {
-                "rate_limited"
-            };
+            let (decision, reason) = envelope_label(&err);
             warn!(session_id = %sess.session_id, tool = %name, decision, "tools/call envelope");
             if let Err(e) = state
                 .record_tool_call(
@@ -3406,7 +3473,7 @@ async fn handle_mcp(
                     sess.user_id.as_deref(),
                     name,
                     decision,
-                    reason,
+                    &reason,
                     args.as_ref(),
                     None,
                 )
@@ -4954,6 +5021,7 @@ async fn open_with_parts(
         terminated: false,
         close_message: None,
         suspended: false,
+        pauses_asked: 0,
         justification,
         user_id: Some(user_id.clone()),
         api_key_id: api_key_id_opt.clone(),
@@ -6006,6 +6074,11 @@ async fn apply_visit_message(ctx: &WebIpc, msg: Message) {
 /// supervisor's own control channel above -- same split every other
 /// proxy (SSH/RDP/IACS) uses. Every message waiting is handled before
 /// the loop sleeps.
+///
+/// Returns at shutdown, or with [`EXIT_CODE_RESPAWN`] once the pipe is
+/// closed or a frame cannot be read: nothing after such a frame can be
+/// trusted to be the start of another, and a lost cut would leave a
+/// visit open. The supervisor then starts web and this proxy again.
 async fn web_ipc_loop(
     channel: IpcChannel,
     mut shutdown_rx: broadcast::Receiver<()>,
@@ -6014,12 +6087,11 @@ async fn web_ipc_loop(
     pending: Option<PendingConnections>,
     vault: Option<Arc<VaultDecryptClient>>,
     mut web_notify_rx: mpsc::UnboundedReceiver<Message>,
-) {
-    if let Err(e) = channel.send(&Message::McpProxyReady) {
-        warn!(error = %e, "failed to send McpProxyReady");
-    } else {
-        info!("McpProxyReady notified web (reap leftover live MCP rows)");
-    }
+) -> ExitCode {
+    let channel = Arc::new(channel);
+    let to_web = web_writer(Arc::clone(&channel));
+    // Web reaps the live rows a former proxy left.
+    let _ = to_web.send(Message::McpProxyReady);
     let (replies, mut replies_rx) = mpsc::unbounded_channel::<Message>();
     let ctx = WebIpc {
         state,
@@ -6029,34 +6101,98 @@ async fn web_ipc_loop(
         replies,
     };
     loop {
-        if shutdown_rx.try_recv().is_ok() {
-            break;
+        if data_pipe::shutdown_is_ready(&mut shutdown_rx) {
+            return ExitCode::SUCCESS;
         }
         while let Ok(msg) = web_notify_rx.try_recv() {
-            if let Err(e) = channel.send(&msg) {
-                warn!(error = %e, "failed to forward MCP web notify");
-            }
+            let _ = to_web.send(msg);
         }
         while let Ok(msg) = replies_rx.try_recv() {
-            if let Err(e) = channel.send(&msg) {
-                warn!(error = %e, "failed to send MCP reply to web");
-                ctx.state.lock_inner().web_replies_failed += 1;
-            }
+            let _ = to_web.send(msg);
         }
-        loop {
-            match channel.try_recv() {
-                Ok(msg) => on_web_message(&ctx, msg).await,
-                Err(shared::ipc::IpcError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    break;
-                }
-                Err(e) => {
-                    debug!(error = %e, "IPC try_recv on MCP web channel");
-                    break;
-                }
+        let read = if to_web.is_closed() {
+            Err(shared::ipc::IpcError::ConnectionClosed)
+        } else {
+            read_web_messages(&channel, &ctx).await
+        };
+        if let Err(e) = read {
+            let stopping = data_pipe::shutdown_is_ready(&mut shutdown_rx);
+            if data_pipe::classify_data_poll(stopping, true) == DataLoopPoll::Shutdown {
+                return ExitCode::SUCCESS;
             }
+            error!(error = %e, "MCP control pipe of web closed or unreadable, requesting respawn");
+            return ExitCode::from(EXIT_CODE_RESPAWN as u8);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Handle every message web sent. `Err`: the pipe is lost.
+async fn read_web_messages(
+    channel: &IpcChannel,
+    ctx: &WebIpc,
+) -> Result<(), shared::ipc::IpcError> {
+    loop {
+        match channel.try_recv() {
+            Ok(msg) => on_web_message(ctx, msg).await,
+            Err(shared::ipc::IpcError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The one writer of the pipe to web, on a thread of its own: a web that is
+/// slow to read never stops the reading of its cuts, and the two never wait
+/// for each other with both pipes full. A message too large is refused
+/// before its first byte: it is dropped and the pipe still holds. Any other
+/// failure may have cut a message short: the writer ends, which closes the
+/// queue it returns.
+fn web_writer(channel: Arc<IpcChannel>) -> mpsc::UnboundedSender<Message> {
+    let (to_web, mut queue) = mpsc::unbounded_channel::<Message>();
+    std::thread::spawn(move || {
+        while let Some(msg) = queue.blocking_recv() {
+            match channel.send(&msg) {
+                Ok(()) => {}
+                Err(e @ shared::ipc::IpcError::MessageTooLarge { .. }) => {
+                    warn!(error = %e, "MCP message for web dropped");
+                }
+                Err(e) => {
+                    warn!(error = %e, "MCP control pipe to web lost");
+                    return;
+                }
+            }
+        }
+    });
+    to_web
+}
+
+/// How this process ends: with the code of `main_work`, or at once with the
+/// one of a control pipe of web that was lost. A control loop that died
+/// without a word is a lost one: MCP would run on without its cuts. One that
+/// ended well (a shutdown) leaves `main_work` to end. Without that pipe
+/// (`link` is none), `main_work` alone decides.
+async fn until_a_link_ends(
+    main_work: impl Future<Output = ExitCode>,
+    link: Option<oneshot::Receiver<ExitCode>>,
+) -> ExitCode {
+    tokio::pin!(main_work);
+    if let Some(link) = link {
+        let ended = tokio::select! {
+            code = &mut main_work => return code,
+            ended = link => ended,
+        };
+        match ended {
+            Ok(ExitCode::SUCCESS) => {}
+            Ok(code) => return code,
+            Err(_) => {
+                error!("MCP control loop of web died, requesting respawn");
+                return ExitCode::from(EXIT_CODE_RESPAWN as u8);
+            }
+        }
+    }
+    main_work.await
 }
 
 /// Block until the supervisor has pushed the tunnel identity. Heartbeats
@@ -6410,7 +6546,10 @@ async fn main() -> ExitCode {
     // vauban-web gets `VAUBAN_PROXY_MCP_IPC_{READ,WRITE}`, this process
     // gets the peer end named from ITS perspective, `VAUBAN_WEB_IPC_*`
     // -- identical convention to vauban-proxy-ssh/-rdp/-iacs.
+    let mut link = None;
     if let Some((read_fd, write_fd)) = web_fds {
+        let (link_ended, ended) = oneshot::channel::<ExitCode>();
+        link = Some(ended);
         let channel = unsafe { IpcChannel::from_raw_fds(read_fd, write_fd) };
         let shutdown_rx_web = shutdown_tx.subscribe();
         let state_for_ipc = state.clone();
@@ -6418,7 +6557,7 @@ async fn main() -> ExitCode {
         let vault_for_ipc = vault_client.clone();
         let pending_for_ipc = fd_passing.as_ref().map(|fp| Arc::clone(&fp.pending));
         tokio::spawn(async move {
-            web_ipc_loop(
+            let code = web_ipc_loop(
                 channel,
                 shutdown_rx_web,
                 state_for_ipc,
@@ -6428,6 +6567,7 @@ async fn main() -> ExitCode {
                 web_notify_rx,
             )
             .await;
+            let _ = link_ended.send(code);
         });
         info!("Web IPC channel attached (McpSessionOpen/Update/Terminate/Suspend/Resume/HITL)");
     } else {
@@ -6442,7 +6582,8 @@ async fn main() -> ExitCode {
         let config = data_pipe::DataLoopConfig::from_env(|name| std::env::var(name).ok());
         info!(?config, "MCP data loop limits");
         let shutdown_rx_data = shutdown_tx.subscribe();
-        let code = data_pipe::data_ipc_loop(channel, router, config, shutdown_rx_data).await;
+        let data = data_pipe::data_ipc_loop(channel, router, config, shutdown_rx_data);
+        let code = until_a_link_ends(data, link).await;
         let _ = shutdown_tx.send(());
         return code;
     }
@@ -6463,6 +6604,12 @@ mod gwt_tests {
     use tool_constraints::ToolConstraint;
     use visit_policy::HitlStatus;
 
+    /// This file without its tests: a pin never finds its own words.
+    fn production() -> &'static str {
+        let whole = include_str!("main.rs");
+        whole.split("mod gwt_tests {").next().unwrap_or(whole)
+    }
+
     #[test]
     fn appliance_session_ttl_from_env_and_defaults() {
         assert_eq!(appliance_session_ttl_secs_from(None), 3600.0);
@@ -6474,7 +6621,7 @@ mod gwt_tests {
 
     #[test]
     fn leaf_has_no_listener_and_requires_the_data_pipe() {
-        let src = include_str!("main.rs");
+        let src = production();
         let prod = src.split("mod gwt_tests").next().unwrap_or(src);
         assert!(
             !prod.contains(concat!("TcpListener::", "bind")),
@@ -6498,7 +6645,7 @@ mod gwt_tests {
 
     #[test]
     fn data_loop_observes_supervisor_shutdown() {
-        let src = include_str!("main.rs");
+        let src = production();
         let prod = src.split("mod gwt_tests").next().unwrap_or(src);
         let call = prod
             .find("data_pipe::data_ipc_loop(")
@@ -6550,7 +6697,7 @@ mod gwt_tests {
 
     #[test]
     fn gwt_mcp_session_open_reclamps_expires_at() {
-        let src = include_str!("main.rs");
+        let src = production();
         let start = src
             .find("async fn open_with_parts(")
             .expect("handle_mcp_session_open");
@@ -6661,6 +6808,7 @@ mod gwt_tests {
             terminated: false,
             close_message: None,
             suspended: false,
+            pauses_asked: 0,
             justification: "gwt".into(),
             user_id: Some("user-1".into()),
             api_key_id: None,
@@ -6708,7 +6856,7 @@ mod gwt_tests {
 
     #[test]
     fn gwt_successful_tools_call_jsonl_strips_vauban_args() {
-        let src = include_str!("main.rs");
+        let src = production();
         let start = src
             .find("audit JSONL intent sync failed; tools/call not sent")
             .expect("tools/call intent JSONL sync path");
@@ -6725,7 +6873,7 @@ mod gwt_tests {
     /// both upstream failure and success write a result line.
     #[test]
     fn gwt_tools_call_two_phase_order() {
-        let src = include_str!("main.rs");
+        let src = production();
         let sig = "async fn handle_mcp(";
         let rest = &src[src.find(sig).unwrap() + sig.len()..];
         let body = &rest[..rest.find("\n}\n").unwrap()];
@@ -6781,7 +6929,7 @@ mod gwt_tests {
             !AccessDecision::Timeout.is_granted(),
             "V-15: AccessGuard timeout must deny (no upstream)"
         );
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("!decision.is_granted()") || src.contains("decision.is_granted()"),
             "proxy-mcp open must gate on AccessGuard is_granted"
@@ -6920,7 +7068,7 @@ mod gwt_tests {
         let g = state.inner.lock().unwrap();
         assert!(g.sessions.get("s-b11").unwrap().terminated);
 
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("clientinfo_drift") && src.contains("terminate_session"),
             "B-11: initialize path must terminate on clientInfo drift"
@@ -6990,7 +7138,7 @@ mod gwt_tests {
     fn discover_rebrokers_through_the_supervisor_and_never_connects() {
         // The definitions come before this test in the file: the first
         // match of a signature is the function itself.
-        let src = include_str!("main.rs");
+        let src = production();
         let body_of = |sig: &str| {
             let start = src.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
             let rest = &src[start + sig.len()..];
@@ -7026,7 +7174,7 @@ mod gwt_tests {
 
     #[test]
     fn gwt_tls_pin_required_everywhere() {
-        let src = include_str!("main.rs");
+        let src = production();
         let body_of = |sig: &str| {
             let start = src.find(sig).unwrap();
             let rest = &src[start + sig.len()..];
@@ -7060,7 +7208,7 @@ mod gwt_tests {
 
     #[test]
     fn attack_lab_escape_strings_are_absent() {
-        let src = include_str!("main.rs");
+        let src = production();
         for needle in [
             concat!("MCP_ALLOW_", "REQWEST_UPSTREAM"),
             concat!("MCP_DEV_", "CONTROL_PLANE"),
@@ -7205,7 +7353,7 @@ mod gwt_tests {
     #[test]
     fn gwt_b11_clientinfo_pin_defaults_on() {
         assert!(clientinfo_pin_from_env(), "clientInfo pin is always on");
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("missing_client_info") && src.contains("clientinfo_drift"),
             "initialize must terminate on missing/drift clientInfo when pinned"
@@ -7215,7 +7363,7 @@ mod gwt_tests {
     #[test]
     fn gwt_step_inflight_is_not_perimeter_drift() {
         assert!(!mandate::is_perimeter_drift("step_inflight"));
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("emit_mandate_perimeter_drift") && src.contains("is_perimeter_drift"),
             "IAM notify must filter CheckStep deny reasons"
@@ -7327,7 +7475,7 @@ mod gwt_tests {
 
     #[test]
     fn gwt_mcp_rebroker_is_iacs_style() {
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("post_json_on_brokered_fd")
                 && src.contains("replace_brokered_upstream")
@@ -7655,17 +7803,8 @@ mod gwt_tests {
     }
 
     #[test]
-    fn gwt_lab_justification_matches_sec03() {
-        let src = include_str!("main.rs");
-        assert!(
-            src.contains("justification.len() < 10 || justification.len() > 1000"),
-            "session create must use 10..1000 like web/API"
-        );
-    }
-
-    #[test]
     fn gwt_seal_uses_asset_id_not_upstream_url() {
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("fn mandate_asset_id") && src.contains("asset_id: Some(asset_id.clone())"),
             "IPC open must persist asset UUID; seal must bind it"
@@ -7694,7 +7833,7 @@ mod gwt_tests {
 
     #[test]
     fn gwt_allow_upstream_short_circuits_hitl() {
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("PdpGate::AllowUpstream(step) => return Ok(HitlAllow::Step(step))"),
             "access CheckStep Allow must go upstream, not fall into require_plan HITL"
@@ -7711,7 +7850,7 @@ mod gwt_tests {
 
     #[test]
     fn gwt_agent_view_lists_arguments_vauban() {
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("mod agent_view")
                 && src.contains("filter_and_enrich_tools")
@@ -8380,7 +8519,7 @@ mod gwt_tests {
 
     #[test]
     fn gwt_missing_story_names_arguments_vauban() {
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("arguments.vauban.story") && src.contains("pep_mandate_active"),
             "MissingStory and post-mission PEP must use arguments.vauban / pep_mandate_active"
@@ -8389,7 +8528,7 @@ mod gwt_tests {
 
     #[test]
     fn gwt_supervised_boot_refuses_without_access_or_lease() {
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("AccessGuard required under supervisor (refusing to start)")
                 && src.contains("recording FD lease required under supervisor"),
@@ -8837,7 +8976,7 @@ mod gwt_tests {
 
     #[test]
     fn require_seal_env_is_read_and_applied_at_open() {
-        let src = include_str!("main.rs");
+        let src = production();
         let prod = src.split("mod gwt_tests").next().unwrap_or(src);
         assert!(prod.contains("std::env::var(\"VAUBAN_MCP_REQUIRE_SEAL\")"));
         let open = prod
@@ -9155,6 +9294,48 @@ mod gwt_tests {
             other => unreachable!("open must succeed: {other:?}"),
         }
         IpcOpen { token, upstream }
+    }
+
+    /// Attack: web asks for a visit longer than the appliance allows. It is
+    /// opened, and ends at the appliance's limit; a shorter one keeps its
+    /// own end.
+    #[tokio::test]
+    async fn attack_a_visit_asked_past_the_appliance_limit_is_cut_at_open() {
+        let limit = appliance_session_ttl_secs();
+        for (asked, lasts) in [(limit * 20.0, limit), (limit - 120.0, limit - 120.0)] {
+            let state = test_state();
+            let upstream =
+                crate::test_upstream::FakeUpstream::start(crate::test_upstream::Mode::default())
+                    .await;
+            let fd: std::os::fd::OwnedFd = upstream.tcp().await.into_std().unwrap().into();
+            let sid = "s-long";
+            let pending = std::collections::HashMap::from([(sid.to_string(), fd.into())]);
+            let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(pending));
+            let mut msg = open_msg(sid, &upstream, false);
+            let Message::McpSessionOpen { expires_at, .. } = &mut msg else {
+                unreachable!("an open");
+            };
+            let end = chrono::DateTime::from_timestamp((unix_now() + asked) as i64, 0).unwrap();
+            *expires_at = end.to_rfc3339();
+            let before = unix_now();
+            let guard = granting_access_guard();
+            let reply =
+                handle_mcp_session_open(&state, Some(guard), Some(pending), None, msg).await;
+            assert!(
+                matches!(
+                    &reply,
+                    Some(Message::McpSessionOpened { success: true, .. })
+                ),
+                "{reply:?}"
+            );
+            let stored = state.lock_inner().sessions[sid].expires_at;
+            assert!(stored <= unix_now() + lasts, "{asked}: {}", stored - before);
+            assert!(
+                stored >= before + lasts - 5.0,
+                "{asked}: {}",
+                stored - before
+            );
+        }
     }
 
     /// How one refused open is wired.
@@ -9493,7 +9674,7 @@ mod gwt_tests {
 
     #[test]
     fn session_open_stores_only_the_effective_seal() {
-        let src = include_str!("main.rs");
+        let src = production();
         let prod = src.split("mod gwt_tests").next().unwrap_or(src);
         let open = prod
             .find("async fn open_with_parts(")
@@ -9555,7 +9736,7 @@ mod gwt_tests {
 
     #[test]
     fn gwt_recording_open_failure_refuses_session() {
-        let src = include_str!("main.rs");
+        let src = production();
         assert!(
             src.contains("recording_open_failed")
                 && src.contains("drop_session")

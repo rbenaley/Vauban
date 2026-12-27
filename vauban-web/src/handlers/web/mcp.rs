@@ -351,7 +351,7 @@ pub async fn connect_mcp(
         connected_at: Some(connected_at),
     };
 
-    if let Err(e) = insert_opening_visit(&mut conn, &new_session, granted_by).await {
+    if let Err(e) = insert_opening_visit(&state, &mut conn, &new_session, granted_by).await {
         tracing::error!(error = %e, "insert MCP proxy_session failed");
         return fail_connect(is_htmx, flash, "Failed to create session");
     }

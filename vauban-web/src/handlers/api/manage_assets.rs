@@ -45,7 +45,7 @@ use crate::models::asset::{
 };
 use crate::schema::asset_asset_groups::dsl as aag;
 use crate::schema::assets::dsl::*;
-use crate::services::mcp_lost_answer::Fate;
+use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate};
 use crate::services::mcp_rule_audit::RuleChange;
 
 /// Get asset by UUID handler (admin zone).
@@ -777,10 +777,16 @@ pub async fn update_asset(
         // The audit takes its time: no connection waits for it.
         drop(conn);
         let made = change.write_failed(&state, e).await;
-        conn = match state.db_pool.get().await {
-            Ok(conn) => conn,
-            Err(_) => {
+        let again = state.db_pool.get().await;
+        conn = match (&made, again) {
+            (Fate::Made(()) | Fate::NotMade, Ok(conn)) => conn,
+            (Fate::NotMade, Err(_)) => {
                 unavailable!("Database unavailable");
+            }
+            // Moved, or perhaps: a visit whose server is another one ends.
+            (Fate::Made(()), Err(_)) | (Fate::Unknown, _) => {
+                crate::services::mcp_recheck::notify_policy_changed(&state, actor_id).await;
+                unavailable!(ASSET_CHANGE_UNKNOWN);
             }
         };
         if matches!(made, Fate::Made(())) {

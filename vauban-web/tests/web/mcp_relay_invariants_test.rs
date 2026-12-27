@@ -154,3 +154,27 @@ fn per_ip_tunnel_cap_is_checked_in_the_gate_and_at_registration() {
     assert!(open.contains("TunnelRefused::PerIp"));
     assert!(open.contains("TunnelRefused::Total"));
 }
+
+/// A start of vauban-web first finishes the sanctions a stop cut short, then
+/// closes the visits left over: the other way, a drift would end as a
+/// restart and its user be spared. The two MCP loops start with it, without
+/// which an expired or withdrawn right would leave its visit open.
+#[test]
+fn a_start_finishes_the_sanctions_before_it_reaps_and_starts_the_mcp_loops() {
+    let src = include_str!("../../src/main.rs");
+    let once = |what: &str| {
+        assert_eq!(src.matches(what).count(), 1, "{what}");
+        src.find(what).unwrap()
+    };
+    let finished = once("mcp_drift::finish_left_over_sanctions(&boot_state).await;");
+    let reaped = once("mcp_recheck::reap_left_over_visits(&boot_state, since)");
+    assert!(finished < reaped);
+    let loops = [
+        once("mcp_recheck::spawn_recheck(app_state.clone());"),
+        once("mcp_drift_mail::spawn_sweep(app_state.clone());"),
+    ];
+    let before = &src[..loops[0]];
+    let block = before.rfind("if config.mcp.enabled {").unwrap();
+    let end = block + src[block..].find("\n    }").unwrap();
+    assert!(loops.iter().all(|at| (block..end).contains(at)));
+}

@@ -4166,11 +4166,13 @@ mod tests {
         handle_check_access_by_uuid, handle_issue_diagnostic_token, handle_issue_session_token,
     };
     use crate::db::DbPool;
-    use crate::schema::{access_rules, asset_groups, users};
+    use crate::schema::{access_rules, asset_groups, users, vauban_groups};
+    use chrono::Utc;
     use diesel::prelude::*;
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
     use diesel_async::pooled_connection::deadpool::Pool;
     use diesel_async::{AsyncPgConnection, RunQueryDsl};
+    use shared::messages::AnnouncedRule;
     use shared::messages::{
         AccessCheckResult, AccessRequest, AccessResponse, AccessRuleData, AccessRuleInfo,
         AccessibleGroupEntry, AssetGroupInfo, DEFAULT_IPC_PAGE_LIMIT, IpcPage, IpcPageParams,
@@ -4780,37 +4782,203 @@ mod tests {
         }
     }
 
-    async fn cleanup_rule(pool: &DbPool, uuid: &str) {
-        handle_access_request(
-            pool,
-            AccessRequest::DeleteAccessRule {
+    /// The MCP rules that go with a rule or a group, in their version: what
+    /// a deletion announces.
+    async fn announced_with(pool: &DbPool, uuid: &str) -> Vec<AnnouncedRule> {
+        let mut conn = pool.get().await.unwrap();
+        let of = Uuid::parse_str(uuid).unwrap();
+        let rules: Vec<(Uuid, chrono::DateTime<Utc>, Vec<Option<String>>)> = access_rules::table
+            .filter(
+                access_rules::uuid
+                    .eq(of)
+                    .or(access_rules::user_group_id.eq_any(
+                        vauban_groups::table
+                            .filter(vauban_groups::uuid.eq(of))
+                            .select(vauban_groups::id),
+                    ))
+                    .or(access_rules::asset_group_id.eq_any(
+                        asset_groups::table
+                            .filter(asset_groups::uuid.eq(of))
+                            .select(asset_groups::id),
+                    )),
+            )
+            .select((
+                access_rules::uuid,
+                access_rules::updated_at,
+                access_rules::allowed_protocols,
+            ))
+            .load(&mut conn)
+            .await
+            .unwrap();
+        rules
+            .into_iter()
+            .filter(|(_, _, protocols)| protocols.iter().flatten().any(|p| p == "mcp"))
+            .map(|(uuid, at, _)| AnnouncedRule {
                 uuid: uuid.to_string(),
-                announced: None,
-            },
-        )
-        .await;
+                updated_at: at.to_rfc3339(),
+            })
+            .collect()
+    }
+
+    /// Asks one deletion; the refusal in words.
+    async fn deleted(pool: &DbPool, asked: AccessRequest) -> Result<(), String> {
+        match handle_access_request(pool, asked).await {
+            AccessResponse::Deleted(answer) => answer,
+            other => panic!("Expected Deleted, got {other:?}"),
+        }
+    }
+
+    /// A rule left behind by a cleanup would be met by the next tests.
+    fn assert_gone(answer: Result<(), String>) {
+        assert_ne!(
+            answer.err().as_deref(),
+            Some(shared::mcp_policy::RULE_CHANGED_SINCE)
+        );
+    }
+
+    async fn cleanup_rule(pool: &DbPool, uuid: &str) {
+        let announced = announced_with(pool, uuid).await.pop();
+        let uuid = uuid.to_string();
+        assert_gone(deleted(pool, AccessRequest::DeleteAccessRule { uuid, announced }).await);
     }
 
     async fn cleanup_vauban_group(pool: &DbPool, uuid: &str) {
-        handle_access_request(
-            pool,
-            AccessRequest::DeleteVaubanGroup {
-                uuid: uuid.to_string(),
-                announced: Vec::new(),
-            },
-        )
-        .await;
+        let announced = announced_with(pool, uuid).await;
+        let uuid = uuid.to_string();
+        assert_gone(deleted(pool, AccessRequest::DeleteVaubanGroup { uuid, announced }).await);
     }
 
     async fn cleanup_asset_group(pool: &DbPool, uuid: &str) {
-        handle_access_request(
-            pool,
-            AccessRequest::DeleteAssetGroup {
-                uuid: uuid.to_string(),
-                announced: Vec::new(),
+        let announced = announced_with(pool, uuid).await;
+        let uuid = uuid.to_string();
+        assert_gone(deleted(pool, AccessRequest::DeleteAssetGroup { uuid, announced }).await);
+    }
+
+    // ==================== Deletions of MCP rules ====================
+
+    /// The deletion of a rule or of one of its groups, `what`.
+    fn deletion(what: &str, uuid: &str, announced: Vec<AnnouncedRule>) -> AccessRequest {
+        let uuid = uuid.to_string();
+        match what {
+            "rule" => AccessRequest::DeleteAccessRule {
+                uuid,
+                announced: announced.into_iter().next(),
             },
-        )
-        .await;
+            "user group" => AccessRequest::DeleteVaubanGroup { uuid, announced },
+            _ => AccessRequest::DeleteAssetGroup { uuid, announced },
+        }
+    }
+
+    async fn rule_is_there(pool: &DbPool, uuid: &str) -> bool {
+        let mut conn = pool.get().await.unwrap();
+        diesel::select(diesel::dsl::exists(
+            access_rules::table.filter(access_rules::uuid.eq(Uuid::parse_str(uuid).unwrap())),
+        ))
+        .get_result(&mut conn)
+        .await
+        .unwrap()
+    }
+
+    /// Attack: an MCP rule goes, alone or with its group, and the audit log
+    /// said nothing of it, or announced another version. Everything stays.
+    /// Announced as it is, it goes; a rule without MCP needs no announcement.
+    #[tokio::test]
+    async fn attack_no_unannounced_mcp_rule_is_deleted() {
+        let pool = test_pool().await;
+        for what in ["rule", "user group", "asset group"] {
+            for protocol in ["mcp", "ssh"] {
+                let ug = create_test_vauban_group(&pool, &unique_name("del_ug")).await;
+                let ag = create_test_asset_group(&pool, &unique_name("del_ag")).await;
+                let name = unique_name("del_rule");
+                let rule = create_test_rule(&pool, &name, ug.id, ag.id, vec![protocol]).await;
+                let going = match what {
+                    "rule" => &rule.uuid,
+                    "user group" => &ug.uuid,
+                    _ => &ag.uuid,
+                };
+                if protocol == "mcp" {
+                    let old = AnnouncedRule {
+                        uuid: rule.uuid.clone(),
+                        updated_at: (Utc::now() - chrono::Duration::days(1)).to_rfc3339(),
+                    };
+                    let other = AnnouncedRule {
+                        uuid: Uuid::new_v4().to_string(),
+                        updated_at: rule.updated_at.clone(),
+                    };
+                    for announced in [vec![], vec![old], vec![other]] {
+                        let refused = deleted(&pool, deletion(what, going, announced)).await;
+                        assert_eq!(
+                            refused.unwrap_err(),
+                            shared::mcp_policy::RULE_CHANGED_SINCE,
+                            "{what}"
+                        );
+                        assert!(rule_is_there(&pool, &rule.uuid).await, "{what}");
+                    }
+                }
+                let announced = announced_with(&pool, going).await;
+                assert_eq!(announced.len(), usize::from(protocol == "mcp"), "{what}");
+                deleted(&pool, deletion(what, going, announced))
+                    .await
+                    .unwrap();
+                assert!(!rule_is_there(&pool, &rule.uuid).await, "{what}");
+                cleanup_vauban_group(&pool, &ug.uuid).await;
+                cleanup_asset_group(&pool, &ag.uuid).await;
+            }
+        }
+    }
+
+    /// Battle: a group is deleted, announced with the rules it had, while an
+    /// MCP rule is added to it. Whoever is first, no rule goes unannounced:
+    /// the group stays with it, or it is refused with the group gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_an_mcp_rule_added_while_its_group_is_deleted_is_never_lost() {
+        let pool = test_pool().await;
+        for what in ["user group", "asset group"] {
+            for turn in 0..20 {
+                let ug = create_test_vauban_group(&pool, &unique_name("race_ug")).await;
+                let ag = create_test_asset_group(&pool, &unique_name("race_ag")).await;
+                let going = if what == "user group" {
+                    ug.uuid.clone()
+                } else {
+                    ag.uuid.clone()
+                };
+                let data = AccessRuleData {
+                    name: unique_name("race_rule"),
+                    description: None,
+                    user_group_id: ug.id,
+                    asset_group_id: ag.id,
+                    allowed_protocols: vec!["mcp".into()],
+                    valid_from: None,
+                    valid_until: None,
+                    require_mfa: false,
+                    require_approval: false,
+                    max_session_duration: None,
+                    is_active: true,
+                    priority: 0,
+                    mcp_allowed_tools: None,
+                    mcp_hitl_tools: None,
+                    mcp_require_plan_tools: None,
+                    mcp_drift_iam: "suspend_group".into(),
+                };
+                let actor_uuid = None;
+                let add = AccessRequest::CreateAccessRule { data, actor_uuid };
+                let (added, gone) = tokio::join!(
+                    handle_access_request(&pool, add),
+                    deleted(&pool, deletion(what, &going, Vec::new()))
+                );
+                let AccessResponse::AccessRule(added) = added else {
+                    panic!("{added:?}");
+                };
+                assert_ne!(added.is_ok(), gone.is_ok(), "{what} {turn}: one of the two");
+                if let Ok(rule) = added {
+                    assert!(rule_is_there(&pool, &rule.uuid).await, "{what} {turn}");
+                    let why = gone.unwrap_err();
+                    assert_eq!(why, shared::mcp_policy::RULE_CHANGED_SINCE);
+                }
+                cleanup_vauban_group(&pool, &ug.uuid).await;
+                cleanup_asset_group(&pool, &ag.uuid).await;
+            }
+        }
     }
 
     // ==================== Vauban Groups CRUD ====================

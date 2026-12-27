@@ -742,11 +742,8 @@ pub async fn create_mcp_access_rule_web(
             "/sessions/mcp/access",
         );
     }
-    if form.name.trim().is_empty() {
-        return flash_redirect(
-            flash.error("Rule name is required"),
-            "/sessions/mcp/access/new",
-        );
+    if let Some(refusal) = rule_name_refusal(&form.name) {
+        return flash_redirect(flash.error(refusal), "/sessions/mcp/access/new");
     }
     let mcp_drift_iam = match mcp_drift_iam_from_form(&form.mcp_drift_iam) {
         Ok(v) => v,
@@ -828,8 +825,8 @@ pub async fn create_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access create failed");
-            recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
-            let said = pair_taken(&e.to_string()).unwrap_or("Failed to create MCP access rule");
+            let made = recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
+            let said = failed_change_sentence(&e, made, "Failed to create MCP access rule");
             flash_redirect(flash.error(said), "/sessions/mcp/access/new")
         }
     }
@@ -837,14 +834,52 @@ pub async fn create_mcp_access_rule_web(
 
 /// A change of a rule failed with `error`: the audit is told what became of
 /// it, and the visits are looked at again when it may have been made.
-async fn recheck_if_made(state: &AppState, change: &RuleChange, error: &AppError, actor: &str) {
-    if change.failed(state, error).await {
+/// `true` then: the administrator is not told that it failed.
+async fn recheck_if_made(
+    state: &AppState,
+    change: &RuleChange,
+    error: &AppError,
+    actor: &str,
+) -> bool {
+    let maybe_made = change.failed(state, error).await;
+    if maybe_made {
         crate::services::mcp_recheck::notify_policy_changed(
             state,
             crate::services::session_termination::decided_by(state, actor).await,
         )
         .await;
     }
+    maybe_made
+}
+
+/// What the administrator reads of a change of a rule that ended with
+/// `error`: `failed`, unless it may have been made all the same.
+fn failed_change_sentence(
+    error: &AppError,
+    maybe_made: bool,
+    failed: &'static str,
+) -> &'static str {
+    if maybe_made {
+        RULE_CHANGE_UNKNOWN
+    } else {
+        pair_taken(&error.to_string()).unwrap_or(failed)
+    }
+}
+
+/// Shown when vauban-access did not say whether a change of a rule was made.
+pub const RULE_CHANGE_UNKNOWN: &str = "The answer was lost: this change may have been saved. Look at the MCP access rules before you try again.";
+
+/// Longest name of a rule, in characters: what its column holds.
+pub const RULE_NAME_MAX: usize = 100;
+
+/// Why the name of a rule is refused, before anything is announced.
+pub fn rule_name_refusal(name: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        return Some("Rule name is required".into());
+    }
+    // As it is stored: an escaped character counts for more than one.
+    (sanitize(name).chars().count() > RULE_NAME_MAX)
+        .then(|| format!("Rule name must be at most {RULE_NAME_MAX} characters"))
 }
 
 /// The audit line of an MCP rule just created: what it grants.
@@ -1072,8 +1107,8 @@ pub async fn update_mcp_access_rule_web(
     {
         return flash_redirect(flash.error(RULE_CHANGED_MESSAGE), &edit_url);
     }
-    if form.name.trim().is_empty() {
-        return flash_redirect(flash.error("Rule name is required"), &edit_url);
+    if let Some(refusal) = rule_name_refusal(&form.name) {
+        return flash_redirect(flash.error(refusal), &edit_url);
     }
     let mcp_drift_iam = match mcp_drift_iam_from_form(&form.mcp_drift_iam) {
         Ok(v) => v,
@@ -1173,8 +1208,8 @@ pub async fn update_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access update failed");
-            recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
-            let said = pair_taken(&e.to_string()).unwrap_or("Failed to update MCP access rule");
+            let made = recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
+            let said = failed_change_sentence(&e, made, "Failed to update MCP access rule");
             flash_redirect(flash.error(said), &edit_url)
         }
     }
@@ -1252,10 +1287,11 @@ pub async fn delete_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access delete failed");
-            recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
+            let made = recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
+            let said = failed_change_sentence(&e, made, "Failed to delete MCP access rule");
             htmx_or_flash_redirect(
                 &headers,
-                flash.error("Failed to delete MCP access rule"),
+                flash.error(said),
                 &format!("/sessions/mcp/access/{uuid_str}"),
             )
         }

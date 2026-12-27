@@ -1171,6 +1171,35 @@ mod tests {
         assert_eq!(task.await.unwrap(), TUNNEL_CLOSED_MAX_LIFE);
     }
 
+    /// At the end of its life a tunnel waits for the call it carries, longer
+    /// than a call may last (its turn and its answer share one minute); one
+    /// that is only idle waits for no more than its last bytes.
+    #[test]
+    fn limit_a_tunnel_at_the_end_of_its_life_waits_longer_than_a_call() {
+        let call = crate::upstream_http::TOOLS_CALL_TIMEOUT;
+        assert!(TUNNEL_LAST_CALL >= call + Duration::from_secs(10));
+        assert_eq!(TUNNEL_LAST_CALL, Duration::from_secs(90));
+        assert_eq!(TUNNEL_LAST_ANSWER, Duration::from_secs(10));
+    }
+
+    /// A call begun before the end of the tunnel's life, and that lasts
+    /// longer than an idle tunnel would wait, still gets its answer.
+    #[tokio::test]
+    async fn e2e_a_long_call_outlives_the_end_of_its_tunnel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let lasts = TUNNEL_LAST_ANSWER + Duration::from_secs(1);
+        let router = slow_router(lasts, 1);
+        let (mut tls, task) = tunnel_serving(short(60_000, 1_000, 150), router).await;
+        tls.write_all(REQ).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(lasts * 2, tls.read_to_end(&mut got))
+            .await
+            .expect("the tunnel ends after the answer")
+            .expect("ended by TLS, not cut");
+        assert!(got.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(task.await.unwrap(), TUNNEL_CLOSED_MAX_LIFE);
+    }
+
     /// At its end a tunnel reads no other request: one after another would
     /// make it live for ever.
     #[tokio::test]

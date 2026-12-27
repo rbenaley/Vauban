@@ -14,7 +14,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use zeroize::Zeroize as _;
 
 use crate::error::{AppError, AppResult};
-use crate::services::mcp_lost_answer::{Fate, answer_lost, fate};
+use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, fate};
 use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 
 /// `connection_config` field holding the seed (vault ciphertext once saved).
@@ -160,10 +160,10 @@ pub async fn seal_missing_identity_key(
                     .first(&mut conn)
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok(Some(()).filter(|()| now == sealed))
+                Ok(key_seen(now, config, &sealed))
             };
             let why = match fate("identity key", lost, kept).await {
-                Fate::Made(()) => return Ok(sealed),
+                Fate::Made(now) => return Ok(now),
                 Fate::NotMade => "database_error",
                 Fate::Unknown => OUTCOME_UNKNOWN,
             };
@@ -227,10 +227,32 @@ fn seal_event(details: &serde_json::Value) -> crate::ipc::AuditEvent {
     )
 }
 
+/// What the config `now` says of a write that put the sealed key of `after`
+/// over `before`. The envelope is made once: found, it is that write's, even
+/// when the rest was edited since.
+pub fn key_seen(
+    now: serde_json::Value,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Seen<serde_json::Value> {
+    let key = |config: &serde_json::Value| config.get(SIGNING_KEY_FIELD).cloned();
+    if key(&now).is_some() && key(&now) == key(after) {
+        Seen::Made(now)
+    } else if now == *before {
+        Seen::Before
+    } else {
+        Seen::Other
+    }
+}
+
 /// Correct an announced sealing whose write did not land, through the
 /// confirmed path.
 async fn correct_seal(state: &crate::AppState, details: &serde_json::Value, reason: &str) {
-    let line = seal_event(&seal_not_applied_details(details, reason));
+    let line = seal_event(&if reason == OUTCOME_UNKNOWN {
+        crate::services::mcp_drift::outcome_unknown(details)
+    } else {
+        seal_not_applied_details(details, reason)
+    });
     crate::services::audit::correct(state, line).await;
 }
 
@@ -301,13 +323,43 @@ pub async fn correct_forwarding(
     details: &serde_json::Value,
     reason: &str,
 ) {
-    let line = seal_event(&forwarding_not_applied_details(details, reason)).user(user.to_string());
+    let said = if reason == OUTCOME_UNKNOWN {
+        crate::services::mcp_drift::outcome_unknown(details)
+    } else {
+        forwarding_not_applied_details(details, reason)
+    };
+    let line = seal_event(&said).user(user.to_string());
     crate::services::audit::correct(state, line).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key write read again: the key of the write is there, whatever else
+    /// changed; or the row is as before; or it is another one's.
+    #[test]
+    fn a_key_read_again_is_known_by_its_envelope() {
+        let row = |key: Option<&str>, more: u8| {
+            let mut c = serde_json::json!({"more": more});
+            if let Some(key) = key {
+                c[SIGNING_KEY_FIELD] = key.into();
+            }
+            c
+        };
+        let (before, after) = (row(None, 0), row(Some("mine"), 0));
+        let seen = |now| key_seen(now, &before, &after);
+        assert!(matches!(seen(after.clone()), Seen::Made(_)));
+        assert!(matches!(seen(row(Some("mine"), 1)), Seen::Made(_)));
+        assert!(matches!(seen(before.clone()), Seen::Before));
+        assert!(matches!(seen(row(None, 1)), Seen::Other));
+        assert!(matches!(seen(row(Some("another"), 0)), Seen::Other));
+        // Without a key in the write, none is said made.
+        assert!(matches!(
+            key_seen(row(None, 1), &before, &before),
+            Seen::Other
+        ));
+    }
     use serde_json::json;
 
     #[test]

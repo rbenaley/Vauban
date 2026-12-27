@@ -220,7 +220,7 @@ pub async fn open_mcp_session(
         tunnel_target_addr: None,
         connected_at: Some(connected_at),
     };
-    insert_opening_visit(&mut conn, &new_session, granted_by).await?;
+    insert_opening_visit(&state, &mut conn, &new_session, granted_by).await?;
     // Given back before the proxy opens the visit (see `open_on_proxy`).
     drop(conn);
 

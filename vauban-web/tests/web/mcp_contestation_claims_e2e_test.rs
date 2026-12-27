@@ -17,7 +17,7 @@ use vauban_web::models::access_contestation::{
 use vauban_web::schema::{access_contestations, proxy_sessions};
 use vauban_web::services::access_contestation as svc;
 
-use crate::common::{TestApp, fake_audit, test_db};
+use crate::common::{TestApp, build_test_router, fake_audit, flash_of, test_db};
 use crate::fixtures::{create_admin_user, create_staff_only_user, create_test_user, unique_name};
 use crate::web::mcp_contestation_user_zone_e2e_test::seed_terminated_mcp;
 
@@ -1039,5 +1039,149 @@ async fn attack_no_flood_of_contestations_hides_one_that_waits() {
     assert_eq!(seen[first_decided].0, decided.id, "the latest decided");
     let second = page("?page=2").await;
     assert!(second.contains("?page=1") && second.contains("?page=3"));
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: a page of another site posts the form of a contestation for a
+/// person who may use it, with a token of its own, or without the cookie.
+/// No step moves and no line is written; the person's own form works.
+#[tokio::test]
+#[serial]
+async fn attack_a_forged_contestation_form_changes_nothing() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let author = create_admin_user(&mut conn, &app.auth_service, &unique_name("b5_fga")).await;
+    let judge = create_admin_user(&mut conn, &app.auth_service, &unique_name("b5_fgj")).await;
+    let subject = create_test_user(&mut conn, &app.auth_service, &unique_name("b5_fgs")).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let server = axum_test::TestServer::new(build_test_router(state)).unwrap();
+    for step in ["contest", "claim", "uphold", "overturn"] {
+        let (path, who, row) = if step == "contest" {
+            let (visit, _) = seed_terminated_mcp(&mut conn, subject.user.id, author.user.id).await;
+            (format!("/sessions/{visit}/contest"), &subject, None)
+        } else {
+            let (row, _) = contested(app, &mut conn, author.user.id).await;
+            if step != "claim" {
+                svc::claim_contestation(&app.app_state, row.uuid, judge.user.id)
+                    .await
+                    .unwrap();
+            }
+            let path = format!("/sessions/mcp/contestations/{}/{step}", row.uuid);
+            (path, &judge, Some(row_of(&mut conn, row.id).await))
+        };
+        let csrf = app.generate_csrf_token();
+        let whole = format!("access_token={}; __vauban_csrf={csrf}", who.token);
+        let bare = format!("access_token={}", who.token);
+        let send = |cookie: &str, token: &str| {
+            let form = [
+                ("csrf_token", token.to_string()),
+                ("resolution_note", "the access was justified".to_string()),
+                (
+                    "open_reason",
+                    "I needed this access for the close".to_string(),
+                ),
+            ];
+            server.post(&path).add_header(COOKIE, cookie).form(&form)
+        };
+        log.lock().unwrap().clear();
+        let count = access_contestations::table.count();
+        let before: i64 = count.get_result(&mut conn).await.unwrap();
+        for (cookie, token) in [(&whole, "forged"), (&whole, ""), (&bare, csrf.as_str())] {
+            let said = flash_of(&send(cookie, token).await);
+            assert!(said.contains("Invalid CSRF token"), "{step}: {said}");
+        }
+        if let Some(row) = &row {
+            let now = row_of(&mut conn, row.id).await;
+            assert_eq!(now.status, row.status, "{step}");
+            assert_eq!(now.claimed_by_id, row.claimed_by_id, "{step}");
+            assert_eq!(now.resolved_by_id, None, "{step}");
+        }
+        assert_eq!(count.get_result::<i64>(&mut conn).await.unwrap(), before);
+        assert!(log.lock().unwrap().is_empty(), "{step}: a line was written");
+
+        let said = flash_of(&send(&whole, &csrf).await);
+        assert!(!said.contains("Invalid CSRF token"), "{step}: {said}");
+        assert_eq!(log.lock().unwrap().len(), 1, "{step}: {said}");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The reason of a contestation is kept for ever: 10 to 1000 characters, not
+/// bytes. Outside, nothing is opened and nothing is said to the audit.
+#[tokio::test]
+#[serial]
+async fn limit_the_reason_of_a_contestation_is_bounded() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let author = create_admin_user(&mut conn, &app.auth_service, &unique_name("b5_lra")).await;
+    let subject = create_test_user(&mut conn, &app.auth_service, &unique_name("b5_lrs")).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    for (long, taken) in [(9, false), (1001, false), (10, true), (1000, true)] {
+        let (visit, _) = seed_terminated_mcp(&mut conn, subject.user.id, author.user.id).await;
+        let visit = svc::load_session_by_uuid(&state, visit).await.unwrap();
+        log.lock().unwrap().clear();
+        // The spaces around it do not count.
+        let reason = format!("  {}  ", "é".repeat(long));
+        let opened = svc::open_contestation(&state, &visit, subject.user.id, &reason).await;
+        assert_eq!(opened.is_ok(), taken, "{long}");
+        if let Err(e) = opened {
+            assert!(e.to_string().contains("10..1000"), "{e}");
+        }
+        assert_eq!(log.lock().unwrap().len(), usize::from(taken), "{long}");
+        let rows: i64 = access_contestations::table
+            .filter(access_contestations::session_uuid.eq(visit.uuid))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(rows, i64::from(taken), "{long}");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: a contestation would give back what a deleted account had, or
+/// judge a visit of another protocol. Neither is opened.
+#[tokio::test]
+#[serial]
+async fn attack_a_deleted_account_or_another_protocol_is_not_contested() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let author = create_admin_user(&mut conn, &app.auth_service, &unique_name("b5_nda")).await;
+    let subject = create_test_user(&mut conn, &app.auth_service, &unique_name("b5_nds")).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    for (reason, protocol, says) in [
+        (
+            "user_deleted",
+            "mcp",
+            "Account revocation cannot be overturned",
+        ),
+        ("mandate_drift", "ssh", "MCP sessions only"),
+    ] {
+        let (visit, _) = seed_terminated_mcp(&mut conn, subject.user.id, author.user.id).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(visit)))
+            .set((
+                proxy_sessions::termination_reason.eq(reason),
+                proxy_sessions::session_type.eq(protocol),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let visit = svc::load_session_by_uuid(&state, visit).await.unwrap();
+        let why = "I needed this access for the close";
+        let refused = svc::open_contestation(&state, &visit, subject.user.id, why).await;
+        let said = refused.unwrap_err().to_string();
+        assert!(said.contains(says), "{said}");
+        let rows: i64 = access_contestations::table
+            .filter(access_contestations::session_uuid.eq(visit.uuid))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "{reason} {protocol}");
+    }
+    assert!(log.lock().unwrap().is_empty());
     test_db::cleanup(&mut conn).await;
 }

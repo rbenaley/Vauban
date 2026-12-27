@@ -859,7 +859,7 @@ async fn the_web_channel_keeps_constraint_parts() {
     assert_eq!(who.user_name, "alice");
     assert_eq!(who.key_blob, b"v1:SIGNKEY");
     shutdown_tx.send(()).unwrap();
-    task.await.unwrap();
+    assert_eq!(task.await.unwrap(), ExitCode::SUCCESS);
 }
 
 // ---- durable verdicts and fail-closed comparisons ------------------------
@@ -1201,7 +1201,7 @@ async fn the_web_channel_delivers_drift_acknowledgements() {
         .await
         .unwrap();
     shutdown_tx.send(()).unwrap();
-    task.await.unwrap();
+    assert_eq!(task.await.unwrap(), ExitCode::SUCCESS);
 }
 
 /// With the audit refusing every line, an unverifiable server still
@@ -1803,7 +1803,7 @@ async fn every_web_verb_reaches_its_handler_through_the_channel() {
     .unwrap();
     until("terminated", field(|s| s.terminated)).await;
     shutdown_tx.send(()).unwrap();
-    task.await.unwrap();
+    assert_eq!(task.await.unwrap(), ExitCode::SUCCESS);
 }
 
 /// A suspend or resume the audit does not accept is undone: the visit
@@ -1926,6 +1926,40 @@ async fn attack_a_list_over_the_byte_budget_stops_reading() {
         (4..=5).contains(&pages),
         "{pages} pages read for a 4 MiB budget"
     );
+}
+
+/// Attack: pages of countless empty lists weigh little and take hundreds of
+/// times their size once read. Reading stops at the page that crosses the
+/// memory budget, long before the byte budget, and nothing is compared.
+#[tokio::test]
+async fn attack_a_list_of_countless_values_stops_the_comparison() {
+    use crate::server_compare::MAX_COMPARE_MEMORY;
+    let mut e = approved_session(
+        Mode {
+            endless_pages: true,
+            filler_tools: 1,
+            filler_lists: 90_000,
+            ..Mode::default()
+        },
+        None,
+    )
+    .await;
+    let lists = json!(vec![json!([]); 90_000]);
+    let page = crate::upstream_http::value_memory(&lists);
+    assert!(
+        page < crate::upstream_http::MAX_PARSED_BYTES,
+        "one page passes"
+    );
+    assert!(3 * page > MAX_COMPARE_MEMORY && 2 * page < MAX_COMPARE_MEMORY);
+    compare_now(&e).await;
+    assert_eq!(upstream_lists(&e), 3, "the third page crosses the budget");
+    assert!(
+        jsonl_of(&e, &e.sid)
+            .iter()
+            .all(|v| v["event"] != "mcp_server_compared"),
+        "nothing is compared"
+    );
+    assert!(drain_drifts(&mut e).is_empty());
 }
 
 /// Twenty servers compared at once: a few comparisons run at a time in
