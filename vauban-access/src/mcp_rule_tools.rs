@@ -81,6 +81,8 @@ pub async fn approved_mcp_names_for_group(
 #[derive(Debug)]
 pub enum RuleToolsError {
     NotApproved(BTreeSet<String>),
+    /// Somebody changed the rule since the edit was made.
+    Changed,
     Db(diesel::result::Error),
 }
 
@@ -98,6 +100,7 @@ impl std::fmt::Display for RuleToolsError {
                 "{RULE_TOOLS_NOT_APPROVED}: {}",
                 names.iter().cloned().collect::<Vec<_>>().join(", ")
             ),
+            Self::Changed => f.write_str(shared::mcp_policy::RULE_CHANGED_SINCE),
             Self::Db(e) => write!(f, "{e}"),
         }
     }

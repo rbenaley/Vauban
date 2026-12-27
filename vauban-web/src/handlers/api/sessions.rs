@@ -487,30 +487,25 @@ pub async fn terminate_session(
     } else {
         "user_terminated"
     };
-    // A task of its own: a caller that hangs up drops this handler (an MCP
-    // client is killed half a second after it stops), and the end of the
-    // session with its audit lines must not stop halfway.
-    let ending = async move {
-        let updated = crate::services::session_termination::terminate_live_session(
-            &state,
-            &session_row,
-            reason,
-            decided_by,
-        )
-        .await?;
-        crate::services::emit_audit(
-            &state,
-            crate::ipc::AuditEvent::new(shared::messages::AuditEventType::SessionTerminated, "{}")
-                .user(user.uuid.clone())
-                .session(session_uuid.to_string()),
-        );
-        // Push real-time updates to /sessions and /sessions/active page subscribers
-        crate::services::session_termination::broadcast_session_list_updates(&state).await;
-        Ok::<_, AppError>(updated)
-    };
-    let updated_session = tokio::spawn(ending)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))??;
+    // An MCP visit ends whole even when its caller hangs up
+    // (`middleware::run_to_end`).
+    let updated_session = crate::services::session_termination::terminate_live_session(
+        &state,
+        &session_row,
+        reason,
+        decided_by,
+    )
+    .await?;
+
+    crate::services::emit_audit(
+        &state,
+        crate::ipc::AuditEvent::new(shared::messages::AuditEventType::SessionTerminated, "{}")
+            .user(user.uuid.clone())
+            .session(session_uuid.to_string()),
+    );
+
+    // Push real-time updates to /sessions and /sessions/active page subscribers
+    crate::services::session_termination::broadcast_session_list_updates(&state).await;
 
     if htmx {
         // Return an updated HTML fragment for the session row

@@ -112,6 +112,11 @@ pub fn effective_callable_tools(
 /// approved on its asset group. vauban-web shows the message as-is.
 pub const RULE_TOOLS_NOT_APPROVED: &str = "tool(s) not approved on this asset group";
 
+/// The vauban-access refusal of an edit made from an older version of the
+/// rule. vauban-web answers a conflict to it.
+pub const RULE_CHANGED_SINCE: &str =
+    "This access rule was changed since it was read: nothing was saved, try again";
+
 /// `McpSessionOpened.error` when the visit was ended while the proxy was
 /// opening it. vauban-web answers 409 to it, not an internal error.
 pub const OPEN_TERMINATED: &str = "Session terminated";

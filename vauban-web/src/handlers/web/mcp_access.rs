@@ -1121,7 +1121,12 @@ pub async fn update_mcp_access_rule_web(
     }
     match state
         .access_client
-        .update_access_rule(&uuid_str, data.clone(), Some(auth_user.uuid.clone()))
+        .update_mcp_access_rule(
+            &uuid_str,
+            data.clone(),
+            Some(auth_user.uuid.clone()),
+            before.updated_at.clone(),
+        )
         .await
     {
         Ok(_) => {
@@ -1148,6 +1153,10 @@ pub async fn update_mcp_access_rule_web(
                 flash.success(format!("MCP access rule '{}' updated", data.name)),
                 &format!("/sessions/mcp/access/{uuid_str}"),
             )
+        }
+        Err(AppError::Conflict(_)) => {
+            change.not_written(&state).await;
+            flash_redirect(flash.error(RULE_CHANGED_MESSAGE), &edit_url)
         }
         Err(AppError::Ipc(ref msg)) if is_tools_refusal(msg) => {
             change.not_written(&state).await;
@@ -1194,15 +1203,16 @@ pub async fn delete_mcp_access_rule_web(
             return htmx_or_flash_redirect(&headers, flash.error(msg), "/sessions/mcp/access");
         }
     };
+    let change = RuleChange::deletion(&previous, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(said),
+            &format!("/sessions/mcp/access/{uuid_str}"),
+        );
+    }
     match state.access_client.delete_access_rule(&uuid_str).await {
         Ok(()) => {
-            audit_whole_rule(
-                &state,
-                shared::messages::AuditEventType::AccessRuleDeleted,
-                &uuid_str,
-                &crate::services::mcp_attribute_diff::rule_data(&previous),
-                &auth_user.uuid,
-            );
             let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
                 &state,
                 &previous.name,
@@ -1221,6 +1231,7 @@ pub async fn delete_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access delete failed");
+            change.not_written(&state).await;
             htmx_or_flash_redirect(
                 &headers,
                 flash.error("Failed to delete MCP access rule"),

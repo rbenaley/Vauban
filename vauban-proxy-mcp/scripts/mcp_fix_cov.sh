@@ -57,7 +57,7 @@ if [[ "${MCP_FIX_COV_SKIP_RUN:-0}" != "1" ]]; then
   cargo llvm-cov --no-report -p vauban-access -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-proxy-mcp -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-supervisor -- --test-threads=1
-  cargo llvm-cov --no-report -p vauban-web --lib -- --test-threads=1
+  cargo llvm-cov --no-report -p vauban-web --lib --bins -- --test-threads=1
   # Besides the MCP suites: the JIT revoke cascade and duration clamp end
   # suspended MCP sessions, cutting events end live sessions of every
   # protocol, and API key revocation and group member removal call the
