@@ -1903,11 +1903,12 @@ async fn a_mission_drift_tells_web_once_with_the_drift_notice() {
 /// Wait for the visit's seal (`meta.json`).
 async fn sealed_meta(e: &E2e) -> Value {
     let rel = crate::mcp_recording::compute_meta_relative_path(&e.sid, e.open_unix);
-    let raw = crate::test_support::wait_for("the recording is sealed", || {
-        std::fs::read(e.dir.join(&rel)).ok()
+    crate::test_support::wait_for("the recording is sealed", || {
+        // Created, then written: wait for the text, not for the file.
+        let raw = std::fs::read(e.dir.join(&rel)).ok()?;
+        serde_json::from_slice(&raw).ok()
     })
-    .await;
-    serde_json::from_slice(&raw).unwrap()
+    .await
 }
 
 /// A visit past its end is ended like any other: on its next request the

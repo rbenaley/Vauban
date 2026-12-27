@@ -1132,7 +1132,9 @@ the agent reads. When a visit's constraints exceed one IPC message, web sends
 them first in `McpSessionCards` parts and the open carries only a
 marker (`__vauban_constraints_parts`: count and digest); a missing or
 altered part refuses the open (or, on an update, leaves no tool
-callable). A tool approved before Vauban read extras keeps its extras
+callable). Web writes the parts and the message that names them in one go,
+and the proxy joins them as it reads that message, even when the visit is
+busy: two updates sent together never take each other's parts. A tool approved before Vauban read extras keeps its extras
 hidden: the asset page marks it "extras not approved" and an Approve
 covers them.
 
@@ -1458,6 +1460,10 @@ While the mission is in progress, **every** `tools/call` is
 check-stepped, including Allow tools: a call outside the Contract is
 drift, not a mere `-32001`. After the last step, tools return to their
 access-rule modes; a new Story and Contract start a new mission.
+With `vauban-access` in place, only access allows a step: a mission approved
+while a call was already being judged sends that call back to access, never to
+the proxy's own copy. If that mission ended meanwhile, the call is not sent
+(`refused_while_waiting`).
 
 Three kinds of calls are none of the mission's business, and are held back
 instead of punished: `-32010` with `data.reason` `mission_in_progress`,
@@ -1653,7 +1659,11 @@ before a sanction deleted it. The claim keeps the sanction it started: when
 `vauban-web` stops in the middle, its next start finishes it
 (`finish_left_over_sanctions`), except for a drift overturned since. A
 sanction that is done is marked so, for as long as the database takes to
-accept it, and is not applied again. Limit: a
+accept it, and is not applied again. The account it deleted or the key it
+revoked is written on the visit in the same transaction
+(`mandate_drift_account_deleted`, `mandate_drift_key_revoked`): a sanction
+done again because its answer was lost finds itself applied, and is not
+corrected as refused. Limit: a
 notice that finds `vauban-web` stopped is not sent again. The visit is cut and
 its drift is in the WORM log; the sanction is then an administrator's.
 
@@ -3080,6 +3090,9 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | In the approval queue, a click on a row that moved less than a second ago decides nothing, and new rows stop no decision (`attack_a_click_on_a_row_that_just_moved_approves_nothing`, run with Node.js; `the_approval_queue_is_watched_by_the_script`) | `vauban-web/tests/web/mcp_settled_rows_runtime_test.rs` |
 | A NUL in a changed card, or in the instructions, does not stop the quarantine (`attack_a_nul_in_a_changed_card_still_quarantines_it`), nor the review of the other tools (`attack_a_nul_in_one_card_does_not_stop_the_review_of_the_others`); a number the database spells otherwise is no drift (`a_number_the_database_rewrites_is_no_change_of_the_card`) | `vauban-web/tests/web/mcp_storable_e2e_test.rs` |
 | No answer of a sealed step rests in the database, and none interrupts the mission (`attack_no_answer_of_a_step_rests_in_the_database_or_interrupts_it`) | `vauban-access/src/mcp_pdp.rs` |
+| A sanction whose answer was lost is found applied, and one somebody else applied is not the drift's (`attack_a_sanction_whose_answer_was_lost_is_not_said_refused`) | `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
+| Constraints too large for one message are never mixed: web writes each set whole (`battle_large_constraints_of_one_visit_never_mix`), a busy visit keeps the parts of each update (`battle_large_updates_waiting_for_a_busy_visit_keep_their_parts`), and a marker without its parts is no constraint list (`blank_constraints_are_empty_and_garbage_is_refused`) | `vauban-web/tests/web/mcp_answers_lost_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `vauban-proxy-mcp/src/tool_constraints.rs` |
+| A step of a mission approved while its call is judged is allowed by access, never by the proxy's copy (`attack_a_plan_approved_meanwhile_is_still_checked_by_access`, `attack_a_mission_that_takes_the_place_of_a_done_one_is_checked_by_access`); a mission that ended meanwhile sends the call back (`a_mission_that_ended_meanwhile_sends_the_call_back`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | A sanction `vauban-web` left halfway is finished at its next start (`attack_a_sanction_vauban_web_left_halfway_is_finished_at_its_next_start`), even when a restart of the proxy ended the visit first (`attack_a_restart_of_the_proxy_does_not_hide_a_drift`), and one that is done is never applied again (`attack_the_end_of_a_sanction_is_never_given_up`) | `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs` |
 | A recording file that cannot be opened is not a missing one, from the supervisor (`attack_a_recording_that_cannot_be_opened_is_not_said_missing`) to the row of the visit (`attack_a_recording_file_refused_for_a_while_changes_nothing`, `attack_a_refused_open_is_never_taken_for_a_missing_seal`) | `vauban-supervisor/src/main.rs`, `vauban-web/tests/web/mcp_unsealed_recording_e2e_test.rs`, `vauban-web-evidence/src/hydrator/pipeline.rs` |
 | A database, an access service or a proxy that fails halfway: a visit that ends meanwhile is neither suspended nor resumed, a discovery without a list changes nothing, an end that cannot be read is an error, the approval queue hides nothing (`attack_a_visit_that_ends_meanwhile_is_neither_suspended_nor_resumed`, `attack_a_discovery_without_a_list_changes_no_catalogue`, `attack_an_unreadable_end_is_not_a_visit_left_uncut`, `the_queue_never_hides_what_it_could_not_read`) | `vauban-web/tests/web/mcp_answers_lost_e2e_test.rs` |

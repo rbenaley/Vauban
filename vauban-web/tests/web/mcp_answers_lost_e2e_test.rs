@@ -268,3 +268,65 @@ async fn the_queue_never_hides_what_it_could_not_read() {
     assert!(nameless.contains(&unknown) && nameless.contains("MCP asset"));
     test_db::cleanup(&mut conn).await;
 }
+
+/// Battle: several tasks update one visit at once, each with constraints too
+/// large for one message, while it opens. The proxy reads every set whole:
+/// no part of one lies between the parts of another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn battle_large_constraints_of_one_visit_never_mix() {
+    use shared::mcp_constraint_parts::{Assembler, INLINE_BYTES, parse_marker};
+    use vauban_web::ipc::{McpSessionUpdateRequest, ProxyMcpClient};
+    let (web_side, peer) = shared::ipc::IpcChannel::pair().unwrap();
+    let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+    std::mem::forget(web_side);
+    const TASKS: usize = 4;
+    const EACH: usize = 10;
+    let reader = std::thread::spawn(move || {
+        let (mut set, mut whole) = (Assembler::default(), 0);
+        while whole < TASKS * EACH {
+            match peer.recv().unwrap() {
+                Message::McpSessionCards {
+                    part, parts, chunk, ..
+                } => set.add(part, parts, chunk).unwrap(),
+                Message::McpSessionUpdate {
+                    tool_constraints_json,
+                    ..
+                } => {
+                    let (n, digest) = parse_marker(&tool_constraints_json).unwrap();
+                    std::mem::take(&mut set).finish(n, &digest).unwrap();
+                    whole += 1;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        whole
+    });
+    let senders: Vec<_> = (0..TASKS)
+        .map(|task| {
+            let client = client.clone();
+            std::thread::spawn(move || {
+                let letter = char::from(b'a' + task as u8).to_string();
+                // Not the same number of parts for each.
+                let json = letter.repeat(INLINE_BYTES * (task + 2));
+                for _ in 0..EACH {
+                    client
+                        .update_session(McpSessionUpdateRequest {
+                            session_id: "one-visit".into(),
+                            allowed_tools: None,
+                            tool_constraints_json: json.clone(),
+                            envelope_max_calls: 1,
+                            envelope_window_seconds: 1,
+                            envelope_on_exceed: String::new(),
+                            expires_at: None,
+                        })
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for sender in senders {
+        sender.join().unwrap();
+    }
+    assert_eq!(reader.join().unwrap(), TASKS * EACH);
+}

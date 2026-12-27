@@ -173,6 +173,9 @@ pub fn parse_constraints_json(raw: &str) -> Result<HashMap<String, ToolConstrain
     if raw.trim().is_empty() {
         return Ok(HashMap::new());
     }
+    if let Some((parts, _)) = shared::mcp_constraint_parts::parse_marker(raw) {
+        return Err(format!("the {parts} constraint parts did not arrive whole"));
+    }
     let map = match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(map)) => map,
         Ok(_) => return Err("tool_constraints_json is not a JSON object".to_string()),
@@ -480,6 +483,9 @@ mod tests {
         assert!(parse_constraints_json("  ").unwrap().is_empty());
         assert!(parse_constraints_json("{}").unwrap().is_empty());
         assert!(parse_constraints_json("not json").is_err());
+        // Constraints that never arrived are not "no constraint".
+        let marker = shared::mcp_constraint_parts::marker(3, "d");
+        assert!(parse_constraints_json(&marker).is_err());
         assert!(parse_constraints_json("[1,2]").is_err());
         assert!(parse_constraints_json(r#""echo""#).is_err());
     }

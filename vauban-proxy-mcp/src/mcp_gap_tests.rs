@@ -1192,6 +1192,242 @@ async fn attack_refusing_another_call_does_not_break_the_mission() {
     .await;
 }
 
+/// Attack: a plan is approved while the call that asked for it is still being
+/// judged (here it waits for the audit line of another request). Access takes
+/// the step, as for any call: allowed by the proxy's copy alone, it would stay
+/// unused in access and run a second time.
+#[tokio::test]
+async fn attack_a_plan_approved_meanwhile_is_still_checked_by_access() {
+    use crate::mcp_fix_e2e_tests::{decide, first_hitl_call, pending_status};
+    use shared::messages::{AccessRequest, AccessResponse};
+    for allowed in [true, false] {
+        let mut e = hitl_session(true).await;
+        let ticket = first_hitl_call(&mut e, sealed_call("one")).await;
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        e.state.access_guard = Some(crate::mcp_fix_e2e_tests::scripted_access_guard(
+            move |req| match req {
+                AccessRequest::CheckStepAuthorized { run_id, .. } => {
+                    seen.lock().unwrap().push(run_id.clone());
+                    if allowed {
+                        AccessResponse::McpCheckStepAllowed {
+                            step_id: "1".into(),
+                            call_digest: Default::default(),
+                        }
+                    } else {
+                        AccessResponse::McpCheckStepDenied {
+                            reason: "step_inflight".into(),
+                        }
+                    }
+                }
+                AccessRequest::SealMcpMandate { .. } => AccessResponse::McpMandateSealed {
+                    sealed_digest: "d-access".into(),
+                    expires_at: unix_now() + 900.0,
+                },
+                _ => AccessResponse::McpMandateAck,
+            },
+        ));
+        // Another request of the visit is past its end: its line waits, the
+        // audit channel of this call being full.
+        {
+            let mut g = e.state.lock_inner();
+            let pendings = &mut g.sessions.get_mut(&e.sid).unwrap().hitl_pendings;
+            let mut old = pendings[&ticket].clone();
+            old.pending_id = "old".into();
+            old.args_blake3 = "other".into();
+            old.expires_at = 1.0;
+            pendings.insert("old".into(), old);
+        }
+        let (tx, mut lines) = mpsc::channel(1);
+        tx.try_send(Message::McpProxyReady).unwrap();
+        let mut held = e.state.clone();
+        // Its own queue: the decision below does not wait behind it.
+        held.audit = crate::audit::McpAudit::with_recording(held.audit.recording().clone())
+            .with_audit_tx(tx);
+        let sess = live(&e);
+        let (id, args) = (json!(7), json!({"msg": "one"}));
+        let params = json!({"name": "echo", "arguments": args});
+        let call =
+            handle_hitl_tools_call(&held, &sess, &id, "echo", Some(&args), &params, None, true);
+        let approve = async {
+            wait_until("the call waits for the audit", || {
+                pending_status(&e, "old").is_none()
+            })
+            .await;
+            assert!(asked.lock().unwrap().is_empty(), "no mission yet");
+            decide(&e, &ticket, "approve", "admin-e2e").await;
+            assert_eq!(pending_status(&e, &ticket), Some(HitlStatus::Approved));
+            while !matches!(
+                lines.recv().await,
+                Some(Message::AuditEvent {
+                    event_type: shared::messages::AuditEventType::McpHitlExpired,
+                    ..
+                })
+            ) {}
+            lines
+        };
+        let (answer, _lines) = tokio::join!(call, approve);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "access was asked");
+        match answer {
+            Ok(HitlAllow::Step(step)) => {
+                assert!(allowed);
+                assert_eq!(asked[0], step.run_id, "the run access allowed");
+            }
+            Ok(other) => panic!("not a step: {other:?}"),
+            Err(_) => assert!(!allowed, "access allowed it"),
+        }
+    }
+}
+
+/// Attack: the same while the mission before it, done, is taken out of
+/// access: the new mission found in its place is access's to judge too.
+#[tokio::test]
+async fn attack_a_mission_that_takes_the_place_of_a_done_one_is_checked_by_access() {
+    use shared::messages::{AccessRequest, AccessResponse};
+    let mut e = hitl_session(true).await;
+    let params = json!({"name": "echo", "arguments": {"msg": "one"},
+                        "_meta": {"vauban": sealed_call("one")["vauban"]}});
+    let contract = mandate::parse_contract(&params["_meta"]["vauban"]["contract"]).unwrap();
+    let seal = |id: &str| {
+        let asset = GatewayState::mandate_asset_id(&live(&e));
+        mandate::seal_mandate(id, &e.sid, &asset, &contract, unix_now()).unwrap()
+    };
+    let (mut done, next) = (seal("m-done"), seal("m-next"));
+    let args = json!({"msg": "one"});
+    let run = mandate::check_run(&mut done, "m-done", "r", "echo", Some(&args));
+    let mandate::CheckStepOutcome::Allow { call_digest, .. } = run else {
+        panic!("not allowed: {run:?}");
+    };
+    let answer = mandate::StepOutcome::Committed(json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+    mandate::settle_run(&mut done, "m-done", "r", &call_digest, answer);
+    assert!(mandate::all_steps_done(&done));
+    let install = |state: &GatewayState, sid: &str, m: mandate::MandateState| {
+        state.lock_inner().sessions.get_mut(sid).unwrap().mandate = Some(m);
+    };
+    install(&e.state, &e.sid, done);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (seen, state, sid) = (Arc::clone(&asked), e.state.clone(), e.sid.clone());
+    e.state.access_guard = Some(crate::mcp_fix_e2e_tests::scripted_access_guard(
+        move |req| match req {
+            AccessRequest::ClearMcpMandate { .. } => {
+                install(&state, &sid, next.clone());
+                AccessResponse::McpMandateAck
+            }
+            AccessRequest::CheckStepAuthorized { mandate_id, .. } => {
+                seen.lock().unwrap().push(mandate_id.clone());
+                AccessResponse::McpCheckStepAllowed {
+                    step_id: "1".into(),
+                    call_digest: Default::default(),
+                }
+            }
+            _ => AccessResponse::McpMandateAck,
+        },
+    ));
+    let (sess, id) = (live(&e), json!(7));
+    let allow = handle_hitl_tools_call(
+        &e.state,
+        &sess,
+        &id,
+        "echo",
+        Some(&args),
+        &params,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(allow, HitlAllow::Step(s) if s.mandate_id == "m-next"));
+    assert_eq!(*asked.lock().unwrap(), ["m-next"]);
+}
+
+/// The mission ended between the two looks: the call is not judged by the
+/// local copy, it is told to come again.
+#[tokio::test]
+async fn a_mission_that_ended_meanwhile_sends_the_call_back() {
+    let mut e = hitl_session(true).await;
+    let (guard, _) = access_with_a_mission();
+    e.state.access_guard = Some(guard);
+    let (sess, id, args) = (live(&e), json!(7), json!({"msg": "one"}));
+    let params = json!({"name": "echo", "arguments": args});
+    let refused = ask_access_again(&e.state, &sess, &id, "echo", Some(&args), &params, true)
+        .await
+        .unwrap_err();
+    let body = axum::body::to_bytes(refused.into_body(), 65_536)
+        .await
+        .unwrap();
+    let out: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        out["error"]["data"]["reason"],
+        crate::relay_recheck::REFUSED_WHILE_WAITING,
+        "{out}"
+    );
+    assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// Battle: two updates too large for one message reach a visit that is busy
+/// with an earlier message. Each is applied with its own constraints: none
+/// takes the parts of the other, which would leave no tool callable. One
+/// that did not arrive whole still leaves none.
+#[tokio::test]
+async fn battle_large_updates_waiting_for_a_busy_visit_keep_their_parts() {
+    use shared::mcp_constraint_parts::{CHUNK_BYTES, plan};
+    for whole in [true, false] {
+        let e = E2e::start(Mode::default()).await;
+        let (replies, _rx) = mpsc::unbounded_channel();
+        let ctx = WebIpc {
+            state: e.state.clone(),
+            access_guard: None,
+            pending: None,
+            vault: None,
+            replies,
+        };
+        // Busy: what comes now waits for its turn.
+        assert!(
+            e.state
+                .claim_visit(&e.sid, Message::McpProxyReady)
+                .is_some()
+        );
+        // The last set has one part more: it never fits in the first.
+        for (n, size) in [(1, CHUNK_BYTES), (2, CHUNK_BYTES * 2)] {
+            let full = json!({"echo": {"hitl": n == 2, "description": "x".repeat(size)}});
+            let (parts, marker) = plan(&full.to_string(), 1024);
+            for (i, chunk) in parts.iter().enumerate().skip(usize::from(!whole)) {
+                let part = Message::McpSessionCards {
+                    session_id: e.sid.clone(),
+                    part: i as u32,
+                    parts: parts.len() as u32,
+                    chunk: chunk.clone(),
+                };
+                on_web_message(&ctx, part).await;
+            }
+            let update = Message::McpSessionUpdate {
+                request_id: n,
+                session_id: e.sid.clone(),
+                allowed_tools: None,
+                tool_constraints_json: marker,
+                envelope_max_calls: 100,
+                envelope_window_seconds: 60,
+                envelope_on_exceed: String::new(),
+                expires_at: None,
+            };
+            on_web_message(&ctx, update).await;
+        }
+        let before = live(&e).allowed_tools;
+        for msg in e.state.next_waiting(&e.sid) {
+            apply_visit_message(&ctx, msg).await;
+        }
+        let after = live(&e);
+        if whole {
+            assert_eq!(after.allowed_tools, before);
+            assert!(after.tool_constraints["echo"].hitl, "the last one applies");
+        } else {
+            assert_eq!(after.allowed_tools, Some(Vec::new()));
+        }
+        assert!(e.state.lock_inner().constraint_parts.is_empty());
+    }
+}
+
 /// A mission past its end that access holds no more is `mission_expired`,
 /// once: not an outage at every call until the visit's end.
 #[tokio::test]

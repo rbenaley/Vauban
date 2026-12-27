@@ -719,21 +719,34 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
     if !announce(state, AuditEventType::ApiKeyRevoked, &details).await {
         return;
     }
-    let updated = until_done("key revocation of a drift", &SANCTION_WAITS, || async {
-        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-        diesel::update(
-            api_keys::table
-                .filter(api_keys::uuid.eq(key_uuid))
-                .filter(api_keys::is_active.eq(true)),
-        )
-        .set(api_keys::is_active.eq(false))
-        .execute(&mut conn)
+    let (pool_ref, session_pk) = (&state.db_pool, session.id);
+    // Revoked by this drift, or found so because the answer to it was lost
+    // or a run before this one did it.
+    let revoked = until_done("key revocation of a drift", &SANCTION_WAITS, || async {
+        run_serializable::<bool, _>(pool_ref, move |c| {
+            Box::pin(async move {
+                let updated = diesel::update(
+                    api_keys::table
+                        .filter(api_keys::uuid.eq(key_uuid))
+                        .filter(api_keys::is_active.eq(true)),
+                )
+                .set(api_keys::is_active.eq(false))
+                .execute(c)
+                .await?;
+                if updated == 0 {
+                    let meta = mcp_drift_hold::META_DRIFT_KEY_REVOKED;
+                    return Ok(mcp_drift_hold::already_applied(c, session_pk, meta).await?);
+                }
+                mcp_drift_hold::keep_key_revoked(c, session_pk, key_uuid).await?;
+                Ok(true)
+            })
+        })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:?}"))
     })
     .await;
-    match updated {
-        Ok(0) => {
+    match revoked {
+        Ok(false) => {
             tracing::warn!(
                 session_id = %session.uuid,
                 api_key_id = %key_uuid,
@@ -747,7 +760,7 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
             )
             .await;
         }
-        Ok(_) => {
+        Ok(true) => {
             after_api_key_invalidated(
                 state,
                 key_uuid,
@@ -810,7 +823,9 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
                     .map_err(CheckError::Db)?;
                 let Some((current_username, current_email, b_super, b_staff, b_active)) = row
                 else {
-                    return Ok(false);
+                    // Deleted: by this drift, when its visit says so.
+                    let meta = mcp_drift_hold::META_DRIFT_ACCOUNT_DELETED;
+                    return Ok(mcp_drift_hold::already_applied(c, session_pk, meta).await?);
                 };
                 let before = RoleSnapshot {
                     is_superuser: b_super,

@@ -229,20 +229,20 @@ vauban-proxy-mcp/src/fd_passing.rs:~Err(e) => warn!(attempt, error = %e, "mcp_pr
 # (the binary, profiled). Its dev HTTP-only mode (no supervisor, web or data
 # pipe) has no listener and never exits by itself; a killed process writes
 # no coverage profile, so the lines only that mode reaches stay unmeasured.
-vauban-proxy-mcp/src/main.rs:6105  # `}`: vault IPC absent and not supervised
-vauban-proxy-mcp/src/main.rs:6129  # `warn!(`: token key missing, not supervised
-vauban-proxy-mcp/src/main.rs:6130  # its field and its sentence
-vauban-proxy-mcp/src/main.rs:6131
-vauban-proxy-mcp/src/main.rs:6155  # `warn!(`: AccessGuard not wired, not supervised
-vauban-proxy-mcp/src/main.rs:6156  # its field and its sentence
-vauban-proxy-mcp/src/main.rs:6157
-vauban-proxy-mcp/src/main.rs:6158
-vauban-proxy-mcp/src/main.rs:6160  # its `None`
+vauban-proxy-mcp/src/main.rs:6170  # `}`: vault IPC absent and not supervised
+vauban-proxy-mcp/src/main.rs:6194  # `warn!(`: token key missing, not supervised
+vauban-proxy-mcp/src/main.rs:6195  # its field and its sentence
+vauban-proxy-mcp/src/main.rs:6196
+vauban-proxy-mcp/src/main.rs:6220  # `warn!(`: AccessGuard not wired, not supervised
+vauban-proxy-mcp/src/main.rs:6221  # its field and its sentence
+vauban-proxy-mcp/src/main.rs:6222
+vauban-proxy-mcp/src/main.rs:6223
+vauban-proxy-mcp/src/main.rs:6225  # its `None`
 vauban-proxy-mcp/src/main.rs:~drop(tcp_tx);  # no FD passing socket: dev mode only
 vauban-proxy-mcp/src/main.rs:~drop(lease_rx);  # same branch
 vauban-proxy-mcp/src/main.rs:~drop(tcp_rx);  # same branch
 vauban-proxy-mcp/src/main.rs:~let _ = shutdown_rx.recv().await;  # dev mode waits forever
-vauban-proxy-mcp/src/main.rs:6386  # `let _ = shutdown_tx.send(());` after it
+vauban-proxy-mcp/src/main.rs:6451  # `let _ = shutdown_tx.send(());` after it
 # The supervisor's identity never arriving takes the 30 s wall-clock
 # deadline; the wait loop, its Pong, its install and its broken-pipe exit
 # are tested (early_ping_gets_a_zero_stats_pong_then_identity_installs,
@@ -251,14 +251,14 @@ vauban-proxy-mcp/src/main.rs:~timed out waiting for McpTunnelIdentityProvision
 # The sandbox is a no-op on macOS and cannot be made to fail on FreeBSD
 # from a test; its refusal path is the generic one of every leaf.
 vauban-proxy-mcp/src/main.rs:~failed to setup service sandbox
-vauban-proxy-mcp/src/main.rs:6295  # `return ExitCode::FAILURE;`
+vauban-proxy-mcp/src/main.rs:6360  # `return ExitCode::FAILURE;`
 # llvm-cov never counts a tracing field written on a line of its own,
 # though the binary logs it at INFO (the boot tests read that log).
 vauban-proxy-mcp/src/main.rs:~recording_dir = %audit.recording_dir().display(),
 # The web IPC task ends on the shutdown broadcast, which it polls every
 # 50 ms; the process exits as soon as main() returns, often first. The
 # task's run is measured (e2e_full_topology_boots_announces_itself_to_web_and_serves).
-vauban-proxy-mcp/src/main.rs:6366  # [race:});] end of the spawned web_ipc_loop task
+vauban-proxy-mcp/src/main.rs:6431  # [race:});] end of the spawned web_ipc_loop task
 
 # web and access coverage
 # llvm-cov counts the closing brace of the write-through `if let (Some(pool),
@@ -292,7 +292,7 @@ vauban-web/src/handlers/api/mcp_sessions.rs:139  # same
 vauban-web/src/handlers/mcp_relay.rs:~Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),  # RateLimiter::check never returns Err
 # The virtual "All assets" group is seeded by migration and holds every
 # asset, so an asset is never in no group at all.
-vauban-web/src/services/mcp_drift.rs:968  # return None when the asset is in no group (virtual group always present)
+vauban-web/src/services/mcp_drift.rs:983  # return None when the asset is in no group (virtual group always present)
 vauban-web/src/services/mcp_session.rs:204  # same: return when the asset is in no group
 # A database error (not a refusal) from the last-superuser check, between
 # two statements of the serializable account-delete transaction: not

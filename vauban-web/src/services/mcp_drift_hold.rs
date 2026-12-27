@@ -20,6 +20,51 @@ pub const META_DRIFT_GROUPS: &str = "mandate_drift_groups";
 /// deleted (the deletion renames the account).
 pub const META_DRIFT_ACCOUNT_DELETED: &str = "mandate_drift_account_deleted";
 
+/// Key of `proxy_sessions.metadata`: the API key the drift revoked.
+pub const META_DRIFT_KEY_REVOKED: &str = "mandate_drift_key_revoked";
+
+/// Keep on the visit that its drift revokes this key. In the transaction of
+/// the revocation, like [`keep_account_deleted`].
+pub async fn keep_key_revoked(
+    conn: &mut AsyncPgConnection,
+    session_pk: i32,
+    key: uuid::Uuid,
+) -> QueryResult<usize> {
+    diesel::sql_query(
+        "UPDATE proxy_sessions \
+         SET metadata = metadata || jsonb_build_object($1::text, $2::text) WHERE id = $3",
+    )
+    .bind::<Text, _>(META_DRIFT_KEY_REVOKED)
+    .bind::<Text, _>(key.to_string())
+    .bind::<Integer, _>(session_pk)
+    .execute(conn)
+    .await
+}
+
+/// Whether the drift of this visit wrote `meta` ([`META_DRIFT_KEY_REVOKED`],
+/// [`META_DRIFT_ACCOUNT_DELETED`]): its sanction is applied, even when the
+/// answer to it was lost.
+pub async fn already_applied(
+    conn: &mut AsyncPgConnection,
+    session_pk: i32,
+    meta: &str,
+) -> QueryResult<bool> {
+    #[derive(QueryableByName)]
+    struct Found {
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        found: bool,
+    }
+    let row: Found = diesel::sql_query(
+        "SELECT EXISTS (SELECT 1 FROM proxy_sessions \
+                        WHERE id = $1 AND metadata->>$2::text IS NOT NULL) AS found",
+    )
+    .bind::<Integer, _>(session_pk)
+    .bind::<Text, _>(meta)
+    .get_result(conn)
+    .await?;
+    Ok(row.found)
+}
+
 /// Keep on the visit the groups its drift takes (`[]`: none, they stayed).
 pub async fn keep_groups(
     state: &AppState,

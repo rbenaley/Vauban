@@ -434,6 +434,77 @@ async fn attack_a_restart_of_the_proxy_does_not_hide_a_drift() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: a drift deleted an account, or revoked a key, and vauban-web never
+/// heard it (the answer was lost, or it stopped). Done again, the sanction is
+/// found applied: the audit log never says it was not, and what follows it is
+/// done. One somebody else applied before is still said not to be the drift's.
+#[tokio::test]
+#[serial]
+async fn attack_a_sanction_whose_answer_was_lost_is_not_said_refused() {
+    use shared::messages::AuditEventType;
+    use vauban_web::services::mcp_drift::{META_DRIFT_SANCTIONED, finish_left_over_sanctions};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for (iam, kind, by_the_drift) in [
+        ("soft_delete_user", AuditEventType::UserDeleted, true),
+        ("revoke_opener_key", AuditEventType::ApiKeyRevoked, true),
+        ("revoke_opener_key", AuditEventType::ApiKeyRevoked, false),
+    ] {
+        let fx = seed_rule(&mut conn, app, iam).await;
+        let user_id = fx.subject.user.id;
+        let (key, _raw) =
+            create_real_api_key(&mut conn, user_id, &[ApiKeyScope::Write], None).await;
+        let key_id = serde_json::json!({ "api_key_id": key.to_string() });
+        if !by_the_drift {
+            diesel::update(api_keys::table.filter(api_keys::uuid.eq(key)))
+                .set(api_keys::is_active.eq(false))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let mut state = enabled_mailer_state(app);
+        let log = crate::common::fake_audit(&mut state, true);
+        let (sid, done) = drift_through(&state, &mut conn, &fx, key_id, None).await;
+        done.unwrap();
+        // As a run that stopped before it could say the sanction was done.
+        let row = proxy_sessions::table.filter(proxy_sessions::uuid.eq(sid));
+        let mut metadata: serde_json::Value = row
+            .select(proxy_sessions::metadata)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        metadata[META_DRIFT_SANCTIONED] = serde_json::json!({
+            "run": Uuid::new_v4(), "tool": "purge_tasks", "reason": "binding",
+            "mandate_id": "M-lost", "groups": [], "iam": iam,
+        });
+        diesel::update(row)
+            .set(proxy_sessions::metadata.eq(metadata))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        // Another visit of the same key or user, opened since.
+        let (_, since) =
+            create_test_session_with_uuid(&mut conn, user_id, fx.asset_id, "mcp", "active").await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(since)))
+            .set(proxy_sessions::metadata.eq(serde_json::json!({ "api_key_id": key.to_string() })))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        log.lock().unwrap().clear();
+        assert_eq!(finish_left_over_sanctions(&state).await, 1, "{iam}");
+        let lines = lines_of(&log, kind);
+        assert_eq!(
+            lines.iter().all(|l| l["applied"] != false),
+            by_the_drift,
+            "{iam}: {lines:?}"
+        );
+        if by_the_drift {
+            assert_eq!(session_reason(&mut conn, since).await.0, "terminated");
+        }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
 /// A sanction that is done is never applied again: vauban-web says so for as
 /// long as it takes, not for the few minutes of the other retries.
 #[test]

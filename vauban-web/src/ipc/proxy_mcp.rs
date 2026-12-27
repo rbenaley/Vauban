@@ -17,7 +17,9 @@
 //! `shared/src/messages.rs` for the full wire definitions.
 
 use crate::error::AppResult;
-use crate::ipc::correlated::{CorrelatedIpcCore, CorrelatedIpcErrorExt, deliver_or_warn};
+use crate::ipc::correlated::{
+    CorrelatedIpcCore, CorrelatedIpcError, CorrelatedIpcErrorExt, deliver_or_warn,
+};
 use crate::ipc::mcp_hitl_queue::{HitlOutcome, HitlQueue, SentDecision};
 use shared::messages::Message;
 use std::collections::HashMap;
@@ -169,6 +171,10 @@ pub struct ProxyMcpClient {
     /// When this link was made: web and the proxy start together, so a
     /// visit opened since is one the proxy at the other end knows.
     linked_at: chrono::DateTime<chrono::Utc>,
+    /// Held while the constraint parts of one open or update and the message
+    /// that names them are written: the proxy reads each set whole, whatever
+    /// two tasks send for one visit.
+    parts_in_order: StdMutex<()>,
     pending_open_requests: StdMutex<HashMap<u64, oneshot::Sender<McpSessionOpened>>>,
     pending_discover_requests: StdMutex<HashMap<u64, oneshot::Sender<McpDiscovered>>>,
     hitl: HitlQueue,
@@ -185,6 +191,7 @@ impl ProxyMcpClient {
         Ok(Arc::new(Self {
             core: CorrelatedIpcCore::from_fds(read_fd, write_fd)?,
             linked_at: chrono::Utc::now(),
+            parts_in_order: StdMutex::new(()),
             pending_open_requests: StdMutex::new(HashMap::new()),
             pending_discover_requests: StdMutex::new(HashMap::new()),
             hitl: HitlQueue::default(),
@@ -233,6 +240,10 @@ impl ProxyMcpClient {
             "Opening MCP session"
         );
 
+        let (tx, answer) = oneshot::channel();
+        let _pending =
+            CorrelatedIpcCore::insert_pending(&self.pending_open_requests, request_id, tx);
+        let in_order = self.parts_in_order();
         let tool_constraints_json =
             self.send_constraint_parts(&session_id, &request.tool_constraints_json)?;
         if !request.identity_signing_key.is_empty() {
@@ -273,14 +284,20 @@ impl ProxyMcpClient {
         };
 
         self.core
-            .request(
-                &self.pending_open_requests,
-                request_id,
-                &msg,
-                Some(MCP_OPEN_TIMEOUT),
-            )
-            .await
-            .map_err(|e| e.into_app_ipc())
+            .send_fire_and_forget(&msg)
+            .map_err(|e| e.into_app_ipc())?;
+        drop(in_order);
+        match tokio::time::timeout(MCP_OPEN_TIMEOUT, answer).await {
+            Ok(Ok(opened)) => Ok(opened),
+            Ok(Err(_)) => Err(CorrelatedIpcError::ChannelDropped.into_app_ipc()),
+            Err(_) => Err(CorrelatedIpcError::Timeout.into_app_ipc()),
+        }
+    }
+
+    fn parts_in_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.parts_in_order
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Admin TOFU discover (Phase 2.1): proxy runs initialize+tools/list
@@ -331,6 +348,7 @@ impl ProxyMcpClient {
     /// Fire-and-forget: the proxy applies rule T1 (never widen) and
     /// audits any dropped addition on its own.
     pub fn update_session(&self, request: McpSessionUpdateRequest) -> AppResult<()> {
+        let _in_order = self.parts_in_order();
         let tool_constraints_json =
             self.send_constraint_parts(&request.session_id, &request.tool_constraints_json)?;
         let request_id = self.core.alloc_id();

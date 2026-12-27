@@ -1998,6 +1998,32 @@ pub(crate) enum HitlAllow {
     Ticket(HitlPending),
 }
 
+/// Ask access for a step of a mission approved after the call had passed
+/// [`pdp_check_via_access`] without one. The local copy alone would let the
+/// step run and leave it to be run again in access. A mission that ended in
+/// between is not judged here: the call was not sent and can be sent again.
+#[allow(clippy::result_large_err)]
+async fn ask_access_again(
+    state: &GatewayState,
+    sess: &Session,
+    req_id: &Value,
+    name: &str,
+    args: Option<&Value>,
+    params: &Value,
+    require_plan: bool,
+) -> Result<HitlAllow, Response> {
+    let now = unix_now();
+    match pdp_check_via_access(state, sess, req_id, name, args, params, require_plan, now).await {
+        PdpGate::Stop(resp) => Err(resp),
+        PdpGate::AllowUpstream(step) => Ok(HitlAllow::Step(step)),
+        PdpGate::ContinueLocal => {
+            let reason = relay_recheck::REFUSED_WHILE_WAITING;
+            let refusal = held_refusal(name, reason, relay_recheck::RETRY_MESSAGE);
+            Err(refuse_relay(state, sess, req_id.clone(), name, args, refusal, reason).await)
+        }
+    }
+}
+
 /// The visit of a call waiting for a human ended meanwhile: the agent hears
 /// it, and the call is recorded as refused.
 async fn refuse_ended(
@@ -2054,6 +2080,7 @@ async fn handle_hitl_tools_call(
     // Lock is released before terminate+notify (avoid deadlock).
     let mut mandate_early: Option<Response> = None;
     let mut mandate_allow = None;
+    let mut ask_access = false;
     let mut clear_access_mandate = false;
     enum MandateAudit {
         None,
@@ -2099,6 +2126,12 @@ async fn handle_hitl_tools_call(
                 }
                 if let Some(ref mut mandate) = live.mandate
                     && mandate::pep_mandate_active(mandate)
+                    && state.access_guard.is_some()
+                {
+                    // Approved since access was asked.
+                    ask_access = true;
+                } else if let Some(ref mut mandate) = live.mandate
+                    && mandate::pep_mandate_active(mandate)
                 {
                     let step = sealed_step::RunningStep::new(&mandate.mandate_id, name, args);
                     match mandate::check_run(mandate, &step.mandate_id, &step.run_id, name, args) {
@@ -2131,6 +2164,9 @@ async fn handle_hitl_tools_call(
                 }
             }
         }
+    }
+    if ask_access {
+        return ask_access_again(state, sess, req_id, name, args, params, require_plan).await;
     }
     match mandate_audit {
         MandateAudit::None => {}
@@ -2204,6 +2240,9 @@ async fn handle_hitl_tools_call(
     enum HitlCallOutcome {
         /// A step of the mission (an approved plan's ticket, checked).
         AllowStep(sealed_step::RunningStep),
+        /// The plan was approved while this call was judged: its steps are
+        /// allowed by access, never by the local copy.
+        AskAccess,
         /// A classic approval, spent by this call.
         AllowTicket(HitlPending),
         ReplayCached(Value),
@@ -2319,6 +2358,13 @@ async fn handle_hitl_tools_call(
                 Some(p) if p.status == HitlStatus::Denied || p.expires_at < now => {
                     live.hitl_pendings.remove(&pid);
                     HitlCallOutcome::DeniedExhausted
+                }
+                Some(p)
+                    if p.status == HitlStatus::Approved
+                        && !p.plan_contract_json.is_empty()
+                        && state.access_guard.is_some() =>
+                {
+                    HitlCallOutcome::AskAccess
                 }
                 Some(p) if p.status == HitlStatus::Approved => {
                     live.hitl_pendings.remove(&pid);
@@ -2460,6 +2506,9 @@ async fn handle_hitl_tools_call(
 
     Err(match outcome {
         HitlCallOutcome::AllowStep(step) => return Ok(HitlAllow::Step(step)),
+        HitlCallOutcome::AskAccess => {
+            return ask_access_again(state, sess, req_id, name, args, params, require_plan).await;
+        }
         HitlCallOutcome::AllowTicket(p) => return Ok(HitlAllow::Ticket(p)),
         HitlCallOutcome::ReplayCached(cached) => {
             let body = patch_jsonrpc_id(cached, req_id);
@@ -5042,7 +5091,6 @@ async fn handle_mcp_session_update(state: &GatewayState, msg: Message) {
         return;
     };
 
-    let constraints = state.take_constraints(&session_id, tool_constraints_json);
     let (widened, user_id, attempted) = {
         let resume_ok = state.resume_recours_available();
         let mut guard = state.lock_inner();
@@ -5054,19 +5102,13 @@ async fn handle_mcp_session_update(state: &GatewayState, msg: Message) {
         let widened = apply_session_update(
             sess,
             allowed_tools,
-            constraints.as_deref().ok(),
+            Some(&tool_constraints_json),
             Some(envelope_max_calls),
             Some(envelope_window_seconds),
             Some(envelope_on_exceed),
             expires_at,
             resume_ok,
         );
-        if let Err(e) = &constraints {
-            // A tightening that did not arrive whole must not leave the
-            // old, looser constraints in force.
-            error!(session_id = %session_id, error = %e, "McpSessionUpdate: constraints incomplete, no tool callable");
-            sess.allowed_tools = Some(Vec::new());
-        }
         (widened, sess.user_id.clone(), attempted)
     };
     if widened
@@ -5812,6 +5854,28 @@ fn visit_of(msg: &Message) -> Option<&str> {
     }
 }
 
+/// An update with the constraint parts sent just before it: taken when it is
+/// read, as an open's are ([`OpenParts`]). It may then wait for its visit's
+/// turn while the parts of the next update arrive.
+fn with_its_constraints(state: &GatewayState, mut msg: Message) -> Message {
+    if let Message::McpSessionUpdate {
+        session_id,
+        tool_constraints_json,
+        ..
+    } = &mut msg
+    {
+        match state.take_constraints(session_id, tool_constraints_json.clone()) {
+            Ok(whole) => *tool_constraints_json = whole,
+            // The marker stays: it cannot be read as constraints, and the
+            // update then leaves no tool callable.
+            Err(e) => {
+                error!(session_id = %session_id, error = %e, "McpSessionUpdate: constraints incomplete");
+            }
+        }
+    }
+    msg
+}
+
 /// Handle one message of web. Each visit's messages run on a task of
 /// their own, one after the other in the order web sent them: an open
 /// (vault, access, TLS: seconds) or a decision waiting for its audit
@@ -5820,6 +5884,7 @@ fn visit_of(msg: &Message) -> Option<&str> {
 /// task too.
 async fn on_web_message(ctx: &WebIpc, msg: Message) {
     let state = &ctx.state;
+    let msg = with_its_constraints(state, msg);
     if let Some(sid) = visit_of(&msg).map(str::to_string) {
         // The kill switch never waits behind the visit's earlier messages
         // (a decision or a resume waiting for its WORM line, seconds): it
@@ -5834,7 +5899,7 @@ async fn on_web_message(ctx: &WebIpc, msg: Message) {
             return;
         };
         // An open's constraint parts and signing key are taken now, in
-        // the order web sent them.
+        // the order web sent them (an update's were, above).
         let taken =
             matches!(msg, Message::McpSessionOpen { .. }).then(|| OpenParts::take(state, &msg));
         let ctx = ctx.clone();
