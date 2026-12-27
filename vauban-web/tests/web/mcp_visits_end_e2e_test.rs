@@ -220,6 +220,16 @@ async fn e2e_only_an_action_on_mcp_outlives_its_browser() {
             false,
         ),
         (
+            format!("/accounts/groups/{}/members", t.group),
+            none(),
+            true,
+        ),
+        (
+            format!("/accounts/groups/{}/members", other.0),
+            none(),
+            false,
+        ),
+        (
             format!("/assets/manage/groups/{}/delete", other.1),
             none(),
             false,

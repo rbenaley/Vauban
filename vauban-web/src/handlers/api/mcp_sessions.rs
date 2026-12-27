@@ -23,8 +23,9 @@ use crate::models::asset::Asset;
 use crate::models::session::{NewProxySession, SessionType};
 use crate::services::access_request::{APPROVAL_REQUIRED_MESSAGE, ApprovalGate};
 use crate::services::mcp_session::{
-    MCP_PROTOCOL_VERSIONS, approval, clamp_ttl_capped, effective_tools_from_access, granted_by,
-    insert_opening_visit, open_on_proxy, rule_cap_beside_grant, under_approval, visit_metadata,
+    MCP_PROTOCOL_VERSIONS, PREVIOUS_VISIT_CUT, approval, clamp_ttl_capped,
+    effective_tools_from_access, granted_by, insert_opening_visit, open_on_proxy,
+    rule_cap_beside_grant, under_approval, visit_metadata, was_cut,
 };
 
 const JUSTIFICATION_MIN: usize = 10;
@@ -35,6 +36,9 @@ pub struct OpenMcpSessionRequest {
     pub asset_id: Uuid,
     pub justification: Option<String>,
     pub requested_duration_seconds: Option<i64>,
+    /// The caller's visit this one follows, once its time is over: refused
+    /// when Vauban ended that one before.
+    pub replaces: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,14 +117,17 @@ pub async fn open_mcp_session(
         )));
     }
 
-    let access_result = crate::services::access::can_access_asset(
-        &state.access_client,
-        &mut conn,
-        user_id,
-        asset.id,
-        "mcp",
-    )
-    .await?;
+    if let Some(previous) = request.replaces
+        && was_cut(&mut conn, user_id, previous)
+            .await
+            .map_err(AppError::Database)?
+    {
+        return Err(AppError::Conflict(PREVIOUS_VISIT_CUT.into()));
+    }
+
+    let access_result =
+        crate::services::access::can_open_mcp(&state.access_client, conn, user_id, asset.id)
+            .await?;
     if !access_result.allowed {
         return Err(AppError::Authorization(
             "No access rule grants you access to this asset".into(),
@@ -132,6 +139,11 @@ pub async fn open_mcp_session(
         ));
     }
 
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
     // "Require approval" on the rule: read before any row or token.
     let gate = approval(&mut conn, user_id, asset.id, access_result.require_approval).await;
     if gate == ApprovalGate::RequestNeeded {

@@ -31,6 +31,7 @@ use crate::services::audit::{
 };
 use crate::services::mcp_drift_hold;
 use crate::services::mcp_persist::{RETRY_WAITS, until_done};
+use crate::services::mcp_rule_audit::{OUTCOME_UNKNOWN, is_member};
 use crate::services::role_invariants::{
     ChangeIntent, CheckError, RoleSnapshot, check_last_active_superuser, run_serializable,
 };
@@ -475,6 +476,15 @@ async fn announce(
 /// `reason` of the correction of a sanction the audit answered too late.
 pub const AUDIT_LATE: &str = "audit_not_confirmed";
 
+/// The line of an announced sanction nobody can say the end of.
+#[must_use]
+pub fn outcome_unknown(details: &serde_json::Value) -> serde_json::Value {
+    let mut out = details.clone();
+    out["applied"] = serde_json::Value::Null;
+    out["reason"] = OUTCOME_UNKNOWN.into();
+    out
+}
+
 /// Correct an announced sanction that did not land.
 async fn correct(
     state: &AppState,
@@ -497,7 +507,8 @@ const SANCTION_WAITS: [std::time::Duration; 3] = [
     std::time::Duration::from_secs(3),
 ];
 
-/// Remove the user from one group, audited first; `true` when removed.
+/// Remove the user from one group, audited first; `true` when removed, or
+/// when it cannot be told.
 async fn remove_group_audited(
     state: &AppState,
     session: &ProxySession,
@@ -521,17 +532,37 @@ async fn remove_group_audited(
     .await
     {
         Ok(_) => true,
-        Err(e) => {
-            tracing::warn!(session_id = %session.uuid, group_id = gid, error = %e, "mandate drift: RemoveGroupMember failed (session still cut)");
-            correct(
-                state,
-                AuditEventType::GroupMemberRemoved,
-                &details,
-                "access_error",
-            )
-            .await;
-            false
-        }
+        // The answer may be lost and the removal made: the row says it.
+        Err(e) => match is_member(state, gid, session.user_id).await {
+            Some(false) => {
+                tracing::warn!(session_id = %session.uuid, group_id = gid, error = %e, "mandate drift: group removed although its answer was lost");
+                true
+            }
+            Some(true) => {
+                tracing::warn!(session_id = %session.uuid, group_id = gid, error = %e, "mandate drift: RemoveGroupMember failed (session still cut)");
+                correct(
+                    state,
+                    AuditEventType::GroupMemberRemoved,
+                    &details,
+                    "access_error",
+                )
+                .await;
+                false
+            }
+            // Counted as removed: a directory login must not give it back.
+            None => {
+                tracing::error!(session_id = %session.uuid, group_id = gid, error = %e, "mandate drift: whether the group was removed cannot be read");
+                correct_line(
+                    state,
+                    AuditEvent::new(
+                        AuditEventType::GroupMemberRemoved,
+                        outcome_unknown(&details).to_string(),
+                    ),
+                )
+                .await;
+                true
+            }
+        },
     }
 }
 
@@ -691,7 +722,7 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
                     .execute(c)
                     .await
                     .map_err(CheckError::Db)?;
-                mcp_drift_hold::keep_account_deleted(c, session_pk)
+                mcp_drift_hold::keep_account_deleted(c, session_pk, &current_username)
                     .await
                     .map_err(CheckError::Db)?;
                 Ok(true)

@@ -16,7 +16,8 @@ use crate::AppState;
 
 /// Key of `proxy_sessions.metadata`: the groups a drift took.
 pub const META_DRIFT_GROUPS: &str = "mandate_drift_groups";
-/// Key of `proxy_sessions.metadata`: the drift deleted the account.
+/// Key of `proxy_sessions.metadata`: the login name of the account the drift
+/// deleted (the deletion renames the account).
 pub const META_DRIFT_ACCOUNT_DELETED: &str = "mandate_drift_account_deleted";
 
 /// Keep on the visit the groups its drift takes (`[]`: none, they stayed).
@@ -45,12 +46,14 @@ pub async fn keep_groups(
 pub async fn keep_account_deleted(
     conn: &mut AsyncPgConnection,
     session_pk: i32,
+    username: &str,
 ) -> QueryResult<usize> {
     diesel::sql_query(
         "UPDATE proxy_sessions \
-         SET metadata = metadata || jsonb_build_object($1::text, true) WHERE id = $2",
+         SET metadata = metadata || jsonb_build_object($1::text, $2::text) WHERE id = $3",
     )
     .bind::<Text, _>(META_DRIFT_ACCOUNT_DELETED)
+    .bind::<Text, _>(shared::username::normalize_username(username))
     .bind::<Integer, _>(session_pk)
     .execute(conn)
     .await
@@ -84,7 +87,8 @@ pub async fn groups_taken(state: &AppState, user_id: i32) -> Result<BTreeSet<i32
     Ok(rows.into_iter().map(|r| r.id).collect())
 }
 
-/// Whether a drift deleted the directory account `login_name` (any case).
+/// Whether a drift deleted the account `login_name` (any case), under the
+/// name it had here or the one the directory knows it by.
 pub async fn account_deleted(conn: &mut AsyncPgConnection, login_name: &str) -> QueryResult<bool> {
     #[derive(QueryableByName)]
     struct Found {
@@ -94,8 +98,9 @@ pub async fn account_deleted(conn: &mut AsyncPgConnection, login_name: &str) -> 
     let row: Found = diesel::sql_query(
         "SELECT EXISTS ( \
              SELECT 1 FROM users u JOIN proxy_sessions s ON s.user_id = u.id \
-             WHERE u.is_deleted AND lower(u.external_id) = lower($1) \
-               AND s.session_type = 'mcp' AND s.metadata->$2::text = 'true'::jsonb) AS found",
+             WHERE u.is_deleted AND s.session_type = 'mcp' \
+               AND s.metadata->>$2::text IS NOT NULL \
+               AND lower($1) IN (lower(s.metadata->>$2::text), lower(u.external_id))) AS found",
     )
     .bind::<Text, _>(shared::username::normalize_username(login_name))
     .bind::<Text, _>(META_DRIFT_ACCOUNT_DELETED)

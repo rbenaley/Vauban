@@ -7,7 +7,8 @@
 //! the approval again, and writes the same justification. A visit that
 //! was cut before its time (a supervisor, a changed rule, a sanction) is
 //! a decision: the shim relays the refusal and stays closed until a
-//! person starts it again.
+//! person starts it again. One cut while the client was idle is not seen:
+//! the shim names the visit it replaces, and hop 1 refuses.
 
 use crate::explain::{is_vaubans_error, one_line};
 use crate::hop::{Hop1, OpenRefused};
@@ -41,8 +42,9 @@ const TUNNEL_REQUIRED: &str = "tunnel_required";
 
 /// How the shim reaches Vauban.
 pub trait Door {
-    /// Hop 1.
-    fn open(&self) -> impl Future<Output = Result<Hop1, OpenRefused>>;
+    /// Hop 1. `replaces`: the visit this one follows.
+    fn open(&self, replaces: Option<uuid::Uuid>)
+    -> impl Future<Output = Result<Hop1, OpenRefused>>;
     /// One request in the visit `hop`. `Err` only for a request that did
     /// not run (`relay::relay`).
     fn post(&self, hop: &Hop1, request: &Value) -> impl Future<Output = Result<String, String>>;
@@ -68,6 +70,8 @@ pub struct Shim {
     visit: Option<Visit>,
     /// Vauban ended the visit before its time.
     cut: bool,
+    /// The visit the next one follows, until one is open.
+    replaces: Option<uuid::Uuid>,
     /// The client's last accepted `initialize`, said again to a new visit.
     hello: Option<Value>,
 }
@@ -118,9 +122,11 @@ impl Shim {
                 if let Some(old) = &old {
                     tracing::info!("the visit is over, another one replaces it");
                     end(door, old).await;
+                    self.replaces = old.hop.session_id;
                 }
-                match door.open().await {
+                match door.open(self.replaces).await {
                     Ok(hop) => {
+                        self.replaces = None;
                         let ends = hop.lasts.and_then(|d| door.now().checked_add(d));
                         Visit {
                             hop,
@@ -232,6 +238,8 @@ mod tests {
         opened: RefCell<Vec<u64>>,
         greeted: RefCell<Vec<usize>>,
         cut: Cell<bool>,
+        /// Visits cut while the client was idle.
+        cut_idle: RefCell<Vec<u128>>,
         /// The asset wants the tunnel; this client came in directly.
         tunnel_only: Cell<bool>,
         down: Cell<bool>,
@@ -255,6 +263,7 @@ mod tests {
             opened: RefCell::default(),
             greeted: RefCell::default(),
             cut: Cell::new(false),
+            cut_idle: RefCell::default(),
             tunnel_only: Cell::new(false),
             down: Cell::new(false),
             refuse_hello: Cell::new(false),
@@ -277,9 +286,15 @@ mod tests {
     }
 
     impl Door for Fake {
-        async fn open(&self) -> Result<Hop1, OpenRefused> {
+        async fn open(&self, replaces: Option<uuid::Uuid>) -> Result<Hop1, OpenRefused> {
             if let Some(r) = self.refuse_open.borrow().clone() {
                 return Err(r);
+            }
+            if replaces.is_some_and(|v| self.cut_idle.borrow().contains(&v.as_u128())) {
+                return Err(OpenRefused {
+                    status: Some(409),
+                    reason: "Vauban ended the previous visit".into(),
+                });
             }
             let closed = self.closed.borrow();
             let live = |(i, at): (usize, &u64)| {
@@ -296,7 +311,7 @@ mod tests {
                 transport: "direct".into(),
                 tunnel_spki: None,
                 lasts: self.ttl.map(Duration::from_secs),
-                session_id: None,
+                session_id: Some(uuid::Uuid::from_u128(self.opens() as u128)),
             })
         }
 
@@ -329,7 +344,7 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": null, "error": {"code": code, "message": message}})
                     .to_string()
             };
-            if self.cut.get() {
+            if self.cut.get() || self.cut_idle.borrow().contains(&(n as u128)) {
                 return Ok(gone(-32004, "session_terminated"));
             }
             if self.tunnel_only.get() {
@@ -469,6 +484,25 @@ mod tests {
         assert!(door.ran("tools/call").is_empty());
     }
 
+    /// Attack: a supervisor ends the visit while the client is idle, and the
+    /// client speaks again once its time is over. The shim never saw the cut:
+    /// Vauban refuses the next visit, however often it is asked.
+    #[tokio::test]
+    async fn attack_a_cut_the_shim_never_saw_is_final_too() {
+        let door = fake(Some(60));
+        let mut shim = Shim::default();
+        hello(&mut shim, &door).await;
+        door.cut_idle.borrow_mut().push(1);
+        for (at, method) in [(2_000, "tools/call"), (3_000, "initialize")] {
+            door.now.set(at);
+            let out = say(&mut shim, &door, &req(2, method)).await;
+            assert_eq!(out["error"]["data"]["reason"], OPEN_REFUSED, "{out}");
+            assert_eq!(out["error"]["data"]["status"], 409, "{out}");
+        }
+        assert_eq!(door.opens(), 1);
+        assert!(door.ran("tools/call").is_empty());
+    }
+
     #[tokio::test]
     async fn a_visit_whose_end_is_unknown_is_not_replaced() {
         let door = fake(None);
@@ -604,7 +638,10 @@ mod tests {
         /// visit: a call runs at most once, only in a visit still open,
         /// and nothing opens after the cut.
         #[test]
-        fn calls_run_once_and_a_cut_is_final(steps in proptest::collection::vec((0u64..200, 0u8..10), 1..40)) {
+        fn calls_run_once_and_a_cut_is_final(
+            steps in proptest::collection::vec((0u64..200, 0u8..10), 1..40),
+            seen: bool,
+        ) {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
@@ -619,10 +656,14 @@ mod tests {
                     if dice == 0 && opens_at_cut.is_none() {
                         // Cut a visit still running, and let the shim read it.
                         say(&mut shim, &door, &req(0, "tools/list")).await;
-                        door.cut.set(true);
                         opens_at_cut = Some(door.opens());
-                        say(&mut shim, &door, &req(0, "tools/list")).await;
-                        door.cut.set(false);
+                        if seen {
+                            door.cut.set(true);
+                            say(&mut shim, &door, &req(0, "tools/list")).await;
+                            door.cut.set(false);
+                        } else {
+                            door.cut_idle.borrow_mut().push(door.opens() as u128);
+                        }
                     }
                     let out = say(&mut shim, &door, &req(i as u32, "tools/call")).await;
                     passed += usize::from(out.get("result").is_some());

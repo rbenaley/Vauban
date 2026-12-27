@@ -9,7 +9,8 @@
 //! An action on anything else is not changed: it stops where it stopped
 //! before. When it may take away the right of an MCP visit (a user, a group,
 //! an API key), only the MCP visits are looked at again. A group deleted with
-//! its MCP rules, or one an MCP server joins or leaves, is an action on MCP:
+//! its MCP rules, one an MCP server joins or leaves, or one with an MCP rule
+//! a user joins, is an action on MCP:
 //! it is in the audit log before it is made.
 //!
 //! Opening a visit is the exception: an open nobody waits for any more must
@@ -61,7 +62,7 @@ enum Target {
     Asset(Uuid),
     Session(Uuid),
     Rule(Uuid),
-    /// A group deleted, or whose assets change.
+    /// A group deleted, whose assets change, or that a user joins.
     Group(Uuid),
     /// An asset or a rule to create: its body says of which kind.
     New,
@@ -88,7 +89,7 @@ fn target(method: &Method, path: &str) -> Option<Target> {
     }
     let group = named("/assets/manage/groups").or_else(|| named("/accounts/groups"));
     if let Some(id) = group
-        && ["/delete", "/add-asset", "/remove-asset"]
+        && ["/delete", "/add-asset", "/remove-asset", "/members"]
             .iter()
             .any(|p| path.trim_end_matches('/').ends_with(p))
     {
@@ -322,6 +323,7 @@ mod tests {
                 Some(Target::Group(id)),
             ),
             ("/accounts/groups/U/delete", Some(Target::Group(id))),
+            ("/accounts/groups/U/members", Some(Target::Group(id))),
             ("/assets/manage/groups/U/edit", Some(Target::Other)),
             ("/accounts/users/U", Some(Target::Other)),
             ("/accounts/groups/U/members/V/remove", Some(Target::Other)),

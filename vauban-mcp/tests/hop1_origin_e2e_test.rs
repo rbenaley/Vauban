@@ -107,7 +107,7 @@ async fn attack_fake_bastion_host_substitution_is_refused_and_pin_kept() {
 
     let http = client(bastion.root);
     let key = SecretString::from("vbn_test".to_string());
-    let err = hop::open_session(&http, &bastion.url, &key, "asset", "justification ok")
+    let err = hop::open_session(&http, &bastion.url, &key, "asset", "justification ok", None)
         .await
         .expect_err("a hop-2 url on another host must be refused");
     assert!(err.reason.contains("not on --url origin"), "{err}");
@@ -120,7 +120,7 @@ async fn same_origin_hop1_in_another_case_is_accepted() {
     let bastion = fake_bastion(None).await;
     let http = client(bastion.root);
     let key = SecretString::from("vbn_test".to_string());
-    let hop = hop::open_session(&http, &bastion.url, &key, "asset", "justification ok")
+    let hop = hop::open_session(&http, &bastion.url, &key, "asset", "justification ok", None)
         .await
         .unwrap();
     assert_eq!(
@@ -135,7 +135,7 @@ async fn attack_fake_bastion_port_substitution_is_refused() {
     let http = client(bastion.root);
     let key = SecretString::from("vbn_test".to_string());
     assert!(
-        hop::open_session(&http, &bastion.url, &key, "asset", "justification ok")
+        hop::open_session(&http, &bastion.url, &key, "asset", "justification ok", None)
             .await
             .is_err()
     );
@@ -151,6 +151,7 @@ async fn attack_plain_http_cli_url_is_refused_before_any_request() {
         &key,
         "asset",
         "justification ok",
+        None,
     )
     .await
     .expect_err("http:// must be refused");
@@ -175,7 +176,7 @@ async fn legacy_host_line_migrates_to_the_origin_on_the_same_pin() {
     let origin = tofu::origin_key(&bastion.url).unwrap();
     let http = client(bastion.root);
     let key = SecretString::from("vbn_test".to_string());
-    let hop = hop::open_session(&http, &bastion.url, &key, "asset", "justification ok")
+    let hop = hop::open_session(&http, &bastion.url, &key, "asset", "justification ok", None)
         .await
         .unwrap();
     let tls = vauban_mcp::trust::client_config(&[]).expect("tls");
@@ -201,7 +202,7 @@ async fn attack_legacy_host_line_refuses_a_different_pin_end_to_end() {
     let origin = tofu::origin_key(&bastion.url).unwrap();
     let http = client(bastion.root);
     let key = SecretString::from("vbn_test".to_string());
-    let hop = hop::open_session(&http, &bastion.url, &key, "asset", "justification ok")
+    let hop = hop::open_session(&http, &bastion.url, &key, "asset", "justification ok", None)
         .await
         .unwrap();
     let tls = vauban_mcp::trust::client_config(&[]).expect("tls");

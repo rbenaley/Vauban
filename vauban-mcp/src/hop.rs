@@ -177,12 +177,23 @@ pub async fn close_refused(
     }
 }
 
+/// The body of hop 1. `replaces`, the visit this one follows, is only said
+/// when there is one.
+fn open_request(asset: &str, justification: &str, replaces: Option<uuid::Uuid>) -> Value {
+    let mut body = serde_json::json!({"asset_id": asset, "justification": justification});
+    if let Some(id) = replaces {
+        body["replaces"] = id.to_string().into();
+    }
+    body
+}
+
 pub async fn open_session(
     client: &reqwest::Client,
     bastion: &str,
     api_key: &SecretString,
     asset: &str,
     justification: &str,
+    replaces: Option<uuid::Uuid>,
 ) -> Result<Hop1, OpenRefused> {
     let expected_origin = origin_key(bastion)?;
     let base = bastion.trim_end_matches('/');
@@ -192,10 +203,7 @@ pub async fn open_session(
             "authorization",
             format!("Bearer {}", api_key.expose_secret()),
         )
-        .json(&serde_json::json!({
-            "asset_id": asset,
-            "justification": justification,
-        }))
+        .json(&open_request(asset, justification, replaces))
         .timeout(OPEN_WITHIN)
         .send()
         .await
@@ -251,6 +259,17 @@ mod tests {
             OpenRefused::from("hop 1: refused".to_string()).to_string(),
             "Vauban did not open the visit: hop 1: refused"
         );
+    }
+
+    /// Vauban reads `replaces` under this name (`OpenMcpSessionRequest`).
+    #[test]
+    fn hop_1_names_the_visit_it_replaces() {
+        let id = uuid::Uuid::from_u128(7);
+        let first = open_request("a", "because of a task", None);
+        let want = serde_json::json!({"asset_id": "a", "justification": "because of a task"});
+        assert_eq!(first, want);
+        let next = open_request("a", "because of a task", Some(id));
+        assert_eq!(next["replaces"], id.to_string());
     }
 
     #[test]

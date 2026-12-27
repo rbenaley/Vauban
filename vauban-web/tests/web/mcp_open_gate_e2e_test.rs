@@ -13,19 +13,19 @@ use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
 use serial_test::serial;
-use shared::messages::Message;
+use shared::messages::{AccessRequest, Message};
 use uuid::Uuid;
 use vauban_web::models::asset::Asset;
 use vauban_web::models::session::{NewProxySession, SessionType};
 use vauban_web::schema::{access_rules, proxy_sessions};
 use vauban_web::services::policy_recheck::{FailureTracker, recheck_tick};
 
-use crate::common::{TestApp, build_test_router, test_db};
+use crate::common::{RowHold, TestApp, build_test_router, test_db};
 use crate::fixtures::{TestUser, create_test_user, unique_name};
 use crate::web::mcp_gaps_e2e_test::{
     MockProxy, connect, cookie, grant, hop1, load, mcp_asset, rows_of, terminates, toast,
 };
-use crate::web::mcp_handler_paths_e2e_test::supervisor;
+use crate::web::mcp_handler_paths_e2e_test::{access_losing, supervisor};
 
 const ASKED: &str = "what the caller typed at the open";
 const APPROVED: &str = "what the approver read and approved";
@@ -813,5 +813,183 @@ async fn the_safety_net_resends_every_ended_mcp_visit() {
     );
     assert!(sent.iter().all(|(sid, _)| *sid != ssh && *sid != live));
 
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: vauban-access is slow and visits are opened. An open holds no
+/// connection while it waits: the last one of the pool is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_an_open_holds_no_connection_while_access_answers() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_slow")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    state.config.database.max_connections = 4;
+    state.db_pool = vauban_web::db::create_pool(&state.config).await.unwrap();
+    let pool = state.db_pool.clone();
+    let mut held = Vec::new();
+    while held.len() + 1 < pool.status().max_size {
+        held.push(pool.get().await.unwrap());
+    }
+    let (asked, mut asking) = tokio::sync::mpsc::unbounded_channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    state.access_client = access_losing(
+        app,
+        move |r| {
+            if matches!(r, AccessRequest::CheckAccessMulti { .. }) {
+                asked.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10)).ok();
+            }
+            false
+        },
+        |_| false,
+    );
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    for web in [false, true] {
+        let open = async {
+            if web {
+                web_connect(app, &server, &user, &asset).await
+            } else {
+                api_open(app, &server, &user, &asset).await
+            }
+        };
+        let (resp, free) = tokio::join!(open, async {
+            asking.recv().await.unwrap();
+            let last = tokio::time::timeout(std::time::Duration::from_secs(2), pool.get()).await;
+            go.send(()).unwrap();
+            last.is_ok()
+        });
+        assert!(free, "web: {web}: the open keeps the last connection");
+        assert!(resp.text().contains("vbw_"), "{}", resp.text());
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: Vauban cut the visit while its client was idle, and the client
+/// asks for the next one once its time is over. Refused, with nothing
+/// written; a visit that ended by its time or its user is followed.
+#[tokio::test]
+#[serial]
+async fn attack_no_visit_follows_one_vauban_cut() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_next")).await;
+    let other = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_nxt2")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    for (owner, status, reason, opens) in [
+        (&user, "terminated", Some("admin_terminated"), false),
+        (&user, "terminated", Some("mandate_drift"), false),
+        (&user, "terminated", None, false),
+        (&user, "terminated", Some("expired"), true),
+        (&user, "terminated", Some("session_expired"), true),
+        (&user, "terminated", Some("owner_ended"), true),
+        (&user, "active", None, true),
+        // Someone else's says nothing, neither to refuse nor to tell.
+        (&other, "terminated", Some("admin_terminated"), true),
+    ] {
+        let past = Utc::now() - Duration::minutes(1);
+        let id = owner.user.id;
+        let mcp = SessionType::Mcp;
+        let visit = request(&mut conn, id, asset.id, mcp, status, past, None).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(visit)))
+            .set(proxy_sessions::termination_reason.eq(reason))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let before = rows_of(&mut conn, user.user.id).await;
+        let body = json!({"asset_id": asset.uuid, "justification": ASKED, "replaces": visit});
+        let resp = hop1(&server, app, &user, body).await;
+        let said = resp.text();
+        assert_eq!(said.contains("vbw_"), opens, "{status} {reason:?}: {said}");
+        let made = rows_of(&mut conn, user.user.id).await - before;
+        assert_eq!(made, i64::from(opens), "{status} {reason:?}");
+        if !opens {
+            assert_eq!(resp.status_code().as_u16(), 409);
+            assert!(said.contains("Vauban ended the previous visit before its time"));
+        }
+        // One user may hold only so many visits at once.
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::user_id.eq(user.user.id)))
+            .set(proxy_sessions::status.eq("terminated"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    // An unknown visit is no reason to refuse; a malformed one is an error.
+    let body = json!({"asset_id": asset.uuid, "justification": ASKED, "replaces": Uuid::new_v4()});
+    assert!(
+        hop1(&server, app, &user, body)
+            .await
+            .text()
+            .contains("vbw_")
+    );
+    let body = json!({"asset_id": asset.uuid, "justification": ASKED, "replaces": "x"});
+    assert!(
+        !hop1(&server, app, &user, body)
+            .await
+            .status_code()
+            .is_success()
+    );
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The proxy refuses the open; the caller leaves, or the database refuses,
+/// while its row is removed: the row does not stay active.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_refused_open_never_stays_active() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_row")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let refusal = Some("Credential decrypt failed");
+    let (proxy, mut opening, go) = MockProxy::spawn_held_answering(refusal);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    const REMOVES: &str = "DELETE FROM \"proxy_sessions\"";
+    for leaves in [true, false] {
+        let open = api_open(app, &server, &user, &asset);
+        let hold = async {
+            let sid = Uuid::parse_str(&opening.recv().await.unwrap()).unwrap();
+            let mut db = app.get_conn().await;
+            let id = load(&mut db, sid).await.id;
+            let mut hold = RowHold::take(app, "proxy_sessions", id).await;
+            go.send(()).unwrap();
+            hold.wait_for_waiter(REMOVES).await;
+            (sid, hold)
+        };
+        let sid = if leaves {
+            let (sid, mut hold) = tokio::select! {
+                _ = open => panic!("the row is held"),
+                held = hold => held,
+            };
+            // The delete left behind does not run either.
+            hold.cancel_waiter(REMOVES).await;
+            hold.commit().await;
+            sid
+        } else {
+            let (resp, sid) = tokio::join!(open, async {
+                let (sid, mut hold) = hold.await;
+                hold.cancel_waiter(REMOVES).await;
+                hold.commit().await;
+                sid
+            });
+            assert_eq!(resp.status_code().as_u16(), 500, "{}", resp.text());
+            sid
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while load(&mut conn, sid).await.status == "active" {
+            assert!(std::time::Instant::now() < deadline, "leaves: {leaves}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let reason = load(&mut conn, sid).await.termination_reason;
+        assert_eq!(reason.as_deref(), Some("open_abandoned"));
+    }
     test_db::cleanup(&mut conn).await;
 }

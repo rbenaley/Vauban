@@ -10,7 +10,7 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use secrecy::ExposeSecret;
 use serde_json::json;
 use serial_test::serial;
-use shared::messages::AuditEventType;
+use shared::messages::{AccessRequest, AuditEventType};
 use uuid::Uuid;
 use vauban_web::AppState;
 use vauban_web::models::api_key::ApiKeyScope;
@@ -34,6 +34,7 @@ use crate::web::mcp_drift_iam_e2e_test::{
     DriftFixture, drift_through, lines_of, member_of, seed_rule,
 };
 use crate::web::mcp_gaps_e2e_test::MockProxy;
+use crate::web::mcp_handler_paths_e2e_test::access_losing;
 use crate::web::mcp_rule_audit_e2e_test::{api_delete, post, rules_of};
 use crate::web::mcp_rule_prune_e2e_test::{Fixture, catalogue, fixture, mcp_asset, pg, rule};
 
@@ -570,5 +571,261 @@ async fn attack_a_half_made_join_leaves_no_visit_under_the_old_rules() {
     said.retain(|d| d["applied"] == false);
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(said[0]["asset"], ids[1]);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the account a drift deleted was made by an administrator, so it
+/// has no directory name. The person signs in with their directory password:
+/// the account does not come back.
+#[tokio::test]
+#[serial]
+async fn attack_a_directory_login_does_not_recreate_a_local_account_a_drift_deleted() {
+    let app = TestApp::spawn_ldap_aggregation().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "soft_delete_user").await;
+    let name = fx.subject.user.username.clone();
+    set_stub_search(StubSearchMode::Complete, Vec::new());
+    let (_, done) = drift_through(&app.app_state, &mut conn, &fx, json!({}), None).await;
+    done.unwrap();
+    for spelling in [name.clone(), name.to_uppercase()] {
+        assert!(!login(app, &app.app_state, &spelling).await, "{spelling}");
+    }
+    let again: Option<i32> = users::table
+        .filter(users::username.eq(&name))
+        .select(users::id)
+        .first(&mut conn)
+        .await
+        .optional()
+        .unwrap();
+    assert_eq!(again, None);
+    // Another name the directory accepts is another person.
+    assert!(login(app, &app.app_state, &unique_name("dh_other")).await);
+    reset_stub_search();
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the browser leaves while the directory's groups are written. The
+/// group the directory took goes all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_login_left_midway_still_takes_the_group_away() {
+    let app = TestApp::spawn_ldap_aggregation().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    from_directory(&mut conn, &fx).await;
+    set_stub_search(StubSearchMode::Complete, Vec::new());
+    let mut hold = RowHold::lock_table(app, "user_groups").await;
+    tokio::select! {
+        _ = login(app, &app.app_state, &fx.subject.user.username) => panic!("answered too soon"),
+        () = hold.wait_for_waiter("SELECT") => {}
+    }
+    hold.commit().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while member_of(&mut conn, fx.subject.user.id, fx.ug_id).await {
+        assert!(std::time::Instant::now() < deadline, "still in the group");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    reset_stub_search();
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: as many directory logins as the pool has connections, and a slow
+/// vauban-access. A login holds none while its groups are written: the last
+/// one of the pool is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_directory_login_holds_no_connection_during_its_sync() {
+    let app = TestApp::spawn_ldap_aggregation().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    from_directory(&mut conn, &fx).await;
+    set_stub_search(StubSearchMode::Complete, Vec::new());
+    let mut state = app.app_state.clone();
+    state.config.database.max_connections = 4;
+    state.db_pool = vauban_web::db::create_pool(&state.config).await.unwrap();
+    let pool = state.db_pool.clone();
+    let mut held = Vec::new();
+    while held.len() + 1 < pool.status().max_size {
+        held.push(pool.get().await.unwrap());
+    }
+    let (asked, mut asking) = tokio::sync::mpsc::unbounded_channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    state.access_client = access_losing(
+        app,
+        move |r| {
+            if matches!(r, AccessRequest::RemoveGroupMember { .. }) {
+                asked.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10)).ok();
+            }
+            false
+        },
+        |_| false,
+    );
+    let wait_for_it = async {
+        let limit = std::time::Duration::from_secs(5);
+        let asked = tokio::time::timeout(limit, asking.recv()).await;
+        let last = tokio::time::timeout(std::time::Duration::from_secs(2), pool.get()).await;
+        drop(held);
+        go.send(()).unwrap();
+        asked.is_ok() && last.is_ok()
+    };
+    let (done, free) = tokio::join!(login(app, &state, &fx.subject.user.username), wait_for_it);
+    assert!(free, "the login keeps the last connection");
+    assert!(done);
+    assert!(!member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+    reset_stub_search();
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: one group vauban-access refuses to give, or to take away, keeps
+/// neither the others nor the visits they carried.
+#[tokio::test]
+#[serial]
+async fn attack_a_group_that_fails_spares_none_of_the_others() {
+    let app = TestApp::spawn_ldap_aggregation().await;
+    let mut conn = app.get_conn().await;
+    for purge in [false, true] {
+        let fx = seed_rule(&mut conn, app, "suspend_group").await;
+        from_directory(&mut conn, &fx).await;
+        let id = fx.subject.user.id;
+        let (_, visit) =
+            create_test_session_with_uuid(&mut conn, id, fx.asset_id, "mcp", "active").await;
+        // A group that cannot be left, listed before or after the other.
+        let mut stuck = Vec::new();
+        for _ in 0..2 {
+            let group =
+                crate::fixtures::create_test_vauban_group(&mut conn, &unique_name("dh_stuck"))
+                    .await;
+            add_user_to_vauban_group(&mut conn, id, &group).await;
+            stuck.push(
+                vauban_groups::table
+                    .filter(vauban_groups::uuid.eq(group))
+                    .select((vauban_groups::id, vauban_groups::name))
+                    .first::<(i32, String)>(&mut conn)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let wanted =
+            crate::fixtures::create_test_vauban_group(&mut conn, &unique_name("dh_wanted")).await;
+        let wanted: String = vauban_groups::table
+            .filter(vauban_groups::uuid.eq(wanted))
+            .select(vauban_groups::name)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        let ids: Vec<i32> = stuck.iter().map(|(id, _)| *id).collect();
+        let mut state = app.app_state.clone();
+        let log = fake_audit(&mut state, true);
+        state.access_client = access_losing(
+            app,
+            |_| false,
+            move |r| match r {
+                AccessRequest::AddGroupMember { .. } => true,
+                AccessRequest::RemoveGroupMember { group_id, .. } => ids.contains(group_id),
+                _ => false,
+            },
+        );
+        let line = if purge {
+            let runtime = state.ldap_mapping.as_ref().unwrap();
+            runtime.reset_counters();
+            for _ in 1..runtime.fail_closed_threshold {
+                runtime.record_incomplete();
+            }
+            set_stub_search(StubSearchMode::IncompleteNotFound, Vec::new());
+            AuditEventType::LdapAggregationPurgedFailsafe
+        } else {
+            set_stub_search(
+                StubSearchMode::Complete,
+                vec![test_aggregation_group_key(&wanted)],
+            );
+            AuditEventType::LdapAggregationReplaced
+        };
+        assert!(login(app, &state, &fx.subject.user.username).await);
+        assert!(!member_of(&mut conn, id, fx.ug_id).await, "purge: {purge}");
+        for (group, _) in &stuck {
+            assert!(member_of(&mut conn, id, *group).await);
+        }
+        let status: String = proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(visit))
+            .select(proxy_sessions::status)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(status, "terminated", "purge: {purge}");
+        // The line says what was done, not what was asked.
+        let said = lines_of(&log, line).pop().unwrap();
+        assert_eq!(said["added"], json!([]), "{said}");
+        let removed = said["removed"].as_array().unwrap();
+        assert_eq!(removed.len(), 1, "{said}");
+        assert!(stuck.iter().all(|(_, name)| removed[0] != name.as_str()));
+        app.app_state
+            .ldap_mapping
+            .as_ref()
+            .unwrap()
+            .reset_counters();
+    }
+    reset_stub_search();
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A drift removes the group and the answer is lost: the log does not deny
+/// it, and the directory does not give the group back. When the row cannot
+/// be read either, the line says so and the group is held all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_drift_removal_whose_answer_is_lost_is_not_denied() {
+    let app = TestApp::spawn_ldap_aggregation().await;
+    let mut conn = app.get_conn().await;
+    for readable in [true, false] {
+        let fx = seed_rule(&mut conn, app, "suspend_group").await;
+        from_directory(&mut conn, &fx).await;
+        let (id, name) = (fx.subject.user.id, fx.subject.user.username.clone());
+        let mut state = app.app_state.clone();
+        let log = fake_audit(&mut state, true);
+        let leaves = |r: &AccessRequest| matches!(r, AccessRequest::RemoveGroupMember { .. });
+        state.access_client = if readable {
+            access_losing(app, leaves, |_| false)
+        } else {
+            access_losing(app, |_| false, leaves)
+        };
+        let removed = async || {
+            while lines_of(&log, AuditEventType::GroupMemberRemoved).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            if !readable {
+                // Between the announcement and the last try.
+                let mut hold = RowHold::lock_table(app, "user_groups").await;
+                hold.cancel_waiter("SELECT EXISTS").await;
+                hold.commit().await;
+            }
+        };
+        let ((visit, done), ()) = tokio::join!(
+            drift_through(&state, &mut conn, &fx, json!({}), None),
+            removed()
+        );
+        done.unwrap();
+        assert_eq!(member_of(&mut conn, id, fx.ug_id).await, !readable);
+        let said = lines_of(&log, AuditEventType::GroupMemberRemoved);
+        if readable {
+            assert_eq!(said.len(), 1, "{said:?}");
+        } else {
+            assert_eq!(said.len(), 2, "{said:?}");
+            assert_eq!(said[1]["applied"], serde_json::Value::Null);
+            assert_eq!(said[1]["reason"], "outcome_unknown");
+        }
+        let kept: serde_json::Value = proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(visit))
+            .select(proxy_sessions::metadata)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(kept["mandate_drift_groups"], json!([fx.ug_id]));
+        if readable {
+            assert!(login(app, &app.app_state, &name).await);
+            assert!(!member_of(&mut conn, id, fx.ug_id).await);
+        }
+    }
+    reset_stub_search();
     test_db::cleanup(&mut conn).await;
 }

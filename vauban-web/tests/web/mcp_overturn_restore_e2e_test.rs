@@ -957,3 +957,71 @@ async fn attack_a_group_restore_the_audit_refuses_is_not_given_back() {
     assert!(applied.is_none());
     test_db::cleanup(&mut conn).await;
 }
+
+/// vauban-access gives the group back and its answer is lost: the log and
+/// the page do not deny it. When the membership cannot be read either, the
+/// line says that nobody knows, and the page asks to look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn an_overturn_whose_answer_is_lost_says_what_was_done() {
+    use crate::web::mcp_handler_paths_e2e_test::access_losing;
+    use shared::messages::AccessRequest;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for readable in [true, false] {
+        let author = create_admin_user(&mut conn, &app.auth_service, &unique_name("ovl_a")).await;
+        let (c, subject) =
+            crate::web::mcp_contestation_claims_e2e_test::contested(app, &mut conn, author.user.id)
+                .await;
+        let group =
+            crate::fixtures::create_test_vauban_group(&mut conn, &unique_name("ovl-g")).await;
+        let group_id: i32 = vauban_groups::table
+            .filter(vauban_groups::uuid.eq(group))
+            .select(vauban_groups::id)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(c.session_uuid)))
+            .set((
+                proxy_sessions::decision_source_group_id.eq(Some(group_id)),
+                proxy_sessions::decision_source_group_ids.eq(Some(serde_json::json!([group_id]))),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let reviewer = create_admin_user(&mut conn, &app.auth_service, &unique_name("ovl_r")).await;
+        let mut state = app.app_state.clone();
+        let audit = crate::common::fake_audit(&mut state, true);
+        let joins = |r: &AccessRequest| matches!(r, AccessRequest::AddGroupMember { .. });
+        state.access_client = access_losing(app, joins, |_| false);
+        let decide = svc::overturn_contestation(&state, c.uuid, reviewer.user.id, "justified");
+        let outcome = if readable {
+            decide.await.unwrap()
+        } else {
+            let mut lock = crate::common::RowHold::lock_table(app, "user_groups").await;
+            let (outcome, ()) = tokio::join!(decide, async {
+                lock.cancel_waiter("INSERT INTO \"user_groups\"").await;
+                lock.cancel_waiter("SELECT EXISTS").await;
+                lock.commit().await;
+            });
+            outcome.unwrap()
+        };
+        assert_eq!(member_of(app, subject, group_id).await, readable);
+        assert_eq!(outcome.restored.len(), usize::from(readable));
+        assert_eq!(outcome.not_restored.len(), usize::from(!readable));
+        assert_eq!(outcome.row.restore_applied_at.is_some(), readable);
+        let said: Vec<serde_json::Value> = audit
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| *t == AuditEventType::GroupMemberAdded)
+            .map(|(_, d)| serde_json::from_str(d).unwrap())
+            .collect();
+        assert_eq!(said.len(), if readable { 1 } else { 2 }, "{said:?}");
+        if !readable {
+            assert_eq!(said[1]["action"], "contestation_restore_unknown");
+            assert_eq!(said[1]["applied"], serde_json::Value::Null);
+        }
+    }
+    test_db::cleanup(&mut conn).await;
+}

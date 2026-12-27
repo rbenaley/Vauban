@@ -539,14 +539,15 @@ pub async fn insert_opening_visit(
 }
 
 /// Drop the row of a visit that never opened ([`open_on_proxy`] does it). A row something ended
-/// meanwhile stays: it says who cut the visit, and why.
-pub async fn forget_failed_open(state: &AppState, session_uuid: Uuid) {
+/// meanwhile stays: it says who cut the visit, and why. `false`: the
+/// database refused, and the row is still there.
+pub async fn forget_failed_open(state: &AppState, session_uuid: Uuid) -> bool {
     use crate::schema::proxy_sessions;
     let mut conn = match state.db_pool.get().await {
         Ok(conn) => conn,
         Err(e) => {
             tracing::error!(session_id = %session_uuid, error = %e, "row of a failed MCP open not removed");
-            return;
+            return false;
         }
     };
     let deleted = diesel::delete(
@@ -556,9 +557,43 @@ pub async fn forget_failed_open(state: &AppState, session_uuid: Uuid) {
     )
     .execute(&mut conn)
     .await;
-    if let Err(e) = deleted {
+    if let Err(e) = &deleted {
         tracing::error!(session_id = %session_uuid, error = %e, "row of a failed MCP open not removed");
     }
+    deleted.is_ok()
+}
+
+/// Answer to a client that asks for a visit after one Vauban cut.
+pub const PREVIOUS_VISIT_CUT: &str =
+    "Vauban ended the previous visit before its time: start the client again to open another one";
+
+/// Why a visit ends without anything decided against its user: its time was
+/// over, or its own client ended it.
+const ENDED_IN_TIME: [&str; 3] = [
+    "expired",
+    "session_expired",
+    super::access_decision::REASON_OWNER_ENDED,
+];
+
+/// Whether `visit`, of this user, was ended by anything but its time or its
+/// own user. A visit that is not theirs, or that is no more, was not.
+pub async fn was_cut(
+    conn: &mut diesel_async::AsyncPgConnection,
+    user_id: i32,
+    visit: Uuid,
+) -> diesel::QueryResult<bool> {
+    use crate::schema::proxy_sessions;
+    let row: Option<(String, Option<String>)> = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(visit))
+        .filter(proxy_sessions::user_id.eq(user_id))
+        .filter(proxy_sessions::session_type.eq("mcp"))
+        .select((proxy_sessions::status, proxy_sessions::termination_reason))
+        .first(conn)
+        .await
+        .optional()?;
+    Ok(row.is_some_and(|(status, reason)| {
+        status != "active" && !reason.is_some_and(|r| ENDED_IN_TIME.contains(&r.as_str()))
+    }))
 }
 
 /// Answer to a caller whose visit was ended while it was opening.
@@ -721,15 +756,20 @@ pub async fn open_on_proxy(
             ),
         )
         .await;
-        opening.answered();
         // The proxy holds the visit, or may still open it: the visit is
         // ended for this reason, its row and its recording stay.
         let (reason, error) = match answer {
-            Ok(Ok(Some(opened))) => return Ok(opened),
+            Ok(Ok(Some(opened))) => {
+                opening.answered();
+                return Ok(opened);
+            }
             // The proxy holds no visit: the row goes, unless something
-            // ended it.
+            // ended it. When the caller leaves first, or the database
+            // refuses, `opening` ends the row.
             Ok(Err(e)) => {
-                forget_failed_open(state, session_uuid).await;
+                if forget_failed_open(state, session_uuid).await {
+                    opening.answered();
+                }
                 return Err(e);
             }
             Ok(Ok(None)) => (
@@ -744,6 +784,7 @@ pub async fn open_on_proxy(
                 },
             ),
         };
+        opening.answered();
         let state = state.clone();
         let end = tokio::spawn(async move { end_unopened(&state, session_uuid, reason).await });
         // Seen ended by whoever reads the answer, unless the database is
@@ -1172,7 +1213,7 @@ mod tests {
         // No link to the proxy, and an open the proxy does not hold.
         assert_eq!(
             shared
-                .matches("forget_failed_open(state, session_uuid).await;")
+                .matches("forget_failed_open(state, session_uuid).await")
                 .count(),
             2
         );

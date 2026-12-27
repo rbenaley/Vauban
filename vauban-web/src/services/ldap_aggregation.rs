@@ -361,14 +361,9 @@ async fn apply_incomplete(
             let current = state.access_client.list_user_groups(user.id).await?;
             let current_pairs: Vec<(i32, String)> =
                 current.iter().map(|g| (g.id, g.name.clone())).collect();
-            let delta =
+            let mut delta =
                 build_aggregation_delta(&BTreeSet::new(), &[], &current_pairs, Some(new_streak));
-            for group in &current {
-                state
-                    .access_client
-                    .remove_group_member(group.id, user.id)
-                    .await?;
-            }
+            let failed = take_away(state, user, &current_pairs, &mut delta).await;
             if !current.is_empty() {
                 crate::services::mcp_recheck::recheck_mcp_visits(state).await;
             }
@@ -380,9 +375,30 @@ async fn apply_incomplete(
                     &delta.payload,
                 );
             }
-            Ok(())
+            failed.map_or(Ok(()), Err)
         }
     }
+}
+
+/// Take the user out of `groups`, each whatever became of the others: one
+/// that fails spares no other. The first error, and `removed` says only what
+/// was done.
+async fn take_away(
+    state: &AppState,
+    user: &User,
+    groups: &[(i32, String)],
+    delta: &mut AggregationDelta,
+) -> Option<AppError> {
+    let mut failed = None;
+    for (id, name) in groups {
+        let removed = state.access_client.remove_group_member(*id, user.id).await;
+        if let Err(e) = removed {
+            tracing::error!(username = %user.username, group = %name, error = %e, "directory group not taken away");
+            delta.payload.removed.retain(|n| n != name);
+            failed.get_or_insert(e);
+        }
+    }
+    failed
 }
 
 /// Add the user to a group the directory names. One an MCP rule names gives
@@ -435,24 +451,28 @@ async fn replace_set(
     let mut delta = build_aggregation_delta(&applied, &catalogue_pairs, &current_pairs, None);
     withhold(&mut delta, &taken, &catalogue_pairs);
 
-    let mut changed = false;
+    // What the directory took goes first, and no error spares what follows.
+    let gone: Vec<(i32, String)> = current_pairs
+        .into_iter()
+        .filter(|(id, _)| !delta.desired_ids.contains(id))
+        .collect();
+    let mut failed = take_away(state, user, &gone, &mut delta).await;
+    let mut changed = !gone.is_empty();
     let new: Vec<&VaubanGroupInfo> = catalogue
         .iter()
         .filter(|g| delta.desired_ids.contains(&g.id) && !delta.current_ids.contains(&g.id))
         .collect();
     for group in new {
-        if join(state, user, group).await? {
-            changed = true;
-        } else {
+        let joined = join(state, user, group).await;
+        // An error may be a lost answer: the visits are looked at all the same.
+        changed |= !matches!(joined, Ok(false));
+        if !matches!(joined, Ok(true)) {
             delta.payload.added.retain(|name| *name != group.name);
         }
-    }
-    for id in delta.current_ids.difference(&delta.desired_ids) {
-        state
-            .access_client
-            .remove_group_member(*id, user.id)
-            .await?;
-        changed = true;
+        if let Err(e) = joined {
+            tracing::error!(username = %user.username, group = %group.name, error = %e, "directory group not given");
+            failed.get_or_insert(e);
+        }
     }
     if changed {
         // MCP visits this change takes a right from end now.
@@ -480,7 +500,7 @@ async fn replace_set(
         AuditEventType::LdapAggregationReplaced,
         &delta.payload,
     );
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

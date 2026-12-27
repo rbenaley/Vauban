@@ -217,32 +217,34 @@ pub async fn connect_mcp(
         return fail_connect(is_htmx, flash, "Account deactivated");
     }
 
-    let access_result = match crate::services::access::can_access_asset(
-        &state.access_client,
-        &mut conn,
-        user_id,
-        asset.id,
-        "mcp",
-    )
-    .await
-    {
-        Ok(r) if r.allowed => r,
-        Ok(_) => {
-            return fail_connect(
-                is_htmx,
-                flash,
-                "No access rule grants you MCP access to this asset",
-            );
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "access check failed for MCP");
-            return fail_connect(is_htmx, flash, "Access check failed");
-        }
-    };
+    let access_result =
+        match crate::services::access::can_open_mcp(&state.access_client, conn, user_id, asset.id)
+            .await
+        {
+            Ok(r) if r.allowed => r,
+            Ok(_) => {
+                return fail_connect(
+                    is_htmx,
+                    flash,
+                    "No access rule grants you MCP access to this asset",
+                );
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "access check failed for MCP");
+                return fail_connect(is_htmx, flash, "Access check failed");
+            }
+        };
     if access_result.require_mfa && !auth_user.mfa_verified {
         return fail_connect(is_htmx, flash, "MFA verification required for this asset");
     }
 
+    let mut conn = match state.db_pool.get().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "DB pool for the approval of connect_mcp");
+            return fail_connect(is_htmx, flash, "Database unavailable");
+        }
+    };
     // "Require approval" on the rule: read before any row or token.
     let gate = approval(&mut conn, user_id, asset.id, access_result.require_approval).await;
     if gate == ApprovalGate::RequestNeeded {
@@ -534,7 +536,7 @@ mod tests {
         let rest = &src[start..];
         let end = rest.find("\n#[cfg(test)]").unwrap_or(rest.len());
         let body = &rest[..end];
-        assert!(body.contains("can_access_asset"));
+        assert!(body.contains("can_open_mcp("));
         assert!(body.contains("assets_connect_mcp"));
         assert!(
             body.contains("require_mfa") && body.contains("mfa_verified"),

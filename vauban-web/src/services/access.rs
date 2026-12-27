@@ -201,8 +201,29 @@ pub async fn can_access_asset(
     asset_id: i32,
     protocol: &str,
 ) -> Result<AccessCheckResult, AppError> {
+    let groups = groups_to_check(conn, asset_id).await?;
+    check_groups(access_client, user_id, &groups, protocol).await
+}
+
+/// [`can_access_asset`] for an MCP visit about to open. It takes the
+/// connection to give it back: none is held while vauban-access answers.
+pub async fn can_open_mcp(
+    access_client: &Arc<AccessIpcClient>,
+    mut conn: crate::db::DbConnection,
+    user_id: i32,
+    asset_id: i32,
+) -> Result<AccessCheckResult, AppError> {
+    let groups = groups_to_check(&mut conn, asset_id).await?;
+    drop(conn);
+    check_groups(access_client, user_id, &groups, "mcp").await
+}
+
+/// The groups of a live asset, with the virtual one.
+async fn groups_to_check(
+    conn: &mut AsyncPgConnection,
+    asset_id: i32,
+) -> Result<Vec<i32>, AppError> {
     use crate::schema::{asset_asset_groups, assets};
-    let client = access_client.as_ref();
 
     let _: i32 = assets::table
         .filter(assets::id.eq(asset_id))
@@ -231,13 +252,21 @@ pub async fn can_access_asset(
     if !asset_group_ids.contains(&virtual_id) {
         asset_group_ids.push(virtual_id);
     }
+    Ok(asset_group_ids)
+}
 
+async fn check_groups(
+    access_client: &Arc<AccessIpcClient>,
+    user_id: i32,
+    asset_group_ids: &[i32],
+    protocol: &str,
+) -> Result<AccessCheckResult, AppError> {
     if asset_group_ids.is_empty() {
         return Ok(AccessCheckResult::denied());
     }
 
-    let entries = client
-        .check_access_multi(user_id, &asset_group_ids, protocol)
+    let entries = access_client
+        .check_access_multi(user_id, asset_group_ids, protocol)
         .await?;
 
     let mut allowed = false;

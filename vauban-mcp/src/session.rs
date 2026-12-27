@@ -301,13 +301,14 @@ pub struct Bastion {
 }
 
 impl crate::visit::Door for Bastion {
-    async fn open(&self) -> Result<Hop1, OpenRefused> {
+    async fn open(&self, replaces: Option<uuid::Uuid>) -> Result<Hop1, OpenRefused> {
         let hop = hop::open_session(
             &self.http,
             &self.url,
             &self.key,
             &self.asset,
             &self.justification,
+            replaces,
         )
         .await?;
         // A visit no request can use is ended here, and its refusal told.

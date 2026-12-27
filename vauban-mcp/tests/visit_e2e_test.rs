@@ -89,9 +89,19 @@ async fn answer(
         std::future::pending::<()>().await;
     }
     let mut log = log.lock().unwrap();
-    let opens = log.iter().filter(|s| s.0 == "open").count();
+    let opens = log
+        .iter()
+        .filter(|s| s.0 == "open" || s.0 == "follow")
+        .count();
     let (status, out) = if hop1 {
-        log.push(("open".into(), ticket));
+        // Only a visit that follows another names it.
+        let said = if body["replaces"] == VISIT {
+            "follow"
+        } else {
+            assert_eq!(body["replaces"], Value::Null);
+            "open"
+        };
+        log.push((said.into(), ticket));
         match opens {
             _ if body["asset_id"] == ELSEWHERE => (
                 200,
@@ -318,8 +328,11 @@ async fn attack_an_answer_that_never_comes_is_given_up() {
         hosts: "/nonexistent".into(),
         answer_within: std::time::Duration::from_millis(300),
     };
-    assert!(door.open().await.is_err(), "the first opening is refused");
-    let hop = door.open().await.unwrap_or_else(|_| panic!("open"));
+    assert!(
+        door.open(None).await.is_err(),
+        "the first opening is refused"
+    );
+    let hop = door.open(None).await.unwrap_or_else(|_| panic!("open"));
     // The fake is silent on this method, whatever the message says it is.
     let ask = json!({"jsonrpc": "2.0", "id": 4, "method": "test/silence"});
     let out = door.post(&hop, &ask).await;
@@ -359,7 +372,7 @@ async fn attack_a_visit_the_client_refuses_is_ended() {
             hosts: hosts.clone(),
             answer_within: std::time::Duration::from_secs(5),
         };
-        let refused = door.open().await.expect_err("refused");
+        let refused = door.open(None).await.expect_err("refused");
         assert!(refused.reason.contains(why), "{refused}");
         assert_eq!(closes(&seen), ended);
     }
@@ -450,7 +463,7 @@ async fn e2e_the_client_reads_the_refusal_and_never_sees_an_expiry() {
             ("initialize", "vbw_1"),
             ("notifications/initialized", "vbw_1"),
             ("close", "vbn_test"),
-            ("open", "vbn_test"),
+            ("follow", "vbn_test"),
             ("initialize", "vbw_2"),
             ("notifications/initialized", "vbw_2"),
             ("tools/call", "vbw_2"),

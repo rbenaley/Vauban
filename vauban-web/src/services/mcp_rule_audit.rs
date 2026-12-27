@@ -275,6 +275,24 @@ fn is_not_found(e: &AppError) -> bool {
     matches!(e, AppError::Ipc(said) if said.to_lowercase().contains("not found"))
 }
 
+/// Whether the user is in the group, by its row: for a change of member
+/// whose answer from vauban-access was lost. `None`: it cannot be read.
+pub async fn is_member(state: &AppState, group: i32, user: i32) -> Option<bool> {
+    use crate::schema::user_groups;
+    use diesel::dsl::{exists, select};
+    use diesel::{ExpressionMethods, QueryDsl};
+    use diesel_async::RunQueryDsl;
+    let mut conn = state.db_pool.get().await.ok()?;
+    select(exists(
+        user_groups::table
+            .filter(user_groups::group_id.eq(group))
+            .filter(user_groups::user_id.eq(user)),
+    ))
+    .get_result(&mut conn)
+    .await
+    .ok()
+}
+
 /// A user about to join a user group.
 pub struct GroupJoin<'a> {
     pub group_uuid: &'a str,

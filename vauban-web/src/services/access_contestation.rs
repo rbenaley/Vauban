@@ -27,6 +27,7 @@ use crate::models::access_contestation::{
 use crate::models::session::ProxySession;
 use crate::schema::{access_contestations, proxy_sessions, users, vauban_groups};
 use crate::services::audit::{announce, correct};
+use crate::services::mcp_rule_audit::is_member;
 use chrono::Utc;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -345,7 +346,9 @@ pub async fn overturn_contestation(
 /// audited before it is written (`GroupMemberAdded`, like a membership
 /// change on the groups page); a group the audit refuses is not given
 /// back, and one whose write fails gets a correcting line
-/// (`contestation_restore_not_applied`); both are named on the page.
+/// (`contestation_restore_not_applied`); both are named on the page. A lost
+/// answer is not a failure: the membership is read again, and one that
+/// cannot be read is said so (`contestation_restore_unknown`).
 /// Re-eligibility only: the old session ticket is never resurrected.
 async fn restore_groups(
     state: &AppState,
@@ -364,8 +367,10 @@ async fn restore_groups(
         .unwrap_or_default();
     let mut restored = Vec::new();
     let mut not_restored = Vec::new();
+    // A right was given back, or may have been.
+    let mut changed = false;
     for group in groups {
-        let event = |applied: bool| {
+        let event = |applied: Option<bool>| {
             AuditEvent::new(
                 AuditEventType::GroupMemberAdded,
                 restore_audit_details(&updated, group, &subject_uuid, applied).to_string(),
@@ -373,25 +378,30 @@ async fn restore_groups(
             .user(actor_uuid.clone())
             .session(updated.session_uuid.to_string())
         };
-        if let Err(e) = announce(state, event(true), || event(false)).await {
+        if let Err(e) = announce(state, event(Some(true)), || event(Some(false))).await {
             tracing::error!(contestation = %updated.uuid, group_id = group.id, error = %e, "overturn: group not restored, the audit refused it");
             not_restored.push(group.name.clone());
             continue;
         }
-        match state
-            .access_client
-            .add_group_member(group.id, updated.subject_user_id)
-            .await
-        {
-            Ok(_) => restored.push(group.name.clone()),
+        let subject = updated.subject_user_id;
+        let added = state.access_client.add_group_member(group.id, subject);
+        let made = match added.await {
+            Ok(()) => Some(true),
             Err(e) => {
-                tracing::error!(contestation = %updated.uuid, group_id = group.id, error = %e, "overturn: group restore failed after its audit");
-                correct(state, event(false)).await;
-                not_restored.push(group.name.clone());
+                let made = is_member(state, group.id, subject).await;
+                tracing::error!(contestation = %updated.uuid, group_id = group.id, error = %e, ?made, "overturn: group restore failed after its audit");
+                made
             }
+        };
+        changed |= made != Some(false);
+        if made == Some(true) {
+            restored.push(group.name.clone());
+        } else {
+            correct(state, event(made)).await;
+            not_restored.push(group.name.clone());
         }
     }
-    if !restored.is_empty() {
+    if changed {
         crate::services::mcp_recheck::notify_policy_changed(state, Some(actor_user_id)).await;
     }
     if !not_restored.is_empty() {
@@ -429,12 +439,12 @@ pub fn restore_audit_details(
     row: &AccessContestation,
     group: &RestoreGroup,
     subject_uuid: &str,
-    applied: bool,
+    applied: Option<bool>,
 ) -> serde_json::Value {
-    let action = if applied {
-        RESTORE_ACTION.to_string()
-    } else {
-        format!("{RESTORE_ACTION}_not_applied")
+    let action = match applied {
+        Some(true) => RESTORE_ACTION.to_string(),
+        Some(false) => format!("{RESTORE_ACTION}_not_applied"),
+        None => format!("{RESTORE_ACTION}_unknown"),
     };
     serde_json::json!({
         "action": action,
@@ -1118,15 +1128,18 @@ mod tests {
             name: "g".into(),
         };
         assert_eq!(
-            restore_audit_details(&r, &group, "m", false),
+            restore_audit_details(&r, &group, "m", Some(false)),
             serde_json::json!({"action": "contestation_restore_not_applied",
                 "group": nil, "group_id": 7, "member": "m",
                 "contestation_id": nil, "decision_id": "D-x", "applied": false})
         );
         assert_eq!(
-            restore_audit_details(&r, &group, "m", true)["action"],
+            restore_audit_details(&r, &group, "m", Some(true))["action"],
             "contestation_restore"
         );
+        let unknown = restore_audit_details(&r, &group, "m", None);
+        assert_eq!(unknown["action"], "contestation_restore_unknown");
+        assert_eq!(unknown["applied"], serde_json::Value::Null);
         assert_eq!(
             CONTESTATION_AUDIT_REFUSED,
             "Nothing was changed: the audit log did not confirm this action. Try again."
