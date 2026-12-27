@@ -757,12 +757,14 @@ async fn attack_an_action_the_database_leaves_midway_does_nothing_more() {
 }
 
 /// An MCP asset is deleted and the database then refuses to close what
-/// waits on it: the asset stays deleted, its visit ended.
+/// waits on it: the asset stays deleted, its visits ended. The visits end
+/// in no given order: those left when the database was lost are ended by
+/// the next check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn e2e_an_asset_deleted_during_an_outage_stays_deleted() {
     let app = TestApp::spawn().await;
-    for lost in [false, true] {
+    for lost in [None, Some(0), Some(1), Some(2)] {
         let t = three_visits(app, "rs_del").await;
         let mut conn = app.get_conn().await;
         let (asked, waiting) = create_test_session_with_uuid(
@@ -777,8 +779,8 @@ async fn e2e_an_asset_deleted_during_an_outage_stays_deleted() {
         let server = TestServer::new(build_test_router(state.clone())).unwrap();
         let path = format!("/assets/manage/{}/delete", t.asset.uuid);
         let send = post(app, &server, &t.admin, &path, &[]);
-        let status = if lost {
-            let mut hold = RowHold::take(app, "proxy_sessions", t.visits[2].0).await;
+        let status = if let Some(held) = lost {
+            let mut hold = RowHold::take(app, "proxy_sessions", t.visits[held].0).await;
             let pool = state.db_pool.clone();
             let lose = async {
                 hold.wait_for_waiter(END).await;
@@ -796,9 +798,17 @@ async fn e2e_an_asset_deleted_during_an_outage_stays_deleted() {
             .first(&mut conn)
             .await
             .unwrap();
-        assert!(gone, "lost: {lost}");
-        all_end(app, &t.visits).await;
+        assert!(gone, "lost: {lost:?}");
         assert_eq!(row(app, waiting).await.status, "pending");
+        if let Some(held) = lost {
+            let under_way = row(app, t.visits[held].1).await;
+            assert_eq!(under_way.status, "terminated");
+            let proxy = MockProxy::spawn(None, None);
+            run_once(&proxy.state(app)).await;
+        }
+        for (_, visit) in &t.visits {
+            assert_eq!(row(app, *visit).await.status, "terminated", "{lost:?}");
+        }
         test_db::cleanup(&mut conn).await;
     }
 }
