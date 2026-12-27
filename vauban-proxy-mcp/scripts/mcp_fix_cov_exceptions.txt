@@ -227,8 +227,14 @@ vauban-proxy-mcp/src/fd_passing.rs:~Err(e) => warn!(attempt, error = %e, "mcp_pr
 # (the binary, profiled). Its dev HTTP-only mode (no supervisor, web or data
 # pipe) has no listener and never exits by itself; a killed process writes
 # no coverage profile, so the lines only that mode reaches stay unmeasured.
+vauban-proxy-mcp/src/main.rs:6097  # `}`: vault IPC absent and not supervised
 vauban-proxy-mcp/src/main.rs:6121  # `warn!(`: token key missing, not supervised
+vauban-proxy-mcp/src/main.rs:6122  # its field and its sentence
+vauban-proxy-mcp/src/main.rs:6123
 vauban-proxy-mcp/src/main.rs:6147  # `warn!(`: AccessGuard not wired, not supervised
+vauban-proxy-mcp/src/main.rs:6148  # its field and its sentence
+vauban-proxy-mcp/src/main.rs:6149
+vauban-proxy-mcp/src/main.rs:6150
 vauban-proxy-mcp/src/main.rs:6152  # its `None`
 vauban-proxy-mcp/src/main.rs:~drop(tcp_tx);  # no FD passing socket: dev mode only
 vauban-proxy-mcp/src/main.rs:~drop(lease_rx);  # same branch
