@@ -1474,13 +1474,28 @@ fn value_len(rest: &str) -> usize {
     }
 }
 
+/// Bytes read of a cookie's name after one that no unquoted value holds.
+const MAX_ODD_NAME: usize = 64;
+
 /// Bytes of a cookie's name (`name`) or value at the start of `b`. Unlike
 /// [`ends_value`], a cookie holds `,`, `&` or `|`; never a blank, a quote or
 /// a command.
+///
+/// A name with no `=` after it is no cookie: the mask then ends at the first
+/// byte of [`ends_value`], and what follows is read again. So a name goes at
+/// most [`MAX_ODD_NAME`] past such a byte: without it, `cookie:<` repeated
+/// was read to its end from each of its repeats.
 fn cookie_run(b: &[u8], name: bool) -> usize {
+    let mut most = b.len();
     let len = (0..b.len())
         .find(|&k| {
             let t = &b[k..];
+            if name && most == b.len() && ends_value(t[0]) {
+                most = most.min(k + MAX_ODD_NAME);
+            }
+            if k >= most {
+                return true;
+            }
             t[0].is_ascii_whitespace()
                 || b"\"'`;".contains(&t[0])
                 || name && t[0] == b'='
@@ -3639,6 +3654,7 @@ mod tests {
         "password: $(",
         "Authorization: Token $(",
         "cookie:",
+        "cookie:<",
         "cookie::",
         "cookie: a=",
         "cookie: a=;",
@@ -3680,6 +3696,76 @@ mod tests {
         }
     }
 
+    /// Attack: a server answers `cookie:<` again and again. Each start was
+    /// read to the end of the text: 80 kB cost 400 MB of reads.
+    #[test]
+    fn attack_a_cookie_name_that_never_ends_is_not_read_again() {
+        for unit in ["cookie:<", "Set-Cookie:<a", "cookie:a<", "cookie:a,"] {
+            let text = unit.repeat(10_000);
+            let work = work_of(&text);
+            assert!(work <= 16 * text.len() as u64, "{unit:?}: {work}");
+        }
+        // The bound hides no less.
+        let long = "n".repeat(300);
+        for (text, want) in [
+            (
+                "Cookie: <sid=S1; b=S2".to_string(),
+                "Cookie: ***".to_string(),
+            ),
+            (
+                format!("Cookie: {long}=S1; {long}=S2"),
+                "Cookie: ***".into(),
+            ),
+        ] {
+            let out = redact_sensitive_json(&json!({ "note": text }));
+            assert_eq!(out["note"], want);
+        }
+    }
+
+    /// Pieces of text the rules look for, to build units nobody thought of.
+    const PIECES: [&str; 40] = [
+        "<",
+        ">",
+        ",",
+        ";",
+        "=",
+        ":",
+        "\"",
+        "'",
+        "`",
+        "{",
+        "}",
+        "[",
+        "(",
+        ")",
+        "\\",
+        "\\\"",
+        " ",
+        "\n",
+        "a",
+        "a=",
+        "$(",
+        "&&",
+        "|",
+        "--",
+        "/*",
+        "*/",
+        "//",
+        "cookie",
+        "password",
+        "token",
+        "authorization",
+        "Bearer ",
+        "Digest a=",
+        "eyJ",
+        ".",
+        "://",
+        "identified by ",
+        "name",
+        "-----BEGIN ",
+        "\u{e9}",
+    ];
+
     fn work_of(text: &str) -> u64 {
         WORK.with(|w| w.set(0));
         let _ = redact_sensitive_json(&json!({ "note": text }));
@@ -3690,6 +3776,24 @@ mod tests {
         #![proptest_config(proptest::prelude::ProptestConfig {
             cases: 64, failure_persistence: None, ..Default::default()
         })]
+
+        /// Any unit made of a few pieces, repeated, costs linear work.
+        #[test]
+        fn prop_any_repeated_unit_costs_linear_work(
+            units in proptest::collection::vec(
+                proptest::collection::vec(
+                    proptest::sample::select([&PIECES[..], &HOSTILE_UNITS[..]].concat()), 1..5),
+                32),
+        ) {
+            for unit in units {
+                let text = unit.concat().repeat(160);
+                let work = work_of(&text);
+                proptest::prop_assert!(
+                    work <= WORK_PER_BYTE * text.len() as u64 + 4096,
+                    "{unit:?}: {work} reads for {} bytes", text.len()
+                );
+            }
+        }
 
         /// Any mix of hostile units and noise costs linear work.
         #[test]

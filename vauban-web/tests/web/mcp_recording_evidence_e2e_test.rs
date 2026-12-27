@@ -454,6 +454,11 @@ async fn battle_no_reader_of_a_changed_recording_gets_it() {
     let answers = futures_util::future::join_all((0..16).map(|_| reader.journal())).await;
     assert!(answers.iter().all(|a| a.status_code() == 409));
     assert!(marked(app, &rig).await);
+    assert_eq!(alterations(&rig), 1, "one line, however many read it");
+    // A reader that looked before the mark comes last.
+    let audit = rig.state.audit_client.as_deref();
+    note_alteration(&rig.state.db_pool, audit, rig.uuid, "seal").await;
+    assert_eq!(alterations(&rig), 1);
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }

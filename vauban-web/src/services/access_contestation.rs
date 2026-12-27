@@ -27,6 +27,7 @@ use crate::models::access_contestation::{
 use crate::models::session::ProxySession;
 use crate::schema::{access_contestations, proxy_sessions, users, vauban_groups};
 use crate::services::audit::{announce, correct};
+use crate::services::list_filters::{PageWindow, paginate};
 use crate::services::mcp_rule_audit::is_member;
 use chrono::Utc;
 use diesel::prelude::*;
@@ -894,15 +895,38 @@ pub async fn get_by_uuid(
         })
 }
 
-/// Open + under_review first, then recent resolved (cap 100).
-pub async fn list_recent(state: &AppState) -> AppResult<Vec<AccessContestation>> {
+/// Contestations on one page of the reviewers' queue.
+pub const QUEUE_PER_PAGE: usize = 50;
+
+/// One page of the queue: those that wait for a decision first, the oldest
+/// first, so that newer ones never push one out of sight; then the decided
+/// ones, the latest first.
+pub async fn queue_page(
+    state: &AppState,
+    page: i32,
+) -> AppResult<(Vec<AccessContestation>, PageWindow)> {
+    use diesel::dsl::case_when;
+    let waits = || access_contestations::status.eq_any([STATUS_OPEN, STATUS_UNDER_REVIEW]);
     let mut conn = db(state).await?;
-    access_contestations::table
-        .order(access_contestations::opened_at.desc())
-        .limit(100)
+    let total: i64 = access_contestations::table
+        .count()
+        .get_result(&mut conn)
+        .await
+        .map_err(AppError::Database)?;
+    let window = paginate(usize::try_from(total).unwrap_or(0), page, QUEUE_PER_PAGE);
+    let rows = access_contestations::table
+        .order((
+            waits().desc(),
+            case_when(waits(), access_contestations::opened_at.nullable()).asc(),
+            access_contestations::opened_at.desc(),
+            access_contestations::id.desc(),
+        ))
+        .limit(window.limit_i64())
+        .offset(window.offset_i64())
         .load(&mut conn)
         .await
-        .map_err(AppError::Database)
+        .map_err(AppError::Database)?;
+    Ok((rows, window))
 }
 
 /// Count open-queue items not opened by `exclude_opener_id` (SoD-aware badge).

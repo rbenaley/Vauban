@@ -212,6 +212,28 @@ pub async fn read(conn: &mut AsyncPgConnection, session: Uuid) -> QueryResult<Op
         .optional()
 }
 
+/// Recordings being marked now: readers at the same time write one line.
+static MARKING: std::sync::Mutex<std::collections::BTreeSet<Uuid>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The right to mark one recording, given back when dropped.
+struct Marking(Uuid);
+
+impl Marking {
+    fn claim(session: Uuid) -> Option<Self> {
+        let mut marking = MARKING.lock().unwrap_or_else(|e| e.into_inner());
+        // Lazy: a `Self` built for nothing takes this lock again when dropped.
+        marking.insert(session).then(|| Self(session))
+    }
+}
+
+impl Drop for Marking {
+    fn drop(&mut self) {
+        let mut marking = MARKING.lock().unwrap_or_else(|e| e.into_inner());
+        marking.remove(&self.0);
+    }
+}
+
 /// Mark a recording as changed. The audit line comes first; when the audit
 /// log refuses it, nothing is marked and the next reading says it again.
 /// `audit` is absent in a test router only.
@@ -222,7 +244,19 @@ pub async fn note_alteration(
     part: &str,
 ) {
     tracing::error!(session_id = %session, part, "MCP recording differs from its seal");
+    let Some(_marking) = Marking::claim(session) else {
+        return;
+    };
     let noted = async {
+        // Another reader may have marked it since this one looked. A database
+        // that does not answer never silences the audit line.
+        let seal = match pool.get().await {
+            Ok(mut conn) => read(&mut conn, session).await.ok().flatten(),
+            Err(_) => None,
+        };
+        if seal.is_some_and(|seal| seal.altered_at.is_some()) {
+            return Ok(0);
+        }
         if let Some(audit) = audit {
             let details = json!({
                 "event": ALTERED_EVENT,
@@ -440,6 +474,23 @@ mod tests {
 
     fn hex(content: &[u8]) -> String {
         blake3::hash(content).to_hex().to_string()
+    }
+
+    #[test]
+    fn a_recording_is_marked_by_one_reader_at_a_time() {
+        let session = Uuid::new_v4();
+        // On its own thread: a claim that waits for itself fails the test.
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let first = Marking::claim(session);
+            let refused = Marking::claim(session).is_none() && Marking::claim(session).is_none();
+            let other = Marking::claim(Uuid::new_v4()).is_some();
+            let held = first.is_some();
+            drop(first);
+            let _ = done.send([held, refused, other, Marking::claim(session).is_some()]);
+        });
+        let got = answer.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(got, Ok([true; 4]));
     }
 
     /// What a client gets: the bytes, and whether the body ended well.

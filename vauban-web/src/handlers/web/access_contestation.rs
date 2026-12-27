@@ -36,6 +36,12 @@ pub struct ContestationOverturnForm {
     pub resolution_note: String,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ContestationListQuery {
+    /// Anything that is no page number is the first page.
+    pub page: Option<String>,
+}
+
 /// GET `/sessions/mcp/contestations`
 pub async fn contestation_list(
     State(state): State<AppState>,
@@ -43,6 +49,7 @@ pub async fn contestation_list(
     perms: crate::auth::PermissionContext,
     incoming_flash: IncomingFlash,
     browser_tz: BrowserTz,
+    axum::extract::Query(query): axum::extract::Query<ContestationListQuery>,
 ) -> Response {
     let flash = incoming_flash.flash();
     if !perms.sessions_supervise {
@@ -57,7 +64,8 @@ pub async fn contestation_list(
         );
     }
 
-    let rows = match contest_svc::list_recent(&state).await {
+    let page = query.page.and_then(|p| p.parse().ok()).unwrap_or(1);
+    let (rows, window) = match contest_svc::queue_page(&state, page).await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(error = %e, "contestation list failed");
@@ -109,6 +117,7 @@ pub async fn contestation_list(
         sidebar_content,
         header_user,
         items,
+        pagination: window.to_pagination(),
         mcp_nav: "contestations".into(),
         mcp_can_supervise: true,
     };

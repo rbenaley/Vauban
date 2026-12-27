@@ -802,7 +802,7 @@ fn mcp_actions_are_audited_before_they_are_written() {
             "restore",
             "\nasync fn restore_groups(",
             "\npub const RESTORE_ACTION",
-            "announce(state, event(true), || event(false))",
+            "announce(state, event(Some(true)), || event(Some(false)))",
             ".add_group_member(",
         ),
     ] {

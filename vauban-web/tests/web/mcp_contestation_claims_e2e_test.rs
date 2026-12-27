@@ -947,3 +947,97 @@ async fn battle_an_opening_overtaken_while_audited_is_corrected() {
     assert_eq!(rows[0].id, winner.id);
     test_db::cleanup(&mut conn).await;
 }
+
+/// Attack: a user opens more contestations than a page holds after someone
+/// else's. The older one still waits on the first page, and every other one
+/// is on a page the reviewer can reach; decided ones come last.
+#[tokio::test]
+#[serial]
+async fn attack_no_flood_of_contestations_hides_one_that_waits() {
+    use uuid::Uuid;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let author = create_admin_user(&mut conn, &app.auth_service, &unique_name("fl_author")).await;
+    let (victim, _) = contested(app, &mut conn, author.user.id).await;
+    let (model, flooder) = contested(app, &mut conn, author.user.id).await;
+    let (decided, _) = contested(app, &mut conn, author.user.id).await;
+    let now = chrono::Utc::now();
+    let set = |id: i64, at: chrono::DateTime<chrono::Utc>| {
+        diesel::update(access_contestations::table.filter(access_contestations::id.eq(id)))
+            .set(access_contestations::opened_at.eq(at))
+    };
+    let year = chrono::Duration::days(3_650);
+    set(victim.id, now - year).execute(&mut conn).await.unwrap();
+    diesel::update(access_contestations::table.filter(access_contestations::id.eq(decided.id)))
+        .set((
+            access_contestations::status.eq("upheld"),
+            access_contestations::resolved_by_id.eq(author.user.id),
+            access_contestations::resolved_at.eq(now),
+            access_contestations::resolution_note.eq("seen"),
+            access_contestations::opened_at.eq(now + year),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let flood: Vec<_> = (0..120)
+        .map(|_| {
+            (
+                access_contestations::uuid.eq(Uuid::new_v4()),
+                access_contestations::decision_id.eq(Uuid::new_v4().to_string()),
+                access_contestations::session_uuid.eq(model.session_uuid),
+                access_contestations::subject_user_id.eq(flooder),
+                access_contestations::status.eq(STATUS_OPEN),
+                access_contestations::opened_by_id.eq(flooder),
+                access_contestations::opened_at.eq(now),
+                access_contestations::open_reason.eq("again and again"),
+            )
+        })
+        .collect();
+    diesel::insert_into(access_contestations::table)
+        .values(flood)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let reviewer = create_admin_user(&mut conn, &app.auth_service, &unique_name("fl_rev")).await;
+    let page = async |query: &str| {
+        let answer = app
+            .server
+            .get(&format!("/sessions/mcp/contestations{query}"))
+            .add_header(
+                axum::http::header::COOKIE,
+                format!("access_token={}", reviewer.token),
+            )
+            .await;
+        assert_eq!(answer.status_code(), 200);
+        answer.text()
+    };
+    let link = |id: Uuid| format!("href=\"/sessions/mcp/contestations/{id}\"");
+    let first = page("").await;
+    assert!(first.contains(&link(victim.uuid)), "out of sight");
+    assert!(!first.contains(&link(decided.uuid)));
+    assert!(
+        page("?page=not-a-number")
+            .await
+            .contains(&link(victim.uuid))
+    );
+
+    let (_, window) = svc::queue_page(&app.app_state, 1).await.unwrap();
+    let mut seen = Vec::new();
+    for n in 1..=window.total_pages {
+        let (rows, _) = svc::queue_page(&app.app_state, n).await.unwrap();
+        seen.extend(rows.into_iter().map(|r| (r.id, r.status)));
+    }
+    let ids: std::collections::BTreeSet<i64> = seen.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        (ids.len(), seen.len()),
+        (window.total_items, window.total_items)
+    );
+    let waits = |s: &str| s == STATUS_OPEN || s == "under_review";
+    let first_decided = seen.iter().position(|(_, s)| !waits(s)).unwrap();
+    assert!(seen[first_decided..].iter().all(|(_, s)| !waits(s)));
+    assert_eq!(seen[first_decided].0, decided.id, "the latest decided");
+    let second = page("?page=2").await;
+    assert!(second.contains("?page=1") && second.contains("?page=3"));
+    test_db::cleanup(&mut conn).await;
+}
