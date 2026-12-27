@@ -8,7 +8,9 @@
 //!
 //! An action on anything else is not changed: it stops where it stopped
 //! before. When it may take away the right of an MCP visit (a user, a group,
-//! an API key), only the MCP visits are looked at again.
+//! an API key), only the MCP visits are looked at again. A group deleted with
+//! its MCP rules, or one an MCP server joins or leaves, is an action on MCP:
+//! it is in the audit log before it is made.
 //!
 //! Opening a visit is the exception: an open nobody waits for any more must
 //! end, not leave a visit behind, so the routes that open one are not here.
@@ -59,6 +61,8 @@ enum Target {
     Asset(Uuid),
     Session(Uuid),
     Rule(Uuid),
+    /// A group deleted, or whose assets change.
+    Group(Uuid),
     /// An asset or a rule to create: its body says of which kind.
     New,
     /// Something of no protocol (a user, a group, an API key).
@@ -82,6 +86,14 @@ fn target(method: &Method, path: &str) -> Option<Target> {
     {
         return Some(Target::New);
     }
+    let group = named("/assets/manage/groups").or_else(|| named("/accounts/groups"));
+    if let Some(id) = group
+        && ["/delete", "/add-asset", "/remove-asset"]
+            .iter()
+            .any(|p| path.trim_end_matches('/').ends_with(p))
+    {
+        return Some(Target::Group(id));
+    }
     if let Some(id) = named("/assets/manage").or_else(|| named("/api/v1/assets/manage")) {
         return Some(Target::Asset(id));
     }
@@ -100,13 +112,14 @@ fn target(method: &Method, path: &str) -> Option<Target> {
     .then_some(Target::Other)
 }
 
-/// Whether the target is an MCP server, visit or rule. A database that does
-/// not answer says no: the action is then only watched.
+/// Whether the target is an MCP server, visit or rule, or a group with one.
+/// A database that does not answer says no: the action is then only watched.
 async fn is_mcp(state: &AppState, target: Target) -> bool {
     use crate::schema::{access_rules, assets, proxy_sessions};
     let id = match target {
         Target::Mcp => return true,
         Target::New | Target::Other => return false,
+        Target::Group(id) => return group_is_mcp(state, id).await,
         Target::Asset(id) | Target::Session(id) | Target::Rule(id) => id,
     };
     let Ok(mut conn) = state.db_pool.get().await else {
@@ -139,6 +152,62 @@ async fn is_mcp(state: &AppState, target: Target) -> bool {
             .optional(),
     };
     matches!(found, Ok(Some(_)))
+}
+
+/// Whether an MCP rule names the group, or an MCP server is in it. Unlike
+/// [`is_mcp`], no answer says yes: its lines may already be announced when
+/// the browser leaves.
+async fn group_is_mcp(state: &AppState, id: Uuid) -> bool {
+    use crate::schema::{access_rules, asset_asset_groups, asset_groups, assets, vauban_groups};
+    use diesel::dsl::{exists, select};
+    use diesel::{BoolExpressionMethods, PgArrayExpressionMethods};
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return true;
+    };
+    let of_assets = asset_groups::table
+        .filter(asset_groups::uuid.eq(id))
+        .select(asset_groups::id);
+    let of_users = vauban_groups::table
+        .filter(vauban_groups::uuid.eq(id))
+        .select(vauban_groups::id);
+    let rule = access_rules::table
+        .filter(access_rules::allowed_protocols.contains(vec![Some("mcp")]))
+        .filter(
+            access_rules::asset_group_id
+                .eq_any(of_assets)
+                .or(access_rules::user_group_id.eq_any(of_users)),
+        );
+    let server = asset_asset_groups::table
+        .inner_join(assets::table)
+        .filter(asset_asset_groups::asset_group_id.eq_any(of_assets))
+        .filter(assets::asset_type.eq(crate::models::asset::AssetType::Mcp));
+    select(exists(rule).or(exists(server)))
+        .get_result(&mut conn)
+        .await
+        .unwrap_or(true)
+}
+
+/// Whether the body of a group's form names an MCP server. No answer says
+/// yes, as in [`group_is_mcp`].
+async fn names_an_mcp_server(state: &AppState, body: &[u8]) -> bool {
+    use crate::schema::assets;
+    let named: Vec<Uuid> = url::form_urlencoded::parse(body)
+        .filter(|(k, _)| k.starts_with("asset_uuid"))
+        .filter_map(|(_, v)| Uuid::parse_str(v.trim()).ok())
+        .collect();
+    if named.is_empty() {
+        return false;
+    }
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return true;
+    };
+    assets::table
+        .filter(assets::uuid.eq_any(named))
+        .filter(assets::asset_type.eq(crate::models::asset::AssetType::Mcp))
+        .count()
+        .get_result::<i64>(&mut conn)
+        .await
+        .map_or(true, |n| n > 0)
 }
 
 /// Whether the body makes an MCP asset or gives a rule MCP.
@@ -177,14 +246,18 @@ pub async fn run_to_end(State(state): State<AppState>, req: Request, next: Next)
     let mut req = req;
     // A body that makes something: read it to know what. A rule changed over
     // the API may be given MCP the same way.
-    let says_what = target == Target::New
+    let says_what = matches!(target, Target::New | Target::Group(_))
         || matches!(target, Target::Rule(_)) && req.uri().path().starts_with(API_RULES);
     if mcp || (says_what && !over_the_limit(&req)) {
         let (parts, body) = req.into_parts();
         let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         };
-        mcp = mcp || makes_mcp(&bytes);
+        mcp = mcp
+            || match target {
+                Target::Group(_) => names_an_mcp_server(&state, &bytes).await,
+                _ => makes_mcp(&bytes),
+            };
         req = Request::from_parts(parts, Body::from(Bytes::clone(&bytes)));
     }
     if !mcp {
@@ -242,7 +315,14 @@ mod tests {
             ("/sessions/U/terminate", Some(Target::Session(id))),
             ("/sessions/approvals/U/revoke", Some(Target::Session(id))),
             ("/api/v1/sessions/U/terminate", Some(Target::Session(id))),
-            ("/assets/manage/groups/U/delete", Some(Target::Other)),
+            ("/assets/manage/groups/U/delete", Some(Target::Group(id))),
+            ("/assets/manage/groups/U/add-asset", Some(Target::Group(id))),
+            (
+                "/assets/manage/groups/U/remove-asset",
+                Some(Target::Group(id)),
+            ),
+            ("/accounts/groups/U/delete", Some(Target::Group(id))),
+            ("/assets/manage/groups/U/edit", Some(Target::Other)),
             ("/accounts/users/U", Some(Target::Other)),
             ("/accounts/groups/U/members/V/remove", Some(Target::Other)),
             ("/accounts/apikeys/U/revoke", Some(Target::Other)),

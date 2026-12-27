@@ -31,7 +31,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::scoped_futures::ScopedFutureExt;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -44,6 +45,7 @@ use crate::models::asset::{
 };
 use crate::schema::asset_asset_groups::dsl as aag;
 use crate::schema::assets::dsl::*;
+use crate::services::mcp_rule_audit::RuleChange;
 
 /// Get asset by UUID handler (admin zone).
 ///
@@ -270,32 +272,51 @@ pub async fn create_asset(
         assets_table::db_route_revision.eq(db_route.as_ref().map(|_| 1)),
     );
 
-    // A UniqueViolation here means an active asset with the same `name`
-    // already exists (idx_assets_name_active). Tombstones do NOT count
-    // (the partial unique index only covers active rows), so a 409 here
-    // is always a true active-vs-active name collision.
-    let asset: Asset = diesel::insert_into(assets)
-        .values((&new_asset, route_columns))
-        .get_result(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            ) => AppError::Conflict("An asset with this name already exists".to_string()),
-            other => AppError::Database(other),
-        })?;
-
-    for gid in group_ids {
-        diesel::insert_into(aag::asset_asset_groups)
-            .values(NewAssetAssetGroup {
-                asset_id: asset.id,
-                asset_group_id: gid,
-            })
-            .execute(&mut conn)
+    // An MCP server joins its groups like on the group page: their rules
+    // are cleaned, then each join is in the audit log before it is made,
+    // with no connection held meanwhile.
+    let mut joins = Vec::new();
+    if new_asset.asset_type == crate::models::asset::AssetType::Mcp && !group_ids.is_empty() {
+        use crate::schema::asset_groups;
+        let groups: Vec<(i32, Uuid)> = asset_groups::table
+            .filter(asset_groups::id.eq_any(&group_ids))
+            .select((asset_groups::id, asset_groups::uuid))
+            .load(&mut conn)
             .await
             .map_err(AppError::Database)?;
+        drop(conn);
+        let announced =
+            announce_joins(&state, &mut joins, &groups, new_asset.uuid, &user.uuid).await;
+        let again = state.db_pool.get().await;
+        conn = match (announced, again) {
+            (Ok(()), Ok(conn)) => conn,
+            (announced, _) => {
+                not_joined(&state, &joins).await;
+                return Err(announced.err().unwrap_or_else(|| {
+                    AppError::Internal(anyhow::anyhow!("DB connection not given back"))
+                }));
+            }
+        };
     }
+
+    let values = (&new_asset, route_columns);
+    let inserted = if new_asset.asset_type == crate::models::asset::AssetType::Mcp {
+        // The server and its groups, or nothing.
+        conn.transaction::<Asset, AppError, _>(|conn| {
+            async move { insert_in_groups(conn, values, group_ids).await }.scope_boxed()
+        })
+        .await
+    } else {
+        insert_in_groups(&mut conn, values, group_ids).await
+    };
+    let asset = match inserted {
+        Ok(asset) => asset,
+        Err(e) => {
+            drop(conn);
+            not_joined(&state, &joins).await;
+            return Err(e);
+        }
+    };
 
     crate::services::emit_audit(
         &state,
@@ -310,6 +331,82 @@ pub async fn create_asset(
     );
 
     Ok(Json(detail_of(&mut conn, asset).await))
+}
+
+type RouteColumns = (
+    diesel::dsl::Eq<crate::schema::assets::db_route_mode, Option<&'static str>>,
+    diesel::dsl::Eq<crate::schema::assets::ssh_gateway_asset_id, Option<i32>>,
+    diesel::dsl::Eq<crate::schema::assets::db_tls_server_name, Option<String>>,
+    diesel::dsl::Eq<crate::schema::assets::db_route_revision, Option<i32>>,
+);
+
+/// Insert an asset, then its memberships.
+async fn insert_in_groups(
+    conn: &mut crate::db::DbConnection,
+    values: (&NewAsset, RouteColumns),
+    group_ids: Vec<i32>,
+) -> AppResult<Asset> {
+    // A UniqueViolation here means an active asset with the same `name`
+    // already exists (idx_assets_name_active). Tombstones do NOT count
+    // (the partial unique index only covers active rows), so a 409 here
+    // is always a true active-vs-active name collision.
+    let asset: Asset = diesel::insert_into(assets)
+        .values(values)
+        .get_result(conn)
+        .await
+        .map_err(|e| match e {
+            diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::UniqueViolation,
+                _,
+            ) => AppError::Conflict("An asset with this name already exists".to_string()),
+            other => AppError::Database(other),
+        })?;
+    for gid in group_ids {
+        diesel::insert_into(aag::asset_asset_groups)
+            .values(NewAssetAssetGroup {
+                asset_id: asset.id,
+                asset_group_id: gid,
+            })
+            .execute(conn)
+            .await
+            .map_err(AppError::Database)?;
+    }
+    Ok(asset)
+}
+
+/// Announce that the MCP server `asset` joins each of `groups`; `joins`
+/// keeps the lines confirmed.
+async fn announce_joins(
+    state: &AppState,
+    joins: &mut Vec<RuleChange>,
+    groups: &[(i32, Uuid)],
+    asset: Uuid,
+    actor: &str,
+) -> AppResult<()> {
+    for (group_id, group) in groups {
+        crate::services::mcp_rule_prune::prune_before_join(state, *group_id)
+            .await
+            .map_err(|cause| AppError::Unavailable {
+                sentence: crate::handlers::web::JOIN_PRUNE_FAILED_MESSAGE,
+                cause,
+            })?;
+        let change = RuleChange::server_group(true, &group.to_string(), &asset.to_string(), actor);
+        change
+            .announce(state)
+            .await
+            .map_err(|sentence| AppError::Unavailable {
+                sentence,
+                cause: "audit did not confirm an MCP server joining a group".into(),
+            })?;
+        joins.push(change);
+    }
+    Ok(())
+}
+
+async fn not_joined(state: &AppState, joins: &[RuleChange]) {
+    for change in joins {
+        change.not_written(state).await;
+    }
 }
 
 /// Update asset handler (admin zone).

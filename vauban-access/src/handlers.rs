@@ -2355,18 +2355,26 @@ async fn handle_update_access_rule(
         .transaction::<usize, RuleToolsError, _>(|conn| {
             async move {
                 lock_rule_tools(conn).await?;
-                if let Some(held) = held {
-                    // Locked: the version read is the one written over.
-                    let now_is: Option<chrono::DateTime<Utc>> = access_rules::table
+                // Locked: the version read is the one written over. Without a
+                // version, the caller read a rule without MCP: one that has
+                // it now would lose it.
+                let now_is: Option<(chrono::DateTime<Utc>, Vec<Option<String>>)> =
+                    access_rules::table
                         .filter(access_rules::uuid.eq(rule_uuid))
-                        .select(access_rules::updated_at)
+                        .select((access_rules::updated_at, access_rules::allowed_protocols))
                         .for_update()
                         .first(conn)
                         .await
                         .optional()?;
-                    if now_is.is_some_and(|at| at.to_rfc3339() != held) {
-                        return Err(RuleToolsError::Changed);
+                let changed = now_is.is_some_and(|(at, protocols)| match &held {
+                    Some(held) => at.to_rfc3339() != *held,
+                    None => {
+                        protocols.iter().flatten().any(|p| p == "mcp")
+                            && !data.allowed_protocols.iter().any(|p| p == "mcp")
                     }
+                });
+                if changed {
+                    return Err(RuleToolsError::Changed);
                 }
                 validate_rule_tools(conn, data.asset_group_id, &tool_cols).await?;
                 let (allow, hitl, plan) = tool_cols.clone();
@@ -5429,7 +5437,8 @@ mod tests {
 
     /// Battle: edits made from one version at the same time: one is
     /// written, the others change nothing and say why. Without a version,
-    /// as for the rules of the other protocols, each is written.
+    /// MCP is never taken from a rule that grants it, and a rule of the
+    /// other protocols is written each time.
     #[tokio::test]
     async fn battle_two_edits_of_one_version_keep_one() {
         let pool = test_pool().await;
@@ -5502,9 +5511,41 @@ mod tests {
             panic!("not read");
         };
         assert_eq!(kept.priority, written[0]);
+        let ssh = AccessRuleData {
+            allowed_protocols: vec!["ssh".to_string()],
+            ..data.clone()
+        };
+        let blind = AccessRequest::UpdateAccessRule {
+            uuid: rule.uuid.clone(),
+            data: ssh.clone(),
+            actor_uuid: None,
+            held: None,
+        };
+        assert!(matches!(
+            handle_access_request(&pool, blind).await,
+            AccessResponse::AccessRule(Err(e)) if e == shared::mcp_policy::RULE_CHANGED_SINCE
+        ));
+        {
+            let mut conn = pool.get().await.unwrap();
+            diesel::update(access_rules::table)
+                .filter(access_rules::uuid.eq(Uuid::parse_str(&rule.uuid).unwrap()))
+                .set(access_rules::allowed_protocols.eq(vec![Some("ssh")]))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
         for priority in [5, 6] {
+            let edit = AccessRequest::UpdateAccessRule {
+                uuid: rule.uuid.clone(),
+                data: AccessRuleData {
+                    priority,
+                    ..ssh.clone()
+                },
+                actor_uuid: None,
+                held: None,
+            };
             assert!(matches!(
-                edit(priority, None).await,
+                handle_access_request(&pool, edit).await,
                 AccessResponse::AccessRule(Ok(info)) if info.priority == priority
             ));
         }

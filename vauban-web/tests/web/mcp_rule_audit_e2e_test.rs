@@ -492,6 +492,142 @@ async fn attack_no_mcp_server_changes_group_without_an_audit_line() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// The administrator leaves while the group's deletion waits: it was
+/// announced, so it is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_browser_that_leaves_never_makes_an_announced_change_false() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_leave").await;
+    mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+    rule(app, &f, (pg(&["echo"]), None, None)).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let mut hold = RowHold::take(app, "asset_groups", f.ag_id).await;
+    let path = format!("/assets/manage/groups/{}/delete", f.ag_uuid);
+    tokio::select! {
+        _ = post(app, &server, &f.admin, &path, &[]) => panic!("answered too soon"),
+        () = hold.wait_for_waiter("DELETE FROM \"asset_groups\"") => {}
+    }
+    hold.commit().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rules_of(app, &f).await != 0 || lines(&log, AuditEventType::AssetGroupDeleted).is_empty()
+    {
+        assert!(std::time::Instant::now() < deadline, "the group stayed");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let said = lines(&log, AuditEventType::AccessRuleDeleted);
+    assert_eq!(said.len(), 1, "{said:?}");
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// An MCP server made over the API joins its groups as on their page:
+/// announced first, and made with its groups or not at all.
+#[tokio::test]
+#[serial]
+async fn attack_no_mcp_server_is_made_in_a_group_without_an_audit_line() {
+    use vauban_web::schema::assets;
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_made").await;
+    let make = async |state, name: &str, groups: &[i32]| {
+        TestServer::new(build_test_router(state))
+            .unwrap()
+            .post("/api/v1/assets/manage")
+            .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
+            .json(
+                &json!({"name": name, "hostname": format!("{name}.example.test"),
+                "port": 19003, "asset_type": "mcp", "group_ids": groups}),
+            )
+            .await
+            .status_code()
+            .as_u16()
+    };
+    let made = async |name: &str| -> i64 {
+        let mut conn = app.get_conn().await;
+        assets::table
+            .filter(assets::name.eq(name.to_string()))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap()
+    };
+    let name = unique_name("ra-made");
+    let mut state = app.app_state.clone();
+    fake_audit(&mut state, false);
+    assert_eq!(make(state, &name, &[f.ag_id]).await, 503);
+    assert_eq!(made(&name).await, 0);
+
+    // A name already taken: the join is corrected, and nothing is left.
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let taken = mcp_asset(app, f.ag_id, catalogue(&[], true)).await.name;
+    assert_eq!(make(state.clone(), &taken, &[f.ag_id]).await, 409);
+    let said = lines(&log, AuditEventType::AssetGroupMemberAdded);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[1]["applied"], false);
+
+    assert_eq!(make(state, &name, &[f.ag_id]).await, 200);
+    assert_eq!(made(&name).await, 1);
+    let said = lines(&log, AuditEventType::AssetGroupMemberAdded);
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert_eq!(said[2]["asset_group"], f.ag_uuid.to_string());
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A rule is given MCP while the general form, which knows nothing of MCP,
+/// is being saved: the form changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn battle_the_general_form_never_takes_mcp_from_a_rule_just_given_it() {
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_given").await;
+    let r = rule(app, &f, (pg(&["echo"]), None, None)).await;
+    let mut conn = app.get_conn().await;
+    let id: i32 = access_rules::table
+        .filter(access_rules::uuid.eq(r))
+        .select(access_rules::id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let give = |p: &'static str| {
+        diesel::update(access_rules::table.filter(access_rules::id.eq(id)))
+            .set(access_rules::allowed_protocols.eq(vec![Some(p)]))
+    };
+    give("ssh").execute(&mut conn).await.unwrap();
+    let mut hold = RowHold::take(app, "access_rules", id).await;
+    let (ug, ag) = (f.ug_id.to_string(), f.ag_id.to_string());
+    let form = [
+        ("name", "late"),
+        ("user_group_id", ug.as_str()),
+        ("asset_group_id", ag.as_str()),
+        ("allowed_ssh", "true"),
+        ("is_active", "true"),
+    ];
+    let path = format!("/assets/access/{r}/edit");
+    let late = post(app, &app.server, &f.admin, &path, &form);
+    let given = async {
+        hold.wait_for_waiter("SELECT \"access_rules\".\"updated_at\"")
+            .await;
+        give("mcp").execute(hold.conn()).await.unwrap();
+        hold.commit().await;
+    };
+    let (answer, ()) = tokio::join!(late, given);
+    let said = flash_of(&answer);
+    assert!(said.contains("changed since it was read"), "{said}");
+    let kept: Vec<Option<String>> = access_rules::table
+        .filter(access_rules::id.eq(id))
+        .select(access_rules::allowed_protocols)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(kept, [Some("mcp".to_string())]);
+    assert_eq!(cols_of(app, r).await.0, pg(&["echo"]));
+    test_db::cleanup(&mut conn).await;
+}
+
 /// vauban-access made the change and its answer was lost: the log never
 /// says that it was not made. When the rule cannot be read again, it says
 /// that nobody knows.
