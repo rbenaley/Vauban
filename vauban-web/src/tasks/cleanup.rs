@@ -285,6 +285,9 @@ async fn cleanup_expired_or_idle_sessions(
 /// Deletes keys that are either:
 /// - Expired (expires_at < now)
 /// - Marked as inactive (is_active = false)
+///
+/// A key that opened an MCP visit still open is kept until that visit ends:
+/// the check that ends it reads there whether the key expired or was revoked.
 async fn cleanup_expired_api_keys(db_pool: &DbPool) -> Result<usize, String> {
     use diesel_async::RunQueryDsl;
 
@@ -293,11 +296,17 @@ async fn cleanup_expired_api_keys(db_pool: &DbPool) -> Result<usize, String> {
     // Delete expired API keys (where expires_at is set and in the past)
     // OR inactive API keys
     let deleted = diesel::delete(
-        api_keys::table.filter(
-            api_keys::is_active
-                .eq(false)
-                .or(api_keys::expires_at.lt(Some(Utc::now()))),
-        ),
+        api_keys::table
+            .filter(
+                api_keys::is_active
+                    .eq(false)
+                    .or(api_keys::expires_at.lt(Some(Utc::now()))),
+            )
+            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                "NOT EXISTS (SELECT 1 FROM proxy_sessions s WHERE s.session_type = 'mcp' \
+             AND s.status IN ('connecting', 'active', 'suspended', 'approved') \
+             AND s.metadata->>'api_key_id' = api_keys.uuid::text)",
+            )),
     )
     .execute(&mut conn)
     .await

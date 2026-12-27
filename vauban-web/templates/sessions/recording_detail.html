@@ -317,10 +317,11 @@
        race where the hydrator broadcasts before this tab's
        /ws/notifications subscription is live (tokio broadcast does
        not replay). Once finalized, the refetch is a cheap no-op
-       visually (same integrity panels). #}
+       visually (same integrity panels). The files of an MCP visit are
+       read whole each time: once checked, the page asks no more. #}
     <div id="recording-detail-ws-trigger" class="hidden"
          hx-get="/sessions/recordings/{{ recording.session_uuid }}"
-         hx-trigger="htmx:wsAfterMessage[detail.message&&detail.message.indexOf('recording_hydrated')>-1&&detail.message.indexOf('{{ recording.session_uuid }}')>-1] from:body throttle:1s, every 5s"
+         hx-trigger="htmx:wsAfterMessage[detail.message&&detail.message.indexOf('recording_hydrated')>-1&&detail.message.indexOf('{{ recording.session_uuid }}')>-1] from:body throttle:1s{% if recording.mcp_check.is_none() %}, every 5s{% endif %}"
          hx-select="#recording-detail-container"
          hx-target="#recording-detail-container"
          hx-swap="outerHTML"></div>

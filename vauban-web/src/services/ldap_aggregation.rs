@@ -10,14 +10,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use serde::Serialize;
 use shared::ldap_mapping::MappingFile;
-use shared::messages::AuditEventType;
+use shared::messages::{AuditEventType, VaubanGroupInfo};
 use tracing::info;
 
 use crate::AppState;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::ipc::AuditEvent;
 use crate::models::user::{AuthSource, User};
 use crate::services::emit_audit;
+use crate::services::mcp_rule_audit::{GroupJoin, announce_group_join};
 
 /// Max names per `added` / `removed` / `unmapped` list in the WORM payload.
 pub const AUDIT_NAME_CAP: usize = 64;
@@ -83,6 +84,10 @@ pub struct AggregationAuditPayload {
     pub removed: Vec<String>,
     /// `apply` names with no existing User Group, sorted, capped.
     pub unmapped: Vec<String>,
+    /// Names the directory gives and a drift of an MCP visit took: not
+    /// given back, sorted, capped.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
     /// At least one list exceeded [`AUDIT_NAME_CAP`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
@@ -166,10 +171,33 @@ pub fn build_aggregation_delta(
             added,
             removed,
             unmapped,
+            withheld: Vec::new(),
             truncated: added_cut || removed_cut || unmapped_cut,
             streak,
         },
     }
+}
+
+/// Leave out of `delta` the groups in `taken` the user is not in: a login
+/// gives back nothing a drift took. A group the user is in stays.
+fn withhold(delta: &mut AggregationDelta, taken: &BTreeSet<i32>, catalogue: &[(i32, String)]) {
+    let held: BTreeSet<i32> = delta
+        .desired_ids
+        .intersection(taken)
+        .filter(|id| !delta.current_ids.contains(id))
+        .copied()
+        .collect();
+    let names: BTreeSet<String> = catalogue
+        .iter()
+        .filter(|(id, _)| held.contains(id))
+        .map(|(_, name)| name.clone())
+        .collect();
+    delta.desired_ids.retain(|id| !held.contains(id));
+    delta.payload.desired = delta.desired_ids.len();
+    delta.payload.added.retain(|name| !names.contains(name));
+    let (withheld, cut) = cap_names(names);
+    delta.payload.withheld = withheld;
+    delta.payload.truncated |= cut;
 }
 
 fn cap_names(names: BTreeSet<String>) -> (Vec<String>, bool) {
@@ -341,6 +369,9 @@ async fn apply_incomplete(
                     .remove_group_member(group.id, user.id)
                     .await?;
             }
+            if !current.is_empty() {
+                crate::services::mcp_recheck::recheck_mcp_visits(state).await;
+            }
             if runtime.latch_purge_alert() {
                 emit_aggregation_audit(
                     state,
@@ -354,6 +385,35 @@ async fn apply_incomplete(
     }
 }
 
+/// Add the user to a group the directory names. One an MCP rule names gives
+/// its tools: that is in the audit log first, and `false` (not added) when
+/// the audit does not confirm it.
+async fn join(state: &AppState, user: &User, group: &VaubanGroupInfo) -> AppResult<bool> {
+    let joining = GroupJoin {
+        group_uuid: &group.uuid,
+        group_id: group.id,
+        member_uuid: &user.uuid.to_string(),
+        member_id: user.id,
+        cause: Some("directory_login"),
+        actor: &user.username,
+    };
+    let announced = match announce_group_join(state, &joining).await {
+        Ok(announced) => announced,
+        Err(said) => {
+            tracing::warn!(username = %user.username, group = %group.name, said, "directory group not given");
+            return Ok(false);
+        }
+    };
+    let added = state
+        .access_client
+        .add_group_member(group.id, user.id)
+        .await;
+    if let (Err(e), Some(change)) = (&added, &announced) {
+        change.failed(state, e).await;
+    }
+    added.map(|()| true)
+}
+
 async fn replace_set(
     state: &AppState,
     user: &User,
@@ -363,20 +423,40 @@ async fn replace_set(
     let applied = shared::ldap_mapping::apply(keys, ast);
     let catalogue = state.access_client.list_vauban_groups().await?;
     let current = state.access_client.list_user_groups(user.id).await?;
+    // A group a drift of an MCP visit took is not given back by a login; one
+    // the user is in again was given back by someone, and stays.
+    let taken = crate::services::mcp_drift_hold::groups_taken(state, user.id)
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
     let catalogue_pairs: Vec<(i32, String)> =
         catalogue.iter().map(|g| (g.id, g.name.clone())).collect();
     let current_pairs: Vec<(i32, String)> =
         current.iter().map(|g| (g.id, g.name.clone())).collect();
-    let delta = build_aggregation_delta(&applied, &catalogue_pairs, &current_pairs, None);
+    let mut delta = build_aggregation_delta(&applied, &catalogue_pairs, &current_pairs, None);
+    withhold(&mut delta, &taken, &catalogue_pairs);
 
-    for id in delta.desired_ids.difference(&delta.current_ids) {
-        state.access_client.add_group_member(*id, user.id).await?;
+    let mut changed = false;
+    let new: Vec<&VaubanGroupInfo> = catalogue
+        .iter()
+        .filter(|g| delta.desired_ids.contains(&g.id) && !delta.current_ids.contains(&g.id))
+        .collect();
+    for group in new {
+        if join(state, user, group).await? {
+            changed = true;
+        } else {
+            delta.payload.added.retain(|name| *name != group.name);
+        }
     }
     for id in delta.current_ids.difference(&delta.desired_ids) {
         state
             .access_client
             .remove_group_member(*id, user.id)
             .await?;
+        changed = true;
+    }
+    if changed {
+        // MCP visits this change takes a right from end now.
+        crate::services::mcp_recheck::recheck_mcp_visits(state).await;
     }
 
     if delta.desired_ids.is_empty() {
@@ -408,6 +488,28 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::thread;
+
+    #[test]
+    fn a_group_a_drift_took_is_withheld_unless_the_user_is_in_it_again() {
+        let catalogue = [(1, "a".to_string()), (2, "b".into()), (3, "c".into())];
+        let applied: BTreeSet<String> = ["a", "b", "c"].map(String::from).into();
+        let taken: BTreeSet<i32> = [1, 2, 9].into();
+        let mut delta = build_aggregation_delta(&applied, &catalogue, &catalogue[1..2], None);
+        withhold(&mut delta, &taken, &catalogue);
+        assert_eq!(delta.desired_ids, [2, 3].into(), "b was given back");
+        assert_eq!(delta.payload.withheld, ["a"]);
+        assert_eq!(delta.payload.added, ["c"]);
+        assert_eq!((delta.payload.desired, delta.payload.truncated), (2, false));
+        let line = serde_json::to_string(&delta.payload).expect("json");
+        assert!(line.contains(r#""withheld":["a"]"#), "{line}");
+
+        let mut free = build_aggregation_delta(&applied, &catalogue, &[], None);
+        let before = free.clone();
+        withhold(&mut free, &BTreeSet::new(), &catalogue);
+        assert_eq!(free, before);
+        let line = serde_json::to_string(&free.payload).expect("json");
+        assert!(!line.contains("withheld"), "{line}");
+    }
 
     #[test]
     fn comments_only_refuses_when_aggregation_on() {

@@ -40,6 +40,7 @@ pub mod mcp_attribute_diff;
 pub mod mcp_control;
 pub mod mcp_discover;
 pub mod mcp_drift;
+pub mod mcp_drift_hold;
 pub mod mcp_drift_mail;
 pub mod mcp_evidence;
 pub mod mcp_hitl_outcome;

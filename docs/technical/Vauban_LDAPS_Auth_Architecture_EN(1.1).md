@@ -844,6 +844,9 @@ exists (`shared/scripts/check_security_claims.sh`).
   `role_invariants` stay the last-superuser fence.
 - **Audit**: every replace-set, empty set, and fail-closed purge
   is a named event (Section 5.4).
+- **MCP drift sanction**: a group a drift of an MCP visit took is
+  withheld (`withheld` in the replace-set line), and an account it deleted
+  is not provisioned again. See the MCP architecture, section 6.7.
 
 ---
 

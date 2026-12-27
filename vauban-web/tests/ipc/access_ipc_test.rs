@@ -81,7 +81,7 @@ async fn test_ipc_create_and_get_vauban_group() {
     assert_eq!(fetched.id, group.id);
 
     client
-        .delete_vauban_group(&group.uuid)
+        .delete_vauban_group(&group.uuid, Vec::new())
         .await
         .expect("cleanup");
 }
@@ -102,7 +102,7 @@ async fn test_ipc_list_vauban_groups() {
     assert!(list.iter().any(|g| g.uuid == group.uuid));
 
     client
-        .delete_vauban_group(&group.uuid)
+        .delete_vauban_group(&group.uuid, Vec::new())
         .await
         .expect("cleanup");
 }
@@ -127,7 +127,7 @@ async fn test_ipc_update_vauban_group() {
     assert_eq!(updated.name, new_name);
 
     client
-        .delete_vauban_group(&group.uuid)
+        .delete_vauban_group(&group.uuid, Vec::new())
         .await
         .expect("cleanup");
 }
@@ -168,7 +168,7 @@ async fn test_ipc_create_and_get_asset_group() {
     assert_eq!(fetched.name, name);
 
     client
-        .delete_asset_group(&group.uuid)
+        .delete_asset_group(&group.uuid, Vec::new())
         .await
         .expect("cleanup");
 }
@@ -190,7 +190,7 @@ async fn test_ipc_list_asset_groups() {
     assert!(list.iter().any(|g| g.uuid == group.uuid));
 
     client
-        .delete_asset_group(&group.uuid)
+        .delete_asset_group(&group.uuid, Vec::new())
         .await
         .expect("cleanup");
 }
@@ -254,15 +254,15 @@ async fn test_ipc_create_and_get_access_rule() {
     assert!(list.iter().any(|r| r.uuid == rule.uuid));
 
     client
-        .delete_access_rule(&rule.uuid)
+        .delete_access_rule(&rule.uuid, None)
         .await
         .expect("cleanup rule");
     client
-        .delete_asset_group(&ag.uuid)
+        .delete_asset_group(&ag.uuid, Vec::new())
         .await
         .expect("cleanup ag");
     client
-        .delete_vauban_group(&ug.uuid)
+        .delete_vauban_group(&ug.uuid, Vec::new())
         .await
         .expect("cleanup ug");
 }
@@ -311,7 +311,7 @@ async fn test_ipc_group_membership() {
     assert!(!members_after.contains(&user_id));
 
     client
-        .delete_vauban_group(&group.uuid)
+        .delete_vauban_group(&group.uuid, Vec::new())
         .await
         .expect("cleanup");
 }
@@ -392,9 +392,9 @@ async fn test_ipc_check_access_allowed_and_protocol_filter() {
     assert!(!rdp_result.allowed, "RDP should be denied (SSH-only rule)");
 
     client.remove_group_member(ug.id, user_id).await.ok();
-    client.delete_access_rule(&rule.uuid).await.ok();
-    client.delete_asset_group(&ag.uuid).await.ok();
-    client.delete_vauban_group(&ug.uuid).await.ok();
+    client.delete_access_rule(&rule.uuid, None).await.ok();
+    client.delete_asset_group(&ag.uuid, Vec::new()).await.ok();
+    client.delete_vauban_group(&ug.uuid, Vec::new()).await.ok();
 }
 
 #[tokio::test]
@@ -456,9 +456,9 @@ async fn test_ipc_list_accessible_groups() {
     assert!(entry.protocols.contains(&"rdp".to_string()));
 
     client.remove_group_member(ug.id, user_id).await.ok();
-    client.delete_access_rule(&rule.uuid).await.ok();
-    client.delete_asset_group(&ag.uuid).await.ok();
-    client.delete_vauban_group(&ug.uuid).await.ok();
+    client.delete_access_rule(&rule.uuid, None).await.ok();
+    client.delete_asset_group(&ag.uuid, Vec::new()).await.ok();
+    client.delete_vauban_group(&ug.uuid, Vec::new()).await.ok();
 }
 
 // ==================== Group Options via IPC ====================
@@ -486,8 +486,8 @@ async fn test_ipc_get_group_options() {
     assert!(user_groups.iter().any(|g| g.id == ug.id));
     assert!(asset_groups.iter().any(|g| g.id == ag.id));
 
-    client.delete_asset_group(&ag.uuid).await.ok();
-    client.delete_vauban_group(&ug.uuid).await.ok();
+    client.delete_asset_group(&ag.uuid, Vec::new()).await.ok();
+    client.delete_vauban_group(&ug.uuid, Vec::new()).await.ok();
 }
 
 // ==================== Ghost members (soft-deleted users) ====================
@@ -598,7 +598,7 @@ async fn test_ipc_soft_deleted_member_is_invisible_and_group_deletable() {
     // The bug made such groups undeletable: the delete guard counted
     // the raw rows. It must now succeed.
     client
-        .delete_vauban_group(&group.uuid)
+        .delete_vauban_group(&group.uuid, Vec::new())
         .await
         .expect("group whose only member was soft-deleted must be deletable");
 }
@@ -649,7 +649,7 @@ async fn test_ipc_manually_inserted_orphan_row_is_ignored() {
             .contains(&user_id)
     );
     client
-        .delete_vauban_group(&group.uuid)
+        .delete_vauban_group(&group.uuid, Vec::new())
         .await
         .expect("delete group with only an orphan row");
 }
@@ -698,7 +698,7 @@ async fn test_ipc_mixed_active_and_deleted_members_counts_active_only() {
         .await
         .expect("remove active");
     client
-        .delete_vauban_group(&group.uuid)
+        .delete_vauban_group(&group.uuid, Vec::new())
         .await
         .expect("cleanup group");
 }

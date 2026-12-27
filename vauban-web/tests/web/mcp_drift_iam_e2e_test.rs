@@ -22,16 +22,16 @@ fn auth_csrf_cookie(token: &str, csrf: &str) -> String {
     format!("access_token={}; __vauban_csrf={}", token, csrf)
 }
 
-struct DriftFixture {
-    subject: crate::fixtures::TestUser,
-    admin: crate::fixtures::TestUser,
-    ug_id: i32,
-    ag_id: i32,
-    asset_id: i32,
-    rule_uuid: Uuid,
+pub(crate) struct DriftFixture {
+    pub(crate) subject: crate::fixtures::TestUser,
+    pub(crate) admin: crate::fixtures::TestUser,
+    pub(crate) ug_id: i32,
+    pub(crate) ag_id: i32,
+    pub(crate) asset_id: i32,
+    pub(crate) rule_uuid: Uuid,
 }
 
-async fn seed_rule(
+pub(crate) async fn seed_rule(
     conn: &mut diesel_async::AsyncPgConnection,
     app: &TestApp,
     iam: &str,
@@ -123,7 +123,7 @@ async fn seed_rule(
     }
 }
 
-async fn member_of(
+pub(crate) async fn member_of(
     conn: &mut diesel_async::AsyncPgConnection,
     user_id: i32,
     group_id: i32,
@@ -481,7 +481,7 @@ async fn apply_soft_delete_tombs_user_but_skips_last_superuser() {
 
 /// A live visit of the fixture's subject, then the drift notify through
 /// `state` (named for `requester`, the subject's uuid when `None`).
-async fn drift_through(
+pub(crate) async fn drift_through(
     state: &vauban_web::AppState,
     conn: &mut diesel_async::AsyncPgConnection,
     fx: &DriftFixture,
@@ -508,7 +508,7 @@ async fn drift_through(
 }
 
 /// The audit lines of `kind` a fake audit saw, as JSON.
-fn lines_of(
+pub(crate) fn lines_of(
     log: &crate::common::AuditLog,
     kind: shared::messages::AuditEventType,
 ) -> Vec<serde_json::Value> {

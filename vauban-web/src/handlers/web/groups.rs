@@ -1,6 +1,8 @@
 /// Vauban group management page handlers.
 use super::*;
-use crate::services::mcp_rule_audit::announce_group_deletion;
+use crate::services::mcp_rule_audit::{
+    GroupJoin, announce_group_deletion, announce_group_join, announced_rules,
+};
 use shared::messages::VaubanGroupInfo as IpcVaubanGroupInfo;
 
 /// Format RFC3339 date string to display format in the caller's timezone.
@@ -818,19 +820,43 @@ pub async fn add_group_member_web(
         }
     };
 
-    match client.add_group_member(group_info.id, user_id).await {
-        Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::GroupMemberAdded,
-                    format!(
-                        r#"{{"group":"{}","member":"{}"}}"#,
-                        uuid_str, form.user_uuid
-                    ),
-                )
-                .user(auth_user.uuid.clone()),
+    // A group an MCP rule names gives its tools: in the audit log first.
+    let joining = GroupJoin {
+        group_uuid: &group_info.uuid,
+        group_id: group_info.id,
+        member_uuid: &user_uuid.to_string(),
+        member_id: user_id,
+        cause: None,
+        actor: &auth_user.uuid,
+    };
+    let announced = match announce_group_join(&state, &joining).await {
+        Ok(announced) => announced,
+        Err(said) => {
+            return flash_redirect(
+                flash.error(said),
+                &format!("/accounts/groups/{}/members/add", uuid_str),
             );
+        }
+    };
+    let added = client.add_group_member(group_info.id, user_id).await;
+    if let (Err(e), Some(change)) = (&added, &announced) {
+        change.failed(&state, e).await;
+    }
+    match added {
+        Ok(_) => {
+            if announced.is_none() {
+                crate::services::emit_audit(
+                    &state,
+                    crate::ipc::AuditEvent::new(
+                        shared::messages::AuditEventType::GroupMemberAdded,
+                        format!(
+                            r#"{{"group":"{}","member":"{}"}}"#,
+                            uuid_str, form.user_uuid
+                        ),
+                    )
+                    .user(auth_user.uuid.clone()),
+                );
+            }
             // A new group brings its rules: the MCP Allow intersection of
             // the member's open visits can only shrink, never widen.
             crate::services::mcp_recheck::notify_policy_changed(
@@ -1066,7 +1092,9 @@ pub async fn delete_vauban_group_web(
         }
     };
     let client = &state.access_client;
-    let deleted = client.delete_vauban_group(&uuid_str).await;
+    let deleted = client
+        .delete_vauban_group(&uuid_str, announced_rules(&rules))
+        .await;
     if let Err(e) = &deleted {
         // Deleted only once empty: these rules cover no visit.
         for rule in &rules {
@@ -1089,6 +1117,11 @@ pub async fn delete_vauban_group_web(
                 "/accounts/groups",
             )
         }
+        Err(AppError::Conflict(said)) => htmx_or_flash_redirect(
+            &headers,
+            flash.error(said),
+            &format!("/accounts/groups/{}", uuid_str),
+        ),
         Err(e) => {
             let err_msg = e.to_string();
             let has_members = err_msg.to_lowercase().contains("member")

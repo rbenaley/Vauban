@@ -1257,7 +1257,12 @@ pub async fn delete_access_rule_web(
     }
 
     let client = &state.access_client;
-    let deleted = client.delete_access_rule(&uuid_str).await;
+    let deleted = client
+        .delete_access_rule(
+            &uuid_str,
+            announced.as_ref().and_then(RuleChange::announced_rule),
+        )
+        .await;
     if let (Some(change), Err(e)) = (&announced, &deleted)
         && change.failed(&state, e).await
     {
@@ -1296,6 +1301,9 @@ pub async fn delete_access_rule_web(
                 flash.error("Access rule not found"),
                 "/assets/access",
             )
+        }
+        Err(AppError::Conflict(said)) => {
+            htmx_or_flash_redirect(&headers, flash.error(said), &detail_url)
         }
         Err(e) => {
             tracing::error!("Failed to delete access rule: {}", e);

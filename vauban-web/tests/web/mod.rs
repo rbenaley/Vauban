@@ -129,6 +129,7 @@ pub mod mcp_contestation_wire_test;
 pub mod mcp_cut_authors_e2e_test;
 pub mod mcp_cutting_events_e2e_test;
 pub mod mcp_disapprove_failures_e2e_test;
+pub mod mcp_drift_hold_e2e_test;
 pub mod mcp_drift_iam_e2e_test;
 pub mod mcp_failure_paths_e2e_test;
 pub mod mcp_gaps_e2e_test;

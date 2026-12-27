@@ -851,7 +851,11 @@ async fn the_web_channel_keeps_constraint_parts() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(kept);
-    let who = e.state.take_discover_identity("d-parts").unwrap();
+    let who = e
+        .state
+        .take_discover_identity("d-parts", crate::unix_now())
+        .unwrap()
+        .unwrap();
     assert_eq!(who.user_name, "alice");
     assert_eq!(who.key_blob, b"v1:SIGNKEY");
     shutdown_tx.send(()).unwrap();

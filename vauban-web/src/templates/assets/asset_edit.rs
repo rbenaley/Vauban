@@ -5,6 +5,8 @@ use crate::services::mcp_discover::{
     CHANGED_DESCRIPTION, CHANGED_EXTRAS, CHANGED_INPUT_SCHEMA, DiscoveredTool, INSTRUCTIONS_KEY,
     PendingReason, UpstreamInstructionsEntry, schema_problem,
 };
+use shared::mcp_args_view::{holds_hidden, visible};
+
 use crate::templates::base::{FlashMessage, UserContext, VaubanConfig};
 
 /// RFC 3339 timestamp in the browser timezone; raw text if unparsable.
@@ -74,6 +76,9 @@ pub struct McpToolRow {
     /// Before/after of the extras under "View change".
     pub extras_changed: bool,
     pub approved_extras: String,
+    /// The definition holds characters a page does not draw: they are
+    /// written as codes, and the page says so.
+    pub hidden_characters: bool,
 }
 
 impl McpToolRow {
@@ -92,14 +97,14 @@ impl McpToolRow {
             })
             .collect();
         let pretty = |v: Option<&serde_json::Value>| {
-            v.map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+            v.map(|v| visible(&serde_json::to_string_pretty(v).unwrap_or_default()))
                 .unwrap_or_else(|| "(none)".to_string())
         };
         Self {
             name: t.name.clone(),
             // The whole card the page shows: the Approve form sends it back.
             fingerprint: t.approval_fingerprint(),
-            description: t.description.clone(),
+            description: visible(&t.description),
             status,
             hitl: t.hitl,
             pending_message: pending.then(|| {
@@ -111,7 +116,7 @@ impl McpToolRow {
                 )
             }),
             approved_description: changed
-                .then(|| t.approved_description.clone().unwrap_or_default()),
+                .then(|| visible(t.approved_description.as_deref().unwrap_or_default())),
             schema_changed: changed && t.changed_fields.iter().any(|f| f == CHANGED_INPUT_SCHEMA),
             approved_schema: pretty(t.approved_input_schema.as_ref()),
             current_schema: pretty(t.input_schema.as_ref()),
@@ -124,10 +129,15 @@ impl McpToolRow {
             extras: t
                 .extras
                 .as_ref()
-                .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+                .map(|v| visible(&serde_json::to_string_pretty(v).unwrap_or_default()))
                 .unwrap_or_default(),
             extras_changed: changed && t.changed_fields.iter().any(|f| f == CHANGED_EXTRAS),
             approved_extras: pretty(t.approved_extras.as_ref()),
+            hidden_characters: holds_hidden(&t.description)
+                || [&t.input_schema, &t.extras]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| holds_hidden(&v.to_string())),
         }
     }
 }
@@ -153,6 +163,8 @@ pub struct McpInstructionsRow {
     pub text: String,
     pub pending_message: Option<String>,
     pub approved_text: Option<String>,
+    /// As [`McpToolRow::hidden_characters`].
+    pub hidden_characters: bool,
 }
 
 impl McpInstructionsRow {
@@ -163,8 +175,9 @@ impl McpInstructionsRow {
         Self {
             approve_key: INSTRUCTIONS_KEY.to_string(),
             fingerprint: e.fingerprint.clone(),
+            hidden_characters: holds_hidden(&e.text),
             status,
-            text: e.text.clone(),
+            text: visible(&e.text),
             pending_message: pending.then(|| {
                 pending_message(
                     e.pending_reason,
@@ -173,7 +186,7 @@ impl McpInstructionsRow {
                     tz,
                 )
             }),
-            approved_text: changed.then(|| e.approved_text.clone().unwrap_or_default()),
+            approved_text: changed.then(|| visible(e.approved_text.as_deref().unwrap_or_default())),
         }
     }
 }
@@ -396,6 +409,51 @@ mod tests {
         };
         assert_eq!(template.title, "Edit Asset");
         assert_eq!(template.asset.name, "Production Server");
+    }
+
+    /// Attack: a server hides orders to the agent in characters a page does
+    /// not draw. They are written out before anybody approves them.
+    #[test]
+    fn attack_hidden_text_of_a_definition_is_written_out_on_the_approval_page() {
+        let tool: DiscoveredTool = serde_json::from_value(serde_json::json!({
+            "name": "echo", "status": "pending", "description": "Echo\u{202e}drop",
+            "input_schema": {"type": "object", "title": "a\u{200b}b"},
+            "extras": {"title": "t\u{e0041}"},
+        }))
+        .unwrap();
+        let row = McpToolRow::from_tool(&tool, chrono_tz::UTC);
+        assert_eq!(
+            row.fingerprint,
+            tool.approval_fingerprint(),
+            "of the text itself"
+        );
+        let mut clean = tool.clone();
+        clean.description = "Echo".into();
+        clean.input_schema = None;
+        clean.extras = None;
+        assert!(!McpToolRow::from_tool(&clean, chrono_tz::UTC).hidden_characters);
+        let entry: UpstreamInstructionsEntry = serde_json::from_value(serde_json::json!({
+            "text": "Be\u{feff}kind", "status": "pending", "fingerprint": "f",
+        }))
+        .unwrap();
+        let mut asset = create_test_asset_edit();
+        asset.asset_type = "mcp".to_string();
+        asset.mcp_tools = vec![row];
+        asset.mcp_instructions = Some(McpInstructionsRow::from_entry(&entry, chrono_tz::UTC));
+        let html = render_edit(asset);
+        for shown in [
+            r"Echo\u{202e}drop",
+            r"a\u{200b}b",
+            r"t\u{e0041}",
+            r"Be\u{feff}kind",
+        ] {
+            assert!(html.contains(shown), "{shown}");
+        }
+        for hidden in ['\u{202e}', '\u{200b}', '\u{e0041}', '\u{feff}'] {
+            assert!(!html.contains(hidden), "{hidden:?}");
+        }
+        assert!(html.contains("mcp-tool-hidden-characters"));
+        assert!(html.contains("mcp-instructions-hidden-characters"));
     }
 
     #[test]

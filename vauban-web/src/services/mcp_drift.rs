@@ -29,6 +29,7 @@ use crate::services::api_key_lifecycle::{ApiKeyLifecycleAction, after_api_key_in
 use crate::services::audit::{
     announce as announce_line, correct as correct_line, emit_audit_critical,
 };
+use crate::services::mcp_drift_hold;
 use crate::services::mcp_persist::{RETRY_WAITS, until_done};
 use crate::services::role_invariants::{
     ChangeIntent, CheckError, RoleSnapshot, check_last_active_superuser, run_serializable,
@@ -187,6 +188,13 @@ async fn cut_and_sanction(
         crate::services::mcp_recheck::decide_or_defer(state, session.uuid).await;
     }
 
+    if suspends {
+        // Before the removal: a directory login does not give them back.
+        let _ = until_done("groups kept by a drift", &RETRY_WAITS, || {
+            mcp_drift_hold::keep_groups(state, session.id, taken)
+        })
+        .await;
+    }
     let mut removed: Vec<i32> = Vec::new();
     for gid in taken {
         if remove_group_audited(state, session, user_uuid, *gid).await {
@@ -197,6 +205,10 @@ async fn cut_and_sanction(
         // A group that stayed is not one an overturn gives back.
         let _ = until_done("groups of a drift", &RETRY_WAITS, || {
             stamp_drift_visit(state, session.id, &removed)
+        })
+        .await;
+        let _ = until_done("groups kept by a drift", &RETRY_WAITS, || {
+            mcp_drift_hold::keep_groups(state, session.id, &removed)
         })
         .await;
     }
@@ -588,7 +600,7 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
                 state,
                 key_uuid,
                 session.user_id,
-                &user_uuid.to_string(),
+                None,
                 ApiKeyLifecycleAction::Revoked,
             )
             .await;
@@ -615,6 +627,7 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
 /// superuser: skip tombstone; caller still cuts the visit.
 async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_uuid: &Uuid) {
     let user_id = session.user_id;
+    let session_pk = session.id;
     let parsed = *user_uuid;
     let details = sanction_details(
         SANCTION_SOFT_DELETE,
@@ -676,6 +689,9 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
                         users::email.eq(format!("{current_email}{suffix}")),
                     ))
                     .execute(c)
+                    .await
+                    .map_err(CheckError::Db)?;
+                mcp_drift_hold::keep_account_deleted(c, session_pk)
                     .await
                     .map_err(CheckError::Db)?;
                 Ok(true)

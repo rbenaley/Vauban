@@ -48,8 +48,10 @@ enum Made {
         held: String,
         data: Box<AccessRuleData>,
     },
-    /// The rule is gone.
-    Deleted(String),
+    /// The rule is gone; `held` is the version announced.
+    Deleted { uuid: String, held: String },
+    /// The user is in the group.
+    Joined { group_id: i32, member_id: i32 },
     /// Nothing to read: the failure is certain.
     Certain,
 }
@@ -101,7 +103,10 @@ impl RuleChange {
             event_type: AuditEventType::AccessRuleDeleted,
             details: parsed(&mcp_rule_whole_details(&rule.uuid, &rule_data(rule))),
             actor: actor.to_string(),
-            made: Made::Deleted(rule.uuid.clone()),
+            made: Made::Deleted {
+                uuid: rule.uuid.clone(),
+                held: rule.updated_at.clone(),
+            },
         }
     }
 
@@ -117,6 +122,48 @@ impl RuleChange {
             details: serde_json::json!({"asset_group": asset_group, "asset": asset}),
             actor: actor.to_string(),
             made: Made::Certain,
+        }
+    }
+
+    /// The server behind an MCP asset changes; `details` of
+    /// [`super::mcp_session::mcp_upstream_change_details`].
+    #[must_use]
+    pub fn server_moved(details: &str, actor: &str) -> Self {
+        Self {
+            event_type: AuditEventType::AssetUpdated,
+            details: parsed(details),
+            actor: actor.to_string(),
+            made: Made::Certain,
+        }
+    }
+
+    /// A user joins a user group an MCP rule names.
+    #[must_use]
+    pub fn group_join(join: &GroupJoin<'_>) -> Self {
+        let mut details = serde_json::json!({"group": join.group_uuid, "member": join.member_uuid});
+        if let Some(cause) = join.cause {
+            details["cause"] = cause.into();
+        }
+        Self {
+            event_type: AuditEventType::GroupMemberAdded,
+            details,
+            actor: join.actor.to_string(),
+            made: Made::Joined {
+                group_id: join.group_id,
+                member_id: join.member_id,
+            },
+        }
+    }
+
+    /// What names the deleted rule and its version to vauban-access.
+    #[must_use]
+    pub fn announced_rule(&self) -> Option<shared::messages::AnnouncedRule> {
+        match &self.made {
+            Made::Deleted { uuid, held } => Some(shared::messages::AnnouncedRule {
+                uuid: uuid.clone(),
+                updated_at: held.clone(),
+            }),
+            _ => None,
         }
     }
 
@@ -187,7 +234,14 @@ impl RuleChange {
         let access = &state.access_client;
         match &self.made {
             Made::Certain => Some(false),
-            Made::Deleted(uuid) => match access.get_access_rule(uuid).await {
+            Made::Joined {
+                group_id,
+                member_id,
+            } => {
+                let groups = access.list_user_groups(*member_id).await.ok()?;
+                Some(groups.iter().any(|g| g.id == *group_id))
+            }
+            Made::Deleted { uuid, .. } => match access.get_access_rule(uuid).await {
                 Ok(_) => Some(false),
                 Err(e) if is_not_found(&e) => Some(true),
                 Err(_) => None,
@@ -219,6 +273,48 @@ pub fn is_pair_taken(said: &str) -> bool {
 
 fn is_not_found(e: &AppError) -> bool {
     matches!(e, AppError::Ipc(said) if said.to_lowercase().contains("not found"))
+}
+
+/// A user about to join a user group.
+pub struct GroupJoin<'a> {
+    pub group_uuid: &'a str,
+    pub group_id: i32,
+    pub member_uuid: &'a str,
+    pub member_id: i32,
+    /// Why, when no administrator asked for it.
+    pub cause: Option<&'a str>,
+    pub actor: &'a str,
+}
+
+/// Announce that a user joins a group, when an MCP rule names that group:
+/// the rule gives them its tools. `None`: no MCP rule does. `Err`: the user
+/// must not be added.
+pub async fn announce_group_join(
+    state: &AppState,
+    join: &GroupJoin<'_>,
+) -> Result<Option<RuleChange>, &'static str> {
+    let rules = state.access_client.list_access_rules().await.map_err(|e| {
+        tracing::error!(error = %e, group = join.group_uuid, "member not added: the rules of the group could not be read");
+        RULES_UNREADABLE
+    })?;
+    if !rules
+        .iter()
+        .any(|r| r.user_group_id == join.group_id && r.allowed_protocols.iter().any(|p| p == "mcp"))
+    {
+        return Ok(None);
+    }
+    let change = RuleChange::group_join(join);
+    change.announce(state).await?;
+    Ok(Some(change))
+}
+
+/// The rules of `changes` that are announced deletions, for vauban-access.
+#[must_use]
+pub fn announced_rules(changes: &[RuleChange]) -> Vec<shared::messages::AnnouncedRule> {
+    changes
+        .iter()
+        .filter_map(RuleChange::announced_rule)
+        .collect()
 }
 
 /// Announce the deletion of every MCP rule of the user group or asset group

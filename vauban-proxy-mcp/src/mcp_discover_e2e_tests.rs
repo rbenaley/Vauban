@@ -159,6 +159,25 @@ async fn attack_a_discovery_that_cannot_be_signed_is_not_made() {
     assert!(up.received().is_empty());
 }
 
+/// The identity of this discovery was dropped, too many being waiting: the
+/// server is not asked without the administrator's name.
+#[tokio::test]
+async fn attack_a_discovery_whose_identity_was_dropped_is_not_made_unsigned() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let state = discover_state();
+    let now = crate::unix_now();
+    for i in 0..=crate::MAX_PENDING_PARTS_VISITS {
+        let who = DiscoverIdentity {
+            user_name: "alice".into(),
+            key_blob: Vec::new(),
+        };
+        state.keep_discover_identity(format!("d{i}"), who, now);
+    }
+    let why = discovered(&state, &up, None).await.unwrap_err();
+    assert!(why.starts_with(DISCOVER_NOT_SIGNED), "{why}");
+    assert!(up.received().is_empty());
+}
+
 /// Identities whose discovery never comes: no more than the bound are
 /// kept, one already waiting is replaced, and old ones leave.
 #[tokio::test]
@@ -172,17 +191,24 @@ async fn limit_identities_waiting_for_a_discovery_are_bounded_and_expire() {
         state.keep_discover_identity(format!("d{i}"), who("first"), 1000.0);
     }
     state.keep_discover_identity("over".into(), who("first"), 1000.0);
-    assert!(state.take_discover_identity("over").is_none());
+    // Dropped: that discovery is refused, not made without its name.
+    let dropped = state.take_discover_identity("over", 1000.0);
+    assert!(dropped.is_err_and(|why| why.contains("try again")));
     state.keep_discover_identity("d0".into(), who("second"), 1000.0);
     assert_eq!(
-        state.take_discover_identity("d0").unwrap().user_name,
+        state
+            .take_discover_identity("d0", 1000.0)
+            .unwrap()
+            .unwrap()
+            .user_name,
         "second"
     );
     let later = 1000.0 + crate::PARTS_KEEP_SECS + 1.0;
     state.keep_discover_identity("new".into(), who("first"), later);
-    assert!(state.take_discover_identity("d1").is_none(), "expired");
-    assert!(state.take_discover_identity("new").is_some());
-    assert!(state.take_discover_identity("new").is_none(), "taken once");
+    let take = |sid: &str| state.take_discover_identity(sid, later).unwrap();
+    assert!(take("d1").is_none(), "expired");
+    assert!(take("new").is_some());
+    assert!(take("new").is_none(), "taken once");
 }
 
 /// A server that answers `initialize` and then keeps the list to itself:

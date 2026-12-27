@@ -414,6 +414,8 @@ struct GatewayInner {
     signing_keys: HashMap<String, (Vec<u8>, f64)>,
     /// `McpDiscoverIdentity` waiting for their discovery.
     discover_identities: discover_list::WaitingIdentities,
+    /// When one was last dropped, too many being waiting.
+    discover_identity_dropped: Option<f64>,
     /// Visits with a message of web being applied (an open, an update, a
     /// HITL decision...), with web's later messages for them in arrival
     /// order, applied once it is done.
@@ -5597,7 +5599,13 @@ async fn discover_catalogue(
     // touched or the vault asked, as on an open: an SSH password or
     // another asset's secret goes nowhere. Audited; a refusal the audit
     // cannot record still refuses.
-    let who = state.take_discover_identity(&session_id);
+    let who = match state.take_discover_identity(&session_id, unix_now()) {
+        Ok(who) => who,
+        Err(why) => {
+            warn!(session_id = %session_id, "McpDiscover refused: its identity was dropped");
+            return fail(identity_refusal(DISCOVER_NOT_SIGNED, &why));
+        }
+    };
     let identity_key = who.as_ref().map(|w| w.key_blob.as_slice());
     if let Err(refused) = vault::check_open_secrets(&credential_blob, identity_key, &asset_id) {
         warn!(

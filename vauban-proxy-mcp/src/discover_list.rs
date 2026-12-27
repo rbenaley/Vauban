@@ -164,17 +164,30 @@ impl GatewayState {
             && !g.discover_identities.contains_key(&sid)
         {
             warn!(session_id = %sid, "discovery identity dropped: too many waiting");
+            g.discover_identity_dropped = Some(now);
             return;
         }
         g.discover_identities.insert(sid, (who, now));
     }
 
     /// The identity sent for this discovery, if one came; taken once.
-    pub(crate) fn take_discover_identity(&self, sid: &str) -> Option<DiscoverIdentity> {
-        self.lock_inner()
-            .discover_identities
-            .remove(sid)
-            .map(|(who, _)| who)
+    /// `Err`: none is here but one was dropped lately, maybe this one: the
+    /// discovery must not be made unsigned.
+    pub(crate) fn take_discover_identity(
+        &self,
+        sid: &str,
+        now: f64,
+    ) -> Result<Option<DiscoverIdentity>, &'static str> {
+        let mut g = self.lock_inner();
+        match g.discover_identities.remove(sid) {
+            Some((who, _)) => Ok(Some(who)),
+            None => match g.discover_identity_dropped {
+                Some(at) if now - at <= crate::PARTS_KEEP_SECS => {
+                    Err("too many discoveries at once, try again")
+                }
+                _ => Ok(None),
+            },
+        }
     }
 }
 

@@ -1684,6 +1684,14 @@ pub struct AccessRuleData {
     pub mcp_drift_iam: String,
 }
 
+/// An MCP access rule whose deletion is in the audit log, in the version the
+/// log describes (`AccessRuleInfo::updated_at`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnouncedRule {
+    pub uuid: String,
+    pub updated_at: String,
+}
+
 /// Full info about an access rule (returned from queries).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessRuleInfo {
@@ -2188,6 +2196,11 @@ pub enum AccessRequest {
     },
     DeleteAccessRule {
         uuid: String,
+        /// The MCP rule as the audit log has it. An MCP rule is deleted
+        /// only when it is still this version
+        /// (`shared::mcp_policy::RULE_CHANGED_SINCE`).
+        #[serde(default)]
+        announced: Option<AnnouncedRule>,
     },
 
     CreateVaubanGroup {
@@ -2210,6 +2223,11 @@ pub enum AccessRequest {
     },
     DeleteVaubanGroup {
         uuid: String,
+        /// The MCP rules the audit log says go with the group: another one,
+        /// or another version, keeps the group
+        /// (`shared::mcp_policy::RULE_CHANGED_SINCE`).
+        #[serde(default)]
+        announced: Vec<AnnouncedRule>,
     },
 
     AddGroupMember {
@@ -2268,6 +2286,11 @@ pub enum AccessRequest {
     },
     DeleteAssetGroup {
         uuid: String,
+        /// The MCP rules the audit log says go with the group: another one,
+        /// or another version, keeps the group
+        /// (`shared::mcp_policy::RULE_CHANGED_SINCE`).
+        #[serde(default)]
+        announced: Vec<AnnouncedRule>,
     },
 
     ListUserGroupOptions {
@@ -10516,6 +10539,7 @@ mod tests {
             },
             AccessRequest::DeleteAccessRule {
                 uuid: "u".to_string(),
+                announced: None,
             },
             AccessRequest::CreateVaubanGroup {
                 name: "g".to_string(),
@@ -10533,6 +10557,7 @@ mod tests {
             },
             AccessRequest::DeleteVaubanGroup {
                 uuid: "u".to_string(),
+                announced: Vec::new(),
             },
             AccessRequest::AddGroupMember {
                 group_id: 1,
@@ -10576,6 +10601,7 @@ mod tests {
             },
             AccessRequest::DeleteAssetGroup {
                 uuid: "u".to_string(),
+                announced: Vec::new(),
             },
             AccessRequest::ListUserGroupOptions { page: p },
             AccessRequest::ListAssetGroupOptions {
@@ -10785,7 +10811,10 @@ mod tests {
             (
                 "DeleteAccessRule",
                 6,
-                AccessRequest::DeleteAccessRule { uuid: "u".into() },
+                AccessRequest::DeleteAccessRule {
+                    uuid: "u".into(),
+                    announced: None,
+                },
             ),
             (
                 "CreateVaubanGroup",
@@ -10822,7 +10851,10 @@ mod tests {
             (
                 "DeleteVaubanGroup",
                 12,
-                AccessRequest::DeleteVaubanGroup { uuid: "u".into() },
+                AccessRequest::DeleteVaubanGroup {
+                    uuid: "u".into(),
+                    announced: Vec::new(),
+                },
             ),
             (
                 "AddGroupMember",
@@ -10897,7 +10929,10 @@ mod tests {
             (
                 "DeleteAssetGroup",
                 21,
-                AccessRequest::DeleteAssetGroup { uuid: "u".into() },
+                AccessRequest::DeleteAssetGroup {
+                    uuid: "u".into(),
+                    announced: Vec::new(),
+                },
             ),
             (
                 "ListUserGroupOptions",

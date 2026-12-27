@@ -638,6 +638,9 @@
                     {% if let Some(msg) = tool.pending_message %}
                     <p class="mt-1 text-xs text-yellow-800 dark:text-yellow-200" data-testid="mcp-tool-pending-reason">{{ msg }}</p>
                     {% endif %}
+                    {% if tool.hidden_characters %}
+                    <p class="mt-1 text-xs text-red-800 dark:text-red-200" data-testid="mcp-tool-hidden-characters">This definition holds characters that do not show, written here as codes such as <span class="font-mono">\u{200b}</span>. An agent reads them: do not approve what you did not expect.</p>
+                    {% endif %}
                     <details class="mt-2 text-xs" data-testid="mcp-tool-card">
                         <summary class="cursor-pointer text-vauban-600 dark:text-vauban-400">Full definition</summary>
                         <p class="mt-2 text-gray-500 dark:text-gray-400">This is what agents read once the tool is approved.</p>
@@ -706,6 +709,9 @@
                 <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Relayed to agents, after the Vauban rules and fenced as untrusted, only while approved and unchanged.</p>
                 {% if let Some(msg) = ins.pending_message %}
                 <p class="mt-1 text-xs text-yellow-800 dark:text-yellow-200" data-testid="mcp-instructions-pending-reason">{{ msg }}</p>
+                {% endif %}
+                {% if ins.hidden_characters %}
+                <p class="mt-1 text-xs text-red-800 dark:text-red-200" data-testid="mcp-instructions-hidden-characters">This text holds characters that do not show, written here as codes such as <span class="font-mono">\u{200b}</span>. An agent reads them: do not approve what you did not expect.</p>
                 {% endif %}
                 {% if let Some(before) = ins.approved_text %}
                 <details class="mt-2 text-xs" data-testid="mcp-instructions-diff">

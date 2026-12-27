@@ -2592,7 +2592,7 @@ pub async fn revoke_api_key(
             &state,
             key_uuid,
             user_id,
-            &auth_user.uuid,
+            Some(&auth_user.uuid),
             crate::services::api_key_lifecycle::ApiKeyLifecycleAction::Revoked,
         )
         .await;

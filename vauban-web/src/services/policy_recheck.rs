@@ -97,6 +97,16 @@ impl PolicyFlagTracker {
         }
     }
 
+    /// The cut for `reason` failed: the next pass finds the change again.
+    fn rearm(&mut self, id: Uuid, reason: &str) {
+        if let Some(flags) = self.by_session.get_mut(&id) {
+            match reason {
+                "approval_now_required" => flags.require_approval = false,
+                _ => flags.require_mfa = false,
+            }
+        }
+    }
+
     fn forget(&mut self, id: Uuid) {
         self.by_session.remove(&id);
     }
@@ -343,12 +353,14 @@ pub(crate) async fn run_once(
                     require_mfa: result.require_mfa,
                     require_approval: result.require_approval,
                 };
-                if let Some(reason) = policy_flags.evaluate_newly_required(sid, flags)
-                    && terminate(state, &session, reason).await
-                {
-                    failures.forget(sid);
-                    policy_flags.forget(sid);
-                    cut += 1;
+                if let Some(reason) = policy_flags.evaluate_newly_required(sid, flags) {
+                    if terminate(state, &session, reason).await {
+                        failures.forget(sid);
+                        policy_flags.forget(sid);
+                        cut += 1;
+                    } else if session.session_type == SessionType::Mcp {
+                        policy_flags.rearm(sid, reason);
+                    }
                 }
             }
             Ok(_) => {

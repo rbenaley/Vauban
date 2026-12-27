@@ -28,6 +28,7 @@ use super::mcp_failure_paths_e2e_test::dead_pool;
 use super::mcp_gaps_e2e_test::{MockProxy, grant, load, mcp_asset, terminates};
 use crate::common::{RowHold, TestApp, test_db};
 use crate::fixtures::{create_test_session_with_uuid, create_test_user, unique_name};
+use crate::web::mcp_refused_steps_e2e_test::refusing_visit;
 
 // ------------------------------------------------------------- helpers
 
@@ -402,6 +403,49 @@ async fn policy_recheck_cuts_a_visit_when_its_rule_starts_requiring_mfa() {
         ("terminated".into(), Some("mfa_now_required".into()))
     );
     fresh(app).await;
+}
+
+/// Attack: the rule starts to require an approval and the database refuses
+/// the end of the visit. The next pass ends it: the change is not forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_visit_whose_end_failed_does_not_escape_a_new_approval() {
+    for (approval, reason) in [(true, "approval_now_required"), (false, "mfa_now_required")] {
+        let app = TestApp::spawn().await;
+        fresh(app).await;
+        let g = granted(app, "pr_again").await;
+        let proxy = MockProxy::spawn(None, None);
+        let state = proxy.state(app);
+        let mut failures = FailureTracker::default();
+        assert_eq!(recheck_tick(&state, &mut failures).await.0, 0);
+
+        let mut conn = app.get_conn().await;
+        diesel::update(access_rules::table.filter(access_rules::uuid.eq(g.rule)))
+            .set((
+                access_rules::require_approval.eq(approval),
+                access_rules::require_mfa.eq(!approval),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let id: i32 = proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(g.visit))
+            .select(proxy_sessions::id)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        let first = recheck_tick(&state, &mut failures);
+        let (cut, _, _) = refusing_visit(app, id, 1, first).await;
+        assert_eq!(cut, 0, "the database refused");
+        assert_eq!(status_and_reason(app, g.visit).await.0, "active");
+
+        assert_eq!(recheck_tick(&state, &mut failures).await.0, 1);
+        assert_eq!(
+            status_and_reason(app, g.visit).await,
+            ("terminated".into(), Some(reason.into()))
+        );
+        fresh(app).await;
+    }
 }
 
 /// vauban-access does not answer: the visit stays open through two

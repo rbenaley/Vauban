@@ -144,10 +144,14 @@ async fn gwt_a_sealed_recording_when_an_admin_reads_it_then_it_is_verified_and_w
     let app = TestApp::spawn().await;
     let rig = sealed(app).await;
     proxy_seals(&rig).await;
+    let reader = Reader::new(app, &rig, true).await;
+    assert!(reader.page().await.text().contains("every 5s"), "it waits");
     let row = rig.hydrate(app).await;
     assert_eq!(row.recording_blake3, Some(hex(JOURNAL)));
-    let reader = Reader::new(app, &rig, true).await;
-    assert!(reader.page().await.text().contains("Verified: the files"));
+    let page = reader.page().await.text();
+    assert!(page.contains("Verified: the files"));
+    // Each look reads the files whole: the page stops asking.
+    assert!(!page.contains("every 5s"));
     assert_eq!(reader.journal().await.text(), JOURNAL);
     let replay = reader.replay().await;
     assert_eq!(replay.text(), REPLAY);

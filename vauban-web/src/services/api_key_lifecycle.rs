@@ -15,18 +15,22 @@ use shared::messages::AuditEventType;
 use uuid::Uuid;
 
 /// Soft-revoke or rotate aftermath: kill live MCP visits for this key + WORM.
+/// `actor_user_uuid` is who did it; `None` for the sanction of a drift, which
+/// nobody decided and which announced the revocation in its own line.
 pub async fn after_api_key_invalidated(
     state: &AppState,
     key_uuid: Uuid,
     owner_user_id: i32,
-    actor_user_uuid: &str,
+    actor_user_uuid: Option<&str>,
     action: ApiKeyLifecycleAction,
 ) {
-    let decided_by = crate::services::dashboard::snapshot::resolve_user_id_from_uuid(
-        &state.db_pool,
-        actor_user_uuid,
-    )
-    .await;
+    let decided_by = match actor_user_uuid {
+        Some(actor) => {
+            crate::services::dashboard::snapshot::resolve_user_id_from_uuid(&state.db_pool, actor)
+                .await
+        }
+        None => None,
+    };
     let terminated = terminate_mcp_sessions_for_api_key(state, &key_uuid, decided_by).await;
     let details = serde_json::json!({
         "api_key_id": key_uuid.to_string(),
@@ -39,11 +43,13 @@ pub async fn after_api_key_invalidated(
         ApiKeyLifecycleAction::Revoked => AuditEventType::ApiKeyRevoked,
         ApiKeyLifecycleAction::Rotated => AuditEventType::ApiKeyRotated,
     };
-    let _ = emit_audit_critical(
-        state,
-        AuditEvent::new(event_type, details).user(actor_user_uuid.to_string()),
-    )
-    .await;
+    if let Some(actor) = actor_user_uuid {
+        let _ = emit_audit_critical(
+            state,
+            AuditEvent::new(event_type, details).user(actor.to_string()),
+        )
+        .await;
+    }
     if terminated > 0 {
         mcp_recheck::notify_policy_changed(state, decided_by).await;
     }

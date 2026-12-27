@@ -11,9 +11,9 @@ use crate::ipc::correlated::{CorrelatedIpcCore, CorrelatedIpcErrorExt, deliver_o
 use shared::messages::{
     AccessCheckResult, AccessCheckResultEntry, AccessRequest as AccessReq,
     AccessResponse as AccessResp, AccessRuleData, AccessRuleInfo, AccessibleGroupEntry,
-    AccessibleSecretGroupEntry, ApprovalDecisionKind, ApprovalDenyReason, AssetGroupInfo,
-    EwsDecisionKind, EwsDenyReason, GroupOption, IpcPage, IpcPageParams, Message, RbacResult,
-    SecretAccessRuleData, SecretAccessRuleInfo, SecretGroupInfo, SessionAccessDecision,
+    AccessibleSecretGroupEntry, AnnouncedRule, ApprovalDecisionKind, ApprovalDenyReason,
+    AssetGroupInfo, EwsDecisionKind, EwsDenyReason, GroupOption, IpcPage, IpcPageParams, Message,
+    RbacResult, SecretAccessRuleData, SecretAccessRuleInfo, SecretGroupInfo, SessionAccessDecision,
     SessionAccessIntent, VaubanGroupInfo,
 };
 use std::collections::HashMap;
@@ -80,6 +80,16 @@ pub struct AccessIpcClient {
     core: CorrelatedIpcCore,
     pending_requests: StdMutex<HashMap<u64, oneshot::Sender<RbacResult>>>,
     pending_access_requests: StdMutex<HashMap<u64, oneshot::Sender<AccessResp>>>,
+}
+
+/// A deletion refused because it would take an MCP rule that is not in the
+/// audit log is a conflict; any other refusal keeps its words.
+fn delete_refused(said: String) -> AppError {
+    if said == shared::mcp_policy::RULE_CHANGED_SINCE {
+        AppError::Conflict(said)
+    } else {
+        AppError::Ipc(said)
+    }
 }
 
 impl AccessIpcClient {
@@ -958,15 +968,22 @@ impl AccessIpcClient {
         }
     }
 
-    pub async fn delete_access_rule(&self, uuid: &str) -> AppResult<()> {
+    /// `announced`: the MCP rule and its version, as the audit log
+    /// has them. `Conflict`: an MCP rule that is not among them would go.
+    pub async fn delete_access_rule(
+        &self,
+        uuid: &str,
+        announced: Option<AnnouncedRule>,
+    ) -> AppResult<()> {
         let resp = self
             .send_access_request(AccessReq::DeleteAccessRule {
                 uuid: uuid.to_string(),
+                announced,
             })
             .await?;
         match resp {
             AccessResp::Deleted(Ok(())) => Ok(()),
-            AccessResp::Deleted(Err(e)) => Err(AppError::Ipc(e)),
+            AccessResp::Deleted(Err(e)) => Err(delete_refused(e)),
             AccessResp::Error(e) => Err(AppError::Ipc(e)),
             _ => Err(AppError::Ipc("unexpected response".to_string())),
         }
@@ -1054,15 +1071,22 @@ impl AccessIpcClient {
         }
     }
 
-    pub async fn delete_vauban_group(&self, uuid: &str) -> AppResult<()> {
+    /// `announced`: the MCP rules that go with it, and their versions, as the audit log
+    /// has them. `Conflict`: an MCP rule that is not among them would go.
+    pub async fn delete_vauban_group(
+        &self,
+        uuid: &str,
+        announced: Vec<AnnouncedRule>,
+    ) -> AppResult<()> {
         let resp = self
             .send_access_request(AccessReq::DeleteVaubanGroup {
                 uuid: uuid.to_string(),
+                announced,
             })
             .await?;
         match resp {
             AccessResp::Deleted(Ok(())) => Ok(()),
-            AccessResp::Deleted(Err(e)) => Err(AppError::Ipc(e)),
+            AccessResp::Deleted(Err(e)) => Err(delete_refused(e)),
             AccessResp::Error(e) => Err(AppError::Ipc(e)),
             _ => Err(AppError::Ipc("unexpected response".to_string())),
         }
@@ -1234,15 +1258,22 @@ impl AccessIpcClient {
         }
     }
 
-    pub async fn delete_asset_group(&self, uuid: &str) -> AppResult<()> {
+    /// `announced`: the MCP rules that go with it, and their versions, as the audit log
+    /// has them. `Conflict`: an MCP rule that is not among them would go.
+    pub async fn delete_asset_group(
+        &self,
+        uuid: &str,
+        announced: Vec<AnnouncedRule>,
+    ) -> AppResult<()> {
         let resp = self
             .send_access_request(AccessReq::DeleteAssetGroup {
                 uuid: uuid.to_string(),
+                announced,
             })
             .await?;
         match resp {
             AccessResp::Deleted(Ok(())) => Ok(()),
-            AccessResp::Deleted(Err(e)) => Err(AppError::Ipc(e)),
+            AccessResp::Deleted(Err(e)) => Err(delete_refused(e)),
             AccessResp::Error(e) => Err(AppError::Ipc(e)),
             _ => Err(AppError::Ipc("unexpected response".to_string())),
         }

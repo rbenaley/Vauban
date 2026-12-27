@@ -390,7 +390,13 @@ pub async fn delete_access_rule(
 
     let change = mcp.then(|| RuleChange::deletion(&previous, &user.uuid));
     announce(&state, change.as_ref()).await?;
-    let deleted = state.access_client.delete_access_rule(&rule_uuid_str).await;
+    let deleted = state
+        .access_client
+        .delete_access_rule(
+            &rule_uuid_str,
+            change.as_ref().and_then(RuleChange::announced_rule),
+        )
+        .await;
     corrected(&state, change.as_ref(), deleted)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;

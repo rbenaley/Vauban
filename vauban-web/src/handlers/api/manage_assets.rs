@@ -671,16 +671,17 @@ pub async fn update_asset(
             crate::services::mcp_session::MCP_SECRET_NEEDS_RETYPING
         );
     }
-    let audit_details = if mcp_upstream_moved {
-        crate::services::mcp_session::mcp_upstream_change_details(
-            &existing,
-            &new_hostname,
-            new_port,
-            &existing.connection_config,
+    let moved = mcp_upstream_moved.then(|| {
+        RuleChange::server_moved(
+            &crate::services::mcp_session::mcp_upstream_change_details(
+                &existing,
+                &new_hostname,
+                new_port,
+                &existing.connection_config,
+            ),
+            &user.uuid,
         )
-    } else {
-        format!(r#"{{"asset":"{asset_uuid}","via":"api"}}"#)
-    };
+    });
 
     let strip = |s: &str| -> String {
         ammonia::Builder::new()
@@ -701,12 +702,28 @@ pub async fn update_asset(
     // live user row) collapses to the muted em-dash on render.
     let actor_id = crate::services::audit_authors::resolve_actor_id(&mut conn, &user.uuid).await;
 
+    // Where the agents' calls go is in the audit log first, with no
+    // connection held meanwhile.
+    if let Some(change) = &moved {
+        drop(conn);
+        if let Err(said) = change.announce(&state).await {
+            handle_error!(StatusCode::SERVICE_UNAVAILABLE, said);
+        }
+        conn = match state.db_pool.get().await {
+            Ok(conn) => conn,
+            Err(_) => {
+                change.not_written(&state).await;
+                handle_error!(StatusCode::SERVICE_UNAVAILABLE, "Database unavailable");
+            }
+        };
+    }
+
     // Written only over the row this request read and validated
     // against (`updated_at` is stamped by every edit and every pin). A
     // request that gives no hostname, port or status takes them from
     // that row: over a row changed since, it would put the old values
     // back.
-    let asset: Asset = match diesel::update(
+    let written: diesel::QueryResult<Asset> = diesel::update(
         assets
             .filter(uuid.eq(asset_uuid))
             .filter(updated_at.eq(existing.updated_at)),
@@ -737,8 +754,19 @@ pub async fn update_asset(
         crate::schema::assets::db_route_revision.eq(new_route_columns.as_ref().map(|c| c.3)),
     ))
     .get_result(&mut conn)
-    .await
-    {
+    .await;
+    if let (Err(_), Some(change)) = (&written, &moved) {
+        // The audit takes its time: no connection waits for it.
+        drop(conn);
+        change.not_written(&state).await;
+        conn = match state.db_pool.get().await {
+            Ok(conn) => conn,
+            Err(_) => {
+                handle_error!(StatusCode::SERVICE_UNAVAILABLE, "Database unavailable");
+            }
+        };
+    }
+    let asset: Asset = match written {
         Ok(a) => a,
         // No row: the asset was edited, pinned or deleted since it was
         // read above. Nothing is written and nothing is audited.
@@ -794,14 +822,16 @@ pub async fn update_asset(
         }
     }
 
-    crate::services::emit_audit(
-        &state,
-        crate::ipc::AuditEvent::new(
-            shared::messages::AuditEventType::AssetUpdated,
-            audit_details,
-        )
-        .user(user.uuid.clone()),
-    );
+    if moved.is_none() {
+        crate::services::emit_audit(
+            &state,
+            crate::ipc::AuditEvent::new(
+                shared::messages::AuditEventType::AssetUpdated,
+                format!(r#"{{"asset":"{asset_uuid}","via":"api"}}"#),
+            )
+            .user(user.uuid.clone()),
+        );
+    }
     let detail = detail_of(&mut conn, asset.clone()).await;
     // Given back before the visits are cut: each cut takes its own.
     drop(conn);

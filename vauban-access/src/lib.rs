@@ -23,6 +23,7 @@ pub mod iacs;
 pub mod mandate;
 mod mandate_grant;
 pub mod mcp_pdp;
+pub mod mcp_rule_delete;
 pub mod mcp_rule_tools;
 pub mod peer_authz;
 pub mod secrets;

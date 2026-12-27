@@ -378,7 +378,7 @@ fn sections_from_group_catalog(
         let asset_label = t.asset_names.join(" · ");
         let tool = McpMatrixTool {
             name: t.name,
-            description: t.description,
+            description: shared::mcp_args_view::visible(&t.description),
             mode,
             asset_label,
             shared: shared_name,
@@ -1220,7 +1220,11 @@ pub async fn delete_mcp_access_rule_web(
             &format!("/sessions/mcp/access/{uuid_str}"),
         );
     }
-    match state.access_client.delete_access_rule(&uuid_str).await {
+    match state
+        .access_client
+        .delete_access_rule(&uuid_str, change.announced_rule())
+        .await
+    {
         Ok(()) => {
             let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
                 &state,
@@ -1236,6 +1240,14 @@ pub async fn delete_mcp_access_rule_web(
                 &headers,
                 flash.success("MCP access rule deleted"),
                 "/sessions/mcp/access",
+            )
+        }
+        Err(AppError::Conflict(said)) => {
+            change.not_written(&state).await;
+            htmx_or_flash_redirect(
+                &headers,
+                flash.error(said),
+                &format!("/sessions/mcp/access/{uuid_str}"),
             )
         }
         Err(e) => {

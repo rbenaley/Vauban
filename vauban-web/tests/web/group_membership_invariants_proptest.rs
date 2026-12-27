@@ -201,6 +201,7 @@ async fn cleanup(pool: &TestPool, group_uuid: &str, user_ids: &[i32]) {
         pool,
         AccessRequest::DeleteVaubanGroup {
             uuid: group_uuid.to_string(),
+            announced: Vec::new(),
         },
     )
     .await;
@@ -301,6 +302,7 @@ async fn run_scenario(ops: Vec<Op>) {
         &pool,
         AccessRequest::DeleteVaubanGroup {
             uuid: group.uuid.clone(),
+            announced: Vec::new(),
         },
     )
     .await;

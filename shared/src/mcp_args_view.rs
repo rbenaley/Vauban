@@ -35,6 +35,11 @@ pub fn visible(text: &str) -> String {
     out
 }
 
+/// Whether [`visible`] changes `text`: it holds a character that does not show.
+pub fn holds_hidden(text: &str) -> bool {
+    text.chars().any(|c| c != '\n' && hidden(c))
+}
+
 /// Characters that separate or start commands in a shell or a script.
 const COMMAND_CHARS: &[char] = &[
     ' ', '\t', '\n', '\r', ';', '|', '&', '$', '`', '(', '<', '>',

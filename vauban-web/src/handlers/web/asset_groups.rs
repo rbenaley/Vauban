@@ -3,7 +3,7 @@
 /// Asset group table operations delegate to AccessIpcClient when available,
 /// with fallback to direct SQL when IPC is not configured.
 use super::*;
-use crate::services::mcp_rule_audit::{RuleChange, announce_group_deletion};
+use crate::services::mcp_rule_audit::{RuleChange, announce_group_deletion, announced_rules};
 
 /// Parse an RFC3339 timestamp and render it in the browser timezone
 /// using the canonical minute-precision format (`"2026-05-08 22:14 CEST"`,
@@ -567,6 +567,15 @@ async fn not_joined(state: &AppState, joining: &[(i32, RuleChange)]) {
     }
 }
 
+/// The database failed after `added` assets joined: those that did not are
+/// corrected, and the rules that now cover the others apply at once.
+async fn stopped_joining(state: &AppState, joining: &[(i32, RuleChange)], added: usize) {
+    not_joined(state, joining).await;
+    if added > 0 {
+        crate::services::mcp_recheck::recheck_mcp_visits(state).await;
+    }
+}
+
 /// Handle adding assets to a group (supports multiple selection).
 pub async fn asset_group_add_asset(
     State(state): State<AppState>,
@@ -762,7 +771,7 @@ pub async fn asset_group_add_asset(
                 Ok(o) => o.is_some(),
                 Err(_) => {
                     drop(conn);
-                    not_joined(&state, &joining).await;
+                    stopped_joining(&state, &joining, added).await;
                     return flash_redirect(
                         flash.error("Database error. Please try again."),
                         &format!("/assets/manage/groups/{}/add-asset", uuid_str),
@@ -784,7 +793,7 @@ pub async fn asset_group_add_asset(
                 Ok(o) => o.is_some(),
                 Err(_) => {
                     drop(conn);
-                    not_joined(&state, &joining).await;
+                    stopped_joining(&state, &joining, added).await;
                     return flash_redirect(
                         flash.error("Database error. Please try again."),
                         &format!("/assets/manage/groups/{}/add-asset", uuid_str),
@@ -815,7 +824,7 @@ pub async fn asset_group_add_asset(
             Ok(_) => {}
             Err(_) => {
                 drop(conn);
-                not_joined(&state, &joining).await;
+                stopped_joining(&state, &joining, added).await;
                 return flash_redirect(
                     flash.error("Failed to add assets to group. Please try again."),
                     &format!("/assets/manage/groups/{}/add-asset", uuid_str),
@@ -1046,6 +1055,14 @@ pub async fn asset_group_remove_asset(
     )
     .execute(&mut conn)
     .await;
+    if let Ok(1..) = &deleted {
+        let _ = diesel::update(a::assets.filter(a::id.eq(asset_pk)))
+            .set(a::updated_at.eq(chrono::Utc::now()))
+            .execute(&mut conn)
+            .await;
+    }
+    // The audit takes its time: no connection waits for it.
+    drop(conn);
 
     if let (Some(change), Ok(0) | Err(_)) = (&announced, &deleted) {
         change.not_written(&state).await;
@@ -1057,11 +1074,6 @@ pub async fn asset_group_remove_asset(
             &format!("/assets/manage/groups/{}", group_uuid),
         ),
         Ok(_) => {
-            let _ = diesel::update(a::assets.filter(a::id.eq(asset_pk)))
-                .set(a::updated_at.eq(chrono::Utc::now()))
-                .execute(&mut conn)
-                .await;
-            drop(conn);
             if announced.is_none() {
                 crate::services::emit_audit(
                     &state,
@@ -1646,7 +1658,9 @@ pub async fn delete_asset_group_web(
             };
             let _ = empty_group_without_mcp(&mut conn, group_info.id).await;
         }
-        let deleted = client.delete_asset_group(&uuid_str).await;
+        let deleted = client
+            .delete_asset_group(&uuid_str, announced_rules(&rules))
+            .await;
         if let Err(e) = &deleted {
             for rule in &rules {
                 rule.failed(&state, e).await;
@@ -1682,6 +1696,11 @@ pub async fn delete_asset_group_web(
                 "/assets/manage/groups",
             )
         }
+        Err(AppError::Conflict(said)) => htmx_or_flash_redirect(
+            &headers,
+            flash.error(said),
+            &format!("/assets/manage/groups/{}", uuid_str),
+        ),
         Err(e) => {
             tracing::error!("Failed to delete asset group: {}", e);
             htmx_or_flash_redirect(

@@ -8,9 +8,9 @@ use diesel_async::scoped_futures::ScopedFutureExt;
 use shared::mcp_policy::{McpRuleToolColumns, effective_callable_tools};
 use shared::messages::{
     AccessCheckResult, AccessCheckResultEntry, AccessRequest, AccessResponse, AccessRuleData,
-    AccessRuleInfo, AccessibleGroupEntry, ApprovalDecisionKind, ApprovalDenyReason, AssetGroupInfo,
-    DEFAULT_IPC_PAGE_LIMIT, GroupOption, IpcPage, IpcPageParams, MAX_IPC_PAGE_LIMIT,
-    VaubanGroupInfo,
+    AccessRuleInfo, AccessibleGroupEntry, AnnouncedRule, ApprovalDecisionKind, ApprovalDenyReason,
+    AssetGroupInfo, DEFAULT_IPC_PAGE_LIMIT, GroupOption, IpcPage, IpcPageParams,
+    MAX_IPC_PAGE_LIMIT, VaubanGroupInfo,
 };
 use shared::session_token::{
     SessionToken, SessionTokenParams, TOKEN_TTL_SECONDS_MCP, TokenIssuerKey,
@@ -21,6 +21,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::db::{DbConnection, DbPool};
+use crate::mcp_rule_delete::{Going, delete_announced};
 use crate::mcp_rule_tools::{RuleToolsError, lock_rule_tools, validate_rule_tools};
 use crate::schema::{
     access_rules, approval_audit_log, asset_asset_groups, asset_groups, assets, proxy_sessions,
@@ -129,8 +130,8 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             actor_uuid,
             held,
         } => handle_update_access_rule(&mut conn, &uuid, data, actor_uuid.as_deref(), held).await,
-        AccessRequest::DeleteAccessRule { uuid } => {
-            handle_delete_access_rule(&mut conn, &uuid).await
+        AccessRequest::DeleteAccessRule { uuid, announced } => {
+            handle_delete_access_rule(&mut conn, &uuid, announced).await
         }
 
         AccessRequest::CreateVaubanGroup { name, description } => {
@@ -148,8 +149,8 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             name,
             description,
         } => handle_update_vauban_group(&mut conn, &uuid, &name, description.as_deref()).await,
-        AccessRequest::DeleteVaubanGroup { uuid } => {
-            handle_delete_vauban_group(&mut conn, &uuid).await
+        AccessRequest::DeleteVaubanGroup { uuid, announced } => {
+            handle_delete_vauban_group(&mut conn, &uuid, &announced).await
         }
 
         AccessRequest::AddGroupMember { group_id, user_id } => {
@@ -210,8 +211,8 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             )
             .await
         }
-        AccessRequest::DeleteAssetGroup { uuid } => {
-            handle_delete_asset_group(&mut conn, &uuid).await
+        AccessRequest::DeleteAssetGroup { uuid, announced } => {
+            handle_delete_asset_group(&mut conn, &uuid, &announced).await
         }
 
         AccessRequest::ListUserGroupOptions { page } => {
@@ -2425,21 +2426,23 @@ async fn handle_update_access_rule(
     }
 }
 
-async fn handle_delete_access_rule(conn: &mut DbConnection, uuid_str: &str) -> AccessResponse {
+async fn handle_delete_access_rule(
+    conn: &mut DbConnection,
+    uuid_str: &str,
+    announced: Option<AnnouncedRule>,
+) -> AccessResponse {
     let rule_uuid = match parse_uuid(uuid_str) {
         Ok(u) => u,
         Err(e) => return AccessResponse::Deleted(Err(e)),
     };
 
-    match diesel::delete(access_rules::table.filter(access_rules::uuid.eq(rule_uuid)))
-        .execute(conn)
-        .await
-    {
+    match delete_announced(conn, Going::Rule(rule_uuid), announced.as_slice()).await {
         Ok(0) => AccessResponse::Deleted(Err(format!("Access rule {} not found", uuid_str))),
         Ok(_) => {
             info!(uuid = %uuid_str, "Access rule deleted");
             AccessResponse::Deleted(Ok(()))
         }
+        Err(e @ RuleToolsError::Changed) => AccessResponse::Deleted(Err(e.to_string())),
         Err(e) => AccessResponse::Deleted(Err(format!("Failed to delete access rule: {}", e))),
     }
 }
@@ -2718,7 +2721,11 @@ async fn handle_update_vauban_group(
     }
 }
 
-async fn handle_delete_vauban_group(conn: &mut DbConnection, uuid_str: &str) -> AccessResponse {
+async fn handle_delete_vauban_group(
+    conn: &mut DbConnection,
+    uuid_str: &str,
+    announced: &[AnnouncedRule],
+) -> AccessResponse {
     let group_uuid = match parse_uuid(uuid_str) {
         Ok(u) => u,
         Err(e) => return AccessResponse::Deleted(Err(e)),
@@ -2761,15 +2768,13 @@ async fn handle_delete_vauban_group(conn: &mut DbConnection, uuid_str: &str) -> 
         )));
     }
 
-    match diesel::delete(vauban_groups::table.filter(vauban_groups::uuid.eq(group_uuid)))
-        .execute(conn)
-        .await
-    {
+    match delete_announced(conn, Going::UserGroup(group_uuid), announced).await {
         Ok(0) => AccessResponse::Deleted(Err(format!("Group {} not found", uuid_str))),
         Ok(_) => {
             info!(uuid = %uuid_str, "Vauban group deleted");
             AccessResponse::Deleted(Ok(()))
         }
+        Err(e @ RuleToolsError::Changed) => AccessResponse::Deleted(Err(e.to_string())),
         Err(e) => AccessResponse::Deleted(Err(format!("Failed to delete group: {}", e))),
     }
 }
@@ -3257,21 +3262,23 @@ async fn handle_update_asset_group(
     }
 }
 
-async fn handle_delete_asset_group(conn: &mut DbConnection, uuid_str: &str) -> AccessResponse {
+async fn handle_delete_asset_group(
+    conn: &mut DbConnection,
+    uuid_str: &str,
+    announced: &[AnnouncedRule],
+) -> AccessResponse {
     let group_uuid = match parse_uuid(uuid_str) {
         Ok(u) => u,
         Err(e) => return AccessResponse::Deleted(Err(e)),
     };
 
-    match diesel::delete(asset_groups::table.filter(asset_groups::uuid.eq(group_uuid)))
-        .execute(conn)
-        .await
-    {
+    match delete_announced(conn, Going::AssetGroup(group_uuid), announced).await {
         Ok(0) => AccessResponse::Deleted(Err(format!("Asset group {} not found", uuid_str))),
         Ok(_) => {
             info!(uuid = %uuid_str, "Asset group deleted");
             AccessResponse::Deleted(Ok(()))
         }
+        Err(e @ RuleToolsError::Changed) => AccessResponse::Deleted(Err(e.to_string())),
         Err(e) => AccessResponse::Deleted(Err(format!("Failed to delete asset group: {}", e))),
     }
 }
@@ -4778,6 +4785,7 @@ mod tests {
             pool,
             AccessRequest::DeleteAccessRule {
                 uuid: uuid.to_string(),
+                announced: None,
             },
         )
         .await;
@@ -4788,6 +4796,7 @@ mod tests {
             pool,
             AccessRequest::DeleteVaubanGroup {
                 uuid: uuid.to_string(),
+                announced: Vec::new(),
             },
         )
         .await;
@@ -4798,6 +4807,7 @@ mod tests {
             pool,
             AccessRequest::DeleteAssetGroup {
                 uuid: uuid.to_string(),
+                announced: Vec::new(),
             },
         )
         .await;
@@ -4891,6 +4901,7 @@ mod tests {
             &pool,
             AccessRequest::DeleteVaubanGroup {
                 uuid: group.uuid.clone(),
+                announced: Vec::new(),
             },
         )
         .await;

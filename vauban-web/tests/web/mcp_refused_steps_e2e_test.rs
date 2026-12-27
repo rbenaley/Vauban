@@ -44,7 +44,7 @@ use crate::web::mcp_visits_end_e2e_test::{all_end, post, row, three_visits};
 const END: &str = "UPDATE \"proxy_sessions\"";
 
 /// Refuse the next `times` writes on visit `id`, while `work` runs.
-async fn refusing_visit<T>(
+pub(crate) async fn refusing_visit<T>(
     app: &TestApp,
     id: i32,
     times: usize,
@@ -157,7 +157,7 @@ async fn battle_a_visit_the_database_refuses_to_end_holds_back_no_other() {
                     &state,
                     key,
                     owner.id,
-                    &actor,
+                    Some(&actor),
                     ApiKeyLifecycleAction::Revoked,
                 );
                 refusing_visit(app, stuck, 1, end).await;

@@ -344,6 +344,26 @@ pub async fn login(
             if state.config.auth.ldaps.jit_enabled() {
                 match ldap_authenticate(&state, bind_username, &request.password).await {
                     LdapCredentialResult::Succeeded { search } => {
+                        // An account a drift of an MCP visit deleted does not
+                        // come back by itself; unreadable is not "no".
+                        if crate::services::mcp_drift_hold::account_deleted(
+                            &mut conn,
+                            bind_username,
+                        )
+                        .await
+                        .map_err(AppError::Database)?
+                        {
+                            emit_audit(
+                                &state,
+                                AuditEvent::new(
+                                    AuditEventType::AuthFailure,
+                                    r#"{"reason":"account_deleted_by_mandate_drift"}"#,
+                                )
+                                .user(&request.username)
+                                .ip(Some(client_addr.ip())),
+                            );
+                            return login_error_response(htmx, LoginErrorKind::InvalidCredentials);
+                        }
                         ldap_search = search;
                         jit_provision_ldap_user(&mut conn, bind_username).await?
                     }

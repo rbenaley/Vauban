@@ -28,6 +28,7 @@
 //! `wss://` or `WebSocket`. The admin zone is structurally session-free.
 use super::*;
 use crate::models::asset::{Asset, AssetStatus, AssetType};
+use crate::services::mcp_rule_audit::RuleChange;
 
 const ASSETS_PER_PAGE: i64 = 30;
 
@@ -2485,6 +2486,54 @@ pub async fn update_asset_web(
         form.port,
         &connection_config,
     );
+    // Where the agents' calls go, and whose identity goes with them: in the
+    // audit log first, with no connection held meanwhile.
+    let mut moved = None;
+    if mcp_upstream_moved {
+        drop(conn);
+        let change = RuleChange::server_moved(
+            &crate::services::mcp_session::mcp_upstream_change_details(
+                &existing,
+                form.hostname.trim(),
+                form.port,
+                &connection_config,
+            ),
+            &auth_user.uuid,
+        );
+        let refused = match change.announce(&state).await {
+            Err(said) => Some((said, "audit_not_confirmed")),
+            Ok(()) => None,
+        };
+        let again = match refused {
+            Some(refused) => Err(refused),
+            None => match state.db_pool.get().await {
+                Ok(conn) => Ok(conn),
+                Err(_) => {
+                    change.not_written(&state).await;
+                    Err((
+                        "Database connection error. Please try again.",
+                        "database_error",
+                    ))
+                }
+            },
+        };
+        conn = match again {
+            Ok(conn) => conn,
+            Err((said, reason)) => {
+                if let Some(details) = forwarding.as_ref() {
+                    crate::services::mcp_identity_key::correct_forwarding(
+                        &state,
+                        &auth_user.uuid,
+                        details,
+                        reason,
+                    )
+                    .await;
+                }
+                return htmx_or_flash_redirect(&headers, flash.error(said), &edit_path);
+            }
+        };
+        moved = Some(change);
+    }
 
     // Written only over the row this request read and validated the
     // form against (`updated_at` is stamped by every edit and every
@@ -2528,6 +2577,9 @@ pub async fn update_asset_web(
         Err(_) => Some("database_error"),
         Ok(_) => None,
     };
+    if let (Some(_), Some(change)) = (lost, &moved) {
+        change.not_written(&state).await;
+    }
     if let (Some(reason), Some(details)) = (lost, forwarding.as_ref()) {
         crate::services::mcp_identity_key::correct_forwarding(
             &state,
@@ -2547,24 +2599,16 @@ pub async fn update_asset_web(
             &format!("/assets/manage/{asset_uuid}/edit"),
         ),
         Ok(_) => {
-            let details = if mcp_upstream_moved {
-                crate::services::mcp_session::mcp_upstream_change_details(
-                    &existing,
-                    form.hostname.trim(),
-                    form.port,
-                    &connection_config,
-                )
-            } else {
-                format!(r#"{{"asset":"{asset_uuid}"}}"#)
-            };
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AssetUpdated,
-                    details,
-                )
-                .user(auth_user.uuid.clone()),
-            );
+            if moved.is_none() {
+                crate::services::emit_audit(
+                    &state,
+                    crate::ipc::AuditEvent::new(
+                        shared::messages::AuditEventType::AssetUpdated,
+                        format!(r#"{{"asset":"{asset_uuid}"}}"#),
+                    )
+                    .user(auth_user.uuid.clone()),
+                );
+            }
             if mcp_upstream_moved {
                 crate::services::session_termination::end_visits_on_reconfigured_asset(
                     &state,

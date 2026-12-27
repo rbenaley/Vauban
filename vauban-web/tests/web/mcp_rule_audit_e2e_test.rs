@@ -25,7 +25,7 @@ use crate::web::mcp_rule_prune_e2e_test::{
 };
 use crate::web::mcp_visits_end_e2e_test::{row, three_visits};
 
-async fn post(
+pub(crate) async fn post(
     app: &TestApp,
     server: &TestServer,
     who: &TestUser,
@@ -56,7 +56,7 @@ async fn save(app: &TestApp, server: &TestServer, f: &Fixture, path: &str) -> St
     flash_of(&post(app, server, &f.admin, path, &form).await)
 }
 
-async fn rules_of(app: &TestApp, f: &Fixture) -> i64 {
+pub(crate) async fn rules_of(app: &TestApp, f: &Fixture) -> i64 {
     let mut conn = app.get_conn().await;
     access_rules::table
         .filter(access_rules::user_group_id.eq(f.ug_id))
@@ -84,7 +84,7 @@ async fn api_create(app: &TestApp, server: &TestServer, f: &Fixture, protocol: &
         .as_u16()
 }
 
-fn lines(log: &AuditLog, of: AuditEventType) -> Vec<Value> {
+pub(crate) fn lines(log: &AuditLog, of: AuditEventType) -> Vec<Value> {
     log.lock()
         .unwrap()
         .iter()
@@ -126,7 +126,7 @@ async fn attack_no_mcp_rule_is_saved_without_its_audit_line() {
     test_db::cleanup(&mut conn).await;
 }
 
-async fn api_delete(app: &TestApp, server: &TestServer, f: &Fixture, rule: Uuid) -> u16 {
+pub(crate) async fn api_delete(app: &TestApp, server: &TestServer, f: &Fixture, rule: Uuid) -> u16 {
     server
         .delete(&format!("/api/v1/access-rules/{rule}"))
         .add_header(AUTHORIZATION, app.api_key_header(&f.admin.api_key))
@@ -979,7 +979,10 @@ async fn e2e_an_unknown_error_is_checked_before_the_log_says_not_applied() {
         assert_eq!(said[0]["applied"], false);
         assert_eq!(said[0]["reason"], "not_written");
     }
-    access.delete_access_rule(&r.to_string()).await.unwrap();
+    access
+        .delete_access_rule(&r.to_string(), deletion.announced_rule())
+        .await
+        .unwrap();
     assert!(deletion.failed(&state, &error).await, "gone");
     assert_eq!(lines(&log, AuditEventType::AccessRuleDeleted).len(), 1);
     let mut conn = app.get_conn().await;
