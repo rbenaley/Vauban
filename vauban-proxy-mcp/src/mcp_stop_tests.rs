@@ -109,7 +109,7 @@ fn seals(worm: &mut mpsc::UnboundedReceiver<Message>) -> Vec<Value> {
 /// asks unless `silent`.
 struct Supervisor {
     pipe: Arc<IpcChannel>,
-    control: tokio::task::JoinHandle<()>,
+    control: tokio::task::JoinHandle<ExitCode>,
     stopped: Arc<AtomicBool>,
     _leaf_socket: std::os::fd::OwnedFd,
 }
@@ -186,10 +186,11 @@ impl Supervisor {
         self.pipe
             .send(&Message::Control(ControlMessage::Shutdown))
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), self.control)
+        let code = tokio::time::timeout(Duration::from_secs(10), self.control)
             .await
             .expect("the loop stops")
             .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
         self.stopped.store(true, Ordering::SeqCst);
         asked.elapsed()
     }
@@ -679,7 +680,7 @@ async fn attack_work_that_never_ends_is_left_at_its_time() {
     sup.send(&Message::Control(ControlMessage::Shutdown))
         .unwrap();
     let asked = Instant::now();
-    supervisor_control_loop(
+    let code = supervisor_control_loop(
         leaf,
         shutdown_tx,
         None,
@@ -688,6 +689,7 @@ async fn attack_work_that_never_ends_is_left_at_its_time() {
         std::future::pending(),
     )
     .await;
+    assert_eq!(code, ExitCode::SUCCESS);
     stopped.recv().await.unwrap();
     assert!(asked.elapsed() >= STOP_WORK_LIMIT);
     assert!(asked.elapsed() < Duration::from_secs(10));

@@ -876,6 +876,30 @@ mod tests {
         assert!(send_reply(&service, 8, AccessResponse::Error("x".into())).is_err());
     }
 
+    /// Without a database every request is answered, under its own number.
+    #[test]
+    fn a_request_without_a_database_is_answered_an_error() {
+        let (web, service) = IpcChannel::pair().unwrap();
+        let request = Message::AccessRequest {
+            request_id: 9,
+            request: shared::messages::AccessRequest::ListAccessRules {
+                page: shared::messages::IpcPageParams {
+                    limit: 0,
+                    offset: 0,
+                },
+            },
+        };
+        handle_message(&service, &mut ServiceState::default(), request).unwrap();
+        let Message::AccessResponse {
+            request_id,
+            response: AccessResponse::Error(said),
+        } = web.recv().unwrap()
+        else {
+            panic!("an error");
+        };
+        assert_eq!((request_id, said.as_str()), (9, "Database not configured"));
+    }
+
     // ==================== Basic Tests ====================
 
     #[test]

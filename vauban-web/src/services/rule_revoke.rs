@@ -224,7 +224,8 @@ struct Shortened {
     expires_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// The row, then the proxy, which keeps its own copy of the end.
+/// The row, then the proxy, which keeps its own copy of the end. A row that
+/// has it already is told again: the proxy may have missed it.
 async fn shorten_now(state: &AppState, grant: uuid::Uuid) -> AppResult<()> {
     let mut conn = connection(state).await?;
     let shortened: Vec<Shortened> = diesel::sql_query(
@@ -234,7 +235,7 @@ async fn shorten_now(state: &AppState, grant: uuid::Uuid) -> AppResult<()> {
          AND v.user_id = g.user_id AND v.asset_id = g.asset_id \
          AND v.session_type = 'mcp' AND v.status = ANY($2) \
          AND COALESCE(v.metadata->'mcp_grant'->>'uuid', g.uuid::text) = g.uuid::text \
-         AND (v.expires_at IS NULL OR v.expires_at > g.expires_at) \
+         AND (v.expires_at IS NULL OR v.expires_at >= g.expires_at) \
          RETURNING v.uuid, v.expires_at",
     )
     .bind::<diesel::sql_types::Uuid, _>(grant)

@@ -145,15 +145,10 @@ vauban-web/src/tasks/cleanup.rs:~Err(e) => error!(error = %e, "Failed to release
 # The header itself is tested (a_signed_identity_rides_every_request_and_verifies).
 vauban-proxy-mcp/src/upstream_http.rs:~UpstreamError::Protocol("signed identity is not a header value".into())
 vauban-proxy-mcp/src/upstream_http.rs:673
-# Fail-closed branches of the JSON Schema checker that no input reaches:
-# - 1275: `decimal()` fails only if Rust's `{:e}` text of a finite f64 did
-#   not parse back (an integer is always exact); `num()` already refuses
-#   NaN and infinities. multipleOf on floats is tested
-#   (multiple_of_is_exact, fractional_multiples_are_exact_or_refused).
-# - 1612: a pattern the compiled schema does not hold; compile() scans
+# Fail-closed branch of the JSON Schema checker that no input reaches:
+# a pattern the compiled schema does not hold; compile() scans
 #   every `pattern` and `patternProperties` key, $ref targets included,
 #   before a Compiled exists, and refuses the schema if one does not build.
-shared/src/json_schema.rs:1280  # `return None;` when a number has no exact decimal form
 shared/src/json_schema.rs:1615  # `return Ok(false);` for a pattern that was never compiled
 
 # run_service needs the vault master key file, the supervisor's pipe fds
@@ -219,20 +214,20 @@ vauban-proxy-mcp/src/fd_passing.rs:~Err(e) => warn!(attempt, error = %e, "mcp_pr
 # (the binary, profiled). Its dev HTTP-only mode (no supervisor, web or data
 # pipe) has no listener and never exits by itself; a killed process writes
 # no coverage profile, so the lines only that mode reaches stay unmeasured.
-vauban-proxy-mcp/src/main.rs:6369  # `}`: vault IPC absent and not supervised
-vauban-proxy-mcp/src/main.rs:6393  # `warn!(`: token key missing, not supervised
-vauban-proxy-mcp/src/main.rs:6394  # its field and its sentence
-vauban-proxy-mcp/src/main.rs:6395
-vauban-proxy-mcp/src/main.rs:6419  # `warn!(`: AccessGuard not wired, not supervised
-vauban-proxy-mcp/src/main.rs:6420  # its field and its sentence
-vauban-proxy-mcp/src/main.rs:6421
-vauban-proxy-mcp/src/main.rs:6422
-vauban-proxy-mcp/src/main.rs:6424  # its `None`
+vauban-proxy-mcp/src/main.rs:6428  # `}`: vault IPC absent and not supervised
+vauban-proxy-mcp/src/main.rs:6452  # `warn!(`: token key missing, not supervised
+vauban-proxy-mcp/src/main.rs:6453  # its field and its sentence
+vauban-proxy-mcp/src/main.rs:6454
+vauban-proxy-mcp/src/main.rs:6478  # `warn!(`: AccessGuard not wired, not supervised
+vauban-proxy-mcp/src/main.rs:6479  # its field and its sentence
+vauban-proxy-mcp/src/main.rs:6480
+vauban-proxy-mcp/src/main.rs:6481
+vauban-proxy-mcp/src/main.rs:6483  # its `None`
 vauban-proxy-mcp/src/main.rs:~drop(tcp_tx);  # no FD passing socket: dev mode only
 vauban-proxy-mcp/src/main.rs:~drop(lease_rx);  # same branch
 vauban-proxy-mcp/src/main.rs:~drop(tcp_rx);  # same branch
 vauban-proxy-mcp/src/main.rs:~let _ = shutdown_rx.recv().await;  # dev mode waits forever
-vauban-proxy-mcp/src/main.rs:6660  # `let _ = shutdown_tx.send(());` after it
+vauban-proxy-mcp/src/main.rs:6724  # `let _ = shutdown_tx.send(());` after it
 # The supervisor's identity never arriving takes the 30 s wall-clock
 # deadline; the wait loop, its Pong, its install and its broken-pipe exit
 # are tested (early_ping_gets_a_zero_stats_pong_then_identity_installs,
@@ -241,14 +236,14 @@ vauban-proxy-mcp/src/main.rs:~timed out waiting for McpTunnelIdentityProvision
 # The sandbox is a no-op on macOS and cannot be made to fail on FreeBSD
 # from a test; its refusal path is the generic one of every leaf.
 vauban-proxy-mcp/src/main.rs:~failed to setup service sandbox
-vauban-proxy-mcp/src/main.rs:6559  # `return ExitCode::FAILURE;`
+vauban-proxy-mcp/src/main.rs:6618  # `return ExitCode::FAILURE;`
 # llvm-cov never counts a tracing field written on a line of its own,
 # though the binary logs it at INFO (the boot tests read that log).
 vauban-proxy-mcp/src/main.rs:~recording_dir = %audit.recording_dir().display(),
 # The web IPC task ends on the shutdown broadcast, which it polls every
 # 50 ms; the process exits as soon as main() returns, often first. The
 # task's run is measured (e2e_full_topology_boots_announces_itself_to_web_and_serves).
-vauban-proxy-mcp/src/main.rs:6634  # [race:});] end of the spawned web_ipc_loop task
+vauban-proxy-mcp/src/main.rs:6697  # [race:});] end of the spawned web_ipc_loop task
 
 # web and access coverage
 # llvm-cov counts the closing brace of the write-through `if let (Some(pool),
@@ -296,12 +291,12 @@ vauban-web/src/services/mcp_discover.rs:834  # closing brace (llvm-cov gap regio
 # The file is listed among MCP files for its MCP recheck; this IACS block is not.
 vauban-web/src/services/policy_recheck.rs:~Ok(_) => {}  # IACS soft-fill matched no row: needs a race with a concurrent delete
 vauban-web/src/services/policy_recheck.rs:~policy_recheck: soft-fill failed  # its log line
-vauban-web/src/services/policy_recheck.rs:273  # unreachable: new_exp = now + DEFAULT_IACS_SESSION_SECONDS, so `now >= new_exp` never holds (IACS code, left unchanged)
+vauban-web/src/services/policy_recheck.rs:272  # unreachable: new_exp = now + DEFAULT_IACS_SESSION_SECONDS, so `now >= new_exp` never holds (IACS code, left unchanged)
+vauban-web/src/services/policy_recheck.rs:273  # same unreachable IACS branch
 vauban-web/src/services/policy_recheck.rs:274  # same unreachable IACS branch
 vauban-web/src/services/policy_recheck.rs:275  # same unreachable IACS branch
 vauban-web/src/services/policy_recheck.rs:276  # same unreachable IACS branch
 vauban-web/src/services/policy_recheck.rs:277  # same unreachable IACS branch
-vauban-web/src/services/policy_recheck.rs:278  # same unreachable IACS branch
 
 # An MCP open that was ended meanwhile: the proxy's pipe breaks between its
 # answer and the terminate. It cannot be produced deterministically; it only
@@ -334,7 +329,7 @@ vauban-web/src/tasks/recording_hydrator.rs:242
 # One time limit per call, and the audit pipe of the MCP proxy.
 vauban-proxy-mcp/src/upstream_http.rs:695  # the time ends while the connection finishes the previous exchange: a request out of time before that is tested (limit_a_request_out_of_time_is_never_written)
 vauban-proxy-mcp/src/audit.rs:782  # the queue is emptied by nobody else between the wait for room and the pop
-vauban-proxy-mcp/src/audit.rs:2161  # only audit events are sent on this channel
+vauban-proxy-mcp/src/audit.rs:2209  # only audit events are sent on this channel
 vauban-proxy-mcp/src/audit.rs:~total, "vauban-audit stopped without answering an MCP audit event"  # field of a log line that runs (llvm-cov gap region)
 vauban-proxy-mcp/src/audit.rs:~MCP audit writer not started  # the OS refusing a thread cannot be provoked under `cargo test`
 
@@ -358,9 +353,9 @@ vauban-proxy-mcp/src/hitl_requests.rs:~return Err(Ended::not_applied(said::NOT_W
 # Only a panic of the spawned task gets there.
 vauban-proxy-mcp/src/main.rs:~.unwrap_or_else(|e| Err(std::io::Error::other(e)));
 # The same in check_step_owned: its task always sends an outcome.
-vauban-proxy-mcp/src/main.rs:1752
-vauban-proxy-mcp/src/main.rs:1753
-vauban-proxy-mcp/src/main.rs:1754
+vauban-proxy-mcp/src/main.rs:1786
+vauban-proxy-mcp/src/main.rs:1787
+vauban-proxy-mcp/src/main.rs:1788
 vauban-web/src/handlers/web/mcp_hitl.rs:~.unwrap_or_else(|e| {
 vauban-web/src/handlers/web/mcp_hitl.rs:~"MCP HITL decision task failed"
 vauban-web/src/handlers/web/mcp_hitl.rs:~NOT_CONFIRMED_MESSAGE.to_string())
@@ -391,7 +386,7 @@ vauban-web/src/handlers/web/sessions.rs:5321
 # The asset read again while a visit opens: the database fails between two
 # queries of one open, after the visit's row is written. A lock on the table
 # stops the row first (its foreign key), so no test can place it.
-vauban-web/src/services/mcp_session.rs:954
+vauban-web/src/services/mcp_session.rs:960
 
 # connect_mcp has read the asset and its rules from the same pool a moment
 # before: only a database lost between the two reads gets here, a race no test
@@ -403,6 +398,7 @@ vauban-web/src/handlers/web/mcp.rs:311
 # its rows are read (the queries around it are tested): code the macro writes.
 vauban-web/src/services/mcp_drift.rs:~#[derive(diesel::QueryableByName)]
 vauban-web/src/services/mcp_drift_hold.rs:~#[derive(QueryableByName)]
+vauban-web/src/services/rule_revoke.rs:~#[derive(diesel::QueryableByName)]
 
 # A spawned task that stops without an answer: only a panic does it, and
 # nothing in these tasks panics. Both only log.
@@ -422,11 +418,11 @@ vauban-proxy-mcp/src/data_pipe.rs:600
 vauban-proxy-mcp/src/data_pipe.rs:601
 # The end of the web IPC task, told to `main`: the process often exits first
 # (same race as the end of that task).
-vauban-proxy-mcp/src/main.rs:6633  # [race:let _ = link_ended.send(code);]
+vauban-proxy-mcp/src/main.rs:6696  # [race:let _ = link_ended.send(code);]
 # A stop that comes between the look at the top of the loop and the read of a
 # pipe web has closed. Both orders at the top are tested
 # (a_closed_control_pipe_ends_the_proxy_unless_vauban_stops).
-vauban-proxy-mcp/src/main.rs:6184  # [race:return ExitCode::SUCCESS;]
+vauban-proxy-mcp/src/main.rs:6243  # [race:return ExitCode::SUCCESS;]
 # Web `fn main` says once that MCP needs the audit; what it changes is tested
 # in the binary (mcp_audit_boot_tests).
 vauban-web/src/main.rs:~vauban_web::services::audit::mcp_needs_the_audit(true);
@@ -438,8 +434,8 @@ vauban-web-evidence/src/hydrator/pipeline.rs:408
 # A plan approved between two looks at the same visit, a few lines apart: the
 # other place that asks access again is driven by
 # attack_a_plan_approved_meanwhile_is_still_checked_by_access.
-vauban-proxy-mcp/src/main.rs:2224  # [race:ask_access = true;]
-vauban-proxy-mcp/src/main.rs:2261  # [race:return ask_access_again(]
+vauban-proxy-mcp/src/main.rs:2258  # [race:ask_access = true;]
+vauban-proxy-mcp/src/main.rs:2295  # [race:return ask_access_again(]
 # The process is about to exit, with the audit pipe already gone; what decides
 # it (all_told) is tested in audit.rs.
 vauban-proxy-mcp/src/main.rs:~vauban-audit has not answered every event before the respawn

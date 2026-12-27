@@ -840,7 +840,11 @@ pub async fn add_group_member_web(
     };
     let added = client.add_group_member(group_info.id, user_id).await;
     if let (Err(e), Some(change)) = (&added, &announced) {
-        change.failed(&state, e).await;
+        // It may have been made: its rules may take away from open visits.
+        if change.failed(&state, e).await {
+            let by = crate::services::session_termination::decided_by(&state, &auth_user.uuid);
+            crate::services::mcp_recheck::notify_policy_changed(&state, by.await).await;
+        }
     }
     match added {
         Ok(_) => {
@@ -996,7 +1000,23 @@ pub async fn remove_group_member_web(
         crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
     )
     .await;
-    match client.remove_group_member(group_info.id, user_id).await {
+    let removed = client.remove_group_member(group_info.id, user_id).await;
+    // The pass right after the removal is the removal's own: the visits it
+    // cuts keep the group for an overturn. Run after an error too: the
+    // removal may have been made, and only its answer lost.
+    let pass = async {
+        let by = crate::services::session_termination::decided_by(&state, &auth_user.uuid).await;
+        crate::services::access_decision::during_group_removal(
+            crate::services::access_decision::GroupRemoval {
+                user_id,
+                group_ids: vec![group_info.id],
+                reasons: crate::services::access_decision::REMOVAL_CUT_REASONS,
+            },
+            crate::services::mcp_recheck::notify_policy_changed(&state, by),
+        )
+        .await;
+    };
+    match removed {
         Ok(_) => {
             crate::services::emit_audit(
                 &state,
@@ -1009,30 +1029,21 @@ pub async fn remove_group_member_web(
                 )
                 .user(auth_user.uuid.clone()),
             );
-            // The pass right after the removal is the removal's own: the
-            // visits it cuts keep the group for an overturn.
-            let decided_by =
-                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await;
-            crate::services::access_decision::during_group_removal(
-                crate::services::access_decision::GroupRemoval {
-                    user_id,
-                    group_ids: vec![group_info.id],
-                    reasons: crate::services::access_decision::REMOVAL_CUT_REASONS,
-                },
-                crate::services::mcp_recheck::notify_policy_changed(&state, decided_by),
-            )
-            .await;
+            pass.await;
             htmx_or_flash_redirect(
                 &headers,
                 flash.success("Member removed successfully"),
                 &format!("/accounts/groups/{}", group_uuid_str),
             )
         }
-        Err(_) => htmx_or_flash_redirect(
-            &headers,
-            flash.error("Failed to remove member. Please try again."),
-            &format!("/accounts/groups/{}", group_uuid_str),
-        ),
+        Err(_) => {
+            pass.await;
+            htmx_or_flash_redirect(
+                &headers,
+                flash.error("Failed to remove member. Please try again."),
+                &format!("/accounts/groups/{}", group_uuid_str),
+            )
+        }
     }
 }
 

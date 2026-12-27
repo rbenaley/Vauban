@@ -98,6 +98,7 @@ vauban-web/src/services/mcp_evidence.rs 99.63
 vauban-web/src/services/mcp_hitl_outcome.rs 100.00
 vauban-web/src/services/mcp_identity_key.rs 100.00
 vauban-web/src/services/mcp_lost_answer.rs 100.00
+vauban-web/src/services/mcp_notice_order.rs 100.00
 vauban-web/src/services/mcp_persist.rs 100.00
 vauban-web/src/services/mcp_rule_audit.rs 100.00
 vauban-web/src/services/mcp_storable.rs 100.00

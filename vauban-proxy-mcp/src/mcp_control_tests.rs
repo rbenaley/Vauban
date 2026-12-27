@@ -19,7 +19,7 @@ struct Control {
     lease_tx: mpsc::Sender<RecordingLeaseReq>,
     tcp_tx: mpsc::UnboundedSender<Message>,
     shutdown_rx: broadcast::Receiver<()>,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<ExitCode>,
 }
 
 impl Control {
@@ -111,10 +111,11 @@ impl Control {
         self.sup
             .send(&Message::Control(ControlMessage::Shutdown))
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), self.task)
+        let code = tokio::time::timeout(Duration::from_secs(5), self.task)
             .await
             .expect("the loop stops on Shutdown")
             .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
         self.shutdown_rx.recv().await.expect("shutdown broadcast");
     }
 }
@@ -155,23 +156,77 @@ async fn a_brokered_upstream_fd_waits_for_its_visit() {
     control.shutdown().await;
 }
 
-/// A refused connect, a success whose FD never arrives, or a success
-/// without an FD-passing socket stash nothing: the visit's open then
-/// fails for want of an upstream rather than use a stray descriptor.
+/// Attack: the descriptor announced for a visit does not come (the process
+/// had none left to receive it with), and its byte is read alone. Nothing
+/// names a descriptor: read on, the next visit would get its neighbour's
+/// connection, or its recording. The loop ends for a respawn.
+#[tokio::test]
+async fn attack_a_descriptor_that_does_not_come_is_never_replaced_by_the_next() {
+    for lease in [false, true] {
+        let control = Control::start(true);
+        let (mut announced, mut reply) = (1, None);
+        if lease {
+            reply = Some(control.lease("visit-1").await);
+            let Message::RecordingFileRequest { request_id, .. } = control.next().await else {
+                panic!("expected RecordingFileRequest");
+            };
+            announced = request_id;
+        }
+        let socket = control.fd_socket.as_ref().unwrap().as_raw_fd();
+        // SAFETY: one byte from a live buffer, to a socket this test owns.
+        let sent = unsafe { libc::send(socket, b"F".as_ptr().cast(), 1, 0) };
+        assert_eq!(sent, 1);
+        control.pass(&tempfile::tempfile().unwrap());
+        let (request_id, session_id, error) = (announced, "visit-1".to_string(), None);
+        let first = if lease {
+            Message::RecordingFileResponse {
+                request_id,
+                session_id,
+                success: true,
+                error,
+            }
+        } else {
+            Message::TcpConnectResponse {
+                request_id,
+                session_id,
+                success: true,
+                error,
+            }
+        };
+        let second = Message::TcpConnectResponse {
+            request_id: 2,
+            session_id: "visit-2".into(),
+            success: true,
+            error: None,
+        };
+        control.sup.send(&first).unwrap();
+        control.sup.send(&second).unwrap();
+        let code = tokio::time::timeout(Duration::from_secs(5), control.task)
+            .await
+            .expect("the loop ends")
+            .unwrap();
+        assert_eq!(code, ExitCode::from(EXIT_CODE_RESPAWN as u8));
+        assert!(control.pending.lock().await.is_empty(), "lease: {lease}");
+        if let Some(reply) = reply {
+            assert!(reply.await.unwrap().is_err());
+        }
+    }
+}
+
+/// A refused connect, or a success without an FD-passing socket, stashes
+/// nothing: the visit's open then fails for want of an upstream.
 #[tokio::test]
 async fn broker_replies_without_a_usable_fd_stash_nothing() {
     let control = Control::start(true);
-    for (sid, success) in [("visit-refused", false), ("visit-no-fd", true)] {
-        control
-            .sup
-            .send(&Message::TcpConnectResponse {
-                request_id: 2,
-                session_id: sid.into(),
-                success,
-                error: (!success).then(|| "connection refused".into()),
-            })
-            .unwrap();
-    }
+    control
+        .sup
+        .send(&Message::TcpConnectResponse {
+            request_id: 2,
+            session_id: "visit-refused".into(),
+            success: false,
+            error: Some("connection refused".into()),
+        })
+        .unwrap();
     control.settle(1).await;
     assert!(control.pending.lock().await.is_empty());
     control.shutdown().await;
@@ -350,12 +405,13 @@ async fn a_lease_asked_after_the_supervisor_left_fails_and_the_loop_stops() {
         socket_fd: fd_theirs.as_raw_fd(),
         pending: Arc::default(),
     });
-    tokio::time::timeout(
+    let code = tokio::time::timeout(
         Duration::from_secs(5),
         supervisor_control_loop(leaf, shutdown_tx, Some(state), lease_rx, tcp_rx, async {}),
     )
     .await
     .expect("the loop stops when the supervisor is gone");
+    assert_eq!(code, ExitCode::SUCCESS);
     let err = rx.await.unwrap().unwrap_err();
     assert!(err.starts_with("RecordingFileRequest send failed"), "{err}");
     shutdown_rx.recv().await.unwrap();
@@ -408,10 +464,11 @@ async fn control_verbs_and_a_broken_frame() {
         mut shutdown_rx,
         ..
     } = control;
-    tokio::time::timeout(Duration::from_secs(5), task)
+    let code = tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .expect("an unreadable frame ends the loop")
         .unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
     shutdown_rx.recv().await.unwrap();
 }
 

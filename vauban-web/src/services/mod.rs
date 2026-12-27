@@ -49,6 +49,7 @@ pub mod mcp_hitl_outcome;
 pub mod mcp_identity_key;
 pub mod mcp_lost_answer;
 pub mod mcp_mail;
+pub mod mcp_notice_order;
 pub mod mcp_persist;
 pub mod mcp_recheck;
 pub mod mcp_rule_audit;

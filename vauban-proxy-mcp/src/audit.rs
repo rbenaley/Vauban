@@ -1721,6 +1721,30 @@ impl McpAudit {
         Ok(())
     }
 
+    /// Corrects a pause recorded before it applied, which the audit did not
+    /// confirm: the visit goes on.
+    pub async fn record_session_suspend_not_applied(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        actor_user_id: Option<&str>,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_session_suspend_not_applied",
+            "actor_user_id": actor_user_id,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpSessionSuspended,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
+    }
+
     pub async fn record_session_resumed(
         &self,
         session_id: &str,
@@ -1795,6 +1819,30 @@ impl McpAudit {
         )
         .await?;
         Ok(())
+    }
+
+    /// Closes a request recorded and never opened: the audit did not confirm
+    /// it, or its agent left meanwhile.
+    pub async fn record_hitl_not_opened(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        pending_id: &str,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_hitl_pending_not_opened",
+            "pending_id": pending_id,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpHitlPending,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
     }
 
     /// `overridden`: why an approval was recorded as a denial (the plan

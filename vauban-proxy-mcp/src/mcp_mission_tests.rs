@@ -506,6 +506,14 @@ async fn battle_an_admin_pause_during_a_refused_envelope_pause_holds() {
         assert!(!first.await.unwrap(), "refused");
         let paused = e.state.lock_inner().sessions[&e.sid].suspended;
         assert_eq!(paused, holds, "{second:?}");
+        if holds {
+            wait_until("the administrator is on record", || {
+                e.jsonl()
+                    .iter()
+                    .any(|v| v["event"] == "mcp_session_suspended" && v["actor_user_id"] == "admin")
+            })
+            .await;
+        }
     }
 }
 
@@ -537,6 +545,32 @@ async fn battle_a_late_refusal_undoes_only_its_own_pause() {
     assert!(!first.await.unwrap(), "refused");
     assert_eq!(paused(), accepted, "only the second pause decides");
     assert!(accepted);
+}
+
+/// The visit pauses by itself and the audit refuses the line, which may be
+/// written later all the same: the visit goes on, and the record says so.
+#[tokio::test]
+async fn attack_a_pause_that_did_not_hold_is_not_left_on_record() {
+    let mut e = E2e::start(Mode::default()).await;
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    e.state.audit = e.state.audit.clone().with_audit_tx(tx);
+    assert!(!e.state.suspend_session(&e.sid, "envelope", None).await);
+    assert!(!e.state.lock_inner().sessions[&e.sid].suspended);
+    let said: Vec<_> = e
+        .jsonl()
+        .iter()
+        .filter_map(|v| v["event"].as_str().map(str::to_string))
+        .filter(|event| event.contains("suspend"))
+        .collect();
+    assert_eq!(
+        said,
+        ["mcp_session_suspended", "mcp_session_suspend_not_applied"]
+    );
+    // Web, which may show the pause it asked for, is told.
+    assert!(told(&mut e).iter().any(|m| {
+        matches!(m, Message::McpSessionStateNotify { status, .. } if status == "active")
+    }));
 }
 
 fn read_all(mut rx: mpsc::Receiver<Message>) {
@@ -1240,6 +1274,19 @@ async fn attack_an_agent_that_leaves_during_the_audit_leaves_nothing_half_done()
             "approval" => {
                 assert!(live(&e, |s| s.hitl_pendings.is_empty()));
                 assert!(told(&mut e).is_empty());
+                // On record, the request does not stay open for ever.
+                recorded(&e, "mcp_hitl_pending_not_opened").await;
+                let ids: Vec<_> = e
+                    .jsonl()
+                    .iter()
+                    .filter(|v| {
+                        let event = v["event"].as_str().unwrap_or("");
+                        event.starts_with("mcp_hitl_pending")
+                    })
+                    .map(|v| v["pending_id"].clone())
+                    .collect();
+                assert_eq!(ids.len(), 2);
+                assert_eq!(ids[0], ids[1]);
             }
             "client" => assert!(live(&e, |s| s.terminated)),
             "pause" => {

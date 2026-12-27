@@ -709,29 +709,35 @@ pub const OPEN_LIMIT: std::time::Duration = std::time::Duration::from_secs(25);
 /// its row is still active. A terminate that reaches the proxy before the
 /// open finds no visit there and changes nothing, so the row is read once
 /// more before the ticket is given. A row that cannot be read closes the
-/// visit too.
-async fn ended_meanwhile(state: &AppState, session_uuid: Uuid) -> Option<String> {
+/// visit too. `Ok`: the end its row gives; one brought forward before the
+/// proxy knew the visit was lost on it.
+async fn still_open(state: &AppState, session_uuid: Uuid) -> Result<Option<DateTime<Utc>>, String> {
     use crate::schema::proxy_sessions;
     let Ok(mut conn) = state.db_pool.get().await else {
-        return Some(REASON_OPEN_NOT_CONFIRMED.into());
+        return Err(REASON_OPEN_NOT_CONFIRMED.into());
     };
-    let row: Result<Option<(String, Option<String>)>, _> = proxy_sessions::table
+    type Row = (String, Option<String>, Option<DateTime<Utc>>);
+    let row: Result<Option<Row>, _> = proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(session_uuid))
-        .select((proxy_sessions::status, proxy_sessions::termination_reason))
+        .select((
+            proxy_sessions::status,
+            proxy_sessions::termination_reason,
+            proxy_sessions::expires_at,
+        ))
         .first(&mut conn)
         .await
         .optional();
     match row {
-        Ok(Some((status, _))) if status == "active" => None,
+        Ok(Some((status, _, end))) if status == "active" => Ok(end),
         // The proxy may not have had the visit yet when it was told to
         // suspend it: it would run although its row says it does not.
-        Ok(Some((status, _)))
+        Ok(Some((status, _, _)))
             if status == crate::models::session::SessionStatus::Suspended.as_str() =>
         {
-            Some(REASON_OPEN_NOT_CONFIRMED.into())
+            Err(REASON_OPEN_NOT_CONFIRMED.into())
         }
-        Ok(Some((_, reason))) => Some(reason.unwrap_or_else(|| "user_terminated".into())),
-        Ok(None) | Err(_) => Some(REASON_OPEN_NOT_CONFIRMED.into()),
+        Ok(Some((_, reason, _))) => Err(reason.unwrap_or_else(|| "user_terminated".into())),
+        Ok(None) | Err(_) => Err(REASON_OPEN_NOT_CONFIRMED.into()),
     }
 }
 
@@ -969,6 +975,15 @@ async fn open_via_ipc(
         return Err(AppError::Conflict(ASSET_CHANGED_WHILE_OPENING.into()));
     };
     let asset = &current;
+    // The same for the API key: revoked from now on, it finds the row and
+    // ends the visit; revoked before, it is seen here.
+    let opened_with = serde_json::json!({ "api_key_id": api_key_id });
+    if let Some(why) = crate::services::mcp_recheck::opener_key_state(state, &opened_with)
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("API key: {e}")))?
+    {
+        return Err(AppError::Authorization(why.into()));
+    }
     // Read before the grant and again after it: a rule that ends in between
     // keeps the approvals it asked for on the tools it still grants here.
     let mut gates = rule_gates(state, user_id, asset)
@@ -1181,13 +1196,20 @@ async fn open_via_ipc(
     };
 
     match proxy.open_session(open_req).await {
-        Ok(opened) if opened.success => match ended_meanwhile(state, session_uuid).await {
-            None => Ok(Some(OpenedVisit { bearer, expires_at })),
-            Some(reason) if reason == REASON_OPEN_NOT_CONFIRMED => {
+        Ok(opened) if opened.success => match still_open(state, session_uuid).await {
+            Ok(end) => {
+                let sooner = end.filter(|end| *end < expires_at);
+                if let Some(end) = sooner {
+                    crate::services::mcp_recheck::push_end(state, session_uuid, end);
+                }
+                let expires_at = sooner.unwrap_or(expires_at);
+                Ok(Some(OpenedVisit { bearer, expires_at }))
+            }
+            Err(reason) if reason == REASON_OPEN_NOT_CONFIRMED => {
                 tracing::warn!(session_id = %session_uuid, "MCP visit open on the proxy but not confirmed by the database: closed");
                 Ok(None)
             }
-            Some(reason) => {
+            Err(reason) => {
                 tracing::warn!(session_id = %session_uuid, reason = %reason, "MCP visit ended while it was opening");
                 if let Err(e) = proxy.terminate_session(&session_uuid.to_string(), &reason) {
                     tracing::error!(session_id = %session_uuid, error = %e, "MCP visit ended while opening: terminate not sent, the recheck resends it");

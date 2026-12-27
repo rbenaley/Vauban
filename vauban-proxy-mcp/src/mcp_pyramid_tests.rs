@@ -1303,12 +1303,13 @@ async fn control_loop_survives_a_bad_identity_and_stops_on_shutdown() {
         shared::messages::ControlMessage::Shutdown,
     ))
     .unwrap();
-    tokio::time::timeout(
+    let code = tokio::time::timeout(
         Duration::from_secs(5),
         supervisor_control_loop(leaf, shutdown_tx, None, lease_rx, tcp_rx, async {}),
     )
     .await
     .expect("control loop exits on Shutdown after a rejected identity");
+    assert_eq!(code, ExitCode::SUCCESS);
 }
 
 /// Under load the supervisor pipe carries many broker replies at once. The
@@ -1356,10 +1357,11 @@ async fn battle_a_ping_behind_a_burst_of_broker_replies_is_answered_in_time() {
     assert_eq!(pong, 9);
     sup.send(&Message::Control(ControlMessage::Shutdown))
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), control)
+    let code = tokio::time::timeout(Duration::from_secs(5), control)
         .await
         .expect("control loop stops on Shutdown")
         .unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
 }
 
 fn identity(matching: bool) -> (Vec<u8>, String) {

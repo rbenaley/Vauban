@@ -144,12 +144,11 @@ pub async fn recheck_tick(
     state: &AppState,
     failures: &mut FailureTracker,
 ) -> (usize, usize, usize) {
-    let mut flags = shared_policy_flags().lock().await;
-    // No MCP visit stays open while the audit answers for another.
+    // No MCP visit stays open while the audit answers for another, and no
+    // administrator's change waits for it: the flags are free by then.
     let (cut, filled) =
-        crate::services::mcp_recheck::cut_then_decide(state, run_once(state, failures, &mut flags))
+        crate::services::mcp_recheck::cut_then_decide(state, run_once_shared(state, failures))
             .await;
-    drop(flags);
     let resent = crate::services::session_termination::resend_lost_terminates(state).await;
     if cut > 0 || filled > 0 || resent > 0 {
         tracing::info!(cut, filled, resent, "policy_recheck: tick complete");

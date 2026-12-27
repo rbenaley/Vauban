@@ -12,6 +12,7 @@ use crate::error::AppError;
 use crate::ipc::AuditEvent;
 use crate::services::audit::{announce, correct};
 use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, edit_seen, look};
+use crate::services::rule_revoke::RuleCohort;
 use serde_json::Value;
 use shared::messages::{AccessRuleData, AccessRuleInfo, AuditEventType};
 
@@ -36,6 +37,8 @@ pub struct RuleChange {
     details: Value,
     actor: String,
     made: Made,
+    /// The rule it is about, and the visits it covers, before and after.
+    covers: (String, Vec<RuleCohort>),
 }
 
 /// What tells, once a change failed, whether it was made all the same: the
@@ -71,6 +74,13 @@ fn parsed(details: &str) -> Value {
     serde_json::from_str(details).unwrap_or(Value::Null)
 }
 
+const fn cohort(user_group_id: i32, asset_group_id: i32) -> RuleCohort {
+    RuleCohort {
+        user_group_id,
+        asset_group_id,
+    }
+}
+
 impl RuleChange {
     /// A rule about to be created. It has no identifier yet (`rule` null,
     /// `requested`): the line that follows its creation names it.
@@ -85,6 +95,10 @@ impl RuleChange {
             details,
             actor: actor.to_string(),
             made: Made::Created(Box::new(data.clone())),
+            covers: (
+                data.name.clone(),
+                vec![cohort(data.user_group_id, data.asset_group_id)],
+            ),
         }
     }
 
@@ -103,6 +117,13 @@ impl RuleChange {
                 held: before.updated_at.clone(),
                 data: Box::new(data.clone()),
             },
+            covers: (
+                data.name.clone(),
+                vec![
+                    cohort(before.user_group_id, before.asset_group_id),
+                    cohort(data.user_group_id, data.asset_group_id),
+                ],
+            ),
         }
     }
 
@@ -118,6 +139,10 @@ impl RuleChange {
                 uuid: rule.uuid.clone(),
                 held: rule.updated_at.clone(),
             },
+            covers: (
+                rule.name.clone(),
+                vec![cohort(rule.user_group_id, rule.asset_group_id)],
+            ),
         }
     }
 
@@ -133,6 +158,7 @@ impl RuleChange {
             details: serde_json::json!({"asset_group": asset_group, "asset": asset}),
             actor: actor.to_string(),
             made: Made::ServerGroup(joins),
+            covers: Default::default(),
         }
     }
 
@@ -145,6 +171,7 @@ impl RuleChange {
             details: parsed(details),
             actor: actor.to_string(),
             made: Made::ServerMoved,
+            covers: Default::default(),
         }
     }
 
@@ -161,6 +188,7 @@ impl RuleChange {
             details: serde_json::json!({"asset": asset}),
             actor: actor.to_string(),
             made: Made::ServerEdited(asset, before, now),
+            covers: Default::default(),
         }
     }
 
@@ -172,6 +200,7 @@ impl RuleChange {
             details: serde_json::json!({"asset": asset, "name": name}),
             actor: actor.to_string(),
             made: Made::ServerCreated(asset),
+            covers: Default::default(),
         }
     }
 
@@ -199,6 +228,7 @@ impl RuleChange {
                 group_id: join.group_id,
                 member_id: join.member_id,
             },
+            covers: Default::default(),
         }
     }
 
@@ -246,6 +276,19 @@ impl RuleChange {
     /// change was made, or may have been, and the visits must be looked at.
     pub async fn failed(&self, state: &AppState, error: &AppError) -> bool {
         self.fate(state, error).await != Fate::NotMade
+    }
+
+    /// [`Self::failed`], and the visits the rule covers end as after a change
+    /// that was answered. The rest is looked at again.
+    pub async fn failed_rule(&self, state: &AppState, error: &AppError, actor: &str) -> bool {
+        let maybe_made = self.failed(state, error).await;
+        if maybe_made {
+            let by = super::session_termination::decided_by(state, actor).await;
+            let (name, cohorts) = &self.covers;
+            super::rule_revoke::revoke_sessions_for_rule_change(state, name, cohorts, by).await;
+            super::mcp_recheck::notify_policy_changed(state, by).await;
+        }
+        maybe_made
     }
 
     /// [`Self::failed`], of a write of vauban-web's own.

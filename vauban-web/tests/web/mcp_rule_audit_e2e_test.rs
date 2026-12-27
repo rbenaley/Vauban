@@ -887,6 +887,78 @@ async fn limit_an_api_rule_name_is_measured_as_stored() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Limit: an MCP rule too long for a message could be shown by no list and
+/// deleted by no page. Its description is refused before the audit, on the
+/// pages and over the API; the one a rule already has can stay.
+#[tokio::test]
+#[serial]
+async fn limit_the_description_of_an_mcp_rule_is_bounded() {
+    use vauban_web::handlers::web::{RULE_DESCRIPTION_MAX, rule_description_refusal};
+    let (fits, over) = (
+        "d".repeat(RULE_DESCRIPTION_MAX),
+        "d".repeat(RULE_DESCRIPTION_MAX + 1),
+    );
+    let refused = |new: Option<&str>, held| rule_description_refusal(new, held).is_some();
+    assert!(!refused(None, None) && !refused(Some(&fits), None));
+    assert!(refused(Some(&over), None) && refused(Some(&over), Some(&fits)));
+    assert!(!refused(Some(&over), Some(&over)));
+
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_desc").await;
+    mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+    let r = rule(app, &f, (pg(&[]), None, None)).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let (ug, ag) = (f.ug_id.to_string(), f.ag_id.to_string());
+    let form = [
+        ("name", "described"),
+        ("description", over.as_str()),
+        ("user_group_id", ug.as_str()),
+        ("asset_group_id", ag.as_str()),
+        ("mcp_drift_iam", "suspend_group"),
+    ];
+    for path in [
+        "/sessions/mcp/access".to_string(),
+        format!("/sessions/mcp/access/{r}/edit"),
+    ] {
+        let said = flash_of(&post(app, &server, &f.admin, &path, &form).await);
+        assert!(said.contains("at most 2000 characters"), "{path}: {said}");
+    }
+    let auth = app.api_key_header(&f.admin.api_key);
+    let put = async |text: &str| {
+        let sent = server
+            .put(&format!("/api/v1/access-rules/{r}"))
+            .add_header(AUTHORIZATION, auth.clone())
+            .json(&json!({ "description": text }))
+            .await;
+        sent.status_code().as_u16()
+    };
+    let group = ug_uuid(app, &f).await;
+    let create = async |protocol: &str| {
+        let sent = server
+            .post("/api/v1/access-rules")
+            .add_header(AUTHORIZATION, auth.clone())
+            .json(
+                &json!({"name": "api", "description": over, "user_group_uuid": group,
+                "asset_group_uuid": f.ag_uuid, "allowed_protocols": [protocol]}),
+            )
+            .await;
+        sent.status_code().as_u16()
+    };
+    assert_eq!(put(&over).await, 400);
+    assert_eq!(create("mcp").await, 400);
+    assert_eq!(rules_of(app, &f).await, 1);
+    assert!(log.lock().unwrap().is_empty(), "nothing is announced");
+    assert_eq!(put(&fits).await, 200);
+    // A rule of other protocols is as it was; its pair takes one rule.
+    api_delete(app, &server, &f, r).await;
+    let made = create("ssh").await;
+    assert!(matches!(made, 200 | 201), "{made}");
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The rule is gone although the answer was lost: the visits it covered end
 /// with the request, from its page and from the page of all the rules.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

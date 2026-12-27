@@ -312,7 +312,7 @@ pub(crate) fn push_end(state: &AppState, visit: Uuid, end: chrono::DateTime<Utc>
 
 /// Why the API key that opened a visit no longer carries it; `None` when it
 /// still does, or when no key opened it.
-async fn opener_key_state(
+pub(crate) async fn opener_key_state(
     state: &AppState,
     metadata: &serde_json::Value,
 ) -> Result<Option<&'static str>, String> {

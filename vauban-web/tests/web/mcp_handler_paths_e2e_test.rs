@@ -1254,6 +1254,32 @@ fn hop1_as(state: AppState, user: &TestUser) -> TestServer {
     TestServer::new(router).unwrap()
 }
 
+/// Attack: the account is deleted between the check of its key and the open.
+/// It is refused, and no visit is written.
+#[tokio::test]
+#[serial]
+async fn attack_hop1_of_an_account_just_deleted_is_refused() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let mut user = create_test_user(&mut conn, &app.auth_service, &unique_name("hp_gone")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    user.user.uuid = Uuid::new_v4();
+    let server = hop1_as(app.app_state.clone(), &user);
+    let body = serde_json::json!({"asset_id": asset.uuid, "justification": JUSTIFICATION});
+    let resp = server.post("/api/v1/mcp/sessions").json(&body).await;
+    assert_eq!(resp.status_code().as_u16(), 403, "{}", resp.text());
+    assert!(resp.text().contains("User not found"), "{}", resp.text());
+    let visits: i64 = proxy_sessions::table
+        .filter(proxy_sessions::asset_id.eq(asset.id))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(visits, 0);
+    test_db::cleanup(&mut conn).await;
+}
+
 /// An asset lookup the database fails is a server error, not a 404.
 #[tokio::test]
 #[serial]

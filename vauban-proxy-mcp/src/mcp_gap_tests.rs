@@ -1206,10 +1206,12 @@ async fn a_lost_control_pipe_ends_the_process_at_once() {
     tx.send(ExitCode::SUCCESS).unwrap();
     assert_eq!(until_a_link_ends(work(), Some(rx)).await, ExitCode::FAILURE);
     assert_eq!(until_a_link_ends(work(), None).await, ExitCode::FAILURE);
-    // What ends the process then waits for vauban-audit.
+    // What ends the process then waits for vauban-audit. The supervisor's
+    // pipe ends it like web's.
     let main = include_str!("main.rs");
+    assert!(main.contains("let served = until_a_link_ends(data, broker);"));
     let end = main
-        .split("until_a_link_ends(data, link).await")
+        .split("until_a_link_ends(served, link).await")
         .nth(1)
         .unwrap();
     let waits = end.find("audit_at_exit.all_told(").unwrap();

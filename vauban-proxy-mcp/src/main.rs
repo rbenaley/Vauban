@@ -891,7 +891,10 @@ impl GatewayState {
             }
             if sess.suspended {
                 // An administrator's holds even if the one under way does not.
-                sess.pauses_asked += u64::from(actor_user_id.is_some());
+                if let Some(by) = actor_user_id {
+                    sess.pauses_asked += 1;
+                    self.record_second_pause(session_id, sess.user_id.clone(), reason, by);
+                }
                 return false;
             }
             sess.suspended = true;
@@ -904,11 +907,29 @@ impl GatewayState {
             .await
         {
             error!(session_id, error = %e, "MCP suspend refused: audit pipe did not accept the event");
-            let mut guard = self.lock_inner();
-            if let Some(sess) = guard.sessions.get_mut(session_id)
-                && sess.pauses_asked == asked
+            let undone = {
+                let mut guard = self.lock_inner();
+                let own = guard.sessions.get_mut(session_id);
+                own.filter(|s| s.pauses_asked == asked)
+                    .map(|s| s.suspended = false)
+                    .is_some()
+            };
+            if !undone {
+                return false;
+            }
+            // Web may show the pause it asked for.
+            self.notify_web(Message::McpSessionStateNotify {
+                session_id: session_id.to_string(),
+                status: "active".to_string(),
+                reason: "audit_not_confirmed".to_string(),
+            });
+            // The line may be written later all the same.
+            if let Err(e) = self
+                .audit
+                .record_session_suspend_not_applied(session_id, user_id.as_deref(), actor_user_id)
+                .await
             {
-                sess.suspended = false;
+                error!(session_id, error = %e, "MCP suspend correction was refused by the audit pipe");
             }
             return false;
         }
@@ -919,6 +940,19 @@ impl GatewayState {
             reason: reason.to_string(),
         });
         true
+    }
+
+    /// An administrator pauses a visit that is paused already: it holds even
+    /// if the pause under way does not, so the record names who asked.
+    fn record_second_pause(&self, sid: &str, user: Option<String>, reason: &str, by: &str) {
+        let audit = self.audit.clone();
+        let (sid, reason, by) = (sid.to_string(), reason.to_string(), by.to_string());
+        tokio::spawn(async move {
+            let line = audit.record_session_suspended(&sid, user.as_deref(), &reason, Some(&by));
+            if let Err(e) = line.await {
+                error!(session_id = %sid, error = %e, "second MCP pause was refused by the audit pipe");
+            }
+        });
     }
 
     /// Leave `suspended`, reset envelope counter. Returns true when resumed.
@@ -2754,7 +2788,8 @@ async fn handle_hitl_tools_call(
             if created {
                 // Not recorded, or its agent left meanwhile, so not opened:
                 // web is never told of it, an approver can never approve
-                // it, and the call sent again opens another.
+                // it, and the call sent again opens another. Its line may be
+                // written all the same: another one closes it.
                 let told = AtomicBool::new(false);
                 let opened_or_not = Always(|| {
                     if !told.load(Ordering::SeqCst)
@@ -2762,6 +2797,15 @@ async fn handle_hitl_tools_call(
                         && live.hitl_pendings.remove(&p.pending_id).is_some()
                     {
                         live.memory.forget(&key);
+                        let audit = state.audit.clone();
+                        let (sid, user) = (sess.session_id.clone(), sess.user_id.clone());
+                        let id = p.pending_id.clone();
+                        tokio::spawn(async move {
+                            let line = audit.record_hitl_not_opened(&sid, user.as_deref(), &id);
+                            if let Err(e) = line.await {
+                                error!(session_id = %sid, error = %e, "HITL correction was refused by the audit pipe");
+                            }
+                        });
                     }
                 });
                 if let Err(e) = state
@@ -5422,6 +5466,15 @@ fn threads_to_seal<T>(started: std::io::Result<T>) -> Option<T> {
         .ok()
 }
 
+/// The supervisor announced a descriptor that did not come (none left to
+/// receive it with, for one). Nothing names a descriptor: the next visit
+/// would get this one, and each after it its neighbour's connection or
+/// recording. A new process has a new socket.
+fn pairing_lost() -> ExitCode {
+    error!("descriptors no longer follow their announcements, requesting respawn");
+    ExitCode::from(EXIT_CODE_RESPAWN as u8)
+}
+
 /// Recordings sealed at once when Vauban stops: with little time left,
 /// some are sealed whole rather than all half-way.
 const SEALS_AT_ONCE: usize = 8;
@@ -5439,7 +5492,7 @@ async fn supervisor_control_loop(
     mut lease_rx: tokio::sync::mpsc::Receiver<RecordingLeaseReq>,
     mut tcp_connect_rx: mpsc::UnboundedReceiver<Message>,
     on_stop: impl Future<Output = ()> + Send + 'static,
-) {
+) -> ExitCode {
     use std::fs::File;
 
     // Vauban stops: `on_stop` runs while this loop still brokers its
@@ -5520,6 +5573,7 @@ async fn supervisor_control_loop(
                                     error = %e,
                                     "Failed to receive MCP upstream FD from supervisor"
                                 );
+                                return pairing_lost();
                             }
                         }
                     } else {
@@ -5554,6 +5608,7 @@ async fn supervisor_control_loop(
                     } else {
                         Err("FD passing is not configured".to_string())
                     };
+                    let lost = fd_passing.is_some() && file_result.is_err();
                     if let Some(reply) = reply {
                         let _ = reply.send(file_result);
                     } else {
@@ -5562,6 +5617,9 @@ async fn supervisor_control_loop(
                             request_id,
                             "RecordingFileResponse has no pending lease (late reply); FD closed"
                         );
+                    }
+                    if lost {
+                        return pairing_lost();
                     }
                 } else if let Some(reply) = reply {
                     let _ =
@@ -5617,6 +5675,7 @@ async fn supervisor_control_loop(
         }
     }
     let _ = shutdown_tx.send(());
+    ExitCode::SUCCESS
 }
 
 /// What a discovery needs to ask the supervisor for another connection
@@ -6232,7 +6291,7 @@ fn web_writer(channel: Arc<IpcChannel>) -> mpsc::UnboundedSender<Message> {
 }
 
 /// How this process ends: with the code of `main_work`, or at once with the
-/// one of a control pipe of web that was lost. A control loop that died
+/// one of a control pipe (web's, the supervisor's) that was lost. A control loop that died
 /// without a word is a lost one: MCP would run on without its cuts. One that
 /// ended well (a shutdown) leaves `main_work` to end. Without that pipe
 /// (`link` is none), `main_work` alone decides.
@@ -6250,7 +6309,7 @@ async fn until_a_link_ends(
             Ok(ExitCode::SUCCESS) => {}
             Ok(code) => return code,
             Err(_) => {
-                error!("MCP control loop of web died, requesting respawn");
+                error!("MCP control loop died, requesting respawn");
                 return ExitCode::from(EXIT_CODE_RESPAWN as u8);
             }
         }
@@ -6584,12 +6643,15 @@ async fn main() -> ExitCode {
 
     spawn_ended_visit_sweep(state.clone(), SWEEP_PERIOD);
 
+    let mut broker = None;
     if let Some(channel) = supervisor_channel {
+        let (broker_ended, ended) = oneshot::channel::<ExitCode>();
+        broker = Some(ended);
         let shutdown_tx_ctrl = shutdown_tx.clone();
         let fd_passing_ctrl = fd_passing.clone();
         let on_stop = end_visits_on_stop(state.clone());
         tokio::spawn(async move {
-            supervisor_control_loop(
+            let code = supervisor_control_loop(
                 channel,
                 shutdown_tx_ctrl,
                 fd_passing_ctrl,
@@ -6598,6 +6660,7 @@ async fn main() -> ExitCode {
                 on_stop,
             )
             .await;
+            let _ = broker_ended.send(code);
         });
         info!("Supervisor control channel attached");
     } else {
@@ -6647,7 +6710,8 @@ async fn main() -> ExitCode {
         info!(?config, "MCP data loop limits");
         let shutdown_rx_data = shutdown_tx.subscribe();
         let data = data_pipe::data_ipc_loop(channel, router, config, shutdown_rx_data);
-        let code = until_a_link_ends(data, link).await;
+        let served = until_a_link_ends(data, broker);
+        let code = until_a_link_ends(served, link).await;
         // Nothing of what the visits did is lost with this process.
         if code != ExitCode::SUCCESS && !audit_at_exit.all_told(audit::LAST_WORDS).await {
             error!("vauban-audit has not answered every event before the respawn");

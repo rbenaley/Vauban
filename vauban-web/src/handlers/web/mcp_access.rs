@@ -785,6 +785,9 @@ pub async fn create_mcp_access_rule_web(
         mcp_require_plan_tools,
         mcp_drift_iam,
     };
+    if let Some(refusal) = rule_description_refusal(data.description.as_deref(), None) {
+        return flash_redirect(flash.error(refusal), "/sessions/mcp/access/new");
+    }
     let change = RuleChange::creation(&data, &auth_user.uuid);
     if let Err(said) = change.announce(&state).await {
         return flash_redirect(flash.error(said), "/sessions/mcp/access/new");
@@ -823,31 +826,24 @@ pub async fn create_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access create failed");
-            let made = recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
+            let made = change.failed_rule(&state, &e, &auth_user.uuid).await;
             let said = failed_change_sentence(&e, made, "Failed to create MCP access rule");
             flash_redirect(flash.error(said), "/sessions/mcp/access/new")
         }
     }
 }
 
-/// A change of a rule failed with `error`: the audit is told what became of
-/// it, and the visits are looked at again when it may have been made.
-/// `true` then: the administrator is not told that it failed.
-async fn recheck_if_made(
-    state: &AppState,
-    change: &RuleChange,
-    error: &AppError,
-    actor: &str,
-) -> bool {
-    let maybe_made = change.failed(state, error).await;
-    if maybe_made {
-        crate::services::mcp_recheck::notify_policy_changed(
-            state,
-            crate::services::session_termination::decided_by(state, actor).await,
-        )
-        .await;
-    }
-    maybe_made
+/// The longest description of an MCP rule. Longer, the rule would not fit in
+/// a message: no list could show it, and no page could open or delete it.
+pub const RULE_DESCRIPTION_MAX: usize = 2000;
+
+/// Why a description is refused; the one the rule `held` already is not.
+pub fn rule_description_refusal(
+    description: Option<&str>,
+    held: Option<&str>,
+) -> Option<&'static str> {
+    let long = description.is_some_and(|d| d.chars().count() > RULE_DESCRIPTION_MAX);
+    (long && description != held).then_some("The description may have at most 2000 characters.")
 }
 
 /// What the administrator reads of a change of a rule that ended with
@@ -1157,6 +1153,10 @@ pub async fn update_mcp_access_rule_web(
         mcp_require_plan_tools,
         mcp_drift_iam,
     };
+    let held = before.description.as_deref();
+    if let Some(refusal) = rule_description_refusal(data.description.as_deref(), held) {
+        return flash_redirect(flash.error(refusal), &edit_url);
+    }
     let change = RuleChange::edit(&before, &data, &auth_user.uuid);
     if let Err(said) = change.announce(&state).await {
         return flash_redirect(flash.error(said), &edit_url);
@@ -1206,7 +1206,7 @@ pub async fn update_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access update failed");
-            let made = recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
+            let made = change.failed_rule(&state, &e, &auth_user.uuid).await;
             let said = failed_change_sentence(&e, made, "Failed to update MCP access rule");
             flash_redirect(flash.error(said), &edit_url)
         }
@@ -1285,7 +1285,7 @@ pub async fn delete_mcp_access_rule_web(
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access delete failed");
-            let made = recheck_if_made(&state, &change, &e, &auth_user.uuid).await;
+            let made = change.failed_rule(&state, &e, &auth_user.uuid).await;
             let said = failed_change_sentence(&e, made, "Failed to delete MCP access rule");
             htmx_or_flash_redirect(
                 &headers,

@@ -196,6 +196,23 @@ async fn set_status_if_open(
     .await
 }
 
+/// [`apply_proxy_state_notify`], in the order the proxy spoke: a pause
+/// written late never covers the resume that followed it. An end waits for
+/// nothing: it holds over either.
+pub async fn apply_in_turn(
+    state: &AppState,
+    turn: super::mcp_notice_order::Turn,
+    session_id: &str,
+    status: &str,
+    reason: &str,
+) -> AppResult<()> {
+    let notice = apply_proxy_state_notify(state, session_id, status, reason);
+    if status == "terminated" {
+        return notice.await;
+    }
+    turn.write(notice).await.unwrap_or(Ok(()))
+}
+
 /// Apply proxy→web `McpSessionStateNotify` (envelope auto-suspend / resume).
 pub async fn apply_proxy_state_notify(
     state: &AppState,

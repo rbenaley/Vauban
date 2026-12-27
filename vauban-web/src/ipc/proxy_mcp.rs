@@ -716,9 +716,11 @@ impl ProxyMcpClient {
                 );
                 let runtime = self.runtime.lock().ok().and_then(|g| g.clone());
                 if let Some(state) = runtime {
+                    let turn = crate::services::mcp_notice_order::Turn::take(&session_id);
                     tokio::spawn(async move {
-                        if let Err(e) = crate::services::mcp_control::apply_proxy_state_notify(
+                        if let Err(e) = crate::services::mcp_control::apply_in_turn(
                             &state,
+                            turn,
                             &session_id,
                             &status,
                             &reason,

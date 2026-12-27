@@ -122,6 +122,7 @@ MCP_FILES=(
   vauban-web/src/services/mcp_hitl_outcome.rs
   vauban-web/src/services/mcp_identity_key.rs
   vauban-web/src/services/mcp_lost_answer.rs
+  vauban-web/src/services/mcp_notice_order.rs
   vauban-web/src/services/mcp_persist.rs
   vauban-web/src/services/mcp_rule_audit.rs
   vauban-web/src/services/mcp_storable.rs

@@ -15,7 +15,7 @@ use shared::messages::{AccessRuleData, AccessRuleInfo};
 use crate::AppState;
 use crate::auth::PermissionContext;
 use crate::error::{AppError, AppResult};
-use crate::handlers::web::rule_name_refusal;
+use crate::handlers::web::{rule_description_refusal, rule_name_refusal};
 use crate::middleware::api_json::ApiJson;
 use crate::middleware::auth::AuthUser;
 use crate::models::access_rule::{
@@ -128,6 +128,14 @@ async fn announce(state: &AppState, change: Option<&RuleChange>) -> AppResult<()
         })
 }
 
+/// The description too, but the one the rule `held` already.
+fn check_mcp_description(mcp: bool, data: &AccessRuleData, held: Option<&str>) -> AppResult<()> {
+    match rule_description_refusal(data.description.as_deref(), held).filter(|_| mcp) {
+        Some(refusal) => Err(AppError::Validation(refusal.into())),
+        None => Ok(()),
+    }
+}
+
 /// `written`; when it failed, the audit is told what became of its
 /// announced change, and the visits are looked at if it may have been made:
 /// the ones it ends are `user`'s decision.
@@ -137,11 +145,8 @@ async fn corrected<T>(
     change: Option<&RuleChange>,
     written: AppResult<T>,
 ) -> AppResult<T> {
-    if let (Err(e), Some(change)) = (&written, change)
-        && change.failed(state, e).await
-    {
-        let author = crate::services::session_termination::decided_by(state, &user.uuid).await;
-        crate::services::mcp_recheck::notify_policy_changed(state, author).await;
+    if let (Err(e), Some(change)) = (&written, change) {
+        change.failed_rule(state, e, &user.uuid).await;
     }
     written
 }
@@ -238,6 +243,7 @@ pub async fn create_access_rule(
         mcp_drift_iam: "suspend_group".to_string(),
     };
 
+    check_mcp_description(mcp, &data, None)?;
     let change = mcp.then(|| RuleChange::creation(&data, &user.uuid));
     announce(&state, change.as_ref()).await?;
     let created = state
@@ -352,6 +358,7 @@ pub async fn update_access_rule(
     };
 
     let is_mcp = was_mcp || data.allowed_protocols.iter().any(|p| p == "mcp");
+    check_mcp_description(is_mcp, &data, held.description.as_deref())?;
     let change = is_mcp.then(|| RuleChange::edit(&held, &data, &user.uuid));
     announce(&state, change.as_ref()).await?;
     let actor = Some(user.uuid.clone());
