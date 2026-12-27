@@ -61,7 +61,7 @@ async fn refusing_visit<T>(
 }
 
 /// `state` with a pool of its own, which the test can close.
-async fn own_pool(mut state: AppState) -> AppState {
+pub(crate) async fn own_pool(mut state: AppState) -> AppState {
     state.db_pool = vauban_web::db::create_pool(&state.config).await.unwrap();
     state
 }

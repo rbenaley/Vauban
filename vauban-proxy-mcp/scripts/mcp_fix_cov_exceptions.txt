@@ -66,14 +66,12 @@ vauban-proxy-mcp/src/upstream_http.rs:693  # [race:UpstreamError::NotSent] conne
 vauban-web/src/handlers/web/mcp_access.rs:683
 vauban-web/src/handlers/web/mcp_access.rs:684
 vauban-web/src/handlers/web/mcp_access.rs:685
-vauban-web/src/handlers/web/mcp_access.rs:686
-vauban-web/src/handlers/web/mcp_access.rs:687
-vauban-web/src/handlers/web/mcp_access.rs:688
 
 
 # The production router in main.rs is not built by `cargo test`; tests use
 # the mirror in tests/common/mod.rs, and mcp_route_sweep_invariants_test
 # fails until every MCP POST route of main.rs is listed with its gates.
+vauban-web/src/main.rs:2247  # `.route(` of the disapprove route (same reason)
 vauban-web/src/main.rs:2250  # `)` of the disapprove route (same reason)
 vauban-web/src/main.rs:~"/{uuid}/disapprove-mcp-tool",
 vauban-web/src/main.rs:~post(handlers::web::disapprove_mcp_tool_web),
@@ -136,6 +134,7 @@ vauban-web/src/ipc/proxy_mcp.rs:~"MCP unverifiable dropped: runtime AppState not
 # The take-over route of the production router (same reason as the
 # disapprove route above: tests use the mirror in tests/common/mod.rs, and
 # mcp_route_sweep_invariants_test lists the route with its gates).
+vauban-web/src/main.rs:1977  # `.route(` of the take-over route
 vauban-web/src/main.rs:1980  # `)` of the take-over route
 vauban-web/src/main.rs:~"/contestations/{uuid}/take-over",
 vauban-web/src/main.rs:~post(handlers::web::contestation_take_over_web),
@@ -276,7 +275,6 @@ vauban-web/src/handlers/web/mcp_hitl.rs:~flash_redirect(flash.error("Failed to r
 vauban-web/src/handlers/web/mcp.rs:~"render mcp_session.html"  # same
 vauban-web/src/handlers/web/mcp.rs:~"Session opened but page render failed"  # same
 vauban-web/src/handlers/web/mcp_access.rs:559  # same
-vauban-web/src/handlers/web/mcp_access.rs:561  # same
 # Defence in depth: WebAuthUser (Connect) and AuthUser (API hop 1) only
 # extract an MFA-verified principal, so neither handler sees one without MFA.
 vauban-web/src/handlers/web/mcp.rs:~return fail_connect(is_htmx, flash, "MFA verification required for this asset");  # unreachable behind WebAuthUser

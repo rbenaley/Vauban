@@ -11,13 +11,19 @@ use uuid::Uuid;
 use vauban_web::schema::{access_contestations, access_rules, asset_asset_groups, vauban_groups};
 use vauban_web::services::access_contestation::{RESOLUTION_NOTE_MAX, claim_contestation};
 
-use crate::common::{AuditLog, RowHold, TestApp, build_test_router, fake_audit, flash_of, test_db};
+use crate::common::{
+    AuditLog, RowHold, TestApp, build_test_router, fake_audit, fake_audit_deciding, flash_of,
+    test_db,
+};
 use crate::fixtures::{TestUser, create_admin_user, unique_name};
 use crate::web::mcp_contestation_claims_e2e_test::contested;
+use crate::web::mcp_gaps_e2e_test::MockProxy;
 use crate::web::mcp_handler_paths_e2e_test::{access_failing, access_losing};
+use crate::web::mcp_refused_steps_e2e_test::own_pool;
 use crate::web::mcp_rule_prune_e2e_test::{
     Fixture, catalogue, cols_of, cookie, fixture, mcp_asset, pg, rule,
 };
+use crate::web::mcp_visits_end_e2e_test::{row, three_visits};
 
 async fn post(
     app: &TestApp,
@@ -567,6 +573,277 @@ async fn e2e_a_change_whose_answer_is_lost_is_never_called_not_applied() {
             }
         }
     }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The rule is gone although the answer was lost: the visits it covered end
+/// with the request, from its page and from the page of all the rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_deletion_whose_answer_is_lost_leaves_no_visit_open() {
+    let app = TestApp::spawn().await;
+    for page in ["/sessions/mcp/access", "/assets/access"] {
+        let t = three_visits(app, "ra_lost_end").await;
+        let proxy = MockProxy::spawn(None, None);
+        let mut state = proxy.state(app);
+        let log = fake_audit(&mut state, true);
+        state.access_client = access_losing(
+            app,
+            |r| matches!(r, AccessRequest::DeleteAccessRule { .. }),
+            |_| false,
+        );
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let path = format!("{page}/{}/delete", t.rule);
+        let said = flash_of(&post(app, &server, &t.admin, &path, &[]).await);
+        assert!(!said.contains("Access rule deleted"), "{page}: {said}");
+        for (_, visit) in &t.visits {
+            assert_eq!(row(app, *visit).await.status, "terminated", "{page}");
+        }
+        let said = lines(&log, AuditEventType::AccessRuleDeleted);
+        assert_eq!(said.len(), 1, "{said:?}");
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+async fn groups_of(app: &TestApp, asset: i32) -> Vec<i32> {
+    let mut conn = app.get_conn().await;
+    asset_asset_groups::table
+        .filter(asset_asset_groups::asset_id.eq(asset))
+        .select(asset_asset_groups::asset_group_id)
+        .load(&mut conn)
+        .await
+        .unwrap()
+}
+
+/// The two lines of a change that was announced and not made.
+fn announced_then_corrected(log: &AuditLog, of: AuditEventType, key: &str, id: &str) {
+    let mut said = lines(log, of);
+    said.retain(|d| d[key] == id);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[0].get("applied"), None);
+    assert_eq!(said[1]["applied"], false);
+    assert_eq!(said[1]["reason"], "not_written");
+}
+
+/// The database refuses a step after the audit confirmed that a server
+/// joins: the server stays out and its line is corrected. Refused before
+/// the announcement, nothing is announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_server_the_database_keeps_out_is_corrected_in_the_audit() {
+    const HELD: &str = "SELECT \"asset_asset_groups\"";
+    const JOIN: &str = "INSERT INTO \"asset_asset_groups\"";
+    let app = TestApp::spawn().await;
+    for (several_groups, refused) in [(false, HELD), (true, HELD), (true, JOIN)] {
+        let f = fixture(app, "ra_kept_out").await;
+        let asset = mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+        let mut conn = app.get_conn().await;
+        diesel::delete(asset_asset_groups::table)
+            .filter(asset_asset_groups::asset_id.eq(asset.id))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let mut state = app.app_state.clone();
+        state.config.assets.allow_multiple_groups_per_asset = several_groups;
+        // The audit answers once the test holds the table.
+        let (reached, mut announced) = tokio::sync::mpsc::unbounded_channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let log = fake_audit_deciding(&mut state, move |of, details| {
+            if *of != AuditEventType::AssetGroupMemberAdded || details.contains("applied") {
+                return true;
+            }
+            reached.send(()).is_ok() && wait.recv().is_ok()
+        });
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let path = format!("/assets/manage/groups/{}/add-asset", f.ag_uuid);
+        let id = asset.uuid.to_string();
+        let form = [("asset_uuids", id.as_str())];
+
+        if refused == HELD {
+            let mut hold = RowHold::lock_table(app, "asset_asset_groups").await;
+            let refuse = async {
+                hold.cancel_waiter(HELD).await;
+                hold.commit().await;
+            };
+            let (r, ()) = tokio::join!(post(app, &server, &f.admin, &path, &form), refuse);
+            assert!(flash_of(&r).contains("Database error"), "{}", flash_of(&r));
+            assert!(lines(&log, AuditEventType::AssetGroupMemberAdded).is_empty());
+        }
+
+        let refuse = async {
+            announced.recv().await.unwrap();
+            let mut hold = if refused == HELD {
+                RowHold::lock_table(app, "asset_asset_groups").await
+            } else {
+                let mut hold = RowHold::take(app, "asset_groups", f.ag_id).await;
+                diesel::sql_query("LOCK TABLE asset_asset_groups IN SHARE MODE")
+                    .execute(hold.conn())
+                    .await
+                    .unwrap();
+                hold
+            };
+            go.send(()).unwrap();
+            hold.cancel_waiter(refused).await;
+            hold.commit().await;
+        };
+        let (r, ()) = tokio::join!(post(app, &server, &f.admin, &path, &form), refuse);
+        assert!(flash_of(&r).contains("try again"), "{}", flash_of(&r));
+        assert!(groups_of(app, asset.id).await.is_empty());
+        announced_then_corrected(&log, AuditEventType::AssetGroupMemberAdded, "asset", &id);
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The database is lost right after the audit confirmed: nothing moves, and
+/// the line of each change is corrected.
+#[tokio::test]
+#[serial]
+async fn attack_a_database_lost_after_the_announcement_changes_no_group() {
+    let app = TestApp::spawn().await;
+    for (action, of) in [
+        ("add-asset", AuditEventType::AssetGroupMemberAdded),
+        ("remove-asset", AuditEventType::AssetGroupMemberRemoved),
+        ("delete", AuditEventType::AccessRuleDeleted),
+    ] {
+        let f = fixture(app, "ra_db_lost").await;
+        let away = fixture(app, "ra_db_away").await;
+        let asset = mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+        let r = rule(app, &f, (pg(&["echo"]), None, None)).await;
+        let mut state = own_pool(app.app_state.clone()).await;
+        state.config.assets.allow_multiple_groups_per_asset = true;
+        let pool = state.db_pool.clone();
+        let log = fake_audit_deciding(&mut state, move |_, _| {
+            pool.close();
+            true
+        });
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let group = if action == "add-asset" { &away } else { &f };
+        let path = format!("/assets/manage/groups/{}/{action}", group.ag_uuid);
+        let id = asset.uuid.to_string();
+        let form = [("asset_uuids", id.as_str()), ("asset_uuid", id.as_str())];
+        let said = flash_of(&post(app, &server, &f.admin, &path, &form).await);
+        assert!(
+            said.contains("Database connection error"),
+            "{action}: {said}"
+        );
+        assert_eq!(groups_of(app, asset.id).await, [f.ag_id], "{action}");
+        assert_eq!(rules_of(app, &f).await, 1, "{action}");
+        if action == "delete" {
+            announced_then_corrected(&log, of, "rule", &r.to_string());
+        } else {
+            announced_then_corrected(&log, of, "asset", &id);
+        }
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The audit confirms the first change of a request and refuses the second:
+/// none is made, and the first line is corrected. A group whose identifier
+/// is no uuid has no rule to announce.
+#[tokio::test]
+#[serial]
+async fn attack_a_second_line_refused_takes_the_first_one_back() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_second").await;
+    let other = Fixture {
+        ag_id: f.ag_id,
+        ..fixture(app, "ra_second_too").await
+    };
+    let away = fixture(app, "ra_second_away").await;
+    let mut servers = String::new();
+    for _ in 0..2 {
+        let asset = mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
+        servers.push_str(&format!("{} ", asset.uuid));
+    }
+    for g in [&f, &other] {
+        rule(app, g, (pg(&["echo"]), None, None)).await;
+    }
+    let chosen: Vec<(&str, &str)> = servers
+        .split_whitespace()
+        .map(|id| ("asset_uuids", id))
+        .collect();
+    let join = format!("/assets/manage/groups/{}/add-asset", away.ag_uuid);
+    let delete = format!("/assets/manage/groups/{}/delete", f.ag_uuid);
+    for (path, form, of, key) in [
+        (
+            join,
+            chosen.as_slice(),
+            AuditEventType::AssetGroupMemberAdded,
+            "asset",
+        ),
+        (delete, &[], AuditEventType::AccessRuleDeleted, "rule"),
+    ] {
+        let mut state = app.app_state.clone();
+        state.config.assets.allow_multiple_groups_per_asset = true;
+        let asked = AtomicUsize::new(0);
+        let log = fake_audit_deciding(&mut state, move |_, details| {
+            details.contains("applied") || asked.fetch_add(1, Ordering::SeqCst) == 0
+        });
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let said = flash_of(&post(app, &server, &f.admin, &path, form).await);
+        assert!(said.contains("Nothing was saved: the audit log"), "{said}");
+        let first = lines(&log, of)[0][key].as_str().unwrap().to_string();
+        announced_then_corrected(&log, of, key, &first);
+    }
+    assert_eq!(rules_of(app, &f).await + rules_of(app, &other).await, 2);
+    let mut conn = app.get_conn().await;
+    let joined: i64 = asset_asset_groups::table
+        .filter(asset_asset_groups::asset_group_id.eq(away.ag_id))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(joined, 0);
+
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let path = "/accounts/groups/no-uuid/delete";
+    let said = flash_of(&post(app, &server, &f.admin, path, &[]).await);
+    assert!(said.contains("Failed to delete group"), "{said}");
+    assert!(log.lock().unwrap().is_empty());
+    assert_eq!(rules_of(app, &f).await, 1);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// An error that is no refusal of vauban-access: the rule is read again
+/// before the log says it was not deleted. A move of a server is a write of
+/// web's own, whose failure is certain.
+#[tokio::test]
+#[serial]
+async fn e2e_an_unknown_error_is_checked_before_the_log_says_not_applied() {
+    use vauban_web::error::AppError;
+    use vauban_web::services::mcp_rule_audit::RuleChange;
+    let app = TestApp::spawn().await;
+    let f = fixture(app, "ra_unknown").await;
+    let r = rule(app, &f, (pg(&["echo"]), None, None)).await;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let access = &state.access_client;
+    let held = access.get_access_rule(&r.to_string()).await.unwrap();
+    let error = AppError::Validation("unreadable answer".into());
+    let deletion = RuleChange::deletion(&held, "admin");
+    assert!(!deletion.failed(&state, &error).await, "still there");
+    let moved = RuleChange::server_group(true, "group", "server", "admin");
+    let lost = AppError::Ipc("no answer".into());
+    assert!(!moved.failed(&state, &lost).await);
+    for of in [
+        AuditEventType::AccessRuleDeleted,
+        AuditEventType::AssetGroupMemberAdded,
+    ] {
+        let said = lines(&log, of);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["applied"], false);
+        assert_eq!(said[0]["reason"], "not_written");
+    }
+    access.delete_access_rule(&r.to_string()).await.unwrap();
+    assert!(deletion.failed(&state, &error).await, "gone");
+    assert_eq!(lines(&log, AuditEventType::AccessRuleDeleted).len(), 1);
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }
