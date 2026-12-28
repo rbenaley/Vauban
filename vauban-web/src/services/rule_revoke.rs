@@ -15,7 +15,7 @@ use crate::AppState;
 use crate::error::AppResult;
 use crate::models::session::{ProxySession, SessionStatus, SessionType};
 use crate::services::mcp_change;
-use crate::services::mcp_session::NotedGrant;
+use crate::services::mcp_session::{NotedGrant, RuleAsks};
 use crate::services::session_termination::{
     broadcast_session_list_updates, terminate_live_session,
 };
@@ -114,7 +114,7 @@ pub async fn revoke_visits_of_grant(
     let state_of = state.clone();
     let list = move || {
         let state = state_of.clone();
-        async move { visits_of_grant(&state, grant).await }
+        async move { visits_of_grant(&state, grant, true).await }
     };
     cut_listed(state, "access_revoked".to_string(), decided_by, list)
         .await
@@ -183,16 +183,26 @@ pub async fn end_visits_on_asset(
     cut_listed(state, reason.to_string(), decided_by, list).await;
 }
 
-/// The open MCP visits `grant` carried, when it is revoked. A
-/// grant that is gone went with its user or its server, and their visits too.
-async fn visits_of_grant(state: &AppState, grant: uuid::Uuid) -> AppResult<Vec<ProxySession>> {
+/// The open MCP visits `grant` carried; none when it must be `revoked` and
+/// is not. A grant that is gone went with its user or its server, and their
+/// visits too.
+async fn visits_of_grant(
+    state: &AppState,
+    grant: uuid::Uuid,
+    revoked: bool,
+) -> AppResult<Vec<ProxySession>> {
     use crate::schema::proxy_sessions;
     use diesel::OptionalExtension;
     let mut conn = connection(state).await?;
     type Pair = (i32, i32, Option<chrono::DateTime<chrono::Utc>>);
     let pair: Option<Pair> = proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(grant))
-        .filter(proxy_sessions::status.eq("revoked"))
+        .filter(
+            proxy_sessions::status
+                .eq("revoked")
+                .or(diesel::dsl::sql::<diesel::sql_types::Bool>("NOT ")
+                    .bind::<diesel::sql_types::Bool, _>(revoked)),
+        )
         .select((
             proxy_sessions::user_id,
             proxy_sessions::asset_id,
@@ -221,24 +231,103 @@ async fn visits_of_grant(state: &AppState, grant: uuid::Uuid) -> AppResult<Vec<P
     Ok(open)
 }
 
-/// Bring the open MCP visits of the pair of `grant` to its new end, when
-/// theirs is later. `false`: the database did not do it; it is asked again
-/// in the background until it does.
-pub async fn shorten_visits_of_grant(state: &AppState, grant: uuid::Uuid) -> bool {
-    let Err(e) = shorten_now(state, grant).await else {
-        return true;
+/// Wait until the row of the MCP grant `grant` says that it lasts `secs`, or
+/// that it is revoked (`None`): the answer of the change was lost, and it may
+/// still be under way. A few seconds at most.
+pub async fn until_grant_says(state: &AppState, grant: uuid::Uuid, secs: Option<i32>) {
+    use crate::schema::proxy_sessions;
+    use crate::services::mcp_lost_answer::{Seen, look};
+    let read = || async {
+        let mut conn = connection(state).await.map_err(|e| e.to_string())?;
+        let row: Option<(String, String, Option<i32>)> = proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(grant))
+            .select((
+                proxy_sessions::session_type,
+                proxy_sessions::status,
+                proxy_sessions::max_session_duration,
+            ))
+            .first(&mut conn)
+            .await
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(match row {
+            Some((kind, status, now)) if kind == SessionType::Mcp.as_str() => {
+                let made = secs.map_or(status == "revoked", |secs| now == Some(secs));
+                Seen::made_or_before(made.then_some(()))
+            }
+            _ => Seen::Other,
+        })
+    };
+    look("change of an MCP grant", read).await;
+}
+
+/// Bring the open MCP visits of the pair of `grant` to its new end, when it
+/// gives less than when they opened and theirs is later; an end already past
+/// cuts them, as the decision of `decided_by`. `false`: the database did not do it; it is asked again in
+/// the background until it does.
+pub async fn shorten_visits_of_grant(
+    state: &AppState,
+    grant: uuid::Uuid,
+    decided_by: Option<i32>,
+) -> bool {
+    let e = match shorten_or_cut(state, grant, decided_by).await {
+        Ok(all) => return all,
+        Err(e) => e,
     };
     tracing::warn!(%grant, error = %e, "MCP visits of a shortened grant not shortened; asked again");
     let state = state.clone();
-    std::mem::drop(tokio::spawn(async move {
+    std::mem::drop(tokio::spawn(mcp_change::change(async move {
         crate::services::mcp_persist::until_it_is(
             "MCP visits of a shortened grant",
-            &crate::services::mcp_persist::RETRY_WAITS,
-            || shorten_now(&state, grant),
+            &mcp_change::AUTHOR_WAITS,
+            || shorten_or_cut(&state, grant, decided_by),
         )
         .await;
-    }));
+    })));
     false
+}
+
+/// `false`: a visit to cut is left to the background.
+async fn shorten_or_cut(
+    state: &AppState,
+    grant: uuid::Uuid,
+    decided_by: Option<i32>,
+) -> AppResult<bool> {
+    use crate::schema::proxy_sessions;
+    type Now = (Option<chrono::DateTime<chrono::Utc>>, Option<i32>);
+    let now: Option<Now> = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(grant))
+        .select((
+            proxy_sessions::expires_at,
+            proxy_sessions::max_session_duration,
+        ))
+        .first(&mut connection(state).await?)
+        .await
+        .optional()
+        .map_err(crate::error::AppError::Database)?;
+    let (end, secs) = now.unwrap_or_default();
+    let Some(end) = end.filter(|end| *end <= chrono::Utc::now()) else {
+        return shorten_now(state, grant).await.map(|()| true);
+    };
+    // Told an end already past, the proxy would end them itself, as over in
+    // time and with nobody's name.
+    let state_of = state.clone();
+    let list = move || {
+        let state = state_of.clone();
+        async move {
+            let mut open = visits_of_grant(&state, grant, false).await?;
+            open.retain(|visit| {
+                visit.expires_at.is_none_or(|own| own > end)
+                    && match NotedGrant::at_open(&visit.metadata) {
+                        Some(noted) => noted.shortened_to(secs),
+                        None => RuleAsks::maybe_granted(&visit.metadata),
+                    }
+            });
+            Ok(open)
+        }
+    };
+    let cut = cut_listed(state, "duration_reduced".to_string(), decided_by, list).await;
+    Ok(cut.1)
 }
 
 /// A visit whose end was brought forward.
@@ -261,6 +350,10 @@ async fn shorten_now(state: &AppState, grant: uuid::Uuid) -> AppResult<()> {
          AND v.user_id = g.user_id AND v.asset_id = g.asset_id \
          AND v.session_type = 'mcp' AND v.status = ANY($2) \
          AND COALESCE(v.metadata->'mcp_grant'->>'uuid', g.uuid::text) = g.uuid::text \
+         AND (v.metadata->'mcp_grant' IS NOT NULL \
+              OR COALESCE(v.metadata->'mcp_rule_asks'->>'approval', 'true') = 'true') \
+         AND ((v.metadata->'mcp_grant'->>'secs') IS NULL \
+              OR g.max_session_duration < (v.metadata->'mcp_grant'->>'secs')::int) \
          AND (v.expires_at IS NULL OR v.expires_at >= g.expires_at) \
          RETURNING v.uuid, v.expires_at",
     )
@@ -420,7 +513,8 @@ async fn end_visits(
     end_all(state, visits, reason, decided_by).await.0
 }
 
-/// [`end_visits`], and whether none is left to the background, which goes on
+/// [`end_visits`], and whether none is left to the background, which also
+/// notes the author on those ended meanwhile, and goes on
 /// for as long as it takes: nothing else looks for these visits again.
 async fn end_all(
     state: &AppState,
@@ -429,13 +523,9 @@ async fn end_all(
     decided_by: Option<i32>,
 ) -> (Vec<ProxySession>, bool) {
     let (ended, left) = end_each(state, visits, reason, decided_by).await;
-    if let Some(author) = decided_by
-        && let Err(e) = mcp_change::also_by(state, author).await
-    {
-        tracing::warn!(error = %e, "mcp: an author not noted on the visits cut meanwhile");
-    }
+    let noted = note_author(state, decided_by).await;
     let all = left.is_empty();
-    if !all {
+    if !all || noted.is_err() {
         let (state, reason) = (state.clone(), reason.to_string());
         std::mem::drop(tokio::spawn(mcp_change::change(async move {
             let left = std::sync::Mutex::new(left);
@@ -447,6 +537,8 @@ async fn end_all(
                     let (_, still) = end_each(&state, &now, &reason, decided_by).await;
                     let n = still.len();
                     *left.lock().unwrap_or_else(|e| e.into_inner()) = still;
+                    // Somebody else's pass may have ended one since.
+                    note_author(&state, decided_by).await?;
                     if n == 0 {
                         Ok(())
                     } else {
@@ -458,6 +550,14 @@ async fn end_all(
         })));
     }
     (ended, all)
+}
+
+/// [`mcp_change::also_by`], when the change has an author.
+async fn note_author(state: &AppState, decided_by: Option<i32>) -> Result<(), String> {
+    match decided_by {
+        Some(author) => mcp_change::also_by(state, author).await.map(|_| ()),
+        None => Ok(()),
+    }
 }
 
 /// `(ended, refused by the database)`.

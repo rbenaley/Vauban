@@ -49,7 +49,7 @@ pub fn reason_label(reason: &str) -> &'static str {
         "user_terminated" => "Ended by an administrator or API call",
         REASON_OWNER_ENDED => "Ended by its own user",
         "account_deactivated" => "User account was deactivated",
-        "user_deleted" => "User account was soft-deleted (revocation)",
+        "user_deleted" | "account_deleted" => "User account was soft-deleted (revocation)",
         "user_inactive" => "User account is inactive",
         "session_expired" | "expired" => "Session reached its end time",
         "refusal_flood" => "Too many of its calls were refused (more than 100 in a minute)",
@@ -74,7 +74,10 @@ pub fn reason_label(reason: &str) -> &'static str {
         "asset_reconfigured" => {
             "Target asset's address or certificate pin changed (open a new session)"
         }
-        "access_revoked" => "Removed from access group (IAM suspension)",
+        // By a group removal (IAM suspension), a rule or a grant.
+        "access_revoked" => "Access was withdrawn: a group, a rule or an approval was taken away",
+        "duration_reduced" => "The time allowed for it was made shorter than the time it had used",
+        "user_disabled" => "User account was disabled",
         "mandate_drift" => "Mission Seal drift — visit cut (IAM per access rule)",
         "access_check_failed" => "Access could not be verified (session ended for safety)",
         "access_unreachable" => "Access service was unreachable (session ended for safety)",
@@ -232,7 +235,8 @@ const CLOSER_LOOKBACK_SECS: i64 = 120;
 /// cuts the visit before the action itself does (that cut names nobody).
 ///
 /// Called before the account is closed and again after it, for a visit
-/// opened in between. An author another change left on the visit stays.
+/// opened in between. An author another change left on the visit stays, and
+/// the closer is noted beside them ([`mcp_change::CLOSED_BY`](super::mcp_change::CLOSED_BY)).
 ///
 /// Gives the visits it noted, for [`forget_account_closer`].
 pub async fn stamp_account_closer(
@@ -266,10 +270,38 @@ pub async fn stamp_account_closer(
     .returning(proxy_sessions::uuid)
     .get_results(&mut conn)
     .await;
-    noted.unwrap_or_else(|e| {
-        tracing::warn!(user_id, error = %e, "account closer not noted on its MCP visits");
-        Vec::new()
-    })
+    let beside = diesel::sql_query(
+        "UPDATE proxy_sessions SET metadata = metadata || jsonb_build_object($1::text, \
+         COALESCE(metadata->$1, '[]'::jsonb) || to_jsonb($2::int)) \
+         WHERE user_id = $3 AND session_type = 'mcp' AND decision_removal_by_id <> $2 \
+         AND (status = ANY($4) OR disconnected_at >= $5) \
+         AND NOT COALESCE(metadata->$1, '[]'::jsonb) @> to_jsonb($2::int) RETURNING uuid",
+    )
+    .bind::<diesel::sql_types::Text, _>(super::mcp_change::CLOSED_BY)
+    .bind::<diesel::sql_types::Integer, _>(closer)
+    .bind::<diesel::sql_types::Integer, _>(user_id)
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(LIVE.to_vec())
+    .bind::<diesel::sql_types::Timestamptz, _>(since)
+    .load::<Noted>(&mut conn)
+    .await
+    .map(|all| all.into_iter().map(|noted| noted.uuid));
+    let mut all = Vec::new();
+    for noted in [noted, beside.map(Iterator::collect)] {
+        match noted {
+            Ok(noted) => all.extend(noted),
+            Err(e) => {
+                tracing::warn!(user_id, error = %e, "account closer not noted on its MCP visits");
+            }
+        }
+    }
+    all
+}
+
+/// A visit an author was just noted on.
+#[derive(diesel::QueryableByName)]
+struct Noted {
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
+    uuid: uuid::Uuid,
 }
 
 /// The database error of a change of an account that was refused; `None` when
@@ -312,6 +344,19 @@ pub async fn forget_account_closer(
                 .filter(proxy_sessions::decision_removal_by_id.is_not_distinct_from(closer)),
         )
         .set(proxy_sessions::decision_removal_by_id.eq(None::<i32>))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+        diesel::sql_query(
+            "UPDATE proxy_sessions v SET metadata = metadata || jsonb_build_object($1::text, \
+             (SELECT COALESCE(jsonb_agg(by), '[]'::jsonb) \
+              FROM jsonb_array_elements(metadata->$1) by WHERE by <> to_jsonb($2::int))) \
+             FROM users u WHERE u.id = v.user_id AND u.is_active AND NOT u.is_deleted \
+             AND v.uuid = ANY($3) AND v.metadata->$1 @> to_jsonb($2::int)",
+        )
+        .bind::<diesel::sql_types::Text, _>(super::mcp_change::CLOSED_BY)
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::Integer>, _>(closer)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Uuid>, _>(noted)
         .execute(&mut conn)
         .await
         .map_err(|e| e.to_string())
@@ -372,7 +417,7 @@ pub async fn stamp_live_mcp_source_groups(
             tracing::warn!(user_id, error = %e, "removal stamp: grants unreadable");
             if let Some(author) = decided_by
                 && let Err(e) = diesel::update(live())
-                    .set(proxy_sessions::decision_removal_by_id.eq(author))
+                    .set(removal_author(author))
                     .execute(&mut conn)
                     .await
             {
@@ -393,7 +438,7 @@ pub async fn stamp_live_mcp_source_groups(
         let written = match decided_by {
             Some(author) => {
                 diesel::update(row())
-                    .set((source, proxy_sessions::decision_removal_by_id.eq(author)))
+                    .set((source, removal_author(author)))
                     .execute(&mut conn)
                     .await
             }
@@ -407,6 +452,29 @@ pub async fn stamp_live_mcp_source_groups(
         }
     }
     tracing::info!(user_id, stamped, groups = ?group_ids, "removal stamped on the live MCP visits it takes the source of");
+}
+
+/// `author` as the one whose removal takes a visit's source. Another
+/// administrator there already, whose own removal may not have reached its
+/// end, stays an author of the cut ([`noted_on`](super::mcp_change::noted_on)).
+fn removal_author(
+    author: i32,
+) -> impl AsChangeset<
+    Target = proxy_sessions::table,
+    Changeset: diesel::query_builder::QueryFragment<diesel::pg::Pg> + Send,
+> {
+    use diesel::sql_types::{Integer, Jsonb, Text};
+    let kept = diesel::dsl::sql::<Jsonb>("CASE WHEN decision_removal_by_id <> ")
+        .bind::<Integer, _>(author)
+        .sql(" THEN metadata || jsonb_build_object(")
+        .bind::<Text, _>(super::mcp_change::ALSO_BY)
+        .sql(", COALESCE(metadata->")
+        .bind::<Text, _>(super::mcp_change::ALSO_BY)
+        .sql(", '[]'::jsonb) || to_jsonb(decision_removal_by_id)) ELSE metadata END");
+    (
+        proxy_sessions::decision_removal_by_id.eq(author),
+        proxy_sessions::metadata.eq(kept),
+    )
 }
 
 /// The group removal a policy pass runs for: whose membership, of which
@@ -544,6 +612,8 @@ mod tests {
             "asset_deleted",
             "asset_reconfigured",
             "access_revoked",
+            "duration_reduced",
+            "user_disabled",
             "mandate_drift",
             "access_check_failed",
             "access_unreachable",
@@ -558,6 +628,15 @@ mod tests {
             assert!(!said.contains('_'), "{code}: {said}");
             assert!(seen.insert(said), "{code} reads as another reason: {said}");
         }
+    }
+
+    /// An account deleted reads the same whoever cut its visits.
+    #[test]
+    fn a_deleted_account_reads_the_same_from_every_path() {
+        assert_eq!(
+            reason_label("account_deleted"),
+            reason_label("user_deleted")
+        );
     }
 
     /// User in G1 (grants asset 10) and G2 (its rule on asset 20 expired,
@@ -908,7 +987,7 @@ mod tests {
     fn reason_and_actor_labels_are_operator_facing() {
         assert_eq!(
             reason_label("access_revoked"),
-            "Removed from access group (IAM suspension)"
+            "Access was withdrawn: a group, a rule or an approval was taken away"
         );
         assert_eq!(
             reason_label("mandate_drift"),

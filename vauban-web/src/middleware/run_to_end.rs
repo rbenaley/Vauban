@@ -243,6 +243,11 @@ pub async fn run_to_end(State(state): State<AppState>, req: Request, next: Next)
     let Some(target) = target(req.method(), req.uri().path()) else {
         return next.run(req).await;
     };
+    let caller = req.extensions().get::<super::auth::AuthUser>();
+    if let Some(caller) = caller.map(|c| c.uuid.clone()) {
+        // Known from here on, whatever becomes of the database.
+        crate::services::session_termination::decided_by(&state, &caller).await;
+    }
     let mut mcp = is_mcp(&state, target).await;
     let mut req = req;
     // A body that makes something: read it to know what. A rule changed over

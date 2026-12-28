@@ -415,7 +415,8 @@ async fn limit_a_duration_lengthened_during_an_open_gives_no_more_time() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// The rule of an SSH session is shortened: its end follows, as before.
+/// The rule of an SSH session is shortened: its end follows, as before; older
+/// than its rule now allows, it is cut.
 #[tokio::test]
 #[serial]
 async fn e2e_an_ssh_session_follows_its_shortened_rule_as_before() {
@@ -450,5 +451,18 @@ async fn e2e_an_ssh_session_follows_its_shortened_rule_as_before() {
     assert_eq!(row.status, "active");
     let lasts = (row.expires_at.unwrap() - opened).num_seconds();
     assert!((599..=600).contains(&lasts), "{lasts}");
+
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+        .set((
+            proxy_sessions::connected_at.eq(opened - chrono::Duration::minutes(20)),
+            proxy_sessions::expires_at.eq(opened + chrono::Duration::hours(1)),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (cut, ..) = recheck_tick(&app.app_state, &mut FailureTracker::default()).await;
+    assert_eq!(cut, 1);
+    let row = load(&mut conn, shell).await;
+    assert_eq!(row.status, "terminated");
     test_db::cleanup(&mut conn).await;
 }

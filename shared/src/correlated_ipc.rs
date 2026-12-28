@@ -90,6 +90,17 @@ impl<T> Drop for PendingGuard<'_, T> {
     }
 }
 
+/// A first request id drawn at random, never low. A pipe may outlive the
+/// process that asked: counted from 1 again, the ids of the next process would
+/// match the answers still on their way to the one before. Not a secret.
+#[must_use]
+pub fn random_first_id() -> u64 {
+    use std::hash::BuildHasher;
+    let drawn = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+    // Room to count without wrapping.
+    (drawn >> 1) | (1 << 62)
+}
+
 impl CorrelatedIpcCore {
     /// Build from supervisor-provided pipe ends (takes ownership of the FDs).
     pub fn from_fds(read_fd: RawFd, write_fd: RawFd) -> io::Result<Self> {
@@ -106,7 +117,15 @@ impl CorrelatedIpcCore {
         })
     }
 
-    /// Allocate the next monotonic request id (starts at 1).
+    /// The same core, its ids counted from `id`.
+    #[must_use]
+    pub fn starting_at(mut self, id: u64) -> Self {
+        self.next_request_id = AtomicU64::new(id);
+        self
+    }
+
+    /// Allocate the next monotonic request id (starts at 1 unless
+    /// [`Self::starting_at`] says otherwise).
     pub fn alloc_id(&self) -> u64 {
         self.next_request_id.fetch_add(1, Ordering::SeqCst)
     }
@@ -326,6 +345,13 @@ mod tests {
         std::mem::forget(web_side);
         let core = CorrelatedIpcCore::from_fds(read_fd, write_fd).expect("core");
         (core, peer_side)
+    }
+
+    #[test]
+    fn a_random_first_id_is_never_low_nor_near_the_end() {
+        let drawn: std::collections::HashSet<u64> = (0..100).map(|_| random_first_id()).collect();
+        assert_eq!(drawn.len(), 100);
+        assert!(drawn.iter().all(|id| (1 << 62..1 << 63).contains(id)));
     }
 
     fn spawn_snapshot_echo(peer: IpcChannel) {

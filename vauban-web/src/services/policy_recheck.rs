@@ -334,6 +334,19 @@ pub(crate) async fn run_once(
                         None => true,
                         Some(cur) => rule_exp < cur,
                     };
+                    // Told its new end, the proxy would end the visit itself,
+                    // as over in time and with nobody's name: it is cut
+                    // instead. A cut refused, or left to a change, is found
+                    // again as it is.
+                    if should_advance && now >= rule_exp && session.session_type == SessionType::Mcp
+                    {
+                        if terminate(state, failures, &session, "duration_reduced").await {
+                            failures.forget(sid);
+                            policy_flags.forget(sid);
+                            cut += 1;
+                        }
+                        continue;
+                    }
                     if should_advance {
                         let _ = set_horizon(state, sid, rule_exp, rule_secs).await;
                         // MCP proxy keeps a local expires_at — push shrink now.

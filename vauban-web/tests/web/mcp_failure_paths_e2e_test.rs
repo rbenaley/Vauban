@@ -600,6 +600,10 @@ async fn mcp_a_take_over_whose_reviewer_cannot_be_read_changes_nothing() {
         crate::web::mcp_contestation_claims_e2e_test::contested(app, &mut conn, author.user.id)
             .await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("to_user_b")).await;
+    // Already known to `run_to_end`: the read cancelled below is the page's own.
+    let uuid = admin.user.uuid.to_string();
+    let known = vauban_web::services::session_termination::decided_by(&app.app_state, &uuid).await;
+    assert_eq!(known, Some(admin.user.id));
     let login: i32 = auth_sessions::table
         .filter(auth_sessions::user_id.eq(admin.user.id))
         .select(auth_sessions::id)

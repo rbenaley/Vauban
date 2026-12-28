@@ -41,13 +41,42 @@ pub const REASON_ASSET_DELETED: &str = "asset_deleted";
 /// TLS pin changes: open visits still hold the old pin and must reopen.
 pub const REASON_ASSET_RECONFIGURED: &str = "asset_reconfigured";
 
+/// The ids already read, by UUID: neither ever changes, and a user is never
+/// erased. Read when an action begins (`middleware::run_to_end`), an author is
+/// known even if the database goes away before the cut.
+static KNOWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i32>>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
+
+/// More would be more people than act on Vauban: started over.
+const KNOWN_MAX: usize = 4096;
+
+fn remember(known: &mut std::collections::HashMap<String, i32>, uuid: &str, id: i32) {
+    if known.len() >= KNOWN_MAX {
+        known.clear();
+    }
+    known.insert(uuid.to_string(), id);
+}
+
+/// The id behind an actor UUID, when an action of theirs has begun.
+#[must_use]
+pub fn known_id(actor_uuid: &str) -> Option<i32> {
+    let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    known.get(actor_uuid).copied()
+}
+
 /// The user id behind an actor UUID, for [`terminate_live_session`]'s
 /// `decided_by`; `None` when it cannot be read.
 pub async fn decided_by(state: &AppState, actor_uuid: &str) -> Option<i32> {
+    if let Some(id) = known_id(actor_uuid) {
+        return Some(id);
+    }
     let id =
         crate::services::dashboard::snapshot::resolve_user_id_from_uuid(&state.db_pool, actor_uuid)
             .await;
-    if id.is_none() {
+    if let Some(id) = id {
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        remember(&mut known, actor_uuid, id);
+    } else {
         // The cut still happens (a PAM never keeps a visit open for want
         // of a name); the contestation then excludes the visit's approver.
         tracing::warn!(actor = %actor_uuid, "author of a cut could not be read; recorded without author");
@@ -530,4 +559,22 @@ pub async fn broadcast_session_list_updates(state: &AppState) {
         state.config.industrial.enabled,
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is kept of who acts never grows without end.
+    #[test]
+    fn limit_the_authors_kept_are_bounded() {
+        let mut known = std::collections::HashMap::new();
+        for id in 0..KNOWN_MAX as i32 {
+            remember(&mut known, &id.to_string(), id);
+        }
+        assert_eq!(known.len(), KNOWN_MAX);
+        remember(&mut known, "one more", -1);
+        assert_eq!(known.len(), 1);
+        assert_eq!(known.get("one more"), Some(&-1));
+    }
 }

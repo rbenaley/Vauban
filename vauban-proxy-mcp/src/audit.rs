@@ -163,7 +163,7 @@ fn redact_response(r: &Value) -> Value {
             json!({
                 "content_type": "application/json",
                 "byte_length": s.len(),
-                "sha256": blake3::hash(s.as_bytes()).to_hex().to_string(),
+                "blake3": blake3::hash(s.as_bytes()).to_hex().to_string(),
             })
         }
     }
@@ -3361,7 +3361,7 @@ mod tests {
     fn scalar_response_is_digested() {
         let r = redact_response(&json!("plain text"));
         assert_eq!(r["byte_length"], 12);
-        assert!(r["sha256"].as_str().unwrap().len() == 64);
+        assert!(r["blake3"].as_str().unwrap().len() == 64);
         assert_eq!(redact_response(&json!({"token": "t"}))["token"], "***");
     }
 

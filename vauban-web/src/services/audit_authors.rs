@@ -172,6 +172,10 @@ pub async fn resolve_audit_pair(
 pub async fn resolve_actor_id(conn: &mut AsyncPgConnection, actor_uuid: &str) -> Option<i32> {
     use crate::schema::users::dsl as u;
 
+    // Read when the action began: also the author of the MCP visits it cuts.
+    if let Some(id) = super::session_termination::known_id(actor_uuid) {
+        return Some(id);
+    }
     let parsed = ::uuid::Uuid::parse_str(actor_uuid).ok()?;
     u::users
         .filter(u::uuid.eq(parsed))

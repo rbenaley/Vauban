@@ -66,8 +66,8 @@ pub struct McpSessionOpenRequest {
     pub envelope_on_exceed: String,
     pub upstream_host: String,
     pub upstream_port: u16,
-    /// SPKI pin `SHA256:<b64>` (RDP fingerprint format). Present → HTTPS-on-FD
-    /// + enforce; `None` → lab plaintext HTTP on the brokered FD.
+    /// SPKI pin `SHA256:<b64>` (RDP fingerprint format). `None`: the
+    /// proxy refuses the open (ADR 010).
     pub upstream_tls_spki_pin: Option<String>,
     pub forward_identity_headers: bool,
     /// Vault ciphertext bytes of the upstream credential (e.g. bearer

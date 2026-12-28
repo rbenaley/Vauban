@@ -1751,7 +1751,7 @@ async fn check_step_owned(
         let unread = (!delivered).then_some(outcome);
         if unanswered || matches!(unread, Some(Allow { .. })) {
             warn!(session_id = %sid, tool = %tool, unanswered, "step not used by its request: given back");
-            guard
+            let given_back = guard
                 .settle_mcp_mandate_step(
                     sid,
                     step.run(),
@@ -1759,6 +1759,11 @@ async fn check_step_owned(
                     &mandate::StepOutcome::NotSent,
                 )
                 .await;
+            // Access may hold the step in flight until the mission expires:
+            // the mission ends here, and a new plan can be asked for.
+            if !given_back {
+                step_not_given_back(&state, sid, &step);
+            }
         }
         if let Some(Deny { reason }) = unread
             && mandate::is_perimeter_drift(reason)
@@ -1834,6 +1839,20 @@ fn end_local_copy(state: &GatewayState, session_id: &str, mandate_id: &str, reas
         let left = m.steps.iter().find(|s| !m.answered.contains(&s.step_id));
         m.interrupted = Some(left.map_or_else(String::new, |s| s.step_id.clone()));
     }
+}
+
+/// `step` never ran, and access did not confirm that it took it back: its
+/// mission is interrupted, and only a new plan runs that call.
+fn step_not_given_back(state: &GatewayState, session_id: &str, step: &sealed_step::RunningStep) {
+    let over = mandate::REASON_MISSION_INTERRUPTED;
+    // Barred first: the call never finds its mission over and itself free.
+    if let Some(live) = state.lock_inner().sessions.get_mut(session_id)
+        && let Some(m) = live.mandate.as_ref()
+        && m.mandate_id == step.mandate_id
+    {
+        live.memory.settled(&step.key, true);
+    }
+    end_local_copy(state, session_id, &step.mandate_id, over);
 }
 
 /// Refuse a call the mission refuses: the visit's mission is `mission` (its

@@ -370,6 +370,13 @@ impl RuleAsks {
         serde_json::from_value(metadata.get(META_RULE_ASKS)?.clone()).ok()
     }
 
+    /// Whether a visit with this metadata may owe its opening to an access
+    /// grant it does not name: one opened before Vauban noted either.
+    #[must_use]
+    pub fn maybe_granted(metadata: &serde_json::Value) -> bool {
+        Self::at_open(metadata).is_none_or(|asks| asks.approval)
+    }
+
     fn noted(self) -> serde_json::Value {
         serde_json::json!({ "mfa": self.mfa, "approval": self.approval })
     }
@@ -1269,6 +1276,7 @@ async fn shorten_to_rule(
     expires_at: DateTime<Utc>,
 ) -> AppResult<DateTime<Utc>> {
     use crate::schema::proxy_sessions;
+    use diesel::PgJsonbExpressionMethods;
     let mut conn = state
         .db_pool
         .get()
@@ -1290,9 +1298,11 @@ async fn shorten_to_rule(
     if let Some(before) = before
         && before.and(asks) != before
     {
-        metadata[META_RULE_ASKS] = before.and(asks).noted();
+        // Added to what the row holds: another write may add to it meanwhile.
+        let now_asks = serde_json::json!({ META_RULE_ASKS: before.and(asks).noted() });
+        metadata[META_RULE_ASKS] = now_asks[META_RULE_ASKS].clone();
         diesel::update(row())
-            .set(proxy_sessions::metadata.eq(&metadata))
+            .set(proxy_sessions::metadata.eq(proxy_sessions::metadata.concat(now_asks)))
             .execute(&mut conn)
             .await?;
     }

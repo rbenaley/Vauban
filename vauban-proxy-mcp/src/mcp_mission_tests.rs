@@ -1359,3 +1359,43 @@ async fn an_answer_nobody_read_is_given_back() {
     }
     wait_until("the step is given back", settled).await;
 }
+
+/// Access does not answer a step, nor take it back; it then holds the step
+/// for a run nobody waits for. The mission ends as interrupted, so the agent
+/// can ask for a new plan instead of reading `step_inflight` until it expires.
+#[tokio::test]
+async fn attack_a_step_that_cannot_be_given_back_never_blocks_the_visit() {
+    let mut e = visit(Mode::default(), &["a"]).await;
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let is_down = Arc::clone(&down);
+    e.state.access_guard = Some(crate::mcp_fix_e2e_tests::scripted_access_guard(
+        move |req| {
+            if is_down.load(std::sync::atomic::Ordering::SeqCst) {
+                AccessResponse::Error("access send queue full".into())
+            } else if matches!(req, AccessRequest::CheckStepAuthorized { .. }) {
+                AccessResponse::McpCheckStepDenied {
+                    reason: "step_inflight".into(),
+                }
+            } else {
+                AccessResponse::McpMandateAck
+            }
+        },
+    ));
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert_eq!(reason(&out), "pdp_unavailable", "{out}");
+    wait_until("the mission is interrupted", || {
+        live(&e, |s| s.mandate.as_ref().unwrap().interrupted.is_some())
+    })
+    .await;
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    // A mission that is not the visit's any more bars nothing.
+    let args = json!({"msg": "b"});
+    let other = sealed_step::RunningStep::new("m-0", "echo", Some(&args));
+    crate::step_not_given_back(&e.state, &e.sid, &other);
+    crate::step_not_given_back(&e.state, "gone", &other);
+    assert!(!live(&e, |s| s.memory.is_barred(&other.key)));
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert_eq!(reason(&out), mandate::REASON_MISSION_INTERRUPTED, "{out}");
+    assert!(!live(&e, |s| s.terminated));
+    assert_eq!(e.up.tool_calls(), 0);
+}

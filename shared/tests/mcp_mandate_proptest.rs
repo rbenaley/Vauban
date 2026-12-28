@@ -5,8 +5,8 @@ use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use shared::mcp_mandate::{
     ApprovalKind, BindingMode, CheckStepOutcome, Contract, ContractStep, MandateState, StepOutcome,
-    all_steps_done, check_step, parse_contract, parse_story, seal_mandate, settle_inflight,
-    settle_step, strip_vauban_from_rpc_body,
+    all_steps_done, check_step, digest_call_body, parse_contract, parse_story, seal_mandate,
+    settle_inflight, settle_step, strip_vauban_from_rpc_body,
 };
 use shared::mcp_tool_fingerprint::schema_fingerprint;
 
@@ -112,6 +112,21 @@ proptest! {
                 other => prop_assert!(false, "replay of {} gave {other:?}", s.step_id),
             }
         }
+    }
+
+    /// Any number an agent writes gives one digest, however many services
+    /// read it and write it again.
+    #[test]
+    fn prop_a_number_keeps_its_digest_on_its_way(bits in any::<u64>()) {
+        let number = f64::from_bits(bits);
+        prop_assume!(number.is_finite());
+        let read: Value = serde_json::from_str(&format!("{{\"x\":{number:e}}}")).unwrap();
+        let passed_on: Value = serde_json::from_str(&read.to_string()).unwrap();
+        prop_assert_eq!(read["x"].as_f64(), Some(number));
+        prop_assert_eq!(
+            digest_call_body("set", Some(&passed_on)),
+            digest_call_body("set", Some(&read))
+        );
     }
 
     /// Whatever a plan repeats and in whatever order the agent calls: a

@@ -29,10 +29,7 @@ pub async fn after_api_key_invalidated(
     action: ApiKeyLifecycleAction,
 ) {
     let decided_by = match actor_user_uuid {
-        Some(actor) => {
-            crate::services::dashboard::snapshot::resolve_user_id_from_uuid(&state.db_pool, actor)
-                .await
-        }
+        Some(actor) => crate::services::session_termination::decided_by(state, actor).await,
         None => None,
     };
     let terminated = terminate_mcp_sessions_for_api_key(state, &key_uuid, decided_by).await;

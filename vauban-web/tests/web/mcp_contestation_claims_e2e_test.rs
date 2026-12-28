@@ -1158,6 +1158,11 @@ async fn attack_a_deleted_account_or_another_protocol_is_not_contested() {
             "mcp",
             "Account revocation cannot be overturned",
         ),
+        (
+            "account_deleted",
+            "mcp",
+            "Account revocation cannot be overturned",
+        ),
         ("mandate_drift", "ssh", "MCP sessions only"),
     ] {
         let (visit, _) = seed_terminated_mcp(&mut conn, subject.user.id, author.user.id).await;

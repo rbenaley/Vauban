@@ -10,7 +10,6 @@
 
 use crate::AppState;
 use chrono::{DateTime, Utc};
-use diesel::{BoolExpressionMethods, ExpressionMethods, QueryDsl};
 use diesel_async::RunQueryDsl;
 use std::future::Future;
 use std::sync::LazyLock;
@@ -63,7 +62,7 @@ pub fn change<F: Future>(change: F) -> impl Future<Output = F::Output> {
 }
 
 /// The reasons of a cut that a change of rights causes.
-const RIGHTS_LOST: [&str; 7] = [
+const RIGHTS_LOST: [&str; 8] = [
     "access_revoked",
     "no_tools_granted",
     "asset_gone",
@@ -71,29 +70,61 @@ const RIGHTS_LOST: [&str; 7] = [
     "mfa_now_required",
     "approval_now_required",
     super::session_termination::REASON_ASSET_RECONFIGURED,
+    super::session_termination::REASON_ASSET_DELETED,
 ];
+
+/// Key of the visit's metadata: every administrator [`also_by`] noted.
+pub const ALSO_BY: &str = "cut_also_by";
+
+/// Key of the visit's metadata: who closes the account of its user, when
+/// another author holds the visit's own column
+/// ([`stamp_account_closer`](super::access_decision::stamp_account_closer)).
+/// Apart from [`ALSO_BY`]: a closing that is refused takes back its own note,
+/// never the one of another change of the same person.
+pub const CLOSED_BY: &str = "account_closed_by";
+
+/// The administrators noted on a visit with this metadata, under
+/// [`ALSO_BY`] or [`CLOSED_BY`].
+#[must_use]
+pub fn noted_on(metadata: &serde_json::Value) -> Vec<i32> {
+    [ALSO_BY, CLOSED_BY]
+        .iter()
+        .filter_map(|key| metadata.get(key)?.as_array())
+        .flatten()
+        .filter_map(|id| i32::try_from(id.as_i64()?).ok())
+        .collect()
+}
 
 /// Note `author`, whose change is underway, on the visits somebody else's
 /// pass, or nobody's, ended for lost rights since it began: it may be what
 /// took them, and its author then never judges a contestation of the cut. An
-/// author too many only keeps one more person from judging.
+/// author too many only keeps one more person from judging, and takes the
+/// place of nobody.
 pub(crate) async fn also_by(state: &AppState, author: i32) -> Result<usize, String> {
-    use crate::schema::proxy_sessions::dsl as p;
+    use diesel::sql_types::{Array, Integer, Text, Timestamptz};
     let Ok(began) = DECIDES.try_with(|began| *began) else {
         return Ok(0);
     };
     let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-    let cut_meanwhile = p::proxy_sessions
-        .filter(p::session_type.eq("mcp"))
-        .filter(p::disconnected_at.ge(began))
-        .filter(p::termination_reason.eq_any(RIGHTS_LOST))
-        .filter(p::decision_by_id.is_null().or(p::decision_by_id.ne(author)))
-        .filter(p::decision_removal_by_id.is_null());
-    diesel::update(cut_meanwhile)
-        .set(p::decision_removal_by_id.eq(author))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| e.to_string())
+    diesel::sql_query(
+        "UPDATE proxy_sessions SET metadata = metadata || jsonb_build_object($1::text, \
+         COALESCE(metadata->$1, '[]'::jsonb) || to_jsonb($2::int)) \
+         WHERE session_type = 'mcp' AND disconnected_at >= $3 \
+         AND (termination_reason = ANY($4) OR termination_reason LIKE ANY($5)) \
+         AND decision_by_id IS DISTINCT FROM $2 \
+         AND NOT COALESCE(metadata->$1, '[]'::jsonb) @> to_jsonb($2::int)",
+    )
+    .bind::<Text, _>(ALSO_BY)
+    .bind::<Integer, _>(author)
+    .bind::<Timestamptz, _>(began)
+    .bind::<Array<Text>, _>(RIGHTS_LOST.to_vec())
+    .bind::<Array<Text>, _>(vec![
+        format!("{}%", shared::access_rule_revoke::SENTENCE_PREFIX),
+        format!("{}%", shared::access_rule_revoke::TOOL_SENTENCE_PREFIX),
+    ])
+    .execute(&mut conn)
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Whether a visit ends for this reason whatever an administrator changes:
@@ -145,6 +176,22 @@ impl Drop for LookAgain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever the metadata holds, only ids are read, all of them.
+    #[test]
+    fn every_author_noted_on_a_visit_is_read() {
+        use serde_json::json;
+        assert_eq!(noted_on(&json!({ALSO_BY: [4, 9, 2]})), [4, 9, 2]);
+        assert_eq!(noted_on(&json!({ALSO_BY: [4], CLOSED_BY: [7]})), [4, 7]);
+        for odd in [
+            json!(null),
+            json!({}),
+            json!({ALSO_BY: "4"}),
+            json!({ALSO_BY: [null, "4", 4.5, i64::MAX]}),
+        ] {
+            assert!(noted_on(&odd).is_empty(), "{odd}");
+        }
+    }
 
     /// What nobody's change causes is never left to one.
     #[test]

@@ -18,7 +18,7 @@
 //! - `proxy_ssh` / `proxy_rdp` / `proxy_iacs`: `CheckAccessByUuid` (AccessGuard).
 //! - `proxy_mcp`: `CheckAccessByUuid` + Mission Seal PEP verbs
 //!   (`SealMcpMandate`, `CheckStepAuthorized`, `CommitMcpMandateStep`,
-//!   `RollbackMcpMandateStep`, `ClearMcpMandate`).
+//!   `RollbackMcpMandateStep`, `SettleMcpMandateStep`, `ClearMcpMandate`).
 //! - `proxy_db`: `CheckAccessByUuid` + the verbs of the SQL listener
 //!   (`ResolveDbTransport`, `AuthorizeDbChannel`,
 //!   `ListDbMandateAddresses`). It issues and revokes nothing.

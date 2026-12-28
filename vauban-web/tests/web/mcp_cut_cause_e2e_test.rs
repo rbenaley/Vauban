@@ -834,6 +834,73 @@ async fn attack_changes_one_after_another_keep_no_visit_without_mfa() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: a rule gets shorter than its visits are old, and the background
+/// check finds them before the change ends them. They do not end as over in
+/// time, with nobody's name: the cut is the administrator's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_shortened_rule_is_never_a_natural_end() {
+    use crate::web::mcp_refused_steps_e2e_test::refusing_visit;
+    use vauban_web::schema::proxy_sessions as p;
+    use vauban_web::services::mcp_recheck::{notify_policy_changed, run_once};
+    use vauban_web::services::policy_recheck::{FailureTracker, recheck_tick};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let t = three_visits(app, "cc_short").await;
+    let visits: Vec<i32> = t.visits.iter().map(|(id, _)| *id).collect();
+    diesel::update(p::table.filter(p::id.eq_any(visits)))
+        .set(p::connected_at.eq(Utc::now() - chrono::Duration::hours(2)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let proxy = MockProxy::spawn(None, None);
+    let state = proxy.state(app);
+    let by = Some(t.admin.user.id);
+    change(async {
+        diesel::update(access_rules::table.filter(access_rules::uuid.eq(t.rule)))
+            .set(access_rules::max_session_duration.eq(600))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let check = state.clone();
+        let look = async move {
+            recheck_tick(&check, &mut FailureTracker::default()).await;
+            run_once(&check).await;
+        };
+        tokio::spawn(look).await.unwrap();
+        for (_, visit) in &t.visits {
+            assert_eq!(cut_by(&mut conn, *visit).await.0, "active");
+        }
+        // The database refuses its first cut, in both halves of the pass.
+        let pass = notify_policy_changed(&state, by);
+        refusing_visit(app, t.visits[0].0, 1, pass).await;
+    })
+    .await;
+    let limit = Instant::now() + SOON;
+    while cut_by(&mut conn, t.visits[0].1).await.0 != "terminated" {
+        assert!(Instant::now() < limit, "never tried again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let told = proxy.received().await;
+    let ends = |m: &Message| {
+        matches!(
+            m,
+            Message::McpSessionUpdate {
+                expires_at: Some(_),
+                ..
+            }
+        )
+    };
+    assert!(!told.iter().any(ends), "the proxy ends them itself");
+    for (_, visit) in &t.visits {
+        let (status, why, author) = cut_by(&mut conn, *visit).await;
+        assert_eq!(status, "terminated");
+        assert_eq!(why.as_deref(), Some("duration_reduced"));
+        assert_eq!(author, by);
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
 /// Attack: an administrator's change makes MFA required, and the database
 /// refuses the half of the pass that looks for it. It is run again: the cut
 /// has its author.
@@ -871,7 +938,7 @@ async fn attack_a_refused_look_for_mfa_keeps_its_author() {
 #[serial]
 async fn attack_a_cut_another_pass_makes_keeps_its_real_author() {
     use vauban_web::schema::proxy_sessions as p;
-    use vauban_web::services::access_contestation::authors_of;
+    use vauban_web::services::access_contestation::decision_authors_of;
     use vauban_web::services::mcp_recheck::notify_policy_changed;
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
@@ -879,6 +946,8 @@ async fn attack_a_cut_another_pass_makes_keeps_its_real_author() {
         for by_a_list in [false, true] {
             let t = three_visits(app, "cc_two").await;
             let (first, other) = (t.admin.user.id, t.users[2].user.id);
+            // Somebody whose change, underway too, took nothing away.
+            let busy = t.users[1].user.id;
             let state = MockProxy::spawn(None, None).state(app);
             // Cut before the change, for the same reason.
             diesel::update(p::table.find(t.visits[2].0))
@@ -904,7 +973,12 @@ async fn attack_a_cut_another_pass_makes_keeps_its_real_author() {
                     .unwrap();
                 let pass = state.clone();
                 let pass = async move { change(notify_policy_changed(&pass, theirs)).await };
-                tokio::spawn(pass).await.unwrap();
+                let unrelated = state.clone();
+                let unrelated = change(async move {
+                    tokio::spawn(pass).await.unwrap();
+                    notify_policy_changed(&unrelated, Some(busy)).await;
+                });
+                tokio::spawn(unrelated).await.unwrap();
                 if by_a_list {
                     vauban_web::services::session_termination::end_visits_on_reconfigured_asset(
                         &state,
@@ -920,14 +994,57 @@ async fn attack_a_cut_another_pass_makes_keeps_its_real_author() {
             let cut = load(&mut conn, t.visits[0].1).await;
             assert_eq!(cut.termination_reason.as_deref(), Some("access_revoked"));
             assert_eq!(cut.decision_by_id, theirs);
-            let authors = authors_of(cut.decision_by_id, cut.decision_removal_by_id, None);
+            let authors = decision_authors_of(&state, t.visits[0].1).await;
             assert!(authors.contains(&first), "{authors:?}");
+            assert!(authors.contains(&busy), "{authors:?}");
             for (_, visit) in &t.visits[1..] {
                 let cut = load(&mut conn, *visit).await;
                 assert_eq!(cut.status, "terminated");
-                assert_eq!(cut.decision_removal_by_id, None);
+                let authors = decision_authors_of(&state, *visit).await;
+                assert!(!authors.contains(&first), "{authors:?}");
             }
         }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the same, and the database refuses the note of the first
+/// administrator. It is asked again until it is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_an_author_the_database_refused_is_noted_later() {
+    use vauban_web::services::access_contestation::decision_authors_of;
+    use vauban_web::services::mcp_recheck::notify_policy_changed;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let t = three_visits(app, "cc_note").await;
+    let (first, other) = (t.admin.user.id, t.users[2].user.id);
+    let mut state = MockProxy::spawn(None, None).state(app);
+    let theirs = state.clone();
+    let relay = Relay::before(&mut state, "COALESCE(metadata->", Lost::Statement).await;
+    change(async {
+        diesel::delete(access_rules::table.filter(access_rules::uuid.eq(t.rule)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let pass = change(async move { notify_policy_changed(&theirs, Some(other)).await });
+        tokio::spawn(pass).await.unwrap();
+        vauban_web::services::session_termination::end_visits_on_reconfigured_asset(
+            &state,
+            t.asset.id,
+            Some(first),
+        )
+        .await;
+    })
+    .await;
+    relay.assert_lost("the note of the author");
+    let limit = Instant::now() + SOON;
+    for (_, visit) in &t.visits {
+        while !decision_authors_of(&state, *visit).await.contains(&first) {
+            assert!(Instant::now() < limit, "never noted");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(cut_by(&mut conn, *visit).await.2, Some(other));
     }
     test_db::cleanup(&mut conn).await;
 }
@@ -985,6 +1102,35 @@ async fn attack_a_tool_a_discovery_sends_back_leaves_the_open_visits() {
         let (status, why, author) = cut_by(&mut conn, *visit).await;
         assert_eq!(status, "terminated", "it still has the tool: {why:?}");
         assert_eq!(author, Some(t.admin.user.id));
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Limit: a server lists one tool more than Vauban keeps. Nothing is saved,
+/// and the administrator reads why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn limit_a_list_of_501_tools_is_refused_with_its_reason() {
+    use shared::mcp_policy::DISCOVER_LIST_TOO_LARGE;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for (tools, kept) in [(500, true), (501, false)] {
+        let t = three_visits(app, "cc_many").await;
+        let tools: Vec<Value> = (0..tools)
+            .map(|i| json!({"name": format!("t{i}"), "inputSchema": {"type": "object"}}))
+            .collect();
+        let listed = json!({"result": {"tools": tools}});
+        let mut state = MockProxy::spawn_listing(&listed.to_string()).state(app);
+        state.supervisor = Some(crate::web::mcp_gaps_e2e_test::supervisor_that_connects());
+        state.access_client = crate::web::mcp_gaps_e2e_test::access_with_diagnostic_token(
+            app.config.database.url.expose_secret(),
+        );
+        let _log = fake_audit(&mut state, true);
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let path = format!("/assets/manage/{}/discover-mcp-tools", t.asset.uuid);
+        let said = flash_of(&post(app, &server, &t.admin, &path, &[]).await);
+        assert_eq!(said.contains("Discovery found"), kept, "{said}");
+        assert_eq!(said.contains(DISCOVER_LIST_TOO_LARGE), !kept, "{said}");
     }
     test_db::cleanup(&mut conn).await;
 }

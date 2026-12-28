@@ -24,8 +24,9 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
 pub struct AsyncIpcChannel {
-    inner: IpcChannel,
+    // First: dropped before the channel that owns the descriptor.
     read_async_fd: AsyncFd<RawFd>,
+    inner: IpcChannel,
 }
 
 #[derive(Debug, thiserror::Error)]

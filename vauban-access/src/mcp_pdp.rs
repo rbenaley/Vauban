@@ -1820,6 +1820,45 @@ mod tests {
         json!({"db": "lab", "password": "hunter2-secret"})
     }
 
+    /// Attack: a step holds a number whose text, written and read again, is
+    /// another one for a parser that rounds. The proxy settles it with the
+    /// digest of what it read: the step is over and blocks no other.
+    #[test]
+    fn attack_a_step_with_a_very_small_number_is_settled() {
+        for number in ["3.3567476746808957e-09", "1.7976931348623157e308", "5e-324"] {
+            let session_id = sid();
+            let args = format!("{{\"x\":{number}}}");
+            let plan = format!(
+                r#"{{"approval":"mission","steps":[{{"step_id":"1","operation":"set",
+                "intent":"Set the level of the lab","mode":"literal","arguments":{args}}}]}}"#
+            );
+            // As the proxy reads them, then writes them for access.
+            let plan: serde_json::Value = serde_json::from_str(&plan).unwrap();
+            let args: serde_json::Value = serde_json::from_str(&args).unwrap();
+            let sealed = ram_handle(AccessRequest::SealMcpMandate {
+                session_id: session_id.clone(),
+                mandate_id: "m-small".into(),
+                asset_id: "asset-1".into(),
+                contract_json: plan.to_string(),
+                now_unix: 5_000.0,
+            });
+            assert!(matches!(sealed, AccessResponse::McpMandateSealed { .. }));
+            let allowed = check(&session_id, "set", args.clone(), 5_001.0);
+            assert!(matches!(
+                allowed,
+                AccessResponse::McpCheckStepAllowed { .. }
+            ));
+            let digest = mcp_mandate::digest_call_body("set", Some(&args));
+            settle_req(&session_id, &digest, "committed");
+            let again = check(&session_id, "set", args, 5_002.0);
+            assert!(
+                matches!(again, AccessResponse::McpCheckStepReplay { .. }),
+                "{number}: {again:?}"
+            );
+            lock_store().remove(&session_id);
+        }
+    }
+
     /// The settle verb acts on the step it names: a foreign digest or an
     /// unknown outcome changes nothing; `not_sent` gives the step back;
     /// `unknown` interrupts the mission.

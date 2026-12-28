@@ -141,7 +141,11 @@ pub async fn open_contestation(
             "Contestation reason must be {OPEN_REASON_MIN}..{OPEN_REASON_MAX} characters"
         )));
     }
-    if session.termination_reason.as_deref() == Some("user_deleted") {
+    // The background check's reason, and an administrator's or a drift's.
+    if matches!(
+        session.termination_reason.as_deref(),
+        Some("user_deleted" | "account_deleted")
+    ) {
         return Err(AppError::Validation(
             "Account revocation cannot be overturned via contestation — contact an administrator"
                 .into(),
@@ -721,7 +725,11 @@ pub async fn decision_authors_of(state: &AppState, session_uuid: Uuid) -> Vec<i3
 /// changed its rule or group, disapproved its tool, deleted its asset),
 /// the user whose group removal took its source away
 /// (`decision_removal_by_id`, even when another change cut it first), AND
-/// the visit's approver (`approved_by_id`). The recorded author can be
+/// the visit's approver (`approved_by_id`), AND every administrator whose
+/// change was underway when another pass cut it
+/// ([`mcp_change::noted_on`](super::mcp_change::noted_on)), AND whoever revoked
+/// the access grant it was opened under or changed its duration, as the
+/// approval log has it. The recorded author can be
 /// wrong (a pass run for one change also cuts a visit that expired; a
 /// decision minted before the column existed has none), so all are
 /// excluded: a misattribution can only exclude one person too many, never
@@ -731,11 +739,13 @@ pub fn authors_of(
     decision_by_id: Option<i32>,
     removal_by_id: Option<i32>,
     approved_by_id: Option<i32>,
+    also_by: &[i32],
 ) -> Vec<i32> {
     let mut out: Vec<i32> = decision_by_id
         .into_iter()
         .chain(removal_by_id)
         .chain(approved_by_id)
+        .chain(also_by.iter().copied())
         .collect();
     out.sort_unstable();
     out.dedup();
@@ -746,21 +756,37 @@ async fn decision_authors(
     conn: &mut diesel_async::AsyncPgConnection,
     session_uuid: Uuid,
 ) -> AppResult<Vec<i32>> {
-    proxy_sessions::table
+    type Row = (Option<i32>, Option<i32>, Option<i32>, serde_json::Value);
+    let row: Option<Row> = proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(session_uuid))
         .select((
             proxy_sessions::decision_by_id,
             proxy_sessions::decision_removal_by_id,
             proxy_sessions::approved_by_id,
+            proxy_sessions::metadata,
         ))
-        .first::<(Option<i32>, Option<i32>, Option<i32>)>(conn)
+        .first(conn)
         .await
         .optional()
-        .map(|row| {
-            row.map(|(author, removal, approver)| authors_of(author, removal, approver))
-                .unwrap_or_default()
-        })
-        .map_err(AppError::Database)
+        .map_err(AppError::Database)?;
+    let Some((author, removal, approver, metadata)) = row else {
+        return Ok(Vec::new());
+    };
+    let mut also = super::mcp_change::noted_on(&metadata);
+    if let Some(grant) = super::mcp_session::NotedGrant::at_open(&metadata) {
+        // Written with the change itself: there whatever answer was lost, and
+        // whoever cut the visit for it.
+        use crate::schema::approval_audit_log as log;
+        let deciders: Vec<Option<i32>> = log::table
+            .filter(log::session_uuid.eq(grant.uuid))
+            .filter(log::decision.eq_any(["revoke", "update_duration"]))
+            .select(log::actor_user_id)
+            .load(conn)
+            .await
+            .map_err(AppError::Database)?;
+        also.extend(deciders.into_iter().flatten());
+    }
+    Ok(authors_of(author, removal, approver, &also))
 }
 
 /// The audited details of a change of claim.
@@ -1210,21 +1236,30 @@ mod tests {
     fn the_approver_is_excluded_even_when_another_user_is_the_author() {
         use super::{authors_of, sod_refusal};
         let (author, approver, reviewer) = (10, 20, 30);
-        let authors = authors_of(Some(author), None, Some(approver));
+        let authors = authors_of(Some(author), None, Some(approver), &[]);
         let r = row(1, 2);
         assert!(sod_refusal(&r, author, "review", &authors).is_some());
         assert!(sod_refusal(&r, approver, "review", &authors).is_some());
         assert!(sod_refusal(&r, reviewer, "review", &authors).is_none());
-        assert_eq!(authors_of(None, None, Some(approver)), vec![approver]);
-        assert_eq!(authors_of(Some(author), None, None), vec![author]);
-        assert_eq!(authors_of(Some(author), None, Some(author)), vec![author]);
-        assert!(authors_of(None, None, None).is_empty());
+        assert_eq!(authors_of(None, None, Some(approver), &[]), vec![approver]);
+        assert_eq!(authors_of(Some(author), None, None, &[]), vec![author]);
+        assert_eq!(
+            authors_of(Some(author), None, Some(author), &[]),
+            vec![author]
+        );
+        assert!(authors_of(None, None, None, &[]).is_empty());
         // The removal author and the cut's author are both excluded.
         let remover = 40;
-        let both = authors_of(Some(author), Some(remover), Some(approver));
+        let both = authors_of(Some(author), Some(remover), Some(approver), &[]);
         assert!(sod_refusal(&r, remover, "review", &both).is_some());
         assert!(sod_refusal(&r, author, "review", &both).is_some());
-        assert_eq!(authors_of(Some(author), Some(author), None), vec![author]);
+        assert_eq!(
+            authors_of(Some(author), Some(author), None, &[]),
+            vec![author]
+        );
+        // Those whose change was underway: all of them, each once.
+        let all = authors_of(None, Some(remover), None, &[author, remover]);
+        assert!(all.len() == 2 && all.contains(&author) && all.contains(&remover));
     }
 
     /// Wire: every line of a contestation step (and its correction), as

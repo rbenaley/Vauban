@@ -2027,11 +2027,8 @@ pub async fn revoke_access_request(
         ..
     } = &outcome
     {
-        let decided_by = crate::services::dashboard::snapshot::resolve_user_id_from_uuid(
-            &state.db_pool,
-            &auth_user.uuid,
-        )
-        .await;
+        let decided_by =
+            crate::services::session_termination::decided_by(&state, &auth_user.uuid).await;
         cascade_terminate_grant_sessions(&state, *session_uuid, decided_by).await;
         if !mcp_done {
             said = "Access grant revoked. The database did not answer: open MCP visits \
@@ -2337,18 +2334,31 @@ async fn dispatch_approval_decision(
     // Before the audit and the mail, which may be slow. Whatever access
     // answered: a revocation whose answer was lost is made all the same, and
     // cannot be asked twice.
+    // Access says "not found" of a database that failed it, too.
+    let lost = matches!(
+        outcome,
+        Err(_) | Ok(Err(shared::messages::ApprovalDenyReason::SessionNotFound))
+    );
+    let author = || crate::services::session_termination::decided_by(state, &auth_user.uuid);
     let mcp_done = match decision {
         shared::messages::ApprovalDecisionKind::Revoke => {
-            let decided_by = crate::services::dashboard::snapshot::resolve_user_id_from_uuid(
-                &state.db_pool,
-                &auth_user.uuid,
-            )
-            .await;
+            let decided_by = author().await;
+            if lost {
+                crate::services::rule_revoke::until_grant_says(state, session_uuid, None).await;
+            }
             crate::services::rule_revoke::revoke_visits_of_grant(state, session_uuid, decided_by)
                 .await
         }
-        shared::messages::ApprovalDecisionKind::UpdateDuration if matches!(outcome, Ok(Ok(_))) => {
-            crate::services::rule_revoke::shorten_visits_of_grant(state, session_uuid).await
+        shared::messages::ApprovalDecisionKind::UpdateDuration
+            if lost || matches!(outcome, Ok(Ok(_))) =>
+        {
+            let decided_by = author().await;
+            if lost {
+                let secs = duration_override_seconds;
+                crate::services::rule_revoke::until_grant_says(state, session_uuid, secs).await;
+            }
+            crate::services::rule_revoke::shorten_visits_of_grant(state, session_uuid, decided_by)
+                .await
         }
         _ => true,
     };

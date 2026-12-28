@@ -767,6 +767,10 @@ async fn mcp_access_select_require_plan_then_all_off() {
         !new_html.contains("name=\"mcp_hitl_tools\"") && !new_html.contains("name=\"mcp_tools\""),
         "create form must not render the old checkbox columns"
     );
+    assert!(
+        new_html.contains("only cuts a visit opened from the Connect page"),
+        "the form says what a sanction on the key cannot do"
+    );
     if new_html.contains("name=\"mcp_tool_mode[") {
         assert!(
             new_html.contains("<select name=\"mcp_tool_mode["),

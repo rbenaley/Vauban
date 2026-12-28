@@ -1385,6 +1385,33 @@ fn the_recordings_indexed_before_the_upgrade_keep_their_digest() {
     assert_eq!(kept, vec![format!("mcp/{digest}/-/file")]);
 }
 
+// ==================== what a rule without tools grants (20261227090000) ====================
+
+/// Whoever reads the schema learns what the code does: a rule that names no
+/// tool grants none. The rollback puts the earlier text back.
+#[test]
+fn the_schema_says_that_a_rule_without_tools_grants_none() {
+    const COMMENT: &str = "20261227090000";
+    let db = ScratchDb::create("mcp_tools_comment");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let said = |conn: &mut PgConnection| {
+        text_rows(
+            conn,
+            "SELECT col_description('access_rules'::regclass, attnum)::text AS item \
+             FROM pg_attribute WHERE attrelid = 'access_rules'::regclass \
+             AND attname = 'mcp_allowed_tools'",
+        )
+        .concat()
+    };
+    let now = said(&mut conn);
+    assert!(now.contains("NULL = none named here"), "{now}");
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    revert_down_to(&mut conn, &source, COMMENT);
+    conn.revert_last_migration(source).expect("rollback");
+    assert!(said(&mut conn).contains("NULL = unrestricted"));
+}
+
 // ==================== rollback keeps the decision authors (20261216090000) ====================
 
 const DECISION_BY: &str = "20261216090000";

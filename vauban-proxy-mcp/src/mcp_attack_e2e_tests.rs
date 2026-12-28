@@ -3514,8 +3514,8 @@ fn no_body_is_parsed_before_its_ticket_and_the_parser_is_a_fixed_one() {
     assert!(!src.contains("::from_request("), "one reader of bodies");
     let floor = include_str!("../../Cargo.toml")
         .lines()
-        .find_map(|l| l.strip_prefix("serde_json = \"1.0."))
-        .and_then(|v| v.trim_end_matches('"').parse::<u32>().ok())
+        .find_map(|l| l.strip_prefix("serde_json = { version = \"1.0."))
+        .and_then(|v| v.split('"').next()?.parse::<u32>().ok())
         .expect("serde_json has a full version in the workspace");
     assert!(floor >= 157, "RUSTSEC-2026-0650 is fixed in 1.0.157");
 }

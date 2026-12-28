@@ -934,12 +934,79 @@ async fn attack_an_api_rule_change_whose_answer_is_lost_still_names_its_author()
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: two administrators remove the same member at once, and the first
+/// one's browser leaves before their removal ends. Both are authors of the cut.
+#[tokio::test]
+#[serial]
+async fn attack_a_second_removal_never_erases_the_first_author() {
+    use vauban_web::schema::access_rules;
+    use vauban_web::services::access_contestation::decision_authors_of;
+    use vauban_web::services::access_decision::stamp_live_mcp_source_group;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let t = crate::web::mcp_visits_end_e2e_test::three_visits(app, "ca_two").await;
+    let other = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_twob")).await;
+    let (_, visit) = t.visits[0];
+    let group: i32 = access_rules::table
+        .filter(access_rules::uuid.eq(t.rule))
+        .select(access_rules::user_group_id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let member = t.users[0].user.id;
+    for by in [t.admin.user.id, other.user.id, other.user.id] {
+        stamp_live_mcp_source_group(&app.app_state, member, group, Some(by)).await;
+    }
+    assert_eq!(stamp_of(&mut conn, visit).await.0, Some(other.user.id));
+    let mut wanted = vec![t.admin.user.id, other.user.id];
+    wanted.sort_unstable();
+    assert_eq!(decision_authors_of(&app.app_state, visit).await, wanted);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: an administrator whose change took a visit's right then closes its
+/// user's account with a form the database refuses. The closing takes back its
+/// own note, never the one of the first change: they still judge nothing.
+#[tokio::test]
+#[serial]
+async fn attack_a_refused_closing_never_erases_an_earlier_author() {
+    use vauban_web::services::access_contestation::decision_authors_of;
+    use vauban_web::services::access_decision::{forget_account_closer, stamp_account_closer};
+    let app = TestApp::spawn().await;
+    let state = &app.app_state;
+    let mut conn = app.get_conn().await;
+    let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_era")).await;
+    let other = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_ero")).await;
+    let target = create_test_user(&mut conn, &app.auth_service, &unique_name("ca_eru")).await;
+    let by = Some(admin.user.id);
+    // The visit's own column free, then held by another administrator.
+    for holder in [None, Some(other.user.id)] {
+        let visit = live_visit(&mut conn, target.user.id, other.user.id).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(visit)))
+            .set((
+                proxy_sessions::metadata.eq(json!({"cut_also_by": [admin.user.id]})),
+                proxy_sessions::decision_removal_by_id.eq(holder),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let noted = stamp_account_closer(state, target.user.id, by).await;
+        assert!(noted.contains(&visit));
+        forget_account_closer(state, &noted, by, None).await;
+        assert_eq!(stamp_of(&mut conn, visit).await.0, holder);
+        let authors = decision_authors_of(state, visit).await;
+        assert!(authors.contains(&admin.user.id), "{authors:?}");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The account may be closed although nobody answered: its closer stays
 /// noted. A refusal takes off this closer only, on the visits just noted.
 #[tokio::test]
 #[serial]
 async fn a_closing_in_doubt_keeps_its_author() {
     use diesel::result::{DatabaseErrorKind, Error};
+    use vauban_web::services::access_contestation::decision_authors_of;
     use vauban_web::services::access_decision::{
         database_error, forget_account_closer, stamp_account_closer,
     };
@@ -958,11 +1025,19 @@ async fn a_closing_in_doubt_keeps_its_author() {
     let (by, not_by) = (Some(admin.user.id), Some(other.user.id));
     let noted = stamp_account_closer(state, target.user.id, by).await;
     assert_eq!(noted, [visit]);
+    // Both may close it: the second one is an author too, once.
+    let authors = || decision_authors_of(state, visit);
+    let beside = stamp_account_closer(state, target.user.id, not_by).await;
+    assert_eq!(beside, [visit]);
     assert!(
         stamp_account_closer(state, target.user.id, not_by)
             .await
             .is_empty()
     );
+    assert!(authors().await.contains(&other.user.id));
+    assert!(authors().await.contains(&admin.user.id));
+    forget_account_closer(state, &beside, not_by, None).await;
+    assert_eq!(authors().await, [admin.user.id], "only their own note");
     assert!(
         stamp_account_closer(state, target.user.id, None)
             .await

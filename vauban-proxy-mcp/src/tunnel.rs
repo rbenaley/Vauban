@@ -116,9 +116,8 @@ impl TicketVerified {
 /// What keeps a tunnel open: requests whose ticket verified. A request in
 /// flight holds off the idle end (its body has [`TunnelTimeouts::body_read`]
 /// to arrive); one that finishes with a verified ticket renews the
-/// activity. A 401 (bad or expired ticket) or a 408 (stalled body) counts
-/// towards [`TUNNEL_UNAUTHORIZED_LIMIT`] instead; any other request
-/// refused before its ticket verified does neither. Raw bytes do not
+/// activity. Any answer given without a verified ticket counts towards
+/// [`TUNNEL_UNAUTHORIZED_LIMIT`] instead. Raw bytes do not
 /// count: one byte every few minutes cannot keep a tunnel alive.
 #[derive(Clone)]
 pub struct Activity(Arc<ActivityInner>);

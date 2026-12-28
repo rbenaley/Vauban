@@ -295,9 +295,11 @@ async fn judge(state: &AppState, row: &LiveMcp) -> Verdict {
     match grant_of(state, &row.metadata).await {
         Ok(GrantNow::Holds) => {}
         Ok(GrantNow::Revoked) => return Verdict::Cut("access_revoked"),
+        // Its end would be past already.
+        Ok(GrantNow::Over) => return Verdict::Cut("duration_reduced"),
         Ok(GrantNow::Shorter(grant)) => {
             // Its push or its write was lost, or the visit was opening.
-            crate::services::rule_revoke::shorten_visits_of_grant(state, grant).await;
+            crate::services::rule_revoke::shorten_visits_of_grant(state, grant, None).await;
         }
         Err(e) => return unreadable("access grant", e),
     }
@@ -351,6 +353,8 @@ enum GrantNow {
     Revoked,
     /// It gives less, and the visit may not know.
     Shorter(Uuid),
+    /// It gives less than the visit already took.
+    Over,
 }
 
 async fn grant_of(state: &AppState, metadata: &serde_json::Value) -> Result<GrantNow, String> {
@@ -359,16 +363,27 @@ async fn grant_of(state: &AppState, metadata: &serde_json::Value) -> Result<Gran
         return Ok(GrantNow::Holds);
     };
     let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-    let now: Option<(String, Option<i32>)> = proxy_sessions::table
+    type Now = (String, Option<i32>, Option<chrono::DateTime<Utc>>);
+    let now: Option<Now> = proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(noted.uuid))
-        .select((proxy_sessions::status, proxy_sessions::max_session_duration))
+        .select((
+            proxy_sessions::status,
+            proxy_sessions::max_session_duration,
+            proxy_sessions::expires_at,
+        ))
         .first(&mut conn)
         .await
         .optional()
         .map_err(|e| e.to_string())?;
     Ok(match now {
-        Some((status, _)) if status == "revoked" => GrantNow::Revoked,
-        Some((_, secs)) if noted.shortened_to(secs) => GrantNow::Shorter(noted.uuid),
+        Some((status, ..)) if status == "revoked" => GrantNow::Revoked,
+        Some((_, secs, end)) if noted.shortened_to(secs) => {
+            if end.is_some_and(|end| end <= Utc::now()) {
+                GrantNow::Over
+            } else {
+                GrantNow::Shorter(noted.uuid)
+            }
+        }
         _ => GrantNow::Holds,
     })
 }

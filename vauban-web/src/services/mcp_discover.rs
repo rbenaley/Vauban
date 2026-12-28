@@ -415,10 +415,13 @@ pub fn tools_from_list_result(listed: &Value) -> AppResult<Vec<DiscoveredTool>> 
         .ok_or_else(|| AppError::Validation("MCP tools/list missing result.tools".into()))?;
 
     if tools.len() > MAX_TOOLS {
-        return Err(AppError::Validation(format!(
-            "MCP catalogue too large ({} > {MAX_TOOLS})",
-            tools.len()
-        )));
+        tracing::warn!(
+            tools = tools.len(),
+            most = MAX_TOOLS,
+            "MCP catalogue too large"
+        );
+        let told = shared::mcp_policy::DISCOVER_LIST_TOO_LARGE;
+        return Err(AppError::Validation(told.into()));
     }
 
     let mut out = Vec::with_capacity(tools.len());
@@ -3065,7 +3068,11 @@ mod tests {
             .map(|i| json!({"name": format!("t{i}"), "description": "d"}))
             .collect();
         let err = tools_from_list_result(&json!({"result": {"tools": tools}})).unwrap_err();
-        assert!(err.to_string().contains("MCP catalogue too large"), "{err}");
+        let told = shared::mcp_policy::DISCOVER_LIST_TOO_LARGE;
+        assert!(
+            matches!(&err, AppError::Validation(said) if said == told),
+            "{err}"
+        );
     }
 
     #[test]

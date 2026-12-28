@@ -1435,6 +1435,10 @@ async fn a_user_that_cannot_be_read_is_not_said_missing() {
     let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
     let (row, _) = contested(app, &mut conn, f.admin.user.id).await;
     let needle = "SELECT \"users\".\"id\" FROM \"users\" WHERE (\"users\".\"uuid\" = $1)";
+    // Already known to `run_to_end`: the read lost below is the page's own.
+    let uuid = f.admin.user.uuid.to_string();
+    let known = vauban_web::services::session_termination::decided_by(&app.app_state, &uuid).await;
+    assert_eq!(known, Some(f.admin.user.id));
 
     let mut state = app.app_state.clone();
     state.config.mcp.enabled = true;

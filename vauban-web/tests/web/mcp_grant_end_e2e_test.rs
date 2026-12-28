@@ -247,6 +247,334 @@ async fn gwt_a_grant_shortened_on_its_page_shortens_its_visits_in_the_proxy() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: a grant is shortened to less than its visits already took. They
+/// are cut as that administrator's decision, by the page, even when the answer
+/// of access is lost, or, the grant not read, by its retry; the background check cuts them for
+/// the same reason. The proxy is never told an end already past, which it
+/// would end as over in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_grant_shortened_below_its_visit_names_who_did_it() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for how in ["page", "unread", "lost", "check"] {
+        let s = scene(app, &mut conn).await;
+        let own = visit(&mut conn, &s, Some(s.grant)).await;
+        let other = visit(&mut conn, &s, Some(Uuid::new_v4())).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(s.grant)))
+            .set((
+                proxy_sessions::approved_at.eq(Utc::now() - Duration::hours(2)),
+                proxy_sessions::connected_at.eq(None::<DateTime<Utc>>),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let proxy = MockProxy::spawn(None, None);
+        let mut state = proxy.state(app);
+        if how == "check" {
+            diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(s.grant)))
+                .set((
+                    proxy_sessions::max_session_duration.eq(600),
+                    proxy_sessions::expires_at.eq(Utc::now() - Duration::hours(1)),
+                ))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            // An administrator's change is underway: theirs to cut first.
+            let check = state.clone();
+            vauban_web::services::mcp_change::change(async {
+                tokio::spawn(async move { run_once(&check).await })
+                    .await
+                    .unwrap();
+                assert_eq!(state_of(&mut conn, own).await, ("active".into(), None));
+            })
+            .await;
+            run_once(&state).await;
+        } else {
+            let relay = if how == "unread" {
+                let needle = "SELECT \"proxy_sessions\".\"expires_at\", \
+                              \"proxy_sessions\".\"max_session_duration\"";
+                Some(Relay::before(&mut state, needle, Lost::Statement).await)
+            } else {
+                None
+            };
+            if how == "lost" {
+                state.access_client = access_losing(
+                    app,
+                    |r| matches!(r, AccessRequest::RecordApprovalDecision { .. }),
+                    |_| false,
+                );
+            }
+            let server = TestServer::new(build_test_router(state)).unwrap();
+            let path = format!("/sessions/approvals/{}/duration", s.grant);
+            let form = [("duration_value", "1"), ("duration_unit", "hours")];
+            post(app, &server, &s.admin, &path, &form).await;
+            if let Some(relay) = relay {
+                relay.assert_lost("the end of the grant");
+            }
+            let end = load(&mut conn, s.grant).await.expires_at.unwrap();
+            assert!(end < Utc::now(), "{end}");
+        }
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state_of(&mut conn, own).await.0 != "terminated" {
+            assert!(std::time::Instant::now() < limit, "{how}: still open");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let cut = load(&mut conn, own).await;
+        assert_eq!(cut.termination_reason.as_deref(), Some("duration_reduced"));
+        let by = (how != "check").then_some(s.admin.user.id);
+        assert_eq!(cut.decision_by_id, by, "{how}");
+        assert!(ends_told(&proxy).await.is_empty(), "{how}");
+        assert_eq!(state_of(&mut conn, other).await, ("active".into(), None));
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A grant made longer takes nothing from its visits, even one that ends
+/// after it: neither its new end nor a cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn gwt_a_grant_made_longer_shortens_no_visit() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    // Its new end is ahead, then already past.
+    for approved in [2, 5] {
+        let s = scene(app, &mut conn).await;
+        let own = visit(&mut conn, &s, Some(s.grant)).await;
+        let kept = load(&mut conn, own).await.expires_at;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(s.grant)))
+            .set(proxy_sessions::approved_at.eq(Utc::now() - Duration::hours(approved)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let proxy = MockProxy::spawn(None, None);
+        let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+        let path = format!("/sessions/approvals/{}/duration", s.grant);
+        let form = [("duration_value", "3"), ("duration_unit", "hours")];
+        let said = flash_of(&post(app, &server, &s.admin, &path, &form).await);
+        assert!(said.contains("duration updated"), "{said}");
+        let visit = load(&mut conn, own).await;
+        assert_eq!((visit.status.as_str(), visit.expires_at), ("active", kept));
+        assert!(ends_told(&proxy).await.is_empty());
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A visit opened when the rule asked for no approval owes nothing to the
+/// grant its user also holds: shortening that grant changes neither its end
+/// nor its life, whether the grant's new end is ahead or past.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn gwt_a_visit_opened_without_a_grant_never_follows_one() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for approved in [0, 2] {
+        let s = scene(app, &mut conn).await;
+        let own = visit(&mut conn, &s, None).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(own)))
+            .set(proxy_sessions::metadata.eq(json!({
+                "mcp_rule_asks": {"mfa": false, "approval": false}
+            })))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(s.grant)))
+            .set(proxy_sessions::approved_at.eq(Utc::now() - Duration::hours(approved)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let kept = load(&mut conn, own).await.expires_at;
+        let proxy = MockProxy::spawn(None, None);
+        let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+        let path = format!("/sessions/approvals/{}/duration", s.grant);
+        let form = [("duration_value", "1"), ("duration_unit", "hours")];
+        let said = flash_of(&post(app, &server, &s.admin, &path, &form).await);
+        assert!(said.contains("duration updated"), "{said}");
+        let visit = load(&mut conn, own).await;
+        assert_eq!((visit.status.as_str(), visit.expires_at), ("active", kept));
+        assert!(ends_told(&proxy).await.is_empty());
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: a grant is revoked, or shortened below the age of its visit, and
+/// web never hears of it: the background check cuts the visit, in nobody's
+/// name. The approval log, written with the change, still says who did it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_who_changed_a_grant_unseen_never_judges_the_cut() {
+    use vauban_web::services::access_contestation::decision_authors_of;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for kind in [
+        shared::messages::ApprovalDecisionKind::Revoke,
+        shared::messages::ApprovalDecisionKind::UpdateDuration,
+    ] {
+        let s = scene(app, &mut conn).await;
+        let own = visit(&mut conn, &s, Some(s.grant)).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(s.grant)))
+            .set(proxy_sessions::approved_at.eq(Utc::now() - Duration::hours(2)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        // vauban-access alone: what web would have done is not.
+        let secs = (kind == shared::messages::ApprovalDecisionKind::UpdateDuration).then_some(3600);
+        app.app_state
+            .access_client
+            .record_approval_decision(
+                &s.admin.user.uuid.to_string(),
+                &s.grant.to_string(),
+                kind,
+                secs,
+                Some("contract ended".into()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        run_once(&MockProxy::spawn(None, None).state(app)).await;
+        let cut = load(&mut conn, own).await;
+        assert_eq!(
+            (cut.status.as_str(), cut.decision_by_id),
+            ("terminated", None)
+        );
+        let authors = decision_authors_of(&app.app_state, own).await;
+        assert!(authors.contains(&s.admin.user.id), "{kind:?}: {authors:?}");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the answer of a revocation is lost while the database still makes
+/// it. Web waits for the row: the cut is that administrator's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_revocation_that_lands_late_still_ends_its_visits() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let s = scene(app, &mut conn).await;
+    let own = visit(&mut conn, &s, Some(s.grant)).await;
+    let mut state = MockProxy::spawn(None, None).state(app);
+    state.access_client = access_losing(
+        app,
+        |_| false,
+        |r| matches!(r, AccessRequest::RecordApprovalDecision { .. }),
+    );
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let path = format!("/sessions/approvals/{}/revoke", s.grant);
+    let form = [("reason", "contract ended")];
+    let lands = async {
+        // After the first look at the row, before the last.
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(s.grant)))
+            .set((
+                proxy_sessions::status.eq("revoked"),
+                proxy_sessions::revoked_at.eq(Utc::now()),
+            ))
+            .execute(&mut app.get_conn().await)
+            .await
+            .unwrap();
+    };
+    tokio::join!(post(app, &server, &s.admin, &path, &form), lands);
+    let cut = load(&mut conn, own).await;
+    assert_eq!(cut.termination_reason.as_deref(), Some("access_revoked"));
+    assert_eq!(cut.decision_by_id, Some(s.admin.user.id));
+
+    // Nothing to wait for behind a grant that does not exist.
+    let asked = std::time::Instant::now();
+    let path = format!("/sessions/approvals/{}/revoke", Uuid::new_v4());
+    post(app, &server, &s.admin, &path, &form).await;
+    assert!(asked.elapsed() < std::time::Duration::from_secs(4));
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the statement that reads who deletes a server fails, and that one
+/// only. The visits it cuts still name the administrator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_deletion_that_cannot_read_its_author_keeps_it() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let s = scene(app, &mut conn).await;
+    let own = visit(&mut conn, &s, Some(s.grant)).await;
+    let mut state = MockProxy::spawn(None, None).state(app);
+    let _log = crate::common::fake_audit(&mut state, true);
+    // An earlier action of theirs.
+    let uuid = s.admin.user.uuid.to_string();
+    vauban_web::services::session_termination::decided_by(&app.app_state, &uuid).await;
+    let needle = "SELECT \"users\".\"id\" FROM \"users\" WHERE (\"users\".\"uuid\"";
+    let _relay = Relay::before(&mut state, needle, Lost::Statement).await;
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let path = format!("/assets/manage/{}/delete", s.asset.uuid);
+    let said = flash_of(&post(app, &server, &s.admin, &path, &[]).await);
+    assert!(said.contains("deleted"), "{said}");
+    let cut = load(&mut conn, own).await;
+    assert_eq!(cut.termination_reason.as_deref(), Some("asset_deleted"));
+    assert_eq!(cut.decision_by_id, Some(s.admin.user.id));
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the database goes away between an administrator's action and the
+/// cut it makes. Who acts is read when the action begins, and kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_an_author_is_known_before_the_database_goes_away() {
+    use vauban_web::services::session_termination::decided_by;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let s = scene(app, &mut conn).await;
+    let away = crate::web::mcp_failure_paths_e2e_test::dead_pool(app);
+    assert_eq!(
+        decided_by(&away, &s.admin.user.uuid.to_string()).await,
+        None
+    );
+    let server = TestServer::new(build_test_router(app.app_state.clone())).unwrap();
+    let path = format!("/sessions/approvals/{}/approve", s.grant);
+    post(app, &server, &s.admin, &path, &[]).await;
+    assert_eq!(
+        decided_by(&away, &s.admin.user.uuid.to_string()).await,
+        Some(s.admin.user.id)
+    );
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: two administrators' changes are underway, and one ends a visit
+/// with their own rule, tool or server. The other took its right too: they
+/// never judge its contestation either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_every_kind_of_cut_notes_the_other_administrator() {
+    use shared::access_rule_revoke::{tool_disapproved_wire_reason, wire_reason};
+    use vauban_web::services::access_contestation::decision_authors_of;
+    use vauban_web::services::session_termination::{REASON_ASSET_DELETED, terminate_live_session};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let state = &app.app_state;
+    for reason in [
+        wire_reason("night shift"),
+        tool_disapproved_wire_reason("echo", "srv"),
+        REASON_ASSET_DELETED.to_string(),
+    ] {
+        let s = scene(app, &mut conn).await;
+        let other = create_admin_user(&mut conn, &app.auth_service, &unique_name("ge_two")).await;
+        let own = visit(&mut conn, &s, Some(s.grant)).await;
+        let row = load(&mut conn, own).await;
+        vauban_web::services::mcp_change::change(async {
+            terminate_live_session(state, &row, &reason, Some(s.admin.user.id))
+                .await
+                .unwrap();
+            notify_policy_changed(state, Some(other.user.id)).await;
+        })
+        .await;
+        let authors = decision_authors_of(state, own).await;
+        for by in [s.admin.user.id, other.user.id] {
+            assert!(authors.contains(&by), "{reason}: {authors:?}");
+        }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
 /// A shorter duration vauban-access refuses changes no visit; one it accepts
 /// is kept on the row even when the proxy cannot be told.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

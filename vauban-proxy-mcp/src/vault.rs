@@ -310,7 +310,8 @@ impl VaultDecryptClient {
         Arc::new(Self {
             channel,
             writer,
-            next_request_id: AtomicU64::new(1),
+            // This pipe outlives the proxy when it restarts with web.
+            next_request_id: AtomicU64::new(shared::correlated_ipc::random_first_id()),
             pending_requests: Mutex::new(Some(HashMap::new())),
             deadline_ms: AtomicU64::new(VAULT_DECRYPT_DEADLINE.as_millis() as u64),
         })
@@ -750,6 +751,35 @@ mod tests {
                 want("mcp_credentials")
             ]
         );
+    }
+
+    /// Attack: the proxy restarts while the vault is slow. The secret of
+    /// another server, opened for the proxy before it on the same pipe, is
+    /// never taken for the one this proxy asks.
+    #[tokio::test]
+    async fn attack_a_secret_opened_for_the_proxy_before_is_never_used() {
+        let (client_ch, vault_ch) = IpcChannel::pair().unwrap();
+        let client = VaultDecryptClient::new(client_ch).unwrap();
+        tokio::spawn(Arc::clone(&client).process_incoming());
+        let vault = tokio::task::spawn_blocking(move || {
+            let Ok(Message::VaultDecryptBound { request_id, .. }) = vault_ch.recv() else {
+                return vault_ch;
+            };
+            let late = (1..=5).map(|id| (id, "another-server"));
+            for (request_id, secret) in late.chain([(request_id, "own")]) {
+                let _ = vault_ch.send(&Message::VaultDecryptResponse {
+                    request_id,
+                    plaintext: Some(SensitiveString::new(secret.to_string())),
+                    error: None,
+                });
+            }
+            vault_ch
+        });
+        let got = materialise_upstream_bearer(Some(&client), test_sealed_for(ASSET_A), ASSET_A)
+            .await
+            .expect("decrypt ok");
+        assert_eq!(got.as_deref().map(|b| b.as_str()), Some("own"));
+        let _vault_ch = vault.await.unwrap();
     }
 
     /// A closed vault pipe answers every waiting decrypt and every later

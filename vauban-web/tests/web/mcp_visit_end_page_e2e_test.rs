@@ -67,7 +67,7 @@ async fn e2e_the_page_of_an_ended_visit_says_why() {
     );
     end(app, uuid, "mcp", None, cut).await;
     let html = page(app, &user.token, uuid).await;
-    for expected in ["Removed from access group", "Ended by", did] {
+    for expected in ["Access was withdrawn", "Ended by", did] {
         assert!(html.contains(expected), "{expected}");
     }
 
