@@ -2583,10 +2583,17 @@ pub async fn revoke_api_key(
     )
     .set(api_keys::is_active.eq(false))
     .execute(&mut conn)
-    .await
-    .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to revoke API key: {}", e)))?;
+    .await;
     // Ending the key's visits takes connections of its own.
     drop(conn);
+    let updated = match updated {
+        Ok(updated) => updated,
+        Err(e) => {
+            let actor = &auth_user.uuid;
+            let key = (key_uuid, user_id);
+            crate::services::api_key_lifecycle::revocation_failed(&state, key, actor, e).await?
+        }
+    };
 
     // Out-of-band on both paths: the WebSocket copy may replace the row
     // before this response lands, so the form swaps nothing itself.

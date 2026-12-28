@@ -232,7 +232,9 @@ mod mandate_results_serde {
             fn visit_map<M: MapAccess<'de>>(self, mut acc: M) -> Result<Self::Value, M::Error> {
                 let mut out = HashMap::new();
                 while let Some((k, v)) = acc.next_entry::<String, Value>()? {
-                    let (a, b) = k.split_once(SEP).unwrap_or((k.as_str(), ""));
+                    // The digest never holds the separator; the id of a step,
+                    // which the agent chose, may.
+                    let (a, b) = k.rsplit_once(SEP).unwrap_or((k.as_str(), ""));
                     out.insert((a.to_string(), b.to_string()), v);
                 }
                 Ok(out)
@@ -445,8 +447,12 @@ pub fn story_to_json(story: &PlanStory) -> String {
 }
 
 pub fn parse_contract(raw: &Value) -> Result<Contract, String> {
-    let c: Contract =
-        serde_json::from_value(raw.clone()).map_err(|e| format!("invalid_contract: {e}"))?;
+    // Never the text of the agent: this reason is recorded in clear, where a
+    // refused call leaves only the digest of its arguments.
+    let c: Contract = serde_json::from_value(raw.clone()).map_err(|_| {
+        "invalid_contract: contract must be an object with approval=mission and steps, each with step_id, operation, intent and mode=literal"
+            .to_string()
+    })?;
     if c.steps.is_empty() {
         return Err("invalid_contract: empty steps".into());
     }
@@ -1660,6 +1666,32 @@ mod tests {
             back.results.get(&("1".into(), "deadbeef".into())),
             Some(&json!({"ok": true}))
         );
+    }
+
+    /// Whatever the agent names its step, its kept answer is found again
+    /// once access has restarted: the call sent again is a replay, not a
+    /// step out of the contract.
+    #[test]
+    fn attack_a_step_id_holding_the_separator_keeps_its_answer() {
+        for id in ["a\u{1f}b", "\u{1f}", "a\u{1f}\u{1f}", "\u{1f}deadbeef"] {
+            let contract = parse_contract(&json!({
+                "approval": "mission",
+                "steps": [{
+                    "step_id": id,
+                    "intent": "Echo a sealed lab message now",
+                    "operation": "echo",
+                    "mode": "literal",
+                    "arguments": { "message": "hi" }
+                }]
+            }))
+            .unwrap();
+            let mut m = seal_mandate("m1", "s1", "a1", &contract, 1_000.0).unwrap();
+            let key = (m.steps[0].step_id.clone(), "deadbeef".to_string());
+            m.results.insert(key, json!({"ok": true}));
+            let stored = serde_json::to_string(&m).unwrap();
+            let back: MandateState = serde_json::from_str(&stored).unwrap();
+            assert_eq!(back.results, m.results, "{id:?}");
+        }
     }
 
     /// A stored mandate whose memorised results are not a map is refused

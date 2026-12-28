@@ -979,9 +979,15 @@ impl McpAudit {
                         .emit_coalesced_summary(session_id, user_id.clone(), &counts)
                         .await
                     {
-                        if !refused.kept {
-                            self.give_back(session_id, counts);
-                        }
+                        // This line did not leave either: it is counted.
+                        let mut owed = if refused.kept {
+                            Suppressed::new()
+                        } else {
+                            counts
+                        };
+                        let own = (decision.to_string(), reason.to_string());
+                        *owed.entry(own).or_default() += 1;
+                        self.give_back(session_id, owed);
                         return Err(refused.into());
                     }
                 }
@@ -2668,8 +2674,8 @@ mod tests {
         assert!(throttled_list(&bare, "s-lost").await.is_err());
         assert_eq!(
             bare.inner.coalesced.lock().windows["s-lost"].suppressed,
-            counts(&[("throttle", "rate_limited", 5)]),
-            "the count is back in the window"
+            counts(&[("throttle", "rate_limited", 6)]),
+            "the count is back in the window, with the line that brought it"
         );
         let (tx, mut rx) = mpsc::channel(16);
         let audit = bare.with_audit_tx(tx);
@@ -2677,7 +2683,7 @@ mod tests {
         throttled_list(&audit, "s-lost").await.unwrap();
         let got = sent_details(&mut rx);
         assert_eq!(got[0]["event"], THROTTLE_COALESCED_EVENT, "{got:?}");
-        assert_eq!(got[0]["suppressed"], 5);
+        assert_eq!(got[0]["suppressed"], 6);
         // A visit that ended takes no count back: the count is logged as
         // lost, a live one takes it back.
         assert!(
@@ -2730,10 +2736,10 @@ mod tests {
             full_window(0.0, counts(&[("throttle", "rate_limited", 6)])),
         );
         assert!(throttled_list(&audit, "s-kept").await.is_err());
-        assert!(
-            audit.inner.coalesced.lock().windows["s-kept"]
-                .suppressed
-                .is_empty()
+        assert_eq!(
+            audit.inner.coalesced.lock().windows["s-kept"].suppressed,
+            counts(&[("throttle", "rate_limited", 1)]),
+            "only the line that brought it is still owed"
         );
         assert_eq!(audit.inner.worm.queued_len(), 1, "the summary waits");
         assert!(matches!(
@@ -2744,7 +2750,7 @@ mod tests {
             let mut got = Vec::new();
             while let Some(Message::AuditEvent { details, .. }) = rx.recv().await {
                 got.push(serde_json::from_str::<Value>(&details).unwrap());
-                if got.len() == 3 {
+                if got.len() == 4 {
                     break;
                 }
             }
@@ -2758,8 +2764,8 @@ mod tests {
             .iter()
             .filter(|d| d["event"] == THROTTLE_COALESCED_EVENT)
             .collect();
-        assert_eq!(summaries.len(), 1, "{got:?}");
-        assert_eq!(summaries[0]["suppressed"], 6);
+        let said: Vec<_> = summaries.iter().map(|d| &d["suppressed"]).collect();
+        assert_eq!(said, [6, 1], "{got:?}");
     }
 
     /// Battle: refused lines racing the visit's end. The end is forced

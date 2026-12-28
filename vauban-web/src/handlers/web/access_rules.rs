@@ -1263,18 +1263,15 @@ pub async fn delete_access_rule_web(
             announced.as_ref().and_then(RuleChange::announced_rule),
         )
         .await;
-    if let (Some(change), Err(e)) = (&announced, &deleted)
-        && change.failed(&state, e).await
-    {
-        crate::services::mcp_recheck::notify_policy_changed(
-            &state,
-            crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
-        )
-        .await;
-    }
+    let maybe_made = match (&announced, &deleted) {
+        (Some(change), Err(e)) => change.failed_rule(&state, e, &auth_user.uuid).await,
+        _ => false,
+    };
     match deleted {
         Ok(()) => {
-            if announced.is_none() {
+            if let Some(change) = &announced {
+                change.end_covered(&state, &auth_user.uuid).await;
+            } else {
                 crate::services::emit_audit(
                     &state,
                     crate::ipc::AuditEvent::new(
@@ -1283,12 +1280,12 @@ pub async fn delete_access_rule_web(
                     )
                     .user(auth_user.uuid.clone()),
                 );
+                crate::services::mcp_recheck::notify_policy_changed(
+                    &state,
+                    crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+                )
+                .await;
             }
-            crate::services::mcp_recheck::notify_policy_changed(
-                &state,
-                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
-            )
-            .await;
             htmx_or_flash_redirect(
                 &headers,
                 flash.success("Access rule deleted"),
@@ -1309,7 +1306,11 @@ pub async fn delete_access_rule_web(
             tracing::error!("Failed to delete access rule: {}", e);
             htmx_or_flash_redirect(
                 &headers,
-                flash.error("Failed to delete access rule"),
+                flash.error(if maybe_made {
+                    super::RULE_CHANGE_UNKNOWN
+                } else {
+                    "Failed to delete access rule"
+                }),
                 &detail_url,
             )
         }

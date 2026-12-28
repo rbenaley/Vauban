@@ -267,7 +267,7 @@ pub async fn run_to_end(State(state): State<AppState>, req: Request, next: Next)
         left.0 = None;
         return answer;
     }
-    on_its_own_task(next.run(req)).await
+    on_its_own_task(crate::services::mcp_change::change(next.run(req))).await
 }
 
 /// The client says its body is over the limit: the handler refuses it.

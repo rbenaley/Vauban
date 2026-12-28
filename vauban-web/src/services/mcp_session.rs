@@ -713,21 +713,22 @@ pub const OPEN_LIMIT: std::time::Duration = std::time::Duration::from_secs(25);
 /// proxy knew the visit was lost on it.
 async fn still_open(state: &AppState, session_uuid: Uuid) -> Result<Option<DateTime<Utc>>, String> {
     use crate::schema::proxy_sessions;
-    let Ok(mut conn) = state.db_pool.get().await else {
-        return Err(REASON_OPEN_NOT_CONFIRMED.into());
-    };
     type Row = (String, Option<String>, Option<DateTime<Utc>>);
-    let row: Result<Option<Row>, _> = proxy_sessions::table
-        .filter(proxy_sessions::uuid.eq(session_uuid))
-        .select((
-            proxy_sessions::status,
-            proxy_sessions::termination_reason,
-            proxy_sessions::expires_at,
-        ))
-        .first(&mut conn)
-        .await
-        .optional();
-    match row {
+    let read = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(session_uuid))
+            .select((
+                proxy_sessions::status,
+                proxy_sessions::termination_reason,
+                proxy_sessions::expires_at,
+            ))
+            .first::<Row>(&mut conn)
+            .await
+            .optional()
+            .map_err(|e| e.to_string())
+    };
+    match read.await {
         Ok(Some((status, _, end))) if status == "active" => Ok(end),
         // The proxy may not have had the visit yet when it was told to
         // suspend it: it would run although its row says it does not.
@@ -739,6 +740,19 @@ async fn still_open(state: &AppState, session_uuid: Uuid) -> Result<Option<DateT
         Ok(Some((_, reason, _))) => Err(reason.unwrap_or_else(|| "user_terminated".into())),
         Ok(None) | Err(_) => Err(REASON_OPEN_NOT_CONFIRMED.into()),
     }
+}
+
+/// [`still_open`], once the proxy has the rights of the visit as they are
+/// now: a tool taken away while it was opening told a proxy that did not know
+/// it. A visit with no right left is ended, and nobody has its ticket.
+async fn confirmed(state: &AppState, session_uuid: Uuid) -> Result<Option<DateTime<Utc>>, String> {
+    if let Err(reason) = super::mcp_recheck::refresh_opened(state, session_uuid).await {
+        if reason != REASON_OPEN_NOT_CONFIRMED {
+            end_unopened(state, session_uuid, reason).await;
+        }
+        return Err(reason.into());
+    }
+    still_open(state, session_uuid).await
 }
 
 /// `termination_reason` of a visit whose opener left before its ticket
@@ -1196,7 +1210,7 @@ async fn open_via_ipc(
     };
 
     match proxy.open_session(open_req).await {
-        Ok(opened) if opened.success => match still_open(state, session_uuid).await {
+        Ok(opened) if opened.success => match confirmed(state, session_uuid).await {
             Ok(end) => {
                 let sooner = end.filter(|end| *end < expires_at);
                 if let Some(end) = sooner {
@@ -1238,6 +1252,10 @@ async fn open_via_ipc(
 pub const ASSET_CHANGED_WHILE_OPENING: &str =
     "The MCP server's settings changed while the visit was opening. Open it again.";
 
+/// Answer to a caller whose access rule asks for an approval since it looked.
+pub const RULE_CHANGED_WHILE_OPENING: &str =
+    "The access rule changed while the visit was opening. Open it again.";
+
 /// The end of a visit about to open, brought forward when its rule or its
 /// grant (`limits`, in seconds) allows less than the caller read
 /// ([`cap_on_visit`]), or its row says so already; the row says the same, and
@@ -1263,7 +1281,13 @@ async fn shorten_to_rule(
         .await?;
     // A grant shortened since the row was written brought it forward.
     let expires_at = written.map_or(expires_at, |end| end.min(expires_at));
-    if let Some(before) = RuleAsks::at_open(&metadata)
+    let before = RuleAsks::at_open(&metadata);
+    // The caller noted no grant and nobody who gave it: the visit would
+    // outlive the grant, and its approver could judge it.
+    if asks.approval && before.is_some_and(|before| !before.approval) {
+        return Err(AppError::Conflict(RULE_CHANGED_WHILE_OPENING.into()));
+    }
+    if let Some(before) = before
         && before.and(asks) != before
     {
         metadata[META_RULE_ASKS] = before.and(asks).noted();

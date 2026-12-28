@@ -2841,6 +2841,36 @@ pub async fn delete_asset_web(
     // Given back before the visits of an MCP server are ended: each cut
     // takes its own.
     let kept = (asset_type_val != AssetType::Mcp).then_some(conn);
+    // Without its answer the deletion may have been made: the row says so,
+    // and the log names who asked for it.
+    let result = match result {
+        Err(e) if asset_type_val == AssetType::Mcp => {
+            let seen = || deletion_seen(&state, asset_id, now);
+            let lost = crate::services::mcp_lost_answer::answer_lost(&e);
+            match crate::services::mcp_lost_answer::fate("asset deletion", lost, seen).await {
+                Fate::Made(()) => Ok(1),
+                Fate::NotMade => Err(e),
+                Fate::Unknown => {
+                    let line = serde_json::json!({
+                        "asset": asset_uuid, "applied": null, "reason": OUTCOME_UNKNOWN,
+                    });
+                    let line = crate::ipc::AuditEvent::new(
+                        shared::messages::AuditEventType::AssetDeleted,
+                        line.to_string(),
+                    );
+                    let line = line.user(auth_user.uuid.clone());
+                    crate::services::audit::correct_apart(&state, line);
+                    crate::services::mcp_recheck::notify_policy_changed(&state, actor_id).await;
+                    return htmx_or_flash_redirect(
+                        &headers,
+                        flash.error(ASSET_CHANGE_UNKNOWN),
+                        "/assets/manage",
+                    );
+                }
+            }
+        }
+        answered => answered,
+    };
 
     match result {
         Ok(_) => {
@@ -2848,13 +2878,22 @@ pub async fn delete_asset_web(
             // the asset; then every open visit (live or suspended, any
             // protocol) is ended in the database AND in its proxy. A DB flip
             // alone leaves proxy-mcp relaying until the ticket expires.
-            if let Err(e) = crate::services::session_termination::terminate_open_sessions_on_asset(
-                &state,
-                asset_id,
-                crate::services::session_termination::REASON_ASSET_DELETED,
-                actor_id,
-            )
-            .await
+            if asset_type_val == AssetType::Mcp {
+                crate::services::rule_revoke::end_visits_on_asset(
+                    &state,
+                    asset_id,
+                    crate::services::session_termination::REASON_ASSET_DELETED,
+                    actor_id,
+                )
+                .await;
+            } else if let Err(e) =
+                crate::services::session_termination::terminate_open_sessions_on_asset(
+                    &state,
+                    asset_id,
+                    crate::services::session_termination::REASON_ASSET_DELETED,
+                    actor_id,
+                )
+                .await
             {
                 tracing::error!(
                     asset_id,
@@ -2916,14 +2955,18 @@ pub async fn delete_asset_web(
                 .await;
             }
 
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AssetDeleted,
-                    format!(r#"{{"asset":"{}"}}"#, asset_uuid),
-                )
-                .user(auth_user.uuid.clone()),
-            );
+            let line = crate::ipc::AuditEvent::new(
+                shared::messages::AuditEventType::AssetDeleted,
+                format!(r#"{{"asset":"{}"}}"#, asset_uuid),
+            )
+            .user(auth_user.uuid.clone());
+            if asset_type_val == AssetType::Mcp {
+                // The visits are ended: the audit may take its time, and is
+                // asked again when it refuses.
+                crate::services::audit::correct(&state, line).await;
+            } else {
+                crate::services::emit_audit(&state, line);
+            }
             htmx_or_flash_redirect(
                 &headers,
                 flash.success("Asset deleted successfully"),
@@ -2936,6 +2979,30 @@ pub async fn delete_asset_web(
             &format!("/assets/manage/{}", asset_uuid),
         ),
     }
+}
+
+/// Whether the asset carries the deletion stamped `now`.
+async fn deletion_seen(
+    state: &AppState,
+    asset: i32,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<crate::services::mcp_lost_answer::Seen<()>, String> {
+    use crate::schema::assets::dsl as a;
+    use crate::services::mcp_lost_answer::Seen;
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let (gone, at): (bool, Option<chrono::DateTime<chrono::Utc>>) = a::assets
+        .filter(a::id.eq(asset))
+        .select((a::is_deleted, a::deleted_at))
+        .first(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    // PostgreSQL keeps microseconds.
+    let own = at.map(|at| at.timestamp_micros()) == Some(now.timestamp_micros());
+    Ok(match gone {
+        true if own => Seen::Made(()),
+        true => Seen::Other,
+        false => Seen::Before,
+    })
 }
 
 #[cfg(test)]

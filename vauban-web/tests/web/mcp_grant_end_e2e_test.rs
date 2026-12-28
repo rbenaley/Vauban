@@ -12,10 +12,10 @@ use shared::messages::{AccessRequest, Message};
 use uuid::Uuid;
 use vauban_web::db::DbConnection;
 use vauban_web::models::asset::Asset;
-use vauban_web::schema::{access_rules, api_keys, proxy_sessions, users, vauban_groups};
+use vauban_web::schema::{access_rules, api_keys, assets, proxy_sessions, users, vauban_groups};
 use vauban_web::services::mcp_control::apply_in_turn;
 use vauban_web::services::mcp_notice_order::Turn;
-use vauban_web::services::mcp_recheck::{notify_policy_changed, run_once};
+use vauban_web::services::mcp_recheck::{cut_then_decide_apart, notify_policy_changed, run_once};
 use vauban_web::services::mcp_session::NotedGrant;
 use vauban_web::services::policy_recheck::{FailureTracker, recheck_tick};
 
@@ -27,7 +27,7 @@ use crate::fixtures::{
 use crate::web::mcp_gaps_e2e_test::{MockProxy, grant, load, mcp_asset};
 use crate::web::mcp_handler_paths_e2e_test::access_losing;
 use crate::web::mcp_lost_answer_e2e_test::{Lost, Relay};
-use crate::web::mcp_rule_audit_e2e_test::post;
+use crate::web::mcp_rule_audit_e2e_test::{lines, post};
 
 /// A user, an MCP server behind an approval, and the grant of two hours.
 struct Scene {
@@ -567,7 +567,12 @@ async fn attack_a_group_change_whose_answer_is_lost_reaches_the_visits() {
         let member = t.users[0].user.uuid;
         let path = format!("/accounts/groups/{}/members/{member}/remove", t.group);
         let said = flash_of(&post(app, &server, &t.admin, &path, &[]).await);
-        assert!(said.contains("Failed to remove member"), "{said}");
+        let says = if made {
+            "Member removed successfully"
+        } else {
+            "Failed to remove member"
+        };
+        assert!(said.contains(says), "{said}");
         let cut = load(&mut conn, t.visits[0].1).await;
         assert_eq!(
             cut.status == "terminated",
@@ -602,9 +607,249 @@ async fn attack_a_group_change_whose_answer_is_lost_reaches_the_visits() {
     let member = t.users[0].user.uuid.to_string();
     let form = [("user_uuid", member.as_str())];
     let said = flash_of(&post(app, &server, &t.admin, &path, &form).await);
-    assert!(said.contains("Failed to add member"), "{said}");
+    assert!(said.contains("the member may have been added"), "{said}");
     let left = state_of(&mut conn, t.visits[0].1).await;
     assert_eq!(left.0, "terminated", "no tool is left: {:?}", left.1);
     assert_eq!(state_of(&mut conn, t.visits[1].1).await.0, "active");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the audit takes its time over the cut of one visit. The next
+/// passes of the background loop come all the same and end what the clock
+/// ends; each cut has its one decision once the audit answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_slow_audit_never_holds_the_next_background_pass() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let s = scene(app, &mut conn).await;
+    let mut state = MockProxy::spawn(None, None).state(app);
+    let (asked, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let _log = fake_audit_deciding(&mut state, move |_, _| {
+        let _ = asked.send(());
+        let _ = held.recv();
+        true
+    });
+    let mut cut = Vec::new();
+    for n in 0..3 {
+        let over = visit(&mut conn, &s, None).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(over)))
+            .set(proxy_sessions::expires_at.eq(Utc::now() - Duration::seconds(5)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let mut failures = FailureTracker::default();
+        let pass = cut_then_decide_apart(&state, recheck_tick(&state, &mut failures));
+        tokio::time::timeout(std::time::Duration::from_secs(3), pass)
+            .await
+            .expect("the pass waits for the audit");
+        assert_eq!(state_of(&mut conn, over).await.0, "terminated");
+        if n == 0 {
+            waits.recv().await.unwrap();
+        }
+        cut.push(over);
+    }
+    drop(go);
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    for visit in cut {
+        while load(&mut conn, visit).await.decision_id.is_none() {
+            assert!(std::time::Instant::now() < limit, "never decided");
+            // The next pass takes what the busy one left.
+            cut_then_decide_apart(&state, async {}).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the rule asks for an approval between the look of the caller and
+/// the token. The caller noted no grant: nothing opens, and it is told to
+/// open again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_rule_that_asks_for_an_approval_during_an_open_opens_nothing() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let s = scene(app, &mut conn).await;
+    let own = visit(&mut conn, &s, None).await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(own)))
+        .set(
+            proxy_sessions::metadata
+                .eq(json!({"mcp_rule_asks": {"mfa": false, "approval": false}})),
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    state.access_client = access_losing(app, |_| false, |_| false);
+    let opened = vauban_web::services::mcp_session::open_on_proxy(
+        &state,
+        &s.user.user.uuid.to_string(),
+        None,
+        &s.asset,
+        own,
+        Utc::now() + Duration::hours(1),
+        "the rule changed meanwhile",
+        Utc::now(),
+        true,
+    )
+    .await;
+    let Err(refused) = opened else {
+        panic!("a visit was opened");
+    };
+    let sentence = vauban_web::services::mcp_session::RULE_CHANGED_WHILE_OPENING;
+    assert!(
+        matches!(&refused, vauban_web::error::AppError::Conflict(said) if said == sentence),
+        "{refused:?}"
+    );
+    let asked = proxy.received().await;
+    assert!(
+        !asked
+            .iter()
+            .any(|m| matches!(m, Message::McpSessionOpen { .. }))
+    );
+    let open: i64 = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(own))
+        .filter(proxy_sessions::status.eq("active"))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(open, 0);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The page of all the rules deletes an MCP rule: every visit it covers
+/// ends, one that another rule covers too, as from the page of the MCP rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn e2e_an_mcp_rule_deleted_from_the_general_page_ends_its_visits() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for page in ["/sessions/mcp/access", "/assets/access"] {
+        let t = crate::web::mcp_visits_end_e2e_test::three_visits(app, "ge_general").await;
+        grant(
+            &mut conn,
+            t.users[0].user.id,
+            &t.asset,
+            &["echo"],
+            &[],
+            false,
+        )
+        .await;
+        let mut state = MockProxy::spawn(None, None).state(app);
+        let _log = crate::common::fake_audit(&mut state, true);
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let path = format!("{page}/{}/delete", t.rule);
+        flash_of(&post(app, &server, &t.admin, &path, &[]).await);
+        for (_, visit) in &t.visits {
+            let (status, why) = state_of(&mut conn, *visit).await;
+            assert_eq!(status, "terminated", "{page}: {why:?}");
+        }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: PostgreSQL deletes an MCP server and its answer is lost. The log
+/// names who asked for it: as made when the row says so, as unknown when it
+/// cannot be read, and not at all when nothing was deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_server_deletion_whose_answer_is_lost_names_its_author() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for (lost, says) in [
+        (Lost::Answer, "Asset deleted successfully"),
+        (Lost::AnswerThenAll, "this change may have been saved"),
+        (Lost::Statement, "Failed to delete asset"),
+    ] {
+        let s = scene(app, &mut conn).await;
+        let own = visit(&mut conn, &s, Some(s.grant)).await;
+        let mut state = MockProxy::spawn(None, None).state(app);
+        let log = crate::common::fake_audit(&mut state, true);
+        let relay = Relay::before(&mut state, "UPDATE \"assets\"", lost).await;
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let path = format!("/assets/manage/{}/delete", s.asset.uuid);
+        let said = flash_of(&post(app, &server, &s.admin, &path, &[]).await);
+        relay.assert_lost("the deletion");
+        assert!(said.contains(says), "{lost:?}: {said}");
+        let deletions = || lines(&log, shared::messages::AuditEventType::AssetDeleted);
+        let wanted = usize::from(lost != Lost::Statement);
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while deletions().len() < wanted && std::time::Instant::now() < limit {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let deletions = deletions();
+        assert_eq!(deletions.len(), wanted, "{lost:?}");
+        let (status, why) = state_of(&mut conn, own).await;
+        match lost {
+            Lost::Answer => {
+                assert_eq!(deletions[0], json!({ "asset": s.asset.uuid }));
+                assert_eq!(
+                    (status.as_str(), why.as_deref()),
+                    ("terminated", Some("asset_deleted"))
+                );
+            }
+            Lost::AnswerThenAll => {
+                let asset = s.asset.uuid;
+                let doubt = json!({"asset": asset, "applied": null, "reason": "outcome_unknown"});
+                assert_eq!(deletions[0], doubt);
+            }
+            _ => assert_eq!(status, "active"),
+        }
+    }
+    // Deleted by somebody else meanwhile: whose deletion it is, nobody knows.
+    let s = scene(app, &mut conn).await;
+    let mut state = MockProxy::spawn(None, None).state(app);
+    let relay = Relay::before(&mut state, "UPDATE \"assets\"", Lost::Statement).await;
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let path = format!("/assets/manage/{}/delete", s.asset.uuid);
+    let deleted_by_another = async {
+        while !relay.was_lost() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        diesel::update(assets::table.filter(assets::id.eq(s.asset.id)))
+            .set((
+                assets::is_deleted.eq(true),
+                assets::deleted_at.eq(Utc::now()),
+                assets::connection_config.eq(json!({})),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    };
+    let (answer, ()) = tokio::join!(post(app, &server, &s.admin, &path, &[]), deleted_by_another);
+    let said = flash_of(&answer);
+    assert!(said.contains("this change may have been saved"), "{said}");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the audit refuses the line of a server just deleted. It is asked
+/// again until it has it: the log always names who deleted the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_the_line_of_a_server_deletion_is_sent_until_the_audit_has_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let s = scene(app, &mut conn).await;
+    let mut state = MockProxy::spawn(None, None).state(app);
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&asked);
+    let _log = fake_audit_deciding(&mut state, move |of, _| {
+        *of != shared::messages::AuditEventType::AssetDeleted
+            || AtomicUsize::fetch_add(&count, 1, Ordering::SeqCst) > 0
+    });
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let path = format!("/assets/manage/{}/delete", s.asset.uuid);
+    let said = flash_of(&post(app, &server, &s.admin, &path, &[]).await);
+    assert!(said.contains("Asset deleted successfully"), "{said}");
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while AtomicUsize::load(&asked, Ordering::SeqCst) < 2 {
+        assert!(std::time::Instant::now() < limit, "never sent again");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     test_db::cleanup(&mut conn).await;
 }

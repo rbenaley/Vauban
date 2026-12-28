@@ -11,11 +11,12 @@
 use std::path::{Path, PathBuf};
 
 /// Shared seams that end or tighten live sessions in DB **and** proxy.
-const SEAMS: [&str; 11] = [
+const SEAMS: [&str; 12] = [
     "terminate_live_session",
     "api::sessions::terminate_session(",
     "terminate_open_sessions_on_asset",
     "end_visits_on_reconfigured_asset",
+    "end_visits_on_asset",
     "notify_policy_changed",
     "revoke_sessions_for_rule_change",
     "revoke_sessions_for_tool_disapproval",
@@ -301,6 +302,7 @@ fn asset_delete_ends_every_open_session_on_every_protocol() {
     let delete = fn_body(prod(&assets), "delete_asset_web").expect("delete_asset_web");
     assert!(
         delete.contains("session_termination::terminate_open_sessions_on_asset")
+            && delete.contains("rule_revoke::end_visits_on_asset")
             && delete.contains("REASON_ASSET_DELETED"),
         "asset delete must end its open sessions through the shared seam"
     );
@@ -431,6 +433,11 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
     }
 
     let web = read("handlers/web/access_rules.rs");
+    let delete = fn_body(prod(&web), "delete_access_rule_web").expect("delete");
+    assert!(
+        delete.contains("change.end_covered(") && delete.contains("change.failed_rule("),
+        "an MCP rule deleted here ends its visits too"
+    );
     for func in [
         "create_access_rule_web",
         "update_access_rule_web",
@@ -495,4 +502,29 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
         .is_some_and(|b| b.contains("access_rule_revoke::SENTENCE_PREFIX")),
         "a lost MCP rule-change IPC is resent"
     );
+}
+
+/// Both background loops leave the decisions of their cuts to another task:
+/// a slow audit never holds the pass after.
+#[test]
+fn background_passes_never_wait_for_the_audit() {
+    for (file, func) in [
+        ("services/mcp_recheck.rs", "spawn_recheck"),
+        ("services/policy_recheck.rs", "spawn_policy_recheck"),
+    ] {
+        let src = read(file);
+        let body = fn_body(prod(&src), func).unwrap_or_else(|| panic!("{func} missing"));
+        assert!(body.contains("cut_then_decide_apart(&state, "), "{func}");
+        assert!(!body.contains("decide_undecided_cuts("), "{func}");
+    }
+}
+
+/// Once the visit is open the Connect page waits for nothing: a browser that
+/// leaves meanwhile would leave a visit whose ticket nobody has.
+#[test]
+fn the_connect_page_waits_for_nothing_after_the_open() {
+    let src = read("handlers/web/mcp.rs");
+    let body = fn_body(prod(&src), "connect_mcp").expect("connect_mcp");
+    let (_, after) = body.split_once("match open_on_proxy(").expect("the open");
+    assert_eq!(after.matches(".await").count(), 1, "the open itself");
 }

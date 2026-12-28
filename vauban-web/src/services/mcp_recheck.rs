@@ -24,10 +24,13 @@ use crate::AppState;
 use crate::ipc::{McpSessionUpdateRequest, ProxyMcpClient};
 use crate::models::asset::Asset;
 use crate::models::session::SessionType;
+use crate::services::mcp_change;
 use crate::services::mcp_discover::{catalog_from_asset, tool_constraints_json_for_session_extra};
 use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, fate};
 use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
-use crate::services::mcp_session::{ENVELOPE_MAX_CALLS, ENVELOPE_WINDOW_SECONDS, rule_gates};
+use crate::services::mcp_session::{
+    ENVELOPE_MAX_CALLS, ENVELOPE_WINDOW_SECONDS, REASON_OPEN_NOT_CONFIRMED, rule_gates,
+};
 
 tokio::task_local! {
     /// Author of the change a policy pass is running for (see
@@ -56,24 +59,64 @@ pub const RECHECK_INTERVAL_SECS: u64 = 30;
 /// author of its decision (`proxy_sessions.decision_by_id`), so the user
 /// can never review a contestation of it. The background tick runs
 /// without an author.
+///
+/// The pass of a change that has an author, or that takes a group from
+/// somebody, ends the visits itself: it never leaves them to the change of
+/// another ([`mcp_change`]).
 pub async fn notify_policy_changed(state: &AppState, decided_by: Option<i32>) {
     // On the heap: actions of every kind end with this pass.
-    Box::pin(policy_changed(state, decided_by)).await;
+    let pass = Box::pin(policy_changed(state, decided_by));
+    if decided_by.is_some() || crate::services::access_decision::removes_a_group() {
+        mcp_change::change(pass).await;
+    } else {
+        pass.await;
+    }
+}
+
+/// Both halves of a pass, as the decision of `decided_by`:
+/// `(cut, soft filled, the MCP half)`.
+async fn both_halves(state: &AppState, decided_by: Option<i32>) -> (usize, usize, Pass) {
+    let pass = cut_then_decide(state, async {
+        let mut failures = crate::services::policy_recheck::FailureTracker::default();
+        let (cut, filled) =
+            crate::services::policy_recheck::run_once_shared(state, &mut failures).await;
+        let mut pass = recheck_visits(state).await;
+        pass.whole &= !failures.database_failed();
+        (cut, filled, pass)
+    });
+    let (cut, filled, mut pass) = DECIDED_BY.scope(decided_by, pass).await;
+    if let Some(author) = decided_by
+        && let Err(e) = mcp_change::also_by(state, author).await
+    {
+        tracing::warn!(error = %e, "mcp: an author not noted on the visits cut meanwhile");
+        pass.whole = false;
+    }
+    (cut, filled, pass)
 }
 
 async fn policy_changed(state: &AppState, decided_by: Option<i32>) {
-    let (cut, filled, updated, terminated) = DECIDED_BY
-        .scope(decided_by, async {
-            let mut failures = crate::services::policy_recheck::FailureTracker::default();
-            cut_then_decide(state, async {
-                let (cut, filled) =
-                    crate::services::policy_recheck::run_once_shared(state, &mut failures).await;
-                let (updated, terminated) = run_once(state).await;
-                (cut, filled, updated, terminated)
-            })
-            .await
-        })
-        .await;
+    let (cut, filled, pass) = both_halves(state, decided_by).await;
+    if !pass.whole && decided_by.is_some() {
+        // The database did not answer: tried again as their decision, and as
+        // the same removal of a group, before the background check makes it
+        // nobody's.
+        let state = state.clone();
+        let retry = async move {
+            let again = || async {
+                let whole = both_halves(&state, decided_by).await.2.whole;
+                whole.then_some(()).ok_or("visits not read, or not ended")
+            };
+            let what = "MCP visits an administrator's change may close";
+            super::mcp_persist::until_it_is(what, &mcp_change::AUTHOR_WAITS, again).await;
+        };
+        let retry = crate::services::access_decision::within_same_removal(retry);
+        std::mem::drop(tokio::spawn(mcp_change::change(retry)));
+    }
+    let Pass {
+        updated,
+        terminated,
+        ..
+    } = pass;
     if cut > 0 || filled > 0 || updated > 0 || terminated > 0 {
         tracing::info!(
             access_cut = cut,
@@ -111,15 +154,26 @@ enum Verdict {
 ///
 /// Returns `(updated, terminated)`.
 pub async fn run_once(state: &AppState) -> (usize, usize) {
-    cut_then_decide(state, recheck_visits(state)).await
+    let pass = cut_then_decide(state, recheck_visits(state)).await;
+    (pass.updated, pass.terminated)
 }
 
-async fn open_visits(state: &AppState) -> Result<Vec<LiveMcp>, String> {
+/// What a pass over the open visits did.
+#[derive(Default)]
+struct Pass {
+    updated: usize,
+    terminated: usize,
+    /// Every visit was read, and the database refused no cut.
+    whole: bool,
+}
+
+/// The open MCP visits, or `only` one of them.
+async fn open_visits(state: &AppState, only: Option<Uuid>) -> Result<Vec<LiveMcp>, String> {
     use crate::schema::{proxy_sessions, users};
     let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
     // P6-2b: include ops-paused `suspended` so IAM suspension/revocation
     // still cuts visits that are not `active`.
-    proxy_sessions::table
+    let mut open = proxy_sessions::table
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
         .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
         .filter(proxy_sessions::status.eq_any(["active", "suspended"]))
@@ -134,22 +188,51 @@ async fn open_visits(state: &AppState) -> Result<Vec<LiveMcp>, String> {
             users::is_deleted,
             proxy_sessions::metadata,
         ))
-        .load::<LiveMcp>(&mut conn)
+        .into_boxed();
+    if let Some(visit) = only {
+        open = open.filter(proxy_sessions::uuid.eq(visit));
+    }
+    open.load::<LiveMcp>(&mut conn)
         .await
         .map_err(|e| e.to_string())
 }
 
-async fn recheck_visits(state: &AppState) -> (usize, usize) {
-    let rows = match open_visits(state).await {
+/// Send a visit that just opened its rights as they are now: a change made
+/// while it was opening found no visit in the proxy to tell. `Err`: why it
+/// must be closed, [`REASON_OPEN_NOT_CONFIRMED`] when its rights cannot be
+/// read or sent. A visit that already ended is left as it is.
+pub(crate) async fn refresh_opened(state: &AppState, visit: Uuid) -> Result<(), &'static str> {
+    let rows = open_visits(state, Some(visit)).await.map_err(|e| {
+        tracing::warn!(session_id = %visit, error = %e, "mcp: the visit that just opened is unreadable");
+        REASON_OPEN_NOT_CONFIRMED
+    })?;
+    for row in rows {
+        match judge(state, &row).await {
+            Verdict::Cut("access_check_failed") => return Err(REASON_OPEN_NOT_CONFIRMED),
+            Verdict::Cut(reason) => return Err(reason),
+            Verdict::Update(tools, constraints) => {
+                let id = visit.to_string();
+                if !push_update(state.proxy_mcp.as_ref(), &id, tools, &constraints) {
+                    return Err(REASON_OPEN_NOT_CONFIRMED);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn recheck_visits(state: &AppState) -> Pass {
+    let rows = match open_visits(state, None).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(error = %e, "mcp recheck: open visits unreadable, skipping tick");
-            return (0, 0);
+            return Pass::default();
         }
     };
 
     let mut updated = 0usize;
     let mut terminated = 0usize;
+    let mut whole = true;
     for row in rows {
         let session_id = row.uuid.to_string();
         let reason = match judge(state, &row).await {
@@ -162,23 +245,24 @@ async fn recheck_visits(state: &AppState) -> (usize, usize) {
                 "policy_update_failed"
             }
         };
-        if terminate_mcp_with_actor(
-            state,
-            row.id,
-            row.uuid,
-            reason,
-            crate::services::access_decision::ACTOR_MCP_RECHECK,
-        )
-        .await
-        {
-            terminated += 1;
+        if mcp_change::left_to_a_change(state, reason) {
+            continue;
+        }
+        let actor = crate::services::access_decision::ACTOR_MCP_RECHECK;
+        match terminate_mcp_with_actor(state, row.id, row.uuid, reason, actor).await {
+            Some(ended) => terminated += usize::from(ended),
+            None => whole = false,
         }
     }
 
     if updated > 0 || terminated > 0 {
         tracing::info!(updated, terminated, "mcp recheck tick");
     }
-    (updated, terminated)
+    Pass {
+        updated,
+        terminated,
+        whole,
+    }
 }
 
 /// Judge one open visit against the state of now. What cannot be read ends
@@ -407,7 +491,8 @@ fn push_update(
 /// ([`decide_cuts`]). A decision the audit does not confirm leaves the
 /// visit undecided (its actor, author and groups kept) until
 /// [`decide_undecided_cuts`] decides it. Returns whether this call ended
-/// the visit; when it did not, nothing is announced.
+/// the visit; when it did not, nothing is announced. `None`: the database
+/// refused, the visit still runs.
 ///
 /// No database connection is held while the audit or the proxy answers.
 #[allow(clippy::too_many_arguments)]
@@ -417,17 +502,17 @@ pub(crate) async fn terminate_mcp_with_actor(
     visit: Uuid,
     reason: &str,
     actor: &str,
-) -> bool {
+) -> Option<bool> {
     let session_id = &visit.to_string();
     match cut_visit(state, session_pk, session_id, reason, actor).await {
         Ok(true) => {
             decide_or_defer(state, visit).await;
-            true
+            Some(true)
         }
-        Ok(false) => false,
+        Ok(false) => Some(false),
         Err(e) => {
             tracing::warn!(session_id = %session_id, error = %e, "mcp: the database refused the cut; it is tried again");
-            false
+            None
         }
     }
 }
@@ -607,6 +692,22 @@ pub(crate) async fn cut_then_decide<F: std::future::Future>(
     if !cut.is_empty() {
         decide_cuts(state, Some(cut)).await;
     }
+    out
+}
+
+/// Run `cuts`, a pass of a background loop, and leave every undecided cut to
+/// a task of its own: a slow audit never holds the next pass, which ends
+/// what the clock alone ends. One such task at a time; what it does not take
+/// waits for the next pass.
+pub async fn cut_then_decide_apart<F: std::future::Future>(state: &AppState, cuts: F) -> F::Output {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let out = DEFERRED.scope(Default::default(), Box::pin(cuts)).await;
+    let state = state.clone();
+    std::mem::drop(tokio::spawn(async move {
+        if let Ok(_one) = ONE.try_lock() {
+            while decide_undecided_cuts(&state).await as i64 == UNDECIDED_PASS_MAX_ROWS {}
+        }
+    }));
     out
 }
 
@@ -885,8 +986,7 @@ pub fn spawn_recheck(state: AppState) -> tokio::task::JoinHandle<()> {
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            run_once(&state).await;
-            decide_undecided_cuts(&state).await;
+            cut_then_decide_apart(&state, run_once(&state)).await;
         }
     })
 }

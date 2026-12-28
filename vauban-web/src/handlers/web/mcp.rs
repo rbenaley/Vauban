@@ -303,6 +303,18 @@ pub async fn connect_mcp(
             ),
         );
     }
+    // The page around the ticket, before the visit opens: nothing is waited
+    // for after it, so a browser that leaves never leaves it open.
+    let base = BaseTemplate::new(
+        "MCP session".to_string(),
+        Some(user_context_from_auth(&auth_user)),
+        browser_tz.0,
+    )
+    .with_current_path("/assets");
+    let (title, user, vauban, messages, language_code, sidebar_content, header_user) =
+        apply_sidebar_rbac(&state, &auth_user, base)
+            .await
+            .into_fields();
 
     let mut conn = match state.db_pool.get().await {
         Ok(c) => c,
@@ -404,17 +416,6 @@ pub async fn connect_mcp(
             return fail_connect(is_htmx, flash, operator_message(&e));
         }
     };
-
-    let base = BaseTemplate::new(
-        "MCP session".to_string(),
-        Some(user_context_from_auth(&auth_user)),
-        browser_tz.0,
-    )
-    .with_current_path("/assets");
-    let (title, user, vauban, messages, language_code, sidebar_content, header_user) =
-        apply_sidebar_rbac(&state, &auth_user, base)
-            .await
-            .into_fields();
 
     let tmpl = McpSessionTemplate {
         title,

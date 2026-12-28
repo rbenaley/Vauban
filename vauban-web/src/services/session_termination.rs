@@ -423,16 +423,8 @@ pub async fn end_visits_on_reconfigured_asset(
     asset_id: i32,
     decided_by: Option<i32>,
 ) {
-    if let Err(e) =
-        terminate_open_sessions_on_asset(state, asset_id, REASON_ASSET_RECONFIGURED, decided_by)
-            .await
-    {
-        tracing::error!(
-            asset_id,
-            error = %e,
-            "asset reconfigured: could not end open visits; the MCP recheck ends them (their server is noted on them)"
-        );
-    }
+    let reason = REASON_ASSET_RECONFIGURED;
+    super::rule_revoke::end_visits_on_asset(state, asset_id, reason, decided_by).await;
 }
 
 /// Safety net for cuts that mark the DB row `terminated` before telling

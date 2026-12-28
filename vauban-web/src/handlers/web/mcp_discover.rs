@@ -228,6 +228,7 @@ pub async fn discover_mcp_tools_web(
     match store_catalogue(&state, &asset, merge).await {
         Ok(Stored::Unknown) => {
             nobody_knows(&state, &auth_user.uuid, &details).await;
+            tools_changed(&state, &auth_user.uuid).await;
             return flash_redirect(flash.error(OUTCOME_UNKNOWN_MESSAGE), &edit_url);
         }
         Ok(Stored::Conflict) => {
@@ -257,6 +258,7 @@ pub async fn discover_mcp_tools_web(
         }
     }
     prune_after_asset_change(&state, asset.id, "mcp_discover").await;
+    tools_changed(&state, &auth_user.uuid).await;
 
     // The names are upstream text and there can be hundreds: the flash
     // is a cookie. The panel below lists them.
@@ -339,6 +341,13 @@ async fn audited_first(state: &AppState, user: &str, details: &serde_json::Value
 /// the action was refused.
 pub const NOT_APPLIED_AUDIT: &str = "audit_not_confirmed";
 
+/// The open visits lose at once the tools a discovery sent back to be
+/// approved, or that the server no longer has.
+async fn tools_changed(state: &AppState, actor: &str) {
+    let by = crate::services::session_termination::decided_by(state, actor).await;
+    crate::services::mcp_recheck::notify_policy_changed(state, by).await;
+}
+
 /// The line of a catalogue action whose write may have been made.
 async fn nobody_knows(state: &AppState, user: &str, details: &serde_json::Value) {
     let line = crate::services::mcp_drift::outcome_unknown(details);
@@ -347,7 +356,8 @@ async fn nobody_knows(state: &AppState, user: &str, details: &serde_json::Value)
         line.to_string(),
     )
     .user(user.to_string());
-    crate::services::audit::correct(state, event).await;
+    // Not waited for: the visits a lost disapproval cuts end next.
+    crate::services::audit::correct_apart(state, event);
 }
 
 /// Shown when the database went away before it said whether a catalogue

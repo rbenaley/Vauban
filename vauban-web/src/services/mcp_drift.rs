@@ -649,6 +649,13 @@ const SANCTION_WAITS: [std::time::Duration; 3] = [
     std::time::Duration::from_secs(3),
 ];
 
+/// A name given back by a deleted account: it ends with `suffix` and fits its
+/// column of `max` characters, or the deletion itself would be refused.
+fn retired(name: &str, suffix: &str, max: usize) -> String {
+    let kept = max.saturating_sub(suffix.chars().count());
+    name.chars().take(kept).chain(suffix.chars()).collect()
+}
+
 /// Whether the step of a sanction may have been made, or could not be asked:
 /// the database is away.
 fn is_away(error: &CheckError) -> bool {
@@ -902,8 +909,8 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
                         users::is_active.eq(false),
                         users::deleted_at.eq(now),
                         users::updated_at.eq(now),
-                        users::username.eq(format!("{current_username}{suffix}")),
-                        users::email.eq(format!("{current_email}{suffix}")),
+                        users::username.eq(retired(&current_username, &suffix, 150)),
+                        users::email.eq(retired(&current_email, &suffix, 255)),
                     ))
                     .execute(c)
                     .await

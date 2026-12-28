@@ -778,7 +778,9 @@ async fn an_abandoned_open_with_everything_down_is_only_logged() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::sync::Arc::strong_count(&client) > before {
         assert!(std::time::Instant::now() < deadline, "never over");
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        // Steps of the paused clock: minutes of waits in a few turns, on a
+        // busy machine too.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     tokio::time::resume();
     let row = load(&mut conn, sid).await;
@@ -1198,8 +1200,10 @@ async fn attack_a_visit_whose_insert_answer_is_lost_does_not_stay_open() {
 }
 
 /// A visit keeps what its rule asked for when it opened, by hop 1 as by the
-/// Connect page; asked for since the caller looked, and given, it is noted
-/// too, so no check takes it for a change.
+/// Connect page; a second factor asked for since the caller looked, and
+/// given, is noted too, so no check takes it for a change. An approval asked
+/// for meanwhile refuses the open
+/// (attack_a_rule_that_asks_for_an_approval_during_an_open_opens_nothing).
 #[tokio::test]
 #[serial]
 async fn e2e_a_visit_notes_what_its_rule_asked_for() {
@@ -1222,33 +1226,25 @@ async fn e2e_a_visit_notes_what_its_rule_asked_for() {
         all.iter().map(RuleAsks::at_open).collect()
     };
     let asks = |mfa, approval| Some(RuleAsks { mfa, approval });
-    let set = async |conn: &mut vauban_web::db::DbConnection, approval: bool| {
+    let set = async |conn: &mut vauban_web::db::DbConnection, mfa: bool, approval: bool| {
         diesel::update(access_rules::table)
-            .set(access_rules::require_approval.eq(approval))
+            .set((
+                access_rules::require_mfa.eq(mfa),
+                access_rules::require_approval.eq(approval),
+            ))
             .execute(conn)
             .await
             .unwrap();
     };
-    set(&mut conn, false).await;
+    set(&mut conn, false, false).await;
     let r = api_open(app, &server, &user, &asset).await;
     assert!(r.status_code().is_success(), "{}", r.text());
     let r = web_connect(app, &server, &user, &asset).await;
     assert!(r.status_code().is_success(), "{}", r.text());
     assert_eq!(noted(&mut conn).await, [asks(false, false); 2]);
 
-    // An approval is required, and given, since the caller read the rule.
-    set(&mut conn, true).await;
-    let until = Utc::now() + Duration::hours(1);
-    request(
-        &mut conn,
-        user.user.id,
-        asset.id,
-        SessionType::Mcp,
-        "approved",
-        until,
-        None,
-    )
-    .await;
+    // A second factor is required, and given, since the caller read the rule.
+    set(&mut conn, true, false).await;
     let sid: Uuid = proxy_sessions::table
         .filter(proxy_sessions::user_id.eq(user.user.id))
         .filter(proxy_sessions::connected_at.is_not_null())
@@ -1267,13 +1263,13 @@ async fn e2e_a_visit_notes_what_its_rule_asked_for() {
         now + Duration::minutes(5),
         ASKED,
         now,
-        false,
+        true,
     )
     .await
     .unwrap();
     assert_eq!(
         noted(&mut conn).await,
-        [asks(false, true), asks(false, false)]
+        [asks(true, false), asks(false, false)]
     );
     test_db::cleanup(&mut conn).await;
 }

@@ -386,7 +386,7 @@ mod invariants {
         let pdp = between(prod, "async fn pdp_check_via_access(", "\n}\n");
         let pdp_allow = between(
             pdp,
-            "mandate::CheckStepOutcome::Allow { step_id, .. } => {",
+            "mandate::CheckStepOutcome::Allow { .. } => {",
             "PdpGate::AllowUpstream",
         );
         let relay = between(prod, "async fn handle_mcp(", "\n}\n");

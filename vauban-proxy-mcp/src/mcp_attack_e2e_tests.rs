@@ -2676,6 +2676,99 @@ async fn attack_refused_arguments_are_recorded_as_a_digest() {
     assert_eq!(e.up.tool_calls(), 0);
 }
 
+/// Keeps every field logged on this thread.
+#[derive(Clone, Default)]
+struct Logged(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                let mut kept = self.0.lock().unwrap();
+                *kept += &format!("{field}={value:?}\n");
+            },
+        );
+    }
+}
+
+/// Attack: a plan of the wrong shape, or an argument nobody asked for, has a
+/// secret where Vauban names what it refuses. The answer names the fault;
+/// neither the recording, nor the audit, nor the log has the secret.
+#[tokio::test]
+async fn attack_a_refusal_never_keeps_the_text_of_the_agent() {
+    const SECRET: &str = "Plain-Marker-5521";
+    let logged = Logged::default();
+    use tracing_subscriber::layer::SubscriberExt;
+    let subscriber = tracing_subscriber::registry().with(logged.clone());
+    let _on = tracing::subscriber::set_default(subscriber);
+
+    let mut e = hitl_session(true).await;
+    let audited = real_audit_pipe(&mut e);
+    let step = json!({"step_id": "1", "operation": "echo", "intent": "Echo one message",
+        "mode": "literal", "arguments": {"msg": SECRET}});
+    let whole = json!({"approval": "mission", "steps": [step]}).to_string();
+    for contract in [
+        json!(whole),
+        json!({"approval": SECRET, "steps": []}),
+        json!({"approval": "mission", "steps": SECRET}),
+    ] {
+        let mission = json!({
+            "story": {"summary": "Echo a message", "context": "A lab test run",
+                      "objective": "See the answer", "risks": "None that I know of"},
+            "contract": contract,
+        });
+        let args = json!({"msg": "hello", "vauban": mission});
+        let (_, out) = e.call("echo", args).await;
+        let reason = out["error"]["data"]["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("invalid_contract: contract must be"),
+            "{out}"
+        );
+    }
+    let strict = E2e::start_with(Mode::default(), |s| {
+        let schema = json!({"type": "object", "additionalProperties": false,
+            "properties": {"msg": {"type": "string"}}});
+        let mut only_msg = crate::mcp_fix_e2e_tests::hitl_constraint(false);
+        only_msg.input_schema = schema;
+        s.tool_constraints.insert("echo".into(), only_msg);
+    })
+    .await;
+    let args = json!({"msg": "hello", SECRET: ""});
+    let refused = strict.call("echo", args).await.1;
+    assert!(refused.to_string().contains(SECRET), "{refused}");
+    assert_eq!(e.up.tool_calls() + strict.up.tool_calls(), 0);
+
+    let recorded = crate::mcp_fix_e2e_tests::all_recording_text;
+    let all = recorded(&e.dir) + &recorded(&strict.dir);
+    assert!(all.contains("invalid_contract: contract must be"));
+    assert!(!all.contains(SECRET), "in the recording");
+    let wait = std::time::Duration::from_millis(300);
+    let mut lines = 0;
+    while let Ok(line) = audited.recv_timeout(wait) {
+        assert!(!format!("{line:?}").contains(SECRET), "in the audit");
+        lines += 1;
+    }
+    assert!(lines >= 3, "{lines}");
+    // The recording keeps a short method and the name of a tool; the log none.
+    for (method, params) in [
+        (SECRET, json!({})),
+        ("tools/call", json!({"name": SECRET, "arguments": {}})),
+        (
+            "tools/call",
+            json!({"name": "echo", "arguments": {"msg": "x"}, SECRET: 1}),
+        ),
+    ] {
+        let out = strict.rpc(method, params).await.1;
+        assert!(out.get("error").is_some(), "{method}: {out}");
+    }
+    let log = logged.0.lock().unwrap().clone();
+    assert!(log.contains("tools/call args rejected"), "{log}");
+    assert!(log.contains("method=\"unknown_method\""), "{log}");
+    assert!(log.contains("tool=\"unknown_tool\""), "{log}");
+    assert!(log.contains("request refused: unknown key"), "{log}");
+    assert!(!log.contains(SECRET), "in the log");
+}
+
 /// A refused call keeps its tool name in clear: a refusal whose line no
 /// longer fits fills the recording without running anything and ends the
 /// visit with `recording_limit`, as does the next request.

@@ -200,7 +200,7 @@ pub(crate) async fn answer(
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     match found {
         Recheck::Refused(refusal, reason) => {
-            warn!(session_id = %sess.session_id, tool = %name, reason = %reason, "tools/call refused while it waited");
+            warn!(session_id = %sess.session_id, tool = logged_tool(sess, name), reason = %reason, "tools/call refused while it waited");
             refuse_relay(state, sess, req_id, name, args, refusal, &reason).await
         }
         Recheck::UnknownKey(k) => refuse_unknown_key(state, sess, method, params, req_id, k).await,

@@ -108,6 +108,10 @@ impl Relay {
         AtomicBool::load(flag, Ordering::SeqCst)
     }
 
+    pub(crate) fn was_lost(&self) -> bool {
+        !self.is(&self.armed)
+    }
+
     /// The statement came, and was lost as asked.
     pub(crate) fn assert_lost(&self, what: &str) {
         assert!(
@@ -242,9 +246,19 @@ fn second_thoughts(log: &AuditLog) -> Vec<Value> {
     said
 }
 
+/// [`second_thoughts`], once there are `wanted`, or after three seconds: a
+/// doubt is noted apart from the change it is about.
+async fn thoughts_once(log: &AuditLog, wanted: usize) -> Vec<Value> {
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while second_thoughts(log).len() < wanted && std::time::Instant::now() < limit {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    second_thoughts(log)
+}
+
 /// Nothing is taken back, or one line says that nobody knows.
-fn assert_told(log: &AuditLog, lost: Lost, what: &str) {
-    let said = second_thoughts(log);
+async fn assert_told(log: &AuditLog, lost: Lost, what: &str) {
+    let said = thoughts_once(log, usize::from(lost != Lost::Answer)).await;
     if lost == Lost::Answer {
         assert!(said.is_empty(), "{what}: {said:?}");
         return;
@@ -364,7 +378,7 @@ async fn attack_a_catalogue_change_whose_answer_is_lost_is_never_called_stale() 
                 OUTCOME_UNKNOWN_MESSAGE
             };
             assert!(said.contains(expected), "{route} {lost:?}: {said}");
-            assert_told(&log, lost, route);
+            assert_told(&log, lost, route).await;
             assert_ne!(
                 config_of(app, &asset).await,
                 asset.connection_config,
@@ -563,6 +577,7 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
                 assert!(said.contains("503"), "{what}: {said}");
             }
             if what.starts_with("made") {
+                thoughts_once(&log, usize::from(lost == Lost::AnswerThenAll)).await;
                 let made = log.lock().unwrap();
                 let made = made.iter().filter(|(t, d)| {
                     *t == AuditEventType::AssetCreated && d.contains(fresh.as_str())
@@ -575,13 +590,13 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
                 ["move by page", "key by page", "made by page", "made by api"].contains(&what);
             if two && lost == Lost::AnswerThenAll {
                 // The change, and the identity or the group that goes with it.
-                let said = second_thoughts(&log);
+                let said = thoughts_once(&log, 2).await;
                 assert_eq!(said.len(), 2, "{said:?}");
                 for line in &said {
                     assert_unknown(line, what);
                 }
             } else {
-                assert_told(&log, lost, what);
+                assert_told(&log, lost, what).await;
             }
             // Written each time, as the log says.
             let there: i64 = match what {
@@ -841,7 +856,7 @@ async fn attack_a_contestation_step_whose_answer_is_lost_is_kept() {
                         .is_some_and(|c| c.ends_with("_not_applied"));
                 assert!(undone, "{step}: {said:?}");
             } else {
-                assert_told(&log, lost, step);
+                assert_told(&log, lost, step).await;
             }
         }
     }
@@ -916,7 +931,7 @@ async fn attack_a_write_of_vauban_itself_whose_answer_is_lost_stays_in_the_log()
                 }
             }
             relay.assert_lost(what);
-            assert_told(&log, lost, what);
+            assert_told(&log, lost, what).await;
             let decision: Option<String> = row
                 .select(proxy_sessions::decision_id)
                 .first(&mut conn)
@@ -1011,7 +1026,7 @@ async fn attack_a_write_that_lands_after_the_first_look_is_not_denied() {
             }
         };
         tokio::join!(act, release);
-        assert_told(&log, Lost::Answer, what);
+        assert_told(&log, Lost::Answer, what).await;
     }
     test_db::cleanup(&mut conn).await;
 }
@@ -1111,8 +1126,9 @@ async fn battle_a_write_overtaken_before_it_is_read_again_is_not_denied() {
         };
         tokio::join!(act, other);
         relay.assert_lost(what);
-        let said = second_thoughts(&log);
-        if matches!(what, "quarantine" | "key") {
+        let wanted = usize::from(!matches!(what, "quarantine" | "key"));
+        let said = thoughts_once(&log, wanted).await;
+        if wanted == 0 {
             assert!(said.is_empty(), "{what}: {said:?}");
         } else {
             assert_eq!(said.len(), 1, "{what}: {said:?}");
@@ -1274,7 +1290,7 @@ async fn attack_a_contestation_step_of_unknown_outcome_is_not_denied() {
     let said = flash_of(&r);
     assert!(said.contains(STEP_UNKNOWN), "{said}");
     assert!(!said.contains("Nothing was changed"), "{said}");
-    assert_told(&log, Lost::AnswerThenAll, "claim");
+    assert_told(&log, Lost::AnswerThenAll, "claim").await;
     test_db::cleanup(&mut conn).await;
 }
 
@@ -1647,7 +1663,7 @@ async fn attack_an_edit_lost_under_another_is_unknown() {
         .fate(&state, &vauban_web::error::AppError::Database(lost))
         .await;
     assert!(matches!(fate, Fate::Unknown));
-    assert_told(&log, Lost::AnswerThenAll, "edit");
+    assert_told(&log, Lost::AnswerThenAll, "edit").await;
 }
 
 /// A server is taken out of its group and the database refuses for good: the

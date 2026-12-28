@@ -140,14 +140,7 @@ fn access_with(
             .unwrap();
         let key = shared::session_token::TokenIssuerKey::generate().expect("random");
         while let Ok(msg) = peer.recv() {
-            // Behind the whole router the roles are asked for too: allowed,
-            // as for the administrators these tests sign in.
-            if let Message::RbacCheck { request_id, .. } = msg {
-                let result = shared::messages::RbacResult {
-                    allowed: true,
-                    reason: None,
-                };
-                let _ = peer.send(&Message::RbacResponse { request_id, result });
+            if role_allowed(&peer, &msg) {
                 continue;
             }
             let Message::AccessRequest {
@@ -204,6 +197,23 @@ fn access_with(
     client
 }
 
+/// The roles are asked for too, by the whole router and by a page: allowed,
+/// as for the administrators these tests sign in. `false`: another message.
+fn role_allowed(peer: &IpcChannel, msg: &Message) -> bool {
+    let Message::RbacCheck { request_id, .. } = msg else {
+        return false;
+    };
+    let result = shared::messages::RbacResult {
+        allowed: true,
+        reason: None,
+    };
+    let _ = peer.send(&Message::RbacResponse {
+        request_id: *request_id,
+        result,
+    });
+    true
+}
+
 /// A vauban-access that answers the session-token mint with `tools` as
 /// the effective tool list (`None`: not computed), and every other
 /// request from the real handlers.
@@ -234,6 +244,9 @@ fn access_minting(app: &TestApp, tools: Option<Vec<String>>) -> Arc<AccessIpcCli
             .build()
             .unwrap();
         while let Ok(msg) = peer.recv() {
+            if role_allowed(&peer, &msg) {
+                continue;
+            }
             let Message::AccessRequest {
                 request_id,
                 request,

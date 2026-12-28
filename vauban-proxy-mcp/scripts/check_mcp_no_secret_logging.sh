@@ -71,6 +71,33 @@ if [[ "$(hits "$trial" | cut -d: -f2 | tr '\n' ' ')" != "1 2 3 4 " ]]; then
   exit 1
 fi
 
+# Nor what the agent wrote: its method, a refused key, the name of a step.
+agent_text() {
+  macros "$@" | perl -pe 's/"(?:[^"\\]|\\.)*"//g; s/method = logged_method\(&?method\)//g' \
+    | grep -E '^[^:]*:[0-9]+:.*([^A-Za-z_.]method[^A-Za-z_(]|step_id|refused\.key|\.detail\(\))' || true
+}
+cat > "$trial" <<'RS'
+    warn!(session_id = %sid, method = %method, "refused");
+    warn!(%step_id, "refused");
+    warn!(key = %refused.key, "refused");
+    warn!(reason = %refusal.detail(), "refused");
+    warn!(session_id = %sid, method, "refused");
+    warn!(method = logged_method(&method), "refused method");
+RS
+if [[ "$(agent_text "$trial" | cut -d: -f2 | tr '\n' ' ')" != "1 2 3 4 5 " ]]; then
+  echo "[lint] the check no longer sees the text of an agent it must see:" >&2
+  agent_text "$trial" >&2
+  exit 1
+fi
+proxy=()
+for f in "${files[@]}"; do [[ "$f" == vauban-proxy-mcp/src/* ]] && proxy+=("$f"); done
+found="$(agent_text "${proxy[@]}")"
+if [[ -n "$found" ]]; then
+  printf '%s\n' "$found" | sed -E 's/  +/ /g' >&2
+  echo "[lint] the MCP proxy logs a text the agent wrote" >&2
+  exit 1
+fi
+
 found="$(hits "${files[@]}")"
 if [[ -n "$found" ]]; then
   printf '%s\n' "$found" | sed -E 's/  +/ /g' >&2

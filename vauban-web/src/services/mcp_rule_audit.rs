@@ -10,7 +10,7 @@
 use crate::AppState;
 use crate::error::AppError;
 use crate::ipc::AuditEvent;
-use crate::services::audit::{announce, correct};
+use crate::services::audit::{announce, correct, correct_apart};
 use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, edit_seen, look};
 use crate::services::rule_revoke::RuleCohort;
 use serde_json::Value;
@@ -30,6 +30,9 @@ pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 /// What the administrator reads when the rules of a group cannot be read.
 pub const RULES_UNREADABLE: &str =
     "The access rules of this group could not be read: nothing was changed. Try again.";
+
+/// Shown when nobody can tell whether a group that holds MCP rules is gone.
+pub const GROUP_DELETION_UNKNOWN: &str = "The answer was lost: the group may have been deleted. Look at the groups before you try again.";
 
 /// A change of a rule, announced; [`Self::failed`] when it fails.
 pub struct RuleChange {
@@ -53,9 +56,23 @@ enum Made {
         data: Box<AccessRuleData>,
     },
     /// The rule is gone; `held` is the version announced.
-    Deleted { uuid: String, held: String },
+    Deleted {
+        uuid: String,
+        held: String,
+    },
     /// The user is in the group.
-    Joined { group_id: i32, member_id: i32 },
+    Joined {
+        group_id: i32,
+        member_id: i32,
+    },
+    /// The user is no more in the group.
+    Left {
+        group_id: i32,
+        member_id: i32,
+    },
+    /// The user group, or asset group, of this uuid is gone.
+    UserGroupGone(String),
+    AssetGroupGone(String),
     /// The MCP server is in the group (`true`), or no more.
     ServerGroup(bool),
     /// The asset names the server the line says.
@@ -232,6 +249,46 @@ impl RuleChange {
         }
     }
 
+    /// A user left a user group. A right taken away is not announced: the
+    /// line follows it.
+    #[must_use]
+    pub fn group_leave(left: &GroupJoin<'_>) -> Self {
+        Self {
+            event_type: AuditEventType::GroupMemberRemoved,
+            details: serde_json::json!({"group": left.group_uuid, "member": left.member_uuid}),
+            actor: left.actor.to_string(),
+            made: Made::Left {
+                group_id: left.group_id,
+                member_id: left.member_id,
+            },
+            covers: Default::default(),
+        }
+    }
+
+    /// The user group `group` was deleted; its rules were announced.
+    #[must_use]
+    pub fn user_group_gone(group: &str, actor: &str) -> Self {
+        Self {
+            event_type: AuditEventType::GroupDeleted,
+            details: serde_json::json!({"group": group}),
+            actor: actor.to_string(),
+            made: Made::UserGroupGone(group.to_string()),
+            covers: Default::default(),
+        }
+    }
+
+    /// The asset group `group` was deleted; its rules were announced.
+    #[must_use]
+    pub fn asset_group_gone(group: &str, name: &str, actor: &str) -> Self {
+        Self {
+            event_type: AuditEventType::AssetGroupDeleted,
+            details: serde_json::json!({"asset_group": group, "name": name}),
+            actor: actor.to_string(),
+            made: Made::AssetGroupGone(group.to_string()),
+            covers: Default::default(),
+        }
+    }
+
     /// What names the deleted rule and its version to vauban-access.
     #[must_use]
     pub fn announced_rule(&self) -> Option<shared::messages::AnnouncedRule> {
@@ -283,12 +340,18 @@ impl RuleChange {
     pub async fn failed_rule(&self, state: &AppState, error: &AppError, actor: &str) -> bool {
         let maybe_made = self.failed(state, error).await;
         if maybe_made {
-            let by = super::session_termination::decided_by(state, actor).await;
-            let (name, cohorts) = &self.covers;
-            super::rule_revoke::revoke_sessions_for_rule_change(state, name, cohorts, by).await;
-            super::mcp_recheck::notify_policy_changed(state, by).await;
+            self.end_covered(state, actor).await;
         }
         maybe_made
+    }
+
+    /// End the MCP visits the changed rule covers, as `actor`'s decision, and
+    /// look at the others again.
+    pub async fn end_covered(&self, state: &AppState, actor: &str) {
+        let by = super::session_termination::decided_by(state, actor).await;
+        let (name, cohorts) = &self.covers;
+        super::rule_revoke::revoke_sessions_for_rule_change(state, name, cohorts, by).await;
+        super::mcp_recheck::notify_policy_changed(state, by).await;
     }
 
     /// [`Self::failed`], of a write of vauban-web's own.
@@ -298,7 +361,30 @@ impl RuleChange {
 
     /// [`Self::failed`], and what became of the change.
     pub async fn fate(&self, state: &AppState, error: &AppError) -> Fate<()> {
-        let refused = match error {
+        self.told(state, Self::is_refusal(error)).await
+    }
+
+    /// What became of a change that ended with `error` and was not
+    /// announced: its line is written when it was made, or may have been.
+    pub async fn late(&self, state: &AppState, error: &AppError) -> Fate<()> {
+        if Self::is_refusal(error) {
+            return Fate::NotMade;
+        }
+        match self.was_made(state).await {
+            Some(false) => Fate::NotMade,
+            Some(true) => {
+                correct_apart(state, self.line());
+                Fate::Made(())
+            }
+            None => {
+                correct_apart(state, self.doubt());
+                Fate::Unknown
+            }
+        }
+    }
+
+    fn is_refusal(error: &AppError) -> bool {
+        match error {
             AppError::Conflict(_) | AppError::NotFound(_) => true,
             AppError::Ipc(said) => {
                 said.contains(shared::mcp_policy::RULE_TOOLS_NOT_APPROVED)
@@ -307,8 +393,14 @@ impl RuleChange {
             }
             AppError::Database(e) => !answer_lost(e),
             _ => false,
-        };
-        self.told(state, refused).await
+        }
+    }
+
+    /// The line of a change nobody can tell was made.
+    fn doubt(&self) -> AuditEvent {
+        let mut details = parsed(&self.correction(OUTCOME_UNKNOWN).details);
+        details["applied"] = Value::Null;
+        AuditEvent::new(self.event_type, details.to_string()).user(self.actor.clone())
     }
 
     async fn told(&self, state: &AppState, refused: bool) -> Fate<()> {
@@ -322,13 +414,8 @@ impl RuleChange {
             Some(true) => {
                 tracing::warn!(details = %self.details, "MCP rule changed although its answer was lost");
             }
-            None => {
-                let mut line = self.correction(OUTCOME_UNKNOWN);
-                let mut details = parsed(&line.details);
-                details["applied"] = Value::Null;
-                line.details = details.to_string();
-                correct(state, line).await;
-            }
+            // The visits it may take away end next, and wait for nobody.
+            None => correct_apart(state, self.doubt()),
         }
         match made {
             Some(true) => Fate::Made(()),
@@ -391,13 +478,33 @@ impl RuleChange {
                 })
                 .await
             }
+            Made::Left {
+                group_id,
+                member_id,
+            } => {
+                settled("member out of a group", || async {
+                    let groups = access.list_user_groups(*member_id).await;
+                    let groups = groups.map_err(|e| e.to_string())?;
+                    let is_out = !groups.iter().any(|g| g.id == *group_id);
+                    Ok(Seen::made_or_before(is_out.then_some(())))
+                })
+                .await
+            }
+            Made::UserGroupGone(uuid) => {
+                settled("deletion of a group", || async {
+                    gone(access.get_vauban_group(uuid).await)
+                })
+                .await
+            }
+            Made::AssetGroupGone(uuid) => {
+                settled("deletion of an asset group", || async {
+                    gone(access.get_asset_group(uuid).await)
+                })
+                .await
+            }
             Made::Deleted { uuid, .. } => {
                 settled("deletion of a rule", || async {
-                    match access.get_access_rule(uuid).await {
-                        Ok(_) => Ok(Seen::Before),
-                        Err(e) if is_not_found(&e) => Ok(Seen::Made(())),
-                        Err(e) => Err(e.to_string()),
-                    }
+                    gone(access.get_access_rule(uuid).await)
                 })
                 .await
             }
@@ -425,6 +532,15 @@ impl RuleChange {
                 .await
             }
         }
+    }
+}
+
+/// Whether a deletion was made, from a reading of what it deletes.
+fn gone<T>(read: Result<T, AppError>) -> Result<Seen<()>, String> {
+    match read {
+        Ok(_) => Ok(Seen::Before),
+        Err(e) if is_not_found(&e) => Ok(Seen::Made(())),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -501,7 +617,9 @@ pub fn is_pair_taken(said: &str) -> bool {
         .any(|word| said.contains(word))
 }
 
-fn is_not_found(e: &AppError) -> bool {
+/// Whether vauban-access said that it is not there, and not that it could
+/// not look.
+pub(crate) fn is_not_found(e: &AppError) -> bool {
     matches!(e, AppError::Ipc(said) if said.to_lowercase().contains("not found"))
 }
 
@@ -552,19 +670,58 @@ pub async fn announce_group_join(
     state: &AppState,
     join: &GroupJoin<'_>,
 ) -> Result<Option<RuleChange>, &'static str> {
-    let rules = state.access_client.list_access_rules().await.map_err(|e| {
+    let gives_tools = has_mcp_rule(state, join.group_id).await.map_err(|e| {
         tracing::error!(error = %e, group = join.group_uuid, "member not added: the rules of the group could not be read");
         RULES_UNREADABLE
     })?;
-    if !rules
-        .iter()
-        .any(|r| r.user_group_id == join.group_id && r.allowed_protocols.iter().any(|p| p == "mcp"))
-    {
+    if !gives_tools {
         return Ok(None);
     }
     let change = RuleChange::group_join(join);
     change.announce(state).await?;
     Ok(Some(change))
+}
+
+async fn has_mcp_rule(state: &AppState, user_group: i32) -> Result<bool, AppError> {
+    let rules = state.access_client.list_access_rules().await?;
+    Ok(rules
+        .iter()
+        .any(|r| r.user_group_id == user_group && r.allowed_protocols.iter().any(|p| p == "mcp")))
+}
+
+/// What became of a removal from a user group that ended with `error`: its
+/// line names who asked for it when it was made, or may have been. For a
+/// group an MCP rule names, or whose rules cannot be read; `None`: another.
+pub async fn late_group_leave(
+    state: &AppState,
+    left: &GroupJoin<'_>,
+    error: &AppError,
+) -> Option<Fate<()>> {
+    if matches!(has_mcp_rule(state, left.group_id).await, Ok(false)) {
+        return None;
+    }
+    Some(RuleChange::group_leave(left).late(state, error).await)
+}
+
+/// What became of the deletion of a group whose MCP `rules` were announced,
+/// and that ended with `error`: the line of each rule says so, and that of
+/// the group is written when it is gone, or may be. `None`: no MCP rule.
+pub async fn late_group_deletion(
+    state: &AppState,
+    group: &RuleChange,
+    rules: &[RuleChange],
+    error: &AppError,
+) -> Option<Fate<()>> {
+    if rules.is_empty() {
+        return None;
+    }
+    let of_rules = async {
+        for rule in rules {
+            rule.failed(state, error).await;
+        }
+    };
+    let (fate, ()) = tokio::join!(group.late(state, error), of_rules);
+    Some(fate)
 }
 
 /// The rules of `changes` that are announced deletions, for vauban-access.

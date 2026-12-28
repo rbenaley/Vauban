@@ -32,6 +32,7 @@ vauban-proxy-mcp/src/upstream_rebroker.rs 100.00
 vauban-proxy-mcp/src/vault.rs 100.00
 vauban-web/src/services/mcp_session.rs 100.00
 vauban-web/src/services/mcp_mail.rs 100.00
+vauban-web/src/services/mcp_change.rs 100.00
 vauban-web/src/services/mcp_control.rs 100.00
 vauban-web/src/services/mcp_attribute_diff.rs 100.00
 vauban-web/src/services/mcp_discover.rs 100.00

@@ -26,10 +26,17 @@ use std::collections::{HashMap, HashSet};
 /// schema (web's catalogue) is trusted only for this version: raise it
 /// whenever a keyword list, a limit or a refusal changes, and every kept
 /// verdict is judged again.
-pub const CHECKER_VERSION: u32 = 4;
+pub const CHECKER_VERSION: u32 = 5;
 
 /// Largest schema accepted, serialised.
 pub const MAX_SCHEMA_BYTES: usize = 64 * 1024;
+/// Longest paths of its subschemas, together: a long name is written again in
+/// the path of every schema below it.
+pub const MAX_PATH_BYTES: usize = 4 * 1024 * 1024;
+/// Where [`unenforced_annotations`] stops: the path of a subschema once for
+/// each of them, and as much again for their names, so a schema that compiles
+/// is always listed whole.
+const MAX_LISTED_PATH_BYTES: usize = (UNENFORCED_ANNOTATIONS.len() + 1) * MAX_PATH_BYTES;
 /// Deepest schema nesting accepted at compile.
 pub const MAX_SCHEMA_DEPTH: usize = 64;
 /// Most schema/value pairs one check may visit.
@@ -284,6 +291,7 @@ pub fn compile_as(schema: &Value, default: Dialect) -> Result<Compiled, Unverifi
         pattern_weight: 0,
         refs: HashMap::new(),
         seen: HashSet::new(),
+        path_bytes: 0,
         pending: Vec::new(),
     };
     scan.schema(schema, "", 0, true)?;
@@ -314,15 +322,21 @@ pub fn compile_as(schema: &Value, default: Dialect) -> Result<Compiled, Unverifi
 /// sorted. Values (`enum`, `const`, `default`, `examples`) are never read
 /// as schemas, and nothing deeper than [`MAX_SCHEMA_DEPTH`] is walked. A
 /// page shows these as "not enforced": the schema is checked without them.
+/// Whole for every schema [`compile`] accepts, cut past
+/// [`MAX_LISTED_PATH_BYTES`] for another, which is never approved.
 #[must_use]
 pub fn unenforced_annotations(schema: &Value) -> Vec<String> {
-    fn walk(s: &Value, at: &str, depth: usize, out: &mut Vec<String>) {
+    fn walk(s: &Value, at: &str, depth: usize, (out, bytes): (&mut Vec<String>, &mut usize)) {
         let Some(obj) = s.as_object().filter(|_| depth <= MAX_SCHEMA_DEPTH) else {
             return;
         };
         for (kw, v) in obj {
             let here = format!("{at}/{}", escape_token(kw));
             if UNENFORCED_ANNOTATIONS.contains(&kw.as_str()) {
+                *bytes = bytes.saturating_add(here.len());
+                if *bytes > MAX_LISTED_PATH_BYTES {
+                    return;
+                }
                 out.push(here);
                 continue;
             }
@@ -330,12 +344,17 @@ pub fn unenforced_annotations(schema: &Value) -> Vec<String> {
                 "$defs" | "definitions" | "properties" | "patternProperties"
                 | "dependentSchemas" | "dependencies" => {
                     for (k, sub) in v.as_object().into_iter().flatten() {
-                        walk(sub, &format!("{here}/{}", escape_token(k)), depth + 1, out);
+                        walk(
+                            sub,
+                            &format!("{here}/{}", escape_token(k)),
+                            depth + 1,
+                            (out, bytes),
+                        );
                     }
                 }
                 "prefixItems" | "allOf" | "anyOf" | "oneOf" | "items" if v.is_array() => {
                     for (i, sub) in v.as_array().into_iter().flatten().enumerate() {
-                        walk(sub, &format!("{here}/{i}"), depth + 1, out);
+                        walk(sub, &format!("{here}/{i}"), depth + 1, (out, bytes));
                     }
                 }
                 "items"
@@ -347,14 +366,14 @@ pub fn unenforced_annotations(schema: &Value) -> Vec<String> {
                 | "if"
                 | "then"
                 | "else" => {
-                    walk(v, &here, depth + 1, out);
+                    walk(v, &here, depth + 1, (out, bytes));
                 }
                 _ => {}
             }
         }
     }
     let mut out = Vec::new();
-    walk(schema, "", 0, &mut out);
+    walk(schema, "", 0, (&mut out, &mut 0));
     out.sort();
     out
 }
@@ -367,6 +386,7 @@ struct Scan<'a> {
     pattern_weight: usize,
     refs: HashMap<String, String>,
     seen: HashSet<String>,
+    path_bytes: usize,
     pending: Vec<String>,
 }
 
@@ -919,6 +939,13 @@ impl Scan<'_> {
         if depth > MAX_SCHEMA_DEPTH {
             return Err(Unverifiable(format!(
                 "it nests deeper than {MAX_SCHEMA_DEPTH} levels"
+            )));
+        }
+        self.path_bytes = self.path_bytes.saturating_add(at.len());
+        if self.path_bytes > MAX_PATH_BYTES {
+            return Err(Unverifiable(format!(
+                "the names of its nested schemas are too long together (paths over {} MiB)",
+                MAX_PATH_BYTES >> 20
             )));
         }
         self.seen.insert(at.to_string());
@@ -2163,9 +2190,11 @@ mod tests {
                 MAX_PATTERNS,
                 MAX_TOTAL_PATTERN_BYTES,
                 REGEX_SIZE_LIMIT,
+                MAX_PATH_BYTES,
             ),
-            (4, 65_536, 64, 1024, 32, 16_384, 512 << 10)
+            (5, 65_536, 64, 1024, 32, 16_384, 512 << 10, 4 << 20)
         );
+        // Version 5: the paths of the subschemas are bounded together.
         // Version 4: `\a` and `\U` (a bell and a hex escape in Rust, a
         // syntax error in ECMA-262) are refused.
         // Version 3: a `-` next to a set escape inside a class is refused.
@@ -2188,6 +2217,31 @@ mod tests {
                 "format,contentEncoding,contentMediaType,contentSchema".to_string()
             )
         );
+    }
+
+    /// The schema with the longest paths [`compile`] accepts, each of its
+    /// subschemas using every annotation that is not enforced: all are listed.
+    #[test]
+    fn limit_an_accepted_schema_is_always_listed_whole() {
+        const SUBSCHEMAS: usize = 650;
+        let named = |length: usize| {
+            let all = json!({"format": "a", "contentEncoding": "a",
+                             "contentMediaType": "a", "contentSchema": {}});
+            let list = vec![all; SUBSCHEMAS];
+            json!({"properties": {"n".repeat(length): {"allOf": list}}})
+        };
+        let (mut accepted, mut refused) = (1, MAX_SCHEMA_BYTES);
+        while refused - accepted > 1 {
+            let length = (accepted + refused) / 2;
+            match compile(&named(length)) {
+                Ok(_) => accepted = length,
+                Err(_) => refused = length,
+            }
+        }
+        let paths = SUBSCHEMAS * accepted;
+        assert!(paths > MAX_PATH_BYTES - MAX_PATH_BYTES / 50, "{paths}");
+        let listed = unenforced_annotations(&named(accepted));
+        assert_eq!(listed.len(), SUBSCHEMAS * UNENFORCED_ANNOTATIONS.len());
     }
 
     #[test]
@@ -2573,6 +2627,34 @@ mod tests {
             Ok("a\\".to_string()),
             "a trailing backslash is kept"
         );
+    }
+
+    /// Limit: one long name above thousands of small schemas costs 64 KiB to
+    /// send and would cost 128 MiB of paths. It is refused, and listing what
+    /// is not enforced stops too; the largest plain schema is not concerned.
+    #[test]
+    fn limit_the_paths_of_a_schema_are_bounded_together() {
+        let nested = |name: usize, count: usize| {
+            let small: serde_json::Map<String, Value> = (0..count)
+                .map(|i| (i.to_string(), json!({"format": "x"})))
+                .collect();
+            json!({"properties": {"n".repeat(name): {"properties": small}}})
+        };
+        let hostile = nested(30_000, 1_400);
+        assert!(serde_json::to_vec(&hostile).unwrap().len() <= MAX_SCHEMA_BYTES);
+        let Err(Unverifiable(why)) = compile(&hostile) else {
+            panic!("compiled");
+        };
+        assert!(why.contains("too long together"), "{why}");
+        let listed: usize = unenforced_annotations(&hostile)
+            .iter()
+            .map(String::len)
+            .sum();
+        assert!(listed <= MAX_LISTED_PATH_BYTES, "{listed}");
+        assert!(listed > MAX_LISTED_PATH_BYTES / 2, "{listed}");
+        let plain = nested(100, 2_500);
+        assert!(compile(&plain).is_ok());
+        assert_eq!(unenforced_annotations(&plain).len(), 2_500);
     }
 
     #[test]

@@ -4,12 +4,15 @@
 //! MCP sessions that were opened with that key (do not wait for recheck).
 
 use crate::AppState;
+use crate::error::AppError;
 use crate::ipc::AuditEvent;
 use crate::models::api_key::ApiKeyScope;
 use crate::models::session::ProxySession;
 use crate::schema::{proxy_sessions, users};
 use crate::services::audit::emit_audit_critical;
+use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, fate};
 use crate::services::mcp_recheck;
+use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use shared::messages::AuditEventType;
@@ -45,14 +48,64 @@ pub async fn after_api_key_invalidated(
         ApiKeyLifecycleAction::Rotated => AuditEventType::ApiKeyRotated,
     };
     if let Some(actor) = actor_user_uuid {
-        let _ = emit_audit_critical(
-            state,
-            AuditEvent::new(event_type, details).user(actor.to_string()),
-        )
-        .await;
+        // Sent again while the audit refuses it: the key is already gone.
+        let line = AuditEvent::new(event_type, details).user(actor.to_string());
+        crate::services::audit::correct(state, line).await;
     }
     if terminated > 0 {
         mcp_recheck::notify_policy_changed(state, decided_by).await;
+    }
+}
+
+/// Whether the key `key_uuid` of `owner` is revoked, asked after a revocation
+/// whose answer was lost. Somebody else's key was not revoked by it.
+async fn revocation_seen(state: &AppState, key_uuid: Uuid, owner: i32) -> Result<Seen<()>, String> {
+    use crate::schema::api_keys;
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let active: Option<bool> = api_keys::table
+        .filter(api_keys::uuid.eq(key_uuid))
+        .filter(api_keys::user_id.eq(owner))
+        .select(api_keys::is_active)
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(Seen::made_or_before((active == Some(false)).then_some(())))
+}
+
+/// Shown when nobody can tell whether a key was revoked.
+pub const REVOCATION_UNKNOWN: &str =
+    "The answer was lost: the key may have been revoked. Look at your keys before you try again.";
+
+/// The number of keys a revocation that ended with `error` took: one when the
+/// key is revoked all the same. When nobody can tell, the log says so and the
+/// visits are looked at again.
+pub async fn revocation_failed(
+    state: &AppState,
+    (key_uuid, owner): (Uuid, i32),
+    actor: &str,
+    error: diesel::result::Error,
+) -> Result<usize, AppError> {
+    let seen = || revocation_seen(state, key_uuid, owner);
+    match fate("API key revocation", answer_lost(&error), seen).await {
+        Fate::Made(()) => Ok(1),
+        Fate::NotMade => Err(AppError::Internal(anyhow::anyhow!(
+            "Failed to revoke API key: {error}"
+        ))),
+        Fate::Unknown => {
+            let line = serde_json::json!({
+                "api_key_id": key_uuid, "action": ApiKeyLifecycleAction::Revoked.as_str(),
+                "applied": null, "reason": OUTCOME_UNKNOWN,
+            });
+            let line = AuditEvent::new(AuditEventType::ApiKeyRevoked, line.to_string());
+            crate::services::audit::correct_apart(state, line.user(actor.to_string()));
+            let by = crate::services::session_termination::decided_by(state, actor).await;
+            mcp_recheck::notify_policy_changed(state, by).await;
+            Err(AppError::Unavailable {
+                sentence: REVOCATION_UNKNOWN,
+                cause: format!("revocation of an API key: {error}"),
+            })
+        }
     }
 }
 

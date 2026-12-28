@@ -902,7 +902,13 @@ async fn load_mcp_rule(state: &AppState, uuid_str: &str) -> Result<AccessRuleInf
         .access_client
         .get_access_rule(uuid_str)
         .await
-        .map_err(|_| "Access rule not found".to_string())?;
+        .map_err(|e| {
+            if crate::services::mcp_rule_audit::is_not_found(&e) {
+                return "Access rule not found".to_string();
+            }
+            tracing::error!(error = %e, "MCP access rule not read");
+            "The rule could not be read: nothing was changed, try again".to_string()
+        })?;
     if !allows_mcp(&info.allowed_protocols) {
         return Err("Not an MCP access rule".to_string());
     }

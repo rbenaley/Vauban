@@ -89,6 +89,13 @@ const CORRECTION_RETRIES: [std::time::Duration; 4] = [
     std::time::Duration::from_secs(600),
 ];
 
+/// [`correct`], without waiting for the audit: what the caller does next (the
+/// end of a visit) must not wait for it.
+pub fn correct_apart(state: &AppState, line: AuditEvent) {
+    let state = state.clone();
+    std::mem::drop(tokio::spawn(async move { correct(&state, line).await }));
+}
+
 /// Correct a line already in the log (or that may be): the action it
 /// announced was not done. A correction the audit refuses is sent again in
 /// the background, a bounded number of times; one that only lacks its

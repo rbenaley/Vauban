@@ -1994,10 +1994,9 @@ async fn pdp_check_via_access(
 
     let step = sealed_step::RunningStep::new(&mandate_id, name, args);
     match check_step_owned(state, guard, sess, &step, args, &sealed_digest, now).await {
-        mandate::CheckStepOutcome::Allow { step_id, .. } => {
+        mandate::CheckStepOutcome::Allow { .. } => {
             info!(
                 session_id = %sess.session_id,
-                %step_id,
                 tool = %name,
                 "Mission Seal CheckStep allow (access PDP)"
             );
@@ -2007,10 +2006,9 @@ async fn pdp_check_via_access(
             sync_local_mandate_after_pdp_allow(state, &sess.session_id, &step, args);
             PdpGate::AllowUpstream(step)
         }
-        mandate::CheckStepOutcome::Replay { step_id, cached } => {
+        mandate::CheckStepOutcome::Replay { cached, .. } => {
             info!(
                 session_id = %sess.session_id,
-                %step_id,
                 tool = %name,
                 "Mission Seal CheckStep replay (access PDP)"
             );
@@ -2261,19 +2259,17 @@ async fn handle_hitl_tools_call(
                 {
                     let step = sealed_step::RunningStep::new(&mandate.mandate_id, name, args);
                     match mandate::check_run(mandate, &step.mandate_id, &step.run_id, name, args) {
-                        mandate::CheckStepOutcome::Allow { step_id, .. } => {
+                        mandate::CheckStepOutcome::Allow { .. } => {
                             info!(
                                 session_id = %sess.session_id,
-                                %step_id,
                                 tool = %name,
                                 "Mission Seal CheckStep allow"
                             );
                             mandate_allow = Some(step);
                         }
-                        mandate::CheckStepOutcome::Replay { step_id, cached } => {
+                        mandate::CheckStepOutcome::Replay { cached, .. } => {
                             info!(
                                 session_id = %sess.session_id,
-                                %step_id,
                                 tool = %name,
                                 "Mission Seal CheckStep replay (cached; no upstream)"
                             );
@@ -2971,7 +2967,7 @@ async fn gate_other_method(
     }?;
     // Recorded like a `tools/call` meeting the envelope.
     let (decision, reason) = envelope_label(&refused);
-    warn!(session_id = %sess.session_id, method, decision, "request refused");
+    warn!(session_id = %sess.session_id, method = logged_method(method), decision, "request refused");
     if let Err(e) = record_method_refusal(state, sess, method, decision, &reason).await {
         return Some(jsonl_sync_failed(
             state,
@@ -3036,6 +3032,22 @@ fn recorded_method(method: &str) -> (&str, serde_json::Map<String, Value>) {
     let mut extra = serde_json::Map::new();
     extra.insert("method".into(), label);
     (UNKNOWN_METHOD_EVENT, extra)
+}
+
+/// `method` as the service log names it: never the text of the agent, which
+/// may be a secret and has no bound of its own.
+fn logged_method(method: &str) -> &str {
+    recorded_method(method).0
+}
+
+/// The tool as the service log names it: one the visit knows, never another
+/// name the agent wrote.
+fn logged_tool<'a>(sess: &Session, name: &'a str) -> &'a str {
+    if sess.tool_constraints.contains_key(name) || tool_granted(sess, name) {
+        name
+    } else {
+        "unknown_tool"
+    }
 }
 
 /// `event` of the line of a refused request whose method Vauban does not
@@ -3123,10 +3135,10 @@ async fn refuse_args(
     refusal: &ArgsRefusal,
 ) -> Response {
     let wire = refusal.wire_reason();
+    // The detail names keys the agent wrote: for the agent only.
     warn!(
         session_id = %sess.session_id,
         tool = %name,
-        reason = %refusal.detail(),
         wire,
         "tools/call args rejected"
     );
@@ -3154,7 +3166,7 @@ async fn refuse_unknown_key(
     req_id: Value,
     refused: request_body::KeyRefusal,
 ) -> Response {
-    warn!(session_id = %sess.session_id, method, key = %refused.key, "request refused: unknown key");
+    warn!(session_id = %sess.session_id, method = logged_method(method), "request refused: unknown key");
     let refusal = RelayRefusal {
         code: rpc_codes::INVALID_REQUEST,
         message: request_body::UNKNOWN_KEY.into(),
@@ -3187,7 +3199,7 @@ async fn refuse_busy_visit(
     params: &Value,
     req_id: Value,
 ) -> Response {
-    warn!(session_id = %sess.session_id, method, "request refused: too many in flight");
+    warn!(session_id = %sess.session_id, method = logged_method(method), "request refused: too many in flight");
     let recorded = if method == "tools/call" {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").map(mandate::strip_vauban_args);
@@ -3322,7 +3334,7 @@ async fn handle_mcp(
     // refusal is counted for it. Recorded (coalesced like any retryable
     // refusal); an `id` Vauban would refuse is answered `null`.
     if sess.transport == "tunnel" && matches!(ingress, McpIngress::Direct { .. }) {
-        warn!(session_id = %sess.session_id, method = %method, "request refused: tunnel_required");
+        warn!(session_id = %sess.session_id, method = logged_method(&method), "request refused: tunnel_required");
         let req_id = body
             .get("id")
             .filter(|id| request_body::bounded_token(id))
@@ -3340,7 +3352,7 @@ async fn handle_mcp(
     // refused before anything echoes it: a refused or missing `id` gets
     // `id: null`.
     if let Err(b) = request_body::check_bounds(&method, &body) {
-        warn!(session_id = %sess.session_id, method = %method, reason = b.reason, "request refused: id or bound");
+        warn!(session_id = %sess.session_id, method = logged_method(&method), reason = b.reason, "request refused: id or bound");
         let req_id = if b.about_id() {
             Value::Null
         } else {
@@ -3388,7 +3400,7 @@ async fn handle_mcp(
         None
     };
     if let Some((status, code, message, data)) = early {
-        warn!(session_id = %sess.session_id, method = %method, reason = message, "request refused");
+        warn!(session_id = %sess.session_id, method = logged_method(&method), reason = message, "request refused");
         let refusal = RelayRefusal {
             code,
             message: message.into(),
@@ -3555,7 +3567,7 @@ async fn handle_mcp(
                 obj.insert("id".into(), req_id.clone());
             }
             let (decision, reason) = envelope_label(&err);
-            warn!(session_id = %sess.session_id, tool = %name, decision, "tools/call envelope");
+            warn!(session_id = %sess.session_id, tool = logged_tool(&sess, name), decision, "tools/call envelope");
             if let Err(e) = state
                 .record_tool_call(
                     &sess.session_id,
@@ -3573,7 +3585,7 @@ async fn handle_mcp(
             return Json(err).into_response();
         }
         if sess.server_unverifiable {
-            warn!(session_id = %sess.session_id, tool = %name, "tools/call while the server cannot be verified");
+            warn!(session_id = %sess.session_id, tool = logged_tool(&sess, name), "tools/call while the server cannot be verified");
             let deny = jsonrpc_err(
                 req_id.clone(),
                 rpc_codes::TOOL_PENDING_OR_DRIFT,
@@ -3632,7 +3644,7 @@ async fn handle_mcp(
             let refusal = not_allowed_refusal(&sess, name);
             warn!(
                 session_id = %sess.session_id,
-                tool = %name,
+                tool = logged_tool(&sess, name),
                 reason = %refusal.message,
                 "tools/call denied"
             );
@@ -3850,7 +3862,7 @@ async fn handle_mcp(
                 // Ended, paused or refused while waiting its turn: nothing
                 // was sent, the agent gets the answer a later request would
                 // get.
-                info!(session_id = %sess.session_id, method = %method, why, "request cut before the upstream");
+                info!(session_id = %sess.session_id, method = logged_method(&method), why, "request cut before the upstream");
                 if method == "tools/call" {
                     let (outcome, code) = if why == relay_recheck::CUT_REFUSED {
                         (
@@ -3974,7 +3986,7 @@ async fn handle_mcp(
     } else {
         warn!(
             session_id = %sess.session_id,
-            method = %method,
+            method = logged_method(&method),
             "refusing upstream without brokered FD"
         );
         step.settle(mandate::StepOutcome::NotSent).await;

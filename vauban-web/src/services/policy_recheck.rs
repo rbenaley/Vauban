@@ -47,9 +47,17 @@ pub const ACCESS_FAILURE_CUTOFF: u32 = 3;
 pub struct FailureTracker {
     /// session uuid → consecutive Access IPC failures
     by_session: HashMap<Uuid, u32>,
+    /// The last pass did not read the sessions, or not end an MCP visit.
+    database_failed: bool,
 }
 
 impl FailureTracker {
+    /// Whether the database refused the last pass its sessions, or the end of
+    /// an MCP visit.
+    pub(crate) fn database_failed(&self) -> bool {
+        self.database_failed
+    }
+
     fn record_ok(&mut self, id: Uuid) {
         self.by_session.remove(&id);
     }
@@ -132,7 +140,8 @@ pub fn spawn_policy_recheck(state: AppState) -> tokio::task::JoinHandle<()> {
         let mut failures = FailureTracker::default();
         loop {
             tick.tick().await;
-            recheck_tick(&state, &mut failures).await;
+            let pass = recheck_tick(&state, &mut failures);
+            crate::services::mcp_recheck::cut_then_decide_apart(&state, pass).await;
         }
     })
 }
@@ -174,6 +183,7 @@ pub(crate) async fn run_once(
 ) -> (usize, usize) {
     let mut cut = 0usize;
     let mut filled = 0usize;
+    failures.database_failed = true;
 
     let mut conn = match state.db_pool.get().await {
         Ok(c) => c,
@@ -224,6 +234,7 @@ pub(crate) async fn run_once(
     // Given back before the access service is asked and visits are cut: each
     // write below takes its own.
     drop(conn);
+    failures.database_failed = false;
 
     let now = Utc::now();
     let access = &state.access_client;
@@ -242,7 +253,7 @@ pub(crate) async fn run_once(
             } else {
                 "user_disabled"
             };
-            if terminate(state, &session, reason).await {
+            if terminate(state, failures, &session, reason).await {
                 failures.forget(sid);
                 policy_flags.forget(sid);
                 cut += 1;
@@ -269,7 +280,7 @@ pub(crate) async fn run_once(
             }
             // Re-load horizon for this tick: treat as newly set.
             if now >= new_exp {
-                if terminate(state, &session, "expired").await {
+                if terminate(state, failures, &session, "expired").await {
                     failures.forget(sid);
                     policy_flags.forget(sid);
                     cut += 1;
@@ -279,7 +290,7 @@ pub(crate) async fn run_once(
         } else if let Some(exp) = session.expires_at
             && now >= exp
         {
-            if terminate(state, &session, "expired").await {
+            if terminate(state, failures, &session, "expired").await {
                 failures.forget(sid);
                 policy_flags.forget(sid);
                 cut += 1;
@@ -329,7 +340,9 @@ pub(crate) async fn run_once(
                         if session.session_type == SessionType::Mcp {
                             crate::services::mcp_recheck::push_end(state, sid, rule_exp);
                         }
-                        if now >= rule_exp && terminate(state, &session, "duration_reduced").await {
+                        if now >= rule_exp
+                            && terminate(state, failures, &session, "duration_reduced").await
+                        {
                             failures.forget(sid);
                             policy_flags.forget(sid);
                             cut += 1;
@@ -356,7 +369,7 @@ pub(crate) async fn run_once(
                     );
                 }
                 if let Some(reason) = policy_flags.evaluate_newly_required(sid, flags) {
-                    if terminate(state, &session, reason).await {
+                    if terminate(state, failures, &session, reason).await {
                         failures.forget(sid);
                         policy_flags.forget(sid);
                         cut += 1;
@@ -367,7 +380,7 @@ pub(crate) async fn run_once(
             }
             Ok(_) => {
                 // Access denied — rule withdrawn / no longer matches.
-                if terminate(state, &session, "access_revoked").await {
+                if terminate(state, failures, &session, "access_revoked").await {
                     failures.forget(sid);
                     policy_flags.forget(sid);
                     cut += 1;
@@ -380,7 +393,7 @@ pub(crate) async fn run_once(
                     "policy_recheck: Access IPC error"
                 );
                 if failures.record_err(sid)
-                    && terminate(state, &session, "access_unreachable").await
+                    && terminate(state, failures, &session, "access_unreachable").await
                 {
                     failures.forget(sid);
                     policy_flags.forget(sid);
@@ -416,7 +429,17 @@ async fn set_horizon(
         .map_err(|e| e.to_string())
 }
 
-async fn terminate(state: &AppState, session: &ProxySession, reason: &str) -> bool {
+async fn terminate(
+    state: &AppState,
+    failures: &mut FailureTracker,
+    session: &ProxySession,
+    reason: &str,
+) -> bool {
+    if session.session_type == SessionType::Mcp
+        && crate::services::mcp_change::left_to_a_change(state, reason)
+    {
+        return false;
+    }
     // An automatic check: no human made this decision.
     match crate::services::session_termination::terminate_live_session(
         state,
@@ -438,6 +461,7 @@ async fn terminate(state: &AppState, session: &ProxySession, reason: &str) -> bo
             true
         }
         Err(e) => {
+            failures.database_failed |= session.session_type == SessionType::Mcp;
             tracing::warn!(
                 session_uuid = %session.uuid,
                 error = %e,

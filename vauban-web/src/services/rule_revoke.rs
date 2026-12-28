@@ -14,6 +14,7 @@ use diesel_async::RunQueryDsl;
 use crate::AppState;
 use crate::error::AppResult;
 use crate::models::session::{ProxySession, SessionStatus, SessionType};
+use crate::services::mcp_change;
 use crate::services::mcp_session::NotedGrant;
 use crate::services::session_termination::{
     broadcast_session_list_updates, terminate_live_session,
@@ -142,19 +143,44 @@ where
         Err(e) => {
             tracing::warn!(reason, error = %e, "MCP visits an administrator's change closes not read; asked again");
             let state = state.clone();
-            std::mem::drop(tokio::spawn(async move {
+            std::mem::drop(tokio::spawn(mcp_change::change(async move {
                 let mut covered = crate::services::mcp_persist::until_it_is(
                     "MCP visits an administrator's change closes",
-                    &crate::services::mcp_persist::RETRY_WAITS,
+                    &mcp_change::AUTHOR_WAITS,
                     list,
                 )
                 .await;
                 covered.retain(|visit| visit.created_at <= changed);
                 end_visits(&state, &covered, &reason, decided_by).await;
-            }));
+            })));
             (0, false)
         }
     }
+}
+
+/// End every open visit of the MCP server `asset`, deleted or moved, as the
+/// decision of `decided_by`.
+pub async fn end_visits_on_asset(
+    state: &AppState,
+    asset: i32,
+    reason: &str,
+    decided_by: Option<i32>,
+) {
+    let state_of = state.clone();
+    let list = move || {
+        let state = state_of.clone();
+        async move {
+            use crate::schema::proxy_sessions;
+            let mut conn = connection(&state).await?;
+            proxy_sessions::table
+                .filter(proxy_sessions::asset_id.eq(asset))
+                .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
+                .load::<ProxySession>(&mut conn)
+                .await
+                .map_err(crate::error::AppError::Database)
+        }
+    };
+    cut_listed(state, reason.to_string(), decided_by, list).await;
 }
 
 /// The open MCP visits `grant` carried, when it is revoked. A
@@ -403,14 +429,19 @@ async fn end_all(
     decided_by: Option<i32>,
 ) -> (Vec<ProxySession>, bool) {
     let (ended, left) = end_each(state, visits, reason, decided_by).await;
+    if let Some(author) = decided_by
+        && let Err(e) = mcp_change::also_by(state, author).await
+    {
+        tracing::warn!(error = %e, "mcp: an author not noted on the visits cut meanwhile");
+    }
     let all = left.is_empty();
     if !all {
         let (state, reason) = (state.clone(), reason.to_string());
-        std::mem::drop(tokio::spawn(async move {
+        std::mem::drop(tokio::spawn(mcp_change::change(async move {
             let left = std::sync::Mutex::new(left);
             crate::services::mcp_persist::until_it_is(
                 "end of the visits an administrator's change closes",
-                &crate::services::mcp_persist::RETRY_WAITS,
+                &mcp_change::AUTHOR_WAITS,
                 || async {
                     let now = left.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let (_, still) = end_each(&state, &now, &reason, decided_by).await;
@@ -424,7 +455,7 @@ async fn end_all(
                 },
             )
             .await;
-        }));
+        })));
     }
     (ended, all)
 }

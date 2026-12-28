@@ -66,12 +66,6 @@ impl ArgsRefusal {
             ArgsRefusal::Unsupported(_) => "unsupported_schema",
         }
     }
-
-    pub fn detail(&self) -> &str {
-        match self {
-            ArgsRefusal::Invalid(d) | ArgsRefusal::Unsupported(d) => d,
-        }
-    }
 }
 
 /// `input_schema`, compiled on first use and shared by every copy of the
@@ -630,8 +624,8 @@ mod tests {
         let e = validate_tool_args(&map["odd"], Some(&json!({}))).unwrap_err();
         assert_eq!(e.wire_reason(), "unsupported_schema");
         assert_eq!(
-            e.detail(),
-            "Vauban cannot check this tool's input schema: it uses unevaluatedProperties, which Vauban does not check"
+            e,
+            ArgsRefusal::Unsupported("Vauban cannot check this tool's input schema: it uses unevaluatedProperties, which Vauban does not check".into())
         );
         assert!(validate_tool_args(&map["none"], Some(&json!({"any": 1}))).is_ok());
     }

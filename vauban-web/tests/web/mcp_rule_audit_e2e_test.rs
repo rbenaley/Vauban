@@ -93,6 +93,15 @@ pub(crate) fn lines(log: &AuditLog, of: AuditEventType) -> Vec<Value> {
         .collect()
 }
 
+/// The lines of type `of`, once there are `wanted` (or time is up).
+pub(crate) async fn lines_once(log: &AuditLog, of: AuditEventType, wanted: usize) -> Vec<Value> {
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while lines(log, of).len() < wanted && std::time::Instant::now() < limit {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    lines(log, of)
+}
+
 /// The audit refuses: no MCP rule is created nor changed, on the pages and
 /// over the API, so no tool is given that the log does not know.
 #[tokio::test]
@@ -236,6 +245,12 @@ async fn attack_a_rule_that_cannot_be_read_is_not_deleted() {
     let path = format!("/assets/access/{r}/delete");
     let said = flash_of(&post(app, &server, &f.admin, &path, &[]).await);
     assert!(said.contains("nothing was deleted"), "{said}");
+    for step in ["delete", "edit"] {
+        let path = format!("/sessions/mcp/access/{r}/{step}");
+        let form = [("name", "renamed"), ("mcp_drift_iam", "suspend_group")];
+        let said = flash_of(&post(app, &server, &f.admin, &path, &form).await);
+        assert!(said.contains("could not be read"), "{step}: {said}");
+    }
     assert_eq!(rules_of(app, &f).await, 1);
     // One that does not exist is said so.
     let path = format!("/assets/access/{}/delete", Uuid::new_v4());
@@ -829,8 +844,9 @@ async fn e2e_a_change_whose_answer_is_lost_is_never_called_not_applied() {
             AuditEventType::AccessRuleUpdated,
             AuditEventType::AccessRuleDeleted,
         ] {
-            let said = lines(&log, of);
-            assert_eq!(said.len(), if blind_after { 2 } else { 1 }, "{said:?}");
+            let wanted = 1 + usize::from(blind_after);
+            let said = lines_once(&log, of, wanted).await;
+            assert_eq!(said.len(), wanted, "{said:?}");
             assert_eq!(said[0].get("applied"), None);
             if blind_after {
                 assert_eq!(said[1]["applied"], Value::Null, "{said:?}");
@@ -978,7 +994,7 @@ async fn attack_a_deletion_whose_answer_is_lost_leaves_no_visit_open() {
         let server = TestServer::new(build_test_router(state)).unwrap();
         let path = format!("{page}/{}/delete", t.rule);
         let said = flash_of(&post(app, &server, &t.admin, &path, &[]).await);
-        assert!(!said.contains("Access rule deleted"), "{page}: {said}");
+        assert!(said.contains("may have been saved"), "{page}: {said}");
         for (_, visit) in &t.visits {
             assert_eq!(row(app, *visit).await.status, "terminated", "{page}");
         }
@@ -1433,7 +1449,7 @@ async fn battle_an_edit_overtaken_before_it_is_read_again_is_in_doubt() {
     };
     let (said, ()) = tokio::join!(asked, other);
     assert!(said.contains(RULE_CHANGE_UNKNOWN), "{said}");
-    let told = lines(&log, AuditEventType::AccessRuleUpdated);
+    let told = lines_once(&log, AuditEventType::AccessRuleUpdated, 2).await;
     assert_eq!(told.len(), 2, "{told:?}");
     assert_eq!(told[1]["applied"], Value::Null, "{told:?}");
     assert_eq!(told[1]["reason"], "outcome_unknown", "{told:?}");

@@ -56,6 +56,7 @@ MCP_FILES=(
   vauban-proxy-mcp/src/vault.rs
   vauban-web/src/services/mcp_session.rs
   vauban-web/src/services/mcp_mail.rs
+  vauban-web/src/services/mcp_change.rs
   vauban-web/src/services/mcp_control.rs
   vauban-web/src/services/mcp_attribute_diff.rs
   vauban-web/src/services/mcp_discover.rs

@@ -39,6 +39,7 @@ pub mod login_sessions;
 pub mod mail_templates;
 pub mod mailer;
 pub mod mcp_attribute_diff;
+pub mod mcp_change;
 pub mod mcp_control;
 pub mod mcp_discover;
 pub mod mcp_drift;

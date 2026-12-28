@@ -759,7 +759,7 @@ async fn attack_an_action_the_database_leaves_midway_does_nothing_more() {
 /// An MCP asset is deleted and the database then refuses to close what
 /// waits on it: the asset stays deleted, its visits ended. The visits end
 /// in no given order: those left when the database was lost are ended by
-/// the next check.
+/// the check, once the deletion no longer tries to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn e2e_an_asset_deleted_during_an_outage_stays_deleted() {
@@ -803,8 +803,20 @@ async fn e2e_an_asset_deleted_during_an_outage_stays_deleted() {
         if let Some(held) = lost {
             let under_way = row(app, t.visits[held].1).await;
             assert_eq!(under_way.status, "terminated");
+            // The check leaves them to the deletion, still trying, and looks
+            // again once it gave up.
             let proxy = MockProxy::spawn(None, None);
             run_once(&proxy.state(app)).await;
+            let limit = vauban_web::services::mcp_change::PATIENCE + Duration::from_secs(5);
+            let ended = async {
+                for (_, visit) in &t.visits {
+                    while row(app, *visit).await.status != "terminated" {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            };
+            let in_time = tokio::time::timeout(limit, ended).await;
+            assert!(in_time.is_ok(), "a visit is still open, lost: {lost:?}");
         }
         for (_, visit) in &t.visits {
             assert_eq!(row(app, *visit).await.status, "terminated", "{lost:?}");

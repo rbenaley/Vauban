@@ -440,6 +440,11 @@ pub async fn during_group_removal<F: std::future::Future>(
     REMOVAL.scope(removal, f).await
 }
 
+/// Whether a group removal is under way here.
+pub(crate) fn removes_a_group() -> bool {
+    REMOVAL.try_with(|_| ()).is_ok()
+}
+
 /// `f` in the group removal under way here, for a task of its own.
 pub(crate) fn within_same_removal<F: std::future::Future>(
     f: F,
