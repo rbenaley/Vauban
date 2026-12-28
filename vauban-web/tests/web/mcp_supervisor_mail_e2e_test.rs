@@ -429,6 +429,9 @@ async fn the_requester_learns_every_hitl_decision_it_can_receive() {
         bodies.iter().all(|b| b.contains("MCP session")),
         "{bodies:?}"
     );
+    // The page of the visit: the MCP zone refuses a plain requester.
+    let link = |b: &String| b.contains("/sessions/not-a-uuid\n") && !b.contains("/sessions/mcp");
+    assert!(bodies.iter().all(link), "{bodies:?}");
 
     queue_hitl_decided(
         &state,

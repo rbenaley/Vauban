@@ -14,7 +14,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
-use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use futures_util::Stream;
 use serde_json::json;
 use shared::messages::AuditEventType;
@@ -25,7 +25,7 @@ use crate::AppState;
 use crate::db::DbPool;
 use crate::error::{AppError, AppResult};
 use crate::ipc::{AuditClient, AuditEvent};
-use crate::schema::mcp_recording_seals as seals;
+use crate::schema::{mcp_recording_seals as seals, proxy_sessions};
 
 /// `event` of the audit line (frozen).
 pub const ALTERED_EVENT: &str = "mcp_recording_altered";
@@ -66,6 +66,11 @@ pub struct Seal {
     pub journal_blake3: String,
     pub replay_blake3: Option<String>,
     pub altered_at: Option<DateTime<Utc>>,
+    /// [`SealedBy::as_str`].
+    pub sealed_by: String,
+    /// Two seals disagreed once. The audit log may not have it yet:
+    /// `altered_at` says so.
+    pub disputed: bool,
 }
 
 /// One of the two files of a recording.
@@ -97,10 +102,14 @@ impl Seal {
 /// What the recording page says of the files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Integrity {
-    /// Both files are what was sealed.
+    /// Both files are what the proxy sealed.
     Verified,
+    /// Both files are what web read first: the proxy's own seal never came.
+    Unchanged,
     /// The journal is; no digest was kept for the replay.
     JournalOnly,
+    /// The journal is what web read first, and nothing is known of the replay.
+    JournalUnchanged,
     /// One of them is not, or was not at an earlier reading.
     Altered,
     /// No digest to compare with.
@@ -113,8 +122,14 @@ impl Integrity {
     pub fn label(self) -> &'static str {
         match self {
             Integrity::Verified => "Verified: the files are what was sealed when the visit ended.",
+            Integrity::Unchanged => {
+                "Unchanged since Vauban first read the files. The seal of the MCP proxy was not received: what happened to them before is not known."
+            }
             Integrity::JournalOnly => {
                 "Verified: the journal. No digest was kept for the replay, so it is not shown."
+            }
+            Integrity::JournalUnchanged => {
+                "The journal is unchanged since Vauban first read it. The seal of the MCP proxy was not received: what happened to it before is not known. No digest was kept for the replay, so it is not shown."
             }
             Integrity::Altered => ALTERED_MESSAGE,
             Integrity::NotSealed => "Not verified: no digest was kept for this recording.",
@@ -128,7 +143,11 @@ impl Integrity {
                 "bg-green-50 text-green-800 dark:bg-green-900/30 dark:text-green-200"
             }
             Integrity::Altered => "bg-red-50 text-red-800 dark:bg-red-900/30 dark:text-red-200",
-            Integrity::JournalOnly | Integrity::NotSealed | Integrity::Unreadable => {
+            Integrity::Unchanged
+            | Integrity::JournalOnly
+            | Integrity::JournalUnchanged
+            | Integrity::NotSealed
+            | Integrity::Unreadable => {
                 "bg-amber-50 text-amber-800 dark:bg-amber-900/30 dark:text-amber-200"
             }
         }
@@ -137,7 +156,8 @@ impl Integrity {
 
 /// Keep the digests of a recording. The proxy's own word replaces the
 /// others and nothing replaces it. Returns `true` when digests already kept
-/// say something else: one of the two was changed.
+/// say something else, now or at an earlier reading: one of the two was
+/// changed.
 pub async fn keep(
     conn: &mut AsyncPgConnection,
     session: Uuid,
@@ -165,6 +185,13 @@ pub async fn keep(
     let Some(kept) = read(conn, session).await? else {
         return Ok(false);
     };
+    let differs = kept.journal_blake3 != journal || kept.replay_blake3.as_deref() != replay;
+    if differs {
+        diesel::update(seals::table.find(session))
+            .set(seals::disputed.eq(true))
+            .execute(conn)
+            .await?;
+    }
     if by == SealedBy::Proxy {
         diesel::update(
             seals::table
@@ -179,8 +206,11 @@ pub async fn keep(
         .execute(conn)
         .await?;
     }
-    Ok(kept.journal_blake3 != journal || kept.replay_blake3.as_deref() != replay)
+    Ok(differs || kept.disputed)
 }
+
+/// When a recording was indexed, and the digest its page shows.
+type Indexed = (Option<DateTime<Utc>>, Option<String>);
 
 /// The proxy's word on a recording it just sealed.
 pub async fn keep_from_proxy(
@@ -191,16 +221,79 @@ pub async fn keep_from_proxy(
 ) -> Result<(), String> {
     let session = Uuid::parse_str(session).map_err(|e| e.to_string())?;
     let replay = Some(replay).filter(|r| !r.is_empty());
-    let differs = {
+    let this = || proxy_sessions::table.filter(proxy_sessions::uuid.eq(session));
+    let disputed: Option<Indexed> = {
         let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-        keep(&mut conn, session, journal, replay, SealedBy::Proxy)
-            .await
-            .map_err(|e| e.to_string())?
+        // In one write: when web stops here, or the audit log refuses the
+        // line, the hydrator reads the recording again and says it until
+        // noted.
+        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            Box::pin(async move {
+                if !keep(conn, session, journal, replay, SealedBy::Proxy).await? {
+                    return Ok(None);
+                }
+                let indexed = this()
+                    .select((
+                        proxy_sessions::recording_finalized_at,
+                        proxy_sessions::recording_blake3,
+                    ))
+                    .for_update()
+                    .first(conn)
+                    .await?;
+                diesel::update(this())
+                    .set((
+                        proxy_sessions::recording_finalized_at.eq(None::<DateTime<Utc>>),
+                        // Read from the folder: not the digest the page may
+                        // show.
+                        proxy_sessions::recording_blake3.eq(None::<String>),
+                    ))
+                    .execute(conn)
+                    .await?;
+                Ok(Some(indexed))
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
     };
-    if differs {
-        note_alteration(&state.db_pool, state.audit_client.clone(), session, SEAL).await;
+    let Some((finalized_at, shown)) = disputed else {
+        return Ok(());
+    };
+    if note_alteration(&state.db_pool, state.audit_client.clone(), session, SEAL).await {
+        // On record: its page says it at once.
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        diesel::update(this().filter(proxy_sessions::recording_finalized_at.is_null()))
+            .set((
+                proxy_sessions::recording_finalized_at.eq(finalized_at),
+                // The proxy's digest, never the one the folder gave.
+                proxy_sessions::recording_blake3.eq(shown.map(|_| journal)),
+            ))
+            .execute(&mut conn)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// The visit whose seals disagree while the audit log does not hold it yet.
+/// Locks its seal: inside a transaction, no other word on it comes before the
+/// write that follows.
+pub async fn unsaid_dispute(
+    conn: &mut AsyncPgConnection,
+    session_id: i32,
+) -> QueryResult<Option<Uuid>> {
+    let session = proxy_sessions::table
+        .filter(proxy_sessions::id.eq(session_id))
+        .select(proxy_sessions::uuid);
+    let seal: Option<(Uuid, Seal)> = seals::table
+        .filter(seals::session_uuid.eq_any(session))
+        .select((seals::session_uuid, Seal::as_select()))
+        .for_update()
+        .first(conn)
+        .await
+        .optional()?;
+    Ok(seal
+        .filter(|(_, seal)| seal.disputed && seal.altered_at.is_none())
+        .map(|(session, _)| session))
 }
 
 /// The seal of a visit's recording.
@@ -238,29 +331,36 @@ impl Drop for Marking {
 /// Longest wait to learn that another reader already marked a recording.
 const ALTERED_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// [`mark_altered`], to its end even when the reader has gone.
+/// [`mark_altered`], to its end even when the reader has gone. `true` once
+/// the audit log holds the line and the recording is marked.
 pub async fn note_alteration(
     pool: &DbPool,
     audit: Option<Arc<AuditClient>>,
     session: Uuid,
     part: &'static str,
-) {
+) -> bool {
     let pool = pool.clone();
-    let marks = tokio::spawn(async move {
-        mark_altered(&pool, audit.as_deref(), session, part).await;
-    });
-    if let Err(e) = marks.await {
+    let marks =
+        tokio::spawn(async move { mark_altered(&pool, audit.as_deref(), session, part).await });
+    let marked = marks.await;
+    if let Err(e) = &marked {
         tracing::error!(session_id = %session, error = %e, "altered MCP recording: marking stopped");
     }
+    marked.unwrap_or(false)
 }
 
 /// Mark a recording as changed. The audit line comes first; when the audit
-/// log refuses it, nothing is marked and the next reading says it again.
-/// `audit` is absent in a test router only.
-async fn mark_altered(pool: &DbPool, audit: Option<&AuditClient>, session: Uuid, part: &str) {
+/// log refuses it, or web started without it, nothing is marked and the
+/// next reading says it again.
+async fn mark_altered(
+    pool: &DbPool,
+    audit: Option<&AuditClient>,
+    session: Uuid,
+    part: &str,
+) -> bool {
     tracing::error!(session_id = %session, part, "MCP recording differs from its seal");
     let Some(_marking) = Marking::claim(session) else {
-        return;
+        return false;
     };
     let noted = async {
         // Another reader may have marked it since this one looked. A database
@@ -286,6 +386,8 @@ async fn mark_altered(pool: &DbPool, audit: Option<&AuditClient>, session: Uuid,
                         .session(session.to_string()),
                 )
                 .await?;
+        } else {
+            crate::services::audit::without_a_client()?;
         }
         let mut conn = pool.get().await.map_err(|e| e.to_string())?;
         diesel::update(
@@ -299,9 +401,10 @@ async fn mark_altered(pool: &DbPool, audit: Option<&AuditClient>, session: Uuid,
         .map_err(|e| e.to_string())
     }
     .await;
-    if let Err(e) = noted {
+    if let Err(e) = &noted {
         tracing::error!(session_id = %session, error = %e, "altered MCP recording not marked; said again at the next reading");
     }
+    noted.is_ok()
 }
 
 /// One file of a recording, checked: ready to be sent through [`guarded`].
@@ -406,7 +509,26 @@ pub async fn check(state: &AppState, session: Uuid, dir: &str) -> Integrity {
             Ok(Opened::Missing) | Err(_) => verdict = Integrity::Unreadable,
         }
     }
-    verdict
+    let by_web_alone = match verdict {
+        Integrity::Verified => Integrity::Unchanged,
+        Integrity::JournalOnly => Integrity::JournalUnchanged,
+        said => return said,
+    };
+    if sealed_by_the_proxy(state, session).await {
+        verdict
+    } else {
+        by_web_alone
+    }
+}
+
+/// `false` also when it cannot be read: the page then promises less.
+async fn sealed_by_the_proxy(state: &AppState, session: Uuid) -> bool {
+    let seal = async {
+        let mut conn = state.db_pool.get().await.ok()?;
+        read(&mut conn, session).await.ok()?
+    };
+    seal.await
+        .is_some_and(|seal| seal.sealed_by == SealedBy::Proxy.as_str())
 }
 
 /// Whether `file` holds what was sealed. Reads it whole, then goes back to

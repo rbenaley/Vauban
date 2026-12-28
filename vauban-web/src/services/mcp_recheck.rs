@@ -197,11 +197,17 @@ async fn open_visits(state: &AppState, only: Option<Uuid>) -> Result<Vec<LiveMcp
         .map_err(|e| e.to_string())
 }
 
-/// Send a visit that just opened its rights as they are now: a change made
-/// while it was opening found no visit in the proxy to tell. `Err`: why it
+/// Send a visit that just opened its rights as they are now, and return its
+/// tools: a change made while it was opening found no visit in the proxy to
+/// tell. `Err`: why it
 /// must be closed, [`REASON_OPEN_NOT_CONFIRMED`] when its rights cannot be
 /// read or sent. A visit that already ended is left as it is.
-pub(crate) async fn refresh_opened(state: &AppState, visit: Uuid) -> Result<(), &'static str> {
+pub(crate) async fn refresh_opened(
+    state: &AppState,
+    visit: Uuid,
+    opened: &[String],
+) -> Result<Vec<String>, &'static str> {
+    let mut held = Vec::new();
     let rows = open_visits(state, Some(visit)).await.map_err(|e| {
         tracing::warn!(session_id = %visit, error = %e, "mcp: the visit that just opened is unreadable");
         REASON_OPEN_NOT_CONFIRMED
@@ -210,15 +216,22 @@ pub(crate) async fn refresh_opened(state: &AppState, visit: Uuid) -> Result<(), 
         match judge(state, &row).await {
             Verdict::Cut("access_check_failed") => return Err(REASON_OPEN_NOT_CONFIRMED),
             Verdict::Cut(reason) => return Err(reason),
-            Verdict::Update(tools, constraints) => {
+            Verdict::Update(mut tools, constraints) => {
+                // The proxy never gives a live visit a tool it did not open
+                // with: one granted meanwhile is for the next visit.
+                tools.retain(|tool| opened.contains(tool));
+                if tools.is_empty() {
+                    return Err("no_tools_granted");
+                }
                 let id = visit.to_string();
+                held.clone_from(&tools);
                 if !push_update(state.proxy_mcp.as_ref(), &id, tools, &constraints) {
                     return Err(REASON_OPEN_NOT_CONFIRMED);
                 }
             }
         }
     }
-    Ok(())
+    Ok(held)
 }
 
 async fn recheck_visits(state: &AppState) -> Pass {
@@ -857,6 +870,20 @@ pub async fn decide_undecided_cuts(state: &AppState) -> usize {
     decide_cuts(state, None).await
 }
 
+/// Decide until no cut is left undecided, however long the audit or the
+/// database is away: for a run without the background check.
+async fn decide_every_cut(state: &AppState) {
+    use crate::services::mcp_persist::{RETRY_WAITS, until_it_is};
+    until_it_is("decision of the MCP cuts", &RETRY_WAITS, || async {
+        while decide_undecided_cuts(state).await > 0 {}
+        match list_undecided_cuts(state, None).await?.len() {
+            0 => Ok(()),
+            left => Err(format!("{left} left undecided")),
+        }
+    })
+    .await;
+}
+
 type Undecided = (
     Uuid,
     Uuid,
@@ -866,19 +893,34 @@ type Undecided = (
     Option<chrono::DateTime<Utc>>,
 );
 
-/// The undecided cuts among `only` (`None`: any, oldest first). An
+/// The undecided cuts among `only` (`None`: any, oldest first), but those
+/// whose sanction still runs. An
 /// unreadable list is empty: read again on the next pass.
 async fn undecided_cuts(state: &AppState, only: Option<&[Uuid]>) -> Vec<Undecided> {
+    list_undecided_cuts(state, only).await.unwrap_or_default()
+}
+
+async fn list_undecided_cuts(
+    state: &AppState,
+    only: Option<&[Uuid]>,
+) -> Result<Vec<Undecided>, String> {
     use crate::schema::{proxy_sessions, users};
-    let Ok(mut conn) = state.db_pool.get().await else {
-        return Vec::new();
-    };
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
     let mut query = proxy_sessions::table
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
         .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
         .filter(proxy_sessions::status.eq("terminated"))
         .filter(proxy_sessions::decision_id.is_null())
         .filter(proxy_sessions::decision_actor.eq_any(UNDECIDED_CUT_ACTORS))
+        // A drift whose sanction still runs is decided at its end, whoever
+        // looks: only then are the groups it took known.
+        .filter(
+            diesel::dsl::sql::<diesel::sql_types::Bool>("jsonb_typeof(proxy_sessions.metadata->")
+                .bind::<diesel::sql_types::Text, _>(
+                    crate::services::mcp_drift::META_DRIFT_SANCTIONED,
+                )
+                .sql(") IS DISTINCT FROM 'object'"),
+        )
         .select((
             proxy_sessions::uuid,
             users::uuid,
@@ -896,7 +938,7 @@ async fn undecided_cuts(state: &AppState, only: Option<&[Uuid]>) -> Vec<Undecide
         Some(visits) => query.filter(proxy_sessions::uuid.eq_any(visits.to_vec())),
         None => query.limit(UNDECIDED_PASS_MAX_ROWS),
     };
-    query.load(&mut conn).await.unwrap_or_default()
+    query.load(&mut conn).await.map_err(|e| e.to_string())
 }
 
 async fn decide_cuts(state: &AppState, only: Option<Vec<Uuid>>) -> usize {
@@ -1026,6 +1068,23 @@ pub async fn reap_left_over_visits(state: &AppState, since: chrono::DateTime<Utc
         reap_once(state, since)
     })
     .await;
+}
+
+/// MCP was turned off after a run that did not end its visits (a crash, a
+/// power cut): no proxy starts, so web ends them alone, and first finishes
+/// the sanctions left halfway. No background check runs either: the cuts
+/// the audit log did not confirm are decided here. Not without the audit log: a sanction it
+/// cannot record would be given up. `None` when there is nothing to do.
+pub fn settle_when_off(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
+    if state.config.mcp.enabled || state.audit_client.is_none() {
+        return None;
+    }
+    let (state, since) = (state.clone(), Utc::now());
+    Some(tokio::spawn(async move {
+        super::mcp_drift::finish_left_over_sanctions(&state).await;
+        reap_left_over_visits(&state, since).await;
+        decide_every_cut(&state).await;
+    }))
 }
 
 /// `Err`: the list could not be read, or the database refused a cut.

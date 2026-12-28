@@ -473,6 +473,91 @@ async fn attack_an_mcp_cut_the_audit_refuses_is_cut_undecided_then_decided() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: a pass of the background meets a drift whose group is not removed
+/// yet. Decided there, the visit would keep that group although its removal is
+/// refused, and an overturn would give it back. It waits for the sanction,
+/// also when the drift comes after the pass has listed the cut.
+#[tokio::test]
+#[serial]
+async fn attack_a_drift_is_not_decided_before_its_sanction_is_over() {
+    use vauban_web::schema::proxy_sessions;
+    use vauban_web::services::mcp_drift::META_DRIFT_SANCTIONED;
+    use vauban_web::services::mcp_recheck::decide_undecided_cuts;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_admin_user(&mut conn, &app.auth_service, &unique_name("drift_run")).await;
+    let asset = mcp_asset(
+        app,
+        fixture(app, "drift_run_f").await.ag_id,
+        catalogue(&["echo"], true),
+    )
+    .await;
+    let (id, visit) =
+        create_test_session_with_uuid(&mut conn, user.user.id, asset.id, "mcp", "terminated").await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    let running = serde_json::json!({"run": uuid::Uuid::new_v4(), "tool": "purge",
+        "reason": "binding", "mandate_id": "m", "groups": [], "iam": "suspend_group"});
+    for (sanction, decided) in [(running, 0), (serde_json::json!(true), 1)] {
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+            .set((
+                proxy_sessions::termination_reason.eq("mandate_drift"),
+                proxy_sessions::decision_actor.eq("system:mandate_drift"),
+                proxy_sessions::metadata.eq(serde_json::json!({ META_DRIFT_SANCTIONED: sanction })),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(decide_undecided_cuts(&state).await, decided);
+        assert_eq!(decision_lines(&log).len(), decided);
+        assert_eq!(
+            cut_of(&mut conn, visit).await.1.is_some(),
+            decided == 1,
+            "decided once the sanction is over"
+        );
+    }
+
+    // Two cuts the proxy made: the audit is slow on the first, and the
+    // second is found to be a drift meanwhile.
+    let mut cuts = Vec::new();
+    for ago in [20, 10] {
+        let (id, visit) =
+            create_test_session_with_uuid(&mut conn, user.user.id, asset.id, "mcp", "terminated")
+                .await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+            .set((
+                proxy_sessions::termination_reason.eq("mcp_proxy_restart"),
+                proxy_sessions::decision_actor.eq("system:mcp_proxy_restart"),
+                proxy_sessions::disconnected_at
+                    .eq(chrono::Utc::now() - chrono::Duration::seconds(ago)),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        cuts.push((id, visit));
+    }
+    let mut hold = RowHold::take(app, "proxy_sessions", cuts[0].0).await;
+    let pass = {
+        let state = state.clone();
+        tokio::spawn(async move { decide_undecided_cuts(&state).await })
+    };
+    hold.wait_for_waiter("UPDATE \"proxy_sessions\"").await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(cuts[1].0)))
+        .set((
+            proxy_sessions::termination_reason.eq("mandate_drift"),
+            proxy_sessions::decision_actor.eq("system:mandate_drift"),
+            proxy_sessions::metadata.eq(serde_json::json!({ META_DRIFT_SANCTIONED: {} })),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    hold.commit().await;
+    assert_eq!(pass.await.unwrap(), 1);
+    assert!(cut_of(&mut conn, cuts[0].1).await.1.is_some());
+    assert!(cut_of(&mut conn, cuts[1].1).await.1.is_none(), "left to it");
+    test_db::cleanup(&mut conn).await;
+}
+
 /// Battle: a visit ended by another cut while this cut waits for its row.
 /// The first decision stays, and this cut, which did nothing, announces
 /// nothing.

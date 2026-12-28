@@ -635,8 +635,12 @@ fn gwt_mcp_mandate_drift_iam_suspension() {
             && !drift.contains("vbw_"),
         "drift must always cut + mail; IAM is chosen from the access-rule enum"
     );
+    let access = include_str!("../../src/ipc/access.rs");
     assert!(
-        drift.contains("remove_group_member") && drift.contains("stamp_live_mcp_source_group"),
+        drift.contains(".remove_drifted_member(")
+            && drift.contains("stamp_live_mcp_source_group")
+            && access.contains("let asked = self.try_remove_group_member(group_id, user_id);")
+            && access.contains("AccessReq::RemoveGroupMember { group_id, user_id }"),
         "suspend_group must keep today's RemoveGroupMember path"
     );
     let labels = include_str!("../../src/services/access_decision.rs");

@@ -67,7 +67,7 @@
                 {% endif %}
                 {% if c.restored_group.is_some() %}
                 <div>
-                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Restored group</dt>
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Restored groups</dt>
                     <dd class="mt-1 text-sm text-gray-900 dark:text-white" data-testid="contestation-restored-group">{{ c.restored_group.as_ref().unwrap() }}</dd>
                 </div>
                 {% endif %}
@@ -76,10 +76,10 @@
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Restore applied</dt>
                     <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ c.restore_applied_at.as_ref().unwrap() }}</dd>
                 </div>
-                {% else if c.restored_group.is_some() && c.status == "overturned" %}
+                {% else if c.not_restored.is_some() %}
                 <div>
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Restore applied</dt>
-                    <dd class="mt-1 text-sm text-red-700 dark:text-red-300" data-testid="contestation-restore-not-applied">Not applied — add the subject to the group manually</dd>
+                    <dd class="mt-1 text-sm text-red-700 dark:text-red-300" data-testid="contestation-restore-not-applied">Not applied — add the subject to the group manually: {{ c.not_restored.as_ref().unwrap() }}</dd>
                 </div>
                 {% endif %}
             </dl>
@@ -122,7 +122,7 @@
         <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden flex flex-col h-full">
             <div class="px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-gray-700 min-h-[5.5rem]">
                 <h3 class="text-sm font-semibold text-gray-900 dark:text-white">Uphold decision</h3>
-                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Confirm the original cut; subject stays ineligible.</p>
+                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Confirm the original cut. Nothing changes in the access of the subject.</p>
             </div>
             <form method="post" action="/sessions/mcp/contestations/{{ c.uuid }}/uphold" x-data="csrf"
                   class="px-4 py-4 sm:p-6 flex flex-col flex-1 gap-3">

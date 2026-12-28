@@ -95,7 +95,7 @@ pub(crate) fn access_failing(
     app: &TestApp,
     fails: impl Fn(&AccessRequest) -> bool + Send + 'static,
 ) -> Arc<AccessIpcClient> {
-    access_with(app, fails, |_| false)
+    access_with(app, fails, |_| false, |_| false)
 }
 
 /// A vauban-access that does what the `loses` requests ask, and whose
@@ -105,13 +105,23 @@ pub(crate) fn access_losing(
     loses: impl Fn(&AccessRequest) -> bool + Send + 'static,
     fails: impl Fn(&AccessRequest) -> bool + Send + 'static,
 ) -> Arc<AccessIpcClient> {
-    access_with(app, fails, loses)
+    access_with(app, fails, loses, |_| false)
+}
+
+/// vauban-access that never answers the requests `mute` says, as when it is
+/// killed in the middle of one and started again on the same pipes.
+pub(crate) fn access_dying(
+    app: &TestApp,
+    mute: impl Fn(&AccessRequest) -> bool + Send + 'static,
+) -> Arc<AccessIpcClient> {
+    access_with(app, |_| false, |_| false, mute)
 }
 
 fn access_with(
     app: &TestApp,
     fails: impl Fn(&AccessRequest) -> bool + Send + 'static,
     loses: impl Fn(&AccessRequest) -> bool + Send + 'static,
+    mute: impl Fn(&AccessRequest) -> bool + Send + 'static,
 ) -> Arc<AccessIpcClient> {
     use diesel_async::AsyncPgConnection;
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
@@ -150,6 +160,9 @@ fn access_with(
             else {
                 continue;
             };
+            if mute(&request) {
+                continue;
+            }
             let lost = loses(&request);
             let response = if fails(&request) {
                 AccessResponse::Error("refused by the test".into())
@@ -455,6 +468,13 @@ async fn a_hitl_decision_without_a_proxy_link_is_refused() {
     )
     .await;
     assert_redirect(&r, "/sessions/mcp", "vauban-proxy-mcp unavailable");
+    // The contestations do not need the proxy: the page leads to them.
+    let r = server.get("/sessions/mcp").await;
+    assert_redirect(
+        &r,
+        "/sessions/mcp/contestations",
+        "vauban-proxy-mcp unavailable",
+    );
     test_db::cleanup(&mut conn).await;
 }
 
@@ -768,9 +788,19 @@ async fn the_mcp_access_forms_say_when_vauban_access_fails() {
 
     let mut gone = app.app_state.clone();
     gone.access_client = dead_access();
+    // The review page sends who cannot supervise back here: not to it.
+    for (sessions_supervise, back) in [(true, "/sessions/mcp"), (false, "/sessions")] {
+        let who = PermissionContext {
+            sessions_supervise,
+            ..rules_rw()
+        };
+        let server = bare(gone.clone(), &admin, who);
+        let r = server.get("/sessions/mcp/access").await;
+        assert_redirect(&r, back, "Failed to load MCP access rules");
+    }
     let server = bare(gone, &admin, rules_rw());
     let r = server.get("/sessions/mcp/access").await;
-    assert_redirect(&r, "/sessions/mcp", "Failed to load MCP access rules");
+    assert_redirect(&r, "/sessions", "Failed to load MCP access rules");
     let r = server.get("/sessions/mcp/access/new").await;
     assert_redirect(&r, "/sessions/mcp/access", "Failed to load groups");
     let r = post_form(

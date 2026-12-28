@@ -380,7 +380,7 @@ impl KeptTexts {
 
 /// Compare the server's cards with the approved copies of every live visit
 /// of `asset`. A changed or missing tool is quarantined in all of them and
-/// reported once.
+/// reported once per approval they hold.
 pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
     // A few comparisons at a time in the whole proxy: hostile servers'
     // lists cost a bounded memory, never one budget per server at once.
@@ -551,7 +551,7 @@ pub(crate) async fn compare_server_cards(state: &GatewayState, asset: &str) {
             }
             continue;
         }
-        if (fresh || newly_held) && reported.insert(d.tool.clone()) {
+        if (fresh || newly_held) && reported.insert((d.tool.clone(), d.approved_fp.clone())) {
             warn!(
                 asset_id = %asset,
                 tool = %d.tool,
@@ -611,6 +611,7 @@ pub(crate) async fn server_unverifiable(state: &GatewayState, sess: &Session, as
     let key = (
         asset.to_string(),
         shared::mcp_tool_fingerprint::SERVER_UNVERIFIABLE_KEY.to_string(),
+        String::new(),
         String::new(),
     );
     let msg = Message::McpServerUnverifiable {
@@ -678,7 +679,12 @@ pub(crate) fn report_definition_drift(
         warn!(session_id = %sess.session_id, tool = %d.tool, "MCP drift on a visit without an asset: not reported");
         return;
     };
-    let key = (asset.clone(), d.tool.clone(), d.live_fp.clone());
+    let key = (
+        asset.clone(),
+        d.tool.clone(),
+        d.live_fp.clone(),
+        d.approved_fp.clone(),
+    );
     let msg = Message::McpToolDefinitionDrift {
         session_id: sess.session_id.clone(),
         asset_id: asset,

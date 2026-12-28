@@ -361,6 +361,53 @@ async fn a_visit_holding_the_new_approval_keeps_the_tool() {
     );
 }
 
+/// Audit: an older visit still held a former card. Its report, the only one
+/// sent, named an approval web no longer had: the catalogue stayed approved
+/// and nobody was mailed. Each approval is reported, and an acknowledgement
+/// ends its own report alone.
+#[tokio::test]
+async fn attack_a_former_approval_never_hides_the_change_of_the_current_one() {
+    let mut e = approved_session(Mode::default(), None).await;
+    second_visit(&e, "s-new", "vbw_new").await;
+    let card = |hint: bool| json!({"annotations": {"readOnlyHint": hint}});
+    e.state
+        .lock_inner()
+        .sessions
+        .get_mut("s-new")
+        .unwrap()
+        .tool_constraints
+        .get_mut("delete_task")
+        .unwrap()
+        .extras = Some(card(true));
+    e.up.set_mode(|m| {
+        m.extras.insert("delete_task".into(), card(false));
+    });
+    compare_now(&e).await;
+    let keys: Vec<_> = drain_drifts(&mut e)
+        .into_iter()
+        .map(|m| match m {
+            Message::McpToolDefinitionDrift {
+                asset_id,
+                tool,
+                approved_fp,
+                live_fp,
+                ..
+            } => (asset_id, tool, live_fp, approved_fp),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert_eq!(keys[0].2, keys[1].2, "one change");
+    assert_ne!(keys[0].3, keys[1].3, "two approvals");
+    assert_eq!(e.state.drift_reports.waiting(), 2);
+    assert!(e.state.drift_reports.ack(&keys[0]));
+    crate::test_support::wait_until("the acknowledged report ended", || {
+        e.state.drift_reports.waiting() == 1
+    })
+    .await;
+    assert!(e.state.drift_reports.ack(&keys[1]), "the other still waits");
+}
+
 /// A tool the server no longer lists counts as changed.
 #[tokio::test]
 async fn attack_a_tool_taken_away_is_quarantined() {
@@ -962,16 +1009,18 @@ async fn attack_a_drift_the_audit_refuses_is_quarantined_and_resent_until_acknow
         asset_id,
         tool,
         live_fp,
+        approved_fp,
         ..
     } = &reports[0]
     else {
         panic!("a drift report");
     };
-    assert!(
-        e.state
-            .drift_reports
-            .ack(&(asset_id.clone(), tool.clone(), live_fp.clone()))
-    );
+    assert!(e.state.drift_reports.ack(&(
+        asset_id.clone(),
+        tool.clone(),
+        live_fp.clone(),
+        approved_fp.clone(),
+    )));
     // The loop keeps asking the audit, but sends web nothing more: once it
     // has ended, every message it sent after the ack is in the channel.
     // (One resend already past its wait when the ack lands may follow.)
@@ -1065,6 +1114,7 @@ async fn attack_a_lost_unverifiable_alert_is_resent_until_acknowledged() {
         "asset-e2e".to_string(),
         "__vauban_server_unverifiable".to_string(),
         String::new(),
+        String::new(),
     )));
     // Acknowledged: the resend loop ends; ignoring the ack would keep it
     // running and this wait would time out.
@@ -1151,6 +1201,7 @@ async fn a_drift_report_ends_when_acknowledged_or_given_up() {
         asset_id,
         tool,
         live_fp,
+        approved_fp,
         ..
     }) = reports.iter().find(
         |m| matches!(m, Message::McpToolDefinitionDrift { tool, .. } if tool == "delete_task"),
@@ -1158,11 +1209,12 @@ async fn a_drift_report_ends_when_acknowledged_or_given_up() {
     else {
         panic!("a report for delete_task: {reports:?}");
     };
-    assert!(
-        e.state
-            .drift_reports
-            .ack(&(asset_id.clone(), tool.clone(), live_fp.clone()))
-    );
+    assert!(e.state.drift_reports.ack(&(
+        asset_id.clone(),
+        tool.clone(),
+        live_fp.clone(),
+        approved_fp.clone(),
+    )));
     assert!(wait_idle(&e).await, "acknowledged and audited: done");
 }
 
@@ -1175,6 +1227,7 @@ async fn the_web_channel_delivers_drift_acknowledgements() {
         "asset-e2e".to_string(),
         "echo".to_string(),
         "fp".to_string(),
+        "approved".to_string(),
     );
     let acked = e.state.drift_reports.start(&key).unwrap();
     let (leaf, web) = shared::ipc::IpcChannel::pair().unwrap();
@@ -1194,6 +1247,7 @@ async fn the_web_channel_delivers_drift_acknowledgements() {
             asset_id: key.0.clone(),
             tool: tool.into(),
             live_fp: key.2.clone(),
+            approved_fp: key.3.clone(),
         })
         .unwrap();
     }
@@ -2092,6 +2146,11 @@ fn prop_a_drift_stays_refused_until_reapproved_whatever_fails() {
                         prop_assert!(refused(&e, &out), "open visit: {out}");
                     }
                     if acked {
+                        let approved = e.state.lock_inner().sessions[&e.sid]
+                            .tool_constraints
+                            .get("echo")
+                            .and_then(tool_drift::approved_fp)
+                            .unwrap();
                         // Web's ack names the live fingerprint it wrote.
                         let live = shared::mcp_tool_fingerprint::ToolDefinition {
                             name: "echo".into(),
@@ -2099,9 +2158,12 @@ fn prop_a_drift_stays_refused_until_reapproved_whatever_fails() {
                             input_schema: Some(crate::test_upstream::tool_input_schema()),
                         }
                         .fingerprint();
-                        e.state
-                            .drift_reports
-                            .ack(&("asset-e2e".into(), "echo".into(), live));
+                        e.state.drift_reports.ack(&(
+                            "asset-e2e".into(),
+                            "echo".into(),
+                            live,
+                            approved,
+                        ));
                     }
                     crate::test_support::wait_until("the report loop ended", || {
                         e.state.drift_reports.waiting() == 0

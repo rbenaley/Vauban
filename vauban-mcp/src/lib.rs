@@ -70,10 +70,20 @@ pub fn parse_line(line: &[u8]) -> Result<serde_json::Value, String> {
     Ok(request)
 }
 
+/// A JSON-RPC answer: a `result`, or an `error` that is an object.
+fn answers(v: &serde_json::Value) -> bool {
+    v.get("result").is_some() || v.get("error").is_some_and(serde_json::Value::is_object)
+}
+
+/// [`answers`], read from the text.
+pub(crate) fn is_answer(text: &str) -> bool {
+    serde_json::from_str(text).is_ok_and(|v| answers(&v))
+}
+
 /// What the shim writes on stdout for Vauban's answer to `request`: one
 /// compact JSON-RPC message, or nothing. The stdio transport carries
 /// messages only: an empty answer (a notification's) writes nothing,
-/// and an answer that is not JSON never reaches the client; a request
+/// and an answer that is not JSON-RPC never reaches the client; a request
 /// with an `id` then gets an error instead of waiting forever. Vauban
 /// refuses some requests before it reads their `id` (a visit that ended, too
 /// many at once) and answers `"id": null`: the client ties no request to
@@ -96,6 +106,9 @@ pub fn stdout_frame(request: &serde_json::Value, response: &str) -> Option<Strin
     match serde_json::from_str::<serde_json::Value>(response) {
         Ok(mut v) => {
             let id = request.get("id").filter(|id| !id.is_null())?;
+            if !answers(&v) {
+                return refused("vauban_answer_not_json");
+            }
             if v.is_object() && v["id"].is_null() {
                 v["id"] = id.clone();
             }
@@ -222,6 +235,10 @@ mod tests {
         for (answer, message) in [
             ("", "vauban_empty_answer"),
             ("Bad Gateway", "vauban_answer_not_json"),
+            (r#"{"message":"Bad gateway"}"#, "vauban_answer_not_json"),
+            (r#"{"error":"Bad gateway"}"#, "vauban_answer_not_json"),
+            ("[]", "vauban_answer_not_json"),
+            ("7", "vauban_answer_not_json"),
         ] {
             let out: serde_json::Value =
                 serde_json::from_str(&stdout_frame(&req, answer).unwrap()).unwrap();

@@ -6,7 +6,7 @@
 //! approved, so it is resent, with a growing wait, until web acknowledges
 //! it (`McpToolDefinitionDriftAck`, sent once the catalogue is written)
 //! and the audit accepted it. One report per (server, tool, live
-//! fingerprint) runs at a time.
+//! fingerprint, approved fingerprint) runs at a time.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,8 +21,10 @@ pub const MAX_RETRY: Duration = Duration::from_secs(60);
 /// refused in the proxy either way.
 pub const MAX_ATTEMPTS: u32 = 1500;
 
-/// (asset, tool, live fingerprint).
-pub type Key = (String, String, String);
+/// (asset, tool, live fingerprint, approved fingerprint): visits opened
+/// before and after a new approval drift from different cards, and web
+/// takes only the report about the approval it holds.
+pub type Key = (String, String, String, String);
 
 #[derive(Debug)]
 pub struct DriftReports {
@@ -102,7 +104,7 @@ mod tests {
     use super::*;
 
     fn key(tool: &str) -> Key {
-        ("a".into(), tool.into(), "fp".into())
+        ("a".into(), tool.into(), "fp".into(), "old".into())
     }
 
     #[test]

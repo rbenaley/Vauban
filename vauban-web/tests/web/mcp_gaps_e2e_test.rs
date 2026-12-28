@@ -352,7 +352,7 @@ impl MockProxy {
     pub(crate) async fn received(&self) -> Vec<Message> {
         let marker = format!("barrier-{}", Uuid::new_v4());
         self.client
-            .ack_tool_drift(marker.clone(), String::new(), String::new())
+            .ack_tool_drift(marker.clone(), String::new(), String::new(), String::new())
             .expect("the marker reaches the proxy");
         let is_marker = |m: &Message| matches!(m, Message::McpToolDefinitionDriftAck { asset_id, .. } if asset_id.starts_with("barrier-"));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -490,6 +490,87 @@ async fn hop1_is_refused_when_mcp_is_disabled() {
     );
     assert_eq!(rows_of(&mut conn, user.user.id).await, 0);
 
+    test_db::cleanup(&mut conn).await;
+}
+
+/// MCP is off: the asset list hides its servers, and an access to one cannot
+/// be requested, which an administrator would approve for nothing. Both work
+/// once MCP is on.
+#[tokio::test]
+#[serial]
+async fn attack_no_access_is_requested_while_mcp_is_off() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gap_ask")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    let rule = grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    diesel::update(access_rules::table.filter(access_rules::uuid.eq(rule)))
+        .set(access_rules::require_approval.eq(true))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let csrf = app.generate_csrf_token();
+    let cookie = format!("access_token={}; __vauban_csrf={csrf}", user.token);
+    for on in [false, true] {
+        let mut state = app.app_state.clone();
+        state.config.mcp.enabled = on;
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let list = server.get("/assets").add_header(COOKIE, &cookie).await;
+        assert_eq!(list.status_code().as_u16(), 200);
+        assert_eq!(list.text().contains(&asset.name), on);
+        let api = server
+            .get("/api/v1/assets?limit=1000")
+            .add_header(AUTHORIZATION, app.api_key_header(&user.api_key))
+            .await;
+        assert_eq!(api.status_code().as_u16(), 200);
+        assert_eq!(api.text().contains(&asset.name), on);
+        let said = server
+            .post("/sessions/request")
+            .add_header(COOKIE, &cookie)
+            .add_header("HX-Request", "true")
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("asset_uuid", asset.uuid.to_string().as_str()),
+                ("session_type", "mcp"),
+                ("justification", GOOD_JUSTIFICATION),
+            ])
+            .await
+            .headers()
+            .get("hx-trigger")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let expected = if on {
+            "Access request submitted"
+        } else {
+            "No access rule grants you access"
+        };
+        assert!(said.contains(expected), "{on}: {said}");
+        assert_eq!(rows_of(&mut conn, user.user.id).await, i64::from(on));
+    }
+    // Approved, then MCP is turned off: nothing offers to open it.
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::user_id.eq(user.user.id)))
+        .set((
+            proxy_sessions::status.eq("approved"),
+            proxy_sessions::approved_at.eq(Some(chrono::Utc::now())),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for on in [false, true] {
+        let mut state = app.app_state.clone();
+        state.config.mcp.enabled = on;
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let page = server
+            .get("/sessions/my-requests")
+            .add_header(COOKIE, &cookie)
+            .await
+            .text();
+        assert!(page.contains(&asset.name));
+        let connect = format!("justificationModal.open('{}'", asset.uuid);
+        assert_eq!(page.contains(&connect), on);
+        assert_eq!(page.contains("mcp-unavailable"), !on);
+    }
     test_db::cleanup(&mut conn).await;
 }
 

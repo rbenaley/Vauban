@@ -510,14 +510,17 @@ pub async fn mcp_access_list(
             "/sessions/mcp",
         );
     }
+    // The review page sends who cannot supervise back here.
+    let back = if perms.sessions_supervise {
+        "/sessions/mcp"
+    } else {
+        "/sessions"
+    };
     let infos = match state.access_client.list_access_rules().await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(error = %e, "MCP access list failed");
-            return flash_redirect(
-                flash.error("Failed to load MCP access rules"),
-                "/sessions/mcp",
-            );
+            return flash_redirect(flash.error("Failed to load MCP access rules"), back);
         }
     };
     let mut rules: Vec<McpAccessRuleItem> = infos
@@ -551,10 +554,7 @@ pub async fn mcp_access_list(
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "MCP access list render failed");
-            flash_redirect(
-                flash.error("Failed to render MCP access rules"),
-                "/sessions/mcp",
-            )
+            flash_redirect(flash.error("Failed to render MCP access rules"), back)
         }
     }
 }

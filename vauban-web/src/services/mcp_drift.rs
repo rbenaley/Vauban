@@ -123,6 +123,9 @@ pub async fn apply_mandate_drift(
         reason: reason.to_string(),
         mandate_id: mandate_id.to_string(),
         groups: group_ids,
+        removing: Some(Vec::new()),
+        announced: Vec::new(),
+        removed: Vec::new(),
         iam: iam.as_str().to_string(),
     };
     // One notify sanctions a visit, once, even one that ended meanwhile.
@@ -153,7 +156,27 @@ struct SanctionClaim {
     reason: String,
     mandate_id: String,
     groups: Vec<i32>,
+    /// Those whose removal was asked: one the user is no longer in is the
+    /// drift's only when it is named here. `None`: a claim of a version that
+    /// did not keep them, which may have asked for any.
+    #[serde(default)]
+    removing: Option<Vec<i32>>,
+    /// Those whose removal the audit log may have been told: when somebody
+    /// else made it, the log has to be told that too.
+    #[serde(default)]
+    announced: Vec<i32>,
+    /// Those the drift removed: one the user is in again was given back by an
+    /// administrator since, and is not removed twice.
+    #[serde(default)]
+    removed: Vec<i32>,
     iam: String,
+}
+
+impl SanctionClaim {
+    /// The groups an earlier run may have removed.
+    fn asked(&self) -> &[i32] {
+        self.removing.as_deref().unwrap_or(&self.groups)
+    }
 }
 
 /// Names this run of vauban-web in its claims.
@@ -249,6 +272,7 @@ async fn sanction_claimed(
             user_uuid,
             &claim.groups,
             iam,
+            claim,
         )),
     )
     .await;
@@ -277,17 +301,25 @@ async fn sanction_claimed(
         close_claim(state, session.id)
     })
     .await;
+    // Nobody decides the cut while its sanction runs: it is done here, or by
+    // the next pass (`settle_when_off` while MCP is off) when this one stops
+    // before.
+    crate::services::mcp_recheck::decide_or_defer(state, session.uuid).await;
 }
 
 /// End the visit, then apply the sanction. The visit does not wait for the
 /// audit lines of the sanction, and its own decision, which names the
-/// groups the drift took, is announced once they are known.
+/// groups the drift took, is announced once they are known. `claim` names
+/// the groups an earlier run asked to remove, its audit line written. Another
+/// one the user already left was taken by someone else: an overturn of the
+/// drift does not give it back, and a line that run wrote is corrected.
 async fn cut_and_sanction(
     state: &AppState,
     session: &ProxySession,
     user_uuid: &Uuid,
     group_ids: &[i32],
     iam: McpDriftIam,
+    claim: &SanctionClaim,
 ) {
     let suspends = iam == McpDriftIam::SuspendGroup;
     let taken: &[i32] = if suspends { group_ids } else { &[] };
@@ -304,16 +336,13 @@ async fn cut_and_sanction(
     let session_id = session.uuid.to_string();
     // Nothing below is given up: the removal of a group is not, and one taken
     // that the visit does not keep would come back at a directory login.
-    let ended = until_it_is("cut of a drift", &RETRY_WAITS, || {
+    until_it_is("cut of a drift", &RETRY_WAITS, || {
         during_group_removal(removal(taken), async {
             stamp_drift_visit(state, session.id, taken).await?;
             end_for_drift(state, session, &session_id, taken).await
         })
     })
     .await;
-    if ended {
-        crate::services::mcp_recheck::decide_or_defer(state, session.uuid).await;
-    }
 
     if suspends {
         // Before the removal: a directory login does not give them back.
@@ -324,8 +353,38 @@ async fn cut_and_sanction(
     }
     let mut removed: Vec<i32> = Vec::new();
     for gid in taken {
+        if claim.removed.contains(gid) {
+            removed.push(*gid);
+            continue;
+        }
+        let asked = claim.asked().contains(gid);
+        if !is_member_told(state, *gid, session.user_id).await {
+            if asked {
+                // Removed by the run that asked for it, and already said: the
+                // audit log has no second word on it.
+                removed.push(*gid);
+                keep_removed(state, session.id, *gid).await;
+            } else if claim.announced.contains(gid) {
+                let details = removal_details(session, user_uuid, *gid);
+                let event = AuditEventType::GroupMemberRemoved;
+                correct(state, event, &details, ALREADY_REMOVED).await;
+            }
+            continue;
+        }
+        if asked {
+            // That run did not remove it, and is gone.
+            until_it_is("group a drift removes", &RETRY_WAITS, || {
+                note_on_claim(state, session.id, REMOVING, *gid, false)
+            })
+            .await;
+        }
+        until_it_is("group a drift announces", &RETRY_WAITS, || {
+            note_on_claim(state, session.id, ANNOUNCED, *gid, true)
+        })
+        .await;
         if remove_group_audited(state, session, user_uuid, *gid).await {
             removed.push(*gid);
+            keep_removed(state, session.id, *gid).await;
         }
     }
     if removed.len() != taken.len() {
@@ -353,6 +412,67 @@ async fn cut_and_sanction(
         crate::services::mcp_recheck::notify_policy_changed(state, None),
     )
     .await;
+}
+
+/// The lists of groups a claim keeps ([`SanctionClaim`]).
+const REMOVING: &str = "removing";
+const ANNOUNCED: &str = "announced";
+const REMOVED: &str = "removed";
+
+/// Keep on the claim that the drift removed `gid`: a later start does not take
+/// it again from a user it was given back to.
+async fn keep_removed(state: &AppState, session_pk: i32, gid: i32) {
+    until_it_is("group a drift removed", &RETRY_WAITS, || {
+        note_on_claim(state, session_pk, REMOVED, gid, true)
+    })
+    .await;
+}
+
+/// Whether the user is in the group, read for as long as it takes: a failed
+/// reading is no answer.
+async fn is_member_told(state: &AppState, gid: i32, user: i32) -> bool {
+    until_it_is(
+        "member of a group a drift removes",
+        &SANCTION_WAITS,
+        || async {
+            let told = is_member(state, gid, user).await;
+            told.ok_or("the members cannot be read")
+        },
+    )
+    .await
+}
+
+/// The reason of a removal somebody else made.
+const ALREADY_REMOVED: &str = "already_removed";
+
+/// Put `gid` in the `list` of a claim, or take it out. A claim with no
+/// `removing` may have asked for all its groups.
+async fn note_on_claim(
+    state: &AppState,
+    session_pk: i32,
+    list: &str,
+    gid: i32,
+    on: bool,
+) -> Result<(), String> {
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    diesel::sql_query(
+        "UPDATE proxy_sessions SET metadata = jsonb_set(metadata, ARRAY[$1::text, $5::text], \
+             (SELECT COALESCE(jsonb_agg(g), '[]'::jsonb) FROM jsonb_array_elements( \
+                 COALESCE(metadata->$1::text->$5::text, CASE WHEN $5::text = 'removing' \
+                     THEN metadata->$1::text->'groups' END, '[]'::jsonb)) g \
+              WHERE g <> to_jsonb($2::int)) \
+             || CASE WHEN $4 THEN jsonb_build_array($2::int) ELSE '[]'::jsonb END) \
+         WHERE id = $3 AND jsonb_typeof(metadata->$1::text) = 'object'",
+    )
+    .bind::<diesel::sql_types::Text, _>(META_DRIFT_SANCTIONED)
+    .bind::<diesel::sql_types::Integer, _>(gid)
+    .bind::<diesel::sql_types::Integer, _>(session_pk)
+    .bind::<diesel::sql_types::Bool, _>(on)
+    .bind::<diesel::sql_types::Text, _>(list)
+    .execute(&mut conn)
+    .await
+    .map(|_| ())
+    .map_err(|e| format!("group of a drift: {e}"))
 }
 
 /// The MCP visit `session_uuid` and its owner; `None` when there is none.
@@ -693,55 +813,97 @@ where
     .await
 }
 
-/// Remove the user from one group, audited first; `true` when removed.
+/// The audit line of a group removal.
+fn removal_details(session: &ProxySession, user_uuid: &Uuid, gid: i32) -> serde_json::Value {
+    sanction_details(
+        SANCTION_GROUP_REMOVAL,
+        &session.uuid.to_string(),
+        &user_uuid.to_string(),
+        serde_json::json!({ "group_id": gid }),
+    )
+}
+
+/// What vauban-access said of a removal. An error comes with whether it is
+/// done with the request, and whether somebody can tell what became of it: a
+/// request never answered is asked again until then, not a few times.
+fn removal_answer(
+    asked: Result<Option<Result<(), String>>, crate::error::AppError>,
+) -> Result<(), (String, bool, bool)> {
+    match asked {
+        Ok(Some(Ok(()))) => Ok(()),
+        Ok(Some(Err(refused))) => Err((refused, true, true)),
+        Ok(None) => Err(("no answer in time".to_string(), false, false)),
+        Err(e) => Err((e.to_string(), false, true)),
+    }
+}
+
+/// Remove the user from one group, audited first; `true` when the drift
+/// removed it. Until a removal may have been made, a group the user is no
+/// longer in was taken by somebody else, while the audit log or vauban-access
+/// was awaited.
 async fn remove_group_audited(
     state: &AppState,
     session: &ProxySession,
     user_uuid: &Uuid,
     gid: i32,
 ) -> bool {
-    let details = sanction_details(
-        SANCTION_GROUP_REMOVAL,
-        &session.uuid.to_string(),
-        &user_uuid.to_string(),
-        serde_json::json!({ "group_id": gid }),
-    );
+    let details = removal_details(session, user_uuid, gid);
     if !announce(state, AuditEventType::GroupMemberRemoved, &details).await {
         return false;
     }
     // The answer may be lost and the removal made: the row says it.
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let maybe_made = AtomicBool::new(false);
     let removal = sanction_until_told(
         "group removal of a drift",
-        |(_, still_in): &(String, Option<bool>)| still_in.is_none(),
+        |(_, asked): &(String, bool)| !asked,
         || async {
+            if !AtomicBool::load(&maybe_made, Relaxed)
+                && !is_member_told(state, gid, session.user_id).await
+            {
+                return Ok(false);
+            }
+            // Kept just before it is asked, never while the audit log or
+            // another try is awaited: a start that finds the user out of the
+            // group takes a named one for the drift's.
+            note_on_claim(state, session.id, REMOVING, gid, true)
+                .await
+                .map_err(|e| (e, false))?;
+            AtomicBool::store(&maybe_made, true, Relaxed);
             let asked = state
                 .access_client
-                .remove_group_member(gid, session.user_id)
+                .remove_drifted_member(gid, session.user_id)
                 .await;
-            let Err(e) = asked else {
-                return Ok(());
+            let Err((e, answered, told)) = removal_answer(asked) else {
+                return Ok(true);
             };
-            match is_member(state, gid, session.user_id).await {
-                Some(false) => {
-                    tracing::warn!(session_id = %session.uuid, group_id = gid, error = %e, "mandate drift: group removed although its answer was lost");
-                    Ok(())
-                }
-                still_in => Err((e.to_string(), still_in)),
+            if !is_member_told(state, gid, session.user_id).await {
+                tracing::warn!(session_id = %session.uuid, group_id = gid, error = %e, "mandate drift: group removed although its answer was lost");
+                return Ok(true);
             }
+            // vauban-access is done with it and the user is still in: that
+            // removal was not made, and never will be.
+            if answered {
+                until_it_is("group a drift did not remove", &RETRY_WAITS, || {
+                    note_on_claim(state, session.id, REMOVING, gid, false)
+                })
+                .await;
+                AtomicBool::store(&maybe_made, false, Relaxed);
+            }
+            // Without an answer the removal may still come: never denied.
+            Err((e, told))
         },
     )
     .await;
-    let Err(e) = removal else {
-        return true;
+    let reason = match removal {
+        Ok(true) => return true,
+        Ok(false) => ALREADY_REMOVED,
+        Err(e) => {
+            tracing::warn!(session_id = %session.uuid, group_id = gid, error = %e, "mandate drift: RemoveGroupMember failed (session still cut)");
+            "access_error"
+        }
     };
-    tracing::warn!(session_id = %session.uuid, group_id = gid, error = %e, "mandate drift: RemoveGroupMember failed (session still cut)");
-    correct(
-        state,
-        AuditEventType::GroupMemberRemoved,
-        &details,
-        "access_error",
-    )
-    .await;
+    correct(state, AuditEventType::GroupMemberRemoved, &details, reason).await;
     false
 }
 
@@ -968,7 +1130,9 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
 }
 
 /// Groups for `suspend_group` plus the max-severity IAM among matching MCP
-/// rules. `Err`: the rules could not be read.
+/// rules. `Err`: the rules could not be read. The groups are those the user
+/// is in now, whatever the visit is stamped with: a stamp announces a
+/// removal, which may not have been made, or not of every group.
 async fn resolve_drift_iam(
     state: &AppState,
     session: &ProxySession,
@@ -977,16 +1141,6 @@ async fn resolve_drift_iam(
     let rules = load_matching_rules(state, session, tool)
         .await
         .map_err(|e| format!("rules of a drift: {e}"))?;
-    if let Some(gid) = session.decision_source_group_id {
-        // Only the rules of the group the visit came from.
-        let iams: Vec<McpDriftIam> = rules
-            .iter()
-            .flat_map(|(groups, iams)| groups.iter().zip(iams))
-            .filter(|(g, _)| **g == gid)
-            .map(|(_, iam)| *iam)
-            .collect();
-        return Ok((vec![gid], max_severity(iams)));
-    }
     Ok(match rules {
         Some((groups, iams)) => (groups, max_severity(iams)),
         None => (Vec::new(), McpDriftIam::SuspendGroup),
@@ -1107,6 +1261,19 @@ async fn load_matching_rules(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_removal_never_answered_is_asked_until_somebody_can_tell() {
+        use super::removal_answer;
+        assert_eq!(removal_answer(Ok(Some(Ok(())))), Ok(()));
+        let refused = removal_answer(Ok(Some(Err("no".into()))));
+        assert_eq!(refused, Err(("no".into(), true, true)));
+        let silent = removal_answer(Ok(None)).unwrap_err();
+        assert_eq!((silent.1, silent.2), (false, false));
+        let broken = removal_answer(Err(crate::error::AppError::Ipc("cut".into())));
+        let broken = broken.unwrap_err();
+        assert_eq!((broken.1, broken.2), (false, true));
+    }
+
     /// The audited sanction line and its correction, as a reader of the
     /// trail sees them (literal strings: the wire is frozen).
     #[test]
@@ -1154,7 +1321,7 @@ mod tests {
         assert!(prod.contains("decision_source_group_id"));
         assert!(prod.contains("McpDriftIam::Terminate"));
         assert!(prod.contains("McpDriftIam::SuspendGroup"));
-        assert!(prod.contains("remove_group_member"));
+        assert!(prod.contains("remove_drifted_member("));
         assert!(prod.contains("stamp_live_mcp_source_groups"));
         assert!(prod.contains("McpDriftIam::RevokeOpenerKey"));
         assert!(prod.contains("after_api_key_invalidated"));
@@ -1178,7 +1345,7 @@ mod tests {
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert!(prod.contains("revoke_opener_key without metadata.api_key_id — terminate only"));
         assert!(
-            !prod.contains("remove_group_member(*gid")
+            !prod.contains("remove_drifted_member(*gid")
                 || prod.contains("McpDriftIam::SuspendGroup"),
             "revoke fallback must not invent RemoveGroupMember"
         );

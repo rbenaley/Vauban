@@ -133,6 +133,8 @@ async fn answer(
                 401,
                 json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32004, "message": "session_terminated"}}),
             ),
+            // As a gateway answers for a relay that lost the answer.
+            Some("test/gateway") => (502, json!({"message": "Bad gateway"})),
             // As the leaf refuses a direct client on a tunnel asset.
             Some("test/tunnel") => (
                 403,
@@ -160,6 +162,11 @@ fn tempdir(name: &str) -> std::path::PathBuf {
     dir
 }
 
+/// One program is started at a time. macOS makes a pipe, then marks it as
+/// private, in two steps: a program started between the two keeps a copy of
+/// the stdin of another shim, whose closing is then never seen.
+static STARTING: Mutex<()> = Mutex::new(());
+
 struct Client {
     shim: Child,
     stdin: ChildStdin,
@@ -168,6 +175,7 @@ struct Client {
 
 impl Client {
     fn start(port: u16, ca: &std::path::Path) -> Self {
+        let starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
         let mut shim = Command::new(env!("CARGO_BIN_EXE_vauban-mcp"))
             .args(["--url", &format!("https://localhost:{port}")])
             .args(["--asset", ASSET, "--justification", "visit e2e test"])
@@ -180,6 +188,7 @@ impl Client {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        drop(starting);
         Self {
             stdin: shim.stdin.take().unwrap(),
             stdout: BufReader::new(shim.stdout.take().unwrap()).lines(),
@@ -255,14 +264,12 @@ async fn e2e_the_visit_ends_when_the_client_stops() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             let pid = shim.id().unwrap().to_string();
-            assert!(
-                Command::new("kill")
-                    .args([signal, &pid])
-                    .status()
-                    .await
-                    .unwrap()
-                    .success()
-            );
+            // `status` and `output` start the program when they are called.
+            let sent = {
+                let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+                Command::new("kill").args([signal, &pid]).status()
+            };
+            assert!(sent.await.unwrap().success());
             Some(stdin)
         } else {
             drop(stdin);
@@ -353,6 +360,25 @@ async fn attack_an_answer_that_never_comes_is_given_up() {
         .count();
     assert_eq!(asked, 1);
     let _ = std::fs::remove_file(ca);
+}
+
+/// Attack: a gateway answers for a call whose answer was lost. The client
+/// reads that it may have run, and the visit goes on.
+#[tokio::test]
+async fn attack_a_call_a_gateway_answers_for_may_have_run() {
+    let (mut client, seen, dir) = opened("gateway").await;
+    let out = client.ask(3, "test/gateway").await;
+    assert_eq!(out["id"], 3);
+    assert_eq!(out["error"]["message"], "vauban_outcome_unknown", "{out}");
+    let asked = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.0 == "test/gateway")
+        .count();
+    assert_eq!(asked, 1, "never sent twice");
+    assert_eq!(client.ask(4, "tools/list").await["result"], json!({}));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Attack: hop 1 opened a visit this client refuses (another host, another
@@ -454,6 +480,7 @@ async fn attack_a_stdin_that_cannot_be_read_ends_the_shim() {
     let dir = tempdir("stdin");
     let ca = dir.join("ca.pem");
     std::fs::write(&ca, ca_pem).unwrap();
+    let starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     let shim = Command::new(env!("CARGO_BIN_EXE_vauban-mcp"))
         .args(["--url", &format!("https://localhost:{port}")])
         .args(["--asset", ASSET, "--justification", "visit e2e test"])
@@ -464,6 +491,7 @@ async fn attack_a_stdin_that_cannot_be_read_ends_the_shim() {
         .stdin(std::fs::File::open(&dir).unwrap())
         .kill_on_drop(true)
         .output();
+    drop(starting);
     let out = tokio::time::timeout(std::time::Duration::from_secs(20), shim)
         .await
         .expect("the shim stops")

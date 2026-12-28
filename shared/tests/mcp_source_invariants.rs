@@ -558,7 +558,7 @@ fn drift_suspension_removes_group_membership() {
         removal,
         "GroupMemberRemoved",
         "return false;",
-        ".remove_group_member(gid, session.user_id)",
+        ".remove_drifted_member(gid, session.user_id)",
     )
     .unwrap_or_else(|e| panic!("{e}"));
     assert!(!removal.contains("is_active") && !removal.contains("is_deleted"));

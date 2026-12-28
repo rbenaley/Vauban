@@ -724,6 +724,147 @@ async fn attack_an_abandoned_open_leaves_no_active_visit() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: the proxy opened the visit, and the browser leaves at any
+/// question web still asks the access service before the page: nobody holds
+/// the ticket, the visit ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_browser_that_leaves_after_the_open_leaves_no_active_visit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_last")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let mut left = 0;
+    loop {
+        let (proxy, mut opening, go) = MockProxy::spawn_held();
+        let mut state = proxy.state(app);
+        let (opened, asked) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(0));
+        let (seen, mut asking) = tokio::sync::mpsc::unbounded_channel();
+        let (answer, held) = std::sync::mpsc::channel::<()>();
+        let (now, at) = (Arc::clone(&opened), left);
+        state.access_client = access_losing(
+            app,
+            move |_| {
+                if AtomicBool::load(&now, SeqCst) && asked.fetch_add(1, SeqCst) == at {
+                    let _ = seen.send(());
+                    let _ = held.recv_timeout(std::time::Duration::from_secs(10));
+                }
+                false
+            },
+            |_| false,
+        );
+        let server = TestServer::new(build_test_router(state)).unwrap();
+        let mut sid = None;
+        let page = tokio::select! {
+            page = web_connect(app, &server, &user, &asset) => Some(page),
+            () = async {
+                sid = opening.recv().await;
+                AtomicBool::store(&opened, true, SeqCst);
+                go.send(()).unwrap();
+                asking.recv().await.unwrap();
+            } => None,
+        };
+        drop(answer);
+        if let Some(page) = page {
+            assert!(page.text().contains("vbw_"), "{}", page.text());
+            break;
+        }
+        let sid = Uuid::parse_str(&sid.unwrap()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while load(&mut conn, sid).await.status == "active" {
+            assert!(std::time::Instant::now() < deadline, "question {left}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let row = load(&mut conn, sid).await;
+        assert_eq!(row.termination_reason.as_deref(), Some("open_abandoned"));
+        left += 1;
+    }
+    assert!(left > 0, "the rights are read again after the open");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The page names the tools the visit holds: neither one taken away while
+/// it was opening, nor one granted meanwhile, which the proxy gives to the
+/// next visit only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn e2e_the_page_names_the_tools_the_visit_holds() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_page")).await;
+    let asset = mcp_asset(&mut conn, &["echo", "erase", "late"]).await;
+    let rule = grant(
+        &mut conn,
+        user.user.id,
+        &asset,
+        &["echo", "erase"],
+        &[],
+        false,
+    )
+    .await;
+    let (proxy, mut opening, go) = MockProxy::spawn_held();
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let (page, ()) = tokio::join!(web_connect(app, &server, &user, &asset), async {
+        opening.recv().await.unwrap();
+        let tools = vec![Some("echo".to_string()), Some("late".to_string())];
+        diesel::update(access_rules::table.filter(access_rules::uuid.eq(rule)))
+            .set(access_rules::mcp_allowed_tools.eq(tools))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        go.send(()).unwrap();
+    });
+    let page = page.text();
+    for (tool, listed) in [("echo", true), ("late", false), ("erase", false)] {
+        assert_eq!(page.contains(&format!(">{tool}</li>")), listed, "{tool}");
+    }
+    let received = proxy.received().await;
+    let sent = received.iter().rev().find_map(|m| match m {
+        Message::McpSessionUpdate { allowed_tools, .. } => allowed_tools.clone(),
+        _ => None,
+    });
+    assert_eq!(sent.unwrap_or_default(), ["echo"]);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// While a visit opens, its rule is changed for other tools only: the visit
+/// could call none of them. It is closed, and no page says it is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_visit_left_without_a_tool_it_opened_with_is_closed() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gate_none")).await;
+    let asset = mcp_asset(&mut conn, &["echo", "late"]).await;
+    let rule = grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let (proxy, mut opening, go) = MockProxy::spawn_held();
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let (page, ()) = tokio::join!(web_connect(app, &server, &user, &asset), async {
+        opening.recv().await.unwrap();
+        diesel::update(access_rules::table.filter(access_rules::uuid.eq(rule)))
+            .set(access_rules::mcp_allowed_tools.eq(vec![Some("late".to_string())]))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        go.send(()).unwrap();
+    });
+    assert!(!page.text().contains(">late</li>"));
+    let (status, reason): (String, Option<String>) = proxy_sessions::table
+        .filter(proxy_sessions::user_id.eq(user.user.id))
+        .select((proxy_sessions::status, proxy_sessions::termination_reason))
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        (status.as_str(), reason.as_deref()),
+        ("terminated", Some("no_tools_granted"))
+    );
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The caller hangs up while the database and the proxy are both gone: the
 /// end of the visit is tried and logged, nothing panics, and the ticket,
 /// which nobody received, was never given.

@@ -1391,11 +1391,86 @@ async fn attack_a_step_that_cannot_be_given_back_never_blocks_the_visit() {
     // A mission that is not the visit's any more bars nothing.
     let args = json!({"msg": "b"});
     let other = sealed_step::RunningStep::new("m-0", "echo", Some(&args));
-    crate::step_not_given_back(&e.state, &e.sid, &other);
-    crate::step_not_given_back(&e.state, "gone", &other);
+    crate::step_not_given_back(&e.state, &e.sid, &other, Some(&args), 0);
+    crate::step_not_given_back(&e.state, "gone", &other, Some(&args), 0);
     assert!(!live(&e, |s| s.memory.is_barred(&other.key)));
     let (_, out) = e.call("echo", json!({"msg": "a"})).await;
     assert_eq!(reason(&out), mandate::REASON_MISSION_INTERRUPTED, "{out}");
     assert!(!live(&e, |s| s.terminated));
     assert_eq!(e.up.tool_calls(), 0);
+}
+
+/// Access never said that it took a call back. The mission goes on when
+/// access holds nothing of it: another step runs, one was allowed since, or
+/// the mission would not have allowed the call (done already, or none of its
+/// steps). Else it is interrupted, at that step.
+#[tokio::test]
+async fn a_call_access_cannot_hold_keeps_its_mission() {
+    let allowed = AccessResponse::McpCheckStepAllowed {
+        step_id: "a".into(),
+        call_digest: "d".into(),
+    };
+    let (e, _) = supervised(Duration::ZERO, allowed).await;
+    live(&e, |s| {
+        s.mandate = Some(mission("m-1", &s.session_id, &["a", "b"]));
+    });
+    let known = || live(&e, |s| crate::runs_known(s.mandate.as_ref().unwrap()));
+    // The step the mission stops at when `msg`, asked at `answered`, is lost.
+    let stops_at = |msg: &str, answered: usize| {
+        let args = json!({"msg": msg});
+        let step = sealed_step::RunningStep::new("m-1", "echo", Some(&args));
+        crate::step_not_given_back(&e.state, &e.sid, &step, Some(&args), answered);
+        live(&e, |s| {
+            let at = s.mandate.as_ref().unwrap().interrupted.clone();
+            assert_eq!(s.memory.is_barred(&step.key), at.is_some(), "{msg}");
+            at
+        })
+    };
+    assert_eq!(known(), 0);
+    live(&e, |s| {
+        s.mandate.as_mut().unwrap().inflight = Some(("a".into(), "d".into()));
+    });
+    assert_eq!(stops_at("a", 0), None, "it runs");
+    // The answer of this one will say nothing of a call sent meanwhile.
+    let sent_meanwhile = known();
+    live(&e, |s| s.mandate.as_mut().unwrap().inflight = None);
+    let (_, out) = e.call("echo", json!({"msg": "a"})).await;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!((known(), sent_meanwhile), (1, 1));
+    assert_eq!(stops_at("a", 1), None, "done already");
+    assert_eq!(stops_at("other", 1), None, "none of its steps");
+    assert_eq!(stops_at("b", 0), None, "a step was allowed since");
+    assert_eq!(stops_at("b", sent_meanwhile).as_deref(), Some("b"));
+}
+
+/// A call too large for any plan is outside the mission like any other: it
+/// was answered as an outage of access, that the agent could repeat. At the
+/// limit access is still asked, and while a step runs the call waits.
+#[tokio::test]
+async fn attack_a_huge_call_outside_the_mission_is_a_drift() {
+    let sized = |bytes: usize| {
+        let around = json!({"msg": ""}).to_string().len();
+        json!({"msg": "x".repeat(bytes - around)})
+    };
+    let deny = AccessResponse::Error("never asked".into());
+    let limit = sealed_step::MAX_PLAN_BYTES;
+    for (bytes, runs, want) in [
+        (limit, false, "pdp_unavailable"),
+        (limit + 1, true, "step_inflight"),
+        (limit + 1, false, "args_mismatch_or_precedence"),
+        (300 * 1024, false, "args_mismatch_or_precedence"),
+    ] {
+        let (e, seen) = supervised(Duration::ZERO, deny.clone()).await;
+        live(&e, |s| {
+            let mut m = mission("m-1", &s.session_id, &["a", "b"]);
+            m.inflight = runs.then(|| ("a".into(), "d".into()));
+            s.mandate = Some(m);
+        });
+        let (_, out) = e.call("echo", sized(bytes)).await;
+        assert_eq!(reason(&out), want, "{bytes}");
+        assert_eq!(checked(&seen), bytes == limit, "{bytes}");
+        let drift = mandate::is_perimeter_drift(want);
+        assert_eq!(live(&e, |s| s.terminated), drift, "{bytes}");
+        assert_eq!(e.up.tool_calls(), 0);
+    }
 }

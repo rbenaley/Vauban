@@ -232,7 +232,8 @@ pub async fn queue_hitl_decided(
         tool: tool.to_string(),
         decision: decision_label.to_string(),
         decider_username: decider_username.to_string(),
-        review_url: format!("{}/sessions/mcp", state.config.mailer.base_url),
+        // Their own visit: the MCP zone is for its supervisors.
+        review_url: format!("{}/sessions/{session_id}", state.config.mailer.base_url),
         base_url: state.config.mailer.base_url.clone(),
         from_brand: state.config.mailer.from_name.clone(),
     });

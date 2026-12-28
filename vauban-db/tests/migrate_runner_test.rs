@@ -1385,6 +1385,34 @@ fn the_recordings_indexed_before_the_upgrade_keep_their_digest() {
     assert_eq!(kept, vec![format!("mcp/{digest}/-/file")]);
 }
 
+// ==================== seals that disagreed (20261228090000) ====================
+
+/// The upgrade says of no recording that its seals disagreed, and the rollback
+/// keeps their digests.
+#[test]
+fn the_dispute_of_a_recording_comes_and_goes_without_its_seal() {
+    const DISPUTE: &str = "20261228090000";
+    let db = ScratchDb::create("mcp_dispute");
+    let mut conn = db.connect();
+    let (_older, before) = migrations_before(DISPUTE);
+    conn.run_pending_migrations(before).expect("older schema");
+    let ids = seed_user_and_asset(&mut conn, "dispute");
+    let id = visit(&mut conn, ids, "mcp", "terminated", "'D-1', NULL, NULL");
+    conn.batch_execute(&format!(
+        "INSERT INTO mcp_recording_seals (session_uuid, journal_blake3, sealed_by) \
+         SELECT uuid, repeat('ab', 32), 'proxy' FROM proxy_sessions WHERE id = {id}"
+    ))
+    .unwrap();
+    run(&mut conn).expect("upgrade");
+    let disputed = "SELECT disputed::text AS item FROM mcp_recording_seals";
+    assert_eq!(text_rows(&mut conn, disputed), ["false"]);
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    revert_down_to(&mut conn, &source, DISPUTE);
+    conn.revert_last_migration(source).expect("rollback");
+    let kept = "SELECT sealed_by AS item FROM mcp_recording_seals";
+    assert_eq!(text_rows(&mut conn, kept), ["proxy"]);
+}
+
 // ==================== what a rule without tools grants (20261227090000) ====================
 
 /// Whoever reads the schema learns what the code does: a rule that names no

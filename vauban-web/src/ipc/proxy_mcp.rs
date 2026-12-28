@@ -402,11 +402,18 @@ impl ProxyMcpClient {
 
     /// Web wrote the catalogue change of a drift report: the proxy stops
     /// resending it.
-    pub fn ack_tool_drift(&self, asset_id: String, tool: String, live_fp: String) -> AppResult<()> {
+    pub fn ack_tool_drift(
+        &self,
+        asset_id: String,
+        tool: String,
+        live_fp: String,
+        approved_fp: String,
+    ) -> AppResult<()> {
         let ack = Message::McpToolDefinitionDriftAck {
             asset_id,
             tool,
             live_fp,
+            approved_fp,
         };
         self.send(Rank::Ordinary, vec![ack])
     }
@@ -795,13 +802,14 @@ impl ProxyMcpClient {
                             report.asset_id.clone(),
                             report.tool.clone(),
                             report.live_fp.clone(),
+                            report.approved_fp.clone(),
                         );
                         match crate::services::mcp_tool_drift::handle_drift(&state, report).await {
                             // Written (or already there): the proxy stops
                             // resending it.
                             Ok(()) => {
                                 if let Some(proxy) = state.proxy_mcp.as_ref()
-                                    && let Err(e) = proxy.ack_tool_drift(ack.0, ack.1, ack.2)
+                                    && let Err(e) = proxy.ack_tool_drift(ack.0, ack.1, ack.2, ack.3)
                                 {
                                     warn!(tool = %tool, error = %e, "MCP drift acknowledgement not sent; the proxy resends");
                                 }
@@ -846,6 +854,7 @@ impl ProxyMcpClient {
                                         asset_id.clone(),
                                         shared::mcp_tool_fingerprint::SERVER_UNVERIFIABLE_KEY
                                             .to_string(),
+                                        String::new(),
                                         String::new(),
                                     )
                                 {
@@ -1126,7 +1135,7 @@ mod tests {
                 Box::new(|c| c.terminate_session("s", "cut")),
                 Box::new(|c| c.suspend_session("s", "pause", "a")),
                 Box::new(|c| c.resume_session("s", "a")),
-                Box::new(|c| c.ack_tool_drift("a".into(), "t".into(), "f".into())),
+                Box::new(|c| c.ack_tool_drift("a".into(), "t".into(), "f".into(), "p".into())),
                 Box::new(|c| c.hitl_decision(a_decision()).map(drop)),
             ];
             for send in sends {

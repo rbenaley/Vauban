@@ -4,7 +4,7 @@
 
 use axum::http::header::COOKIE;
 use axum_test::{TestResponse, TestServer};
-use diesel::QueryDsl;
+use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::RunQueryDsl;
 use serial_test::serial;
 use shared::messages::Message;
@@ -282,6 +282,264 @@ async fn attack_an_alteration_the_audit_refuses_is_still_not_shown() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// Attack: only `meta.json` is changed, while the audit log is down. The two
+/// seals disagree before or after web's first look; the files then match the
+/// proxy's word, so this difference is the only trace. It is said again until
+/// the audit log holds it.
+#[tokio::test]
+#[serial]
+async fn attack_seals_that_disagree_are_said_until_the_audit_holds_it() {
+    let app = TestApp::spawn().await;
+    for proxy_came_first in [true, false] {
+        let mut rig = sealed(app).await;
+        rig.write("meta.json", &meta(FORGED, REPLAY));
+        if proxy_came_first {
+            proxy_seals(&rig).await;
+        } else {
+            assert!(rig.hydrate(app).await.recording_finalized_at.is_some());
+        }
+        rig.audit = fake_audit(&mut rig.state, false);
+        if !proxy_came_first {
+            proxy_seals(&rig).await;
+        }
+        let row = rig.hydrate(app).await;
+        assert!(row.recording_finalized_at.is_none(), "{proxy_came_first}");
+        assert!(!marked(app, &rig).await, "{proxy_came_first}");
+        assert!(alterations(&rig) > 0);
+        let page = Reader::new(app, &rig, true).await.page().await.text();
+        assert!(
+            !page.contains(&hex(FORGED)),
+            "a refused digest is not shown"
+        );
+
+        // Web started without its audit channel: nothing is marked either.
+        let audit = rig.state.audit_client.take();
+        vauban_web::services::audit::mcp_needs_the_audit(true);
+        let row = rig.hydrate(app).await;
+        let noted = note_alteration(&rig.state.db_pool, None, rig.uuid, "seal").await;
+        vauban_web::services::audit::mcp_needs_the_audit(false);
+        rig.state.audit_client = audit;
+        assert!(!noted && !marked(app, &rig).await, "{proxy_came_first}");
+        assert!(row.recording_finalized_at.is_none(), "{proxy_came_first}");
+
+        rig.audit = fake_audit(&mut rig.state, true);
+        let row = rig.hydrate(app).await;
+        assert!(row.recording_finalized_at.is_some(), "{proxy_came_first}");
+        assert_eq!(row.recording_blake3, Some(hex(JOURNAL)));
+        assert!(marked(app, &rig).await, "{proxy_came_first}");
+        assert_eq!(alterations(&rig), 1, "said once it is held");
+        Reader::new(app, &rig, true)
+            .await
+            .sees_an_alteration()
+            .await;
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the seals disagree while the audit log refuses the line, then the
+/// folder is put right again. The difference is still said, and kept.
+#[tokio::test]
+#[serial]
+async fn attack_a_folder_put_right_does_not_hide_its_dispute() {
+    let app = TestApp::spawn().await;
+    for proxy_came_first in [true, false] {
+        let mut rig = sealed(app).await;
+        rig.write("meta.json", &meta(FORGED, REPLAY));
+        rig.audit = fake_audit(&mut rig.state, false);
+        if proxy_came_first {
+            proxy_seals(&rig).await;
+            rig.hydrate(app).await;
+        } else {
+            rig.hydrate(app).await;
+            proxy_seals(&rig).await;
+        }
+        assert!(!marked(app, &rig).await, "{proxy_came_first}");
+        rig.write("meta.json", &meta(JOURNAL, REPLAY));
+        let row = rig.hydrate(app).await;
+        assert!(row.recording_finalized_at.is_none(), "{proxy_came_first}");
+
+        rig.audit = fake_audit(&mut rig.state, true);
+        let row = rig.hydrate(app).await;
+        assert!(row.recording_finalized_at.is_some(), "{proxy_came_first}");
+        assert!(marked(app, &rig).await, "{proxy_came_first}");
+        assert_eq!(alterations(&rig), 1, "{proxy_came_first}");
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the seals disagree while the audit log refuses the line, then
+/// `meta.json` is spoiled, or the folder emptied. Its difference is the only
+/// trace: it is still said, kept, and shown.
+#[tokio::test]
+#[serial]
+async fn attack_a_spoiled_folder_does_not_hide_its_dispute() {
+    let app = TestApp::spawn().await;
+    for spoiled in [
+        Some("not a seal".to_string()),
+        Some(" ".repeat(70_000)),
+        None,
+    ] {
+        let mut rig = sealed(app).await;
+        rig.write("meta.json", &meta(FORGED, REPLAY));
+        rig.audit = fake_audit(&mut rig.state, false);
+        proxy_seals(&rig).await;
+        rig.hydrate(app).await;
+        let folder = rig.dir.path().join(format!("2026/12/{}", rig.uuid));
+        match &spoiled {
+            Some(content) => rig.write("meta.json", content),
+            None => {
+                for file in ["meta.json", "session.mcp.jsonl"] {
+                    std::fs::remove_file(folder.join(file)).unwrap();
+                }
+            }
+        }
+        let row = rig.hydrate(app).await;
+        assert!(row.recording_finalized_at.is_none(), "{spoiled:?}");
+        assert!(!marked(app, &rig).await, "{spoiled:?}");
+
+        rig.audit = fake_audit(&mut rig.state, true);
+        let row = rig.hydrate(app).await;
+        assert!(row.recording_finalized_at.is_some(), "{spoiled:?}");
+        assert!(marked(app, &rig).await, "{spoiled:?}");
+        assert_eq!(alterations(&rig), 1, "{spoiled:?}");
+        Reader::new(app, &rig, true)
+            .await
+            .sees_an_alteration()
+            .await;
+    }
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the proxy's word disputes a recording between the moment web
+/// compared its seals and the moment it indexes it. It stays pending, and
+/// the next pass says the dispute.
+#[tokio::test]
+#[serial]
+async fn attack_a_dispute_that_comes_while_a_recording_is_indexed_is_said() {
+    let app = TestApp::spawn().await;
+    let mut rig = sealed(app).await;
+    // One connection, asked for in turn: this test runs between two steps
+    // of the hydrator.
+    let turns = one_connection(app);
+    rig.state.db_pool = turns.clone();
+    let mut word = app.get_conn().await;
+    let (row, waited) = tokio::join!(rig.hydrate(app), async {
+        loop {
+            let mut turn = turns.get().await.unwrap();
+            if read(&mut turn, rig.uuid).await.unwrap().is_some() {
+                // Kept and compared. What the word of the proxy writes comes
+                // now, not committed yet.
+                diesel::sql_query("BEGIN").execute(&mut word).await.unwrap();
+                diesel::update(seals::table.find(rig.uuid))
+                    .set(seals::disputed.eq(true))
+                    .execute(&mut word)
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        let waited = waits_for_a_lock(app).await;
+        diesel::sql_query("COMMIT")
+            .execute(&mut word)
+            .await
+            .unwrap();
+        waited
+    });
+    assert!(waited, "web looks at the seal again, in the write itself");
+    assert!(row.recording_finalized_at.is_none());
+    let row = rig.hydrate(app).await;
+    assert!(row.recording_finalized_at.is_some());
+    assert!(marked(app, &rig).await);
+    assert_eq!(alterations(&rig), 1);
+    test_db::cleanup(&mut word).await;
+}
+
+/// Attack: a forged `meta.json` is read, and the proxy's word replaces its
+/// seal, the dispute already said, before the recording is indexed. The page
+/// shows the proxy's digest, not the one read from the folder.
+#[tokio::test]
+#[serial]
+async fn attack_a_digest_replaced_while_a_recording_is_indexed_is_not_shown() {
+    let app = TestApp::spawn().await;
+    let mut rig = sealed(app).await;
+    rig.write("meta.json", &meta(FORGED, REPLAY));
+    let turns = one_connection(app);
+    rig.state.db_pool = turns.clone();
+    let mut word = app.get_conn().await;
+    let (row, ()) = tokio::join!(rig.hydrate(app), async {
+        loop {
+            let mut turn = turns.get().await.unwrap();
+            let Some(seal) = read(&mut turn, rig.uuid).await.unwrap() else {
+                continue;
+            };
+            assert_eq!(seal.journal_blake3, hex(FORGED));
+            // Web waits for this connection to index what it read.
+            let changed = diesel::update(seals::table.find(rig.uuid))
+                .set((
+                    seals::journal_blake3.eq(hex(JOURNAL)),
+                    seals::sealed_by.eq("proxy"),
+                    seals::disputed.eq(true),
+                    seals::altered_at.eq(chrono::Utc::now()),
+                ))
+                .execute(&mut word)
+                .await
+                .unwrap();
+            assert_eq!(changed, 1);
+            break;
+        }
+    });
+    assert!(row.recording_finalized_at.is_some());
+    assert_eq!(row.recording_blake3, Some(hex(JOURNAL)));
+    test_db::cleanup(&mut word).await;
+}
+
+/// Whether a query of the test database comes to wait for a lock.
+async fn waits_for_a_lock(app: &TestApp) -> bool {
+    #[derive(diesel::QueryableByName)]
+    struct Waiting {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let mut conn = app.get_conn().await;
+    for _ in 0..500 {
+        let waiting: Waiting = diesel::sql_query(
+            "SELECT count(*) AS n FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+        if waiting.n > 0 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// Attack: a forged `meta.json` is indexed before the proxy's word comes. The
+/// page says the recording is altered, and never shows the forged digest.
+#[tokio::test]
+#[serial]
+async fn attack_a_refused_digest_is_never_shown() {
+    let app = TestApp::spawn().await;
+    let rig = sealed(app).await;
+    rig.write("meta.json", &meta(FORGED, REPLAY));
+    let row = rig.hydrate(app).await;
+    assert_eq!(row.recording_blake3, Some(hex(FORGED)));
+    proxy_seals(&rig).await;
+    let reader = Reader::new(app, &rig, true).await;
+    reader.sees_an_alteration().await;
+    let page = reader.page().await.text();
+    assert!(page.contains(&hex(JOURNAL)));
+    assert!(!page.contains(&hex(FORGED)));
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+}
+
 /// No seal yet, a file that is gone, a user without the right.
 #[tokio::test]
 #[serial]
@@ -291,7 +549,11 @@ async fn attack_an_unsealed_or_missing_recording_is_never_said_verified() {
     let reader = Reader::new(app, &rig, true).await;
     assert_eq!(reader.journal().await.status_code(), 404);
     assert!(!reader.page().await.text().contains("Verified: the files"));
+    // Sealed by web alone: the page does not speak for the proxy.
     rig.hydrate(app).await;
+    let page = reader.page().await.text();
+    assert!(page.contains("Unchanged since Vauban first read the files"));
+    assert!(!page.contains("Verified: the files"));
     std::fs::remove_file(
         rig.dir
             .path()
@@ -334,6 +596,18 @@ async fn attack_a_replay_without_a_digest_is_not_said_verified() {
     let page = reader.page().await.text();
     assert!(page.contains("Verified: the journal."));
     assert!(!page.contains("Verified: the files"));
+
+    // The same without the word of the proxy: the journal is only what web
+    // found, and nothing is said verified.
+    let alone = sealed(app).await;
+    alone.write(
+        "meta.json",
+        &meta(JOURNAL, REPLAY).replace(&hex(REPLAY), ""),
+    );
+    alone.hydrate(app).await;
+    let page = Reader::new(app, &alone, true).await.page().await.text();
+    assert!(page.contains("The journal is unchanged since Vauban first read it."));
+    assert!(!page.contains("Verified:"));
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }

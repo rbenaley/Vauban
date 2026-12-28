@@ -20,9 +20,11 @@ pub struct ContestationView {
     pub resolved_by_username: Option<String>,
     pub resolved_at: Option<String>,
     pub resolution_note: Option<String>,
-    /// The first group an overturn gave back, by name; a sentence when the
-    /// group no longer exists.
+    /// The groups an overturn gave back, by name; a sentence when the group
+    /// no longer exists.
     pub restored_group: Option<String>,
+    /// Those it did not, while the subject is still not in them.
+    pub not_restored: Option<String>,
     pub restore_applied_at: Option<String>,
     pub can_claim: bool,
     pub can_resolve: bool,
@@ -84,6 +86,7 @@ mod tests {
                 resolved_at: None,
                 resolution_note: None,
                 restored_group: None,
+                not_restored: None,
                 restore_applied_at: None,
                 can_claim: false,
                 can_resolve: false,

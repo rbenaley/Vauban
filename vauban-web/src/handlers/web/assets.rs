@@ -112,6 +112,10 @@ pub async fn asset_list(
         count_query = count_query
             .filter(schema_assets::asset_type.ne_all([AssetType::Mysql, AssetType::Postgres]));
     }
+    // The same for `[mcp].enabled = false`: nobody can open them.
+    if !state.config.mcp.enabled {
+        count_query = count_query.filter(schema_assets::asset_type.ne(AssetType::Mcp));
+    }
     if let Some(ref search) = search_filter
         && !search.is_empty()
     {
@@ -167,6 +171,9 @@ pub async fn asset_list(
     if !state.config.ssh.database.enabled {
         query =
             query.filter(schema_assets::asset_type.ne_all([AssetType::Mysql, AssetType::Postgres]));
+    }
+    if !state.config.mcp.enabled {
+        query = query.filter(schema_assets::asset_type.ne(AssetType::Mcp));
     }
     if let Some(ref search) = search_filter
         && !search.is_empty()

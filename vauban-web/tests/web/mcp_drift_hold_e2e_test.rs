@@ -34,7 +34,7 @@ use crate::web::mcp_drift_iam_e2e_test::{
     DriftFixture, drift_through, lines_of, member_of, seed_rule,
 };
 use crate::web::mcp_gaps_e2e_test::MockProxy;
-use crate::web::mcp_handler_paths_e2e_test::access_losing;
+use crate::web::mcp_handler_paths_e2e_test::{access_dying, access_losing};
 use crate::web::mcp_refused_steps_e2e_test::own_pool;
 use crate::web::mcp_rule_audit_e2e_test::{api_delete, post, rules_of};
 use crate::web::mcp_rule_prune_e2e_test::{Fixture, catalogue, fixture, mcp_asset, pg, rule};
@@ -841,6 +841,55 @@ async fn attack_a_group_that_fails_spares_none_of_the_others() {
             .reset_counters();
     }
     reset_stub_search();
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Audit: vauban-access is killed while it removes the group, then while it
+/// checks the visits left, and started again on the same pipes. The sanction
+/// waited for that answer until vauban-web restarted: the user kept the group,
+/// or their other visit, and every later cut waited behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_drift_goes_on_when_access_dies_in_the_middle() {
+    let app = TestApp::spawn_ldap_aggregation().await;
+    let mut conn = app.get_conn().await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let id = fx.subject.user.id;
+    let mut state = app.app_state.clone();
+    let log = fake_audit(&mut state, true);
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&asked);
+    let mut check_lost = false;
+    let dies = std::sync::Mutex::new(move |r: &AccessRequest| match r {
+        AccessRequest::RemoveGroupMember { .. } => {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+        }
+        AccessRequest::CheckAccessByUuid { .. } => !std::mem::replace(&mut check_lost, true),
+        _ => false,
+    });
+    state.access_client = access_dying(app, move |r| (dies.lock().unwrap())(r));
+    let other = create_test_session_with_uuid(&mut conn, id, fx.asset_id, "mcp", "active").await;
+    let (visit, done) = drift_through(&state, &mut conn, &fx, json!({}), None).await;
+    done.unwrap();
+    let times = asked.fetch_add(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(times, 2);
+    assert!(!member_of(&mut conn, id, fx.ug_id).await);
+    let said = lines_of(&log, AuditEventType::GroupMemberRemoved);
+    assert_eq!(said.len(), 1, "announced once, never denied: {said:?}");
+    let kept: serde_json::Value = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(visit))
+        .select(proxy_sessions::metadata)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(kept["mandate_drift_groups"], json!([fx.ug_id]));
+    let left: String = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(other.1))
+        .select(proxy_sessions::status)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(left, "terminated", "their other visit goes too");
     test_db::cleanup(&mut conn).await;
 }
 

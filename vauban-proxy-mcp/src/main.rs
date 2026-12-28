@@ -1733,6 +1733,12 @@ async fn check_step_owned(
     let step = step.clone();
     let args = args.cloned();
     let sealed_digest = sealed_digest.to_string();
+    let answered = state
+        .lock_inner()
+        .sessions
+        .get(&sess.session_id)
+        .and_then(|live| live.mandate.as_ref())
+        .map_or(0, runs_known);
     tokio::spawn(async move {
         let sid = &sess.session_id;
         let tool = &step.key.0;
@@ -1762,7 +1768,7 @@ async fn check_step_owned(
             // Access may hold the step in flight until the mission expires:
             // the mission ends here, and a new plan can be asked for.
             if !given_back {
-                step_not_given_back(&state, sid, &step);
+                step_not_given_back(&state, sid, &step, args.as_ref(), answered);
             }
         }
         if let Some(Deny { reason }) = unread
@@ -1842,17 +1848,33 @@ fn end_local_copy(state: &GatewayState, session_id: &str, mandate_id: &str, reas
 }
 
 /// `step` never ran, and access did not confirm that it took it back: its
-/// mission is interrupted, and only a new plan runs that call.
-fn step_not_given_back(state: &GatewayState, session_id: &str, step: &sealed_step::RunningStep) {
-    let over = mandate::REASON_MISSION_INTERRUPTED;
-    // Barred first: the call never finds its mission over and itself free.
+/// mission is interrupted, and only a new plan runs that call. Not when
+/// access holds nothing of it: the mission would not have allowed this call,
+/// or access allowed a run since (`answered`: [`runs_known`] when this one
+/// was asked), and one step runs at a time.
+fn step_not_given_back(
+    state: &GatewayState,
+    session_id: &str,
+    step: &sealed_step::RunningStep,
+    args: Option<&Value>,
+    answered: usize,
+) {
     if let Some(live) = state.lock_inner().sessions.get_mut(session_id)
-        && let Some(m) = live.mandate.as_ref()
+        && let Some(m) = live.mandate.as_mut()
         && m.mandate_id == step.mandate_id
+        && m.answered.len() <= answered
+        && let mandate::CheckStepOutcome::Allow { step_id, .. } =
+            shared::mcp_mandate::check_step(&mut m.clone(), &step.key.0, args)
     {
+        m.interrupted = Some(step_id);
         live.memory.settled(&step.key, true);
     }
-    end_local_copy(state, session_id, &step.mandate_id, over);
+}
+
+/// The runs access is known to have allowed: the steps answered, and the one
+/// in flight, whose answer says nothing of a run asked for after it.
+fn runs_known(m: &mandate::MandateState) -> usize {
+    m.answered.len() + usize::from(m.inflight.is_some())
 }
 
 /// Refuse a call the mission refuses: the visit's mission is `mission` (its
@@ -1951,6 +1973,27 @@ fn step_denied(req_id: &Value, name: &str, reason: &str, mission: (&str, &str)) 
     jsonrpc_err(req_id.clone(), code, message, Some(data))
 }
 
+/// The refusal of a call too large for any plan: no step can match it, and
+/// over the limit of the pipe access would never read it. It is judged on
+/// the local copy, by the rule access applies, instead of passing for an
+/// outage the agent may repeat. `None`: access decides.
+fn outside_any_plan(
+    state: &GatewayState,
+    sess: &Session,
+    step: &sealed_step::RunningStep,
+    args: Option<&Value>,
+) -> Option<mandate::CheckStepOutcome> {
+    if args?.to_string().len() <= sealed_step::MAX_PLAN_BYTES {
+        return None;
+    }
+    let g = state.lock_inner();
+    let live = g.sessions.get(&sess.session_id)?;
+    let mut copy = live.mandate.clone()?;
+    let judged = mandate::check_step(&mut copy, &step.key.0, args);
+    let refused = matches!(judged, mandate::CheckStepOutcome::Deny { .. });
+    (refused && copy.mandate_id == step.mandate_id).then_some(judged)
+}
+
 /// Supervised PDP: CheckStep lives in vauban-access (same class as
 /// AccessGuard for SSH/RDP). Local `Session.mandate` is display/fallback.
 #[allow(clippy::too_many_arguments)]
@@ -2012,7 +2055,11 @@ async fn pdp_check_via_access(
     }
 
     let step = sealed_step::RunningStep::new(&mandate_id, name, args);
-    match check_step_owned(state, guard, sess, &step, args, &sealed_digest, now).await {
+    let outcome = match outside_any_plan(state, sess, &step, args) {
+        Some(deny) => deny,
+        None => check_step_owned(state, guard, sess, &step, args, &sealed_digest, now).await,
+    };
+    match outcome {
         mandate::CheckStepOutcome::Allow { .. } => {
             info!(
                 session_id = %sess.session_id,
@@ -6186,8 +6233,10 @@ async fn on_web_message(ctx: &WebIpc, msg: Message) {
             asset_id,
             tool,
             live_fp,
+            approved_fp,
         } => {
-            if !state.drift_reports.ack(&(asset_id, tool.clone(), live_fp)) {
+            let key = (asset_id, tool.clone(), live_fp, approved_fp);
+            if !state.drift_reports.ack(&key) {
                 debug!(tool = %tool, "drift acknowledgement for no waiting report");
             }
         }
@@ -9084,7 +9133,7 @@ mod gwt_tests {
         assert!(
             state
                 .drift_reports
-                .start(&(String::new(), "echo".into(), "b".into()))
+                .start(&(String::new(), "echo".into(), "b".into(), "a".into()))
                 .is_some(),
             "no report waits under an empty asset"
         );

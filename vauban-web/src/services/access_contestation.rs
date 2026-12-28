@@ -1129,6 +1129,41 @@ pub struct RestoreGroups {
     pub gone: usize,
 }
 
+/// What the page of an overturned contestation names: the groups the
+/// subject has again, and, until every one was given back, those the subject
+/// is not in now (or for which that cannot be read). One that no longer
+/// exists is said so.
+pub async fn restored_names(
+    state: &AppState,
+    row: &AccessContestation,
+) -> (Option<String>, Option<String>) {
+    let Some(first) = row.restore_group_id else {
+        return (None, None);
+    };
+    let kept = async {
+        let session = load_session_by_uuid(state, row.session_uuid).await?;
+        resolve_restore_groups_for_session(state, &session).await
+    };
+    let kept = kept
+        .await
+        .inspect_err(|e| tracing::error!(contestation = %row.uuid, error = %e, "groups of an overturn not read"))
+        .unwrap_or_default();
+    let (mut back, mut missing) = (Vec::new(), Vec::new());
+    if !kept.groups.iter().any(|group| group.id == first) {
+        let label = group_label(state, first).await;
+        let given = row.restore_applied_at.is_some() || label == GROUP_GONE;
+        if given { &mut back } else { &mut missing }.push(label);
+    }
+    for group in kept.groups {
+        let given = row.restore_applied_at.is_some()
+            || super::mcp_rule_audit::is_member(state, group.id, row.subject_user_id).await
+                == Some(true);
+        if given { &mut back } else { &mut missing }.push(group.name);
+    }
+    let names = |list: Vec<String>| (!list.is_empty()).then(|| list.join(", "));
+    (names(back), names(missing))
+}
+
 /// The groups an overturn of this visit's cut gives back: those the cut
 /// kept on the visit (`decision_source_group_ids`, else the single
 /// `decision_source_group_id`), which only a cut of a group removal does

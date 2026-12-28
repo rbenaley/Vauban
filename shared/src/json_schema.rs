@@ -1129,11 +1129,13 @@ fn eq_work(v: &Value, cap: usize) -> usize {
             return cap;
         }
         work = work.saturating_add(1);
+        // A child is one more: past the cap there is no need to look.
+        let room = cap - work;
         match n {
             Value::String(t) => work = work.saturating_add(t.len() / MATCH_BYTES_PER_STEP),
-            Value::Array(xs) => stack.extend(xs),
+            Value::Array(xs) => stack.extend(xs.iter().take(room)),
             Value::Object(m) => {
-                for (k, x) in m {
+                for (k, x) in m.iter().take(room) {
                     work = work.saturating_add(k.len() / MATCH_BYTES_PER_STEP);
                     stack.push(x);
                 }
@@ -2746,6 +2748,14 @@ mod tests {
             1,
             "measuring stops at the cap"
         );
+        assert_eq!(eq_work(&json!([[], "s".repeat(4096)]), 4), 4);
+        // A large option costs a small instance nothing, however often it is
+        // compared: 12 000 empty lists against one of 30 000 elements.
+        let options = json!([vec![0; 30_000], []]);
+        let lists = compile(&json!({"items": {"enum": options}})).unwrap();
+        let started = std::time::Instant::now();
+        assert!(lists.validate(&json!(vec![json!([]); 12_000])).is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
         // Measuring is charged: 200 `const` branches over a 2 000-node
         // instance run out of steps instead of walking it 200 times free.
         let branches: Vec<Value> = (0..200).map(|k| json!({ "const": k })).collect();

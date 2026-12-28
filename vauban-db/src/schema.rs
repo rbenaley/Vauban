@@ -299,6 +299,7 @@ diesel::table! {
         sealed_by -> Varchar,
         sealed_at -> Timestamptz,
         altered_at -> Nullable<Timestamptz>,
+        disputed -> Bool,
     }
 }
 

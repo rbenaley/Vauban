@@ -1580,9 +1580,11 @@ pub async fn submit_access_request(
     // consult the same `vauban-access` policy.
     // SQL listener switch: while `[ssh.database]` is off no SQL access
     // can be requested either. Same sentence as a missing rule, so the
-    // answer does not say whether one exists.
-    if SessionType::try_parse(&form.session_type).is_some_and(SessionType::is_sql)
-        && !state.config.ssh.database.enabled
+    // answer does not say whether one exists. The same for MCP and
+    // `[mcp].enabled`: an approval would open nothing.
+    let requested = SessionType::try_parse(&form.session_type);
+    if requested.is_some_and(SessionType::is_sql) && !state.config.ssh.database.enabled
+        || requested == Some(SessionType::Mcp) && !state.config.mcp.enabled
     {
         return htmx_or_redirect(
             is_htmx,
@@ -3260,6 +3262,7 @@ pub async fn my_requests(
         iacs_visible,
         require_justification: state.config.security.require_justification,
         iacs_connect_allowed: perms.assets_connect_iacs,
+        mcp_connect_allowed: perms.assets_connect_mcp,
         user_has_active_ews,
         iacs_request_allowed,
         ews_items,
@@ -3919,7 +3922,7 @@ pub async fn recording_detail(
 
     // The files of an MCP visit are compared with their seal each time.
     let mcp_check = match (s_type, &s_recording_path) {
-        (SessionType::Mcp, Some(path)) if integrity.is_some() => {
+        (SessionType::Mcp, Some(path)) if integrity.is_some() || corrupt_integrity => {
             let base = &state.config.recording.storage_path;
             let dir = path.strip_prefix(base).unwrap_or(path);
             let dir = dir.trim_start_matches('/');

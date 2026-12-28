@@ -779,9 +779,10 @@ async fn ipc_drift_message_reaches_the_catalogue() {
                         asset_id,
                         tool,
                         live_fp,
+                        approved_fp,
                     } = m
                     {
-                        acks.push((asset_id, tool, live_fp));
+                        acks.push((asset_id, tool, live_fp, approved_fp));
                     }
                 }
                 if acks.len() >= want {
@@ -794,8 +795,18 @@ async fn ipc_drift_message_reaches_the_catalogue() {
         }
     };
     let mut want = vec![
-        ("not-a-uuid".to_string(), r.tool.clone(), r.live_fp.clone()),
-        (r.asset_id.clone(), r.tool.clone(), r.live_fp.clone()),
+        (
+            "not-a-uuid".to_string(),
+            r.tool.clone(),
+            r.live_fp.clone(),
+            r.approved_fp.clone(),
+        ),
+        (
+            r.asset_id.clone(),
+            r.tool.clone(),
+            r.live_fp.clone(),
+            r.approved_fp.clone(),
+        ),
     ];
     want.sort();
     assert_eq!(acks_of(2).await, want);
@@ -827,6 +838,7 @@ async fn ipc_drift_message_reaches_the_catalogue() {
         vec![(
             r.asset_id.clone(),
             "__vauban_server_unverifiable".to_string(),
+            String::new(),
             String::new()
         )]
     );

@@ -708,6 +708,70 @@ async fn ended_during_the_drift(app: &TestApp, end: &str, keeps: bool) {
     test_db::cleanup(&mut conn).await;
 }
 
+/// MCP was turned off after a crash: no proxy will ever say that it
+/// started, and the visits left open are ended all the same. While MCP is
+/// on, or without the audit log, this pass does nothing.
+#[tokio::test]
+#[serial]
+async fn e2e_visits_left_open_end_when_mcp_was_turned_off() {
+    use vauban_web::services::mcp_drift::META_DRIFT_SANCTIONED;
+    use vauban_web::services::mcp_recheck::settle_when_off;
+    let app = TestApp::spawn().await;
+    let t = three_visits(app, "ve_off").await;
+    let mut conn = app.get_conn().await;
+    let mut state = app.app_state.clone();
+    state.proxy_mcp = None;
+    state.config.mcp.enabled = false;
+    state.audit_client = None;
+    assert!(settle_when_off(&state).is_none(), "no audit log");
+    let _log = fake_audit(&mut state, true);
+    state.config.mcp.enabled = true;
+    assert!(settle_when_off(&state).is_none(), "MCP is on");
+    assert_eq!(row(app, t.visits[0].1).await.status, "active");
+
+    state.config.mcp.enabled = false;
+    // The audit refuses every decision of the first look: no background check
+    // runs while MCP is off, and the pass itself comes back to them.
+    let refused = std::sync::atomic::AtomicUsize::new(0);
+    let t_len = t.visits.len();
+    let _log = fake_audit_deciding(&mut state, move |kind, _| {
+        *kind != shared::messages::AuditEventType::McpAccessDecision
+            || refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= t_len
+    });
+    settle_when_off(&state).expect("a pass").await.unwrap();
+    for (i, (_, visit)) in t.visits.iter().enumerate() {
+        let ended = row(app, *visit).await;
+        assert_eq!(ended.status, "terminated", "visit {i}");
+        let reason = ended.termination_reason.as_deref();
+        assert_eq!(reason, Some("mcp_proxy_restart"), "visit {i}");
+        assert!(ended.decision_id.is_some(), "visit {i}");
+    }
+
+    // A visit whose sanction was cut halfway ends for its drift.
+    let user = t.users[0].user.id;
+    let (id, drifted) =
+        create_test_session_with_uuid(&mut conn, user, t.asset.id, "mcp", "active").await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+        .set(proxy_sessions::metadata.eq(json!({ META_DRIFT_SANCTIONED: {
+            "run": Uuid::new_v4(), "tool": "echo", "reason": "binding",
+            "mandate_id": "M-left", "groups": [], "iam": "suspend_group",
+        }})))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    settle_when_off(&state).expect("a pass").await.unwrap();
+    let ended = row(app, drifted).await;
+    assert_eq!(ended.status, "terminated");
+    assert_eq!(ended.termination_reason.as_deref(), Some("mandate_drift"));
+    let main = include_str!("../../src/main.rs");
+    assert_eq!(
+        main.matches("mcp_recheck::settle_when_off(&app_state)")
+            .count(),
+        1
+    );
+    test_db::cleanup(&mut conn).await;
+}
+
 /// The visits of the proxy's earlier life end; one opened since does not.
 #[tokio::test]
 #[serial]

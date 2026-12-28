@@ -4,7 +4,7 @@
 //! to the Access service (Casbin enforcer).
 //!
 //! Transport/correlation is owned by [`CorrelatedIpcCore`] (no timeout —
-//! INV-CORR-5).
+//! INV-CORR-5 — but for the background checks, see [`ANSWER_WAIT`]).
 
 use crate::error::{AppError, AppResult};
 use crate::ipc::correlated::{CorrelatedIpcCore, CorrelatedIpcErrorExt, deliver_or_warn};
@@ -81,6 +81,24 @@ pub struct AccessIpcClient {
     pending_requests: StdMutex<HashMap<u64, oneshot::Sender<RbacResult>>>,
     pending_access_requests: StdMutex<HashMap<u64, oneshot::Sender<AccessResp>>>,
 }
+
+/// Longest wait for an answer to a background request of the MCP checks. vauban-access
+/// killed in the middle of one is started again on the same pipes and never
+/// answers it: without a limit, the background check of the visits and the
+/// sanction of a drift would wait until vauban-web restarts. Longer than the
+/// supervisor takes to replace a frozen service.
+pub const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `call`, for [`ANSWER_WAIT`] at most. Past it nobody can say what became of
+/// the request.
+async fn in_time<T>(call: impl std::future::Future<Output = AppResult<T>>) -> AppResult<T> {
+    match tokio::time::timeout(ANSWER_WAIT, call).await {
+        Ok(answer) => answer,
+        Err(_) => Err(AppError::Ipc(NO_ANSWER.to_string())),
+    }
+}
+
+const NO_ANSWER: &str = "vauban-access did not answer in time";
 
 /// A deletion refused because it would take an MCP rule that is not in the
 /// audit log is a conflict; any other refusal keeps its words.
@@ -262,12 +280,13 @@ impl AccessIpcClient {
         user_uuid: &str,
         asset_uuid: &str,
     ) -> AppResult<Vec<String>> {
-        let resp = self
-            .send_access_request(AccessReq::ComputeMcpEffectiveTools {
+        let resp = in_time(
+            self.send_access_request(AccessReq::ComputeMcpEffectiveTools {
                 user_uuid: user_uuid.to_string(),
                 asset_uuid: asset_uuid.to_string(),
-            })
-            .await?;
+            }),
+        )
+        .await?;
         match resp {
             AccessResp::McpEffectiveTools { tools } => Ok(tools),
             AccessResp::Error(e) => Err(AppError::Ipc(e)),
@@ -559,13 +578,13 @@ impl AccessIpcClient {
         asset_uuid: &str,
         protocol: &str,
     ) -> AppResult<AccessCheckResult> {
-        let resp = self
-            .send_access_request(AccessReq::CheckAccessByUuid {
-                user_uuid: user_uuid.to_string(),
-                asset_uuid: asset_uuid.to_string(),
-                protocol: protocol.to_string(),
-            })
-            .await?;
+        // The pass that asks holds what every MCP cut waits for.
+        let resp = in_time(self.send_access_request(AccessReq::CheckAccessByUuid {
+            user_uuid: user_uuid.to_string(),
+            asset_uuid: asset_uuid.to_string(),
+            protocol: protocol.to_string(),
+        }))
+        .await?;
         match resp {
             AccessResp::AccessChecked(result) => Ok(result),
             AccessResp::Error(e) => Err(AppError::Ipc(e)),
@@ -1106,13 +1125,40 @@ impl AccessIpcClient {
     }
 
     pub async fn remove_group_member(&self, group_id: i32, user_id: i32) -> AppResult<()> {
+        self.try_remove_group_member(group_id, user_id)
+            .await?
+            .map_err(AppError::Ipc)
+    }
+
+    /// Like [`Self::remove_group_member`], an error vauban-access answered
+    /// apart (`Ok(Err(_))`): it is done with the request. After any other
+    /// error the removal may still come.
+    pub async fn try_remove_group_member(
+        &self,
+        group_id: i32,
+        user_id: i32,
+    ) -> AppResult<Result<(), String>> {
         let resp = self
             .send_access_request(AccessReq::RemoveGroupMember { group_id, user_id })
             .await?;
         match resp {
-            AccessResp::Ok => Ok(()),
-            AccessResp::Error(e) => Err(AppError::Ipc(e)),
+            AccessResp::Ok => Ok(Ok(())),
+            AccessResp::Error(e) => Ok(Err(e)),
             _ => Err(AppError::Ipc("unexpected response".to_string())),
+        }
+    }
+
+    /// [`Self::try_remove_group_member`] for a drift, which nobody watches:
+    /// `None` when no answer came in time, and the removal may still come.
+    pub async fn remove_drifted_member(
+        &self,
+        group_id: i32,
+        user_id: i32,
+    ) -> AppResult<Option<Result<(), String>>> {
+        let asked = self.try_remove_group_member(group_id, user_id);
+        match tokio::time::timeout(ANSWER_WAIT, asked).await {
+            Ok(answer) => answer.map(Some),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1645,6 +1691,27 @@ mod tests {
         use libc::{F_GETFL, O_NONBLOCK, fcntl};
         let flags = unsafe { fcntl(read_fd.as_raw_fd(), F_GETFL) };
         assert!(flags & O_NONBLOCK != 0);
+    }
+
+    /// Audit: vauban-access killed in the middle of a request is started again
+    /// on the same pipes and never answers it. The check of the visits waited
+    /// for it until vauban-web restarted.
+    #[tokio::test(start_paused = true)]
+    async fn limit_an_mcp_request_never_answered_ends_after_its_wait() {
+        let (web, peer) = shared::ipc::IpcChannel::pair().unwrap();
+        let client = super::AccessIpcClient::new(web.read_fd(), web.write_fd()).unwrap();
+        let start = tokio::time::Instant::now();
+        let tools = client.compute_mcp_effective_tools("u", "a").await;
+        assert!(matches!(tools, Err(crate::error::AppError::Ipc(e)) if e == super::NO_ANSWER));
+        let took = start.elapsed();
+        assert!(took >= super::ANSWER_WAIT && took < 2 * super::ANSWER_WAIT);
+        let check = client.check_access_by_uuid("u", "a", "mcp").await;
+        assert!(matches!(check, Err(crate::error::AppError::Ipc(e)) if e == super::NO_ANSWER));
+        // For a removal, "not answered" is no refusal.
+        assert_eq!(client.remove_drifted_member(1, 2).await.unwrap(), None);
+        // The client closes its own end.
+        std::mem::forget(web);
+        drop(peer);
     }
 
     #[test]

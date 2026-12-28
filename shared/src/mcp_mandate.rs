@@ -461,6 +461,14 @@ pub fn parse_contract(raw: &Value) -> Result<Contract, String> {
     }
     let mut seen = HashSet::new();
     for s in &c.steps {
+        // PostgreSQL holds no NUL: the mission could never be sealed, and
+        // the approver would be told to try again.
+        if [&s.step_id, &s.operation, &s.intent]
+            .iter()
+            .any(|text| text.contains('\0'))
+        {
+            return Err("invalid_contract: NUL character in a step".into());
+        }
         let id = s.step_id.trim();
         if id.is_empty() || !seen.insert(id.to_string()) {
             return Err("invalid_contract: bad or duplicate step_id".into());
@@ -950,6 +958,28 @@ mod tests {
             assert_eq!(
                 plan(edges, precedes).unwrap_err(),
                 "invalid_contract: steps wait for each other"
+            );
+        }
+    }
+
+    /// Audit: such a plan was listed, and no approval could ever seal it.
+    #[test]
+    fn attack_a_plan_with_a_nul_is_never_queued() {
+        let plan = |field: &str, text: &str| {
+            let mut step = json!({"step_id": "1", "operation": "echo",
+                "intent": "Echo one message", "mode": "literal", "arguments": {"a": "\0"}});
+            step[field] = json!(text);
+            parse_contract(&json!({"approval": "mission", "steps": [step]}))
+        };
+        for (field, good, bad) in [
+            ("step_id", "2", "2\0"),
+            ("operation", "run", "r\0un"),
+            ("intent", "Echo one\nmessage", "\0Echo one message"),
+        ] {
+            assert!(plan(field, good).is_ok(), "{field}");
+            assert_eq!(
+                plan(field, bad).unwrap_err(),
+                "invalid_contract: NUL character in a step"
             );
         }
     }

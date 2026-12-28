@@ -2176,6 +2176,10 @@ fn the_masked_arguments_sentence_is_frozen() {
         "MASKED: 4 characters are hidden as secrets (***)."
     );
     assert_eq!(
+        first(json!({"cmd": "run --password x"})),
+        "MASKED: 1 characters are hidden as secrets (***). One is inside a text or follows an option: it may hide a word of the command. Deny the call if you did not expect it."
+    );
+    assert_eq!(
         first(json!({"password": "a; b"})),
         "MASKED: 4 characters are hidden as secrets (***). They hold spaces, line breaks or command characters and may be more than a secret: deny the call if you did not expect it."
     );

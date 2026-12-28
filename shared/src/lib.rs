@@ -38,6 +38,8 @@ pub mod privdrop;
 pub mod recording_fd;
 pub mod recording_open;
 pub mod recording_paths;
+#[cfg(feature = "json-redact")]
+mod redact_pairs;
 pub mod sandbox;
 pub mod smtp;
 pub mod totp;

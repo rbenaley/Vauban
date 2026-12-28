@@ -221,10 +221,27 @@ pub async fn post_direct(
             text: format!("direct hop 2: {}", crate::error_chain(&e)),
             maybe_sent: !(e.is_connect() || e.is_builder()),
         })?;
-    response
+    let status = response.status().as_u16();
+    let text = response
         .text()
         .await
-        .map_err(|e| PostError::maybe_sent(format!("direct body: {e}")))
+        .map_err(|e| PostError::maybe_sent(format!("direct body: {e}")))?;
+    answered(body, status, text)
+}
+
+/// `text`, unless the answer to the request `body` was lost behind the
+/// connection: Vauban's relay, or a gateway before it, answers with an empty
+/// body or a page of its own, and the request may have run. A refusal (4xx)
+/// came before it ran; 408 may come from a gateway that waited for it.
+fn answered(body: &str, status: u16, text: String) -> Result<String, PostError> {
+    let expects = serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|request| request.get("id").is_some_and(|id| !id.is_null()));
+    let refused = (400..500).contains(&status) && status != 408;
+    if !expects || refused || crate::is_answer(&text) {
+        return Ok(text);
+    }
+    let lost = format!("direct hop 2: HTTP {status} without a JSON-RPC answer");
+    Err(PostError::maybe_sent(lost))
 }
 
 /// The pin the tunnel of this visit must show, or why it is refused.
@@ -358,6 +375,38 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// The relay or a gateway answers for a call whose answer it lost: the
+    /// agent is told that it may have run, not only that nothing came.
+    #[test]
+    fn attack_a_lost_answer_is_never_said_harmless() {
+        let call = r#"{"id":4,"method":"tools/call"}"#;
+        let note = r#"{"method":"notifications/initialized"}"#;
+        let pages = ["", "<html>Bad Gateway", r#"{"message":"Bad gateway"}"#];
+        for (status, lost) in [
+            (200, true),
+            (400, false),
+            (407, false),
+            (408, true),
+            (409, false),
+            (499, false),
+            (500, true),
+            (502, true),
+            (504, true),
+        ] {
+            for page in pages {
+                let said = answered(call, status, page.into());
+                assert_eq!(said.is_err_and(|e| e.maybe_sent), lost, "{status} {page}");
+                assert_eq!(answered(note, status, page.into()), Ok(page.into()));
+            }
+            for answer in [
+                r#"{"id":4,"result":{}}"#,
+                r#"{"id":null,"error":{"code":1}}"#,
+            ] {
+                assert_eq!(answered(call, status, answer.into()), Ok(answer.into()));
+            }
+        }
+    }
 
     /// The bastion pings before the first TLS record: the read must wait
     /// for the binary frame, not stall on the ping.

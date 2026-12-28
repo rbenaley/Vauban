@@ -254,7 +254,15 @@ fn stored_copy(m: &MandateState) -> MandateState {
         // The step digests are computed at seal time; the stored contract is
         // for display only.
         contract_json: redacted_contract(contract_json),
-        steps: steps.clone(),
+        // The agent wrote the intent: it may hold a secret, and no decision
+        // reads it.
+        steps: steps
+            .iter()
+            .map(|s| shared::mcp_mandate::SealedStep {
+                intent: String::new(),
+                ..s.clone()
+            })
+            .collect(),
         results: results
             .iter()
             .map(|(step, body)| (step.clone(), answer_not_kept(body)))
@@ -2113,7 +2121,10 @@ mod tests {
                 session_id: session_id.clone(),
                 mandate_id: "m-secret".into(),
                 asset_id: "asset-1".into(),
-                contract_json: backup_then_drop_json(),
+                contract_json: backup_then_drop_json().replace(
+                    "Back up the lab database now",
+                    "Back up with password=hunter2-secret now",
+                ),
                 now_unix: 8_000.0,
             },
         )

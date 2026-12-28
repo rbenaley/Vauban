@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use shared::messages::AuditEventType;
 use tokio::io::AsyncReadExt;
 use tracing::debug;
@@ -53,14 +53,14 @@ impl DieselHydratorDb {
         self
     }
 
-    /// Keep the digests of an MCP recording and return the journal's: the
-    /// one the proxy gave, when the folder now says something else.
+    /// Keep the digests of an MCP recording. Returns its visit, and whether
+    /// digests already kept say something else.
     async fn keep_mcp_seal(
         &self,
         conn: &mut diesel_async::AsyncPgConnection,
         session_id: i32,
         bundle: &IntegrityBundle,
-    ) -> Result<(String, Option<Uuid>), String> {
+    ) -> Result<(Uuid, bool), String> {
         use crate::schema::proxy_sessions::dsl;
         let session: Uuid = dsl::proxy_sessions
             .find(session_id)
@@ -77,12 +77,37 @@ impl DieselHydratorDb {
         )
         .await
         .map_err(|e| format!("keep seal: {e}"))?;
-        let kept = mcp_evidence::read(conn, session)
-            .await
-            .map_err(|e| format!("read seal: {e}"))?
-            .map_or_else(|| bundle.blake3_hex.clone(), |s| s.journal_blake3);
-        Ok((kept, differs.then_some(session)))
+        Ok((session, differs))
     }
+}
+
+/// Why a recording stays pending: each pass says its dispute again.
+const DISPUTED: &str = "its seals disagree, and the audit log does not hold it yet";
+
+/// Index a recording with `write`, unless its seals disagree and the audit
+/// log does not hold it: indexed, no later pass would say it.
+async fn finalize<F>(pool: &DbPool, session_id: i32, write: F) -> Result<usize, String>
+where
+    F: for<'a> FnOnce(
+            &'a mut diesel_async::AsyncPgConnection,
+        ) -> futures_util::future::BoxFuture<'a, QueryResult<usize>>
+        + Send,
+{
+    let mut conn = pool.get().await.map_err(|e| format!("pool: {e}"))?;
+    conn.transaction::<_, diesel::result::Error, _>(|conn| {
+        Box::pin(async move {
+            if mcp_evidence::unsaid_dispute(conn, session_id)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            write(conn).await.map(Some)
+        })
+    })
+    .await
+    .map_err(|e| format!("update: {e}"))?
+    .ok_or_else(|| DISPUTED.to_string())
 }
 
 #[async_trait]
@@ -190,43 +215,77 @@ impl HydratorDb for DieselHydratorDb {
         bundle: &IntegrityBundle,
     ) -> Result<(), String> {
         use crate::schema::proxy_sessions::dsl;
-        let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
-        let (blake3, altered) = if bundle.format == FORMAT_MCP_JSONL {
-            self.keep_mcp_seal(&mut conn, session_id, bundle).await?
+        let sealed = if bundle.format == FORMAT_MCP_JSONL {
+            let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
+            Some(self.keep_mcp_seal(&mut conn, session_id, bundle).await?)
         } else {
-            (bundle.blake3_hex.clone(), None)
+            None
         };
+        // Audit first: until the difference is on record, the recording stays
+        // pending and the next pass says it again. No connection is held.
+        if let Some((session, true)) = sealed
+            && !mcp_evidence::note_alteration(
+                &self.pool,
+                self.audit.clone(),
+                session,
+                mcp_evidence::SEAL,
+            )
+            .await
+        {
+            return Err(DISPUTED.into());
+        }
         let now: DateTime<Utc> = Utc::now();
-        let updated = diesel::update(
-            dsl::proxy_sessions
-                .filter(dsl::id.eq(session_id))
-                .filter(dsl::recording_finalized_at.is_null()),
-        )
-        .set((
-            dsl::recording_blake3.eq(blake3),
-            dsl::recording_size_bytes.eq(bundle.size_bytes),
-            dsl::recording_duration_ms.eq(bundle.duration_ms),
-            dsl::recording_event_count.eq(bundle.event_count),
-            dsl::recording_format.eq(&bundle.format),
-            dsl::recording_width.eq(bundle.width),
-            dsl::recording_height.eq(bundle.height),
-            dsl::recording_segment_count.eq(bundle.segment_count),
-            dsl::recording_codec.eq(bundle.codec.as_deref()),
-            dsl::recording_finalized_at.eq(now),
-            // Only ever set: a loss already noted stays.
-            dsl::recording_lossy
-                .eq(dsl::recording_lossy
-                    .or(bundle.incomplete.into_sql::<diesel::sql_types::Bool>())),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| format!("update: {e}"))?;
+        let bundle = bundle.clone();
+        let updated = finalize(&self.pool, session_id, move |conn| {
+            Box::pin(async move {
+                // The digest of the seal as it is now, not of the folder: the
+                // proxy's word may have replaced it since it was kept.
+                let seal = match sealed {
+                    Some((session, _)) => mcp_evidence::read(conn, session).await?,
+                    None => None,
+                };
+                let blake3 = seal.map_or(bundle.blake3_hex, |seal| seal.journal_blake3);
+                diesel::update(
+                    dsl::proxy_sessions
+                        .filter(dsl::id.eq(session_id))
+                        .filter(dsl::recording_finalized_at.is_null()),
+                )
+                .set((
+                    dsl::recording_blake3.eq(blake3),
+                    dsl::recording_size_bytes.eq(bundle.size_bytes),
+                    dsl::recording_duration_ms.eq(bundle.duration_ms),
+                    dsl::recording_event_count.eq(bundle.event_count),
+                    dsl::recording_format.eq(bundle.format),
+                    dsl::recording_width.eq(bundle.width),
+                    dsl::recording_height.eq(bundle.height),
+                    dsl::recording_segment_count.eq(bundle.segment_count),
+                    dsl::recording_codec.eq(bundle.codec),
+                    dsl::recording_finalized_at.eq(now),
+                    // Only ever set: a loss already noted stays.
+                    dsl::recording_lossy.eq(dsl::recording_lossy
+                        .or(bundle.incomplete.into_sql::<diesel::sql_types::Bool>())),
+                ))
+                .execute(conn)
+                .await
+            })
+        })
+        .await?;
         if updated == 0 {
             debug!(session_id, "hydrator: row already finalized concurrently");
         }
-        // Its own connection: this one goes back first.
-        drop(conn);
-        if let Some(session) = altered {
+        Ok(())
+    }
+
+    async fn mark_finalized_corrupt(&self, session_id: i32) -> Result<(), String> {
+        use crate::schema::proxy_sessions::dsl;
+        // Its folder says nothing any more: what it said before still counts.
+        let disputed = {
+            let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
+            mcp_evidence::unsaid_dispute(&mut conn, session_id)
+                .await
+                .map_err(|e| format!("read seal: {e}"))?
+        };
+        if let Some(session) = disputed {
             mcp_evidence::note_alteration(
                 &self.pool,
                 self.audit.clone(),
@@ -235,22 +294,20 @@ impl HydratorDb for DieselHydratorDb {
             )
             .await;
         }
-        Ok(())
-    }
-
-    async fn mark_finalized_corrupt(&self, session_id: i32) -> Result<(), String> {
-        use crate::schema::proxy_sessions::dsl;
-        let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
         let now: DateTime<Utc> = Utc::now();
-        diesel::update(
-            dsl::proxy_sessions
-                .filter(dsl::id.eq(session_id))
-                .filter(dsl::recording_finalized_at.is_null()),
-        )
-        .set((dsl::recording_finalized_at.eq(now),))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| format!("update: {e}"))?;
+        finalize(&self.pool, session_id, move |conn| {
+            Box::pin(async move {
+                diesel::update(
+                    dsl::proxy_sessions
+                        .filter(dsl::id.eq(session_id))
+                        .filter(dsl::recording_finalized_at.is_null()),
+                )
+                .set((dsl::recording_finalized_at.eq(now),))
+                .execute(conn)
+                .await
+            })
+        })
+        .await?;
         Ok(())
     }
 

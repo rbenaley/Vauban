@@ -328,9 +328,10 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 asset_id: "a".into(),
                 tool: "t".into(),
                 live_fp: "g".into(),
+                approved_fp: "p".into(),
             },
             149,
-            "95016101740167",
+            "950161017401670170",
         ),
         (
             "McpServerUnverifiable",

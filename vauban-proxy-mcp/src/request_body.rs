@@ -688,7 +688,7 @@ mod tests {
 
     #[test]
     fn a_call_or_initialize_needs_an_id_and_a_notification_none() {
-        for method in ["tools/call", "initialize"] {
+        for method in ["tools/call", "initialize", "ping"] {
             let err = check_bounds(method, &json!({"method": method})).unwrap_err();
             assert_eq!((err.reason, err.key.as_str()), (MISSING_ID, "id"));
             assert!(err.about_id());

@@ -593,8 +593,9 @@ impl AccessGuard {
         }
     }
 
-    /// Settle the step named by `call_digest`. Fire and forget, like the
-    /// other mandate verbs: the proxy's mirror is settled the same way.
+    /// Settle the step named by `call_digest`, tried again when access does
+    /// not answer. `false`: access never said that it did, and the caller
+    /// decides what becomes of the mission.
     pub async fn settle_mcp_mandate_step(
         &self,
         session_id: &str,
@@ -624,7 +625,9 @@ impl AccessGuard {
                 .await;
             match sent {
                 Ok(AccessResponse::Error(_)) | Err(_) => {
-                    tokio::time::sleep(SETTLE_BACKOFF * 4u32.pow(attempt)).await;
+                    if attempt + 1 < SETTLE_ATTEMPTS {
+                        tokio::time::sleep(SETTLE_BACKOFF * 4u32.pow(attempt)).await;
+                    }
                 }
                 Ok(_) => return true,
             }

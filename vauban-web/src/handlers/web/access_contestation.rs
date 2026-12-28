@@ -283,10 +283,7 @@ async fn contestation_detail_inner(
         let names: Vec<String> = to_restore.groups.into_iter().map(|g| g.name).collect();
         names.join(", ")
     });
-    let restored_group = match row.restore_group_id {
-        Some(id) => Some(contest_svc::group_label(&state, id).await),
-        None => None,
-    };
+    let (restored_group, not_restored) = contest_svc::restored_names(&state, &row).await;
 
     let view = ContestationView {
         uuid: row.uuid.to_string(),
@@ -314,6 +311,7 @@ async fn contestation_detail_inner(
             .map(|t| crate::utils::format_local(t, browser_tz.0)),
         resolution_note: row.resolution_note.clone(),
         restored_group,
+        not_restored,
         restore_applied_at: row
             .restore_applied_at
             .map(|t| crate::utils::format_local(t, browser_tz.0)),

@@ -433,7 +433,7 @@ pub async fn connect_mcp(
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         asset_name: asset.name,
         mcp_protocol_versions: MCP_PROTOCOL_VERSIONS.to_vec(),
-        allowed_tools,
+        allowed_tools: opened.tools,
     };
 
     match tmpl.render() {

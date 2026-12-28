@@ -652,17 +652,81 @@ async fn an_overturn_whose_group_restore_fails_is_marked() {
             .await
             .unwrap();
     assert_eq!(row, ("overturned".to_string(), Some(group_id), None));
-    // The page marks it.
-    let page = app
-        .server
-        .get(&format!("/sessions/mcp/contestations/{}", c.uuid))
-        .add_header(COOKIE, format!("access_token={}", reviewer.token))
-        .await;
-    assert!(
-        page.text()
-            .contains("Not applied — add the subject to the group manually"),
-        "the page marks the restore"
-    );
+    // The page marks it, and names the group that is missing: not the one
+    // given back, though it is the first of the two.
+    let (back, missing) = (unique_name("ovr-back-g"), unique_name("ovr-missing-g"));
+    let given = crate::fixtures::create_test_vauban_group(&mut conn, &back).await;
+    crate::fixtures::add_user_to_vauban_group(&mut conn, subject, &given).await;
+    let given_id: i32 = vauban_groups::table
+        .filter(vauban_groups::uuid.eq(given))
+        .select(vauban_groups::id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    for (id, name) in [(group_id, &missing), (given_id, &back)] {
+        diesel::update(vauban_groups::table.filter(vauban_groups::id.eq(id)))
+            .set(vauban_groups::name.eq(name))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let not_applied =
+        |name: &str| format!("Not applied — add the subject to the group manually: {name}</dd>");
+    let restored = |name: &str| format!("data-testid=\"contestation-restored-group\">{name}</dd>");
+    let both = Some(serde_json::json!([given_id, group_id]));
+    for (kept, first, applied, says) in [
+        (
+            both.clone(),
+            given_id,
+            None,
+            vec![restored(&back), not_applied(&missing)],
+        ),
+        (
+            both,
+            given_id,
+            Some(chrono::Utc::now()),
+            vec![restored(&format!("{back}, {missing}"))],
+        ),
+        // The visit no longer says which groups its cut took.
+        (None, group_id, None, vec![not_applied(&missing)]),
+        (
+            None,
+            group_id,
+            Some(chrono::Utc::now()),
+            vec![restored(&missing)],
+        ),
+    ] {
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(c.session_uuid)))
+            .set((
+                proxy_sessions::decision_source_group_id.eq(kept.as_ref().map(|_| given_id)),
+                proxy_sessions::decision_source_group_ids.eq(kept),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        diesel::update(access_contestations::table.filter(access_contestations::id.eq(c.id)))
+            .set((
+                access_contestations::restore_group_id.eq(first),
+                access_contestations::restore_applied_at.eq(applied),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let page = app
+            .server
+            .get(&format!("/sessions/mcp/contestations/{}", c.uuid))
+            .add_header(COOKIE, format!("access_token={}", reviewer.token))
+            .await
+            .text();
+        for sentence in &says {
+            assert!(page.contains(sentence), "{sentence}");
+        }
+        assert_eq!(
+            page.contains("Not applied"),
+            applied.is_none(),
+            "only while one is missing"
+        );
+    }
     test_db::cleanup(&mut conn).await;
 }
 

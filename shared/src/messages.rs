@@ -5543,6 +5543,9 @@ pub enum Message {
         asset_id: String,
         tool: String,
         live_fp: String,
+        /// The approval the report was about: visits of one server may hold
+        /// several.
+        approved_fp: String,
     },
     /// The proxy could not compare a server's tools after its retries
     /// (ProxyMcp -> Web): every tool of the asset is refused until a

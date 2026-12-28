@@ -1690,8 +1690,573 @@ async fn a_drift_on_a_visit_no_rule_grants_cuts_it_and_removes_no_group() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// A visit stamped with the group it came from (a group removal ran
-/// before): the drift suspends that group, per that group's rules.
+/// Audit: the audit log refused the group removals of a drift; the other
+/// visit kept the mark of the first group, and its own drift then took that
+/// group alone: the user could come back at once through the second.
+#[tokio::test]
+#[serial]
+async fn attack_a_second_drift_takes_every_group_the_first_could_not() {
+    use shared::messages::AuditEventType::GroupMemberRemoved;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let user = fx.subject.user.id;
+    let group = create_test_vauban_group(&mut conn, &unique_name("drift-ug2")).await;
+    add_user_to_vauban_group(&mut conn, user, &group).await;
+    let second: i32 = vauban_groups::table
+        .filter(vauban_groups::uuid.eq(group))
+        .select(vauban_groups::id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    second_rule(&mut conn, &fx, Some(&["purge_tasks"]), "suspend_group").await;
+    diesel::update(
+        access_rules::table
+            .filter(access_rules::user_group_id.eq(fx.ug_id))
+            .filter(access_rules::uuid.ne(fx.rule_uuid)),
+    )
+    .set(access_rules::user_group_id.eq(second))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let (_, one) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    let (id, two) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+
+    let mut refusing = app.app_state.clone();
+    let _log = crate::common::fake_audit_deciding(&mut refusing, |t, _| *t != GroupMemberRemoved);
+    drift_tool(&refusing, &fx, one, "purge_tasks")
+        .await
+        .unwrap();
+    for gid in [fx.ug_id, second] {
+        assert!(member_of(&mut conn, user, gid).await, "refused");
+    }
+    // The other visit goes on, or was cut with the policy: its drift counts.
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+        .set((
+            proxy_sessions::status.eq("active"),
+            proxy_sessions::decision_id.eq(None::<String>),
+            proxy_sessions::decision_source_group_id.eq(fx.ug_id),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drift_tool(&app.app_state, &fx, two, "purge_tasks")
+        .await
+        .unwrap();
+    for gid in [fx.ug_id, second] {
+        assert!(!member_of(&mut conn, user, gid).await, "taken");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Audit: an administrator took the group while the drift was on its way,
+/// before it was read or just after. The drift does not take the credit: its
+/// overturn would undo a removal decided for another reason.
+#[tokio::test]
+#[serial]
+async fn attack_a_drift_never_claims_the_group_an_administrator_took() {
+    use shared::messages::AuditEventType::GroupMemberRemoved;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for just_after in [false, true] {
+        test_db::cleanup(&mut conn).await;
+        let fx = seed_rule(&mut conn, app, "suspend_group").await;
+        let mut state = app.app_state.clone();
+        let log = crate::common::fake_audit(&mut state, true);
+        let (id, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::id.eq(id)))
+            .set((
+                proxy_sessions::decision_source_group_id.eq(fx.ug_id),
+                proxy_sessions::decision_source_group_ids.eq(serde_json::json!([fx.ug_id])),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let left = user_groups::table.filter(user_groups::user_id.eq(fx.subject.user.id));
+        if just_after {
+            let mut hold = crate::common::RowHold::take(app, "proxy_sessions", id).await;
+            let drift = drift_tool(&state, &fx, visit, "purge_tasks");
+            let administrator = async {
+                // The groups of the drift are read, its claim waits.
+                hold.wait_for_waiter("UPDATE proxy_sessions SET metadata")
+                    .await;
+                diesel::delete(left).execute(&mut conn).await.unwrap();
+                hold.commit().await;
+            };
+            let (got, ()) = tokio::join!(drift, administrator);
+            got.unwrap();
+        } else {
+            diesel::delete(left).execute(&mut conn).await.unwrap();
+            drift_tool(&state, &fx, visit, "purge_tasks").await.unwrap();
+        }
+        assert_eq!(
+            session_reason(&mut conn, visit).await,
+            ("terminated".into(), Some("mandate_drift".into()))
+        );
+        let (first, all) = source_groups(&mut conn, id).await;
+        assert_eq!(first, None, "{just_after}");
+        let none = all.is_none_or(|groups| groups == serde_json::json!([]));
+        assert!(none, "{just_after}");
+        assert!(
+            lines_of(&log, GroupMemberRemoved).is_empty(),
+            "{just_after}"
+        );
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Wait until a query starting with `prefix`, sent after `since`, is done.
+async fn seen_since(
+    conn: &mut vauban_web::db::DbConnection,
+    prefix: &str,
+    since: chrono::DateTime<chrono::Utc>,
+) {
+    #[derive(diesel::QueryableByName)]
+    struct Done {
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        done: bool,
+    }
+    for _ in 0..400 {
+        let look: Done = diesel::sql_query(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+              WHERE datname = current_database() AND pid <> pg_backend_pid()
+                AND state = 'idle' AND query ILIKE $1 AND query_start > $2) AS done",
+        )
+        .bind::<diesel::sql_types::Text, _>(format!("{prefix}%"))
+        .bind::<diesel::sql_types::Timestamptz, _>(since)
+        .get_result(conn)
+        .await
+        .unwrap();
+        if look.done {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("`{prefix}` never came");
+}
+
+/// Audit: an administrator takes the group after the drift named it, while
+/// the audit log takes its time, then between two tries vauban-access refused.
+/// The log says that the drift did not remove it, and it does not come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_group_taken_while_a_drift_waits_is_not_the_drifts() {
+    use shared::messages::AccessRequest;
+    use shared::messages::AuditEventType::GroupMemberRemoved;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let mut look = app.get_conn().await;
+    for refused in [false, true] {
+        test_db::cleanup(&mut conn).await;
+        let fx = seed_rule(&mut conn, app, "suspend_group").await;
+        let mut state = app.app_state.clone();
+        let (asked, mut asking) = tokio::sync::mpsc::unbounded_channel();
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let log = if refused {
+            // Refused three times: the next try waits three seconds.
+            let tries = std::sync::atomic::AtomicUsize::new(0);
+            state.access_client =
+                super::mcp_handler_paths_e2e_test::access_failing(app, move |request| {
+                    if !matches!(request, AccessRequest::RemoveGroupMember { .. }) {
+                        return false;
+                    }
+                    let before = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if before == 2 {
+                        let _ = asked.send(chrono::Utc::now());
+                    }
+                    before < 3
+                });
+            crate::common::fake_audit(&mut state, true)
+        } else {
+            crate::common::fake_audit_deciding(&mut state, move |kind, details| {
+                if *kind == GroupMemberRemoved && !details.contains("not_applied") {
+                    let _ = asked.send(chrono::Utc::now());
+                    let _ = held.recv_timeout(std::time::Duration::from_secs(4));
+                }
+                true
+            })
+        };
+        let (id, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+        let left = user_groups::table.filter(user_groups::user_id.eq(fx.subject.user.id));
+        let (got, ()) = tokio::join!(drift_tool(&state, &fx, visit, "purge_tasks"), async {
+            let since = asking.recv().await.unwrap();
+            if refused {
+                // The drift looks once more, and still sees the user in.
+                seen_since(&mut look, "SELECT EXISTS", since).await;
+            }
+            diesel::delete(left).execute(&mut conn).await.unwrap();
+            drop(go);
+        });
+        got.unwrap();
+        let (first, all) = source_groups(&mut conn, id).await;
+        assert_eq!(first, None, "{refused}");
+        let none = all.is_none_or(|groups| groups == serde_json::json!([]));
+        assert!(none, "{refused}");
+        let said = lines_of(&log, GroupMemberRemoved);
+        assert_eq!(said.len(), 2, "{refused}: {said:?}");
+        assert_eq!(said[1]["applied"], false);
+        assert_eq!(said[1]["reason"], "already_removed");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The claim of a sanction an earlier run of vauban-web left halfway.
+/// `removing`: the groups it had asked to remove, `None` when its version
+/// did not keep them.
+fn left_halfway(groups: &[i32], removing: Option<&[i32]>) -> serde_json::Value {
+    let mut claim = serde_json::json!({
+        "run": Uuid::new_v4(), "tool": "purge_tasks", "reason": "binding",
+        "mandate_id": "M-left", "groups": groups, "iam": "suspend_group",
+    });
+    if let Some(removing) = removing {
+        claim["removing"] = serde_json::json!(removing);
+    }
+    serde_json::json!({ vauban_web::services::mcp_drift::META_DRIFT_SANCTIONED: claim })
+}
+
+/// The groups the open claim of a visit names as asked for.
+async fn asked_for(conn: &mut diesel_async::AsyncPgConnection, id: i32) -> serde_json::Value {
+    on_claim(conn, id, "removing").await
+}
+
+async fn on_claim(
+    conn: &mut diesel_async::AsyncPgConnection,
+    id: i32,
+    list: &str,
+) -> serde_json::Value {
+    let kept: serde_json::Value = proxy_sessions::table
+        .find(id)
+        .select(proxy_sessions::metadata)
+        .first(conn)
+        .await
+        .unwrap();
+    kept[vauban_web::services::mcp_drift::META_DRIFT_SANCTIONED][list].clone()
+}
+
+/// Attack: vauban-web stops in the middle of a sanction, and its next start
+/// goes on. A group the user is no longer in is the drift's only when its
+/// removal was asked; else an administrator took it. What the first run said
+/// is not said again, so an audit log that is down changes nothing, and a
+/// claim that does not name what was asked spares nobody.
+#[tokio::test]
+#[serial]
+async fn attack_a_sanction_taken_up_never_claims_the_group_an_administrator_took() {
+    use shared::messages::AuditEventType::GroupMemberRemoved;
+    use vauban_web::services::mcp_drift::finish_left_over_sanctions;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for (asked, unknown, audit) in [
+        (false, false, true),
+        (true, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let case = format!("asked {asked}, unknown {unknown}, audit {audit}");
+        test_db::cleanup(&mut conn).await;
+        let fx = seed_rule(&mut conn, app, "suspend_group").await;
+        let mut state = app.app_state.clone();
+        let log = crate::common::fake_audit(&mut state, audit);
+        let named: &[i32] = if asked { &[fx.ug_id] } else { &[] };
+        let claim = left_halfway(&[fx.ug_id], (!unknown).then_some(named));
+        let (id, visit) = drift_visit(&mut conn, &fx, "active", claim).await;
+        diesel::delete(user_groups::table.filter(user_groups::user_id.eq(fx.subject.user.id)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(finish_left_over_sanctions(&state).await, 1);
+        assert_eq!(
+            session_reason(&mut conn, visit).await,
+            ("terminated".into(), Some("mandate_drift".into()))
+        );
+        let (first, all) = source_groups(&mut conn, id).await;
+        assert_eq!(first, asked.then_some(fx.ug_id), "{case}");
+        let kept = all.filter(|groups| *groups != serde_json::json!([]));
+        assert_eq!(kept, asked.then(|| serde_json::json!([fx.ug_id])), "{case}");
+        assert!(lines_of(&log, GroupMemberRemoved).is_empty(), "{case}");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The drift removed the group, an administrator gave it back, and vauban-web
+/// stopped before the end of the sanction: the next start does not take it
+/// again, and an overturn still knows the drift took it.
+#[tokio::test]
+#[serial]
+async fn a_group_given_back_during_a_sanction_is_not_taken_again() {
+    use shared::messages::AuditEventType::GroupMemberRemoved;
+    use vauban_web::services::mcp_drift::{META_DRIFT_SANCTIONED, finish_left_over_sanctions};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    let asked = [fx.ug_id];
+    let mut claim = left_halfway(&asked, Some(&asked));
+    claim[META_DRIFT_SANCTIONED]["removed"] = serde_json::json!(asked);
+    let (id, visit) = drift_visit(&mut conn, &fx, "active", claim).await;
+    assert_eq!(finish_left_over_sanctions(&state).await, 1);
+    assert_eq!(session_reason(&mut conn, visit).await.0, "terminated");
+    assert!(member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+    assert_eq!(source_groups(&mut conn, id).await.0, Some(fx.ug_id));
+    assert!(lines_of(&log, GroupMemberRemoved).is_empty());
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The claim keeps a group as removed as soon as it is, by this run or by the
+/// one before (`found`): the sanction then waits for the audit log on the next
+/// group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_drift_keeps_each_group_it_removed_before_the_next() {
+    use shared::messages::AuditEventType::GroupMemberRemoved;
+    use vauban_web::services::mcp_drift::finish_left_over_sanctions;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for found in [false, true] {
+        test_db::cleanup(&mut conn).await;
+        let fx = seed_rule(&mut conn, app, "suspend_group").await;
+        let next = create_test_vauban_group(&mut conn, &unique_name("drift-next")).await;
+        add_user_to_vauban_group(&mut conn, fx.subject.user.id, &next).await;
+        let next: i32 = vauban_groups::table
+            .filter(vauban_groups::uuid.eq(next))
+            .select(vauban_groups::id)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        let mut state = app.app_state.clone();
+        let (at, mut reached) = tokio::sync::mpsc::unbounded_channel();
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let said = std::sync::atomic::AtomicUsize::new(0);
+        let _log = crate::common::fake_audit_deciding(&mut state, move |kind, _| {
+            if *kind == GroupMemberRemoved
+                && said.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == usize::from(!found)
+            {
+                let _ = at.send(());
+                let _ = held.recv_timeout(std::time::Duration::from_secs(4));
+            }
+            true
+        });
+        let asked: &[i32] = if found { &[fx.ug_id] } else { &[] };
+        let claim = left_halfway(&[fx.ug_id, next], Some(asked));
+        if found {
+            let of_user = user_groups::table
+                .filter(user_groups::user_id.eq(fx.subject.user.id))
+                .filter(user_groups::group_id.eq(fx.ug_id));
+            diesel::delete(of_user).execute(&mut conn).await.unwrap();
+        }
+        let (id, _) = drift_visit(&mut conn, &fx, "active", claim).await;
+        let (done, ()) = tokio::join!(finish_left_over_sanctions(&state), async {
+            reached.recv().await.unwrap();
+            let removed = on_claim(&mut conn, id, "removed").await;
+            assert_eq!(removed, serde_json::json!([fx.ug_id]));
+            drop(go);
+        });
+        assert_eq!(done, 1);
+        assert!(!member_of(&mut conn, fx.subject.user.id, next).await);
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: an administrator takes the group while the drift waits for the
+/// audit log, and the reading of its members fails once: that is no answer,
+/// and the group is not the drift's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_failed_reading_of_the_members_is_no_answer() {
+    use crate::common::RowHold;
+    use shared::messages::AuditEventType::GroupMemberRemoved;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let mut state = app.app_state.clone();
+    let (at, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let log = crate::common::fake_audit_deciding(&mut state, move |kind, details| {
+        if *kind == GroupMemberRemoved && !details.contains("not_applied") {
+            let _ = at.send(());
+            let _ = held.recv_timeout(std::time::Duration::from_secs(4));
+        }
+        true
+    });
+    let (id, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    let left = user_groups::table.filter(user_groups::user_id.eq(fx.subject.user.id));
+    let (got, ()) = tokio::join!(drift_tool(&state, &fx, visit, "purge_tasks"), async {
+        reached.recv().await.unwrap();
+        diesel::delete(left).execute(&mut conn).await.unwrap();
+        let mut hold = RowHold::lock_table(app, "user_groups").await;
+        drop(go);
+        hold.cancel_waiter("SELECT EXISTS").await;
+        hold.commit().await;
+    });
+    got.unwrap();
+    assert_eq!(source_groups(&mut conn, id).await.0, None);
+    let said = lines_of(&log, GroupMemberRemoved);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[1]["reason"], "already_removed");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the earlier run told the audit log it removes a group, and stopped
+/// before it asked. An administrator took it since: the log is told, and is
+/// told nothing of a group that run never announced.
+#[tokio::test]
+#[serial]
+async fn attack_a_removal_announced_and_never_asked_is_corrected() {
+    use shared::messages::AuditEventType::GroupMemberRemoved;
+    use vauban_web::services::mcp_drift::{META_DRIFT_SANCTIONED, finish_left_over_sanctions};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    let never = create_test_vauban_group(&mut conn, &unique_name("drift-never")).await;
+    let never: i32 = vauban_groups::table
+        .filter(vauban_groups::uuid.eq(never))
+        .select(vauban_groups::id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let mut claim = left_halfway(&[fx.ug_id, never], Some(&[]));
+    claim[META_DRIFT_SANCTIONED]["announced"] = serde_json::json!([fx.ug_id]);
+    let (id, _) = drift_visit(&mut conn, &fx, "active", claim).await;
+    diesel::delete(user_groups::table.filter(user_groups::user_id.eq(fx.subject.user.id)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(finish_left_over_sanctions(&state).await, 1);
+    assert_eq!(source_groups(&mut conn, id).await.0, None);
+    let said = lines_of(&log, GroupMemberRemoved);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0]["group_id"], fx.ug_id);
+    assert_eq!(said[0]["applied"], false);
+    assert_eq!(said[0]["reason"], "already_removed");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// Attack: the earlier run asked for a group and did not get it: the user is
+/// still in when the sanction goes on. An administrator who takes it while
+/// the audit log is awaited is not the drift. The other group of a claim that
+/// does not say what was asked stays the drift's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn attack_a_group_an_earlier_run_did_not_get_is_not_the_drifts() {
+    use shared::messages::AuditEventType::GroupMemberRemoved;
+    use vauban_web::services::mcp_drift::finish_left_over_sanctions;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    for unknown in [false, true] {
+        test_db::cleanup(&mut conn).await;
+        let fx = seed_rule(&mut conn, app, "suspend_group").await;
+        let other = create_test_vauban_group(&mut conn, &unique_name("drift-other")).await;
+        let other: i32 = vauban_groups::table
+            .filter(vauban_groups::uuid.eq(other))
+            .select(vauban_groups::id)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        let mut state = app.app_state.clone();
+        let (asked, mut asking) = tokio::sync::mpsc::unbounded_channel();
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let log = crate::common::fake_audit_deciding(&mut state, move |kind, details| {
+            if *kind == GroupMemberRemoved && !details.contains("not_applied") {
+                let _ = asked.send(());
+                let _ = held.recv_timeout(std::time::Duration::from_secs(4));
+            }
+            true
+        });
+        let groups = [fx.ug_id, other];
+        let claim = left_halfway(&groups, (!unknown).then_some(&groups));
+        let (id, _) = drift_visit(&mut conn, &fx, "active", claim).await;
+        let left = user_groups::table.filter(user_groups::user_id.eq(fx.subject.user.id));
+        let (done, ()) = tokio::join!(finish_left_over_sanctions(&state), async {
+            asking.recv().await.unwrap();
+            let named = asked_for(&mut conn, id).await;
+            assert_eq!(named, serde_json::json!([other]), "{unknown}");
+            diesel::delete(left).execute(&mut conn).await.unwrap();
+            drop(go);
+        });
+        assert_eq!(done, 1);
+        let (first, all) = source_groups(&mut conn, id).await;
+        assert_eq!(first, Some(other), "{unknown}");
+        assert_eq!(all, Some(serde_json::json!([other])), "{unknown}");
+        let said = lines_of(&log, GroupMemberRemoved);
+        assert_eq!(said.len(), 2, "{unknown}: {said:?}");
+        assert_eq!(said[1]["reason"], "already_removed");
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// The claim names a group just when its removal is asked: not while the
+/// audit log is awaited, and no more once vauban-access refused. A start that
+/// finds the group gone knows who took it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_drift_names_a_group_only_while_its_removal_is_asked() {
+    use shared::messages::AccessRequest;
+    use shared::messages::AuditEventType::GroupMemberRemoved;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let fx = seed_rule(&mut conn, app, "suspend_group").await;
+    let mut state = app.app_state.clone();
+    let (at, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let (audit_go, audit_held) = std::sync::mpsc::channel::<()>();
+    let (access_go, access_held) = std::sync::mpsc::channel::<()>();
+    let wait = std::time::Duration::from_secs(4);
+    let audited = at.clone();
+    let _log = crate::common::fake_audit_deciding(&mut state, move |kind, _| {
+        if *kind == GroupMemberRemoved {
+            let _ = audited.send("audit");
+            let _ = audit_held.recv_timeout(wait);
+        }
+        true
+    });
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    state.access_client = super::mcp_handler_paths_e2e_test::access_failing(app, move |request| {
+        if !matches!(request, AccessRequest::RemoveGroupMember { .. }) {
+            return false;
+        }
+        let before = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if before == 2 {
+            let _ = at.send("access");
+            let _ = access_held.recv_timeout(wait);
+        }
+        before < 3
+    });
+    let (id, visit) = drift_visit(&mut conn, &fx, "active", serde_json::json!({})).await;
+    let (got, ()) = tokio::join!(drift_tool(&state, &fx, visit, "purge_tasks"), async {
+        let none = serde_json::json!([]);
+        assert_eq!(reached.recv().await, Some("audit"));
+        assert_eq!(asked_for(&mut conn, id).await, none);
+        let announced = on_claim(&mut conn, id, "announced").await;
+        assert_eq!(announced, serde_json::json!([fx.ug_id]));
+        drop(audit_go);
+        assert_eq!(reached.recv().await, Some("access"));
+        let named = asked_for(&mut conn, id).await;
+        assert_eq!(named, serde_json::json!([fx.ug_id]));
+        drop(access_go);
+        // The next try waits three seconds.
+        let mut named = named;
+        for _ in 0..200 {
+            named = asked_for(&mut conn, id).await;
+            if named == none {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(named, none);
+    });
+    got.unwrap();
+    assert!(!member_of(&mut conn, fx.subject.user.id, fx.ug_id).await);
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A visit stamped with the group it came from (a group removal was
+/// announced, not made): the drift suspends that group.
 #[tokio::test]
 #[serial]
 async fn a_drift_on_a_stamped_visit_suspends_the_group_it_came_from() {

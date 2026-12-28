@@ -300,8 +300,8 @@ pub async fn create_session(
                 _ => AppError::Database(e),
             })?;
 
-    // An MCP visit is not a `proxy_sessions` row and never streams: it
-    // is opened on its own surface, which returns the visit ticket.
+    // An MCP visit never streams: it is opened on its own surface, which
+    // returns the visit ticket.
     if asset_type == "mcp" {
         return Err(AppError::Validation(
             "MCP visits are opened with POST /api/v1/mcp/sessions".to_string(),

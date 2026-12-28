@@ -1117,6 +1117,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         );
         tracing::info!("MCP proxy IPC processing task started");
     }
+    vauban_web::services::mcp_recheck::settle_when_off(&app_state);
 
     // SQL proxy pipe: its state ("ready") and its reports. Exactly one
     // reader. When the pipe ends the service is unavailable again and

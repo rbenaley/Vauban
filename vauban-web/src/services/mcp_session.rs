@@ -752,14 +752,21 @@ async fn still_open(state: &AppState, session_uuid: Uuid) -> Result<Option<DateT
 /// [`still_open`], once the proxy has the rights of the visit as they are
 /// now: a tool taken away while it was opening told a proxy that did not know
 /// it. A visit with no right left is ended, and nobody has its ticket.
-async fn confirmed(state: &AppState, session_uuid: Uuid) -> Result<Option<DateTime<Utc>>, String> {
-    if let Err(reason) = super::mcp_recheck::refresh_opened(state, session_uuid).await {
-        if reason != REASON_OPEN_NOT_CONFIRMED {
-            end_unopened(state, session_uuid, reason).await;
+async fn confirmed(
+    state: &AppState,
+    session_uuid: Uuid,
+    opened: &[String],
+) -> Result<(Option<DateTime<Utc>>, Vec<String>), String> {
+    let tools = match super::mcp_recheck::refresh_opened(state, session_uuid, opened).await {
+        Ok(tools) => tools,
+        Err(reason) => {
+            if reason != REASON_OPEN_NOT_CONFIRMED {
+                end_unopened(state, session_uuid, reason).await;
+            }
+            return Err(reason.into());
         }
-        return Err(reason.into());
-    }
-    still_open(state, session_uuid).await
+    };
+    Ok((still_open(state, session_uuid).await?, tools))
 }
 
 /// `termination_reason` of a visit whose opener left before its ticket
@@ -847,12 +854,14 @@ async fn end_unopened(state: &AppState, session_uuid: Uuid, reason: &'static str
     !ended.is_empty()
 }
 
-/// A visit the proxy opened: its ticket, and its end as the access rules
-/// set it at the open (never later than the caller asked).
+/// A visit the proxy opened: its ticket, its end as the access rules set it
+/// at the open (never later than the caller asked), and the tools the proxy
+/// was given last.
 #[derive(Debug)]
 pub struct OpenedVisit {
     pub bearer: String,
     pub expires_at: DateTime<Utc>,
+    pub tools: Vec<String>,
 }
 
 /// The rule asks for a second factor the caller did not give.
@@ -1216,15 +1225,20 @@ async fn open_via_ipc(
         identity_signing_key,
     };
 
+    let sent = open_req.allowed_tools.clone().unwrap_or_default();
     match proxy.open_session(open_req).await {
-        Ok(opened) if opened.success => match confirmed(state, session_uuid).await {
-            Ok(end) => {
+        Ok(opened) if opened.success => match confirmed(state, session_uuid, &sent).await {
+            Ok((end, tools)) => {
                 let sooner = end.filter(|end| *end < expires_at);
                 if let Some(end) = sooner {
                     crate::services::mcp_recheck::push_end(state, session_uuid, end);
                 }
                 let expires_at = sooner.unwrap_or(expires_at);
-                Ok(Some(OpenedVisit { bearer, expires_at }))
+                Ok(Some(OpenedVisit {
+                    bearer,
+                    expires_at,
+                    tools,
+                }))
             }
             Err(reason) if reason == REASON_OPEN_NOT_CONFIRMED => {
                 tracing::warn!(session_id = %session_uuid, "MCP visit open on the proxy but not confirmed by the database: closed");
