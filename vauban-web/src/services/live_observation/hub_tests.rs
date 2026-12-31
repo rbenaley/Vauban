@@ -1179,7 +1179,10 @@ async fn battle_session_end_races_with_joins() {
             })
             .collect();
         tokio::task::yield_now().await;
-        owner.ack(owner.notice_rx.borrow().generation);
+        // Read first, then acknowledge: a borrow still held while `ack` waits
+        // for the state blocks for ever against a join that announces itself.
+        let generation = owner.notice_rx.borrow().generation;
+        owner.ack(generation);
         owner.session_ended();
         drop(owner);
         for joiner in joiners {
