@@ -1087,10 +1087,7 @@ disables or deletes an account is also noted on its visits
 before included: they never judge that cut either. The author columns
 (`decision_by_id`, `decision_removal_by_id`) reference `users` with no
 action: users are soft-deleted, and a hard delete of a decision's
-author is refused while the decision is on record. Migration
-`20261217090000_proxy_session_removal_author_backfill` moves removal
-authors stamped before the upgrade (live, undecided MCP visits with
-`decision_by_id` set) into `decision_removal_by_id`. The first decision of a visit
+author is refused while the decision is on record. The first decision of a visit
 wins: a later, stale cut never
 overwrites its `decision_id` or author. A cut made by web's MCP recheck
 (`mcp_recheck::terminate_mcp_with_actor`: rule changes, tool
@@ -3446,7 +3443,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | A classic approval and a mission: a classic approval never settles a mission step of the same digest; one waiting while a mission starts meets the mission (`battle_a_classic_approval_never_settles_a_mission_step_of_the_same_digest`, `battle_a_classic_approval_waiting_while_a_mission_starts_meets_the_mission`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs` |
 | The kill switch: a terminate never waits behind its visit's stalled decision (`battle_a_terminate_never_waits_behind_its_visits_stalled_decision`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
 | A plan approved while the call waits on the record of an expired pending runs its step, then the same call is answered from the cache (`battle_a_plan_approved_while_the_call_waits_runs_its_step_then_replays_it`) | `vauban-proxy-mcp/src/main.rs` |
-| The decision author keys are validated while visits are written (`battle_the_author_keys_are_validated_while_visits_are_written`) | `vauban-db/tests/migrate_runner_test.rs` |
+| The upgrade is one migration and ends like a new database (`a_database_of_the_released_version_gets_one_migration`); one that ran the development branch has nothing to do (`a_database_that_ran_the_branch_has_nothing_to_do`); a failed one changes nothing (`an_upgrade_that_fails_leaves_nothing_half_done`) | `vauban-db/tests/migrate_runner_test.rs` |
 | Ticket never cached: not applicable, a response header writes no shared row | — |
 | Review mails to supervisors: not applicable, the lookup only reads; two queues of one event are already one row (deterministic `event_id`, `Duplicate`) | — |
 | The vault pipe under stress: a wedged vault never blocks a one-thread runtime past the deadline (`battle_a_wedged_vault_pipe_never_blocks_the_runtime_past_the_deadline`); an answer after the deadline never reaches a later open (`battle_an_answer_after_the_deadline_never_reaches_a_later_open`); forged and genuine opens racing on one vault pipe each get their own verdict and secret, one critical line per forgery (`battle_forged_and_genuine_opens_on_one_vault_pipe_each_get_their_own_verdict`) | `vauban-proxy-mcp/src/vault.rs`, `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
@@ -3595,7 +3592,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Ticket never cached: a granted Connect (full page and HTMX) shows the `vbw_` ticket with `Cache-Control: no-store`, and so does a granted hop 1 (`connect_mcp_ticket_page_is_never_stored`, `hop1_ticket_response_is_never_stored`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs` |
 | The schema says that a rule without tools grants none (`the_schema_says_that_a_rule_without_tools_grants_none`) | `vauban-db/tests/migrate_runner_test.rs` |
 | The upgrade keeps the journal digest of recordings already indexed (`the_recordings_indexed_before_the_upgrade_keep_their_digest`) | `vauban-db/tests/migrate_runner_test.rs` |
-| The `20261216190000` rollback never drops a kept removal author (`a_rollback_never_drops_a_kept_removal_author`); the `20261216090000` rollback never drops a kept decision author (`a_rollback_never_drops_a_kept_decision_author`) | `vauban-db/tests/migrate_runner_test.rs` |
+| The rollback never drops a kept removal author (`a_rollback_never_drops_a_kept_removal_author`) and never drops a kept decision author (`a_rollback_never_drops_a_kept_decision_author`) | `vauban-db/tests/migrate_runner_test.rs` |
 | A secret the vault does not open, through the real open and discovery handlers, the upstream connection never claimed: a forged bearer, a forged identity key and a forged discovery bearer are refused and audited as `vault_refused_seal` (`attack_a_forged_bearer_the_vault_refuses_is_audited_before_the_upstream`, `attack_a_forged_identity_key_the_vault_refuses_is_audited_before_the_upstream`, `attack_a_forged_bearer_in_a_discovery_is_audited_before_the_upstream`); a vault error refuses with an `mcp_secret_unopened` line, no forgery, and still refuses when the audit is down (`a_vault_error_refuses_the_open_with_a_line_that_is_no_forgery`, `a_vault_error_the_audit_cannot_record_still_refuses`); a vault that goes away or stays silent fails the open promptly, "try again", `vault_unavailable` (`a_vault_that_goes_away_fails_the_open_promptly_with_a_retryable_reason`, `a_silent_vault_fails_the_open_past_the_deadline`); a key that opens to no seed refuses (`an_identity_key_that_opens_to_no_seed_refuses_the_open`) | `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
 | Decisions told as they happened: every end of a decision and of a request reaches web (`gwt_a_decision_is_reported_as_what_it_did`, `gwt_a_request_of_a_silent_agent_closes_on_time`); one not applied goes back to the supervisors (`attack_a_decision_not_applied_goes_back_to_the_supervisors`); a refused request is not recorded as expired (`attack_a_refused_request_is_never_recorded_as_expired`); one expiring during its decision is not approved (`attack_a_request_expiring_during_its_decision_is_not_approved`); a cut visit opens none (`attack_a_cut_visit_opens_no_request`); one whose visit ends meanwhile is never listed (`attack_a_request_of_a_visit_that_ends_meanwhile_is_never_listed`, `battle_a_request_never_opens_after_the_end_that_closed_it`); another plan for a waiting call is said not read (`gwt_another_plan_for_a_waiting_call_is_said_not_read`) | `vauban-proxy-mcp/src/mcp_mission_tests.rs` |
 | The supervisor, the audit and the mail say what the proxy did (`gwt_the_supervisor_the_audit_and_the_mail_say_what_the_proxy_did`); a closed request never comes back to the list (`attack_a_closed_request_never_comes_back_to_the_list`); a page closed during a decision loses nothing (`attack_a_page_closed_during_a_decision_loses_nothing`); a decision not confirmed in time is never said recorded (`attack_a_decision_not_confirmed_is_never_said_recorded`) | `vauban-web/tests/web/mcp_hitl_decide_e2e_test.rs` |
@@ -3869,38 +3866,28 @@ what an auditor looks for afterwards.
 ### 14.1 Order
 
 1. **Run `vauban-supervisor migrate` first**, before any new binary
-   starts. The new web reads columns an older schema lacks. The
-   migrations this release adds:
-   - `20261216090000_proxy_session_decision_by`
-   - `20261216170000_mcp_mandates_version`
-   - `20261216190000_proxy_session_decision_removal_by`
-   - `20261216190100_contestation_overturn_without_group` (an overturn
-     no longer needs a group to restore)
-   - `20261217090000_proxy_session_removal_author_backfill` (moves the
-     removal authors stamped before the upgrade into
-     `decision_removal_by_id`)
-   - `20261217090100_proxy_session_decision_authors_kept` (a decision's
-     authors reference `users` with no action; the two keys are added
-     `NOT VALID`, so the table is locked only for the swap, without a
-     scan)
-   - `20261217090200_proxy_session_decision_authors_validated`
-     (validates those two keys in its own transaction, under `SHARE
-     UPDATE EXCLUSIVE`, while visits are still read and written; a
-     no-op on a database that already ran the earlier, validated form
-     of `20261217090100`)
-   - `20261226130000_removed_group_kept_as_record` (the group a cut took
-     away and the group an overturn gave back are records, no longer
-     foreign keys: such a group can be deleted). It was numbered
-     `20261226120000` on the development branch, the number of
-     `asset_api_key_provenance`: a database that ran the branch before
-     the merge skips that one. Delete that row of
-     `__diesel_schema_migrations`, then migrate again
-   - `20261226150000_mcp_recording_seals` (the digests of MCP recordings,
-     §8)
-   - `20261227090000_mcp_rule_tools_comment` (the text that describes
-     `access_rules.mcp_allowed_tools`; no data)
-   - `20261228090000_mcp_recording_dispute` (keeps that two seals of an MCP
-     recording disagreed, §8)
+   starts. The new web reads columns an older schema lacks. This
+   release adds one migration,
+   `20261228090000_mcp_decisions_and_recording_seals`. It runs in one
+   transaction: a failure changes nothing, and the same command ends the
+   work once the cause is gone. It locks `proxy_sessions` while it runs,
+   so run it with Vauban stopped (the package does). It adds:
+   - who cut a visit and whose group removal took its source
+     (`proxy_sessions.decision_by_id`, `decision_removal_by_id`), who
+     reference `users` with no action;
+   - the order of a mission's states (`mcp_mandates.version`);
+   - the group a cut took away and the group an overturn gave back as
+     records, no longer foreign keys: such a group can be deleted, and an
+     overturn no longer needs a group to restore;
+   - the digests of MCP recordings, and that two of their seals disagreed
+     (`mcp_recording_seals`, §8); recordings already indexed keep the
+     digest of their journal;
+   - the text that describes `access_rules.mcp_allowed_tools` (no data).
+
+   The development branch did the same in eleven steps, the last under
+   this number: a database that ran them all has nothing to do. One that
+   ran only some of them fails on what is already there: restore a backup
+   taken before them.
 2. **Stop Vauban, then label the MCP secrets** (§8, "Secrets labelled for
    their asset"). A web of the former version still running would save
    secrets the old way, and the former proxy cannot use a labelled one.
@@ -3988,49 +3975,29 @@ what an auditor looks for afterwards.
 
 ### 14.3 Rollback
 
-Migrations go down in the reverse order of their dates. Before any of the
-MCP ones dated `20261217` or earlier, two others go down first:
-`20261226120000_asset_api_key_provenance`, then `20261218120000_db_mandates`,
-which deletes every SQL asset, session and mandate. Prefer to keep the new
-schema, or to restore a backup taken before the upgrade.
+`20261228090000_mcp_decisions_and_recording_seals` is the last migration,
+so it goes down first and alone. Prefer to keep the new schema, or to
+restore a backup taken before the upgrade.
 
 The former versions do not know the label of an MCP secret: one would send
 it to the MCP server in front of the secret, or fail to open it. No command
 takes it off. After a rollback, restore the backup taken before the upgrade,
 or enter the upstream secrets again.
 
-Every down migration of this release loses something or refuses, but
-`20261227090000_mcp_rule_tools_comment`, which only puts a text back:
+Its down migration refuses, and changes nothing, while any visit keeps an
+author of its decision: "proxy_sessions holds decisions whose author is
+kept in decision_by_id; this rollback would lose it and the separation of
+duties it enforces. Refused.", or "proxy_sessions holds decisions whose
+group removal author is kept in decision_removal_by_id; this rollback would
+lose it and the separation of duties it enforces. Refused.". With none kept:
 
-- `20261228090000_mcp_recording_dispute` drops which recordings had two
-  seals that disagreed; those the audit log heard of stay marked.
-- `20261226150000_mcp_recording_seals` drops the digests kept for the MCP
-  recordings; the WORM log still holds them.
-- `20261226130000_removed_group_kept_as_record` puts the two foreign
-  keys back as `NOT VALID`: rows that name a deleted group stay, and a
-  group that cut a visit can no longer be deleted.
-- `20261217090200_proxy_session_decision_authors_validated` does
-  nothing (`20261217090100`'s down puts the keys back).
-- `20261217090100_proxy_session_decision_authors_kept` puts back
-  `ON DELETE SET NULL` on the two author columns: a hard delete of an
-  author then clears it, and that person is no longer excluded.
-- `20261217090000_proxy_session_removal_author_backfill` does nothing:
-  the moved authors stay in `decision_removal_by_id`.
-- `20261216190100_contestation_overturn_without_group` puts back the
-  overturn check as `NOT VALID`, so overturns already decided without a
-  group stay.
-- `20261216190000_proxy_session_decision_removal_by` refuses while any
-  visit keeps a removal author ("proxy_sessions holds decisions whose
-  group removal author is kept in decision_removal_by_id; this rollback
-  would lose it and the separation of duties it enforces. Refused.");
-  with none kept it drops `proxy_sessions.decision_removal_by_id`.
-- `20261216170000_mcp_mandates_version` drops `mcp_mandates.version`,
-  and what it held is lost.
-- `20261216090000_proxy_session_decision_by` refuses while any visit
-  keeps a decision author ("proxy_sessions holds decisions whose author
-  is kept in decision_by_id; this rollback would lose it and the
-  separation of duties it enforces. Refused."); with none kept it drops
-  `proxy_sessions.decision_by_id`.
+- `mcp_recording_seals` is dropped, with the digests of the MCP recordings
+  and which had two seals that disagreed; the WORM log still holds them;
+- the two foreign keys to the groups and the overturn check come back as
+  `NOT VALID`: rows that name a deleted group and overturns decided without
+  a group stay, and a group that cut a visit can no longer be deleted;
+- `mcp_mandates.version` and the two author columns are dropped;
+- the former text of `access_rules.mcp_allowed_tools` comes back.
 
 ### 14.4 What an auditor searches for
 
