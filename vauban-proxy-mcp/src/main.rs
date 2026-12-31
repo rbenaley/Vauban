@@ -417,7 +417,7 @@ struct GatewayInner {
     constraint_parts: HashMap<String, (shared::mcp_constraint_parts::Assembler, f64)>,
     /// `McpSessionSigningKey` blobs (vault ciphertext) waiting for their
     /// open, by visit, with when they arrived.
-    signing_keys: HashMap<String, (Vec<u8>, f64)>,
+    signing_keys: HashMap<String, (vault::IdentityKey, f64)>,
     /// `McpDiscoverIdentity` waiting for their discovery.
     discover_identities: discover_list::WaitingIdentities,
     /// When one was last dropped, too many being waiting.
@@ -503,7 +503,7 @@ impl GatewayState {
 
     /// Keep the signing key sent for a visit's coming open. Old or excess
     /// waiting keys are dropped (the open is then refused).
-    fn keep_signing_key(&self, session_id: String, key_blob: Vec<u8>, now: f64) {
+    fn keep_signing_key(&self, session_id: String, key: impl Into<vault::IdentityKey>, now: f64) {
         let mut g = self.lock_inner();
         g.signing_keys
             .retain(|_, (_, at)| now - *at <= PARTS_KEEP_SECS);
@@ -513,15 +513,15 @@ impl GatewayState {
             warn!(session_id = %session_id, "signing key dropped: too many visits waiting");
             return;
         }
-        g.signing_keys.insert(session_id, (key_blob, now));
+        g.signing_keys.insert(session_id, (key.into(), now));
     }
 
     /// The signing key sent for this visit, if one came; taken once.
-    fn take_signing_key(&self, session_id: &str) -> Vec<u8> {
+    fn take_signing_key(&self, session_id: &str) -> vault::IdentityKey {
         self.lock_inner()
             .signing_keys
             .remove(session_id)
-            .map(|(blob, _)| blob)
+            .map(|(key, _)| key)
             .unwrap_or_default()
     }
 
@@ -3361,7 +3361,7 @@ async fn handle_mcp(
         Ok(s) => s,
         Err(resp) => return resp.into_response(),
     };
-    let body = match read {
+    let mut body = match read {
         Ok(body) => body,
         Err(request_body::Unread::Rejected(rejection)) => return *rejection,
         // Refused before it is parsed, so its method is not known.
@@ -3385,6 +3385,7 @@ async fn handle_mcp(
             .await;
         }
     };
+    request_body::drop_client_meta(&mut body);
     // The ticket verified: this request may renew its tunnel's activity.
     if let Some(Extension(verified)) = &verified {
         verified.mark();
@@ -3394,7 +3395,10 @@ async fn handle_mcp(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let params = body.get("params").cloned().unwrap_or(json!({}));
+    // Read in place, never copied: a request may weigh several megabytes, and
+    // it is kept until the server answers.
+    let nothing = json!({});
+    let params = body.get("params").unwrap_or(&nothing);
     // A tunnel visit reached on the direct door is refused before
     // anything else reads the request: no bound, no slot, no policy
     // refusal is counted for it. Recorded (coalesced like any retryable
@@ -3412,7 +3416,7 @@ async fn handle_mcp(
             data: None,
         };
         let status = StatusCode::UNAUTHORIZED;
-        return refuse_request(&state, &sess, &method, &params, req_id, status, refusal).await;
+        return refuse_request(&state, &sess, &method, params, req_id, status, refusal).await;
     }
     // What the server would receive unbounded, or could not answer, is
     // refused before anything echoes it: a refused or missing `id` gets
@@ -3430,14 +3434,14 @@ async fn handle_mcp(
             data: Some(json!({ "reason": b.reason, "key": b.key, "message": b.message })),
         };
         let status = StatusCode::BAD_REQUEST;
-        return refuse_request(&state, &sess, &method, &params, req_id, status, refusal).await;
+        return refuse_request(&state, &sess, &method, params, req_id, status, refusal).await;
     }
     let req_id = body.get("id").cloned().unwrap_or(Value::Null);
     // One visit holds a bounded share of the relay: past it the request is
     // answered busy at once, recorded, and never counted as a policy
     // refusal. The slot is given back when the request ends.
     let Some(_slot) = state.visit_slots.take(&sess.session_id) else {
-        return refuse_busy_visit(&state, &sess, &method, &params, req_id).await;
+        return refuse_busy_visit(&state, &sess, &method, params, req_id).await;
     };
 
     // Refused before any gate reads the request, and recorded like any
@@ -3472,13 +3476,13 @@ async fn handle_mcp(
             message: message.into(),
             data,
         };
-        return refuse_request(&state, &sess, &method, &params, req_id, status, refusal).await;
+        return refuse_request(&state, &sess, &method, params, req_id, status, refusal).await;
     }
 
     // A key the server could read differently from Vauban never passes:
     // the request is refused before the visit reads its fields.
     if let Err(refused) = request_body::check_request_keys(&method, &body) {
-        return refuse_unknown_key(&state, &sess, &method, &params, req_id, refused).await;
+        return refuse_unknown_key(&state, &sess, &method, params, req_id, refused).await;
     }
 
     // Answered by Vauban, paused visit included: it says this connection
@@ -3519,7 +3523,7 @@ async fn handle_mcp(
                 .into_response();
         }
         if sess.clientinfo_pin {
-            match ClientInfo::from_params(&params) {
+            match ClientInfo::from_params(params) {
                 None => {
                     let reason = "missing_client_info";
                     let ended = Always(|| state.terminate_session(&sess.session_id, reason));
@@ -3575,7 +3579,7 @@ async fn handle_mcp(
                     data: Some(json!({ "reason": why })),
                 };
                 let status = StatusCode::OK;
-                return refuse_request(&state, &sess, &method, &params, req_id, status, refusal)
+                return refuse_request(&state, &sess, &method, params, req_id, status, refusal)
                     .await;
             }
         };
@@ -3740,7 +3744,7 @@ async fn handle_mcp(
             && let Some(a) = args.as_ref()
             && let Err(refused) = request_body::check_declared_spelling(a, &constraint.input_schema)
         {
-            return refuse_unknown_key(&state, &sess, &method, &params, req_id, refused).await;
+            return refuse_unknown_key(&state, &sess, &method, params, req_id, refused).await;
         }
         if let Some(constraint) = sess.tool_constraints.get(name)
             && let Err(refusal) = validate_tool_args(constraint, args.as_ref())
@@ -3763,14 +3767,14 @@ async fn handle_mcp(
         let barred = mission_memory::is_barred(&state, &sess.session_id, &key);
         let (needs_hitl, require_plan) = (needs_hitl || barred, require_plan || barred);
         if mandate::pep_enter_hitl(needs_hitl, live_mandate.as_ref()) {
-            let pending_id = extract_pending_id(&params);
+            let pending_id = extract_pending_id(params);
             let gate = handle_hitl_tools_call(
                 &state,
                 &sess,
                 &req_id,
                 name,
                 args.as_ref(),
-                &params,
+                params,
                 pending_id.as_deref(),
                 mandate::pep_treat_as_require_plan(require_plan, live_mandate.as_ref()),
             )
@@ -3834,10 +3838,8 @@ async fn handle_mcp(
                 .or_else(|| live_tool_refusal(&state, &sess.session_id, &call_tool_name))
         })
         .flatten();
-    let call_args = params
-        .get("arguments")
-        .cloned()
-        .map(|a| mandate::strip_vauban_args(&a));
+    // As the server gets them: without `vauban`.
+    let call_args = upstream_body.pointer("/params/arguments");
     if let Some((refusal, reason)) = stopped {
         warn!(session_id = %sess.session_id, tool = %call_tool_name, reason = %reason, "tools/call stopped before relay");
         step.settle(mandate::StepOutcome::NotSent).await;
@@ -3846,17 +3848,13 @@ async fn handle_mcp(
             &sess,
             req_id,
             &call_tool_name,
-            call_args.as_ref(),
+            call_args,
             refusal,
             &reason,
         )
         .await;
     }
     if method == "tools/call" && sess.upstream_stream.is_some() {
-        let args = params
-            .get("arguments")
-            .cloned()
-            .map(|a| mandate::strip_vauban_args(&a));
         let decision = if hitl_allow.is_some() {
             "hitl_allow"
         } else {
@@ -3872,7 +3870,7 @@ async fn handle_mcp(
                 sess.user_id.as_deref(),
                 &call_tool_name,
                 decision,
-                args.as_ref(),
+                call_args,
                 forwarded,
             )
             .await
@@ -3915,7 +3913,7 @@ async fn handle_mcp(
 
     // A call is checked again once it holds the connection.
     let recheck = (method == "tools/call").then(|| {
-        relay_recheck::CallRecheck::new(&call_tool_name, call_args.as_ref(), hitl_allow.is_some())
+        relay_recheck::CallRecheck::new(&call_tool_name, call_args, hitl_allow.is_some())
             .with_ticket(ticket.is_some())
             .with_step(mission.clone())
             .marking(step.sent_mark())
@@ -3961,14 +3959,7 @@ async fn handle_mcp(
                 step.settle(mandate::StepOutcome::NotSent).await;
                 if let Some(found) = recheck.as_ref().and_then(relay_recheck::CallRecheck::take) {
                     return relay_recheck::answer(
-                        &state,
-                        &headers,
-                        &sess,
-                        req_id,
-                        &method,
-                        &params,
-                        found,
-                        call_args.as_ref(),
+                        &state, &headers, &sess, req_id, &method, params, found, call_args,
                     )
                     .await;
                 }
@@ -4632,15 +4623,19 @@ fn install_if_live(
 /// here, never kept in clear beyond the signer.
 async fn sign_identity(
     vault: Option<&Arc<VaultDecryptClient>>,
-    signing_key: Vec<u8>,
+    signing_key: vault::IdentityKey,
     user_id: &str,
     user_name: &str,
     session_id: &str,
     asset_id: &str,
 ) -> Result<identity_jwt::IdentitySigner, vault::SecretError> {
-    let seed = vault::materialise_identity_seed(vault, signing_key, asset_id).await?;
-    identity_jwt::IdentitySigner::from_seed_b64(&seed, user_id, user_name, session_id, asset_id)
-        .map_err(vault::SecretError::Failed)
+    let seed = vault::materialise_identity_seed(vault, signing_key.blob, asset_id).await?;
+    let signer = identity_jwt::IdentitySigner::from_seed_b64(
+        &seed, user_id, user_name, session_id, asset_id,
+    )
+    .map_err(vault::SecretError::Failed)?;
+    vault::check_public_key(&signer, &signing_key.public_key)?;
+    Ok(signer)
 }
 
 /// Write the WORM line of a refused secret;
@@ -4759,7 +4754,7 @@ async fn handle_mcp_session_open(
 /// its constraint parts): taken when the open is read, so a message sent
 /// after it (an update's parts) is never mixed into it.
 struct OpenParts {
-    signing_key: Vec<u8>,
+    signing_key: vault::IdentityKey,
     constraints: Result<String, String>,
 }
 
@@ -4775,7 +4770,7 @@ impl OpenParts {
                 constraints: state.take_constraints(session_id, tool_constraints_json.clone()),
             },
             _ => Self {
-                signing_key: Vec::new(),
+                signing_key: Default::default(),
                 constraints: Err("not an open".into()),
             },
         }
@@ -4901,7 +4896,7 @@ async fn open_with_parts(
 
     // Every secret must be there and be ciphertext before the vault is
     // asked. Audited.
-    let identity_key = identity.is_some().then_some(signing_key.as_slice());
+    let identity_key = identity.is_some().then_some(signing_key.blob.as_slice());
     if let Err(refused) = vault::check_open_secrets(&credential_blob, identity_key) {
         let kind = refused.secret.as_str();
         warn!(
@@ -6216,18 +6211,22 @@ async fn on_web_message(ctx: &WebIpc, msg: Message) {
             session_id,
             user_name,
             key_blob,
+            public_key,
         } => {
             let who = discover_list::DiscoverIdentity {
                 user_name,
                 key_blob,
+                public_key,
             };
             state.keep_discover_identity(session_id, who, unix_now());
         }
         Message::McpSessionSigningKey {
             session_id,
-            key_blob,
+            key_blob: blob,
+            public_key,
         } => {
-            state.keep_signing_key(session_id, key_blob, unix_now());
+            let key = vault::IdentityKey { blob, public_key };
+            state.keep_signing_key(session_id, key, unix_now());
         }
         Message::McpToolDefinitionDriftAck {
             asset_id,
@@ -7073,12 +7072,17 @@ mod gwt_tests {
             .find("audit JSONL intent sync failed; tools/call not sent")
             .expect("tools/call intent JSONL sync path");
         let window = &src[start.saturating_sub(1_000)..start];
+        // What is recorded is what is sent: the arguments of the body rebuilt
+        // for the server, which carries no `arguments.vauban`.
         assert!(
-            window.contains("strip_vauban_args")
-                && window.contains("args.as_ref()")
-                && window.contains("record_tool_call_intent"),
+            window.contains("call_args,") && window.contains("record_tool_call_intent"),
             "tools/call intent JSONL must record arguments after stripping arguments.vauban"
         );
+        let sent = r#"let call_args = upstream_body.pointer("/params/arguments");"#;
+        assert!(src[..start].contains(sent));
+        let body = json!({"id": 1, "params": {"name": "t", "arguments": {"a": 1, "vauban": {}}}});
+        let rebuilt = request_body::upstream_request_body("tools/call", &body);
+        assert_eq!(rebuilt.pointer("/params/arguments"), Some(&json!({"a": 1})));
     }
 
     /// Findings 1/8: the intent line is synced before the upstream POST, and

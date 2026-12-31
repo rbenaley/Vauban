@@ -1074,3 +1074,232 @@ async fn a_closing_in_doubt_keeps_its_author() {
     assert_eq!(stamp_of(&mut conn, visit).await.0, None);
     test_db::cleanup(&mut conn).await;
 }
+
+/// SECURITY (separation of duties): the database does not name the
+/// administrator who cuts a visit, then answers again for the cut itself. The
+/// visit ends, their UUID is on it, and they are an author of the decision.
+#[tokio::test]
+#[serial]
+async fn attack_an_author_the_database_did_not_name_is_kept_with_the_cut() {
+    use vauban_web::services::access_contestation as svc;
+    use vauban_web::services::session_termination::{
+        CUT_BY_UNREAD, decided_by, terminate_live_session,
+    };
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let owner = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_out_o")).await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("ca_out_u")).await;
+    let state = &app.app_state;
+    let away = crate::web::mcp_failure_paths_e2e_test::dead_pool(app);
+
+    // Cut by the service, then by the recheck: both say who may have done it.
+    for by_recheck in [false, true] {
+        let author =
+            create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_out_a")).await;
+        let who = author.user.uuid.to_string();
+        let visit = live_visit(&mut conn, user.user.id, owner.user.id).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(visit)))
+            .set(proxy_sessions::metadata.eq(json!({"kept": 1})))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let by = decided_by(&away, &who).await;
+        assert_eq!(by, None);
+        if by_recheck {
+            vauban_web::services::mcp_recheck::terminate_live_mcp_on_proxy_restart(state).await;
+        } else {
+            let live = svc::load_session_by_uuid(state, visit).await.unwrap();
+            terminate_live_session(state, &live, "user_terminated", by)
+                .await
+                .unwrap();
+        }
+        // The database is back; the note goes with time only.
+        assert_eq!(decided_by(state, &who).await, Some(author.user.id));
+        vauban_web::services::session_termination::forget_unread_authors_for_tests();
+        assert_eq!(cut_of(&mut conn, visit).await, ("terminated".into(), None));
+        let noted: serde_json::Value = proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(visit))
+            .select(proxy_sessions::metadata)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(noted[CUT_BY_UNREAD], json!([who]), "{by_recheck}: {noted}");
+        assert_eq!(noted["kept"], 1);
+        let authors = svc::decision_authors_of(state, visit).await;
+        assert!(authors.contains(&author.user.id), "{authors:?}");
+    }
+    let after = live_visit(&mut conn, user.user.id, owner.user.id).await;
+    let live = svc::load_session_by_uuid(state, after).await.unwrap();
+    let ended = terminate_live_session(state, &live, "user_terminated", None).await;
+    assert!(ended.is_ok());
+    let row = svc::load_session_by_uuid(state, after).await.unwrap();
+    assert!(
+        row.metadata.get(CUT_BY_UNREAD).is_none(),
+        "{}",
+        row.metadata
+    );
+    test_db::cleanup(&mut conn).await;
+}
+
+/// SECURITY: a decision whose author is still not known is judged by nobody;
+/// once they are, by anybody else.
+#[tokio::test]
+#[serial]
+async fn attack_a_contestation_whose_author_is_unknown_is_judged_by_nobody() {
+    use vauban_web::services::access_contestation as svc;
+    use vauban_web::services::session_termination::CUT_BY_UNREAD;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let state = &app.app_state;
+    let author = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_un_a")).await;
+    let approver = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_un_p")).await;
+    let judge = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_un_j")).await;
+    let (row, _) =
+        crate::web::mcp_contestation_claims_e2e_test::contested(app, &mut conn, approver.user.id)
+            .await;
+    let who = author.user.uuid.to_string();
+    let nobody = Uuid::new_v4().to_string();
+    for (noted, by, refused) in [
+        (
+            json!([who, nobody]),
+            judge.user.id,
+            Some(svc::AUTHOR_UNKNOWN),
+        ),
+        (json!(["x"]), judge.user.id, Some(svc::AUTHOR_UNKNOWN)),
+        (json!([1]), judge.user.id, Some(svc::AUTHOR_UNKNOWN)),
+        (json!(who), judge.user.id, Some(svc::AUTHOR_UNKNOWN)),
+        (json!([who]), author.user.id, Some("a decision you made")),
+        (json!([who, who]), judge.user.id, None),
+    ] {
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(row.session_uuid)))
+            .set(proxy_sessions::metadata.eq(json!({ CUT_BY_UNREAD: noted })))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let claimed = svc::claim_contestation(state, row.uuid, by).await;
+        match refused {
+            Some(why) => {
+                let said = claimed.unwrap_err().to_string();
+                assert!(said.contains(why), "{noted}: {said}");
+            }
+            None => assert_eq!(claimed.unwrap().claimed_by_id, Some(judge.user.id)),
+        }
+    }
+    test_db::cleanup(&mut conn).await;
+}
+
+/// SECURITY: the note of an author lasts as long as their action and the tries
+/// it left to the background, though the database names them again meanwhile
+/// for another request: the action itself still does not know them.
+#[tokio::test]
+#[serial]
+async fn attack_a_second_request_does_not_make_the_first_cut_anonymous() {
+    use vauban_web::services::access_contestation as svc;
+    use vauban_web::services::mcp_change::change;
+    use vauban_web::services::session_termination::{
+        CUT_BY_UNREAD, acting, decided_by, terminate_live_session, while_acting,
+    };
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let author = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_two_a")).await;
+    let owner = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_two_o")).await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("ca_two_u")).await;
+    let state = &app.app_state;
+    let who = author.user.uuid.to_string();
+    let mut visits = Vec::new();
+    for _ in 0..3 {
+        visits.push(live_visit(&mut conn, user.user.id, owner.user.id).await);
+    }
+    let cut = async |visit: Uuid| {
+        let live = svc::load_session_by_uuid(state, visit).await.unwrap();
+        terminate_live_session(state, &live, "asset_deleted", None)
+            .await
+            .unwrap();
+        svc::load_session_by_uuid(state, visit)
+            .await
+            .unwrap()
+            .metadata
+    };
+
+    let away = crate::web::mcp_failure_paths_e2e_test::dead_pool(app);
+    let first = acting(&away, &who).await;
+    assert!(first.is_some());
+    // What the first action leaves to the background, as `end_all` does.
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let (done, over) = tokio::sync::oneshot::channel::<()>();
+    while_acting(first, async {
+        std::mem::drop(tokio::spawn(change(async {
+            let _ = wait.await;
+            let _ = done.send(());
+        })));
+    })
+    .await;
+
+    // The database is back, and the same person sends another request.
+    assert!(acting(state, &who).await.is_some());
+    assert_eq!(decided_by(state, &who).await, Some(author.user.id));
+    assert_eq!(cut(visits[0]).await[CUT_BY_UNREAD], json!([who]));
+    assert_eq!(
+        svc::decision_authors_of(state, visits[0]).await,
+        [author.user.id]
+    );
+
+    // Over: still noted, for the background check that may cut the rest.
+    go.send(()).unwrap();
+    over.await.unwrap();
+    assert_eq!(cut(visits[1]).await[CUT_BY_UNREAD], json!([who]));
+    vauban_web::services::session_termination::forget_unread_authors_for_tests();
+    assert!(cut(visits[2]).await.get(CUT_BY_UNREAD).is_none());
+    test_db::cleanup(&mut conn).await;
+}
+
+/// SECURITY: an account is closed and the database goes away before its MCP
+/// visit is ended. The visit ends once it answers, as the decision of the
+/// administrator who closed the account, not of nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn attack_an_account_closed_during_an_outage_ends_its_visit_with_its_author() {
+    use vauban_web::services::mcp_change::change;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    test_db::cleanup(&mut conn).await;
+    let closer = create_admin_user(&mut conn, &app.auth_service, &unique_name("ca_cl_a")).await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("ca_cl_u")).await;
+    let visit = live_visit(&mut conn, user.user.id, closer.user.id).await;
+    // The row is held, and the statements that wait for it are cancelled: the
+    // database refuses the first tries.
+    let id: i32 = proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(visit))
+        .select(proxy_sessions::id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let mut hold = RowHold::take(app, "proxy_sessions", id).await;
+    let state = &app.app_state;
+    let close = change(
+        vauban_web::services::rule_revoke::end_visits_of_closed_account(
+            state,
+            user.user.id,
+            "account_deactivated",
+            Some(closer.user.id),
+        ),
+    );
+    let refuse = async {
+        hold.cancel_waiter("UPDATE \"proxy_sessions\"").await;
+        hold.commit().await;
+    };
+    let (ended, ()) = tokio::join!(close, refuse);
+    assert_eq!(ended, 0, "not by the first try");
+    let mut now = cut_of(&mut conn, visit).await;
+    for _ in 0..200 {
+        if now.0 == "terminated" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        now = cut_of(&mut conn, visit).await;
+    }
+    assert_eq!(now, ("terminated".to_string(), Some(closer.user.id)));
+    test_db::cleanup(&mut conn).await;
+}

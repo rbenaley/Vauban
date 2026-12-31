@@ -6,13 +6,19 @@
 //! their own; the loop only hands the socket over. A few at a time:
 //! [`MAX_CONNECTS`] in all, [`MAX_CONNECTS_PER_SERVER`] to one server, so one
 //! silent server does not hold every place.
+//!
+//! The system's resolver takes no time limit and may keep its caller for half
+//! a minute. It runs in a thread apart ([`Lookups`]): a connection waits for
+//! it within its own time, then gives its place back, and the connections that
+//! ask for one name share one lookup. A silent DNS server holds one thread a
+//! name, never the places of the other servers.
 
 use crate::tcp_resolve::{self, AddrDecision};
 use crate::{ChildState, McpConnectBudget};
 use shared::ipc::send_fd_now;
 use shared::messages::Message;
 use std::collections::{HashMap, VecDeque};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,6 +29,10 @@ use tracing::{debug, error, info, warn};
 pub const MAX_CONNECTS: usize = 64;
 /// Of these, to one `(host, port)`.
 pub const MAX_CONNECTS_PER_SERVER: usize = 16;
+
+/// Names being resolved at once. One stays until the system answers, also when
+/// nobody waits for it any more.
+pub const MAX_LOOKUPS: usize = 32;
 
 /// What an open reads back while the MCP proxy is stopped: nobody would take
 /// the connection.
@@ -50,7 +60,69 @@ struct Done {
     result: Result<(TcpStream, SocketAddr), String>,
 }
 
+type Found = Result<Vec<SocketAddr>, String>;
+type Resolver = dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync;
+
+/// The names being resolved, and who waits for each.
+#[derive(Clone)]
+struct Lookups {
+    waiting: Arc<Mutex<HashMap<String, Vec<Sender<Found>>>>>,
+    resolver: Arc<Resolver>,
+}
+
+impl Lookups {
+    /// The addresses of `host`, waited for `within` at most. The lookup goes
+    /// on after that, and the next connection to `host` joins it.
+    fn find(&self, host: &str, port: u16, within: Duration) -> Found {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let name = host.to_ascii_lowercase();
+        let (tx, found) = channel();
+        let first = {
+            let mut waiting = lock(&self.waiting);
+            if let Some(others) = waiting.get_mut(&name) {
+                others.push(tx);
+                false
+            } else if waiting.len() >= MAX_LOOKUPS {
+                return Err(CONNECTS_BUSY.into());
+            } else {
+                waiting.insert(name.clone(), vec![tx]);
+                true
+            }
+        };
+        if first {
+            let (lookups, asked) = (self.clone(), name.clone());
+            let started = std::thread::Builder::new()
+                .name("mcp-lookup".into())
+                .spawn(move || {
+                    let found = (lookups.resolver)(&asked, port)
+                        .map_err(|e| format!("DNS resolution failed for {asked}: {e}"));
+                    let waiters = lock(&lookups.waiting).remove(&asked);
+                    for waiter in waiters.into_iter().flatten() {
+                        let _ = waiter.send(found.clone());
+                    }
+                });
+            if let Err(e) = started {
+                error!(error = %e, "mcp-lookup thread not started");
+                lock(&self.waiting).remove(&name);
+                return Err(CONNECTS_BUSY.into());
+            }
+        }
+        let mut addrs = found.recv_timeout(within).unwrap_or_else(|_| {
+            Err(format!(
+                "DNS resolution failed for {host}: no answer within {} s",
+                within.as_secs()
+            ))
+        })?;
+        // The others asked for the same name, maybe on another port.
+        addrs.iter_mut().for_each(|a| a.set_port(port));
+        Ok(addrs)
+    }
+}
+
 struct Inner {
+    lookups: Lookups,
     under_way: Mutex<HashMap<(String, u16), usize>>,
     done_tx: Sender<Done>,
     done_rx: Mutex<Receiver<Done>>,
@@ -72,8 +144,21 @@ impl std::fmt::Debug for McpConnects {
 
 impl Default for McpConnects {
     fn default() -> Self {
+        Self::resolving_with(tcp_resolve::resolve_tcp_targets)
+    }
+}
+
+impl McpConnects {
+    /// Connections whose names `resolver` resolves.
+    pub(crate) fn resolving_with(
+        resolver: impl Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+    ) -> Self {
         let (done_tx, done_rx) = channel();
         Self(Arc::new(Inner {
+            lookups: Lookups {
+                waiting: Arc::default(),
+                resolver: Arc::new(resolver),
+            },
             under_way: Mutex::default(),
             done_tx,
             done_rx: Mutex::new(done_rx),
@@ -124,8 +209,14 @@ impl McpConnects {
         })
     }
 
+    /// Names being resolved now.
+    #[cfg(test)]
+    pub(crate) fn lookups(&self) -> usize {
+        lock(&self.0.lookups.waiting).len()
+    }
+
     /// Open the connection `asked` for in a thread of its own, within
-    /// `whole` for all its addresses, those `refused` left out. `Err`: it
+    /// `whole` for its name and all its addresses, those `refused` left out. `Err`: it
     /// was not started, and why.
     pub fn start(
         &self,
@@ -142,14 +233,15 @@ impl McpConnects {
             .spawn(move || {
                 // Given back after the result is queued: no place free means
                 // no result still to come.
-                let _place = place;
+                let place = place;
                 let began = Instant::now();
-                let result = open(&asked, whole, refused);
+                let result = open(&place.connects.0.lookups, &asked, whole, refused);
                 let _ = done_tx.send(Done {
                     asked,
                     began,
                     result,
                 });
+                drop(place);
             })
             .map(drop)
             .map_err(|e| {
@@ -193,13 +285,15 @@ impl McpConnects {
 }
 
 fn open(
+    lookups: &Lookups,
     asked: &Asked,
     whole: Duration,
     refused: impl Fn(SocketAddr) -> bool,
 ) -> Result<(TcpStream, SocketAddr), String> {
-    let addrs = tcp_resolve::resolve_tcp_targets(&asked.host, asked.port)
-        .map_err(|e| format!("DNS resolution failed for {}: {e}", asked.host))?;
-    tcp_resolve::connect_within(&addrs, whole, |addr| {
+    let began = Instant::now();
+    let addrs = lookups.find(&asked.host, asked.port, whole)?;
+    let left = whole.saturating_sub(began.elapsed());
+    tcp_resolve::connect_within(&addrs, left, |addr| {
         if !refused(addr) {
             return AddrDecision::Accept;
         }

@@ -122,7 +122,6 @@ impl IdentitySigner {
 
     /// The public key an upstream verifies with: ML-DSA-65 then Ed25519,
     /// 1984 bytes, base64url without padding.
-    #[cfg(test)]
     pub fn public_key(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.key.public_key().to_bytes())
     }

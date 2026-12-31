@@ -183,7 +183,11 @@ async fn battle_a_visit_the_database_refuses_to_end_holds_back_no_other() {
                     None,
                 );
                 refusing_visit(app, stuck, 1, end).await;
-                assert_eq!(row(app, open).await.status, "active");
+                // Ended by itself a moment later, for the reason it was asked
+                // for: the check would say that its user is inactive.
+                all_end(app, &t.visits).await;
+                let ended = row(app, open).await.termination_reason;
+                assert_eq!(ended.as_deref(), Some("account_deactivated"));
             }
         }
         all_end(app, &[t.visits[0], t.visits[2]]).await;
@@ -458,7 +462,7 @@ async fn attack_an_account_closed_during_an_outage_keeps_no_visit() {
         } else {
             let state = own_pool(app.app_state.clone()).await;
             let work = close(state.clone());
-            losing_the_database(app, &state, "auth_sessions", work).await;
+            losing_the_database(app, &state, "proxy_sessions", work).await;
         }
         let kept = row(app, t.visits[0].1).await;
         assert_eq!(kept.status, "active", "{lost}");
@@ -989,6 +993,9 @@ async fn limit_the_layer_that_carries_an_action_bounds_its_body() {
             .layer(axum::middleware::from_fn_with_state(
                 dead_pool(app),
                 run_to_end,
+            ))
+            .layer(axum::middleware::from_fn(
+                crate::common::as_an_administrator,
             ));
         let mut req = Request::builder().method("POST").uri(&path);
         if announced {
@@ -1033,6 +1040,9 @@ async fn attack_an_action_nobody_can_name_still_goes_to_its_end() {
             .layer(axum::middleware::from_fn_with_state(
                 dead_pool(app),
                 vauban_web::middleware::run_to_end::run_to_end,
+            ))
+            .layer(axum::middleware::from_fn(
+                crate::common::as_an_administrator,
             ));
         let req = Request::builder().method("POST").uri(&path);
         let browser = tokio::spawn(router.oneshot(req.body(Body::empty()).unwrap()));

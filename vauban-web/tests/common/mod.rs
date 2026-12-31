@@ -35,6 +35,31 @@ pub fn identity_public_key() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pair.public_key().to_bytes())
 }
 
+/// For a layer tested alone: the request comes from an administrator, as the
+/// authentication and permission layers would say.
+pub async fn as_an_administrator(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    req.extensions_mut()
+        .insert(vauban_web::middleware::auth::AuthUser {
+            // Of nobody: the cuts of the other tests are not noted with it.
+            uuid: "administrator-of-a-layer-test".into(),
+            username: "admin".into(),
+            mfa_verified: true,
+            is_superuser: true,
+            is_staff: true,
+        });
+    req.extensions_mut()
+        .insert(vauban_web::auth::PermissionContext {
+            assets_manage: true,
+            access_rules_read: true,
+            groups_read: true,
+            ..Default::default()
+        });
+    next.run(req).await
+}
+
 /// Mapping compiled by [`TestApp::spawn_ldap_aggregation`].
 pub const TEST_AGGREGATION_MAPPING: &[u8] = b"\
 resolve user-attr memberOf\n\

@@ -13,10 +13,16 @@
 //! a user joins, is an action on MCP:
 //! it is in the audit log before it is made.
 //!
+//! Nothing is looked up for a caller the zone of the action refuses: this
+//! layer runs before the gates of the routes, and the time or the status of
+//! its answer would tell an MCP server from an identifier of nothing.
+//!
 //! Opening a visit is the exception: an open nobody waits for any more must
 //! end, not leave a visit behind, so the routes that open one are not here.
 
 use crate::AppState;
+use crate::auth::PermissionContext;
+use crate::services::session_termination;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header};
@@ -111,6 +117,24 @@ fn target(method: &Method, path: &str) -> Option<Target> {
         || path.starts_with(API_RULES)
         || path.starts_with(API_SESSIONS))
     .then_some(Target::Other)
+}
+
+/// Whether the gate of the zone lets the caller in: the least permission of
+/// the sub-tree, as its `route_layer` asks for it (`main.rs`). The API of the
+/// rules has none, and its actions ask for `access_rules:write` alone. Visits have no
+/// such gate: whoever is known may name one, and gets the same answer for one
+/// that is not theirs as for none.
+fn zone_admits(perms: &PermissionContext, target: Target, path: &str) -> bool {
+    match target {
+        Target::Rule(_) | Target::New if path.starts_with(API_RULES) => {
+            perms.access_rules_read || perms.access_rules_write
+        }
+        Target::Asset(_) | Target::New => perms.assets_manage,
+        Target::Rule(_) => perms.access_rules_read,
+        Target::Group(_) if path.starts_with("/assets/manage") => perms.assets_manage,
+        Target::Group(_) => perms.groups_read,
+        Target::Mcp | Target::Session(_) | Target::Other => true,
+    }
 }
 
 /// Whether the target is an MCP server, visit or rule, or a group with one.
@@ -244,17 +268,31 @@ pub async fn run_to_end(State(state): State<AppState>, req: Request, next: Next)
         return next.run(req).await;
     };
     let caller = req.extensions().get::<super::auth::AuthUser>();
-    if let Some(caller) = caller.map(|c| c.uuid.clone()) {
-        // Known from here on, whatever becomes of the database.
-        crate::services::session_termination::decided_by(&state, &caller).await;
-    }
+    let caller = caller.filter(|c| c.mfa_verified).map(|c| c.uuid.clone());
+    let perms = req.extensions().get::<PermissionContext>();
+    let (method, path) = (req.method(), req.uri().path());
+    // An API key is refused by its scope further in, too.
+    let key = req.extensions().get::<super::api_key::ApiKeyAuth>();
+    let admitted = perms.is_some_and(|p| zone_admits(p, target, path))
+        && key.is_none_or(|key| key.admits(method, path).is_ok());
+    let Some(caller) = caller.filter(|_| admitted) else {
+        // The gate of the route refuses it, before any lookup.
+        return next.run(req).await;
+    };
+    // Known from here on, whatever becomes of the database; not known, noted
+    // on every cut until the action and what it leaves behind are over.
+    let who = session_termination::acting(&state, &caller).await;
     let mut mcp = is_mcp(&state, target).await;
     let mut req = req;
     // A body that makes something: read it to know what. A rule changed over
     // the API may be given MCP the same way.
     let says_what = matches!(target, Target::New | Target::Group(_))
         || matches!(target, Target::Rule(_)) && req.uri().path().starts_with(API_RULES);
-    if mcp || (says_what && !over_the_limit(&req)) {
+    // Anybody may name a visit, and a provisioning key an asset it does not
+    // see: the body is read whether they exist or not, so that one too long,
+    // or never sent, is answered the same way.
+    let anybody_names = matches!(target, Target::Session(_) | Target::Asset(_));
+    if mcp || anybody_names || (says_what && !over_the_limit(&req)) {
         let (parts, body) = req.into_parts();
         let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -262,17 +300,19 @@ pub async fn run_to_end(State(state): State<AppState>, req: Request, next: Next)
         mcp = mcp
             || match target {
                 Target::Group(_) => names_an_mcp_server(&state, &bytes).await,
+                Target::Session(_) | Target::Asset(_) => false,
                 _ => makes_mcp(&bytes),
             };
         req = Request::from_parts(parts, Body::from(Bytes::clone(&bytes)));
     }
     if !mcp {
         let mut left = Left(Some(state));
-        let answer = next.run(req).await;
+        let answer = session_termination::while_acting(who, next.run(req)).await;
         left.0 = None;
         return answer;
     }
-    on_its_own_task(crate::services::mcp_change::change(next.run(req))).await
+    let action = session_termination::while_acting(who, next.run(req));
+    on_its_own_task(crate::services::mcp_change::change(action)).await
 }
 
 /// The client says its body is over the limit: the handler refuses it.
@@ -344,6 +384,59 @@ mod tests {
             let path = path.replace('U', ID);
             assert_eq!(target(&Method::POST, &path), want, "{path}");
             assert_eq!(target(&Method::GET, &path), None, "{path}");
+        }
+    }
+
+    /// Each zone asks for the permission its `route_layer` asks for, and a
+    /// caller without any is let in nowhere something is looked up.
+    #[test]
+    fn a_zone_admits_only_who_its_gate_admits() {
+        let none = PermissionContext::default();
+        let with = |set: fn(&mut PermissionContext)| {
+            let mut p = PermissionContext::default();
+            set(&mut p);
+            p
+        };
+        let assets = with(|p| p.assets_manage = true);
+        let rules = with(|p| p.access_rules_read = true);
+        let groups = with(|p| p.groups_read = true);
+        for (path, right) in [
+            ("/assets/manage/U/edit", &assets),
+            ("/assets/manage/new", &assets),
+            ("/assets/manage/groups/U/delete", &assets),
+            ("/api/v1/assets/manage", &assets),
+            ("/api/v1/assets/manage/U", &assets),
+            ("/assets/access/U/delete", &rules),
+            ("/api/v1/access-rules", &rules),
+            ("/api/v1/access-rules/U", &rules),
+            ("/accounts/groups/U/members", &groups),
+        ] {
+            let path = path.replace('U', ID);
+            let named = target(&Method::POST, &path).unwrap();
+            assert!(!zone_admits(&none, named, &path), "{path}");
+            for given in [&assets, &rules, &groups] {
+                assert_eq!(zone_admits(given, named, &path), given == right, "{path}");
+            }
+        }
+        // The API lets in who may write rules and not read them: their action
+        // reaches its end like another. The pages do not.
+        let writes = with(|p| p.access_rules_write = true);
+        for (path, admits) in [
+            ("/api/v1/access-rules", true),
+            ("/api/v1/access-rules/U", true),
+            ("/assets/access/U/delete", false),
+        ] {
+            let path = path.replace('U', ID);
+            let named = target(&Method::PUT, &path).unwrap();
+            assert_eq!(zone_admits(&writes, named, &path), admits, "{path}");
+        }
+        let main = include_str!("../main.rs");
+        for gate in [
+            "require_assets_manage",
+            "require_access_rules_read",
+            "require_groups_read",
+        ] {
+            assert!(main.contains(gate), "{gate}");
         }
     }
 

@@ -5564,6 +5564,9 @@ pub enum Message {
     McpSessionSigningKey {
         session_id: String,
         key_blob: Vec<u8>,
+        /// The public key the asset page shows (base64url). The proxy
+        /// refuses the open when it is not the one of the seed.
+        public_key: String,
     },
     /// Retired (index 152): sealed an MCP secret for its asset in a key
     /// domain of its own. Nobody sends it and every service ignores it; the
@@ -5600,13 +5603,15 @@ pub enum Message {
     },
     /// Who a discovery is made for (Web -> Proxy-MCP), sent before its
     /// `McpDiscover` when the asset forwards identity: the administrator's
-    /// name and the asset's signing key as vault ciphertext. The proxy signs
+    /// name, the asset's signing key as vault ciphertext and the public key
+    /// its page shows. The proxy signs
     /// the discovery's requests as it signs a visit's. Appended at END.
     McpDiscoverIdentity {
         /// The `session_id` of the discovery.
         session_id: String,
         user_name: String,
         key_blob: Vec<u8>,
+        public_key: String,
     },
 }
 

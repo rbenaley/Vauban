@@ -64,24 +64,180 @@ pub fn known_id(actor_uuid: &str) -> Option<i32> {
     known.get(actor_uuid).copied()
 }
 
+/// Key of an MCP visit's metadata: the UUID of each administrator whose
+/// action was underway when the visit was cut, and whose id the database did
+/// not give. The contestation reads them then ([`unread_on`]).
+pub const CUT_BY_UNREAD: &str = "cut_by_unread";
+
+/// How long an author whose id was not read is still noted on the cuts once
+/// their action is over: longer than the background check takes to see what
+/// it changed. One too many only keeps somebody who acted during the outage
+/// from judging those cuts.
+const UNREAD_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+
+struct Note {
+    until: std::time::Instant,
+    /// Actions of theirs that run, with the tries they left to the background
+    /// ([`Acting`]). None is forgotten before the last one ends.
+    held: usize,
+}
+
+type Unread = std::collections::HashMap<uuid::Uuid, Note>;
+
+/// The authors whose id could not be read.
+static UNREAD: std::sync::LazyLock<std::sync::Mutex<Unread>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
+
+fn unread() -> std::sync::MutexGuard<'static, Unread> {
+    let mut unread = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    unread.retain(|_, note| note.held > 0 || note.until > now);
+    unread
+}
+
+/// Somebody's action, from its first step to the last try it left to the
+/// background. When the database did not say who they are, every cut made
+/// meanwhile is noted with their UUID, also once it answers again: the action
+/// itself goes on without knowing them. When it did, the action knows them to
+/// its end, whatever [`KNOWN`] forgets.
+pub struct Acting {
+    who: uuid::Uuid,
+    id: Option<i32>,
+}
+
+impl Drop for Acting {
+    fn drop(&mut self) {
+        if self.id.is_none()
+            && let Some(note) = unread().get_mut(&self.who)
+        {
+            note.held = note.held.saturating_sub(1);
+            note.until = std::time::Instant::now() + UNREAD_FOR;
+        }
+    }
+}
+
+tokio::task_local! {
+    static ACTING: Option<std::sync::Arc<Acting>>;
+}
+
+/// The action that `actor_uuid` begins.
+pub async fn acting(state: &AppState, actor_uuid: &str) -> Option<std::sync::Arc<Acting>> {
+    let id = decided_by(state, actor_uuid).await;
+    let who = uuid::Uuid::parse_str(actor_uuid).ok()?;
+    if id.is_none() {
+        // Not there: no user has this UUID.
+        unread().get_mut(&who)?.held += 1;
+    }
+    Some(std::sync::Arc::new(Acting { who, id }))
+}
+
+/// Run `action` as `who`'s: what it hands to the background through
+/// [`mcp_change::change`](super::mcp_change::change) is theirs too.
+pub async fn while_acting<F: Future>(who: Option<std::sync::Arc<Acting>>, action: F) -> F::Output {
+    ACTING.scope(who, action).await
+}
+
+/// Forget every note, for a test that shares its process with others. Never
+/// called here: a note is only ever forgotten with time.
+#[doc(hidden)]
+pub fn forget_unread_authors_for_tests() {
+    unread().clear();
+}
+
+/// Whose action this is.
+pub(crate) fn acting_now() -> Option<std::sync::Arc<Acting>> {
+    ACTING.try_with(Clone::clone).ok().flatten()
+}
+
+/// Whether this is the action of somebody whose id could not be read.
+pub(crate) fn an_unread_author_acts() -> bool {
+    acting_now().is_some_and(|acting| acting.id.is_none())
+}
+
+/// What a cut made now adds to the metadata of its visit: nothing, or who may
+/// have made it ([`CUT_BY_UNREAD`]). Written in the statement of the cut
+/// itself: no cut is ever on record without it.
+#[must_use]
+pub(crate) fn unread_authors() -> serde_json::Value {
+    let mut all: Vec<String> = unread().keys().map(ToString::to_string).collect();
+    all.sort();
+    if all.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({ CUT_BY_UNREAD: all })
+    }
+}
+
+/// `metadata` of a visit with [`unread_authors`] added.
+pub(crate) fn metadata_with_unread() -> impl diesel::expression::AppearsOnTable<
+    crate::schema::proxy_sessions::table,
+    SqlType = diesel::sql_types::Jsonb,
+> + diesel::expression::NonAggregate
++ diesel::query_builder::QueryFragment<diesel::pg::Pg>
++ diesel::query_builder::QueryId
++ Send {
+    diesel::dsl::sql::<diesel::sql_types::Jsonb>("metadata || ")
+        .bind::<diesel::sql_types::Jsonb, _>(unread_authors())
+}
+
+/// The UUIDs [`CUT_BY_UNREAD`] holds. `Err`: something there names nobody, so
+/// who made the decision is not known.
+pub(crate) fn unread_on(metadata: &serde_json::Value) -> Result<Vec<uuid::Uuid>, ()> {
+    let Some(noted) = metadata.get(CUT_BY_UNREAD) else {
+        return Ok(Vec::new());
+    };
+    let noted = noted.as_array().ok_or(())?;
+    let read = |v: &serde_json::Value| uuid::Uuid::parse_str(v.as_str()?).ok();
+    noted.iter().map(|v| read(v).ok_or(())).collect()
+}
+
 /// The user id behind an actor UUID, for [`terminate_live_session`]'s
-/// `decided_by`; `None` when it cannot be read.
+/// `decided_by`; `None` when it cannot be read. The cuts made meanwhile are
+/// then noted with the UUID ([`CUT_BY_UNREAD`]).
 pub async fn decided_by(state: &AppState, actor_uuid: &str) -> Option<i32> {
+    use crate::schema::users;
     if let Some(id) = known_id(actor_uuid) {
         return Some(id);
     }
-    let id =
-        crate::services::dashboard::snapshot::resolve_user_id_from_uuid(&state.db_pool, actor_uuid)
-            .await;
-    if let Some(id) = id {
-        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-        remember(&mut known, actor_uuid, id);
-    } else {
-        // The cut still happens (a PAM never keeps a visit open for want
-        // of a name); the contestation then excludes the visit's approver.
-        tracing::warn!(actor = %actor_uuid, "author of a cut could not be read; recorded without author");
+    let Ok(uuid) = uuid::Uuid::parse_str(actor_uuid) else {
+        tracing::warn!("author of a cut is not a user");
+        return None;
+    };
+    if let Some(id) = acting_now().filter(|a| a.who == uuid).and_then(|a| a.id) {
+        return Some(id);
     }
-    id
+    let read = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        users::table
+            .filter(users::uuid.eq(uuid))
+            .select(users::id)
+            .first::<i32>(&mut conn)
+            .await
+            .optional()
+            .map_err(|e| e.to_string())
+    };
+    match read.await {
+        Ok(Some(id)) => {
+            let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+            remember(&mut known, actor_uuid, id);
+            Some(id)
+        }
+        Ok(None) => {
+            tracing::warn!(actor = %actor_uuid, "author of a cut is no user");
+            None
+        }
+        Err(e) => {
+            // The cut still happens (a PAM never keeps a visit open for want
+            // of a name), with the UUID beside it.
+            tracing::warn!(actor = %actor_uuid, error = %e, "author of a cut could not be read; its UUID is kept");
+            let until = std::time::Instant::now() + UNREAD_FOR;
+            unread()
+                .entry(uuid)
+                .and_modify(|note| note.until = until)
+                .or_insert(Note { until, held: 0 });
+            None
+        }
+    }
 }
 
 /// Terminate one live proxy session. Returns the updated row.
@@ -387,6 +543,7 @@ async fn record_mcp_cut(
         // Who cut it; the administrator whose group removal took
         // its source away stays in `decision_removal_by_id`.
         proxy_sessions::decision_by_id.eq(decided_by),
+        proxy_sessions::metadata.eq(metadata_with_unread()),
         proxy_sessions::decision_source_group_id.eq(source_group_id),
         proxy_sessions::decision_source_group_ids.eq(&source_group_ids),
     ))

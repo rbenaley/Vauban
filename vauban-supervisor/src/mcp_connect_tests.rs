@@ -4,7 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use super::*;
-use crate::mcp_connect::{Asked, CONNECTS_BUSY, MAX_CONNECTS, MAX_CONNECTS_PER_SERVER};
+use crate::mcp_connect::{
+    Asked, CONNECTS_BUSY, MAX_CONNECTS, MAX_CONNECTS_PER_SERVER, MAX_LOOKUPS, McpConnects,
+};
 use crate::tcp_resolve::{AddrDecision, connect_within};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -694,6 +696,182 @@ fn limit_a_connection_past_the_limit_is_told_at_once() {
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
     connects.settle(&b.children);
+}
+
+/// A resolver that never answers for a name under `silent.test` until the
+/// gate opens, and gives the loopback for any other. Counts the lookups.
+struct Dns {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn silent_dns() -> (McpConnects, Dns) {
+    let dns = Dns {
+        gate: Arc::default(),
+        asked: Arc::default(),
+    };
+    let (gate, asked) = (Arc::clone(&dns.gate), Arc::clone(&dns.asked));
+    let connects = McpConnects::resolving_with(move |host, port| {
+        asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if host.ends_with("silent.test") {
+            let (open, turn) = &*gate;
+            drop(
+                turn.wait_while(open.lock().unwrap(), |open| !*open)
+                    .unwrap(),
+            );
+        }
+        Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+    });
+    (connects, dns)
+}
+
+fn named(request_id: u64, host: &str, port: u16) -> Asked {
+    Asked {
+        host: host.into(),
+        ..asked(request_id, port)
+    }
+}
+
+/// Attack: the DNS server of a few assets never answers. Each connection
+/// gives its place back once its time is over, the connections to one name
+/// share one lookup, and another server is reached meanwhile.
+#[test]
+fn attack_a_silent_dns_server_does_not_hold_the_places_of_the_others() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let b = bastion();
+    let (connects, dns) = silent_dns();
+    let began = Instant::now();
+    let short = Duration::from_millis(400);
+    for id in 0..MAX_CONNECTS as u64 {
+        let host = format!("mcp{}.silent.test", id % 4);
+        connects
+            .start(named(id, &host, port), short, |_| false)
+            .unwrap();
+    }
+    assert!(
+        connects
+            .start(named(90, "up.test", port), short, |_| false)
+            .is_err()
+    );
+    connects.settle(&b.children);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "within their time"
+    );
+    let told = answers(&b.web);
+    assert_eq!(told.len(), MAX_CONNECTS);
+    assert!(told.iter().all(|(_, reached)| !reached));
+    assert_eq!((connects.under_way(), connects.lookups()), (0, 4));
+    assert_eq!(dns.asked.load(std::sync::atomic::Ordering::SeqCst), 4);
+    // The names still wait, and a server that has one is reached.
+    connects
+        .start(named(91, "UP.test", port), Duration::from_secs(5), |_| {
+            false
+        })
+        .unwrap();
+    connects.settle(&b.children);
+    assert_eq!(answers(&b.web), [(91, true)]);
+    // The DNS answers at last: nothing is left behind.
+    *dns.gate.0.lock().unwrap() = true;
+    dns.gate.1.notify_all();
+    let until = Instant::now() + Duration::from_secs(5);
+    while connects.lookups() > 0 {
+        assert!(Instant::now() < until, "a lookup is never forgotten");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The name takes its part of the connection's time, and the refusal says
+/// that the DNS did not answer.
+#[test]
+fn limit_a_name_is_waited_for_within_the_time_of_the_connection() {
+    let b = bastion();
+    let (connects, dns) = silent_dns();
+    let began = Instant::now();
+    connects
+        .start(
+            named(1, "a.silent.test", 443),
+            Duration::from_secs(1),
+            |_| false,
+        )
+        .unwrap();
+    connects.settle(&b.children);
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        refusal(&b.web),
+        "DNS resolution failed for a.silent.test: no answer within 1 s"
+    );
+    // The next connection to that name joins the lookup under way, whatever
+    // its port, and is made when the answer comes.
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    connects
+        .start(
+            named(2, "A.silent.test", port),
+            Duration::from_secs(10),
+            |_| false,
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    *dns.gate.0.lock().unwrap() = true;
+    dns.gate.1.notify_all();
+    connects.settle(&b.children);
+    assert_eq!(answers(&b.web), [(2, true)]);
+    assert_eq!(dns.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Thirty-two silent names at most hold a thread; one more is told that too
+/// many connections are being opened. An address needs no lookup.
+#[test]
+fn limit_silent_names_hold_a_bounded_number_of_threads() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let b = bastion();
+    let (connects, dns) = silent_dns();
+    let short = Duration::from_millis(100);
+    for id in 0..MAX_LOOKUPS as u64 {
+        let host = format!("n{id}.silent.test");
+        connects
+            .start(named(id, &host, port), short, |_| false)
+            .unwrap();
+    }
+    connects.settle(&b.children);
+    assert_eq!(answers(&b.web).len(), MAX_LOOKUPS);
+    assert_eq!(connects.lookups(), MAX_LOOKUPS);
+    connects
+        .start(named(80, "one-more.test", port), short, |_| false)
+        .unwrap();
+    connects.settle(&b.children);
+    assert_eq!(refusal(&b.web), CONNECTS_BUSY);
+    connects
+        .start(asked(81, port), Duration::from_secs(5), |_| false)
+        .unwrap();
+    connects.settle(&b.children);
+    assert_eq!(answers(&b.web), [(81, true)]);
+    *dns.gate.0.lock().unwrap() = true;
+    dns.gate.1.notify_all();
+}
+
+/// The addresses a lookup found for somebody else are judged for this
+/// connection too: a name that leads to a refused address stays refused.
+#[test]
+fn attack_a_shared_lookup_does_not_skip_the_refused_addresses() {
+    let b = bastion();
+    let (connects, _dns) = silent_dns();
+    for id in 0..8 {
+        connects
+            .start(
+                named(id, "metadata.test", 80),
+                Duration::from_secs(5),
+                |_| true,
+            )
+            .unwrap();
+    }
+    connects.settle(&b.children);
+    let told = answers(&b.web);
+    assert_eq!(told.len(), 8);
+    assert!(told.iter().all(|(_, reached)| !reached));
 }
 
 /// A name with countless addresses: eight are tried, however many it has.

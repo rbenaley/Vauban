@@ -346,6 +346,13 @@ do step 1 first. Steps 1 and 4 to 8 stay manual.
    public key; the audit log line `mcp_identity_key_sealed` has
    `"former_key_replaced":true`; the verifier refuses the new header with
    the former public key and accepts it with the new one.
+6b. Replaced public key. In the lab database (backup first), put the
+   public key of another asset in `identity_public_key`, and leave the
+   sealed key. Open a visit, then **Discover tools**. Pass: both refused
+   with "Identity cannot be signed: the public key shown for this asset is
+   not the one of its signing key …"; nothing reaches the server; the audit
+   log has `mcp_secret_refused` with `reason` `public_key_replaced`. Restore
+   the row.
 7. Header limit. Put a reverse proxy that accepts 4 kB of request headers
    in front of the MCP server (nginx: `client_header_buffer_size 1k;
    large_client_header_buffers 4 4k;`), pinned on the asset, and call a
@@ -841,6 +848,18 @@ recording; the rest are counted in one line of each.
    the network before its answer. Pass: the agent gets
    `vauban_outcome_unknown`; once back, `/stats` shows the tool ran at
    most once.
+
+## W1b -- a 404 never runs a call twice
+
+1. With a visit open and one call made, restart the MCP server and call
+   again. With a server on an official SDK (its 404 says "Session not
+   found"), pass: the agent gets the answer, `/stats` counts one run, the
+   JSONL has `mcp_server_session_renewed`.
+2. Put a reverse proxy in front of the server that answers a bare 404 to
+   `POST /mcp`, and call a tool that needs an approval. Pass: the agent
+   gets `upstream_http_error` with "it may have run, check before sending
+   it again"; one request reached the proxy; the approval is used. Take the
+   rule away: the next call works on the same visit.
 
 ## W1d -- the supervisor reads what the proxy did
 

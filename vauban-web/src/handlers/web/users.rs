@@ -2866,6 +2866,12 @@ pub async fn deactivate_user(
     // Again after the account is closed: a visit opened meanwhile, or one
     // the periodic check has just ended.
     crate::services::access_decision::stamp_account_closer(state, user_id, decided_by).await;
+    // The MCP visits first, database or not: those it does not end now are
+    // asked for again until it does, as this administrator's decision.
+    let mcp_ended = crate::services::rule_revoke::end_visits_of_closed_account(
+        state, user_id, reason, decided_by,
+    )
+    .await;
     if state.db_pool.get().await.is_err() {
         return;
     }
@@ -2881,8 +2887,8 @@ pub async fn deactivate_user(
     )
     .await;
 
-    // 2. Terminate all open proxy sessions (SSH/RDP/IACS/MCP, suspended
-    //    included) via the shared terminate core (same seam as the API terminate endpoint
+    // 2. Terminate all open proxy sessions (SSH/RDP/IACS, suspended
+    //    included, and an MCP visit opened since) via the shared terminate core (same seam as the API terminate endpoint
     //    and the JIT grant revocation cascade): DB update + recording
     //    fields, hydration enqueue and proxy-side force-close --
     //    including the IACS terminate IPC that this sweep previously
@@ -2928,7 +2934,7 @@ pub async fn deactivate_user(
     }
 
     // 4. Broadcast session updates (once for the whole batch)
-    if !active_sessions.is_empty() {
+    if mcp_ended > 0 || !active_sessions.is_empty() {
         crate::services::session_termination::broadcast_session_list_updates(state).await;
     }
     broadcast_sessions_update(state, user_uuid, user_id).await;

@@ -11,8 +11,8 @@
 //!   providers put elsewhere;
 //! - what is no single server: multicast and broadcast.
 //!
-//! An IPv4 address written inside an IPv6 one (mapped, compatible, 6to4,
-//! NAT64) is judged as the IPv4 address it reaches. The rule runs on each
+//! An IPv4 address written inside an IPv6 one (mapped, compatible,
+//! translated, ISATAP, Teredo, 6to4, NAT64) is judged as the IPv4 address it reaches. The rule runs on each
 //! resolved address, right before the connect.
 
 use crate::mcp_connect::McpConnects;
@@ -52,9 +52,13 @@ fn target_refused(
     guards: &McpConnectGuards,
     own: impl Fn(IpAddr) -> bool,
 ) -> bool {
-    let reached = std::iter::once(ip.to_canonical()).chain(embedded_v4(ip).map(IpAddr::V4));
+    let reached =
+        std::iter::once(ip.to_canonical()).chain(embedded_v4(ip).into_iter().map(IpAddr::V4));
+    // One of several readings, most of them of no address anybody wrote: that
+    // it is multicast says nothing, and no TCP connection is made to one.
+    let guessed = is_local_nat64(ip);
     for ip in reached {
-        if ip.is_unspecified() || ip.is_multicast() || is_broadcast(ip) {
+        if !guessed && (ip.is_unspecified() || ip.is_multicast() || is_broadcast(ip)) {
             return true;
         }
         if is_link_local(ip) || is_cloud_service(ip) {
@@ -101,27 +105,52 @@ fn is_cloud_service(ip: IpAddr) -> bool {
     }
 }
 
-/// The IPv4 address an IPv6 one carries: compatible (`::a.b.c.d`), 6to4
-/// (`2002::/16`), NAT64 (`64:ff9b::/96` and the local `64:ff9b:1::/48`,
-/// read with its `/96` layout). The mapped form is the canonical one.
-fn embedded_v4(ip: IpAddr) -> Option<Ipv4Addr> {
+/// In the local NAT64 prefix (RFC 8215), and not plainly written with a `/96`
+/// (nothing between the prefix and the last four bytes): there the address it
+/// reaches is known.
+fn is_local_nat64(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.segments()[..3] == [0x64, 0xff9b, 1]
+        && v6.segments()[3..6] != [0; 3])
+}
+
+/// The IPv4 addresses an IPv6 one may carry: compatible (`::a.b.c.d`),
+/// translated (`::ffff:0:a.b.c.d`), ISATAP (`…:0:5efe:a.b.c.d`), Teredo
+/// (`2001::/32`, the client's address with its bits inverted), 6to4
+/// (`2002::/16`), NAT64 (`64:ff9b::/96` and the local `64:ff9b:1::/48`). The
+/// mapped form is the canonical one.
+///
+/// Nothing in an address of the local NAT64 says how long the prefix of its
+/// translator is: it is read in each of the four ways RFC 6052 (2.2) allows
+/// in a `/48`. A reading of zeros is left out unless there is no other.
+fn embedded_v4(ip: IpAddr) -> Vec<Ipv4Addr> {
     let IpAddr::V6(v6) = ip else {
-        return None;
+        return Vec::new();
     };
     let s = v6.segments();
-    let pair = |high: u16, low: u16| {
-        let [a, b] = high.to_be_bytes();
-        let [c, d] = low.to_be_bytes();
-        Ipv4Addr::new(a, b, c, d)
-    };
+    let o = v6.octets();
+    let last = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    if s[..3] == [0x64, 0xff9b, 1] {
+        let read = [
+            last,
+            Ipv4Addr::new(o[6], o[7], o[9], o[10]),
+            Ipv4Addr::new(o[7], o[9], o[10], o[11]),
+            Ipv4Addr::new(o[9], o[10], o[11], o[12]),
+        ];
+        let some: Vec<_> = read.into_iter().filter(|v4| !v4.is_unspecified()).collect();
+        return if some.is_empty() { vec![last] } else { some };
+    }
     let compatible = s[..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified();
-    let nat64 = s[0] == 0x64 && s[1] == 0xff9b && (s[2] == 1 || s[2..6] == [0; 4]);
-    if compatible || nat64 {
-        Some(pair(s[6], s[7]))
+    let translated = s[..6] == [0, 0, 0, 0, 0xffff, 0];
+    let isatap = matches!(s[4], 0 | 0x0200) && s[5] == 0x5efe;
+    let nat64 = s[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    if s[..2] == [0x2001, 0] {
+        vec![Ipv4Addr::new(!o[12], !o[13], !o[14], !o[15])]
     } else if s[0] == 0x2002 {
-        Some(pair(s[1], s[2]))
+        vec![Ipv4Addr::new(o[2], o[3], o[4], o[5])]
+    } else if compatible || translated || isatap || nat64 {
+        vec![last]
     } else {
-        None
+        Vec::new()
     }
 }
 
@@ -177,9 +206,54 @@ mod tests {
             Ipv6Addr::new(0x2002, high, low, 0, 0, 0, 0, 1),
             Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, high, low),
             Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, high, low),
+            Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, high, low),
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0x5efe, high, low),
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0x200, 0x5efe, high, low),
+            Ipv6Addr::new(0x2001, 0, 0xc000, 0x201, 0, 0, !high, !low),
         ]
         .map(IpAddr::V6)
         .to_vec()
+    }
+
+    /// `v4` behind a local NAT64 whose prefix is a `/48`, a `/56` or a `/64`
+    /// of `64:ff9b:1::/48`, in some subnet of it.
+    fn behind_a_local_nat64(v4: Ipv4Addr) -> Vec<IpAddr> {
+        let [a, b, c, d] = v4.octets();
+        let at = |rest: [u8; 7]| {
+            let mut o = [0u8; 16];
+            o[..6].copy_from_slice(&[0, 0x64, 0xff, 0x9b, 0, 1]);
+            (o[6], o[7]) = (rest[0], rest[1]);
+            o[9..14].copy_from_slice(&rest[2..]);
+            IpAddr::V6(Ipv6Addr::from(o))
+        };
+        vec![
+            at([a, b, c, d, 0, 0, 0]),
+            at([0, a, b, c, d, 0, 0]),
+            at([7, a, b, c, d, 0, 0]),
+            at([0, 0, a, b, c, d, 0]),
+            at([1, 9, a, b, c, d, 0]),
+        ]
+    }
+
+    /// Whatever the prefix of the local NAT64: the metadata service, the
+    /// loopback, an address of the bastion. A plant server behind it is
+    /// reached.
+    #[test]
+    fn attack_a_refused_address_behind_any_local_nat64_is_refused() {
+        let own = Ipv4Addr::new(192, 0, 2, 7);
+        for v4 in [Ipv4Addr::new(169, 254, 169, 254), Ipv4Addr::LOCALHOST, own] {
+            for ip in behind_a_local_nat64(v4) {
+                let said = target_refused(ip, 80, &production(), |ip| ip == IpAddr::from(own));
+                assert!(said, "{v4} as {ip}");
+            }
+        }
+        // Their last or third byte reads as a multicast address elsewhere.
+        for plant in [[198, 51, 100, 9], [198, 51, 230, 5], [198, 51, 100, 230]] {
+            for ip in behind_a_local_nat64(plant.into()) {
+                assert!(!refused(ip, &production()), "{plant:?} as {ip}");
+            }
+        }
+        assert!(refused("64:ff9b:1::".parse().unwrap(), &production()));
     }
 
     #[test]
@@ -280,6 +354,13 @@ mod tests {
                 // `::` and `::1` are addresses of their own.
                 let own = ip.is_loopback() || ip.is_unspecified();
                 proptest::prop_assert!(own || refused(ip, &production()) == plain, "{}", ip);
+            }
+            // A group is no server, behind a translator either: only the
+            // addresses that hold something are refused there.
+            let group = v4.is_multicast() || v4.is_broadcast() || v4.is_unspecified();
+            for ip in behind_a_local_nat64(v4) {
+                let kept = !plain || group || refused(ip, &production());
+                proptest::prop_assert!(kept, "{}", ip);
             }
         }
     }

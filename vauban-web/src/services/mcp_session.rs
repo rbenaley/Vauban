@@ -1102,6 +1102,8 @@ async fn open_via_ipc(
     )
     .await?;
     let identity_signing_key = crate::services::mcp_identity_key::identity_key_blob(&config)?;
+    let identity_public_key =
+        crate::services::mcp_identity_key::identity_public_key(&config).unwrap_or_default();
 
     // The supervisor brokers the upstream TCP FD to the proxy before
     // McpSessionOpen (same order as SSH/RDP).
@@ -1223,6 +1225,7 @@ async fn open_via_ipc(
         require_seal: state.config.mcp.require_seal,
         user_name,
         identity_signing_key,
+        identity_public_key,
     };
 
     let sent = open_req.allowed_tools.clone().unwrap_or_default();

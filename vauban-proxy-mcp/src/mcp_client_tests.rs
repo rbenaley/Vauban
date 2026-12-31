@@ -218,6 +218,12 @@ fn http(status: &str, sid: &str, body: Value) -> String {
     )
 }
 
+/// HTTP 404 of a server that does not know the session, as the SDKs word it.
+fn unknown(sid: &str) -> String {
+    let said = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": "Session not found"}});
+    http("404 Not Found", sid, said)
+}
+
 fn rpc(id: u64, method: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": method})
 }
@@ -236,7 +242,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 /// renewal was for is not sent.
 #[tokio::test]
 async fn attack_a_visit_cut_during_the_renewal_sends_nothing_more() {
-    let gone = http("404 Not Found", "one", Value::Null);
+    let gone = unknown("one");
     let (up, got) = scripted(vec![
         ok("one", 1),
         gone,
@@ -263,7 +269,7 @@ async fn attack_a_visit_cut_during_the_renewal_sends_nothing_more() {
 /// ever; and without an accepted `initialize` there is nothing to repeat.
 #[tokio::test]
 async fn attack_a_server_that_always_forgets_is_asked_twice() {
-    let gone = || http("404 Not Found", "x", Value::Null);
+    let gone = || unknown("x");
     let (up, got) = scripted(vec![
         ok("one", 1),
         gone(),
@@ -284,7 +290,7 @@ async fn attack_a_server_that_always_forgets_is_asked_twice() {
     assert_eq!(got.lock().unwrap().len(), 1);
 }
 
-/// The 404 left the connection unusable: the call was not run, and the
+/// The 404 left the connection unusable: the list was not read, and the
 /// session is renewed on the next connection, which carries it.
 #[tokio::test]
 async fn a_forgotten_session_is_renewed_on_the_next_connection() {
@@ -299,7 +305,8 @@ async fn a_forgotten_session_is_renewed_on_the_next_connection() {
     let (up, _) = scripted(vec![ok("one", 1), open]).await;
     up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
     let call = rpc(2, "tools/call");
-    let err = up.post(None, &call, LIMIT).await.unwrap_err();
+    let list = rpc(2, "tools/list");
+    let err = up.post(None, &list, LIMIT).await.unwrap_err();
     assert!(err.retry_safe(), "{err}");
 
     // The next connection is refused the renewal, then given it.
@@ -453,12 +460,12 @@ async fn an_intent_the_audit_refuses_is_closed_as_not_sent() {
 /// asked for. It was called unavailable, and the visit met it for ever.
 #[tokio::test]
 async fn attack_a_connection_that_dies_during_the_renewal_is_replaced() {
-    let gone = || http("404 Not Found", "one", Value::Null);
-    let closing = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    let gone = || unknown("one");
+    let closing = gone().replacen("\r\n", "\r\nConnection: close\r\n", 1);
     for (answers, refusals) in [
         // The server still starts, then its idle connection is closed.
         (vec![gone(), http("503 Busy", "one", Value::Null)], 1),
-        (vec![closing.to_string()], 0),
+        (vec![closing], 0),
         // It dies on the repeated `initialize`, or right after it.
         (vec![gone()], 0),
         (vec![gone(), ok("two", 1)], 0),
@@ -515,11 +522,7 @@ async fn e2e_a_visit_survives_a_restart_that_closes_its_connection() {
     let pending: PendingConnections = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let served = crate::mcp_fix_e2e_tests::wire_reconnecting_rebroker(&e.state, pending, &e.up);
     // The connection of before the restart: it forgets, then dies.
-    let old = scripted_until_closed(vec![
-        ok("one", 7),
-        http("404 Not Found", "one", Value::Null),
-    ])
-    .await;
+    let old = scripted_until_closed(vec![ok("one", 7), unknown("one")]).await;
     let mut first = hello();
     first = json!({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": first});
     old.post(None, &first, LIMIT).await.unwrap();
@@ -572,28 +575,242 @@ async fn attack_a_404_that_carries_the_answer_is_not_sent_again() {
     e.call("echo", json!({"msg": "x"})).await;
     assert_eq!((e.up.tool_calls(), approvals(&e)), (1, 0));
     assert_eq!(events(&e, "mcp_server_session_renewed"), 0);
+}
 
-    // The answer to another request, an error that names none, or one that
-    // says the session is unknown, is not that call's answer: it did not
-    // run and is sent again.
+/// What a server answers under a 404 to a call, then how many times the call
+/// was sent, what its agent read, and whether the next request found the
+/// session renewed.
+async fn call_met_by(body: Option<Value>) -> (usize, String, bool) {
+    let gone = http("404 Not Found", "one", body.unwrap_or(Value::Null));
+    let (up, got) = scripted(vec![
+        ok("one", 1),
+        gone,
+        ok("two", 1),
+        http("202 Accepted", "two", Value::Null),
+        ok("two", 2),
+    ])
+    .await;
+    up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+    let out = up.post(None, &rpc(2, "tools/call"), LIMIT).await;
+    let read = match out {
+        Ok((status, answer)) => format!("{status} {answer}"),
+        Err(e) => {
+            assert!(!e.never_sent(), "it may have run: {e}");
+            assert_eq!(e.reason_code(), "upstream_http_error");
+            e.to_string()
+        }
+    };
+    let calls = |sent: &[String]| sent.iter().filter(|r| r.contains("tools/call")).count();
+    let sent = calls(&got.lock().unwrap());
+    if !up.take_renewed() {
+        up.post(None, &rpc(2, "tools/list"), LIMIT).await.unwrap();
+    }
+    let hellos = got
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.contains("\"initialize\""))
+        .count();
+    (sent, read, hellos == 2)
+}
+
+/// SECURITY: one approval, one run. A web framework answers 404 for reasons
+/// of its own, after the tool ran too: nothing it says, or leaves unsaid,
+/// makes Vauban send the call again. The agent reads that it may have run,
+/// and the session is opened again before the next request all the same.
+#[tokio::test]
+async fn attack_a_404_that_does_not_name_the_session_never_runs_a_call_twice() {
+    let error = |id: Value, code: Value| {
+        Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": "m"}}))
+    };
     for body in [
-        json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32600, "message": "no session"}}),
-        json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32001, "message": "session_not_found"}}),
-        json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": "Session not found"}}),
-        json!({"jsonrpc": "2.0", "id": 3, "result": {}}),
+        None,
+        Some(json!({"detail": "Not Found"})),
+        Some(json!([])),
+        Some(json!({"jsonrpc": "2.0", "id": 3, "result": {}})),
+        // A code that says nothing of the session, for nobody.
+        error(json!(null), json!(-32000)),
+        error(json!(null), json!("x")),
+        // A result beside the error: it says that something ran.
+        Some(json!({"id": null, "result": {}, "error": {"code": -32001, "message": "m"}})),
     ] {
+        let (sent, read, renewed) = call_met_by(body.clone()).await;
+        assert_eq!(sent, 1, "{body:?}");
+        assert!(
+            read.contains("it may have run, check before sending"),
+            "{read}"
+        );
+        assert!(renewed, "{body:?}");
+    }
+    // The codes of an unknown session under the call's own id: `-32001` is a
+    // timeout too, after which the call may have run. The agent reads it.
+    // Given back as text, or as another number, it is still its id.
+    for id in [json!("2"), json!(2.0), json!(" 2 ")] {
+        let (sent, read, renewed) = call_met_by(error(id.clone(), json!(-32001))).await;
+        assert_eq!((sent, renewed), (1, true), "{id}: {read}");
+        assert!(read.contains("it may have run"), "{read}");
+    }
+    for code in [json!(-32001), json!(-32600), json!(null)] {
+        let (sent, read, renewed) = call_met_by(error(json!(2), code.clone())).await;
+        assert_eq!((sent, renewed), (1, true), "{code}: {read}");
+        assert!(read.starts_with("404 "), "{read}");
+    }
+}
+
+/// A 404 told in a stream is a 404 like another: the session is renewed, and
+/// the call is sent again only when the server names the session. The visit
+/// met the same error for ever.
+#[tokio::test]
+async fn attack_a_404_in_a_stream_neither_runs_twice_nor_loses_the_visit() {
+    let said = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": "Session not found"}});
+    for (event, calls) in [(String::new(), 1), (format!("data: {said}\n\n"), 2)] {
+        let gone = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{event}",
+            event.len()
+        );
         let (up, got) = scripted(vec![
             ok("one", 1),
-            http("404 Not Found", "one", body),
+            gone,
             ok("two", 1),
             http("202 Accepted", "two", Value::Null),
             ok("two", 2),
         ])
         .await;
         up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
-        let _ = up.post(None, &rpc(2, "tools/call"), LIMIT).await;
-        let sent = got.lock().unwrap().join("\n");
-        assert_eq!(sent.matches("tools/call").count(), 2, "{sent}");
+        let out = up.post(None, &rpc(2, "tools/call"), LIMIT).await;
+        if calls == 1 {
+            assert_eq!(out.unwrap_err(), UpstreamError::Unexplained404);
+            up.post(None, &rpc(2, "tools/list"), LIMIT).await.unwrap();
+        } else {
+            assert!(out.is_ok(), "{out:?}");
+        }
+        let sent = got.lock().unwrap().clone();
+        let count = |what: &str| sent.iter().filter(|r| r.contains(what)).count();
+        assert_eq!((count("tools/call"), count("\"initialize\"")), (calls, 2));
+    }
+}
+
+/// A stream that says the session is unknown and answers the call too: the
+/// call ran, under whatever spelling of its id. One that says the session is
+/// unknown and never ends, or says nothing at all and never ends: the visit
+/// goes on in a new session.
+#[tokio::test]
+async fn attack_an_open_or_contradictory_404_stream_neither_runs_twice_nor_holds_the_visit() {
+    let unknown = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": "Session not found"}});
+    let ran = json!({"jsonrpc": "2.0", "id": "2", "result": {}});
+    let both = format!("data: {unknown}\n\ndata: {ran}\n\n");
+    let (up, got) = scripted(vec![
+        ok("one", 1),
+        format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{both}",
+            both.len()
+        ),
+    ])
+    .await;
+    up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+    let out = up.post(None, &rpc(2, "tools/call"), LIMIT).await;
+    assert!(!out.unwrap_err().never_sent());
+    assert_eq!(got.lock().unwrap().len(), 2);
+
+    let open = |event: String| {
+        let chunk = if event.is_empty() {
+            String::new()
+        } else {
+            format!("{:x}\r\n{event}\r\n", event.len())
+        };
+        format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}"
+        )
+    };
+    for (event, not_sent) in [
+        (format!("data: {unknown}\n\n"), true),
+        (String::new(), false),
+    ] {
+        let (up, _) = scripted(vec![ok("one", 1), open(event)]).await;
+        up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+        let began = std::time::Instant::now();
+        let short = Duration::from_secs(2);
+        let e = up
+            .post(None, &rpc(2, "tools/call"), short)
+            .await
+            .unwrap_err();
+        assert_eq!(e.never_sent(), not_sent, "{e}");
+        assert_eq!(
+            began.elapsed() < short,
+            not_sent,
+            "told at once, or waited for"
+        );
+        // The next connection opens the session again before anything else.
+        let (next, got) = scripted(vec![
+            ok("two", 1),
+            http("202 Accepted", "two", Value::Null),
+            ok("two", 3),
+        ])
+        .await;
+        let next = next.with_session(up.mcp_session());
+        next.post(None, &rpc(3, "tools/list"), LIMIT).await.unwrap();
+        assert!(got.lock().unwrap()[0].contains("\"initialize\""));
+    }
+}
+
+/// A server without sessions has none to forget: its 404 is an answer, and
+/// nothing is opened again.
+#[tokio::test]
+async fn a_404_of_a_server_without_sessions_opens_nothing_again() {
+    let plain = |status: &str, body: Value| {
+        let body = body.to_string();
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "v"}});
+    let list = json!({"jsonrpc": "2.0", "id": 3, "result": {}});
+    let (up, got) = scripted(vec![
+        plain("200 OK", hello),
+        plain("404 Not Found", json!({"detail": "Not Found"})),
+        plain("200 OK", list),
+    ])
+    .await;
+    up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+    let out = up.post(None, &rpc(2, "tools/call"), LIMIT).await;
+    assert!(!out.unwrap_err().never_sent());
+    up.post(None, &rpc(3, "tools/list"), LIMIT).await.unwrap();
+    assert_eq!(got.lock().unwrap().len(), 3);
+}
+
+/// A 404 that carries the result of the call leaves the session as it is.
+#[tokio::test]
+async fn a_result_under_a_404_does_not_end_the_session() {
+    let done = json!({"jsonrpc": "2.0", "id": 2, "result": {}});
+    let (up, got) = scripted(vec![
+        ok("one", 1),
+        http("404 Not Found", "one", done),
+        ok("one", 3),
+    ])
+    .await;
+    up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
+    assert_eq!(
+        up.post(None, &rpc(2, "tools/call"), LIMIT).await.unwrap().0,
+        404
+    );
+    up.post(None, &rpc(3, "tools/list"), LIMIT).await.unwrap();
+    assert_eq!(got.lock().unwrap().len(), 3, "no renewal");
+}
+
+/// A server that says it does not know the session ran nothing: the call is
+/// sent once more, in the new one.
+#[tokio::test]
+async fn a_call_is_sent_again_when_the_server_names_the_session() {
+    for (id, code) in [
+        (json!(null), -32001),
+        (json!("server-error"), -32600),
+        (json!(""), -32001),
+    ] {
+        let said = json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": "Session not found"}});
+        let (sent, read, _) = call_met_by(Some(said)).await;
+        assert_eq!(sent, 2, "{id}");
+        assert!(read.starts_with("200 "), "{read}");
     }
 }
 
@@ -992,7 +1209,7 @@ async fn e2e_a_restarted_server_with_open_streams_is_greeted_once() {
 /// owed to it any more, and the next request greets it from the start.
 #[tokio::test]
 async fn a_refused_note_starts_the_renewal_over() {
-    let gone = || http("404 Not Found", "one", Value::Null);
+    let gone = || unknown("one");
     let up = scripted_until_closed(vec![
         ok("one", 1),
         gone(),
@@ -1022,7 +1239,7 @@ async fn a_note_taken_with_a_word_beside_it_renews_the_session() {
     ] {
         let up = scripted_until_closed(vec![
             ok("one", 1),
-            http("404 Not Found", "one", Value::Null),
+            unknown("one"),
             ok("two", 1),
             taken.to_string(),
             ok("two", 2),
@@ -1048,8 +1265,7 @@ async fn e2e_a_server_that_restarts_twice_during_the_renewal_still_runs_the_call
             json!({"jsonrpc": "2.0", "id": null, "error": {"code": 1, "message": "no session"}}),
         ),
     ] {
-        let first =
-            scripted_until_closed(vec![ok("one", 1), forgot(Value::Null), ok("two", 1)]).await;
+        let first = scripted_until_closed(vec![ok("one", 1), unknown("x"), ok("two", 1)]).await;
         first
             .post(None, &rpc(1, "initialize"), LIMIT)
             .await
@@ -1078,7 +1294,7 @@ async fn e2e_a_server_that_restarts_twice_during_the_renewal_still_runs_the_call
 async fn a_renewal_is_told_even_when_no_new_connection_comes() {
     let up = scripted_until_closed(vec![
         ok("one", 1),
-        http("404 Not Found", "one", Value::Null),
+        unknown("one"),
         ok("two", 1),
         http("202 Accepted", "two", Value::Null),
     ])
@@ -1112,7 +1328,7 @@ async fn a_renewal_is_told_even_when_no_new_connection_comes() {
 /// the greeting may still come on this one.
 #[tokio::test]
 async fn attack_a_greeting_never_answered_asks_for_a_new_connection() {
-    let gone = http("404 Not Found", "two", Value::Null);
+    let gone = unknown("two");
     let (up, got) = scripted(vec![ok("one", 1), gone, ok("two", 1)]).await;
     up.post(None, &rpc(1, "initialize"), LIMIT).await.unwrap();
     let short = Duration::from_millis(500);

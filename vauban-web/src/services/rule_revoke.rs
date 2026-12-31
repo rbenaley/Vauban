@@ -121,6 +121,44 @@ pub async fn revoke_visits_of_grant(
         .1
 }
 
+/// End every open MCP visit of an account that was closed, as the decision of
+/// `decided_by`. What the database does not list or end is asked again in the
+/// background until it does, as theirs: the background check would end it as
+/// nobody's.
+pub async fn end_visits_of_closed_account(
+    state: &AppState,
+    user_id: i32,
+    reason: &str,
+    decided_by: Option<i32>,
+) -> usize {
+    let state_of = state.clone();
+    let list = move || {
+        let state = state_of.clone();
+        async move { open_visits_of_user(&state, user_id).await }
+    };
+    cut_listed(state, reason.to_string(), decided_by, list)
+        .await
+        .0
+}
+
+async fn open_visits_of_user(state: &AppState, user_id: i32) -> AppResult<Vec<ProxySession>> {
+    use crate::error::AppError;
+    use crate::models::session::SessionStatus;
+    use crate::schema::proxy_sessions;
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    proxy_sessions::table
+        .filter(proxy_sessions::user_id.eq(user_id))
+        .filter(proxy_sessions::session_type.eq("mcp"))
+        .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
+        .load(&mut conn)
+        .await
+        .map_err(AppError::Database)
+}
+
 /// End the visits `list` names: how many ended, and whether that is all of
 /// them. When the database cannot tell, it is asked again in the background
 /// until it does.

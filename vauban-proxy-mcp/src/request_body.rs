@@ -51,6 +51,12 @@ pub const MAX_CLIENT_INFO_BYTES: usize = 1024;
 /// Largest `initialize` `capabilities`, serialized.
 pub const MAX_CAPABILITIES_BYTES: usize = 4096;
 
+/// Most memory one request may take once parsed
+/// ([`ParsedSize`](crate::upstream_http::ParsedSize)). Lower than for an
+/// answer: a visit has eight requests in flight, each kept while the server
+/// works. 1 MiB of text, or of numbers of eight digits, stays under it.
+pub const MAX_REQUEST_PARSED_BYTES: usize = 8 << 20;
+
 /// The requests that need an answer: without an `id`, a relayed one would
 /// be a notification the server still runs, and no answer could be tied
 /// to the request. A notification (`notifications/...`) carries none.
@@ -260,7 +266,7 @@ pub enum Unread {
 }
 
 /// The JSON body of `request`. A body made of so many values that reading
-/// it would take [`MAX_PARSED_BYTES`](crate::upstream_http::MAX_PARSED_BYTES)
+/// it would take [`MAX_REQUEST_PARSED_BYTES`]
 /// is refused before it is parsed: 1 MiB of `{"":0},` takes about 100 MiB.
 pub async fn read_json(request: axum::extract::Request) -> Result<Value, Unread> {
     use axum::Json;
@@ -272,7 +278,7 @@ pub async fn read_json(request: axum::extract::Request) -> Result<Value, Unread>
     let bytes = axum::body::Bytes::from_request(whole, &())
         .await
         .map_err(|e| rejected(e.into_response()))?;
-    if crate::upstream_http::ParsedSize::of(&bytes) > crate::upstream_http::MAX_PARSED_BYTES {
+    if crate::upstream_http::ParsedSize::of(&bytes) > MAX_REQUEST_PARSED_BYTES {
         return Err(Unread::TooManyValues(BoundRefusal {
             reason: PARAM_TOO_LARGE,
             key: "request".into(),
@@ -284,6 +290,21 @@ pub async fn read_json(request: axum::extract::Request) -> Result<Value, Unread>
     match Json::<Value>::from_request(read, &()).await {
         Ok(Json(body)) => Ok(body),
         Err(e) => Err(rejected(e.into_response())),
+    }
+}
+
+/// Drop the client's own `_meta` keys as soon as the request is read. They
+/// are never forwarded nor recorded, and MCP bounds them nowhere: kept, they
+/// would weigh on Vauban for as long as the server takes to answer. A key
+/// that Vauban reads under another spelling stays, to be refused
+/// ([`check_meta`]).
+pub fn drop_client_meta(body: &mut Value) {
+    if let Some(Value::Object(meta)) = body.pointer_mut("/params/_meta") {
+        meta.retain(|k, _| {
+            [VAUBAN_META_KEY, PROGRESS_TOKEN]
+                .into_iter()
+                .any(|known| fold_key(k) == fold_key(known))
+        });
     }
 }
 

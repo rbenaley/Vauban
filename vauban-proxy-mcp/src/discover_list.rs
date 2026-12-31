@@ -137,12 +137,13 @@ pub(crate) fn unknown_version(answer: &Value) -> bool {
     .is_err()
 }
 
-/// The administrator a discovery is signed for, and the asset's signing key
-/// (vault ciphertext).
+/// The administrator a discovery is signed for, the asset's signing key
+/// (vault ciphertext), and the public key its page shows.
 #[derive(Clone)]
 pub(crate) struct DiscoverIdentity {
     pub user_name: String,
     pub key_blob: Vec<u8>,
+    pub public_key: String,
 }
 
 /// The identities web sent for discoveries still to come, with the time
@@ -167,6 +168,7 @@ pub(crate) fn sign(
         asset_id,
     )
     .map_err(vault::SecretError::Failed)?;
+    vault::check_public_key(&signer, &who.public_key)?;
     Ok(clear.signed(signer))
 }
 

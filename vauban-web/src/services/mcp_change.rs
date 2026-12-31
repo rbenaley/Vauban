@@ -55,9 +55,11 @@ pub fn change<F: Future>(change: F) -> impl Future<Output = F::Output> {
         .unwrap_or_else(|_| Utc::now());
     UNDERWAY.send_modify(|n| *n += 1);
     let underway = Underway;
+    let who = super::session_termination::acting_now();
     async move {
         let _underway = underway;
-        DECIDES.scope(began, change).await
+        let change = DECIDES.scope(began, change);
+        super::session_termination::while_acting(who, change).await
     }
 }
 

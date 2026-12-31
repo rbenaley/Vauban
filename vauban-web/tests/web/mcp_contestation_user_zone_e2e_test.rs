@@ -622,3 +622,36 @@ async fn a_contestation_whose_reviewer_mail_fails_is_still_opened() {
     assert_eq!(mailed, 0, "the bad recipient is not queued");
     test_db::cleanup(&mut conn).await;
 }
+
+/// SECURITY: contesting the session of somebody else and contesting none get
+/// the same answer: this page does not tell which identifiers exist.
+#[tokio::test]
+#[serial]
+async fn attack_a_contestation_does_not_tell_whose_session_exists() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let subject = create_test_user(&mut conn, &app.auth_service, &unique_name("uz_or_s")).await;
+    let prober = create_test_user(&mut conn, &app.auth_service, &unique_name("uz_or_p")).await;
+    let reviewer = create_admin_user(&mut conn, &app.auth_service, &unique_name("uz_or_r")).await;
+    let (theirs, _) = seed_terminated_mcp(&mut conn, subject.user.id, reviewer.user.id).await;
+    let mut answers = Vec::new();
+    for session in [theirs, Uuid::new_v4()] {
+        let csrf = app.generate_csrf_token();
+        let resp = app
+            .server
+            .post(&format!("/sessions/{session}/contest"))
+            .add_header(AUTHORIZATION, app.auth_header(&prober.token))
+            .add_header(COOKIE, auth_csrf_cookie(&prober.token, &csrf))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("open_reason", "I would like to know whether it exists"),
+            ])
+            .await;
+        let to = resp.headers().get(LOCATION).cloned();
+        let said = crate::common::flash_of(&resp);
+        answers.push((resp.status_code(), to, said, resp.text()));
+    }
+    assert!(answers[0].2.contains("Session not found"), "{answers:?}");
+    assert_eq!(answers[0], answers[1]);
+    crate::common::test_db::cleanup(&mut conn).await;
+}

@@ -1020,6 +1020,16 @@ pub(crate) fn test_identity_public_key() -> String {
         .public_key()
 }
 
+/// A blob alone comes with the public key of [`TEST_IDENTITY_SEED`].
+impl From<Vec<u8>> for crate::vault::IdentityKey {
+    fn from(blob: Vec<u8>) -> Self {
+        Self {
+            blob,
+            public_key: test_identity_public_key(),
+        }
+    }
+}
+
 /// The identity key web stores for `asset`: [`TEST_IDENTITY_SEED`].
 pub(crate) fn sealed_seed(asset: &str) -> Vec<u8> {
     crate::test_support::sealed(
@@ -1378,11 +1388,11 @@ fn signing_keys_wait_bounded_and_are_taken_once() {
         MAX_PENDING_PARTS_VISITS
     );
     assert!(
-        state.take_signing_key("s-70").is_empty(),
+        state.take_signing_key("s-70").blob.is_empty(),
         "past the bound: dropped"
     );
-    assert_eq!(state.take_signing_key("s-0"), b"v1:K".to_vec());
-    assert!(state.take_signing_key("s-0").is_empty(), "taken once");
+    assert_eq!(state.take_signing_key("s-0").blob, b"v1:K".to_vec());
+    assert!(state.take_signing_key("s-0").blob.is_empty(), "taken once");
     // A key that waited too long is dropped when another arrives.
     state.keep_signing_key(
         "late".into(),
@@ -1390,7 +1400,7 @@ fn signing_keys_wait_bounded_and_are_taken_once() {
         100.0 + PARTS_KEEP_SECS + 1.0,
     );
     assert_eq!(state.lock_inner().signing_keys.len(), 1);
-    assert_eq!(state.take_signing_key("late"), b"v1:L".to_vec());
+    assert_eq!(state.take_signing_key("late").blob, b"v1:L".to_vec());
 }
 
 /// Sixteen racers take the same visit's signing key at once, while more
@@ -1411,7 +1421,7 @@ fn battle_a_signing_key_is_taken_by_one_racer() {
                 let (state, start, sid) = (state.clone(), start.clone(), sid.clone());
                 std::thread::spawn(move || {
                     start.wait();
-                    state.take_signing_key(&sid)
+                    state.take_signing_key(&sid).blob
                 })
             })
             .collect();
@@ -1441,6 +1451,7 @@ fn battle_a_signing_key_is_taken_by_one_racer() {
             .filter(|k| {
                 !state
                     .take_signing_key(&format!("other-{round}-{k}"))
+                    .blob
                     .is_empty()
             })
             .count();

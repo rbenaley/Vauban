@@ -92,6 +92,9 @@ pub struct McpSessionOpenRequest {
     /// when the asset does not forward identity. Sent first, as
     /// `McpSessionSigningKey`.
     pub identity_signing_key: Vec<u8>,
+    /// The public key the asset page shows, sent with it: the proxy refuses
+    /// a visit whose seed has another.
+    pub identity_public_key: String,
 }
 
 /// Response from opening an MCP session.
@@ -153,9 +156,10 @@ pub struct McpDiscoverRequest {
     pub session_token: Vec<u8>,
     /// `SHA256:<base64>` SPKI pin → HTTPS discover. `None` = lab HTTP.
     pub upstream_tls_spki_pin: Option<String>,
-    /// When the asset forwards identity: the administrator's name and the
-    /// asset's signing key (vault ciphertext), sent as `McpDiscoverIdentity`.
-    pub identity: Option<(String, Vec<u8>)>,
+    /// When the asset forwards identity: the administrator's name, the
+    /// asset's signing key (vault ciphertext) and the public key its page
+    /// shows, sent as `McpDiscoverIdentity`.
+    pub identity: Option<(String, Vec<u8>, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +301,7 @@ impl ProxyMcpClient {
                 batch.push(Message::McpSessionSigningKey {
                     session_id: session_id.clone(),
                     key_blob: request.identity_signing_key.clone(),
+                    public_key: request.identity_public_key.clone(),
                 });
             }
             batch.push(Message::McpSessionOpen {
@@ -356,12 +361,13 @@ impl ProxyMcpClient {
             CorrelatedIpcCore::insert_pending(&self.pending_discover_requests, request_id, tx);
         {
             let mut batch = Vec::new();
-            if let Some((user_name, key_blob)) = request.identity {
+            if let Some((user_name, key_blob, public_key)) = request.identity {
                 // Same pipe, before the discovery: the proxy holds it for it.
                 batch.push(Message::McpDiscoverIdentity {
                     session_id: session_id.clone(),
                     user_name,
                     key_blob,
+                    public_key,
                 });
             }
             batch.push(Message::McpDiscover {
@@ -934,6 +940,7 @@ mod tests {
             require_seal: false,
             user_name: "alice".to_string(),
             identity_signing_key: Vec::new(),
+            identity_public_key: String::new(),
         }
     }
 

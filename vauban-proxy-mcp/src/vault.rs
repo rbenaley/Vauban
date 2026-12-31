@@ -119,7 +119,8 @@ pub struct SecretRefused {
     pub secret: SecretKind,
     /// `missing`, `plaintext` (before any decrypt); `not_sealed_for_asset`,
     /// `sealed_for_another_asset`, `wrong_secret_kind`, `unreadable_label`
-    /// (the label of the opened text); [`VAULT_REFUSED_SEAL`],
+    /// (the label of the opened text); `public_key_replaced`
+    /// ([`check_public_key`]); [`VAULT_REFUSED_SEAL`],
     /// [`VAULT_ERROR`] or [`VAULT_UNAVAILABLE`] (the vault's answer, or its
     /// silence).
     pub reason: &'static str,
@@ -187,6 +188,37 @@ fn ciphertext_of(secret: SecretKind, blob: &[u8]) -> Result<Option<&str>, Secret
             .to_string(),
         }),
     }
+}
+
+/// The identity key web sends before an open: the seed as vault ciphertext,
+/// and the public key the asset page shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityKey {
+    pub blob: Vec<u8>,
+    pub public_key: String,
+}
+
+/// Why a signing key whose public half is not the one shown is refused.
+pub const PUBLIC_KEY_REPLACED: &str = "the public key shown for this asset is not the one of its \
+signing key (changed in the database; refused): do not give it to the server, and have the \
+asset's identity key made again";
+
+/// Refuse a signing key whose public half is not `shown`, the one the asset
+/// page gives to administrators. Somebody who can write in the database, but
+/// open no secret, would otherwise have them hand a key of their own to the
+/// server, and speak to it in the name of anybody.
+pub(crate) fn check_public_key(
+    signer: &crate::identity_jwt::IdentitySigner,
+    shown: &str,
+) -> Result<(), SecretRefused> {
+    if signer.public_key() == shown {
+        return Ok(());
+    }
+    Err(SecretRefused {
+        secret: SecretKind::IdentityKey,
+        reason: "public_key_replaced",
+        message: PUBLIC_KEY_REPLACED.to_string(),
+    })
 }
 
 /// The identity key of a visit that forwards identity: required.

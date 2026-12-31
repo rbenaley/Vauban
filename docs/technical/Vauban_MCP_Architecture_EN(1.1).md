@@ -752,7 +752,7 @@ Hop-2 limits (`[mcp]`, sent to the leaf by the supervisor):
 | Refusals in a row on one tunnel | 3: every answer given without a verified ticket counts (401 bad or expired ticket, 408 body never arrived, and any answer given before the ticket was read: 400 bad JSON, 404, 405, 413, 415, ...); a verified request counts them from zero again | leaf (`TUNNEL_UNAUTHORIZED_LIMIT`) | tunnel closed ("unauthorized") |
 | Request headers on a tunnel | 10 s once the first byte of the request arrived; a tunnel where nothing is asked is bounded by `tunnel_idle_seconds` alone | leaf | tunnel closed ("header_timeout") |
 | End of a tunnel | the answer under way is written whole: 10 s when idle or refused, 90 s at the end of its life (`TUNNEL_LAST_ANSWER`, `TUNNEL_LAST_CALL`); no other request is read, and web is told once the last byte left | leaf | tunnel closed |
-| Memory of a request once parsed | 32 MiB, estimated before it is parsed (`MAX_PARSED_BYTES`) | leaf | `-32600` `param_too_large`, `data.key` `request`, `"id": null`, HTTP 400 |
+| Memory of a request once parsed | 8 MiB, estimated before it is parsed (`MAX_REQUEST_PARSED_BYTES`); the client's own `_meta` keys are dropped as soon as it is read, and the request is read in place, not copied | leaf | `-32600` `param_too_large`, `data.key` `request`, `"id": null`, HTTP 400 |
 | Request body on a tunnel | 10 s once the headers arrived; 1 MiB | leaf | 408 (counts as a refusal); 413 |
 | Tunnel life | the visit length the supervisor already sends (`SESSION_TTL_SECONDS`, from `[mcp] session_ttl_seconds`, clamped to 30..28 800, default 3600 s); 28 800 s only if the variable is absent | leaf | tunnel closed ("max_life") |
 | Inner TLS handshake | 10 s | leaf | tunnel closed |
@@ -1033,7 +1033,14 @@ the opener, the subject, the author of the contested decision
 (`proxy_sessions.decision_by_id`), the administrator whose group member
 removal took the visit's access away (`decision_removal_by_id`), and the
 administrator who approved the visit (`approved_by_id`)
-(`access_contestation::authors_of`). All of them are always excluded, so
+(`access_contestation::authors_of`). When the database does not name the
+administrator while they act, the cut is made all the same, and the
+statement that writes it adds their UUID to the visit (`metadata`,
+`cut_by_unread`). The note goes with every cut made until their action, and
+what it left to the background, is over, and two minutes more for the
+background check: it may name one person too many, never miss the author.
+The review reads them then, and nobody may review the decision while one of
+them is not known. All of them are always excluded, so
 a wrong author can only exclude one person too many, never let the real
 author or the approver review. The author is the person who made the
 cut: every terminate an administrator triggers (terminate button, rule
@@ -1117,6 +1124,13 @@ login. An action on anything else stops where it
 stops without MCP; when it may take a right away (a user, a group, a key),
 the MCP visits, and they alone, are looked at again at once. The cut of one
 MCP visit always ends, so a row never ends without the proxy knowing.
+This layer runs before the gates of the routes, so it asks for the
+permission of the zone itself: for a caller the zone refuses, or not signed
+in, or an API key whose scope does not reach the route, nothing is looked
+up nor read, and the refusal is the same for an MCP
+server as for an identifier of nothing. A visit has no such zone, and a
+provisioning key does not see every asset: the body of an action on either
+is read whether it exists or not.
 Opening a visit is the exception:
 an open nobody waits for ends. A write the database refuses once the action
 has begun (the end of a visit, a cut, an audited catalogue) is tried again
@@ -2643,6 +2657,7 @@ text, which no sentence and no log line holds either:
 | `sealed_for_another_asset` | another MCP asset's |
 | `wrong_secret_kind` | the asset's other secret: its key sent as a bearer, or its bearer used to sign |
 | `unreadable_label` | labelled in a way this version cannot read |
+| `public_key_replaced` | the asset's own identity key, but the public key its page shows is another one (§12.4) |
 | `vault_refused_seal` | not opened by the vault's key: forged, damaged, or of the former `mcp_credentials` / `mcp_identity` domains |
 
 Web reads "Credential refused: …" for the bearer and "Identity cannot be
@@ -2767,8 +2782,9 @@ anti-SSRF rules before handing back a connected socket:
   flag included: the link-local ranges and the addresses AWS, Azure,
   Google Cloud, Oracle Cloud and Alibaba Cloud use elsewhere. So are
   multicast and broadcast;
-- an IPv4 address written inside an IPv6 one (mapped, compatible, 6to4,
-  NAT64) is judged as the address it reaches, and the rule runs on each
+- an IPv4 address written inside an IPv6 one (mapped, compatible,
+  translated, ISATAP, Teredo, 6to4, NAT64 and the local NAT64 whatever the
+  length of its prefix) is judged as the address it reaches, and the rule runs on each
   resolved address, right before the connect (`mcp_target.rs`);
 - RFC 1918 targets are allowed, because plant MCP servers live there;
 - the target must match what hop 1 pinned on the visit;
@@ -2798,7 +2814,7 @@ Hop 3 is hyper HTTP/1.1 over the pinned stream (`upstream_http.rs`). It
 decodes `Content-Length`, chunked and SSE responses, sends `Accept:
 application/json, text/event-stream`, carries the upstream
 `Mcp-Session-Id` across requests and re-brokered connections, and caps
-bodies at 1 MiB and their parsed size at 32 MiB; an answer over one of them
+bodies at 1 MiB and the parsed size of an answer at 32 MiB; one over either
 is refused at once, with that reason. An `initialize` never carries that id.
 
 One limit covers a whole request: its turn behind the visit's other calls, a
@@ -2808,19 +2824,28 @@ have run, and the connection is closed. A request dropped midway closes its
 connection too: its answer is never read as the answer to another. An answer
 read in time is given even when its stream does not end.
 
-A server that restarted answers HTTP 404 to a session it no longer knows:
-nothing ran. The proxy then repeats the `initialize` the server had
+A server that restarted answers HTTP 404 to a session it no longer knows.
+The proxy then repeats the `initialize` the server had
 accepted, without an id, and `notifications/initialized`, checks that the
 visit still stands, and sends the request once more in the new session.
 The visit's JSONL gets `mcp_server_session_renewed`, with the `method` of
 the request that met the 404, and the server's list
 is compared again (§5.4). A connection that dies during the renewal is
 replaced through the supervisor like any dead connection, and the session
-is renewed on the new one. A 404 that answers that very request (its `id`,
-with a `result` or an error of its own) is its answer: it may have run, and
-it is not sent again; after an error the session is renewed before the next
-request. An error `-32001`, `-32600` or without a code says only that the
-session is unknown. A server back in another protocol version, or
+is renewed on the new one.
+
+A `tools/call` is sent again only when the server says that it does not know
+the session: a JSON-RPC error `-32001` or `-32600` that does not carry the
+`id` of the call (as a number or as text), as the official SDKs answer. A web framework answers 404
+for reasons of its own, also after the tool ran, and one approval would run
+it twice. For any other 404 (no body, a page, another error, those codes
+under the call's own `id`) the agent reads `upstream_http_error` with "it may
+have run, check before sending it again", the step or the approval counts as
+used, and the session is renewed before the next request. A server that words
+its 404 otherwise costs one such answer after each restart. The other
+methods change nothing: they are sent again after any 404, except one that
+answers that very request (its `id`, with a `result` or an error of its
+own). A server back in another protocol version, or
 one that forgets the new session too, gets nothing more: the agent reads
 the upstream error.
 
@@ -2852,8 +2877,12 @@ name is resolved and the connection made in a thread beside the
 supervisor's loop (`mcp_connect.rs`): a silent MCP server delays no other
 service. At most 64 such connections are opened at once, 16 to one server;
 one more is refused at once (`Too many MCP connections are being opened;
-try again`). A name whose DNS server says nothing keeps its place for as long
-as the system resolver waits. A connection whose proxy was restarted meanwhile is closed. A
+try again`). The system's resolver takes no time limit, so it runs in a
+thread apart: the wait for the name counts in the 5 s, the place is given
+back when they are over, and the connections that ask for one name share one
+lookup. A silent DNS server thus holds one thread a name, 32 at most, until
+the system gives up; past that, a server known by a name is refused with
+the same sentence, one known by its address is not. A connection whose proxy was restarted meanwhile is closed. A
 compromised or broken proxy-mcp cannot occupy the broker. No connection is made for a
 proxy that is stopped, and none is waited for: a proxy that hangs and takes
 no more descriptors makes the next open a failure, never a loop that waits.
@@ -3172,7 +3201,15 @@ removed entirely by tunnel mode.
   proxy holds it for that open only (at most 64 visits, 120 s), has the
   vault open it, checks that its label names the visit's asset and an
   identity key, and refuses the visit if it cannot sign
-  ("Identity cannot be signed: ..."), a 32-byte seed included. Every
+  ("Identity cannot be signed: ..."), a 32-byte seed included. Web sends
+  the public key of the asset page with the ciphertext, and the proxy
+  compares it with the one of the seed: when they differ, somebody changed
+  it in the database to have an administrator give their own key to the
+  server. The open or the discovery is refused and audited
+  (`mcp_secret_refused`, `reason` `public_key_replaced`). To recover, remove
+  `identity_signing_key` and `identity_public_key` from the asset's row
+  (backup first), save the asset, and give the new public key to the server.
+  Every
   upstream request then carries `X-Vauban-Identity`: a compact JWT, header
   `{"alg":"VAUBAN-ML-DSA-65-Ed25519","typ":"JWT"}`, claims `iss` = `vauban`, `sub` (user
   UUID), `name` (username, UTF-8), `sid` (visit UUID), `aud` (asset
@@ -3245,12 +3282,12 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Connections the supervisor cannot give: a proxy that cannot take the socket, or whose pipe is gone, is a failure web reads (`a_proxy_that_cannot_take_the_socket_is_a_failure_web_reads`, `a_proxy_whose_pipe_is_gone_is_a_failure_web_reads`), one past the limit is told at once (`limit_a_connection_past_the_limit_is_told_at_once`), a name with many addresses is tried eight times (`limit_a_name_with_many_addresses_is_tried_eight_times`), a web that left stops no other (`a_web_that_left_stops_no_connection`); a pong two pings late is an answer (`limit_a_pong_two_pings_late_is_an_answer`) | `vauban-supervisor/src/mcp_connect_tests.rs` |
 | What the proxy keeps and shows: a mission is bound to the asset of its visit (`a_mission_is_bound_to_the_asset_of_its_visit`), a server without tools gives an empty page (`a_list_without_tools_is_an_empty_page`), the end of an answer outlives a full tunnel (`the_end_of_an_answer_outlives_a_full_tunnel`), a `$ref` that was not read refuses the value (`a_ref_that_was_not_read_refuses_the_value`) | `vauban-proxy-mcp/src/main.rs`, `vauban-proxy-mcp/src/tool_pages.rs`, `vauban-proxy-mcp/src/tunnel.rs`, `shared/src/json_schema.rs` |
 | The shim ends the old visit before another opens (`the_old_visit_is_ended_before_another_opens`); every cookie of a header is masked and a command after it is read (`every_cookie_of_a_header_is_masked`) | `vauban-mcp/src/visit.rs`, `shared/src/json_redact.rs` |
-| Limits of the connections and of the audit: silent addresses share one time (`limit_silent_addresses_share_one_time`), sixty-four connections, sixteen to a server (`limit_connections_under_way_are_bounded`); an audit answer may take five seconds (`limit_an_answer_may_take_five_seconds`); a seal answered late is written once (`limit_a_seal_answered_late_is_written_once`), one kept during an outage leaves alone (`a_seal_kept_during_an_outage_leaves_alone`); a recording that missed its first lines is incomplete (`limit_a_recording_that_missed_early_lines_is_incomplete`), a cut line that stays takes no other behind it (`a_cut_line_that_stays_takes_no_other_behind_it`) and hides no change made before it (`attack_a_change_under_a_broken_recording_is_reported`) | `vauban-supervisor/src/mcp_connect_tests.rs`, `vauban-proxy-mcp/src/audit.rs`, `vauban-proxy-mcp/src/mcp_recording.rs`, `vauban-proxy-mcp/src/mcp_stop_tests.rs` |
+| Limits of the connections and of the audit: silent addresses share one time (`limit_silent_addresses_share_one_time`), a name is waited for within it (`limit_a_name_is_waited_for_within_the_time_of_the_connection`), a silent DNS server holds neither the places of the others nor more than 32 threads (`attack_a_silent_dns_server_does_not_hold_the_places_of_the_others`, `limit_silent_names_hold_a_bounded_number_of_threads`), sixty-four connections, sixteen to a server (`limit_connections_under_way_are_bounded`); an audit answer may take five seconds (`limit_an_answer_may_take_five_seconds`); a seal answered late is written once (`limit_a_seal_answered_late_is_written_once`), one kept during an outage leaves alone (`a_seal_kept_during_an_outage_leaves_alone`); a recording that missed its first lines is incomplete (`limit_a_recording_that_missed_early_lines_is_incomplete`), a cut line that stays takes no other behind it (`a_cut_line_that_stays_takes_no_other_behind_it`) and hides no change made before it (`attack_a_change_under_a_broken_recording_is_reported`) | `vauban-supervisor/src/mcp_connect_tests.rs`, `vauban-proxy-mcp/src/audit.rs`, `vauban-proxy-mcp/src/mcp_recording.rs`, `vauban-proxy-mcp/src/mcp_stop_tests.rs` |
 | The tunnel key: a damaged one is replaced and web gets the pin of the new one (`a_damaged_tunnel_key_is_replaced`), a damaged certificate keeps the key (`a_damaged_tunnel_certificate_keeps_the_key`), a key that cannot be read is an error (`a_tunnel_key_that_cannot_be_read_stays_an_error`) | `vauban-supervisor/src/mcp_connect_tests.rs` |
 | What the watchdog does of an MCP proxy: a stopped one restarts no one (`a_stopped_mcp_proxy_restarts_no_one`), one that never answers is stopped alone past the hourly limit (`limit_a_proxy_that_never_answers_is_stopped_alone`), one that asks before it answers is alive (`a_proxy_that_asks_before_it_answers_is_not_judged_dead`), the heartbeat of the other services is read as before (`the_heartbeat_of_the_other_services_is_read_once`); a ready connection wakes the loop (`a_ready_connection_wakes_the_loop`), two at once both count as reached (`two_connects_at_once_are_both_counted_as_reached`) | `vauban-supervisor/src/mcp_connect_tests.rs` |
 | Pages of `tools/list` (`a_short_list_is_one_page_without_a_cursor`, `limit_a_page_is_cut_at_its_bytes`, `attack_a_forged_or_stale_cursor_is_refused`); an error of a server that is not one of Vauban's is left alone (`an_honest_error_and_a_result_are_left_alone`); only a notification of the server counts toward "noisy" (`only_the_servers_own_signals_count_toward_noisy`) | `vauban-proxy-mcp/src/tool_pages.rs`, `vauban-proxy-mcp/src/server_error.rs`, `vauban-proxy-mcp/src/server_watch.rs` |
 | A queue bounded by its bytes, a frame counted 64 more (`limit_a_queue_holds_its_bytes_whatever_the_frames`, `what_was_queued_is_read_after_the_sender_left`); the longest request fits it (`limit_the_inbound_queue_holds_a_whole_request`); an answer too long for a relay is refused, not emptied (`limit_an_answer_too_long_for_the_relay_is_an_abort`) | `shared/src/byte_queue.rs`, `vauban-proxy-mcp/src/tunnel.rs`, `vauban-proxy-mcp/src/data_pipe.rs` |
-| Actions that end: a refused write is tried again a bounded number of times (`a_step_is_tried_until_it_passes_and_never_for_ever`), an action left by its browser reaches its end and an open does not (`an_action_is_known_by_what_it_names`, `a_body_says_whether_it_makes_something_of_mcp`), only an MCP line gives up on a full audit queue (`limit_only_an_mcp_line_gives_up_on_a_full_queue`), a visit is decided by one task at a time (`a_visit_is_decided_by_one_task_at_a_time`), an old MCP recording switch is ignored (`an_old_mcp_recording_switch_is_read_and_ignored`), a zero duration hides no other (`a_zero_duration_on_an_mcp_rule_hides_no_other`) | `vauban-web/src/services/mcp_persist.rs`, `middleware/run_to_end.rs`, `services/mcp_recheck.rs`, `config.rs`, `vauban-access/src/handlers.rs` |
+| Actions that end: a refused write is tried again a bounded number of times (`a_step_is_tried_until_it_passes_and_never_for_ever`), an action left by its browser reaches its end and an open does not (`an_action_is_known_by_what_it_names`, `a_body_says_whether_it_makes_something_of_mcp`), a caller the zone refuses has nothing looked up (`a_zone_admits_only_who_its_gate_admits`, `attack_a_long_body_does_not_tell_an_mcp_server_from_none`), only an MCP line gives up on a full audit queue (`limit_only_an_mcp_line_gives_up_on_a_full_queue`), a visit is decided by one task at a time (`a_visit_is_decided_by_one_task_at_a_time`), an old MCP recording switch is ignored (`an_old_mcp_recording_switch_is_read_and_ignored`), a zero duration hides no other (`a_zero_duration_on_an_mcp_rule_hides_no_other`) | `vauban-web/src/services/mcp_persist.rs`, `middleware/run_to_end.rs`, `services/mcp_recheck.rs`, `config.rs`, `vauban-access/src/handlers.rs` |
 | Discover: a list that never ends or repeats a cursor, is over one message or breaks on a page is refused whole (`a_list_that_never_ends_or_repeats_a_cursor_is_refused_whole`, `limit_a_list_over_one_message_is_refused`, `an_error_or_a_broken_page_fails_the_whole_list`), an unknown version is seen (`a_version_vauban_does_not_speak_is_seen`); a live change follows the rules of a discovery (`a_live_report_follows_the_rules_of_a_discovery`) | `vauban-proxy-mcp/src/discover_list.rs`, `vauban-web/src/services/mcp_discover.rs` |
 | A visit refused for its transport still stands and ends with its client (`a_visit_refused_for_its_transport_still_stands`, `a_visit_refused_for_its_transport_ends_with_its_client`); a journal cut in the middle of a line is sealed as it is (`a_journal_cut_in_the_middle_of_a_line_is_sealed_as_it_is`); an unsealed MCP recording is sealed past the grace, the other kinds keep their rule (`an_unsealed_mcp_recording_is_sealed_past_the_grace`, `only_an_unsealed_mcp_recording_is_sealed_here`) | `vauban-mcp/src/visit.rs`, `vauban-web/src/services/recording_hydrator/mcp_seal.rs`, `vauban-web-evidence/src/hydrator/pipeline.rs` |
 | A call without arguments is the step with none, a call planned twice runs twice, an older mission still replays (`a_call_without_arguments_is_the_step_with_none`, `a_call_planned_twice_runs_twice`, `a_mission_without_the_order_of_its_answers_still_replays`), and a mission sealed by the version before runs and settles (`a_mission_of_the_version_before_still_runs_and_settles`) | `shared/src/mcp_mandate.rs` |
@@ -3508,7 +3545,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Real use: a server that asks the client does not hold the visit (`e2e_a_server_that_asks_the_client_does_not_hold_the_visit`) and is told no capability Vauban does not relay (`attack_no_capability_vauban_does_not_relay_reaches_the_server`); a stream ended a moment after its answer keeps the connection (`e2e_a_stream_ended_a_moment_after_its_answer_keeps_the_connection`); a visit the proxy ended shows its recording, at a start of web too, and a refusing audit is not asked for ever (`e2e_a_visit_the_proxy_ended_shows_its_recording`, `e2e_a_start_of_web_shows_the_recordings_an_older_version_lost`, `attack_a_start_of_web_does_not_ask_a_refusing_audit_for_ever`, `attack_a_place_the_database_refuses_is_logged_then_written_at_the_next_start`, `attack_only_the_end_of_an_open_mcp_visit_looks_for_its_recording`); the general cleanup never ends an MCP visit (`e2e_the_general_cleanup_never_ends_an_mcp_visit_without_a_reason`); the page says why a visit ended, to those who may read it, never raw (`e2e_the_page_of_an_ended_visit_says_why`, `attack_the_end_of_a_visit_is_not_told_to_others_nor_raw`); a server's text stays one short line in an explained refusal (`attack_a_servers_data_stays_one_short_line`) | `vauban-proxy-mcp/src/mcp_client_tests.rs`, `vauban-web/tests/web/mcp_unsealed_recording_e2e_test.rs`, `vauban-web/tests/web/mcp_visit_end_page_e2e_test.rs`, `vauban-mcp/src/explain.rs` |
 | A comparison during an open is in that visit's recording (`e2e_a_comparison_during_an_open_is_in_that_visits_recording`), the lines kept meanwhile are bounded and go with a failed open (`attack_early_lines_are_bounded_and_go_with_a_failed_open`); a direct client of a tunnel asset leaves no visit open (`attack_a_visit_refused_for_its_transport_is_not_left_open`) | `vauban-proxy-mcp/src/mcp_stop_tests.rs`, `vauban-mcp/tests/visit_e2e_test.rs` |
 | Real clients: the messages of Claude Code, its own `_meta` keys included (`e2e_the_requests_of_claude_code_are_served`); another `_meta` key never reaches the server (`attack_unlisted_meta_never_reaches_the_server`) | `vauban-proxy-mcp/src/mcp_client_tests.rs`, `vauban-proxy-mcp/src/mcp_gap_tests.rs` |
-| A server that restarts: the call runs once in a new session (`e2e_a_restarted_server_gets_the_initialize_again`), nothing is sent to one back in another version, after a cut, or for ever (`attack_a_server_back_in_another_version_gets_no_call`, `attack_a_visit_cut_during_the_renewal_sends_nothing_more`, `attack_a_server_that_always_forgets_is_asked_twice`); a connection that dies during the renewal is replaced (`attack_a_connection_that_dies_during_the_renewal_is_replaced`, `e2e_a_visit_survives_a_restart_that_closes_its_connection`); a 404 that carries the answer is not sent again (`attack_a_404_that_carries_the_answer_is_not_sent_again`, `attack_a_call_answered_by_a_404_is_not_sent_twice`); one that never ends its streams is greeted once (`e2e_a_restarted_server_with_open_streams_is_greeted_once`), a refused note starts over (`a_refused_note_starts_the_renewal_over`), one taken with a word beside it does not (`a_note_taken_with_a_word_beside_it_renews_the_session`), the renewal is told even when no new connection comes (`a_renewal_is_told_even_when_no_new_connection_comes`); an answer that carries a request reaches the agent as an answer only (`attack_an_answer_carrying_a_request_reaches_the_agent_as_an_answer_only`); one that restarts twice still runs the call once (`e2e_a_server_that_restarts_twice_during_the_renewal_still_runs_the_call_once`) | `vauban-proxy-mcp/src/mcp_client_tests.rs` |
+| A server that restarts: the call runs once in a new session (`e2e_a_restarted_server_gets_the_initialize_again`), nothing is sent to one back in another version, after a cut, or for ever (`attack_a_server_back_in_another_version_gets_no_call`, `attack_a_visit_cut_during_the_renewal_sends_nothing_more`, `attack_a_server_that_always_forgets_is_asked_twice`); a connection that dies during the renewal is replaced (`attack_a_connection_that_dies_during_the_renewal_is_replaced`, `e2e_a_visit_survives_a_restart_that_closes_its_connection`); a call met by a 404 is not sent again unless the server names the session (`attack_a_404_that_does_not_name_the_session_never_runs_a_call_twice`, `a_call_is_sent_again_when_the_server_names_the_session`, `attack_a_404_that_carries_the_answer_is_not_sent_again`, `attack_a_call_answered_by_a_404_is_not_sent_twice`); one that never ends its streams is greeted once (`e2e_a_restarted_server_with_open_streams_is_greeted_once`), a refused note starts over (`a_refused_note_starts_the_renewal_over`), one taken with a word beside it does not (`a_note_taken_with_a_word_beside_it_renews_the_session`), the renewal is told even when no new connection comes (`a_renewal_is_told_even_when_no_new_connection_comes`); an answer that carries a request reaches the agent as an answer only (`attack_an_answer_carrying_a_request_reaches_the_agent_as_an_answer_only`); one that restarts twice still runs the call once (`e2e_a_server_that_restarts_twice_during_the_renewal_still_runs_the_call_once`) | `vauban-proxy-mcp/src/mcp_client_tests.rs` |
 | An approval survives a call that was not sent, never one that may have run (`an_approval_survives_a_call_that_was_not_sent`, `attack_an_approval_whose_call_may_have_run_is_spent`); an intent the audit refuses is closed (`an_intent_the_audit_refuses_is_closed_as_not_sent`) | `vauban-proxy-mcp/src/mcp_client_tests.rs` |
 | A hold stays while a caller whose connection is busy was not compared (`attack_a_hold_stays_while_a_busy_caller_was_not_compared`) | `vauban-proxy-mcp/src/mcp_watch_tests.rs` |
 | One caller the server refuses holds no other (`attack_a_caller_still_refused_does_not_hold_a_server_that_is_back`); any request that fills the recording is told the limit (`attack_any_request_that_fills_the_recording_is_told_the_limit`) | `vauban-proxy-mcp/src/mcp_watch_tests.rs`, `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |

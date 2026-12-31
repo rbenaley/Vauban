@@ -66,7 +66,7 @@ pub const RECHECK_INTERVAL_SECS: u64 = 30;
 pub async fn notify_policy_changed(state: &AppState, decided_by: Option<i32>) {
     // On the heap: actions of every kind end with this pass.
     let pass = Box::pin(policy_changed(state, decided_by));
-    if decided_by.is_some() || crate::services::access_decision::removes_a_group() {
+    if somebody_decides(decided_by) || crate::services::access_decision::removes_a_group() {
         mcp_change::change(pass).await;
     } else {
         pass.await;
@@ -94,9 +94,14 @@ async fn both_halves(state: &AppState, decided_by: Option<i32>) -> (usize, usize
     (cut, filled, pass)
 }
 
+/// Whether a pass runs for a change somebody made, known by their id or not.
+fn somebody_decides(decided_by: Option<i32>) -> bool {
+    decided_by.is_some() || super::session_termination::an_unread_author_acts()
+}
+
 async fn policy_changed(state: &AppState, decided_by: Option<i32>) {
     let (cut, filled, pass) = both_halves(state, decided_by).await;
-    if !pass.whole && decided_by.is_some() {
+    if !pass.whole && somebody_decides(decided_by) {
         // The database did not answer: tried again as their decision, and as
         // the same removal of a group, before the background check makes it
         // nobody's.
@@ -659,6 +664,7 @@ async fn end_row_and_tell(
         // whose group removal took the visit's source away stays in
         // `decision_removal_by_id`: both are authors of this decision.
         proxy_sessions::decision_by_id.eq(pass_decided_by()),
+        proxy_sessions::metadata.eq(super::session_termination::metadata_with_unread()),
         proxy_sessions::decision_source_group_id.eq(source_group_id),
         proxy_sessions::decision_source_group_ids.eq(&source_group_ids),
         proxy_sessions::is_recorded.eq(true),

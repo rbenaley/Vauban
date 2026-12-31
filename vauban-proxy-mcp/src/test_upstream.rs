@@ -477,11 +477,13 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             if method == "initialize" {
                 extra.push(("Mcp-Session-Id".to_string(), sid.clone()));
             } else if headers.get("mcp-session-id") != Some(sid) {
-                let err = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "missing session"}});
-                let status = match headers.get("mcp-session-id") {
-                    Some(_) => 404,
-                    None => 400,
+                // An unknown session is said under an id of the server's own,
+                // as the Python SDK does.
+                let (status, id) = match headers.get("mcp-session-id") {
+                    Some(_) => (404, json!("server-error")),
+                    None => (400, id),
                 };
+                let err = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "Session not found"}});
                 if write_response(&mut s, status, Framing::ContentLength, &[], Some(&err))
                     .await
                     .is_err()

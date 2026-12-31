@@ -227,6 +227,17 @@ pub enum UpstreamError {
     Lost(String),
     #[error("upstream HTTP {status} without a JSON-RPC body")]
     Http { status: u16 },
+    /// HTTP 404 with the error of a server that does not know the session
+    /// ([`says_session_unknown`]): the request did not run. Never leaves
+    /// [`Upstream::in_session`].
+    #[error("the MCP server does not know this session")]
+    SessionUnknown,
+    /// HTTP 404 to a `tools/call`, and no word of the session: the server
+    /// may have run it, then failed.
+    #[error(
+        "the MCP server answered HTTP 404 to this call without saying why; it may have run, check before sending it again"
+    )]
+    Unexplained404,
     #[error("upstream protocol error: {0}")]
     Protocol(String),
     #[error("{0}")]
@@ -268,7 +279,9 @@ impl UpstreamError {
             Self::Timeout(_) => "upstream_timeout",
             Self::Busy(_) => "upstream_busy",
             Self::NotSent(_) | Self::Lost(_) | Self::Unavailable(_) => "upstream_unavailable",
-            Self::Http { .. } => "upstream_http_error",
+            Self::Http { .. } | Self::SessionUnknown | Self::Unexplained404 => {
+                "upstream_http_error"
+            }
             Self::Protocol(_) => "upstream_protocol_error",
             Self::AskedClient(_) => "upstream_asked_client",
             Self::Cut("suspended") => "session_suspended",
@@ -359,6 +372,29 @@ fn names_no_session(error: &Value) -> bool {
     error["code"]
         .as_i64()
         .is_none_or(|code| crate::rpc_codes::UPSTREAM_SESSION_UNKNOWN.contains(&code))
+}
+
+/// The body of a 404 with which a server says, in so many words, that it
+/// does not know the session: a JSON-RPC error with one of the codes the
+/// SDKs give it, that does not name the request. Under the request's own
+/// `id` the same codes may be the answer of a call that ran (`-32001` is a
+/// timeout in one SDK).
+fn says_session_unknown(body: &Value, id: Option<&Value>) -> bool {
+    body.get("result").is_none()
+        && !body.get("id").zip(id).is_some_and(|(a, b)| same_id(a, b))
+        && body["error"]["code"]
+            .as_i64()
+            .is_some_and(|code| crate::rpc_codes::UPSTREAM_SESSION_UNKNOWN.contains(&code))
+}
+
+/// Two ids that name one request: some servers give a number back as text, or
+/// `2` as `2.0`.
+fn same_id(a: &Value, b: &Value) -> bool {
+    let number = |v: &Value| match v {
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        v => v.as_f64(),
+    };
+    a == b || number(a).zip(number(b)).is_some_and(|(a, b)| a == b)
 }
 
 impl Upstream {
@@ -481,14 +517,19 @@ impl Upstream {
 
     /// Send `body` in the MCP session, renewed first when the server has
     /// forgotten it. A 404 to a request that carried a session id says that
-    /// the server knows no such session: it ran nothing (MCP, "Session
-    /// Management"), so the request is sent once more, after `still_live`.
-    /// A 404 that answers this very request (its id, with a result or an
-    /// error of its own) may have run it: it is the answer, and nothing is
-    /// sent again. The errors servers give an unknown session
-    /// ([`names_no_session`]) are not such an answer. After any other error
-    /// the session is renewed before the next request, in case the server
-    /// meant that.
+    /// the server knows no such session (MCP, "Session Management"): the
+    /// request is sent once more, after `still_live`.
+    ///
+    /// A `tools/call` is sent again only when the server says so in words
+    /// ([`says_session_unknown`]). A web framework answers 404 for reasons of
+    /// its own, also after a tool ran: one approval would then run it twice.
+    /// The agent reads that the call may have run
+    /// ([`UpstreamError::Unexplained404`]).
+    ///
+    /// For the other methods, which change nothing, any 404 will do, except
+    /// one that answers this very request with a result or an error of its
+    /// own ([`names_no_session`]). Whatever is not sent again, the session is
+    /// renewed before the next request, in case the server meant that.
     async fn in_session(
         &self,
         conn: &mut Connection,
@@ -499,6 +540,7 @@ impl Upstream {
         still_live: &impl Fn() -> Result<(), UpstreamError>,
     ) -> Result<(u16, Value), UpstreamError> {
         let hello = body["method"] == "initialize";
+        let call = body["method"] == "tools/call";
         let mut renewed = false;
         loop {
             let lost = {
@@ -513,17 +555,23 @@ impl Upstream {
             }
             let carried = !hello && self.session_id().is_some();
             let out = self.send(conn, bearer, identity, body, limit).await;
-            let (forgotten, answered) = match &out {
+            let (forgotten, again) = match &out {
                 Ok((404, answer)) => {
                     let own = !body["id"].is_null() && answer["id"] == body["id"];
                     let ran = own && answer.get("result").is_some();
-                    (
-                        !ran,
-                        own && answer.get("error").is_some_and(|e| !names_no_session(e)),
-                    )
+                    let its_own = own && answer.get("error").is_some_and(|e| !names_no_session(e));
+                    (!ran, !call && !its_own)
                 }
-                Err(UpstreamError::Http { status: 404 }) => (true, false),
+                Err(UpstreamError::SessionUnknown) => (true, true),
+                Err(UpstreamError::Http { status: 404 }) => (true, !call),
                 _ => (false, false),
+            };
+            let out = match out {
+                Err(UpstreamError::Http { status: 404 }) if call && carried => {
+                    Err(UpstreamError::Unexplained404)
+                }
+                Err(UpstreamError::SessionUnknown) => Err(UpstreamError::Http { status: 404 }),
+                out => out,
             };
             if hello
                 && let Ok((200..300, answer)) = &out
@@ -534,12 +582,16 @@ impl Upstream {
                 (s.lost, s.note_owed) = (false, false);
             }
             if !(forgotten && carried) {
+                // The result of the request, or a server without sessions.
+                if matches!(out, Ok((404, _)) | Err(UpstreamError::Http { status: 404 })) {
+                    self.session().lost = false;
+                }
                 return out;
             }
             {
                 let mut s = self.session();
                 s.lost = true;
-                if answered || renewed || s.hello.is_none() {
+                if !again || renewed || s.hello.is_none() {
                     return out;
                 }
             }
@@ -759,7 +811,13 @@ impl Upstream {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
-        let (bytes, rest) = read_body(resp.into_body(), is_sse, id).await?;
+        if status == 404 && !opens && self.session_id().is_some() {
+            // Whatever becomes of its body, one that never ends included: the
+            // session is renewed before the next request. Taken back when the
+            // body is the result of the request ([`Self::in_session`]).
+            self.session().lost = true;
+        }
+        let (bytes, rest) = read_body(resp.into_body(), is_sse, id, status == 404).await?;
         Ok(Answer {
             status,
             is_sse,
@@ -780,6 +838,7 @@ struct Answer {
 
 /// Reads at most [`MAX_UPSTREAM_BODY_BYTES`]; an SSE stream stops at the
 /// JSON-RPC response matching `id` (the server may keep the stream open)
+/// (under a 404, also at the word that the session is unknown)
 /// and is given back: the connection serves no other request unless that
 /// stream ends ([`body_is_over`]). `None` when the body ended, whether by
 /// its length, by its final chunk, or by the peer closing.
@@ -787,6 +846,7 @@ async fn read_body(
     mut body: Incoming,
     is_sse: bool,
     id: Option<&Value>,
+    not_found: bool,
 ) -> Result<(Vec<u8>, Option<Incoming>), UpstreamError> {
     let mut buf = Vec::new();
     let mut events = SseCursor::default();
@@ -801,7 +861,7 @@ async fn read_body(
             // server trickling bytes cannot make Vauban re-read the body.
             if is_sse {
                 for m in events.advance(&buf)? {
-                    if answers(&m, id) {
+                    if answers(&m, id) || not_found && says_session_unknown(&m, id) {
                         return Ok((buf, Some(body)));
                     }
                     if let Some(question) = asks_client(&m) {
@@ -881,9 +941,18 @@ fn decode(
         return Ok((status, Value::Null));
     }
     if is_sse {
-        let answer = pick_response(sse_messages(bytes)?, id).ok_or_else(|| {
-            UpstreamError::Protocol("SSE stream ended without a JSON-RPC response".into())
-        })?;
+        let messages = sse_messages(bytes)?;
+        // Nothing in the stream may speak of the request itself.
+        let own = |m: &Value| m.get("id").zip(id).is_some_and(|(a, b)| same_id(a, b));
+        let unknown =
+            messages.iter().any(|m| says_session_unknown(m, id)) && !messages.iter().any(own);
+        let Some(answer) = pick_response(messages, id) else {
+            return Err(match status {
+                404 if unknown => UpstreamError::SessionUnknown,
+                404 => UpstreamError::Http { status },
+                _ => UpstreamError::Protocol("SSE stream ended without a JSON-RPC response".into()),
+            });
+        };
         return Ok((status, writable(only_the_answer(answer, id))?));
     }
     if ParsedSize::of(bytes) > MAX_PARSED_BYTES {
@@ -904,6 +973,9 @@ fn decode(
         // array, a scalar, or the response to another request is refused,
         // so no answer bypasses the tools/list and initialize filters.
         Ok(v) if id.is_some() && !answers(&v, id) => {
+            if status == 404 && says_session_unknown(&v, id) {
+                return Err(UpstreamError::SessionUnknown);
+            }
             if !(200..300).contains(&status) {
                 return Err(UpstreamError::Http { status });
             }

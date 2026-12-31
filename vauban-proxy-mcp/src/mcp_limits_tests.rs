@@ -321,3 +321,66 @@ async fn battle_two_identical_calls_are_told_apart_in_the_recording() {
     assert_eq!(ids("intent"), ["\"one\"", "\"two\"", "1", "2"]);
     assert_eq!(ids("result"), ids("intent"));
 }
+
+/// Attack: eight requests of a visit wait for a slow server, each with the
+/// most `_meta` a megabyte can hold. None of it is kept: what Vauban does
+/// not read nor forward is dropped as soon as the request is read.
+#[test]
+fn attack_a_heavy_meta_weighs_nothing_while_the_server_works() {
+    let heavy: serde_json::Map<String, Value> = (0..9_000)
+        .map(|i| (format!("k{i}"), json!([{"": 0}])))
+        .collect();
+    let mut meta = heavy;
+    meta.insert("progressToken".into(), json!(7));
+    meta.insert("vauban".into(), json!({"pending_id": "p"}));
+    meta.insert("ProgressToken".into(), json!(8));
+    let mut body =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"_meta": meta}});
+    let before = crate::upstream_http::value_memory(&body);
+    crate::request_body::drop_client_meta(&mut body);
+    let after = crate::upstream_http::value_memory(&body);
+    assert!(before > 6_000_000 && after < 4_096, "{before} -> {after}");
+    // What Vauban reads stays, and a key spelled otherwise is still refused.
+    assert_eq!(body["params"]["_meta"]["vauban"]["pending_id"], "p");
+    let refused = crate::request_body::check_request_keys("initialize", &body).unwrap_err();
+    assert_eq!(refused.key, "_meta.ProgressToken");
+    // Nothing to drop: nothing breaks.
+    for mut other in [
+        json!([]),
+        json!({"params": 1}),
+        json!({"params": {"_meta": 1}}),
+    ] {
+        let same = other.clone();
+        crate::request_body::drop_client_meta(&mut other);
+        assert_eq!(other, same);
+    }
+}
+
+/// A request may hold a megabyte of text or of long numbers, as an agent
+/// that sends a file or vectors does; one made to weigh is refused unparsed.
+#[tokio::test]
+async fn limit_a_request_weighs_eight_megabytes_once_read() {
+    let read = |args: String| async move {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"t","arguments":{args}}}}}"#
+        );
+        assert!(body.len() <= crate::upstream_http::MAX_UPSTREAM_BODY_BYTES);
+        let request = axum::extract::Request::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        crate::request_body::read_json(request).await
+    };
+    let text = format!(r#"{{"file":"{}"}}"#, "x".repeat(1_040_000));
+    assert!(read(text).await.is_ok());
+    let vectors = vec!["0.12345678"; 94_000].join(",");
+    assert!(read(format!(r#"{{"v":[{vectors}]}}"#)).await.is_ok());
+    for heavy in ["0", r#"{"":0}"#] {
+        let many = vec![heavy; 1_000_000 / (heavy.len() + 1) - 100].join(",");
+        let refused = read(format!(r#"{{"v":[{many}]}}"#)).await;
+        assert!(
+            matches!(refused, Err(crate::request_body::Unread::TooManyValues(_))),
+            "{heavy}"
+        );
+    }
+}

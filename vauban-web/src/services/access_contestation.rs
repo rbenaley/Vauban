@@ -108,6 +108,11 @@ async fn row_and_authors(
     Ok((row, authors))
 }
 
+/// Refusal to review a decision whose author is not known by now: it may be
+/// the reviewer.
+pub const AUTHOR_UNKNOWN: &str =
+    "Who made this decision cannot be read: nobody may review it for now. Try again later";
+
 /// Refusal to contest a visit its own user ended.
 pub const ENDED_BY_ITS_USER: &str =
     "This visit was ended by its own user: there is no decision to contest";
@@ -729,7 +734,8 @@ pub async fn decision_authors_of(state: &AppState, session_uuid: Uuid) -> Vec<i3
 /// change was underway when another pass cut it
 /// ([`mcp_change::noted_on`](super::mcp_change::noted_on)), AND whoever revoked
 /// the access grant it was opened under or changed its duration, as the
-/// approval log has it. The recorded author can be
+/// approval log has it, AND every administrator the cut could only name by
+/// their UUID. The recorded author can be
 /// wrong (a pass run for one change also cuts a visit that expired; a
 /// decision minted before the column existed has none), so all are
 /// excluded: a misattribution can only exclude one person too many, never
@@ -786,7 +792,34 @@ async fn decision_authors(
             .map_err(AppError::Database)?;
         also.extend(deciders.into_iter().flatten());
     }
+    also.extend(unread_authors_of(conn, &metadata).await?);
     Ok(authors_of(author, removal, approver, &also))
+}
+
+/// The authors a cut could only name by their UUID (the database gave no id
+/// then). Refused while one of them is still not known: separation of duties
+/// does not fall back to anybody.
+async fn unread_authors_of(
+    conn: &mut diesel_async::AsyncPgConnection,
+    metadata: &serde_json::Value,
+) -> AppResult<Vec<i32>> {
+    let unknown = || AppError::Validation(AUTHOR_UNKNOWN.into());
+    let mut noted = super::session_termination::unread_on(metadata).map_err(|()| unknown())?;
+    noted.sort();
+    noted.dedup();
+    if noted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i32> = users::table
+        .filter(users::uuid.eq_any(&noted))
+        .select(users::id)
+        .load(conn)
+        .await
+        .map_err(AppError::Database)?;
+    if ids.len() < noted.len() {
+        return Err(unknown());
+    }
+    Ok(ids)
 }
 
 /// The audited details of a change of claim.

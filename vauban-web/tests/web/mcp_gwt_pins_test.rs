@@ -975,3 +975,42 @@ fn gwt_mcp_control_pump_is_spawned_after_app_state() {
         "MCP pump must bind AppState via set_runtime before hop 1"
     );
 }
+
+/// Separation of duties: the note of an author whose id was not read is
+/// forgotten with time only. Nothing in the server clears it, and both
+/// statements that cut an MCP visit write it.
+#[test]
+fn an_unread_author_is_noted_by_every_cut_and_never_cleared() {
+    fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                out.push((path.display().to_string(), text));
+            }
+        }
+    }
+    let mut all = Vec::new();
+    sources(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut all,
+    );
+    let count = |what: &str| -> usize { all.iter().map(|(_, s)| s.matches(what).count()).sum() };
+    assert_eq!(
+        count("forget_unread_authors_for_tests"),
+        1,
+        "its declaration"
+    );
+    assert_eq!(count("proxy_sessions::decision_by_id.eq(decided_by),"), 1);
+    assert_eq!(
+        count("proxy_sessions::decision_by_id.eq(pass_decided_by()),"),
+        1
+    );
+    assert_eq!(count(".eq(metadata_with_unread())"), 1);
+    assert_eq!(
+        count(".eq(super::session_termination::metadata_with_unread())"),
+        1
+    );
+}

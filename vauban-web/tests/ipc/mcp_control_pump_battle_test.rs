@@ -37,6 +37,7 @@ fn sample_open(session_id: &str) -> McpSessionOpenRequest {
         recording_open_unix: 1_700_000_000,
         user_name: "alice".into(),
         identity_signing_key: Vec::new(),
+        identity_public_key: String::new(),
     }
 }
 

@@ -109,6 +109,7 @@ What the server owner needs to know:
 - The header is about 5 kB. If the server, or a reverse proxy in front of it, answers 431 or 400 once Forward identity is on, raise its limit on request headers (16 kB is comfortable).
 - A key made by an earlier build used Ed25519 alone. It is replaced at the next save or visit of the asset, and visits are refused until then if the vault is not running. The server refuses every call until it is given the new public key: plan the two together. The audit log line (`mcp_identity_key_sealed` or `mcp_forward_identity`) has `former_key_replaced` and the fingerprint of the new key.
 - Before you give a key to a server, compare the fingerprint of the edit page with the audit log line that made it (`key_minted` true, or `mcp_identity_key_sealed`). If no line has it, the key was not made by Vauban: do not use it.
+- If a visit or **Discover tools** is refused with *Identity cannot be signed: the public key shown for this asset is not the one of its signing key*, somebody changed the key in the database. Do not give it to the server, and call whoever runs the appliance: the refusal is in the audit log.
 
 On a packaged FreeBSD install, MCP is **off by default**. Set `[mcp].enabled = true` and restart, or the proxy does not start.
 
@@ -371,6 +372,8 @@ When Vauban or an administrator cuts a visit, **User Zone → My Requests** show
   - the author of the contested decision: the administrator who cut the visit (terminated it, changed its rule, group or asset, disapproved its tool, deactivated the user or revoked the key). When the cut came from the background check that an administrator's change started, that administrator is the author;
   - the administrator who removed the subject from the group whose removal took the visit's access away, even when another change cut the visit first;
   - the person who approved the visit.
+
+  If the database could not name who was acting when the visit was cut, their identifier is kept with the visit. As long as it cannot be read, the page answers *Who made this decision cannot be read: nobody may review it for now. Try again later*.
 
   A cut Vauban made on its own (expiry, the 30-second safety check, a mission drift) has no author, but the approver is still excluded.
 - **What an overturn gives back.** An overturn gives a group back only when the contested cut was made by that group's removal (or by a mission drift whose sanction removed the group). The subject is added back to the group, and that is written to the audit log. If adding fails, the page reads *Not applied — add the subject to the group manually*, and you add them yourself. An overturn of any other cut (a disapproved tool, a termination, a rule change) records the overturn only: *Decision overturned — no group to restore: this cut did not come from a group removal. The subject must Connect again*.

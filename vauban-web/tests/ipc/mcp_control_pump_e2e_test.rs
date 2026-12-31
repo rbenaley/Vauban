@@ -38,6 +38,7 @@ fn sample_open() -> McpSessionOpenRequest {
         recording_open_unix: 1_700_000_000,
         user_name: "alice".into(),
         identity_signing_key: Vec::new(),
+        identity_public_key: String::new(),
     }
 }
 
@@ -157,8 +158,12 @@ async fn the_signing_key_leaves_before_its_open() {
                     Ok(Message::McpSessionSigningKey {
                         session_id,
                         key_blob,
+                        public_key,
                     }) => {
-                        assert_eq!(session_id, "e2e-1");
+                        assert_eq!(
+                            (session_id.as_str(), public_key.as_str()),
+                            ("e2e-1", "SHOWN")
+                        );
                         seen.push(String::from_utf8(key_blob).unwrap());
                     }
                     Ok(_) => {}
@@ -173,6 +178,7 @@ async fn the_signing_key_leaves_before_its_open() {
         let mut open = sample_open();
         open.forward_identity_headers = !key.is_empty();
         open.identity_signing_key = key.clone();
+        open.identity_public_key = "SHOWN".into();
         tokio::time::timeout(Duration::from_secs(3), client.open_session(open))
             .await
             .unwrap()

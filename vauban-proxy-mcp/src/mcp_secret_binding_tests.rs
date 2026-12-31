@@ -923,6 +923,47 @@ async fn attack_a_former_ed25519_seed_or_no_seed_opens_no_visit() {
     assert!(state.lock_inner().sessions.is_empty());
 }
 
+/// SECURITY: the public key shown on the asset page was replaced in the
+/// database by the one of somebody else, valid as it is. The seed is the
+/// asset's own, and the visit is refused and audited before the server is
+/// touched: an administrator hears of it instead of giving that key away.
+#[tokio::test]
+async fn attack_a_replaced_public_key_opens_no_visit() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let (state, mut rx) = audited_state("planted");
+    let (vault, _) = real_vault();
+    let theirs = shared::composite_sig::CompositeSigningKey::from_seed(&[3; 64]).public_key();
+    let theirs = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        theirs.to_bytes(),
+    );
+    let own = crate::mcp_fix_e2e_tests::test_identity_public_key();
+    for (sid, shown) in [
+        ("s-planted", theirs),
+        ("s-none", String::new()),
+        ("s-cut", own[..own.len() - 1].to_string()),
+    ] {
+        let msg = open_with(&state, &up, sid, Vec::new(), Some(sealed_seed(OPEN_ASSET)));
+        let key = crate::vault::IdentityKey {
+            blob: sealed_seed(OPEN_ASSET),
+            public_key: shown,
+        };
+        state.keep_signing_key(sid.into(), key, unix_now());
+        let (reply, unclaimed) = deliver(&state, &up, msg, Arc::clone(&vault)).await;
+        assert_eq!(
+            refusal(&reply),
+            format!(
+                "Identity cannot be signed: {}",
+                crate::vault::PUBLIC_KEY_REPLACED
+            )
+        );
+        assert!(unclaimed, "the upstream connection is never used");
+        the_label_refusal_line(&mut rx, sid, "identity_key", "public_key_replaced");
+    }
+    assert!(up.received().is_empty());
+    assert!(state.lock_inner().sessions.is_empty());
+}
+
 /// An admin's discovery of `OPEN_ASSET` with this bearer, sent to the web
 /// channel's handler as web sends it, the FD to `up` brokered first.
 /// Returns the reply and whether the FD is still unclaimed.

@@ -270,6 +270,9 @@ async fn e2e_only_an_action_on_mcp_outlives_its_browser() {
             .layer(axum::middleware::from_fn_with_state(
                 state,
                 vauban_web::middleware::run_to_end::run_to_end,
+            ))
+            .layer(axum::middleware::from_fn(
+                crate::common::as_an_administrator,
             ));
         let req = Request::post(&path).body(Body::from(body)).unwrap();
         let call = tokio::spawn(router.oneshot(req));

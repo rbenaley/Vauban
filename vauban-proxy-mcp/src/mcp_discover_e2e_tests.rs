@@ -95,6 +95,7 @@ async fn e2e_a_discovery_is_signed_for_its_administrator() {
     let up = FakeUpstream::start(Mode::default()).await;
     let who = DiscoverIdentity {
         user_name: "alice".into(),
+        public_key: crate::mcp_fix_e2e_tests::test_identity_public_key(),
         key_blob: crate::mcp_fix_e2e_tests::sealed_seed(DISCOVER_ASSET),
     };
     discovered(&discover_state(), &up, Some(who)).await.unwrap();
@@ -130,6 +131,7 @@ async fn attack_a_discovery_never_signs_with_the_key_of_another_asset() {
     let up = FakeUpstream::start(Mode::default()).await;
     let who = DiscoverIdentity {
         user_name: "alice".into(),
+        public_key: crate::mcp_fix_e2e_tests::test_identity_public_key(),
         key_blob: crate::mcp_fix_e2e_tests::sealed_seed(crate::mcp_fix_e2e_tests::OPEN_ASSET),
     };
     let refused = discovered(&discover_state(), &up, Some(who)).await;
@@ -145,6 +147,7 @@ async fn attack_a_discovery_that_cannot_be_signed_is_not_made() {
     let state = discover_state();
     let who = DiscoverIdentity {
         user_name: "alice".into(),
+        public_key: crate::mcp_fix_e2e_tests::test_identity_public_key(),
         key_blob: crate::test_support::sealed(
             crate::vault::SecretKind::IdentityKey,
             DISCOVER_ASSET,
@@ -181,6 +184,7 @@ async fn attack_a_discovery_with_a_missing_or_clear_signing_key_is_not_made() {
     ] {
         let who = DiscoverIdentity {
             user_name: "alice".into(),
+            public_key: crate::mcp_fix_e2e_tests::test_identity_public_key(),
             key_blob,
         };
         let refused = discovered(&state, &up, Some(who)).await.unwrap_err();
@@ -199,6 +203,7 @@ async fn attack_a_discovery_whose_identity_was_dropped_is_not_made_unsigned() {
     for i in 0..=crate::MAX_PENDING_PARTS_VISITS {
         let who = DiscoverIdentity {
             user_name: "alice".into(),
+            public_key: crate::mcp_fix_e2e_tests::test_identity_public_key(),
             key_blob: Vec::new(),
         };
         state.keep_discover_identity(format!("d{i}"), who, now);
@@ -215,6 +220,7 @@ async fn limit_identities_waiting_for_a_discovery_are_bounded_and_expire() {
     let state = discover_state();
     let who = |name: &str| DiscoverIdentity {
         user_name: name.into(),
+        public_key: crate::mcp_fix_e2e_tests::test_identity_public_key(),
         key_blob: Vec::new(),
     };
     for i in 0..crate::MAX_PENDING_PARTS_VISITS {
@@ -327,4 +333,26 @@ async fn attack_a_huge_error_of_the_server_is_cut() {
     let refused = discovered(&discover_state(), &up, None).await.unwrap_err();
     assert!(refused.contains("é"), "the server's error, not another");
     assert!(refused.chars().count() <= 1025, "{}", refused.len());
+}
+
+/// SECURITY: a discovery is not signed either when the public key of the
+/// asset page is not the one of its seed.
+#[tokio::test]
+async fn attack_a_discovery_with_a_replaced_public_key_is_not_made() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let who = DiscoverIdentity {
+        user_name: "alice".into(),
+        public_key: "somebody-elses".into(),
+        key_blob: crate::mcp_fix_e2e_tests::sealed_seed(DISCOVER_ASSET),
+    };
+    let refused = discovered(&discover_state(), &up, Some(who)).await;
+    let said = refused.unwrap_err();
+    assert_eq!(
+        said,
+        format!(
+            "{DISCOVER_NOT_SIGNED}: {}",
+            crate::vault::PUBLIC_KEY_REPLACED
+        )
+    );
+    assert!(up.received().is_empty());
 }

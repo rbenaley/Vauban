@@ -875,6 +875,7 @@ async fn the_web_channel_keeps_constraint_parts() {
     web.send(&Message::McpSessionSigningKey {
         session_id: "s-parts".into(),
         key_blob: b"v1:SIGNKEY".to_vec(),
+        public_key: "SHOWN".into(),
     })
     .unwrap();
     // The administrator a coming discovery is signed for.
@@ -882,6 +883,7 @@ async fn the_web_channel_keeps_constraint_parts() {
         session_id: "d-parts".into(),
         user_name: "alice".into(),
         key_blob: b"v1:SIGNKEY".to_vec(),
+        public_key: "SHOWN".into(),
     })
     .unwrap();
     let mut kept = false;

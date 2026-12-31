@@ -661,7 +661,16 @@ async fn discover_now(
             credential_blob,
             session_token,
             upstream_tls_spki_pin,
-            identity: (!identity_key.is_empty()).then(|| (admin_name.to_string(), identity_key)),
+            identity: (!identity_key.is_empty()).then(|| {
+                let shown = crate::services::mcp_identity_key::identity_public_key(
+                    &asset.connection_config,
+                );
+                (
+                    admin_name.to_string(),
+                    identity_key,
+                    shown.unwrap_or_default(),
+                )
+            }),
         })
         .await?;
 

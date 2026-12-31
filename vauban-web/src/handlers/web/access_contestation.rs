@@ -53,6 +53,10 @@ fn unread(error: &crate::error::AppError, gone: &'static str) -> &'static str {
     }
 }
 
+/// What a caller reads when they contest a session that is not theirs, or
+/// that does not exist.
+const NOT_YOURS_TO_CONTEST: &str = "Session not found among those you can contest";
+
 /// GET `/sessions/mcp/contestations`
 pub async fn contestation_list(
     State(state): State<AppState>,
@@ -385,24 +389,19 @@ pub async fn contestation_open_web(
         return flash_redirect(flash.error("Invalid CSRF token"), &back);
     }
 
-    let session = match contest_svc::load_session_by_uuid(&state, session_uuid).await {
-        Ok(s) => s,
-        Err(e) => return flash_redirect(flash.error(unread(&e, "Session not found")), "/sessions"),
-    };
-
     let opener_id = match contest_svc::resolve_user_db_id(&state, &auth_user.uuid).await {
         Ok(id) => id,
         Err(e) => return flash_redirect(flash.error(unread(&e, "User not found")), &back),
     };
-
-    if session.user_id != opener_id && !perms.sessions_supervise {
-        return flash_redirect(
-            flash.error(
-                "You can only contest your own session decisions (or need sessions:supervise)",
-            ),
-            &back,
-        );
-    }
+    // One answer for the session of somebody else and for none: this page
+    // does not tell which identifiers exist.
+    let session = match contest_svc::load_session_by_uuid(&state, session_uuid).await {
+        Ok(s) if s.user_id == opener_id || perms.sessions_supervise => s,
+        Ok(_) => return flash_redirect(flash.error(NOT_YOURS_TO_CONTEST), &back),
+        Err(e) => {
+            return flash_redirect(flash.error(unread(&e, NOT_YOURS_TO_CONTEST)), &back);
+        }
+    };
 
     match contest_svc::open_contestation(&state, &session, opener_id, &form.open_reason).await {
         Ok(created) => {

@@ -348,9 +348,10 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
             Message::McpSessionSigningKey {
                 session_id: "s".into(),
                 key_blob: vec![1, 2],
+                public_key: "p".into(),
             },
             151,
-            "970173020102",
+            "9701730201020170",
         ),
         // Retired: the slots keep the later indices where they are.
         (
@@ -395,9 +396,10 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 session_id: "s".into(),
                 user_name: "n".into(),
                 key_blob: vec![1, 2],
+                public_key: "p".into(),
             },
             156,
-            "9c0173016e020102",
+            "9c0173016e0201020170",
         ),
     ]
 }
